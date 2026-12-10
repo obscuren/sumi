@@ -60,6 +60,17 @@ enum Toolchain {
     C,
 }
 
+/// Where a program's file goes (phase 7.7 Task 4).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Where {
+    /// The boot ramdisk (`/boot`): the services, the drivers, `init`, and every program a
+    /// `.conf` names or a service starts by path.
+    Boot,
+    /// The system image (`/sys`, seen as `/bin` for `bin/`): Fude, the tools and the session
+    /// test programs.
+    Sys,
+}
+
 /// A userspace program and where its ELF goes (pre-flight ruling F27).
 struct Program {
     package: &'static str,
@@ -68,8 +79,9 @@ struct Program {
     /// The environment variable through which a ktest kernel build embeds the ELF
     /// (`include_bytes!(env!(..))`); non-test kernels embed no program.
     embed: Option<&'static str>,
-    /// Its path in the ramdisk, and which ramdisks hold it.
-    initrd: Option<(&'static str, In)>,
+    /// Where its file goes (the ramdisk or the system image), its path there, and which
+    /// ramdisks' builds hold it.
+    place: Option<(Where, &'static str, In)>,
 }
 
 impl Program {
@@ -77,10 +89,20 @@ impl Program {
         self.embed.filter(|_| ktest)
     }
 
+    /// Its path in the ramdisk of `ramdisk`'s build, if that holds it there.
     fn in_ramdisk(&self, ramdisk: Ramdisk) -> Option<&'static str> {
-        self.initrd
-            .filter(|&(_, holds)| holds.holds(ramdisk))
-            .map(|(path, _)| path)
+        self.placed(Where::Boot, ramdisk)
+    }
+
+    /// Its path in the system image of `ramdisk`'s build, if that holds it there.
+    fn in_image(&self, ramdisk: Ramdisk) -> Option<&'static str> {
+        self.placed(Where::Sys, ramdisk)
+    }
+
+    fn placed(&self, at: Where, ramdisk: Ramdisk) -> Option<&'static str> {
+        self.place
+            .filter(|&(place, _, holds)| place == at && holds.holds(ramdisk))
+            .map(|(_, path, _)| path)
     }
 }
 
@@ -90,14 +112,14 @@ const PROGRAMS: &[Program] = &[
         bin: "init",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/init", In::All)),
+        place: Some((Where::Boot, "bin/init", In::All)),
     },
     Program {
         package: "echo",
         bin: "echo",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/echo", In::All)),
+        place: Some((Where::Boot, "bin/echo", In::All)),
     },
     // The system image's file service (phase 7.7 Task 3): where people log in (the shipped,
     // login and Doom ramdisks), whose configurations start it.
@@ -106,7 +128,7 @@ const PROGRAMS: &[Program] = &[
         bin: "sysfsd",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/sysfsd", In::Sessions)),
+        place: Some((Where::Boot, "bin/sysfsd", In::Sessions)),
     },
     Program {
         package: "cores",
@@ -114,7 +136,7 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         // `cores_demo_counts_exact` runs the embedded copy.
         embed: Some("SUMI_CORES_ELF"),
-        initrd: Some(("bin/cores", In::All)),
+        place: Some((Where::Boot, "bin/cores", In::All)),
     },
     Program {
         package: "nsd",
@@ -122,56 +144,56 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         // `ns_end_to_end` runs the embedded copy; `init` starts it from the ramdisk.
         embed: Some("SUMI_NSD_ELF"),
-        initrd: Some(("bin/nsd", In::All)),
+        place: Some((Where::Boot, "bin/nsd", In::All)),
     },
     Program {
         package: "supervisor",
         bin: "supervisor",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/supervisor", In::All)),
+        place: Some((Where::Boot, "bin/supervisor", In::All)),
     },
     Program {
         package: "devd",
         bin: "devd",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/devd", In::All)),
+        place: Some((Where::Boot, "bin/devd", In::All)),
     },
     Program {
         package: "i8042",
         bin: "i8042",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/i8042", In::All)),
+        place: Some((Where::Boot, "bin/i8042", In::All)),
     },
     Program {
         package: "rtc",
         bin: "rtc",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/rtc", In::All)),
+        place: Some((Where::Boot, "bin/rtc", In::All)),
     },
     Program {
         package: "virtio-blk",
         bin: "virtio-blk",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/virtio-blk", In::All)),
+        place: Some((Where::Boot, "bin/virtio-blk", In::All)),
     },
     Program {
         package: "devdemo",
         bin: "devdemo",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/devdemo", In::All)),
+        place: Some((Where::Boot, "bin/devdemo", In::All)),
     },
     Program {
         package: "dispd",
         bin: "dispd",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/dispd", In::All)),
+        place: Some((Where::Boot, "bin/dispd", In::All)),
     },
     // The terminal, one per console (plan 7c Task 5).
     Program {
@@ -179,7 +201,7 @@ const PROGRAMS: &[Program] = &[
         bin: "consoled",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/consoled", In::All)),
+        place: Some((Where::Boot, "bin/consoled", In::All)),
     },
     // The accounts service (plan 7d Task 2).
     Program {
@@ -187,7 +209,7 @@ const PROGRAMS: &[Program] = &[
         bin: "accountd",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/accountd", In::All)),
+        place: Some((Where::Boot, "bin/accountd", In::All)),
     },
     // Files in RAM: /tmp and /home (plan 7d Task 3).
     Program {
@@ -195,7 +217,7 @@ const PROGRAMS: &[Program] = &[
         bin: "ramfsd",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/ramfsd", In::All)),
+        place: Some((Where::Boot, "bin/ramfsd", In::All)),
     },
     // The login service (plan 7d Task 4).
     Program {
@@ -203,7 +225,7 @@ const PROGRAMS: &[Program] = &[
         bin: "logind",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/logind", In::All)),
+        place: Some((Where::Boot, "bin/logind", In::All)),
     },
     // The privilege service (plan 7d Task 5; its commands `devctl`, `passwd` and `sudo` are
     // tools since plan 7e Task 6).
@@ -212,7 +234,7 @@ const PROGRAMS: &[Program] = &[
         bin: "privd",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/privd", In::All)),
+        place: Some((Where::Boot, "bin/privd", In::All)),
     },
     // The file and text tools (plan 7e Task 5): one binary of the `tools` package each, in
     // every ramdisk (ruling L16).
@@ -221,112 +243,112 @@ const PROGRAMS: &[Program] = &[
         bin: "ls",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/ls", In::All)),
+        place: Some((Where::Sys, "bin/ls", In::All)),
     },
     Program {
         package: "tools",
         bin: "cat",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/cat", In::All)),
+        place: Some((Where::Sys, "bin/cat", In::All)),
     },
     Program {
         package: "tools",
         bin: "head",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/head", In::All)),
+        place: Some((Where::Sys, "bin/head", In::All)),
     },
     Program {
         package: "tools",
         bin: "tail",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/tail", In::All)),
+        place: Some((Where::Sys, "bin/tail", In::All)),
     },
     Program {
         package: "tools",
         bin: "wc",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/wc", In::All)),
+        place: Some((Where::Sys, "bin/wc", In::All)),
     },
     Program {
         package: "tools",
         bin: "grep",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/grep", In::All)),
+        place: Some((Where::Sys, "bin/grep", In::All)),
     },
     Program {
         package: "tools",
         bin: "sort",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/sort", In::All)),
+        place: Some((Where::Sys, "bin/sort", In::All)),
     },
     Program {
         package: "tools",
         bin: "uniq",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/uniq", In::All)),
+        place: Some((Where::Sys, "bin/uniq", In::All)),
     },
     Program {
         package: "tools",
         bin: "cut",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/cut", In::All)),
+        place: Some((Where::Sys, "bin/cut", In::All)),
     },
     Program {
         package: "tools",
         bin: "tr",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/tr", In::All)),
+        place: Some((Where::Sys, "bin/tr", In::All)),
     },
     Program {
         package: "tools",
         bin: "tee",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/tee", In::All)),
+        place: Some((Where::Sys, "bin/tee", In::All)),
     },
     Program {
         package: "tools",
         bin: "mkdir",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/mkdir", In::All)),
+        place: Some((Where::Sys, "bin/mkdir", In::All)),
     },
     Program {
         package: "tools",
         bin: "rm",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/rm", In::All)),
+        place: Some((Where::Sys, "bin/rm", In::All)),
     },
     Program {
         package: "tools",
         bin: "cp",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/cp", In::All)),
+        place: Some((Where::Sys, "bin/cp", In::All)),
     },
     Program {
         package: "tools",
         bin: "mv",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/mv", In::All)),
+        place: Some((Where::Sys, "bin/mv", In::All)),
     },
     Program {
         package: "tools",
         bin: "touch",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/touch", In::All)),
+        place: Some((Where::Sys, "bin/touch", In::All)),
     },
     // The system tools (plan 7e Task 6), with 7d's `devctl`, `passwd` and `sudo` moved in.
     Program {
@@ -334,105 +356,105 @@ const PROGRAMS: &[Program] = &[
         bin: "env",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/env", In::All)),
+        place: Some((Where::Sys, "bin/env", In::All)),
     },
     Program {
         package: "tools",
         bin: "sleep",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/sleep", In::All)),
+        place: Some((Where::Sys, "bin/sleep", In::All)),
     },
     Program {
         package: "tools",
         bin: "id",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/id", In::All)),
+        place: Some((Where::Sys, "bin/id", In::All)),
     },
     Program {
         package: "tools",
         bin: "whoami",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/whoami", In::All)),
+        place: Some((Where::Sys, "bin/whoami", In::All)),
     },
     Program {
         package: "tools",
         bin: "uptime",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/uptime", In::All)),
+        place: Some((Where::Sys, "bin/uptime", In::All)),
     },
     Program {
         package: "tools",
         bin: "clear",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/clear", In::All)),
+        place: Some((Where::Sys, "bin/clear", In::All)),
     },
     Program {
         package: "tools",
         bin: "reset",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/reset", In::All)),
+        place: Some((Where::Sys, "bin/reset", In::All)),
     },
     Program {
         package: "tools",
         bin: "bootlog",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/bootlog", In::All)),
+        place: Some((Where::Sys, "bin/bootlog", In::All)),
     },
     Program {
         package: "tools",
         bin: "devctl",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/devctl", In::All)),
+        place: Some((Where::Sys, "bin/devctl", In::All)),
     },
     Program {
         package: "tools",
         bin: "passwd",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/passwd", In::All)),
+        place: Some((Where::Sys, "bin/passwd", In::All)),
     },
     Program {
         package: "tools",
         bin: "sudo",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/sudo", In::All)),
+        place: Some((Where::Sys, "bin/sudo", In::All)),
     },
     Program {
         package: "testprogs",
         bin: "fault_null",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_FAULT_NULL_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "bad_ptr",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_BAD_PTR_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "handle_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_HANDLE_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "exit_zero",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_EXIT_ZERO_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
@@ -440,371 +462,371 @@ const PROGRAMS: &[Program] = &[
         bin: "exit_zero",
         toolchain: Toolchain::StableFixed,
         embed: Some("SUMI_TEST_EXIT_ZERO_EXEC_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "deep_main",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_DEEP_MAIN_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "stack_big",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_STACK_BIG_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "stack_small",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_STACK_SMALL_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "chan_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_CHAN_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "wait_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_WAIT_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "vmo_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_VMO_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "touch_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TOUCH_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "slice_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SLICE_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "range_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_RANGE_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "range_race",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_RANGE_RACE_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "relro_write",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_RELRO_WRITE_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "touch_hog",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TOUCH_HOG_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "touch_race",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TOUCH_RACE_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "touch_giveback",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TOUCH_GIVEBACK_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "spawner",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWNER_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "spawn_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWN_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "spin",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPIN_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "blocker",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_BLOCKER_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "hoarder",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_HOARDER_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "authority_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_AUTHORITY_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "spawn_as",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWN_AS_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "pingpong",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_PINGPONG_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "chan_storm",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_CHAN_STORM_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "copy_fault",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_COPY_FAULT_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "read_fault",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_READ_FAULT_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "spawn_fault",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWN_FAULT_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "fpu_tls",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_FPU_TLS_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "simd_fault",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SIMD_FAULT_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "thread_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_THREAD_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "thread_race",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_THREAD_RACE_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "prio_spin",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_PRIO_SPIN_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "futex_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_FUTEX_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "thread_storm",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_THREAD_STORM_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "port_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_PORT_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "timer_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TIMER_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "quota_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_QUOTA_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "job_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_JOB_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "wx_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_WX_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "irq_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_IRQ_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "hw_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_HW_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "heap_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_HEAP_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "call_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_CALL_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "blit_cost",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_BLIT_COST_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "log_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_LOG_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "fb_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_FB_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "stream_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_STREAM_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "streamwriter",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_STREAMWRITER_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "suspend_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SUSPEND_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "counter",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_COUNTER_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "suspender",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SUSPENDER_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "ns_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_NS_RULES_ELF"),
-        initrd: None,
+        place: None,
     },
     Program {
         package: "testprogs",
         bin: "ns_bootstub",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_NS_BOOTSTUB_ELF"),
-        initrd: None,
+        place: None,
     },
     // The services boot's test services (`user/testconf/services.conf`).
     Program {
@@ -812,56 +834,56 @@ const PROGRAMS: &[Program] = &[
         bin: "selftest",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/selftest", In::Services)),
+        place: Some((Where::Boot, "bin/selftest", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "nschild",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/nschild", In::Services)),
+        place: Some((Where::Boot, "bin/nschild", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "startup_child",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/startup_child", In::Services)),
+        place: Some((Where::Boot, "bin/startup_child", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "opener",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/opener", In::Services)),
+        place: Some((Where::Boot, "bin/opener", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "crashy",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/crashy", In::Services)),
+        place: Some((Where::Boot, "bin/crashy", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "alwayscrash",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/alwayscrash", In::Services)),
+        place: Some((Where::Boot, "bin/alwayscrash", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "hog",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/hog", In::Services)),
+        place: Some((Where::Boot, "bin/hog", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "keeper",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/keeper", In::Services)),
+        place: Some((Where::Boot, "bin/keeper", In::Services)),
     },
     // `std` programs (plan 7b).
     Program {
@@ -869,21 +891,21 @@ const PROGRAMS: &[Program] = &[
         bin: "hello-std",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/hello-std", In::Services)),
+        place: Some((Where::Boot, "bin/hello-std", In::Services)),
     },
     Program {
         package: "std-rules",
         bin: "std-rules",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/std-rules", In::Services)),
+        place: Some((Where::Boot, "bin/std-rules", In::Services)),
     },
     Program {
         package: "std-child",
         bin: "std-child",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/std-child", In::Services)),
+        place: Some((Where::Boot, "bin/std-child", In::Services)),
     },
     // The consoles boot's mark check, `markcheck` (`user/testconf/consoles.conf`).
     Program {
@@ -891,7 +913,7 @@ const PROGRAMS: &[Program] = &[
         bin: "screentest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/screentest", In::Consoles)),
+        place: Some((Where::Boot, "bin/screentest", In::Consoles)),
     },
     // The consoles boot's login stand-in and its raw-mode program (plan 7c Task 5).
     Program {
@@ -899,14 +921,14 @@ const PROGRAMS: &[Program] = &[
         bin: "termtest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/termtest", In::Consoles)),
+        place: Some((Where::Boot, "bin/termtest", In::Consoles)),
     },
     Program {
         package: "rawcrash",
         bin: "rawcrash",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/rawcrash", In::Consoles)),
+        place: Some((Where::Boot, "bin/rawcrash", In::Consoles)),
     },
     // The consoles boot's borrower of the whole screen (plan 7c Task 7).
     Program {
@@ -914,7 +936,7 @@ const PROGRAMS: &[Program] = &[
         bin: "borrowtest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/borrowtest", In::Consoles)),
+        place: Some((Where::Boot, "bin/borrowtest", In::Consoles)),
     },
     // The log screen's test input (plan 7c Task 6): a warning, and a flood of info lines.
     Program {
@@ -922,7 +944,7 @@ const PROGRAMS: &[Program] = &[
         bin: "warner",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/warner", In::Consoles)),
+        place: Some((Where::Boot, "bin/warner", In::Consoles)),
     },
     // The login boot's check of the verify connection (plan 7d Task 2, ruling K8).
     Program {
@@ -930,7 +952,7 @@ const PROGRAMS: &[Program] = &[
         bin: "verifytest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/verifytest", In::Login)),
+        place: Some((Where::Boot, "bin/verifytest", In::Login)),
     },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
@@ -939,14 +961,14 @@ const PROGRAMS: &[Program] = &[
         bin: "stdfs",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/stdfs", In::Login)),
+        place: Some((Where::Sys, "bin/stdfs", In::Login)),
     },
     Program {
         package: "filler",
         bin: "filler",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/filler", In::Login)),
+        place: Some((Where::Sys, "bin/filler", In::Login)),
     },
     // The test users' shell, a fake login prompt, and what logs the sessions' answers (plan 7d
     // Task 4).
@@ -955,21 +977,21 @@ const PROGRAMS: &[Program] = &[
         bin: "sessiontest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/sessiontest", In::Login)),
+        place: Some((Where::Sys, "bin/sessiontest", In::Login)),
     },
     Program {
         package: "fakelogin",
         bin: "fakelogin",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/fakelogin", In::Login)),
+        place: Some((Where::Sys, "bin/fakelogin", In::Login)),
     },
     Program {
         package: "checker",
         bin: "checker",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/checker", In::Login)),
+        place: Some((Where::Boot, "bin/checker", In::Login)),
     },
     // The fude-start boot's stack checks (phase 7.5b Task 3): recursion on the main stack and
     // a thread's, the charge for what was touched, and a file asking too large a stack.
@@ -978,14 +1000,14 @@ const PROGRAMS: &[Program] = &[
         bin: "stacktest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/stacktest", In::Login)),
+        place: Some((Where::Sys, "bin/stacktest", In::Login)),
     },
     Program {
         package: "stacktest",
         bin: "bigstack",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/bigstack", In::Login)),
+        place: Some((Where::Sys, "bin/bigstack", In::Login)),
     },
     // The fude-term boot's terminal checks (phase 7.5b Task 6): what `std` sees of the
     // console, the modes a crash leaves, a child past the console's connections, an orphan.
@@ -994,7 +1016,7 @@ const PROGRAMS: &[Program] = &[
         bin: "ttytest",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/ttytest", In::Login)),
+        place: Some((Where::Sys, "bin/ttytest", In::Login)),
     },
     // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
     // (ruling 75-L10: only in the login image, whose room it must not take).
@@ -1003,7 +1025,7 @@ const PROGRAMS: &[Program] = &[
         bin: "chello",
         toolchain: Toolchain::C,
         embed: None,
-        initrd: Some(("bin/chello", In::Login)),
+        place: Some((Where::Sys, "bin/chello", In::Login)),
     },
     // A C program that recurses through N MiB of its main stack (phase 7.5b Task 4): the
     // fude-start boot runs it (the login image only, as `chello`).
@@ -1012,7 +1034,7 @@ const PROGRAMS: &[Program] = &[
         bin: "cstack",
         toolchain: Toolchain::C,
         embed: None,
-        initrd: Some(("bin/cstack", In::Login)),
+        place: Some((Where::Sys, "bin/cstack", In::Login)),
     },
     // A C program that sees the terminal (phase 7.5b Task 6): `isatty`, termios, the window
     // size and Ctrl+C through `sumi_interrupt_fd`; the fude-term boot runs it.
@@ -1021,7 +1043,7 @@ const PROGRAMS: &[Program] = &[
         bin: "cterm",
         toolchain: Toolchain::C,
         embed: None,
-        initrd: Some(("bin/cterm", In::Login)),
+        place: Some((Where::Sys, "bin/cterm", In::Login)),
     },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
@@ -1030,7 +1052,7 @@ const PROGRAMS: &[Program] = &[
         bin: "fude",
         toolchain: Toolchain::Fude,
         embed: None,
-        initrd: Some(("bin/fude", In::Sessions)),
+        place: Some((Where::Sys, "bin/fude", In::Sessions)),
     },
     // A borrower that paints a box like `dispd`'s admin box (plan 7d Task 5).
     Program {
@@ -1038,12 +1060,13 @@ const PROGRAMS: &[Program] = &[
         bin: "fakebox",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/fakebox", In::Login)),
+        place: Some((Where::Sys, "bin/fakebox", In::Login)),
     },
 ];
 
-/// Whether the ramdisk `ramdisk` gets Doom (`/boot/bin/doom`, built from the fetched source,
-/// and the owner's WAD under `/boot/share/doom/`; plan 7.5 Task 3) when Doom is configured:
+/// Whether the build of `ramdisk` gets Doom (`/sys/bin/doom`, built from the fetched source,
+/// and the owner's WAD under `/sys/share/doom/`, in the system image; plan 7.5 Task 3, phase
+/// 7.7 Task 4) when Doom is configured:
 /// the Doom boot's always, the normal one only when built `local`ly (`cargo xtask build`,
 /// `run`, `screenshot`; ruling 75-L11), never a test image of another boot, whose room it
 /// would take (invariant T6: an image with Doom in it is a local build only). Doom is not in
@@ -1057,12 +1080,22 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
     }
 }
 
-/// The names of the programs `ramdisk` holds in its `bin/` folder (`/boot/bin` on Sumi),
-/// sorted: what `ls /boot/bin` lists (plan 7e Task 5's pipeline count, ruling L16).
+/// The names of the programs the system image of `ramdisk`'s build holds in its `bin/` folder
+/// (`/sys/bin` on Sumi, seen as `/bin`), sorted: what `ls /bin` lists (plan 7e Task 5's
+/// pipeline count, ruling L16; phase 7.7 Task 4). Doom's is not among them.
 pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = PROGRAMS
-        .iter()
-        .filter_map(|p| p.in_ramdisk(ramdisk))
+    names_in_bin(PROGRAMS.iter().filter_map(|p| p.in_image(ramdisk)))
+}
+
+/// The names of the programs `ramdisk` holds in its own `bin/` folder (`/boot/bin` on Sumi),
+/// sorted: the services and their helpers.
+#[cfg(test)]
+fn boot_bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
+    names_in_bin(PROGRAMS.iter().filter_map(|p| p.in_ramdisk(ramdisk)))
+}
+
+fn names_in_bin(paths: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = paths
         .filter_map(|path| path.strip_prefix("bin/"))
         .filter(|name| !name.contains('/'))
         .collect();
@@ -1074,12 +1107,15 @@ pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
 /// Built programs: `(name, ELF path)` pairs.
 pub type Elfs = Vec<(&'static str, PathBuf)>;
 
-/// The built programs: what the kernel build embeds, and what goes into the ramdisk.
+/// The built programs: what the kernel build embeds, and what goes into the ramdisk and the
+/// system image.
 pub struct Built {
     /// `(environment variable, ELF path)` for each embedded program.
     pub embedded: Elfs,
     /// `(ramdisk path, ELF path)` for each ramdisk program.
     pub ramdisk: Elfs,
+    /// `(system image path, ELF path)` for each program of the system image (phase 7.7).
+    pub sys: Elfs,
 }
 
 /// Builds the programs of a kernel build (`ktest` or not): the ones it embeds (ktest builds
@@ -1091,7 +1127,11 @@ pub struct Built {
 pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String> {
     let programs: Vec<&Program> = PROGRAMS
         .iter()
-        .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(ramdisk).is_some())
+        .filter(|p| {
+            p.embedded(ktest).is_some()
+                || p.in_ramdisk(ramdisk).is_some()
+                || p.in_image(ramdisk).is_some()
+        })
         .collect();
     let (stable, rest): (Vec<&Program>, Vec<&Program>) = programs
         .into_iter()
@@ -1108,6 +1148,7 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     let fixed = build_stable(root, ktest, ramdisk, &fixed, Link::Fixed)?;
     built.embedded.extend(fixed.embedded);
     built.ramdisk.extend(fixed.ramdisk);
+    built.sys.extend(fixed.sys);
     if !c.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
@@ -1164,6 +1205,9 @@ impl Built {
             }
             if let Some(path) = p.in_ramdisk(ramdisk) {
                 self.ramdisk.push((path, out.join(p.bin)));
+            }
+            if let Some(path) = p.in_image(ramdisk) {
+                self.sys.push((path, out.join(p.bin)));
             }
         }
     }
@@ -1236,6 +1280,7 @@ fn build_stable(
     let mut built = Built {
         embedded: Vec::new(),
         ramdisk: Vec::new(),
+        sys: Vec::new(),
     };
     if programs.is_empty() {
         return Ok(built);
@@ -1287,11 +1332,20 @@ fn build_stable(
 mod tests {
     use super::*;
 
-    /// Plan 7e Task 5 (rulings H11, K14, L16): each tool is a program of its own, a binary of
-    /// the `tools` package built with the `std` toolchain, at `/boot/bin/<tool>` in every
+    const RAMDISKS: [Ramdisk; 5] = [
+        Ramdisk::Normal,
+        Ramdisk::Services,
+        Ramdisk::Consoles,
+        Ramdisk::Login,
+        Ramdisk::Doom,
+    ];
+
+    /// Plan 7e Task 5 (rulings H11, K14, L16), restated for phase 7.7 Task 4: each tool is a
+    /// program of its own, a binary of the `tools` package built with the `std` toolchain, at
+    /// `/sys/bin/<tool>` (seen as `/bin/<tool>`) in the system image of every build, and in no
     /// ramdisk; and each has a spec, so a completion file.
     #[test]
-    fn every_tool_is_a_program_in_every_ramdisk() {
+    fn every_tool_is_a_program_in_every_image() {
         let tools = crate::completions::tools();
         let programs: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "tools").collect();
         assert_eq!(programs.len(), tools.len());
@@ -1308,27 +1362,119 @@ mod tests {
                 Ramdisk::Consoles,
                 Ramdisk::Login,
             ] {
-                assert_eq!(p.in_ramdisk(ramdisk), Some(path.as_str()), "{tool}");
+                assert_eq!(p.in_image(ramdisk), Some(path.as_str()), "{tool}");
+                assert_eq!(p.in_ramdisk(ramdisk), None, "{tool}");
             }
         }
     }
 
-    /// What `ls /boot/bin` lists: the programs a ramdisk holds in `bin/`, sorted.
+    /// What `ls /bin` lists: the programs a build's image holds in `bin/`, sorted; and what
+    /// `ls /boot/bin` lists: the services and their helpers.
     #[test]
-    fn bin_names_are_the_ramdisks_programs() {
+    fn bin_names_are_the_images_programs() {
         let login = bin_names(Ramdisk::Login);
-        for name in ["fude", "grep", "ls", "checker", "logind", "init"] {
+        for name in ["fude", "grep", "ls", "sessiontest", "chello"] {
             assert!(login.contains(&name), "{name}: {login:?}");
         }
-        // The services boot's test programs are not in the login ramdisk.
-        assert!(!login.contains(&"hello-std"), "{login:?}");
+        for name in ["checker", "logind", "init", "hello-std", "sysfsd"] {
+            assert!(!login.contains(&name), "{name}: {login:?}");
+        }
         assert!(login.windows(2).all(|w| w[0] < w[1]), "{login:?}");
-        assert!(bin_names(Ramdisk::Services).contains(&"hello-std"));
+        let boot = boot_bin_names(Ramdisk::Login);
+        for name in ["checker", "logind", "init", "sysfsd", "verifytest"] {
+            assert!(boot.contains(&name), "{name}: {boot:?}");
+        }
+        for name in ["fude", "ls", "sessiontest", "chello"] {
+            assert!(!boot.contains(&name), "{name}: {boot:?}");
+        }
+        // The services boot's test programs are in no other ramdisk.
+        assert!(!boot.contains(&"hello-std"), "{boot:?}");
+        assert!(boot_bin_names(Ramdisk::Services).contains(&"hello-std"));
+    }
+
+    /// The names of the programs the `.conf` files of `user/conf` and `user/testconf` start
+    /// (`program = /boot/bin/<name>`).
+    fn conf_programs() -> Vec<String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut names = Vec::new();
+        for dir in ["user/conf", "user/testconf"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_none_or(|e| e != "conf") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for line in text.lines() {
+                    if let Some(name) = line
+                        .trim()
+                        .strip_prefix("program = /boot/bin/")
+                        .map(str::trim)
+                    {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        assert!(names.len() > 15, "{names:?}");
+        names
+    }
+
+    /// Phase 7.7 Task 4 (the rule for the rename): a program named by a `program =` line of
+    /// any `.conf`, or started by path from a service or a services-boot test program, stays
+    /// in the ramdisk (`/boot/bin`); every other program is in the system image
+    /// (`/sys/bin`), at the same relative path, and in no ramdisk. A new program that is
+    /// neither fails here until it is placed.
+    #[test]
+    fn no_session_program_in_the_ramdisk() {
+        // The programs no `.conf` names that a service or `init` starts by path.
+        const HELPERS: [&str; 8] = [
+            "init",
+            "supervisor",
+            "nsd",
+            "nschild",
+            "startup_child",
+            "std-child",
+            "rawcrash",
+            "borrowtest",
+        ];
+        let named = conf_programs();
+        for p in PROGRAMS {
+            let Some((place, path, _)) = p.place else {
+                continue;
+            };
+            let name = path.strip_prefix("bin/").unwrap();
+            if named.iter().any(|n| n == name) || HELPERS.contains(&name) {
+                assert_eq!(place, Where::Boot, "{name} is a service or its helper");
+                continue;
+            }
+            assert_eq!(place, Where::Sys, "{name} is a session program");
+            for ramdisk in RAMDISKS {
+                assert_eq!(p.in_ramdisk(ramdisk), None, "{name} in {ramdisk:?}");
+            }
+        }
+        // Every program a `.conf` names is a ramdisk program of some build.
+        for name in &named {
+            let path = format!("bin/{name}");
+            let p = PROGRAMS
+                .iter()
+                .find(|p| matches!(p.place, Some((_, at, _)) if at == path))
+                .unwrap_or_else(|| panic!("{name}: no program"));
+            assert!(matches!(p.place, Some((Where::Boot, _, _))), "{name}");
+        }
+        // Each is in the image of every build that holds it, and the images people log in to
+        // hold Fude and the tools.
+        for ramdisk in RAMDISKS {
+            for p in PROGRAMS.iter().filter(|p| p.in_image(ramdisk).is_some()) {
+                assert_eq!(p.in_ramdisk(ramdisk), None, "{}", p.bin);
+            }
+        }
     }
 
     /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
-    /// first, built from `user/c/hello`) and `cstack` (`user/c/cstack`), are in the login image
-    /// only (the fude boots run them).
+    /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm`, are in the
+    /// login image only (the fude boots run them), in its system image since phase 7.7.
     #[test]
     fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
@@ -1347,9 +1493,12 @@ mod tests {
         for p in c {
             assert!(p.embed.is_none());
             let path = format!("bin/{}", p.bin);
-            assert_eq!(p.in_ramdisk(Ramdisk::Login), Some(path.as_str()));
-            for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            assert_eq!(p.in_image(Ramdisk::Login), Some(path.as_str()));
+            for other in RAMDISKS {
                 assert_eq!(p.in_ramdisk(other), None);
+            }
+            for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+                assert_eq!(p.in_image(other), None);
             }
         }
     }
@@ -1371,22 +1520,38 @@ mod tests {
                 "{}",
                 p.bin
             );
+            assert_eq!(
+                p.in_image(Ramdisk::Login),
+                p.in_image(Ramdisk::Doom),
+                "{}",
+                p.bin
+            );
         }
         assert_eq!(bin_names(Ramdisk::Doom), bin_names(Ramdisk::Login));
+        assert_eq!(
+            boot_bin_names(Ramdisk::Doom),
+            boot_bin_names(Ramdisk::Login)
+        );
     }
 
-    /// Plan 7e Task 2: Fude is `/boot/bin/fude` in the ramdisks people log in to (the shipped
-    /// one, whose owner's shell it is, and the login image the login and fude boots run), built
-    /// from `fude/` with the `std` toolchain; the services and consoles boots never start it.
+    /// Plan 7e Task 2, restated for phase 7.7 Task 4: Fude is `/sys/bin/fude` (`/bin/fude`)
+    /// in the system images of the builds people log in to (the shipped one, whose owner's
+    /// shell it is, and the login image the login and fude boots run), built from `fude/`
+    /// with the `std` toolchain, and in no ramdisk; the services and consoles boots never
+    /// start it.
     #[test]
-    fn fude_is_in_the_ramdisks_people_log_in_to() {
+    fn fude_is_in_the_images_people_log_in_to() {
         let fude: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "fude").collect();
         assert_eq!(fude.len(), 1);
         let fude = fude[0];
         assert!(fude.bin == "fude" && fude.toolchain == Toolchain::Fude && fude.embed.is_none());
-        assert_eq!(fude.in_ramdisk(Ramdisk::Normal), Some("bin/fude"));
-        assert_eq!(fude.in_ramdisk(Ramdisk::Login), Some("bin/fude"));
-        assert_eq!(fude.in_ramdisk(Ramdisk::Services), None);
-        assert_eq!(fude.in_ramdisk(Ramdisk::Consoles), None);
+        assert_eq!(fude.in_image(Ramdisk::Normal), Some("bin/fude"));
+        assert_eq!(fude.in_image(Ramdisk::Login), Some("bin/fude"));
+        assert_eq!(fude.in_image(Ramdisk::Doom), Some("bin/fude"));
+        assert_eq!(fude.in_image(Ramdisk::Services), None);
+        assert_eq!(fude.in_image(Ramdisk::Consoles), None);
+        for ramdisk in RAMDISKS {
+            assert_eq!(fude.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+        }
     }
 }

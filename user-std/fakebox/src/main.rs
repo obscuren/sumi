@@ -8,7 +8,7 @@
 //!
 //! - `fakebox`: waits until the borrow ends (Ctrl+Alt+Backspace takes the screen back), then
 //!   answers `fakebox gone` and exits;
-//! - `fakebox sudo <program> [args…]`: starts `/boot/bin/sudo` with them (with its `job`, a
+//! - `fakebox sudo <program> [args…]`: starts `/bin/sudo` with them (with its `job`, a
 //!   `tty`, which it no longer needs once it holds the borrow's control channel, and its
 //!   streams), waits for it and exits with its code.
 //!
@@ -165,7 +165,7 @@ fn sudo(tty: Handle, args: &[String]) -> Result<u8, String> {
     // command takes it.
     let tty = unsafe { OwnedHandle::from_raw_handle(tty.0) };
     let job = startup::take("job").ok_or("no job handle")?;
-    let status = Command::new("/boot/bin/sudo")
+    let status = Command::new("/bin/sudo")
         .args(args)
         .handle("job", job)
         .handle("tty", tty)

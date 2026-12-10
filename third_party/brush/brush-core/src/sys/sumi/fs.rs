@@ -69,9 +69,10 @@ pub fn split_paths<T: AsRef<std::ffi::OsStr> + ?Sized>(s: &T) -> std::env::Split
     std::env::split_paths(s)
 }
 
-/// Where programs are when `PATH` is not set: Sumi's are in `/boot/bin`.
+/// Where programs are when `PATH` is not set: Sumi's are in `/bin`, the system image's
+/// programs (`/sys/bin`).
 pub(crate) fn get_default_executable_search_paths() -> Vec<PathBuf> {
-    vec![PathBuf::from("/boot/bin")]
+    vec![PathBuf::from("/bin")]
 }
 
 /// `/dev/null` for Sumi, which has no such device: reads are at their end at once, and

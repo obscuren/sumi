@@ -1492,7 +1492,7 @@ fn startup_example() -> Startup<'static> {
     Startup {
         args: vec![b"ls".as_slice(), b"-l", b"/tmp"],
         env: vec![
-            (b"PATH".as_slice(), b"/boot/bin".as_slice()),
+            (b"PATH".as_slice(), b"/bin".as_slice()),
             (b"HOME", b"/home/jeff"),
         ],
         cwd: b"/home/jeff",
@@ -1523,7 +1523,7 @@ fn startup_round_trips() {
         want.extend_from_slice(arg);
     }
     for (k, v) in [
-        (b"PATH".as_slice(), b"/boot/bin".as_slice()),
+        (b"PATH".as_slice(), b"/bin".as_slice()),
         (b"HOME", b"/home/jeff"),
     ] {
         want.extend_from_slice(&(k.len() as u16).to_le_bytes());
@@ -3076,7 +3076,7 @@ fn accounts_messages() {
         gid: 1000,
         full_name: "Test User",
         home: "/home/test",
-        shell: "/boot/bin/fude",
+        shell: "/bin/fude",
     };
     check_message!(300, LookupName, LookupName { name: "test" });
     check_message!(301, LookupUid, LookupUid { uid: u32::MAX });
@@ -3365,7 +3365,7 @@ fn privilege_messages() {
         1004,
         RunAsRoot,
         RunAsRoot {
-            path: "/boot/bin/devctl",
+            path: "/bin/devctl",
             startup: &[],
         }
     );

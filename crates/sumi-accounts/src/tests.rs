@@ -22,7 +22,7 @@ fn user(name: &str, uid: u32, gid: u32) -> User {
         gid,
         full_name: "A Person".to_string(),
         home: std::format!("/home/{name}"),
-        shell: "/boot/bin/fude".to_string(),
+        shell: "/bin/fude".to_string(),
     }
 }
 
@@ -33,9 +33,9 @@ const CHEAP: Cost = Cost {
     p: 1,
 };
 
-const PASSWD: &str = "root:0:0:root:/home/root:/boot/bin/fude\n\
-                      test:1000:1000:Test User:/home/test:/boot/bin/fude\n\
-                      guest:1001:1001::/home/guest:/boot/bin/fude\n";
+const PASSWD: &str = "root:0:0:root:/home/root:/bin/fude\n\
+                      test:1000:1000:Test User:/home/test:/bin/fude\n\
+                      guest:1001:1001::/home/guest:/bin/fude\n";
 const GROUP: &str = "root:0:\nadmin:10:test\ntest:1000:\nguest:1001:\n";
 
 #[test]
@@ -75,7 +75,7 @@ fn bad_name_rejected_with_line() {
     for name in ["a", "_", "a-b_9", &"a".repeat(32)] {
         assert!(files::valid_name(name), "{name:?}");
     }
-    let text = std::format!("{PASSWD}Bad:1002:1002::/home/x:/boot/bin/fude\n");
+    let text = std::format!("{PASSWD}Bad:1002:1002::/home/x:/bin/fude\n");
     assert_eq!(
         parse_passwd(&text),
         Err(Line {
@@ -625,11 +625,11 @@ fn accountd_reserve_holds_its_start() {
 /// of `etc/passwd`, however far apart their uids are; system accounts get none.
 #[test]
 fn homes_for_root_and_every_person() {
-    let passwd = "root:0:0:root:/home/root:/boot/bin/fude\n\
-                  daemon:5:5::/:/boot/bin/fude\n\
-                  test:1000:1000::/home/test:/boot/bin/fude\n\
-                  far:60000:60000::/home/far:/boot/bin/fude\n\
-                  late:999:999::/home/late:/boot/bin/fude\n";
+    let passwd = "root:0:0:root:/home/root:/bin/fude\n\
+                  daemon:5:5::/:/bin/fude\n\
+                  test:1000:1000::/home/test:/bin/fude\n\
+                  far:60000:60000::/home/far:/bin/fude\n\
+                  late:999:999::/home/late:/bin/fude\n";
     let users = parse_passwd(passwd).unwrap();
     let names: Vec<&str> = files::with_homes(&users).map(|u| u.name.as_str()).collect();
     assert_eq!(names, ["root", "test", "far"]);

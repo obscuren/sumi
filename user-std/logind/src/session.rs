@@ -21,7 +21,7 @@
 //!   `VERIFY`, through the identity authority: ruling K17), with the handles `tty` (the session
 //!   connection, moved: `logind` keeps no copy, ruling K19), `fd:0`–`fd:2` and `tty:job` (the
 //!   dialogue's job), `job` and `ns` (the session's view), and the start-up environment
-//!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/boot/bin`, `TERM=xterm-256color`,
+//!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin`, `TERM=xterm-256color`,
 //!   `COLORTERM=truecolor` and `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
 //!   L12; `Account::shell_environment`), in its home. **No `debug_log`** (invariant A4): nothing in a
 //!   session writes to the system log.

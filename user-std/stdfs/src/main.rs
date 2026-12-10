@@ -24,7 +24,7 @@
 //! - `tmp_is_shared`: `/tmp` is `0o1777`, root's; a file made in it is `test`'s.
 //! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
 //!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
-//!   names.
+//!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4).
 //! - `sys_read_only`: creating `/sys/x` and `/bin/x` is `PermissionDenied`, and so is opening
 //!   `/sys/etc/image` to write; making a directory in `/sys` and removing `/sys/etc/image`
 //!   fail, and the file reads as before.
@@ -315,6 +315,12 @@ fn sys_tree() -> Result<(), String> {
     let (bin, sys_bin) = (names("/bin")?, names("/sys/bin")?);
     if bin != sys_bin {
         return Err(format!("/bin lists {bin:?}, /sys/bin {sys_bin:?}"));
+    }
+    // The programs moved here in Task 4 (pre-flight A15 c): Fude, the tools and this program.
+    for name in ["fude", "ls", "stdfs"] {
+        if !bin.iter().any(|n| n == name) {
+            return Err(format!("/bin lists {bin:?}, without {name}"));
+        }
     }
     if names("/sys/etc")? != ["image"] {
         return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));

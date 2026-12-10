@@ -160,7 +160,7 @@ where
         if let Some(what) = not_a_program(&context, &cmd[0]) {
             writeln!(
                 context.stderr(),
-                "only: {name} is {what}; only narrows programs (give its path, e.g. /boot/bin/{name})",
+                "only: {name} is {what}; only narrows programs (give its path, e.g. /bin/{name})",
                 name = cmd[0]
             )?;
             return Ok(status(2));

@@ -1829,6 +1829,8 @@ fn privd_is_configured() {
             p.ns,
             [
                 "/boot",
+                "/sys",
+                "/bin",
                 "/svc/accounts",
                 "/admin/devices",
                 "/admin/accounts",

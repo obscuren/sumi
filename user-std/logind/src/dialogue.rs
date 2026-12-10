@@ -90,7 +90,7 @@ impl Account {
             ("USER", self.name.clone()),
             ("LOGNAME", self.name.clone()),
             ("SHELL", self.shell.clone()),
-            ("PATH", "/boot/bin".into()),
+            ("PATH", "/bin".into()),
             ("TERM", "xterm-256color".into()),
             ("COLORTERM", "truecolor".into()),
             ("SUMI_TTY_JOB", tty_job.to_string()),
@@ -360,8 +360,21 @@ mod tests {
             gid: 1000,
             groups: vec![1000, 10],
             home: "/home/test".into(),
-            shell: "/boot/bin/sessiontest".into(),
+            shell: "/bin/sessiontest".into(),
         }
+    }
+
+    /// Phase 7.7 Task 4: a session's `PATH` is `/bin`, the system image's programs (what
+    /// `/boot/bin` held until then), and nothing of `/boot`: the services are not commands.
+    #[test]
+    fn path_is_bin() {
+        let env = account().shell_environment(7);
+        let paths: Vec<&str> = env
+            .iter()
+            .filter(|(name, _)| *name == "PATH")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(paths, ["/bin"]);
     }
 
     /// The shell's start-up environment: 7d's variables, and the number of the dialogue's job,
@@ -378,8 +391,7 @@ mod tests {
         assert_eq!(get("HOME"), Some("/home/test"));
         assert_eq!(get("USER"), Some("test"));
         assert_eq!(get("LOGNAME"), Some("test"));
-        assert_eq!(get("SHELL"), Some("/boot/bin/sessiontest"));
-        assert_eq!(get("PATH"), Some("/boot/bin"));
+        assert_eq!(get("SHELL"), Some("/bin/sessiontest"));
         assert_eq!(get("TERM"), Some("xterm-256color"));
         assert_eq!(get("COLORTERM"), Some("truecolor"));
         assert_eq!(env.len(), 8, "{env:?}");

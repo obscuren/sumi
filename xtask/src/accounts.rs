@@ -15,7 +15,7 @@
 //! - Nothing for every other image `cargo xtask test` makes: root alone. **`cargo xtask test`
 //!   never reads `conf/accounts.local`** ([`source`]).
 //!
-//! Root is always there, `root:0:0:root:/home/root:/boot/bin/fude`, with an empty hash: it
+//! Root is always there, `root:0:0:root:/home/root:/bin/fude`, with an empty hash: it
 //! cannot log in (spec §16.3). Groups: `root` (0), `admin` (10) with the users that list it,
 //! a group of each user's own name and gid, and any other group a user lists, numbered from
 //! [`EXTRA_GID_BASE`]. Salts are 16 bytes from the Mac's random source (`OsRng`).
@@ -42,8 +42,12 @@ pub const HASHES: &str = "private/accountd/hashes";
 const ADMIN_GID: u32 = 10;
 /// The first gid of the groups the accounts file names besides `admin` and the users' own.
 const EXTRA_GID_BASE: u32 = 100;
-/// Every user's shell field says this unless the file says otherwise.
-const ROOT_SHELL: &str = "/boot/bin/fude";
+/// Every user's shell field says this unless the file says otherwise: Fude, in the system
+/// image (`/sys/bin/fude`, seen as `/bin/fude`; phase 7.7 Task 4).
+const ROOT_SHELL: &str = "/bin/fude";
+/// Where Fude was before phase 7.7: a file that still names it (the owner's
+/// `conf/accounts.local` is theirs, never rewritten here) gets [`ROOT_SHELL`].
+const OLD_FUDE: &str = "/boot/bin/fude";
 
 /// Whose accounts an image holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +154,7 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Account>, String> {
             uid,
             gid,
             full_name: full_name.to_string(),
-            shell: if shell.is_empty() {
+            shell: if shell.is_empty() || shell == OLD_FUDE {
                 ROOT_SHELL.to_string()
             } else {
                 shell.to_string()
@@ -341,8 +345,8 @@ mod tests {
         let f = files(&accounts, || [9u8; SALT_LEN]).unwrap();
         assert_eq!(
             f.passwd,
-            "root:0:0:root:/home/root:/boot/bin/fude\n\
-             jeff:1000:1000:Jeff W:/home/jeff:/boot/bin/fude\n\
+            "root:0:0:root:/home/root:/bin/fude\n\
+             jeff:1000:1000:Jeff W:/home/jeff:/bin/fude\n\
              kid:1001:1001::/home/kid:/boot/bin/sh\n"
         );
         assert_eq!(
@@ -375,7 +379,7 @@ mod tests {
         let s = loaded.user_by_name("shelltest").unwrap();
         assert_eq!(
             (s.uid, s.gid, s.home.as_str(), s.shell.as_str()),
-            (1002, 1002, "/home/shelltest", "/boot/bin/fude")
+            (1002, 1002, "/home/shelltest", "/bin/fude")
         );
         assert_eq!(loaded.groups_of(1002), Some(vec![1002, 10]));
         for name in ["test", "guest", "shelltest"] {
@@ -436,9 +440,38 @@ mod tests {
         assert_eq!(source(Ramdisk::Doom, true), Source::Test);
         // Root alone: one user, root, that cannot log in.
         let f = files(&[], os_salt).unwrap();
-        assert_eq!(f.passwd, "root:0:0:root:/home/root:/boot/bin/fude\n");
+        assert_eq!(f.passwd, "root:0:0:root:/home/root:/bin/fude\n");
         assert_eq!(f.group, "root:0:\nadmin:10:\n");
         assert_eq!(f.hashes, "root:\n");
+    }
+
+    /// Phase 7.7 Task 4: Fude is `/bin/fude` now; an accounts file written before (the owner's,
+    /// `conf/accounts.local`) that names `/boot/bin/fude` as a shell gets `/bin/fude`, and a
+    /// file that names none gets the default; any other shell is kept as it is.
+    #[test]
+    fn the_old_fude_shell_becomes_bin_fude() {
+        let text = format!(
+            "a:1000:1000::/boot/bin/fude:admin:{PASSWORD}\n\
+             b:1001:1001::/bin/fude:admin:{PASSWORD}\n\
+             c:1002:1002:::{PASSWORD}\n\
+             d:1003:1003::/boot/bin/fudex:admin:{PASSWORD}\n\
+             e:1004:1004::/boot/bin/sh:admin:{PASSWORD}\n"
+        );
+        let shells: Vec<String> = parse("t", &text)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.shell)
+            .collect();
+        assert_eq!(
+            shells,
+            [
+                "/bin/fude",
+                "/bin/fude",
+                "/bin/fude",
+                "/boot/bin/fudex",
+                "/boot/bin/sh"
+            ]
+        );
     }
 
     #[test]

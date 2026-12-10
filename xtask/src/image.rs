@@ -31,13 +31,18 @@ const INITRD: &str = "boot/sumi.initrd";
 /// The system image's path in the ESP (and so `boot():/boot/sumi.sysimg` for Limine).
 const SYSIMG: &str = "boot/sumi.sysimg";
 
-/// The system image of a build with the ramdisk `ramdisk` (phase 7.7; the format is
-/// `sumi-sysimg`'s): the read-only files that will be served as `/sys`. Every ramdisk kind
-/// gets one, the same so far: the directory `bin`, empty until the programs move into it,
-/// and the made file `etc/image`, which names the image's layout.
-pub fn sysimage(_ramdisk: Ramdisk) -> Vec<u8> {
+/// The system image of a build (phase 7.7; the format is `sumi-sysimg`'s): the read-only
+/// files that will be served as `/sys`, and `bin/` as `/bin`. `programs` is
+/// `(image path, built file)` for each program of the build (`bin/<name>`, Doom's and its WAD
+/// included), `made` the files xtask makes for it (Fude's completion files,
+/// [`made_sys_files`]). Every build gets one, whatever it holds: the directory `bin` (empty
+/// in a build with no program for it) and the made file `etc/image`, which names the image's
+/// layout. Every program in `bin/` must be a static-pie
+/// ([`crate::pie::every_image_program_is_pie`], invariant M9).
+fn sysimage(programs: &[(&str, PathBuf)], made: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     use sumi_sysimg::{Data, Source};
-    let files = [
+    crate::pie::every_image_program_is_pie(programs)?;
+    let mut files = vec![
         Source {
             path: "bin".into(),
             mode: 0o755,
@@ -49,7 +54,34 @@ pub fn sysimage(_ramdisk: Ramdisk) -> Vec<u8> {
             data: Data::Bytes(b"sumi system image 1\n".to_vec()),
         },
     ];
-    sumi_sysimg::write(&files).expect("the system image's files make an image")
+    for (path, src) in programs {
+        let data = fs::read(src).map_err(|e| {
+            if crate::doom::is_wad(path) {
+                // The owner's WAD: its host path is never printed (invariant T6).
+                format!("cannot read the WAD {} names: {e}", crate::doom::CONF)
+            } else {
+                format!("cannot read {}: {e}", src.display())
+            }
+        })?;
+        let mode = if path.starts_with("bin/") {
+            0o755
+        } else {
+            0o644
+        };
+        files.push(Source {
+            path: (*path).into(),
+            mode,
+            data: Data::Bytes(data),
+        });
+    }
+    for (path, data) in made {
+        files.push(Source {
+            path: path.clone(),
+            mode: 0o644,
+            data: Data::Bytes(data.clone()),
+        });
+    }
+    sumi_sysimg::write(&files).map_err(|e| format!("system image: {e:?}"))
 }
 
 /// Which ramdisk a build packs (plan 7c ruling H21): its programs (`user::In`) and its
@@ -145,13 +177,13 @@ fn build_info(root: &Path) -> Vec<(&'static str, String)> {
 /// A cargo command (`build`, `clippy`) for the kernel crate, with the environment its build
 /// needs: the userspace programs it embeds (`include_bytes!(env!(..))`), the build information
 /// ([`build_info`]) and the kernel code model. Also returns the ramdisk programs (all of them
-/// built here first: those of `ramdisk`).
+/// built here first: those of `ramdisk`'s build, for its ramdisk and for its system image).
 fn kernel_cargo(
     root: &Path,
     subcommand: &str,
     ktest: bool,
     ramdisk: Ramdisk,
-) -> Result<(Command, crate::user::Elfs), String> {
+) -> Result<(Command, crate::user::Elfs, crate::user::Elfs), String> {
     let programs = crate::user::build(root, ktest, ramdisk)?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(&cargo);
@@ -174,13 +206,13 @@ fn kernel_cargo(
     if ktest {
         cmd.args(["--features", "ktest"]);
     }
-    Ok((cmd, programs.ramdisk))
+    Ok((cmd, programs.ramdisk, programs.sys))
 }
 
-/// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`),
-/// the configuration files ([`config_files`]), the files xtask made (`made`: the accounts
-/// files and Fude's completion files, [`made_files`]), and a directory entry for each directory
-/// they lie in. Every program in `bin/` (Doom's included) must be a static-pie
+/// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`:
+/// the services and their helpers), the configuration files ([`config_files`]), the files
+/// xtask made (`made`: the accounts files, [`made_files`]), and a directory entry for each
+/// directory they lie in. Every program in `bin/` must be a static-pie
 /// ([`crate::pie::every_image_program_is_pie`], invariant M9): an image never holds a fixed-
 /// address file.
 fn ramdisk(
@@ -208,14 +240,7 @@ fn ramdisk(
             .map_err(|e| format!("ramdisk: directory {dir}: {e:?}"))?;
     }
     for (path, src) in files {
-        let data = fs::read(&src).map_err(|e| {
-            if crate::doom::is_wad(path) {
-                // The owner's WAD: its host path is never printed (invariant T6).
-                format!("cannot read the WAD {} names: {e}", crate::doom::CONF)
-            } else {
-                format!("cannot read {}: {e}", src.display())
-            }
-        })?;
+        let data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
         w.add_file(path, &data)
             .map_err(|e| format!("ramdisk: {path}: {e:?}"))?;
     }
@@ -229,7 +254,7 @@ fn ramdisk(
 /// Runs clippy on the kernel (with the `ktest` feature, so the tests are checked too); any
 /// finding is an error.
 pub fn clippy(root: &Path) -> Result<(), String> {
-    let (mut cmd, _) = kernel_cargo(root, "clippy", true, Ramdisk::Normal)?;
+    let (mut cmd, _, _) = kernel_cargo(root, "clippy", true, Ramdisk::Normal)?;
     let status = cmd
         .args(["--", "-D", "warnings"])
         .status()
@@ -286,13 +311,13 @@ fn compile_with(
     accounts: crate::accounts::Source,
     doom: Option<&crate::doom::Doom>,
 ) -> Result<Image, String> {
-    let (mut cargo, programs) = kernel_cargo(root, "build", ktest, which)?;
+    let (mut cargo, programs, sys_programs) = kernel_cargo(root, "build", ktest, which)?;
     run(&mut cargo)?;
     let doom_files = match doom {
-        Some(doom) => crate::doom::ramdisk_files(root, doom)?,
+        Some(doom) => crate::doom::image_files(root, doom)?,
         None => Vec::new(),
     };
-    let programs: Vec<(&str, PathBuf)> = programs
+    let sys_programs: Vec<(&str, PathBuf)> = sys_programs
         .into_iter()
         .chain(
             doom_files
@@ -334,24 +359,27 @@ fn compile_with(
     Ok(Image {
         kernel,
         initrd: ramdisk(root, &programs, which, &made)?,
-        sysimg: sysimage(which),
+        sysimg: sysimage(&sys_programs, &made_sys_files())?,
     })
 }
 
 /// The files xtask makes for a ramdisk: the accounts files of `accounts`
-/// ([`crate::accounts::ramdisk_files`]) and Fude's completion files for the tools
-/// ([`crate::completions::files`], plan 7e Task 5), which every ramdisk holds as it holds the
-/// tools.
+/// ([`crate::accounts::ramdisk_files`]).
 fn made_files(
     root: &Path,
     accounts: crate::accounts::Source,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut made: Vec<(String, Vec<u8>)> = crate::accounts::ramdisk_files(root, accounts)?
+    Ok(crate::accounts::ramdisk_files(root, accounts)?
         .into_iter()
         .map(|(path, data)| (path.to_string(), data))
-        .collect();
-    made.extend(crate::completions::files());
-    Ok(made)
+        .collect())
+}
+
+/// The files xtask makes for a system image: Fude's completion files for the tools
+/// ([`crate::completions::files`], plan 7e Task 5), which every image holds as it holds the
+/// tools (`/sys/share/fude/completions/`, phase 7.7 Task 4).
+fn made_sys_files() -> Vec<(String, Vec<u8>)> {
+    crate::completions::files()
 }
 
 /// Removes the file at `path` if there is one.
@@ -494,49 +522,82 @@ mod tests {
         );
     }
 
+    /// A scratch folder for the tests of the image's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/xtask-tests/image");
+        let dir = dir.join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// Invariant T6 (final review F-M1): a WAD that cannot be read is named by the file that
-    /// names it, never by its host path; any other file by its path.
+    /// names it, never by its host path; any other file by its path. The WAD is in the system
+    /// image since phase 7.7 Task 4.
     #[test]
     fn an_unreadable_wad_is_never_named_by_its_path() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let secret = root.join("target/xtask-tests/image/secret-place");
+        let secret =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/xtask-tests/image/secret-place");
         let _ = fs::remove_dir_all(&secret);
         let wad = secret.join("doom1.wad");
-        let e = ramdisk(&root, &[("share/doom/doom1.wad", wad)], Ramdisk::Doom, &[]).unwrap_err();
+        let e = sysimage(&[("share/doom/doom1.wad", wad)], &[]).unwrap_err();
         assert!(!e.contains("secret-place"), "{e}");
         assert!(e.contains("conf/doom.local"), "{e}");
         let elf = secret.join("doom");
-        let e = ramdisk(&root, &[("bin/doom", elf)], Ramdisk::Doom, &[]).unwrap_err();
+        let e = sysimage(&[("bin/doom", elf)], &[]).unwrap_err();
         assert!(e.contains("secret-place/doom"), "{e}");
     }
 
-    /// Plan 7e Task 5: Fude's completion files for the tools, one a tool, under
-    /// `share/fude/completions/` (`/boot/share/fude/completions/`).
+    /// Plan 7e Task 5, moved with the tools (phase 7.7 Task 4): Fude's completion files for
+    /// the tools, one a tool, under `share/fude/completions/` of the system image
+    /// (`/sys/share/fude/completions/`), and none in the ramdisk.
     #[test]
-    fn the_ramdisk_holds_the_completion_files() {
+    fn the_image_holds_the_completion_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
-        let bytes = ramdisk(&root, &[], Ramdisk::Login, &made).unwrap();
-        let archive = sumi_initrd::Archive::new(&bytes);
-        let paths: Vec<String> = archive
-            .entries()
-            .map(|e| e.unwrap().path().to_string())
-            .collect();
+        let bytes = sysimage(&[], &made_sys_files()).unwrap();
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
         for path in ["share", "share/fude", "share/fude/completions"] {
-            assert!(paths.iter().any(|p| p == path), "{path}: {paths:?}");
+            assert!(paths.contains(&path), "{path}: {paths:?}");
         }
+        let file = |path: &str| {
+            let e = image
+                .find(path)
+                .unwrap_or_else(|| panic!("{path}: {paths:?}"));
+            &bytes[e.offset as usize..][..e.len as usize]
+        };
         for tool in crate::completions::tools() {
-            let file = archive
-                .find(&format!("share/fude/completions/{tool}"))
-                .unwrap_or_else(|| panic!("{tool}: {paths:?}"));
-            assert!(file.ends_with(b"--help  show this help\n"), "{tool}");
+            let text = file(&format!("share/fude/completions/{tool}"));
+            assert!(text.ends_with(b"--help  show this help\n"), "{tool}");
         }
-        let ls = archive.find("share/fude/completions/ls").unwrap();
+        let ls = file("share/fude/completions/ls");
         assert!(
             ls.starts_with(b"-a --all  "),
             "{}",
             String::from_utf8_lossy(ls)
         );
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        assert!(made.iter().all(|(path, _)| !path.starts_with("share/")));
+    }
+
+    /// Phase 7.7 Task 4: the files of a build's programs go into its image at their own paths,
+    /// the programs in `bin/` executable; a program in `bin/` that is no static-pie is refused
+    /// and named.
+    #[test]
+    fn the_image_holds_its_programs_and_files() {
+        let dir = scratch("files");
+        fs::write(dir.join("wad"), b"IWAD").unwrap();
+        let bytes = sysimage(&[("share/doom/doom1.wad", dir.join("wad"))], &[]).unwrap();
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let wad = image.find("share/doom/doom1.wad").unwrap();
+        assert_eq!(&bytes[wad.offset as usize..][..wad.len as usize], b"IWAD");
+        assert!(image.find("share/doom").is_some() && image.find("bin").is_some());
+
+        fs::write(dir.join("junk"), b"not an elf").unwrap();
+        let e = sysimage(&[("bin/junk", dir.join("junk"))], &[]).unwrap_err();
+        assert!(e.contains("bin/junk"), "{e}");
     }
 
     #[test]
@@ -569,41 +630,30 @@ mod tests {
         assert_eq!(SYSIMG, "boot/sumi.sysimg");
     }
 
-    /// Every ramdisk kind gets a system image (the ktest image and the Doom boot's too): one
-    /// that parses, is whole pages, and holds the directory `bin` and the made file
+    /// Every build gets a system image (the ktest image and the Doom boot's too), whatever it
+    /// holds: one that parses, is whole pages, and holds the directory `bin` and the made file
     /// `etc/image`.
     #[test]
-    fn every_ramdisk_has_an_image() {
-        for which in [
-            Ramdisk::Normal,
-            Ramdisk::Services,
-            Ramdisk::Consoles,
-            Ramdisk::Login,
-            Ramdisk::Doom,
-        ] {
-            let bytes = sysimage(which);
-            let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap())
-                .unwrap_or_else(|e| panic!("{which:?}: {e:?}"));
-            assert_eq!(header.total_len, bytes.len() as u64, "{which:?}");
-            assert_eq!(bytes.len() % 4096, 0, "{which:?}");
-            let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize])
-                .unwrap_or_else(|e| panic!("{which:?}: {e:?}"));
-            let entries: Vec<(&str, sumi_sysimg::Kind)> =
-                image.entries().map(|e| (e.path, e.kind)).collect();
-            assert_eq!(
-                entries,
-                [
-                    ("bin", sumi_sysimg::Kind::Directory),
-                    ("etc", sumi_sysimg::Kind::Directory),
-                    ("etc/image", sumi_sysimg::Kind::File),
-                ],
-                "{which:?}"
-            );
-            let file = image.find("etc/image").unwrap();
-            let data = &bytes[file.offset as usize..][..file.len as usize];
-            assert_eq!(data, b"sumi system image 1\n", "{which:?}");
-            assert_eq!(file.mode, 0o644, "{which:?}");
-        }
+    fn every_build_has_an_image() {
+        let bytes = sysimage(&[], &[]).unwrap();
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        assert_eq!(header.total_len, bytes.len() as u64);
+        assert_eq!(bytes.len() % 4096, 0);
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let entries: Vec<(&str, sumi_sysimg::Kind)> =
+            image.entries().map(|e| (e.path, e.kind)).collect();
+        assert_eq!(
+            entries,
+            [
+                ("bin", sumi_sysimg::Kind::Directory),
+                ("etc", sumi_sysimg::Kind::Directory),
+                ("etc/image", sumi_sysimg::Kind::File),
+            ],
+        );
+        let file = image.find("etc/image").unwrap();
+        let data = &bytes[file.offset as usize..][..file.len as usize];
+        assert_eq!(data, b"sumi system image 1\n");
+        assert_eq!(file.mode, 0o644);
     }
 
     #[test]

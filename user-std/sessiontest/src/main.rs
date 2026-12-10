@@ -12,7 +12,7 @@
 //! - `logcheck`: answers `logcheck`, on which `checker` reads `/svc/log`.
 //! - `changeown`: on `/svc/accounts`, `ME` names this user (the kernel's stamp) and
 //!   `CHANGE_OWN` with a wrong old password is refused: `change_own denied` (ruling K13).
-//! - `fake`: runs `/boot/bin/fakelogin` in front (its streams are this program's), then
+//! - `fake`: runs `/bin/fakelogin` in front (its streams are this program's), then
 //!   answers `fake ended (<status>)`.
 //! - `crash`: faults (Review Focus 2: the login prompt comes back).
 //! - `crash raw`: sets raw mode on its job (`SET_MODES` on `tty:job`), answers `raw set`, then
@@ -31,7 +31,7 @@
 //!   `devices.restart <driver>`, restarts it on the grant, and sends a second `RESTART` on the
 //!   same grant: answers `second restart refused`.
 //! - `exit`: exits with 0 (so does the end of the input).
-//! - anything else, `<program> <args…>`: runs `/boot/bin/<program>` (found through `PATH`) in
+//! - anything else, `<program> <args…>`: runs `/bin/<program>` (found through `PATH`) in
 //!   the session's job and answers each line it prints (stdout and stderr) as
 //!   `<program>  <line>` (`stdfs  all passed`), then `<program> ended (<status>)`.
 //!
@@ -62,19 +62,19 @@
 //!   the session's other jobs) must answer `NOT_FOUND`, of its own `OK`. Answers `subsession:
 //!   second BUSY, 99 other jobs NOT_FOUND, own OK`. It puts nothing in front, so the keys
 //!   stay its line's.
-//! - `held-fude`: holds a sub-session on its job, answers `holding`, and runs `/boot/bin/fude`
+//! - `held-fude`: holds a sub-session on its job, answers `holding`, and runs `/bin/fude`
 //!   on its own streams, its stderr through a pipe: that shell is refused a sub-session
 //!   (`BUSY`), must say so and read its lines without job control. When it ends: `fude said:
 //!   <line>` for each line of its stderr, then `fude exit <code>`.
 //! - `full-fude`: opens a sub-session and jobs in it until the console refuses one (`BUSY`:
 //!   all the jobs a sub-session may take are taken), puts the first in front, answers `full
-//!   after <n> jobs`, and runs `/boot/bin/fude` in that job (its streams and connection, its
+//!   after <n> jobs`, and runs `/bin/fude` in that job (its streams and connection, its
 //!   stderr through a pipe): that shell gets its sub-session but no job in it, must say so and
 //!   read its lines without job control. Then as `held-fude`.
 //! - `eof-fude`: opens a sub-session and a job in it, puts the job in front, answers `end the
 //!   input` and waits for the job's key input to end (Ctrl+D typed now, at the job's empty
 //!   cooked line, makes the console close it), answers `input ended`, and starts
-//!   `/boot/bin/fude` as `logind` starts a login shell, on that job: the sub-session as its
+//!   `/bin/fude` as `logind` starts a login shell, on that job: the sub-session as its
 //!   session (`tty`), the job as the one it is in front as (`tty:job`, `SUMI_TTY_JOB`), the
 //!   job's streams. That shell's editor finds its key input ended before its first read: it
 //!   must take that as the end of its input and exit (`eof-fude: exit 0`), as on Ctrl+D. A shell
@@ -217,7 +217,7 @@ fn change_own(user: &str) -> Result<String, String> {
     checked
 }
 
-/// Runs `/boot/bin/<words[0]>` with the rest as arguments, answering each line it prints.
+/// Runs `/bin/<words[0]>` with the rest as arguments, answering each line it prints.
 fn run(out: &mut Out, words: &[&str]) {
     let program = words[0];
     let (reader, writer) = match std::io::pipe() {
@@ -253,7 +253,7 @@ fn run(out: &mut Out, words: &[&str]) {
 
 /// `fake` (Review Focus 3): `fakelogin` in front, on this program's own streams.
 fn fake(out: &mut Out) {
-    match Command::new("/boot/bin/fakelogin").status() {
+    match Command::new("/bin/fakelogin").status() {
         Ok(status) => out.answer(&format!("fake ended ({status})")),
         Err(e) => out.answer(&format!("FAILED: fakelogin: {e}")),
     }
@@ -752,7 +752,7 @@ fn fude_said(out: &mut Out, command: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
-const FUDE: &str = "/boot/bin/fude";
+const FUDE: &str = "/bin/fude";
 
 /// `held-fude` (see the module docs).
 fn held_fude(out: &mut Out) -> Result<(), String> {

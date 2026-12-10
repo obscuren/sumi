@@ -230,26 +230,46 @@ fn log_lines() {
     );
 }
 
-/// `sudo`'s program: a bare name is `/boot/bin`'s; a path must be below `/boot` with no `..`
-/// (task 5 review M4: `privd`'s view holds its admin paths too, which it must never open as a
-/// program for someone).
+/// `sudo`'s program (phase 7.7 Task 4): a bare name is `/bin`'s (the system image's programs);
+/// a path must be below `/bin/`, `/sys/` or `/boot/` with no `..`, `.` or empty part (task 5
+/// review M4: `privd`'s view holds its admin paths too, which it must never open as a program
+/// for someone).
 #[test]
-fn programs_from_boot() {
-    assert_eq!(program_path("devctl").as_deref(), Some("/boot/bin/devctl"));
-    assert_eq!(
-        program_path("/boot/bin/hello").as_deref(),
-        Some("/boot/bin/hello")
-    );
+fn program_path_takes_bin_sys_and_boot() {
+    assert_eq!(program_path("ls").as_deref(), Some("/bin/ls"));
+    assert_eq!(program_path("devctl").as_deref(), Some("/bin/devctl"));
+    for kept in [
+        "/bin/ls",
+        "/sys/bin/ls",
+        "/sys/lib/libc.so",
+        "/boot/bin/devctl",
+        "/boot/bin/hello",
+    ] {
+        assert_eq!(program_path(kept).as_deref(), Some(kept), "{kept}");
+    }
     for bad in [
         "/admin/accounts/admin",
         "/admin/devices",
+        "/admin/x",
         "/boot/../admin/devices",
         "/boot/bin/../../admin/sessions",
+        "/bin/../x",
+        "/bin/../admin/devices",
+        "/sys/../admin/devices",
+        "/sys/./bin/ls",
+        "/bin//ls",
+        "/bin/",
+        "/sys/bin/",
         "/tmp/x",
         "/boot",
+        "/bin",
+        "/sys",
+        "/binx/ls",
+        "/system/x",
         "",
         "bin/hello",
         "..",
+        ".",
     ] {
         assert_eq!(program_path(bad), None, "{bad}");
     }
@@ -391,7 +411,7 @@ fn password_grant_is_one_set_password() {
             gid: 2000,
             full_name: "",
             home: "/home/backdoor",
-            shell: "/boot/bin/sh",
+            shell: "/bin/sh",
         },
     }
     .encode(&mut buf)
@@ -427,17 +447,24 @@ fn marks_passed_to_the_child() {
     }
 }
 
+/// Phase 7.7 Task 4: the one shell is `/bin/fude`, the image's (Fude left `/boot/bin`).
+#[test]
+fn shell_is_bin_fude() {
+    assert_eq!(SHELLS, ["/bin/fude"]);
+}
+
 /// Phase 7.5b Task 6 (invariant A5): only a shell is given a `job` of its own to start its
 /// programs in (a duplicate of the caller's job, which has no `APP`); any other program runs
 /// with none, as before.
 #[test]
 fn only_shells_get_job() {
-    assert_eq!(SHELLS, ["/boot/bin/fude"]);
-    assert!(gives_job("/boot/bin/fude"));
+    assert!(gives_job("/bin/fude"));
     for other in [
-        "/boot/bin/devctl",
-        "/boot/bin/fude2",
-        "/boot/bin/fudex",
+        "/bin/devctl",
+        "/bin/fude2",
+        "/bin/fudex",
+        "/boot/bin/fude",
+        "/bin/fude/x",
         "/boot/fude",
         "fude",
         "",
