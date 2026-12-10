@@ -1,5 +1,5 @@
 //! `privd`, the privilege service (consoles spec §16.5; plan 7d Task 5). It holds the identity
-//! authority (invariant A3: only it and `logind`) and a view of `/boot`, `/svc/accounts`,
+//! authority (invariant A3: only it and `logind`) and a view of `/boot`, `/sys`, `/bin`, `/svc/accounts`,
 //! `/admin/devices`, `/admin/accounts`, `/admin/sessions` and `/admin/display/prompt`; it
 //! serves `/svc/privilege` ([`sumi_proto::privilege`]).
 //!

@@ -23,7 +23,7 @@
 //!   `stopped at <n>` or `running` (the `hold` an `orphan` left must be gone once its line
 //!   ended; `<n>`, its last count, shows it had run: no number if it never did).
 //! - `spin`: waits to be killed (no file); `spin <file>` answers `spinning` first.
-//! - `kill-fude <file> <tick>` (Task 7, Fude inside Fude): starts `/boot/bin/fude` with its
+//! - `kill-fude <file> <tick>` (Task 7, Fude inside Fude): starts `/bin/fude` with its
 //!   own streams (a shell on this program's line, which opens a sub-session there), answers
 //!   `started`, waits until the counter in `<tick>` reached 1 (a `ttytest hold <tick>` typed
 //!   into a shell inside that shell is running), kills the shell it started (that process
@@ -44,7 +44,7 @@ use std::os::sumi::terminal::{self, Modes};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-const SELF: &str = "/boot/bin/ttytest";
+const SELF: &str = "/bin/ttytest";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -210,7 +210,7 @@ fn kill_fude(file: &str, tick: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(tick);
     // A shell needs the job its line runs in, to make its pipelines' jobs there: `std` gives
     // a child its streams and a namespace, not `job`.
-    let mut command = Command::new("/boot/bin/fude");
+    let mut command = Command::new("/bin/fude");
     if let Some(job) = std::os::sumi::startup::take("job") {
         command.handle("job", job);
     }

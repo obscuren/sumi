@@ -16,7 +16,7 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// The system's completion files: the tools' own, which xtask writes from their argument
 /// parsers into the image (plan 7e Task 5).
-pub const SYSTEM_COMPLETIONS: &str = "/boot/share/fude/completions";
+pub const SYSTEM_COMPLETIONS: &str = "/sys/share/fude/completions";
 
 /// Where completion files are read from, in order: the user's folder (`$FUDE_COMPLETIONS`,
 /// else `$XDG_CONFIG_HOME/fude/completions`, else `~/.config/fude/completions`), then the

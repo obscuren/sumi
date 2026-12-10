@@ -1487,7 +1487,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "checker",
-        text: "PATH=/boot/bin",
+        text: "PATH=/bin",
+    },
+    // Phase 7.7 Task 4: the test user's shell is the image's `/bin/sessiontest`.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "SHELL=/bin/sessiontest",
     },
     qemu::Step::Seen {
         tag: "checker",
@@ -2462,7 +2467,7 @@ const FUDE_PIPES: &[qemu::Step] = &[
     // `cat`'s next write fails and it ends quietly with 141 (Task 5 M3), and the pipeline ends
     // at once with the last stage's status (appended once every stage has ended).
     qemu::Step::Type(
-        "cat /boot/bin/fude | head -c 10 | wc -c > /tmp/hc.out; echo \"st $? ${PIPESTATUS[0]}\" >> /tmp/hc.out\n",
+        "cat /bin/fude | head -c 10 | wc -c > /tmp/hc.out; echo \"st $? ${PIPESTATUS[0]}\" >> /tmp/hc.out\n",
     ),
     qemu::Step::Within(10),
     qemu::Step::Expect {
@@ -2474,10 +2479,10 @@ const FUDE_PIPES: &[qemu::Step] = &[
         tag: "checker",
         text: "hc.out: st 0 141",
     },
-    // Spec §21's full pipeline, where programs live (plan 7d: `/boot/bin`): the count is the
-    // login ramdisk's programs whose names have a `d` ([`PIPELINE_COUNT`], filled in by
-    // [`fude_boot_script`]; ruling L16).
-    qemu::Step::Type("ls /boot/bin | grep d | wc -l > /tmp/count.out\n"),
+    // Spec §21's full pipeline, where programs live (plan 7d: `/boot/bin`; phase 7.7: the
+    // system image's `/bin`): the count is the login image's programs whose names have an `e`
+    // ([`PIPELINE_COUNT`], filled in by [`fude_boot_script`]; ruling L16).
+    qemu::Step::Type("ls /bin | grep e | wc -l > /tmp/count.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: PIPELINE_COUNT,
@@ -2891,6 +2896,20 @@ const FUDE_TERM: &[qemu::Step] = &[
         tag: "",
         text: KILLED,
     },
+    // Phase 7.7 Task 4 (pre-flight A18: here, not in the slower `fude` boot): a session's
+    // `PATH` is `/bin`, and Fude is no longer in the ramdisk.
+    qemu::Step::Type("echo $PATH > /tmp/path.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "path.out: /bin",
+    },
+    qemu::Step::Type("ls /boot/bin/fude; echo $? > /tmp/nb.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "nb.out: ",
+        min: 1,
+        warn: None,
+    },
     qemu::Step::Type("ttytest streams /tmp/s1.out\n"),
     qemu::Step::ExpectAtLeast {
         tag: "checker",
@@ -3140,7 +3159,7 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     // shown, and the line is still there (four, where a command line `head` refuses would
     // show its usage error's three: Sumi's `head` takes `-n 4`, not `-4`); the trace's line comes
     // once the shell's own job is in front again.
-    qemu::Step::Type("ls /boot/bin | head -n 4"),
+    qemu::Step::Type("ls /bin | head -n 4"),
     qemu::Step::Expect {
         tag: "checker",
         text: "editor.out: highlight head blue",
@@ -3479,14 +3498,16 @@ fn fude_boot_script<'a>(lines: &[qemu::Step<'a>], count: &'a str) -> Vec<qemu::S
         .collect()
 }
 
-/// What `ls /boot/bin | grep d | wc -l` writes in the login image, as `checker` logs it:
-/// `count.out: <n>`, `n` the programs the login ramdisk holds in `bin/` whose names have a `d`
-/// (ruling L16: computed here, not written into a config). At least 10 of them, so the line,
-/// matched as a substring, cannot be met by a wrong count with more digits short of 100.
+/// What `ls /bin | grep e | wc -l` writes in the login image, as `checker` logs it:
+/// `count.out: <n>`, `n` the programs the login image holds in `bin/` whose names have an `e`
+/// (ruling L16: computed here, not written into a config; phase 7.7 Task 4: the image's
+/// programs, `/bin`, where the `d` of the ramdisk's services gave eight). At least 10 of
+/// them, so the line, matched as a substring, cannot be met by a wrong count with more digits
+/// short of 100.
 fn pipeline_count() -> String {
     let n = user::bin_names(image::Ramdisk::Login)
         .iter()
-        .filter(|name| name.contains('d'))
+        .filter(|name| name.contains('e'))
         .count();
     format!("count.out: {n}")
 }
@@ -3617,7 +3638,7 @@ struct DoomLines {
 }
 
 impl DoomLines {
-    /// For the WAD at `iwad` on Sumi (`/boot/share/doom/doom1.wad`) and the dump `dump`.
+    /// For the WAD at `iwad` on Sumi (`/sys/share/doom/doom1.wad`) and the dump `dump`.
     fn new(iwad: &str, dump: &Path) -> DoomLines {
         DoomLines {
             quit: format!(
@@ -3843,7 +3864,7 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
     let dump = |n: usize| qemu::Step::Monitor(&dumps[n]);
     let mut script: Vec<qemu::Step> = FUDE_LOGIN.to_vec();
     script.extend([
-        qemu::Step::Type("ls /boot/bin | sort | head -n 5; echo ok > /tmp/e1.out\n"),
+        qemu::Step::Type("ls /bin | sort | head -n 5; echo ok > /tmp/e1.out\n"),
         qemu::Step::Expect {
             tag: "checker",
             text: "e1.out: ok",
@@ -3922,7 +3943,7 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
         },
         dump(6),
         qemu::Step::Monitor("sendkey ctrl-u"),
-        qemu::Step::Type("ls /boot/bin | head -n 3"),
+        qemu::Step::Type("ls /bin | head -n 3"),
         qemu::Step::Expect {
             tag: "checker",
             text: "editor.out: highlight head blue",
@@ -3934,7 +3955,7 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
         },
         dump(7),
         qemu::Step::Monitor("sendkey ctrl-u"),
-        qemu::Step::Type("ls /boot/bin/s"),
+        qemu::Step::Type("ls /bin/s"),
         qemu::Step::Monitor("sendkey tab"),
         dump(8),
         qemu::Step::Monitor("sendkey esc"),
@@ -4767,12 +4788,12 @@ mod tests {
     #[test]
     fn doom_boot_quits_takes_back_and_crashes() {
         let lines = DoomLines::new(
-            "/boot/share/doom/doom1.wad",
+            "/sys/share/doom/doom1.wad",
             Path::new("/b/doom/doom-title.ppm"),
         );
         for line in [&lines.quit, &lines.back, &lines.crash] {
             assert!(
-                line.contains("doom -iwad /boot/share/doom/doom1.wad"),
+                line.contains("doom -iwad /sys/share/doom/doom1.wad"),
                 "{line}"
             );
             assert!(
@@ -5118,15 +5139,15 @@ mod tests {
     }
 
     /// Plan 7e Task 5: the fude boots' pipeline count is filled in, once, with the number of
-    /// the login ramdisk's programs whose names have a `d` (two digits or more, ruling L16).
+    /// the login image's programs whose names have an `e` (two digits or more, ruling L16).
     #[test]
-    fn the_fude_boot_counts_the_programs_with_a_d() {
+    fn the_fude_boot_counts_the_programs_with_an_e() {
         let count = pipeline_count();
         let n: usize = count.strip_prefix("count.out: ").unwrap().parse().unwrap();
         assert!((10..100).contains(&n), "{count}");
         let expected = user::bin_names(image::Ramdisk::Login)
             .into_iter()
-            .filter(|name| name.contains('d'))
+            .filter(|name| name.contains('e'))
             .count();
         assert_eq!(n, expected);
         let scripts: Vec<Vec<qemu::Step>> = FUDE_BOOTS

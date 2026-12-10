@@ -1,6 +1,6 @@
 //! The tools' completion files in brush's own completion (plan 7e Task 5, ruling T5-I1).
 //!
-//! A completion file (`/boot/share/fude/completions/<command>`, which xtask writes from each
+//! A completion file (`/sys/share/fude/completions/<command>`, which xtask writes from each
 //! tool's argument parser, or the user's own in `~/.config/fude/completions`, which wins) lists
 //! a command's flags, one line each: `-n --lines  description`. On the Mac Fude's editor reads
 //! them with their descriptions ([`crate::editor::complete`]); on Sumi the editor is brush's own,
@@ -173,7 +173,7 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for FlagsCommand {
         if !word.starts_with('-') {
             return Ok(ExecutionResult::new(1));
         }
-        // `/boot/bin/ls -` completes as `ls -`.
+        // `/bin/ls -` completes as `ls -`.
         let command = Path::new(command)
             .file_name()
             .and_then(|n| n.to_str())

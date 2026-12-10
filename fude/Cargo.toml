@@ -1,7 +1,7 @@
 # Fude (筆), Sumi's shell: the Sumi layer on top of brush (third_party/brush).
 # Its own workspace, so the kernel workspace is unaffected. One source tree for the Mac and
 # Sumi (plan 7e): every Sumi part is behind `cfg(target_os = "sumi")`. xtask builds it for
-# `x86_64-unknown-sumi` with the `std` toolchain into `target/fude-sumi` (`/boot/bin/fude`).
+# `x86_64-unknown-sumi` with the `std` toolchain into `target/fude-sumi` (`/sys/bin/fude`, seen as `/bin/fude`).
 # See docs/superpowers/plans/fude-host-notes.md.
 [workspace]
 

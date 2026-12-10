@@ -95,8 +95,8 @@ codec!(Request<'a>);
 /// Runs `path` as root in the caller's job (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunAsRoot<'a> {
-    /// The program: a path in `privd`'s view (which holds only `/boot`), or a bare name,
-    /// which is `/boot/bin`'s: 1 to [`PATH_MAX`] bytes, no control characters.
+    /// The program: a path in `privd`'s view (which holds `/bin`, `/sys` and `/boot`), or a
+    /// bare name, which is `/bin`'s: 1 to [`PATH_MAX`] bytes, no control characters.
     pub path: &'a str,
     /// The start-up message, at most [`STARTUP_MAX`] bytes (decoded by `privd`).
     pub startup: &'a [u8],

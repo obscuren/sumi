@@ -184,8 +184,9 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks every program of a ramdisk (`programs`: `(ramdisk path, built file)`, as
-/// `image::ramdisk` takes them) that lies in `bin/` ([`check_layout`]): each is a static-pie.
+/// Checks every program of a ramdisk or of a system image (`programs`: `(path in it, built
+/// file)`, as `image::ramdisk` and `image::sysimage` take them, each calling this for its own
+/// list: phase 7.7 Task 4) that lies in `bin/` ([`check_layout`]): each is a static-pie.
 /// Plan 7.5b Task 4 (invariant M9, `every_image_program_is_pie`), the last of the three
 /// toolchains' own checks: `exit_zero`, the one fixed-address test program, is embedded in
 /// the ktest kernel and in no ramdisk, so no image holds an `ET_EXEC` file. A file that cannot
@@ -397,7 +398,7 @@ mod tests {
             .collect()
     }
 
-    /// Pre-flight A5, plan 7.5b Task 4: every program a ramdisk holds in `bin/` is a
+    /// Pre-flight A5, plan 7.5b Task 4: every program a ramdisk or a system image holds in `bin/` is a
     /// static-pie; a fixed-address one (`ET_EXEC`) fails the check and is named.
     #[test]
     fn every_image_program_is_pie_finds_an_exec() {

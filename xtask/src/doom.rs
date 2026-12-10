@@ -35,10 +35,10 @@ pub const CONF_VAR: &str = "SUMI_DOOM_CONF";
 pub const SKIPPED: &str = "xtask: doom skipped (no conf/doom.local or no fetched source)";
 /// Doom's Rust library: the platform functions over `sumi-posix` (ruling 75-L4).
 pub const PACKAGE: &str = "doom-sumi";
-/// The WAD's folder in the ramdisk (`/boot/share/doom` on Sumi).
+/// The WAD's folder in the system image (`/sys/share/doom` on Sumi).
 const WAD_DIR: &str = "share/doom";
 
-/// Whether the ramdisk file `path` is the owner's WAD (it lies in [`WAD_DIR`]), whose host
+/// Whether the image file `path` is the owner's WAD (it lies in [`WAD_DIR`]), whose host
 /// path is never printed (invariant T6): an error about it names [`CONF`] instead.
 pub fn is_wad(path: &str) -> bool {
     path.strip_prefix(WAD_DIR)
@@ -155,14 +155,14 @@ pub struct Doom {
 }
 
 impl Doom {
-    /// The WAD's path in the ramdisk.
-    pub fn ramdisk_wad(&self) -> String {
+    /// The WAD's path in the system image.
+    pub fn image_wad(&self) -> String {
         format!("{WAD_DIR}/{}", self.wad_name)
     }
 
     /// The WAD's path on Sumi, for `doom -iwad`.
     pub fn iwad_arg(&self) -> String {
-        format!("/boot/{}", self.ramdisk_wad())
+        format!("/sys/{}", self.image_wad())
     }
 }
 
@@ -338,13 +338,13 @@ pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
     crate::c::build_c(root, &sysroot, "doom", &sources, &rust_lib, C_FLAGS)
 }
 
-/// The files Doom adds to a ramdisk: `(ramdisk path, host file)` for `bin/doom` (built here)
-/// and the WAD.
-pub fn ramdisk_files(root: &Path, doom: &Doom) -> Result<Vec<(String, PathBuf)>, String> {
+/// The files Doom adds to a system image: `(image path, host file)` for `bin/doom` (built
+/// here) and the WAD.
+pub fn image_files(root: &Path, doom: &Doom) -> Result<Vec<(String, PathBuf)>, String> {
     let elf = build(root, doom)?;
     Ok(vec![
         ("bin/doom".to_string(), elf),
-        (doom.ramdisk_wad(), doom.wad.clone()),
+        (doom.image_wad(), doom.wad.clone()),
     ])
 }
 
@@ -440,11 +440,11 @@ mod tests {
         let doom = configured(&root, None).unwrap().expect("configured");
         assert_eq!(doom.wad, wad);
         assert_eq!(doom.wad_name, "doom1.wad");
-        assert_eq!(doom.ramdisk_wad(), "share/doom/doom1.wad");
-        // The WAD's ramdisk path marks it as the owner's (never printed: invariant T6).
-        assert!(is_wad(&doom.ramdisk_wad()));
+        assert_eq!(doom.image_wad(), "share/doom/doom1.wad");
+        // The WAD's image path marks it as the owner's (never printed: invariant T6).
+        assert!(is_wad(&doom.image_wad()));
         assert!(!is_wad("bin/doom") && !is_wad("share/doomed"));
-        assert_eq!(doom.iwad_arg(), "/boot/share/doom/doom1.wad");
+        assert_eq!(doom.iwad_arg(), "/sys/share/doom/doom1.wad");
         // `SUMI_DOOM_CONF=none`: not configured, the owner's file untouched.
         assert_eq!(configured(&root, Some("none")).unwrap(), None);
         // Another file named by the variable.

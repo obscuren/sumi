@@ -34,7 +34,7 @@ async fn tab_offers_a_commands_flags_from_its_completion_file() {
         ["--all", "--help", "-a", "-l"]
     );
     assert_eq!(candidates(&mut s, "ls --a").await, ["--all"]);
-    assert_eq!(candidates(&mut s, "/boot/bin/ls -l").await, ["-l"]);
+    assert_eq!(candidates(&mut s, "/bin/ls -l").await, ["-l"]);
     // Read on the first Tab: a changed file is not read again.
     std::fs::write(files.path().join("ls"), "-z  changed\n").unwrap();
     assert_eq!(

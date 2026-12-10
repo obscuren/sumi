@@ -181,7 +181,7 @@ async fn user_completion_files_win_over_the_systems() {
     );
     assert_eq!(
         fude::config::SYSTEM_COMPLETIONS,
-        "/boot/share/fude/completions"
+        "/sys/share/fude/completions"
     );
 }
 

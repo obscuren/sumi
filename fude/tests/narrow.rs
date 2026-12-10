@@ -184,7 +184,7 @@ async fn only_refuses_what_is_not_a_program() {
         );
     }
     let (_, _, err) = t.run("only project -- cd /").await;
-    assert!(err.contains("(give its path, e.g. /boot/bin/cd)"), "{err}");
+    assert!(err.contains("(give its path, e.g. /bin/cd)"), "{err}");
     assert!(t.launches().is_empty());
     assert!(t.fake.env.lock().unwrap().is_empty());
     // A path is never a function or builtin: the way around a function named like a program.

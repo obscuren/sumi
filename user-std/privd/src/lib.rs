@@ -304,17 +304,24 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
     format!("{} {} for {user}: {what}", wanted.action(), wanted.target())
 }
 
-/// The program `RUN_AS_ROOT` names, in `privd`'s view: a bare name is `/boot/bin`'s; a path
-/// must be below `/boot/` with no `..` or empty part, else `None` (task 5 review M4: `privd`'s
-/// view also holds its admin paths, which it must never open as a program for someone).
+/// Where a program `RUN_AS_ROOT` names may lie, in `privd`'s view: the system image's programs
+/// (`/bin`, which is `/sys/bin`), the image (`/sys`) and the boot ramdisk's (`/boot`).
+const PROGRAM_ROOTS: [&str; 3] = ["/bin/", "/sys/", "/boot/"];
+
+/// The program `RUN_AS_ROOT` names, in `privd`'s view: a bare name is `/bin`'s (the system
+/// image's programs; phase 7.7 Task 4); a path must be below `/bin/`, `/sys/` or `/boot/` with
+/// no `..`, `.` or empty part, else `None` (task 5 review M4: `privd`'s view also holds its
+/// admin paths, which it must never open as a program for someone).
 pub fn program_path(path: &str) -> Option<String> {
     if path.is_empty() || path == ".." || path == "." {
         return None;
     }
     if !path.contains('/') {
-        return Some(format!("/boot/bin/{path}"));
+        return Some(format!("/bin/{path}"));
     }
-    let rest = path.strip_prefix("/boot/")?;
+    let rest = PROGRAM_ROOTS
+        .iter()
+        .find_map(|root| path.strip_prefix(root))?;
     rest.split('/')
         .all(|part| !part.is_empty() && part != "." && part != "..")
         .then(|| path.to_string())
@@ -322,7 +329,7 @@ pub fn program_path(path: &str) -> Option<String> {
 
 /// The shells `privd` starts as root (by path, as [`program_path`] makes it): only they are
 /// given a `job` to start their own programs in (phase 7.5b Task 6, invariant A5).
-pub const SHELLS: [&str; 1] = ["/boot/bin/fude"];
+pub const SHELLS: [&str; 1] = ["/bin/fude"];
 
 /// Whether a root `path` (from [`program_path`]) is a shell, given a `job` of its own: a
 /// duplicate of the requester's job, which has no `APP` (`sudo fude`'s programs then run in

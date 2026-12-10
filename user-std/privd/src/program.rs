@@ -961,7 +961,7 @@ impl Handler for Privd {
                         return Some(reply);
                     }
                 };
-                // A program outside `/boot`, or a start-up message that does not read, is
+                // A program outside `/bin`, `/sys` and `/boot`, or a start-up message that does not read, is
                 // refused before any box (task 5 review M3, M4), the handles given back.
                 if privd::program_path(r.path).is_none() || startup_parts(r.startup).is_none() {
                     let mut reply = Reply::status(&header, BAD_MESSAGE);

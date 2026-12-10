@@ -1,7 +1,7 @@
 //! Fude's completion files for Sumi's tools (plan 7e Task 5): written from the tools' own
 //! command-line specs, so a completion never offers a flag the tool refuses (Review Focus 5),
-//! and put into the ramdisk under `share/fude/completions/<tool>` (`/boot/share/fude/
-//! completions/`, where Fude looks after the user's own folder). No tool runs at build time:
+//! and put into the system image under `share/fude/completions/<tool>` (`/sys/share/fude/
+//! completions/`, where Fude looks after the user's own folder; the ramdisk's until phase 7.7). No tool runs at build time:
 //! the specs are `const`s in `user-std/tools/src/specs.rs`, included here (ruling L16).
 
 /// The tools' specs (`specs::ALL`).
@@ -9,10 +9,10 @@ mod specs {
     include!("../../user-std/tools/src/specs.rs");
 }
 
-/// Where the completion files go in the ramdisk.
+/// Where the completion files go in the system image.
 pub const FOLDER: &str = "share/fude/completions";
 
-/// The completion files: `(ramdisk path, contents)`, one a tool.
+/// The completion files: `(image path, contents)`, one a tool.
 pub fn files() -> Vec<(String, Vec<u8>)> {
     specs::ALL
         .iter()
@@ -25,7 +25,7 @@ pub fn files() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// The tools' names, as their specs give them (for the tests of the ramdisk's programs).
+/// The tools' names, as their specs give them (for the tests of the image's programs).
 #[cfg(test)]
 pub fn tools() -> Vec<&'static str> {
     specs::ALL.iter().map(|spec| spec.name).collect()
