@@ -217,6 +217,7 @@ dependencies = [
  "sumi-ns",
  "sumi-proto",
  "sumi-rt",
+ "sumi-sysimg",
 ]
 
 [[package]]
@@ -529,6 +530,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-sysimg"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-virtio"
 version = "0.1.0"
 
@@ -617,6 +622,7 @@ dependencies = [
  "sumi-accounts",
  "sumi-args",
  "sumi-initrd",
+ "sumi-sysimg",
 ]
 
 [[package]]

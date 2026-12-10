@@ -27,7 +27,7 @@ use sumi_abi::{
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
     SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK,
     SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ,
-    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_VMO_SLICE, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -42,7 +42,7 @@ use self::job::{
 use self::log::{log_panic_report, log_read, log_reader_create, log_write};
 use self::memory::{
     framebuffer_claim, quota_create, quota_used, vm_give_back, vmo_create, vmo_create_charged,
-    vmo_create_on_touch, vmo_map, vmo_read, vmo_unmap, vmo_write,
+    vmo_create_on_touch, vmo_map, vmo_read, vmo_slice, vmo_unmap, vmo_write,
 };
 use self::port::{
     port_create, port_queue, port_wait, timer_cancel, timer_create, timer_set, wait_async,
@@ -86,6 +86,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_VMO_MAP => vmo_map(args[0], args[1], args[2]),
         SYS_VMO_UNMAP => vmo_unmap(args[0]),
         SYS_VM_GIVE_BACK => vm_give_back(args[0], args[1]),
+        SYS_VMO_SLICE => vmo_slice(args[0], args[1], args[2]),
         SYS_SPAWN => spawn(args[0]),
         SYS_PROCESS_STATUS => process_status(args[0], args[1]),
         SYS_PROCESS_KILL => process_kill(args[0]),
@@ -368,6 +369,7 @@ mod tests {
             SYS_VMO_WRITE,
             SYS_VMO_READ,
             SYS_VMO_MAP,
+            SYS_VMO_SLICE,
             SYS_PROCESS_STATUS,
             SYS_PROCESS_KILL,
             SYS_JOB_CREATE,

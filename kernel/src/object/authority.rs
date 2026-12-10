@@ -168,7 +168,8 @@ mod tests {
     use crate::user::identity::Identity;
     use crate::user::process::{Process, spawn};
     use crate::user::{
-        INITRD_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF, init_bootstrap, initrd,
+        INITRD_RIGHTS, SYSIMAGE_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF,
+        init_bootstrap, initrd, sysimage,
     };
 
     const KILLED: ExitStatus = ExitStatus::Killed {
@@ -188,7 +189,7 @@ mod tests {
 
     /// The names in init's bootstrap.
     fn init_names() -> Vec<String> {
-        let (_, names) = init_bootstrap(initrd().0);
+        let (_, names) = init_bootstrap(initrd().0, sysimage());
         names
             .split(|&b| b == 0)
             .filter(|n| !n.is_empty())
@@ -287,12 +288,13 @@ mod tests {
                 "identity_authority",
                 "hardware_authority",
                 "initrd",
+                "sysimage",
                 "log_source",
                 "framebuffer"
             ],
             "init's bootstrap"
         );
-        let (handles, _) = init_bootstrap(initrd().0);
+        let (handles, _) = init_bootstrap(initrd().0, sysimage());
         assert!(
             !handles
                 .iter()
@@ -314,6 +316,12 @@ mod tests {
             matches!(object, Object::Memory(_)) && rights == INITRD_RIGHTS
         }));
         assert_eq!(INITRD_RIGHTS & sumi_abi::rights::WRITE, 0);
+        // The system image (invariant B3): the one handle with EXECUTE, never writable
+        // (`sysimage_handle_rights` checks it whole).
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::Memory(_)) && rights == SYSIMAGE_RIGHTS
+        }));
+        assert_eq!(SYSIMAGE_RIGHTS & sumi_abi::rights::WRITE, 0);
         // The log source (invariant B11): readers of the system log are made from it.
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::LogSource(_)) && rights == sumi_abi::LOG_SOURCE_RIGHTS
@@ -383,6 +391,7 @@ mod tests {
                 "identity_authority",
                 "hardware_authority",
                 "initrd",
+                "sysimage",
                 "log_source",
                 "framebuffer",
                 "debug_authority"

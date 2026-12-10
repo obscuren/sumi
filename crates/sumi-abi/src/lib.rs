@@ -824,10 +824,47 @@ pub const SYS_VMO_CREATE_ON_TOUCH: u64 = 71;
 /// inside one mapping of a fill-on-touch object (it is not mapped, reaches past the mapping's
 /// end, or is a mapping of any other memory object).
 pub const SYS_VM_GIVE_BACK: u64 = 72;
+/// `vmo_slice(h, offset, len)`: makes a **slice**, a new memory object that is the pages
+/// `offset..offset + len` of the memory object `h`, and returns its handle. A slice has no
+/// pages of its own: it shares its parent's frames (what is written to the parent is read
+/// through the slice), and keeps the parent alive, with everything the parent was charged,
+/// until the slice's own last handle is closed and its last mapping is gone. Its size is
+/// `len` and never changes.
+///
+/// A slice can never be written, mapped writable or pinned for DMA, whatever its handle's
+/// rights: [`SYS_VMO_WRITE`], [`SYS_VMO_MAP`] with [`MAP_WRITE`] and [`SYS_DMA_PIN`] are
+/// `Invalid` on it. Its handle gets `h`'s rights and [`VMO_SLICE_RIGHTS`] in common, so never
+/// [`rights::WRITE`], and [`rights::EXECUTE`] only if `h` has it. A slice of a slice is a
+/// slice of the first object (its parent is never a slice). For W^X (see [`SYS_VMO_MAP`]) a
+/// slice and its parent are one object: a slice cannot be mapped executable while the parent,
+/// or any slice of it, is mapped writable anywhere, being written or pinned, and the other
+/// way round.
+///
+/// `h` needs [`rights::DUPLICATE`] (a slice is a second handle to the same pages). Its record
+/// is charged to the caller's job.
+///
+/// Errors, in this order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if
+/// `offset` or `len` is not a multiple of 4096, `len` is 0, `offset + len` passes the
+/// object's size, or the object is fill-on-touch ([`SYS_VMO_CREATE_ON_TOUCH`]), physical
+/// ([`SYS_MMIO_CREATE`]) or the framebuffer's ([`SYS_FRAMEBUFFER_CLAIM`]); `NoMemory` if the
+/// caller's job (or handle table) has no room for the record.
+pub const SYS_VMO_SLICE: u64 = 73;
 
 /// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
 /// never [`rights::EXECUTE`].
 pub const VMO_ON_TOUCH_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE;
+
+/// The most a slice's handle holds ([`SYS_VMO_SLICE`]): the rights of the handle it was made
+/// from that are among these. Never [`rights::WRITE`].
+pub const VMO_SLICE_RIGHTS: u32 =
+    rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of the system image's handle, which the kernel gives `init` as `sysimage`
+/// (phase 7.7): read it, map it, map it executable, slice it and pass it on, never write it.
+/// The one handle the kernel makes with [`rights::EXECUTE`]: executable memory comes only
+/// from the image and its slices ([`SYS_VMO_SLICE`]), whose bytes no handle can change.
+pub const SYSIMAGE_RIGHTS: u32 =
+    rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
 
 /// Sizes and places in a program's address space that the kernel and the runtimes agree on.
 pub mod layout {
@@ -2992,6 +3029,21 @@ mod tests {
         assert_eq!(layout::STACK_DEFAULT, 8 * 1024 * 1024);
         assert_eq!(layout::STACK_MAX, 256 * 1024 * 1024);
         assert_eq!(layout::ON_TOUCH_MAX, 272 * 1024 * 1024);
+    }
+
+    /// Phase 7.7: the slice call's number, what a slice's handle can ever hold, and the
+    /// rights of the system image's handle (invariant M6: the one place `EXECUTE` comes
+    /// from, and never with `WRITE`).
+    #[test]
+    fn slice_numbers_are_stable() {
+        assert_eq!(SYS_VMO_SLICE, 73);
+        assert_eq!(
+            VMO_SLICE_RIGHTS,
+            rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(VMO_SLICE_RIGHTS & rights::WRITE, 0);
+        assert_eq!(SYSIMAGE_RIGHTS, VMO_SLICE_RIGHTS);
+        assert_eq!(SYSIMAGE_RIGHTS & rights::WRITE, 0);
     }
 
     /// Invariant M9: the zones of a program's address space never overlap, wherever the

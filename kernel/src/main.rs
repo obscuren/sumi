@@ -105,7 +105,7 @@ fn kmain_thread() {
             archive.bytes().len().div_ceil(1024)
         );
         // Init gets the debug log, the root job, the authorities and the ramdisk (spec §8.2).
-        let (handles, names) = user::init_bootstrap(initrd);
+        let (handles, names) = user::init_bootstrap(initrd, user::sysimage());
         let (_, init) = user::process::spawn(
             &Job::root(),
             init,

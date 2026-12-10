@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 
 use sumi_abi::{
     Error, FRAMEBUFFER_MEMORY_RIGHTS, FramebufferInfo, Handle, MAP_EXEC, MAP_WRITE, QUOTA_RIGHTS,
-    rights,
+    VMO_SLICE_RIGHTS, rights,
 };
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
@@ -75,6 +75,35 @@ pub(super) fn vmo_create_on_touch(size: u64) -> Result<u64, Error> {
     insert_vmo(&process, vmo, VMO_ON_TOUCH_RIGHTS)
 }
 
+/// `vmo_slice(h, offset, len)`: makes a slice of the memory object `h`, a new memory object
+/// that is its pages `offset..offset + len` ([`MemoryObject::slice`], invariant M12), and
+/// returns its handle. The slice shares those pages, keeps the object alive and is never
+/// written, mapped writable or pinned. Its handle holds the rights of `h` that are among
+/// [`VMO_SLICE_RIGHTS`]: never `WRITE`, `EXECUTE` only if `h` has it, never a right `h` has
+/// not. Its record is charged to the caller's job.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `DUPLICATE`: a
+/// slice is a second handle to the same pages); then the range and the object (`Invalid`:
+/// `offset` or `len` not a multiple of 4096, `len` 0, the range not inside the object, or a
+/// fill-on-touch, physical or framebuffer object); then room (`NoMemory`: the caller's job
+/// has none for the record, or the handle table is full).
+pub(super) fn vmo_slice(h: u64, offset: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // Not `memory_object`: the rights `h` holds decide the slice's.
+    let (object, have) = process.handles.lock().get(h, 0)?;
+    let Object::Memory(vmo) = object else {
+        return Err(Error::WrongType);
+    };
+    if have & rights::DUPLICATE == 0 {
+        return Err(Error::AccessDenied);
+    }
+    let slice = vmo.slice(&process.job, offset, len)?;
+    // With no lock held: another thread may have closed `h` meanwhile.
+    drop(vmo);
+    insert_vmo(&process, slice, have & VMO_SLICE_RIGHTS)
+}
+
 /// The quota `h` names, if `h` holds `required`.
 fn quota_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Quota>, Error> {
     lookup(table, h, required, |object| match object {
@@ -83,8 +112,8 @@ fn quota_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Quota>,
     })
 }
 
-/// Puts `vmo` into the caller's table with `rights` ([`VMO_RIGHTS`], or a fill-on-touch
-/// object's [`VMO_ON_TOUCH_RIGHTS`]); returns its handle. The table gets a clone, so a failed
+/// Puts `vmo` into the caller's table with `rights` ([`VMO_RIGHTS`], a fill-on-touch
+/// object's [`VMO_ON_TOUCH_RIGHTS`], or a slice's own); returns its handle. The table gets a clone, so a failed
 /// insert frees nothing under the lock; `vmo` is dropped (and the object with it, then) after
 /// the lock is released.
 fn insert_vmo(process: &Process, vmo: Arc<MemoryObject>, rights: u32) -> Result<u64, Error> {

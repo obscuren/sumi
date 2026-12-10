@@ -22,8 +22,8 @@ pub use sumi_abi::{
     PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
     ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
     SIG_SIGNALED, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY,
-    STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
-    TIMER_RIGHTS, TIMERS_PER_PROCESS, WAIT_FOREVER, rights,
+    STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS, SYSIMAGE_RIGHTS, SpawnArgs, SpawnIdentity, Stamp,
+    THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, VMO_SLICE_RIGHTS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_CLOCK_GET, SYS_CPU_CURRENT,
@@ -38,8 +38,8 @@ use sumi_abi::{
     SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
     SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED,
-    SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
-    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// The helper that turns a system call result into an [`Error`]: `Ok(value)` for a result of 0
@@ -770,6 +770,18 @@ pub fn vmo_unmap(addr: u64) -> Result<(), Error> {
 /// what it still needs out of the range: for a stack, see `sumi_rt::stack::give_back_below`.
 pub fn vm_give_back(addr: u64, len: u64) -> Result<(), Error> {
     check(syscall6(SYS_VM_GIVE_BACK, [addr, len, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// Makes a slice of the memory object `h`: a new memory object that is its pages
+/// `offset..offset + len` (both multiples of 4096, `len` not 0, inside the object). The slice
+/// shares the object's pages and keeps it alive; it can never be written, mapped writable or
+/// pinned. Returns its handle, with `h`'s rights among [`VMO_SLICE_RIGHTS`] (never `WRITE`;
+/// `EXECUTE` only if `h` has it). `h` needs `DUPLICATE` (`AccessDenied`). `Invalid` for any
+/// other range, and for a fill-on-touch or physical object or the framebuffer's; `NoMemory` if
+/// this process's job has no room for the slice's record. A slice of a slice is a slice of
+/// the first object.
+pub fn vmo_slice(h: Handle, offset: u64, len: u64) -> Result<Handle, Error> {
+    handle(syscall6(SYS_VMO_SLICE, [h.0, offset, len, 0, 0, 0]))
 }
 
 /// Starts a process running the ELF image in the memory object `elf`, in `job`, named `name`,

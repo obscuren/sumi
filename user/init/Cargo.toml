@@ -17,3 +17,4 @@ sumi-initrd = { path = "../../crates/sumi-initrd" }
 sumi-ns = { path = "../../crates/sumi-ns" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }
+sumi-sysimg = { path = "../../crates/sumi-sysimg" }

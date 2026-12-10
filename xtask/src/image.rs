@@ -28,6 +28,30 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 /// The ramdisk's path in the ESP (and so `boot():/boot/sumi.initrd` for Limine).
 const INITRD: &str = "boot/sumi.initrd";
 
+/// The system image's path in the ESP (and so `boot():/boot/sumi.sysimg` for Limine).
+const SYSIMG: &str = "boot/sumi.sysimg";
+
+/// The system image of a build with the ramdisk `ramdisk` (phase 7.7; the format is
+/// `sumi-sysimg`'s): the read-only files that will be served as `/sys`. Every ramdisk kind
+/// gets one, the same so far: the directory `bin`, empty until the programs move into it,
+/// and the made file `etc/image`, which names the image's layout.
+pub fn sysimage(_ramdisk: Ramdisk) -> Vec<u8> {
+    use sumi_sysimg::{Data, Source};
+    let files = [
+        Source {
+            path: "bin".into(),
+            mode: 0o755,
+            data: Data::Directory,
+        },
+        Source {
+            path: "etc/image".into(),
+            mode: 0o644,
+            data: Data::Bytes(b"sumi system image 1\n".to_vec()),
+        },
+    ];
+    sumi_sysimg::write(&files).expect("the system image's files make an image")
+}
+
 /// Which ramdisk a build packs (plan 7c ruling H21): its programs (`user::In`) and its
 /// configuration files ([`config_files`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,11 +241,14 @@ pub fn clippy(root: &Path) -> Result<(), String> {
     }
 }
 
-/// A built kernel and ramdisk, ready to be put on any number of ESPs ([`assemble`]).
+/// A built kernel, ramdisk and system image, ready to be put on any number of ESPs
+/// ([`assemble`]).
 pub struct Image {
     /// A copy of the kernel ELF that a later build of another flavour does not overwrite.
     kernel: PathBuf,
     initrd: Vec<u8>,
+    /// The system image ([`sysimage`]), the second boot module.
+    sysimg: Vec<u8>,
 }
 
 /// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs,
@@ -307,6 +334,7 @@ fn compile_with(
     Ok(Image {
         kernel,
         initrd: ramdisk(root, &programs, which, &made)?,
+        sysimg: sysimage(which),
     })
 }
 
@@ -339,12 +367,14 @@ fn remove_file(path: &Path) -> Result<(), String> {
 /// in pixels, 32 bpp.
 pub type Resolution = (u32, u32);
 
-/// The text of `limine.conf`: one entry booting the kernel with the ramdisk and `cmdline`, in
-/// the display mode `resolution` if given (else the one Limine picks, the firmware's).
+/// The text of `limine.conf`: one entry booting the kernel with its two modules, the ramdisk
+/// and the system image (the kernel finds each by the end of its path, and panics without
+/// either: invariant B2), and `cmdline`, in the display mode `resolution` if given (else the
+/// one Limine picks, the firmware's).
 fn limine_conf(cmdline: &str, resolution: Option<Resolution>) -> String {
     // `module_path` as Limine v11's CONFIG.md gives it for the Limine protocol.
     let mut conf = format!(
-        "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    cmdline: {cmdline}\n"
+        "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    module_path: boot():/{SYSIMG}\n    cmdline: {cmdline}\n"
     );
     if let Some((width, height)) = resolution {
         conf.push_str(&format!("    resolution: {width}x{height}\n"));
@@ -392,6 +422,7 @@ pub fn assemble(
             .and_then(|mut f| f.write_all(&image.initrd))
             .map_err(io)?;
     }
+    fs::write(esp.join(SYSIMG), &image.sysimg).map_err(io)?;
     fs::write(
         esp.join("boot/limine/limine.conf"),
         limine_conf(cmdline, resolution),
@@ -515,6 +546,64 @@ mod tests {
         assert!(!plain.contains("resolution"), "{plain}");
         let wide = limine_conf("ktest=a", Some((1920, 1200)));
         assert_eq!(wide, format!("{plain}    resolution: 1920x1200\n"));
+    }
+
+    /// Limine loads two modules, the ramdisk and the system image, each by the path the
+    /// kernel finds it by (`/sumi.initrd`, `/sumi.sysimg`; invariant B2): a boot without
+    /// either panics.
+    #[test]
+    fn limine_conf_names_both_modules() {
+        for resolution in [None, Some((1280, 800))] {
+            let conf = limine_conf("ktest=a", resolution);
+            let modules: Vec<&str> = conf
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("module_path: "))
+                .collect();
+            assert_eq!(
+                modules,
+                ["boot():/boot/sumi.initrd", "boot():/boot/sumi.sysimg"],
+                "{conf}"
+            );
+        }
+        assert_eq!(INITRD, "boot/sumi.initrd");
+        assert_eq!(SYSIMG, "boot/sumi.sysimg");
+    }
+
+    /// Every ramdisk kind gets a system image (the ktest image and the Doom boot's too): one
+    /// that parses, is whole pages, and holds the directory `bin` and the made file
+    /// `etc/image`.
+    #[test]
+    fn every_ramdisk_has_an_image() {
+        for which in [
+            Ramdisk::Normal,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+            Ramdisk::Doom,
+        ] {
+            let bytes = sysimage(which);
+            let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap())
+                .unwrap_or_else(|e| panic!("{which:?}: {e:?}"));
+            assert_eq!(header.total_len, bytes.len() as u64, "{which:?}");
+            assert_eq!(bytes.len() % 4096, 0, "{which:?}");
+            let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize])
+                .unwrap_or_else(|e| panic!("{which:?}: {e:?}"));
+            let entries: Vec<(&str, sumi_sysimg::Kind)> =
+                image.entries().map(|e| (e.path, e.kind)).collect();
+            assert_eq!(
+                entries,
+                [
+                    ("bin", sumi_sysimg::Kind::Directory),
+                    ("etc", sumi_sysimg::Kind::Directory),
+                    ("etc/image", sumi_sysimg::Kind::File),
+                ],
+                "{which:?}"
+            );
+            let file = image.find("etc/image").unwrap();
+            let data = &bytes[file.offset as usize..][..file.len as usize];
+            assert_eq!(data, b"sumi system image 1\n", "{which:?}");
+            assert_eq!(file.mode, 0o644, "{which:?}");
+        }
     }
 
     #[test]

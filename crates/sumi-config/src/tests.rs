@@ -1313,7 +1313,12 @@ fn ramfsd_is_configured() {
 /// N frames`; N shrinks as the ramdisk grows: 97031 normal, 96682 services, 96848 consoles,
 /// 96641 login at phase 7d's close; 96224 normal, 96671 services, 96837 consoles, 95832 login
 /// with Fude in the normal and login ramdisks, plan 7e Task 2; 95262 normal, 95738 services,
-/// 95903 consoles, 94862 login with the system tools, plan 7e Task 6), rounded down.
+/// 95903 consoles, 94862 login with the system tools, plan 7e Task 6; 94978 normal, 95519
+/// services, 95687 consoles, 94334 login with the system image as a second boot module, two
+/// pages so far, phase 7.7 Task 1), rounded down. The image costs its size twice (the module
+/// and the kernel's copy of it), so N falls as files move into it: each task that grows the
+/// image reads the login boot's line again (pre-flight amendment A4), and the login boot
+/// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal).
 const ROOT_FRAMES: u64 = 94_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 

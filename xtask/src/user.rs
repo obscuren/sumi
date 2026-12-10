@@ -484,6 +484,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "slice_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_SLICE_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "touch_hog",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TOUCH_HOG_ELF"),
