@@ -12,18 +12,19 @@ use core::fmt::{self, Write};
 use core::sync::atomic::AtomicU32;
 
 pub use sumi_abi::{
-    APP_JOB_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error, FRAMEBUFFER_MEMORY_RIGHTS,
-    FRAMEBUFFER_RIGHTS, FramebufferInfo, HARDWARE_AUTHORITY_RIGHTS, Handle, IOPORT_RIGHTS, IRQ_ISA,
-    IRQ_MSI, IRQ_RIGHTS, JOB_KERNEL_BYTES_MIN, JOB_NEW_APP, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE,
-    LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_READER_RIGHTS, LOG_READERS_MAX, LOG_RECORD_HEADER,
-    LOG_RECORD_MAX, LOG_SOURCE_RIGHTS, LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord,
-    LogRecordView, MAP_EXEC, MAP_REPLACE, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
-    OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
-    PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
-    ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
-    SIG_SIGNALED, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY,
-    STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS, SYSIMAGE_RIGHTS, SpawnArgs, SpawnIdentity, Stamp,
-    THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, VMO_SLICE_RIGHTS, WAIT_FOREVER, rights,
+    APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error,
+    FRAMEBUFFER_MEMORY_RIGHTS, FRAMEBUFFER_RIGHTS, FramebufferInfo, HARDWARE_AUTHORITY_RIGHTS,
+    Handle, IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_RIGHTS, JOB_KERNEL_BYTES_MIN, JOB_NEW_APP,
+    JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK,
+    LOG_READER_RIGHTS, LOG_READERS_MAX, LOG_RECORD_HEADER, LOG_RECORD_MAX, LOG_SOURCE_RIGHTS,
+    LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord, LogRecordView, MAP_EXEC, MAP_REPLACE,
+    MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT,
+    OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS, PORT_USER_PACKETS_MAX,
+    PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
+    QUOTA_RIGHTS, RANDOM_GET_MAX, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
+    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS,
+    SUSPEND_TOKEN_RIGHTS, SYSIMAGE_RIGHTS, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
+    TIMER_RIGHTS, TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_CLOCK_GET, SYS_CPU_CURRENT,
@@ -38,7 +39,7 @@ use sumi_abi::{
     SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
     SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VM_PROTECT, SYS_VM_UNMAP,
-    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP,
+    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_FREEZE, SYS_VMO_MAP,
     SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC,
     SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -817,6 +818,18 @@ pub fn vmo_map_range(h: Handle, addr: u64, offset: u64, len: u64, flags: u64) ->
 /// An object lives, with all its frames, until its last mapped page and last handle go.
 pub fn vm_unmap(addr: u64, len: u64) -> Result<(), Error> {
     check(syscall6(SYS_VM_UNMAP, [addr, len, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// Freezes the memory object `vmo` for good through the code authority `code` (which needs
+/// `CODE`): from now on nothing writes it, whatever a handle to it says, and the returned
+/// **new** handle, with [`VMO_FROZEN_RIGHTS`] (never `WRITE`), maps it executable. `vmo`
+/// stays as it was, but its `WRITE` is dead. `vmo` needs `READ`, `WRITE` and `DUPLICATE`.
+/// Errors, in this order, with nothing changed: for `code`, then `vmo`, `BadHandle`,
+/// `WrongType` or `AccessDenied`; `Invalid` for a slice, a fill-on-touch or physical object,
+/// the framebuffer's, or an object frozen already; `NoMemory` if this process's handle table
+/// is full; `Busy` while the object is mapped writable anywhere, being written or pinned.
+pub fn vmo_freeze(code: Handle, vmo: Handle) -> Result<Handle, Error> {
+    handle(syscall6(SYS_VMO_FREEZE, [code.0, vmo.0, 0, 0, 0, 0]))
 }
 
 /// Takes write away from every page of `addr..addr + len` (both multiples of 4096, `len`

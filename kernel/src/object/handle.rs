@@ -109,6 +109,21 @@ impl HandleTable {
         Ok(Handle::new(index, generation).expect("a slot's own handle is encodable"))
     }
 
+    /// Makes sure the next [`insert`](Self::insert) in this hold of the table cannot fail:
+    /// there is a free slot, or the table is below [`HANDLE_TABLE_MAX`] slots and has room
+    /// for one more (grown by a step now, in the job's charging scope, if it is full).
+    /// `NoMemory` exactly where `insert` would give it. For a call that takes its new
+    /// handle's slot before a step it cannot undo (`vmo_freeze`).
+    pub fn make_room(&mut self) -> Result<(), Error> {
+        if self.free != NONE {
+            return Ok(());
+        }
+        if self.slots.len() >= HANDLE_TABLE_MAX {
+            return Err(Error::NoMemory);
+        }
+        self.reserve_one()
+    }
+
     /// Makes room for one more slot, growing the vector by a step (in the job's charging
     /// scope) if it is full. Only called below [`HANDLE_TABLE_MAX`] slots.
     fn reserve_one(&mut self) -> Result<(), Error> {

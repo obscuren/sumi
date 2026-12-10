@@ -16,7 +16,9 @@ use sumi_abi::{FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, LOG_SOURCE_RIGHTS,
 use sumi_initrd::Archive;
 
 use crate::boot;
-use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
+use crate::object::authority::{
+    self, CODE_AUTHORITY_RIGHTS, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS,
+};
 use crate::object::framebuffer;
 use crate::object::job::{Job, LiveJob};
 use crate::object::log;
@@ -107,6 +109,17 @@ pub static TEST_SLICE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SLICE_RU
 /// failed.
 #[cfg(feature = "ktest")]
 pub static TEST_FROZEN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FROZEN_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): `vmo_freeze` and the code authority (phase 7.8 Task 3;
+/// invariant M15) through the system calls; its bootstrap names its part; exits with 0 if
+/// every rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_FREEZE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FREEZE_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): `vmo_freeze` against a writable `vmo_map` of one object,
+/// on two cores; exactly one wins each round.
+#[cfg(feature = "ktest")]
+pub static TEST_FREEZE_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FREEZE_RACE_ELF"));
 
 /// Test fixture (`user/testprogs`): mappings by page range (`vmo_map_range`, `vm_unmap`,
 /// `vm_protect`; invariants M13 and M14). Its bootstrap names its part; exits with 0 if every
@@ -393,7 +406,9 @@ pub fn sysimage() -> Arc<MemoryObject> {
 
 /// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
 /// (each followed by a NUL). They are `debug_log`, `root_job` (with [`APP_JOB_RIGHTS`]),
-/// `identity_authority`, `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
+/// `identity_authority`, `hardware_authority`, `code_authority` (with
+/// [`CODE_AUTHORITY_RIGHTS`], phase 7.8: init passes it only to direct children granted
+/// `code_authority`), `initrd` (the ramdisk's memory object `initrd`, with
 /// [`INITRD_RIGHTS`]), `sysimage` (the system image's memory object `sysimage`, with
 /// [`SYSIMAGE_RIGHTS`]: the only handle here with `EXECUTE`), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
 /// passes it only to direct children granted `log_source`), `framebuffer` (with
@@ -416,12 +431,16 @@ pub fn init_bootstrap(
             Object::HardwareAuthority(authority::hardware_authority()),
             HARDWARE_AUTHORITY_RIGHTS,
         ),
+        (
+            Object::CodeAuthority(authority::code_authority()),
+            CODE_AUTHORITY_RIGHTS,
+        ),
         (Object::Memory(initrd), INITRD_RIGHTS),
         (Object::Memory(sysimage), SYSIMAGE_RIGHTS),
         (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
     ];
-    let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0initrd\0\
-        sysimage\0log_source\0"
+    let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0\
+        code_authority\0initrd\0sysimage\0log_source\0"
         .to_vec();
     if let Some(fb) = framebuffer::framebuffer() {
         handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
@@ -440,7 +459,7 @@ pub mod test_hooks {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use sumi_abi::{Error, HARDWARE_AUTHORITY_RIGHTS, Handle, rights};
+    use sumi_abi::{CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, rights};
 
     use crate::object::job::Job;
     use crate::object::memory::MemoryObject;
@@ -499,6 +518,14 @@ pub mod test_hooks {
         )
     }
 
+    /// The code authority, with the rights init gets, for a test program's bootstrap.
+    pub fn code_authority() -> (Object, u32) {
+        (
+            Object::CodeAuthority(authority::code_authority()),
+            CODE_AUTHORITY_RIGHTS,
+        )
+    }
+
     /// Adds `EXECUTE` to the memory-object handle `handle` of `process`, which nothing in this
     /// phase hands out (spec §8.3): so the tests can reach W^X across mappings. `BadHandle` if
     /// `handle` names nothing there, `WrongType` if it names no memory object.
@@ -548,6 +575,7 @@ pub(crate) mod tests {
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
+    mod freeze;
     mod modules;
     mod ranges;
     mod slices;

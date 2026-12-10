@@ -106,6 +106,16 @@
 //! cleared. Reading it, mapping it read-only or executable, and slicing it work as on any
 //! object; a slice answers for its parent.
 //!
+//! An object with frames of its own reaches the same state at run time
+//! ([`MemoryObject::freeze`], `vmo_freeze`, invariant M15): only while nothing can write it,
+//! no writable mapping in any address space, no write under way and no pin, checked and
+//! frozen in one step under the same lock, so a writable mapping, a write or a pin is either
+//! counted before the freeze (which is then `Busy`) or refused after it. A writable mapping
+//! leaves the counts only once its pages are out of every TLB, so when a freeze succeeds no
+//! core still holds a writable translation of its pages. From then on nothing writes it, and
+//! the handle `vmo_freeze` returns, with `EXECUTE`, may map it executable: the frozen flag is
+//! what lets an object that was once writable become code (M6, M14).
+//!
 //! # Slices
 //!
 //! A *slice* ([`MemoryObject::slice`], `vmo_slice`, invariant M12) is a range of whole pages
@@ -125,8 +135,8 @@
 //! image is). For W^X across mappings a slice and its parent are one object: a slice's
 //! mappings are counted in the parent's [`Uses`], never in its own, so an executable mapping
 //! of a slice refuses a writable mapping, a write and a pin of the parent, and the other way
-//! round. This is how a program's text is mapped
-//! executable from the system image (the one object whose handle has `EXECUTE`: M6).
+//! round. This is how a program's text is mapped executable from the system image or a
+//! frozen object (the only objects whose handles have `EXECUTE`: M6).
 //!
 //! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock`, so it may be taken
 //! from under another spinning lock: a DMA object takes it under its own list of pins (`dma`).
@@ -582,6 +592,47 @@ impl MemoryObject {
     /// and pin, whatever a handle to it says. A slice answers for its parent.
     pub fn is_frozen(&self) -> bool {
         self.root().uses.lock().frozen
+    }
+
+    /// Whether it can be frozen at all ([`freeze`](Self::freeze)): `Invalid` for a slice, a
+    /// fill-on-touch object, device memory, the framebuffer's and an object that is frozen
+    /// already; otherwise nothing (it has frames of its own, all there). A first look, for
+    /// `vmo_freeze`'s order of checks: [`freeze`](Self::freeze) decides again, in its one step
+    /// under the lock.
+    pub fn can_freeze(&self) -> Result<(), Error> {
+        match self.kind {
+            Kind::Paged(_) if !self.uses.lock().frozen => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Freezes it for good (see the module docs, and invariant M15): from now on it refuses
+    /// every write from the kernel side, writable mapping and DMA pin, whatever a handle to it
+    /// says, exactly as a boot module's object does. `Invalid` (and nothing changed) unless it
+    /// has frames of its own, all there, and is not frozen yet
+    /// ([`can_freeze`](Self::can_freeze)); `Busy` (and nothing changed) while it has a
+    /// writable mapping anywhere, a write under way ([`Writer`]) or a DMA pin ([`Pinned`]).
+    /// The check of the counts and the setting of the flag are one step under the object's
+    /// lock, the lock [`mapped`](Self::mapped), [`writer`](Self::writer) and
+    /// [`pin`](Self::pin) count under, so a writable mapping, a write or a pin either is
+    /// counted first (and the freeze is `Busy`) or is refused after it. A writable mapping
+    /// leaves the counts only once its pages are out of every TLB ([`MappedObject`]), so once
+    /// this succeeds no core can write the pages. The frames stay charged to whoever made it.
+    pub fn freeze(&self) -> Result<(), Error> {
+        // Its kind never changes: a slice, a fill-on-touch object or device memory is never
+        // frozen, nor counted here (a slice's mappings are its parent's).
+        if !matches!(self.kind, Kind::Paged(_)) {
+            return Err(Error::Invalid);
+        }
+        let mut uses = self.uses.lock();
+        if uses.frozen {
+            return Err(Error::Invalid);
+        }
+        if uses.writable > 0 || uses.pinned > 0 {
+            return Err(Error::Busy);
+        }
+        uses.frozen = true;
+        Ok(())
     }
 
     /// Whether it is a slice of another object (see the module docs).

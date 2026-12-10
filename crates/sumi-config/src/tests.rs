@@ -729,6 +729,78 @@ fn system_image_only_for_inits_children() {
     }
 }
 
+/// `code_authority` (phase 7.8 Task 3): the code authority, with which a holder freezes a
+/// memory object into code (`vmo_freeze`), goes only to `init`'s direct children, as the
+/// other authorities and `system_image` do. No shipped or test configuration grants it yet
+/// (Task 5 gives it to `ramfsd`, with its use).
+#[test]
+fn code_authority_only_for_inits_children() {
+    let config =
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority\n")
+            .unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::CodeAuthority]);
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = code_authority\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant code_authority is only for init's direct children",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job code_authority\n";
+    fails(load(&under_supervisor("", child)), 8, "code_authority");
+    fails(
+        load(
+            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority code_authority\n",
+        ),
+        4,
+        "duplicate grant code_authority",
+    );
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        assert!(
+            config
+                .nodes
+                .iter()
+                .all(|n| !n.grants.contains(&Grant::CodeAuthority)),
+            "{name}"
+        );
+    }
+}
+
+/// A configuration that grants the code authority parses, and the grant's word is
+/// `code_authority`, beside the other grants of the same node and in any order.
+#[test]
+fn code_authority_grant_round_trips() {
+    let config = load(
+        "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job code_authority system_image\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config.nodes[0].grants,
+        [Grant::Job, Grant::CodeAuthority, Grant::SystemImage]
+    );
+    assert_eq!(Grant::CodeAuthority.word(), "code_authority");
+    let words: Vec<&str> = config.nodes[0].grants.iter().map(|g| g.word()).collect();
+    assert_eq!(words, ["job", "code_authority", "system_image"]);
+    assert_eq!(grants(&words.join(" ")), Ok(config.nodes[0].grants.clone()));
+}
+
 /// The system image's file service (phase 7.7 Task 3), the same in the normal and the login
 /// boots: the image (`system_image`) and nothing else (an empty view, pre-flight amendment
 /// A15: its job holds the image handle, its log and its two nodes); `/sys` and `/bin`, which

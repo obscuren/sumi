@@ -948,8 +948,8 @@ pub const SYS_VM_UNMAP: u64 = 75;
 /// read-only is writable again only as a new mapping of an object ([`SYS_VMO_MAP_RANGE`]
 /// with [`MAP_REPLACE`], which needs [`rights::WRITE`] on the object's handle and is never
 /// allowed over a page the loader made), and a page that was ever writable is never made
-/// executable, since [`rights::EXECUTE`] exists only on objects that never had
-/// [`rights::WRITE`].
+/// executable, since [`rights::EXECUTE`] exists only on objects that can never be written
+/// again: the image, slices, and objects frozen by [`SYS_VMO_FREEZE`].
 ///
 /// `Invalid`, and nothing changed, unless `addr` and `len` are multiples of 4096, `len` is
 /// not 0, the range lies in user space, every page of it is mapped (a page the program was
@@ -958,6 +958,34 @@ pub const SYS_VM_UNMAP: u64 = 75;
 /// be cut and the caller's job has no room for the new records (at most two). Needs no
 /// handle: the range is the caller's own memory, and the call only takes a right away.
 pub const SYS_VM_PROTECT: u64 = 76;
+/// `vmo_freeze(code, vmo)`: freezes the memory object `vmo`, so that nothing ever writes it
+/// again, and returns a **new** handle to it with [`VMO_FROZEN_RIGHTS`]: read, map, map
+/// executable, duplicate and pass on, never write (phase 7.8). It is the one call that returns
+/// a handle with a right its source lacked, and it gives [`rights::EXECUTE`] only in exchange
+/// for the end of every write: from then on [`SYS_VMO_WRITE`], [`SYS_VMO_MAP`] and
+/// [`SYS_VMO_MAP_RANGE`] with [`MAP_WRITE`] and [`SYS_DMA_PIN`] are `Invalid` on the object,
+/// through any handle, whatever its rights. Nothing un-freezes. The caller's handle `vmo`
+/// stays as it was (its `WRITE` is dead); no existing handle gains anything. Nothing is
+/// charged anew: the pages stay charged to whoever made the object.
+///
+/// `code` must be the code authority with [`rights::CODE`] (`init` holds it and passes it
+/// only to a direct child granted `code_authority`). `vmo` needs [`rights::READ`],
+/// [`rights::WRITE`] and [`rights::DUPLICATE`]: only someone who could write the object may
+/// end all writing, and the result is a second handle. The object must have pages of its
+/// own, all there (one [`SYS_VMO_CREATE`] or [`SYS_VMO_CREATE_CHARGED`] made), and no
+/// writable mapping in any process, no [`SYS_VMO_WRITE`] under way and no DMA pin at that
+/// instant: the check and the freeze are one step, so a writable mapping made at the same
+/// time either comes first (and the freeze is `Busy`) or is refused.
+///
+/// Errors, in this order; a call that fails has changed nothing: for `code` `BadHandle`,
+/// `WrongType` (not the code authority) or `AccessDenied` (no `CODE`); for `vmo`
+/// `BadHandle`, `WrongType` or `AccessDenied` (not all of `READ`, `WRITE` and `DUPLICATE`);
+/// `Invalid` if the object is a slice ([`SYS_VMO_SLICE`]), fill-on-touch
+/// ([`SYS_VMO_CREATE_ON_TOUCH`]), physical ([`SYS_MMIO_CREATE`]), the framebuffer's
+/// ([`SYS_FRAMEBUFFER_CLAIM`]) or already frozen (one freeze, one new handle; more come from
+/// [`SYS_HANDLE_DUPLICATE`]); `NoMemory` if the caller's handle table has no room for the new
+/// handle; `Busy` if the object is mapped writable anywhere, being written or pinned.
+pub const SYS_VMO_FREEZE: u64 = 77;
 
 /// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
 /// never [`rights::EXECUTE`].
@@ -974,6 +1002,17 @@ pub const VMO_SLICE_RIGHTS: u32 =
 /// from the image and its slices ([`SYS_VMO_SLICE`]), whose bytes no handle can change.
 pub const SYSIMAGE_RIGHTS: u32 =
     rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of the handle [`SYS_VMO_FREEZE`] returns (phase 7.8): those of the system
+/// image's handle. Read it, map it, map it executable, slice it and pass it on; never write
+/// it (nothing can, once it is frozen).
+pub const VMO_FROZEN_RIGHTS: u32 =
+    rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of the code authority's handle, which init is given as `code_authority` and
+/// passes only to direct children granted `code_authority` (phase 7.8): [`rights::CODE`],
+/// to freeze memory objects into code ([`SYS_VMO_FREEZE`]), and duplicate and pass on.
+pub const CODE_AUTHORITY_RIGHTS: u32 = rights::CODE | rights::DUPLICATE | rights::TRANSFER;
 
 /// Sizes and places in a program's address space that the kernel and the runtimes agree on.
 pub mod layout {
@@ -1320,8 +1359,11 @@ pub mod rights {
     /// On a job: allows `job_create` with `JOB_NEW_APP`, starting a new app; and a job made
     /// through a handle with it gets a handle with it too.
     pub const APP: u32 = 1 << 12;
+    /// On the code authority: may freeze a memory object into code
+    /// ([`SYS_VMO_FREEZE`](super::SYS_VMO_FREEZE), phase 7.8).
+    pub const CODE: u32 = 1 << 13;
     /// Every defined right.
-    pub const ALL: u32 = (1 << 13) - 1;
+    pub const ALL: u32 = (1 << 14) - 1;
 }
 
 /// A reference to a kernel object in the calling process's handle table.
@@ -2071,13 +2113,14 @@ mod tests {
         use rights::*;
         let all = [
             READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, SPAWN_AS,
-            HARDWARE, APP,
+            HARDWARE, APP, CODE,
         ];
         for (i, right) in all.into_iter().enumerate() {
             assert_eq!(right, 1 << i);
         }
         assert_eq!(APP, 1 << 12);
-        assert_eq!(ALL, (1 << 13) - 1);
+        assert_eq!(CODE, 1 << 13);
+        assert_eq!(ALL, (1 << 14) - 1);
     }
 
     #[test]
@@ -3186,6 +3229,44 @@ mod tests {
         assert_eq!(VMO_SLICE_RIGHTS & rights::WRITE, 0);
         assert_eq!(SYSIMAGE_RIGHTS, VMO_SLICE_RIGHTS);
         assert_eq!(SYSIMAGE_RIGHTS & rights::WRITE, 0);
+    }
+
+    /// Phase 7.8: the freeze call's number, and the rights of what it returns and of the
+    /// handle it needs.
+    #[test]
+    fn freeze_numbers_are_stable() {
+        assert_eq!(SYS_VMO_FREEZE, 77);
+        assert_eq!(rights::CODE, 1 << 13);
+        assert_eq!(
+            CODE_AUTHORITY_RIGHTS,
+            rights::CODE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            VMO_FROZEN_RIGHTS,
+            rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(VMO_FROZEN_RIGHTS, SYSIMAGE_RIGHTS);
+    }
+
+    /// `rights::ALL` holds every right, `CODE` (the newest) too, and nothing past it
+    /// (`rights_bits_are_stable` checks each bit's place).
+    #[test]
+    fn rights_all_holds_code() {
+        assert_eq!(rights::ALL & rights::CODE, rights::CODE);
+        assert_eq!(rights::ALL >> 14, 0);
+        assert_eq!(rights::ALL.count_ones(), 14);
+    }
+
+    /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has
+    /// nothing of a memory object's.
+    #[test]
+    fn frozen_rights_have_no_write() {
+        assert_eq!(VMO_FROZEN_RIGHTS & rights::WRITE, 0);
+        assert_eq!(VMO_FROZEN_RIGHTS & rights::CODE, 0);
+        assert_eq!(
+            CODE_AUTHORITY_RIGHTS & (rights::READ | rights::WRITE | rights::MAP | rights::EXECUTE),
+            0
+        );
     }
 
     /// Phase 7.7: the range calls' numbers and the replace flag, a bit of its own beside

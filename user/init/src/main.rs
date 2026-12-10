@@ -17,6 +17,10 @@
 //!    `system image: unusable (<why>)` and goes on: what needs the image then fails visibly.
 //!    It keeps the handle and gives a duplicate (`SYSIMAGE_RIGHTS`, never write) to each
 //!    direct child granted `system_image` (`sysfsd`, which serves the image at `/sys`).
+//!    It keeps the code authority (`code_authority`, phase 7.8: `CODE`, with which a holder
+//!    freezes a memory object into code) the same way, for the direct children granted
+//!    `code_authority`, each of which gets a duplicate (`CODE_AUTHORITY_RIGHTS`) at every
+//!    start; nothing else of init's uses it.
 //!    A `Stat` of a `/boot` node names it: the node's index and 1, and this server's id.
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
@@ -475,6 +479,10 @@ fn main() -> i64 {
     // each gets a duplicate, and nothing else of init's reaches it.
     let system_image = boot.take("sysimage");
     log_system_image(log, system_image);
+    // The code authority (phase 7.8): init keeps it and gives a duplicate to each direct
+    // child granted `code_authority` (the file service that makes snapshots), and to
+    // nothing else.
+    let code_authority = boot.take("code_authority");
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
         // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
@@ -524,6 +532,7 @@ fn main() -> i64 {
         log_source,
         framebuffer,
         system_image,
+        code_authority,
         elf: Some(&elf),
         private: Some(&private),
     };
