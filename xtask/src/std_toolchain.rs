@@ -472,7 +472,29 @@ pub fn fude_check(root: &Path) -> Result<(), String> {
 /// unit, whole-program (LTO), without symbols or debuginfo (8.3 MB as `user-std`'s release
 /// profile builds it; 3.3 MB so at its first build, 3.7 MB at `opt-level = "s"`).
 fn cargo_build_fude(root: &Path, toolchain: &Toolchain) -> Command {
+    cargo_build_small(root, toolchain, FUDE_MANIFEST, FUDE_TARGET_DIR, Some(FUDE_RUSTFLAGS))
+}
+
+/// The cargo command that builds the `std` program of `manifest` for `x86_64-unknown-sumi`
+/// with `toolchain`, offline, into `target_dir`, as Fude is built ([`cargo_build_fude`]):
+/// position-independent by `user-std.ld`, optimised for size, as one unit, whole-program,
+/// without symbols or debuginfo; `flags` are added to `RUSTFLAGS`.
+fn cargo_build_small(
+    root: &Path,
+    toolchain: &Toolchain,
+    manifest: &str,
+    target_dir: &str,
+    flags: Option<&str>,
+) -> Command {
     let script = root.join(OVERLAY).join("user-std.ld");
+    let mut rustflags = format!(
+        "-C link-arg=-T{} -C link-arg=-zpack-relative-relocs",
+        script.display()
+    );
+    if let Some(flags) = flags {
+        rustflags.push(' ');
+        rustflags.push_str(flags);
+    }
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
         .args(["run", &toolchain.nightly, "cargo", "build", "--offline"])
@@ -484,17 +506,11 @@ fn cargo_build_fude(root: &Path, toolchain: &Toolchain) -> Command {
         .args(["--release", "--target"])
         .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
         .arg("--manifest-path")
-        .arg(root.join(FUDE_MANIFEST))
+        .arg(root.join(manifest))
         .arg("--target-dir")
-        .arg(root.join(FUDE_TARGET_DIR))
+        .arg(root.join(target_dir))
         .env("RUSTC", toolchain.rustc())
-        .env(
-            "RUSTFLAGS",
-            format!(
-                "-C link-arg=-T{} -C link-arg=-zpack-relative-relocs {FUDE_RUSTFLAGS}",
-                script.display()
-            ),
-        )
+        .env("RUSTFLAGS", rustflags)
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
         .env("CARGO_PROFILE_RELEASE_STRIP", "symbols")
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
@@ -505,6 +521,35 @@ fn cargo_build_fude(root: &Path, toolchain: &Toolchain) -> Command {
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
     cmd
+}
+
+/// kibi, the default text editor (phase 7.6; `third_party/kibi/SUMI.md`): its own manifest.
+const KIBI_MANIFEST: &str = "third_party/kibi/Cargo.toml";
+/// Where kibi's Sumi build goes.
+const KIBI_TARGET_DIR: &str = "target/kibi";
+
+/// The cargo command that builds kibi for Sumi, as Fude is built ([`cargo_build_small`]).
+fn cargo_build_kibi(root: &Path, toolchain: &Toolchain) -> Command {
+    cargo_build_small(root, toolchain, KIBI_MANIFEST, KIBI_TARGET_DIR, None)
+}
+
+/// The folder kibi's Sumi build puts its ELF, `kibi`, in.
+fn kibi_out(root: &Path) -> PathBuf {
+    root.join(KIBI_TARGET_DIR)
+        .join("x86_64-unknown-sumi/release")
+}
+
+/// Builds kibi for Sumi ([`cargo_build_kibi`]); returns the folder its ELF, `kibi`, is in.
+pub fn build_kibi(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
+    run(&mut cargo_build_kibi(root, toolchain))?;
+    Ok(kibi_out(root))
+}
+
+/// `cargo xtask kibi-check`: builds kibi for Sumi (phase 7.6), to see it build without the
+/// rest of the images.
+pub fn kibi_check(root: &Path) -> Result<(), String> {
+    let toolchain = ensure(root)?;
+    build_kibi(root, &toolchain).map(drop)
 }
 
 /// The folder Fude's Sumi build puts its ELF in.
@@ -789,6 +834,55 @@ mod tests {
         assert_eq!(
             fude_out(root),
             Path::new("/repo/target/fude-sumi/x86_64-unknown-sumi/release")
+        );
+    }
+
+    /// Phase 7.6 (kibi) Task 2: kibi is built for Sumi as Fude is (offline, linked as every
+    /// `std` program is, small), from its own manifest into its own folder, and without
+    /// Fude's `getrandom` flag (kibi has no `getrandom`).
+    #[test]
+    fn kibi_is_built_like_fude() {
+        let root = Path::new("/repo");
+        let cmd = cargo_build_kibi(root, &toolchain());
+        assert_eq!(cmd.get_program(), "rustup");
+        let (args, env) = parts(&cmd);
+        assert_eq!(
+            args[..5],
+            ["run", "nightly-2026-12-01", "cargo", "build", "--offline"]
+        );
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).expect(flag);
+            args[i + 1].clone()
+        };
+        assert_eq!(after("--manifest-path"), "/repo/third_party/kibi/Cargo.toml");
+        assert_eq!(after("--target-dir"), "/repo/target/kibi");
+        assert_eq!(
+            after("--target"),
+            "/repo/third_party/rust-std-sumi/x86_64-unknown-sumi.json"
+        );
+        assert!(args.contains(&"--release".to_string()));
+        assert!(args.contains(&"-Zbuild-std=std,panic_abort".to_string()));
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("{k} not set"))
+        };
+        assert_eq!(
+            get("RUSTFLAGS"),
+            "-C link-arg=-T/repo/third_party/rust-std-sumi/user-std.ld -C link-arg=-zpack-relative-relocs"
+        );
+        assert_eq!(get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "z");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_LTO"), "fat");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_CODEGEN_UNITS"), "1");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_STRIP"), "symbols");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_DEBUG"), "false");
+        assert_eq!(get("RUSTC"), "/repo/target/sumi/toolchain/copy/bin/rustc");
+        assert!(env.contains(&("CARGO".into(), None)));
+        assert!(env.contains(&("RUSTUP_TOOLCHAIN".into(), None)));
+        assert_eq!(
+            kibi_out(root),
+            Path::new("/repo/target/kibi/x86_64-unknown-sumi/release")
         );
     }
 

@@ -34,6 +34,28 @@ All but the manifest's are behind `target_os = "sumi"`: the Mac builds what upst
 2. **`Cargo.toml`: `[lints.rust]`** gains `unexpected_cfgs` with `target_os = "sumi"` known.
 3. **`Cargo.toml`: an empty `[workspace]`**, so cargo never takes kibi for a member of the
    repository's workspace (it would refuse to build it), wherever the checkout is.
+4. **`src/lib.rs`**: `feature(sumi_ext)` on Sumi (`std::os::sumi` is unstable); `sumi.rs` is
+   the `sys` module on Sumi, beside upstream's three; the `xdg` module is built for Sumi too,
+   with `dead_code` allowed there (Sumi uses its `xdg_dirs` only, with its own folders).
+5. **`src/sumi.rs`** (new): the platform file, over the program's console job
+   (`std::os::sumi::terminal::current()`). The same items as `unix.rs`:
+   - `TermMode` is the job's `Modes`; `enable_raw_mode` saves `modes()` and sets
+     `Modes::RAW` (Ctrl+C is the byte 0x03, kibi's copy); `set_term_mode` sets them back. The
+     console also puts them back when the program ends, a crash included.
+   - `get_window_size` is the console's size (`size()`); a size of 0 is an error.
+   - **The key reader** (`stdin()`): each read waits at most 100 ms (`wait`). Nothing by then
+     is an empty read, as Unix's `VMIN 0`, `VTIME 1`: kibi tells a lone Esc from an escape
+     sequence, and looks at the window size, when a read comes back empty. A `Resized` event
+     sets the size-changed flag and is an empty read too (Sumi has no `SIGWINCH`;
+     `register_winsize_change_signal_handler` does nothing). The key input's end (a hang-up)
+     is an `UnexpectedEof` error, never an empty read, or kibi would wait for ever. The
+     reader's buffer is one byte: kibi may make more than one reader, and bytes read ahead into
+     one would be lost to the next; the console's key stream keeps the rest.
+   - A standard input that is not the console terminal (`kibi f < x`, `ls | kibi`) is
+     `NotConnected` from `stdin()`, before kibi sets any mode: kibi exits with the error.
+   - Folders: config `$XDG_CONFIG_HOME/kibi` or `$HOME/.config/kibi`, then `/sys/etc/kibi`;
+     data (syntax files) `$XDG_DATA_HOME/kibi` or `$HOME/.local/share/kibi`, then
+     `/sys/share/kibi`.
 
 ## What does not work on Sumi
 
