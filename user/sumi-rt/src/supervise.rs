@@ -571,6 +571,9 @@ fn startup(program: &str, args: &[alloc::string::String]) -> Result<Vec<u8>, Sta
         cwd: b"/",
         // A supervised service's streams are never a console's.
         terminal: 0,
+        // A supervisor starts a service with what its node was granted, on nobody's behalf:
+        // nothing to mark (invariant A8).
+        flags: 0,
     };
     let mut bytes = alloc::vec![0u8; message.encoded_len()];
     let n = message.encode(&mut bytes).map_err(protocol("args"))?;

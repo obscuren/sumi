@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 
 use sumi_abi::Handle;
-use sumi_posix::calls::{Os, Posix, nr};
+use sumi_posix::calls::{Os, Posix, Road, image_path, nr};
 use sumi_posix::errno::*;
-use sumi_posix::fd::{End, Fd};
+use sumi_posix::fd::{End, Fd, File};
 use sumi_posix::mem::{Access, Page, Space};
 use sumi_proto::file::StatReply;
 use sumi_proto::kind;
@@ -62,8 +62,22 @@ enum Vm {
 /// A Sumi with files in memory, streams as byte buffers and a bump allocator of addresses.
 /// The files below `/sys` are the system image's: their server shares each as an object
 /// (`GetSlice`); the others' servers do not.
+///
+/// Two roots (phase 7.7 Task 8): the process's view, whose files are kept by their absolute
+/// path, and the system image as a marked start's starter gave it (the handle `sys`,
+/// [`Road::Sys`]), whose files are kept as [`SYS`] and their path below it. What the view
+/// shows at `/sys` and `/bin` is the view's maker's to choose, so the two trees hold
+/// different bytes under the same names.
 #[derive(Default)]
 struct Fake {
+    /// Whether the process was started with a `sys` handle.
+    has_sys: bool,
+    /// Every path request ([`Os::open`], `mkdir`, `unlink`, `rename`), in order: its road
+    /// and what was asked, as it was given.
+    asks: Vec<(Road, String)>,
+    /// Folders of the view outside `/sys` whose server hands out its files' objects too (a
+    /// name bound to the image's files, or a server that is not honest).
+    shares: Vec<String>,
     /// Every call on the address space but `unmap_range` (see `unmapped`), in order.
     vm: Vec<Vm>,
     /// The objects made (`Space::object`), by handle: what was written into each.
@@ -117,6 +131,24 @@ impl Fake {
         f.files.insert(LIBRARY.into(), library());
         f.files.insert(COPY.into(), library());
         f.files.insert("/sys/etc/empty".into(), Vec::new());
+        // What the view shows as the image, and the image itself behind `sys`.
+        f.dirs.extend(
+            [
+                "/sys", "/sys/lib", "/bin", SYS, "@sys/lib", "@sys/bin", "@sys/etc",
+            ]
+            .map(String::from),
+        );
+        for (path, bytes) in [
+            ("/sys/lib/x", VIEWS),
+            ("/bin/x", VIEWS),
+            ("/tmp/x", VIEWS),
+            ("/system/x", VIEWS),
+            ("@sys/lib/x", IMAGES),
+            ("@sys/bin/x", IMAGES),
+        ] {
+            f.files.insert(path.into(), bytes.to_vec());
+        }
+        f.files.insert(format!("{SYS}/lib/libgreet.so"), library());
         for h in [10, 11, 12] {
             f.streams.insert(h, Vec::new());
         }
@@ -124,6 +156,31 @@ impl Fake {
         f.ctl = Some(30);
         f.interrupts = Some(0);
         f
+    }
+}
+
+impl Fake {
+    /// The key of `path` on `road` in `files` and `dirs`, noting the request `what`. A path
+    /// for `sys` must be one a directory connection takes (no leading slash, no `.`, `..`
+    /// or empty part): anything else is the library's mistake, and fails the test.
+    fn key(&mut self, road: Road, path: &str, what: &str) -> Result<String, i32> {
+        self.asks.push((road, format!("{what}{path}")));
+        match road {
+            Road::View => Ok(path.to_string()),
+            Road::Sys => {
+                assert!(
+                    sumi_proto::path::check(path, false).is_ok(),
+                    "{path:?} was sent to a directory connection"
+                );
+                if !self.has_sys {
+                    return Err(EACCES);
+                }
+                Ok(match path {
+                    "" => SYS.to_string(),
+                    below => format!("{SYS}/{below}"),
+                })
+            }
+        }
     }
 }
 
@@ -214,8 +271,10 @@ impl Os for Fake {
         Ok(n)
     }
 
-    fn open(&mut self, path: &str, flags: u32) -> Result<(Handle, u32), i32> {
+    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), i32> {
         use sumi_proto::dir::{CREATE, EXCLUSIVE, TRUNCATE};
+        let path = &self.key(road, path, "")?;
+        let path = path.as_str();
         let kind = if self.dirs.iter().any(|d| d == path) {
             kind::DIR
         } else if self.files.contains_key(path) {
@@ -286,7 +345,10 @@ impl Os for Fake {
     fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, i32> {
         let path = self.conns.get(&conn.0).ok_or(EBADF)?.clone();
         self.asked += 1;
-        if !path.starts_with("/sys/") {
+        let shared = path.starts_with("/sys/")
+            || path.starts_with("@sys/")
+            || self.shares.iter().any(|dir| path.starts_with(dir));
+        if !shared {
             return Err(ENOTSUP);
         }
         let size = self.files.get(&path).ok_or(ENOTSUP)?.len() as u64;
@@ -303,7 +365,8 @@ impl Os for Fake {
         self.closed.push(h.0);
     }
 
-    fn mkdir(&mut self, dir: &str, name: &str, _mode: u16) -> Result<(), i32> {
+    fn mkdir(&mut self, road: Road, dir: &str, name: &str, _mode: u16) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("mkdir {name} in "))?;
         let path = format!("{}/{name}", dir.trim_end_matches('/'));
         if self.dirs.contains(&path) || self.files.contains_key(&path) {
             return Err(EEXIST);
@@ -313,12 +376,14 @@ impl Os for Fake {
         Ok(())
     }
 
-    fn unlink(&mut self, dir: &str, name: &str) -> Result<(), i32> {
+    fn unlink(&mut self, road: Road, dir: &str, name: &str) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("unlink {name} in "))?;
         let path = format!("{}/{name}", dir.trim_end_matches('/'));
         self.files.remove(&path).map(drop).ok_or(ENOENT)
     }
 
-    fn rename(&mut self, dir: &str, from: &str, to: &str) -> Result<(), i32> {
+    fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("rename {from} to {to} in "))?;
         let d = dir.trim_end_matches('/');
         let data = self.files.remove(&format!("{d}/{from}")).ok_or(ENOENT)?;
         self.files.insert(format!("{d}/{to}"), data);
@@ -444,6 +509,14 @@ const SERVICE_ID: u64 = 0xfeed_0000_0000_0007;
 /// A library in the fake's system image, and a copy of it outside the image.
 const LIBRARY: &str = "/sys/lib/libgreet.so";
 const COPY: &str = "/tmp/x.so";
+
+/// The fake's key for the root of the image behind the handle `sys` (no path of the view
+/// starts so).
+const SYS: &str = "@sys";
+/// What a file named `x` holds in the view (`/sys/lib/x`, `/bin/x`, `/tmp/x`, `/system/x`),
+/// and what the image's own `lib/x` and `bin/x` hold.
+const VIEWS: &[u8] = b"the view's";
+const IMAGES: &[u8] = b"the image's own";
 
 /// The library's bytes: two and a half pages, so three pages of file.
 fn library() -> Vec<u8> {
@@ -2415,4 +2488,491 @@ fn unmapping_a_reservation_frees_its_addresses() {
     assert!(p.mappings().reservations().is_empty());
     // None of this went the anonymous way (which gives addresses back page by page).
     assert!(p.os().unmapped.is_empty());
+}
+
+/// The start-up flags of a marked start.
+const MARKED: u8 = sumi_proto::startup::FLAG_SECURE;
+
+/// A process started in `cwd` with `flags` in its start-up message, with the handle `sys`
+/// or without it, and streams 10 to 12 as descriptors 0 to 2.
+fn started(cwd: &str, flags: u8, has_sys: bool) -> Posix<Fake> {
+    let mut fake = Fake::new();
+    fake.has_sys = has_sys;
+    let mut p = Posix::new(fake, cwd.as_bytes(), false);
+    p.mark(flags, has_sys);
+    p.fds().insert(Fd::Stream(Handle(10), End::Reader)).unwrap();
+    p.fds().insert(Fd::Stream(Handle(11), End::Writer)).unwrap();
+    p.fds().insert(Fd::Stream(Handle(12), End::Writer)).unwrap();
+    p
+}
+
+/// What `path` holds, read to its end through `open` and `read` (nothing, for a folder);
+/// the descriptor is closed.
+fn contents(p: &mut Posix<Fake>, path: &str) -> Result<Vec<u8>, i64> {
+    let fd = open(p, path, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let mut all = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        let n = call(p, nr::READ, &[fd as u64, buf.as_mut_ptr() as u64, 64]);
+        // A folder opens and is not read.
+        if n == 0 || n == err(EISDIR) {
+            break;
+        }
+        assert!(n > 0, "read {path}: {n}");
+        all.extend_from_slice(&buf[..n as usize]);
+    }
+    assert_eq!(call(p, nr::CLOSE, &[fd as u64]), 0);
+    Ok(all)
+}
+
+/// The path requests the fake has had since `seen` of them.
+fn asked_since(p: &Posix<Fake>, seen: usize) -> Vec<(Road, &str)> {
+    p.os().asks[seen..]
+        .iter()
+        .map(|(road, what)| (*road, what.as_str()))
+        .collect()
+}
+
+/// The auxiliary vector's `AT_SECURE` entries in a dynamic program's vector built for `p`.
+fn at_secure(p: &Posix<Fake>) -> Vec<usize> {
+    use sumi_posix::start::{AT_SECURE, Dynamic, Vector};
+    let mut ehdr = [0u8; 64];
+    ehdr[..4].copy_from_slice(b"\x7fELF");
+    let dynamic = Dynamic::of_program(&ehdr, 0x1000, 0x2000, 0x3000, 1002, 100).unwrap();
+    let v = Vector::build(&[b"p"], &[], [0; 16], None, Some(dynamic), p.secure());
+    // `argc`, one argument, a null, a null, then the pairs.
+    v.words()[4..]
+        .chunks(2)
+        .filter(|pair| pair[0] == AT_SECURE)
+        .map(|pair| pair[1])
+        .collect()
+}
+
+/// Phase 7.7 Task 8 (invariant A8, the second lock): `FLAG_SECURE` in the start-up message
+/// becomes `AT_SECURE = 1` in the vector musl's linker reads, with a `sys` handle or
+/// without one; any other start says 0.
+#[test]
+fn secure_sets_at_secure() {
+    // No flags applied at all, and none set.
+    assert_eq!(at_secure(&posix()), [0]);
+    for has_sys in [false, true] {
+        let unmarked = started("/tmp", 0, has_sys);
+        assert!(!unmarked.secure());
+        assert_eq!(at_secure(&unmarked), [0], "sys: {has_sys}");
+        let marked = started("/tmp", MARKED, has_sys);
+        assert!(marked.secure());
+        assert_eq!(at_secure(&marked), [1], "sys: {has_sys}");
+    }
+    assert_eq!(MARKED, 1);
+}
+
+/// Phase 7.7 Task 8 (invariant A8, the third lock): a marked process takes every path that
+/// is `/sys`, `/bin` or below either, once resolved, through the handle `sys`, as a path
+/// below the image's root, and gets the image's own files, whatever its view shows under
+/// those names. Every other path goes to the view. The decision is made after the path is
+/// resolved against the working directory, which the asker chose too.
+#[test]
+fn secure_opens_the_image_through_sys() {
+    use Road::{Sys, View};
+    // (the working directory, the path the program gives, the road, what is asked there)
+    let cases: &[(&str, &str, Road, &str)] = &[
+        // The brief's four.
+        ("/tmp", "/sys/lib/x", Sys, "lib/x"),
+        ("/tmp", "/bin/x", Sys, "bin/x"),
+        ("/tmp", "/sys", Sys, ""),
+        ("/tmp", "/bin/../bin/x", Sys, "bin/x"),
+        // The image's two names themselves, and spellings of them.
+        ("/tmp", "/bin", Sys, "bin"),
+        ("/tmp", "/sys/", Sys, ""),
+        ("/tmp", "//sys//lib/./x", Sys, "lib/x"),
+        ("/tmp", "/sys/lib/../lib/x", Sys, "lib/x"),
+        ("/tmp", "/sys/bin/x", Sys, "bin/x"),
+        // Climbing into the image, from the root and from the working directory.
+        ("/tmp", "/tmp/../sys/lib/x", Sys, "lib/x"),
+        ("/tmp", "../sys/lib/x", Sys, "lib/x"),
+        ("/tmp", "../bin/x", Sys, "bin/x"),
+        ("/tmp", "/bin/../../../sys/lib/x", Sys, "lib/x"),
+        // A working directory inside the image (pre-flight A12 c): a relative path.
+        ("/sys/lib", "x", Sys, "lib/x"),
+        ("/sys/lib", ".", Sys, "lib"),
+        ("/sys/lib", "..", Sys, ""),
+        ("/sys/lib", "../../bin/x", Sys, "bin/x"),
+        ("/bin", "x", Sys, "bin/x"),
+        ("/sys", "lib/x", Sys, "lib/x"),
+        // Not the image: other folders, names that only start like it, and paths that
+        // climb out of it.
+        ("/tmp", "/tmp/x", View, "/tmp/x"),
+        ("/tmp", "x", View, "/tmp/x"),
+        ("/tmp", "/system/x", View, "/system/x"),
+        ("/tmp", "/sys/../tmp/x", View, "/tmp/x"),
+        ("/tmp", "/bin/../tmp/x", View, "/tmp/x"),
+        ("/sys/lib", "../../tmp/x", View, "/tmp/x"),
+        ("/sys/lib", "../../../../tmp/x", View, "/tmp/x"),
+        ("/bin", "../system/x", View, "/system/x"),
+        ("/sys/lib", "/tmp/x", View, "/tmp/x"),
+    ];
+    for &(cwd, path, road, asked) in cases {
+        let mut p = started(cwd, MARKED, true);
+        let seen = p.os().asks.len();
+        let got = contents(&mut p, path);
+        assert_eq!(asked_since(&p, seen), [(road, asked)], "{path} from {cwd}");
+        // A folder opens; a file holds what its own root holds under that name.
+        if asked.ends_with('x') {
+            let want = if road == Sys { IMAGES } else { VIEWS };
+            assert_eq!(got.as_deref(), Ok(want), "{path} from {cwd}");
+        } else {
+            assert!(got.is_ok(), "{path} from {cwd}: {got:?}");
+        }
+        // `stat`, `access` and `openat` take the same road as `open`.
+        let c = CString::new(path).unwrap();
+        let mut st = [0u8; 144];
+        for (n, args) in [
+            (nr::STAT, [c.as_ptr() as u64, st.as_mut_ptr() as u64, 0]),
+            (nr::ACCESS, [c.as_ptr() as u64, 0, 0]),
+            (nr::OPENAT, [-100i64 as u64, c.as_ptr() as u64, 0]),
+        ] {
+            let seen = p.os().asks.len();
+            assert!(call(&mut p, n, &args) >= 0, "call {n} {path} from {cwd}");
+            assert_eq!(
+                asked_since(&p, seen),
+                [(road, asked)],
+                "call {n} {path} from {cwd}"
+            );
+        }
+    }
+    // Names in the view that are not the image's are never sent to `sys`, and nothing that
+    // is sent there can climb: no leading slash, no `.` or `..`, no empty part (the fake
+    // fails the test on one; said here once more over everything asked).
+    let mut p = started("/sys/lib", MARKED, true);
+    for path in [
+        "/sysx",
+        "/binx/x",
+        "/sys.d/x",
+        "/boot/hello",
+        "/tmp/sys/lib/x",
+        "/tmp/bin/x",
+        "/",
+        "../..",
+        "/sys/../..",
+        "/bin/..",
+    ] {
+        let seen = p.os().asks.len();
+        let _ = open(&mut p, path, 0);
+        let asked = asked_since(&p, seen);
+        assert_eq!(asked.len(), 1, "{path}");
+        assert_eq!(asked[0].0, View, "{path}");
+    }
+    for (road, what) in &p.os().asks {
+        if *road == Sys {
+            assert!(sumi_proto::path::check(what, false).is_ok(), "{what}");
+        }
+    }
+    // `/dev/null` is still answered here, with nothing asked.
+    let seen = p.os().asks.len();
+    assert_eq!(contents(&mut p, "/dev/null"), Ok(Vec::new()));
+    assert_eq!(p.os().asks.len(), seen);
+
+    // The pure rule the routing uses, for every case above and the edges.
+    for (path, below) in [
+        ("/sys", Some("")),
+        ("/sys/lib/x", Some("lib/x")),
+        ("/bin", Some("bin")),
+        ("/bin/x", Some("bin/x")),
+        ("/sys/bin/x", Some("bin/x")),
+        ("/", None),
+        ("/sysx", None),
+        ("/system/x", None),
+        ("/binx", None),
+        ("/bi", None),
+        ("/tmp/sys", None),
+        ("/tmp/bin/x", None),
+        ("/boot/bin/x", None),
+    ] {
+        assert_eq!(image_path(path), below, "{path}");
+    }
+
+    // The requests that change a folder go where its files are opened: to the image's
+    // server through `sys` (which is read-only and refuses them itself: invariant B2).
+    let mut p = started("/tmp", MARKED, true);
+    let (dir, file, gone, other) = (
+        CString::new("/sys/new").unwrap(),
+        CString::new("/bin/x").unwrap(),
+        CString::new("/bin/y").unwrap(),
+        CString::new("/tmp/y").unwrap(),
+    );
+    let seen = p.os().asks.len();
+    assert_eq!(call(&mut p, nr::MKDIR, &[dir.as_ptr() as u64, 0o755]), 0);
+    assert_eq!(asked_since(&p, seen), [(Sys, "mkdir new in ")]);
+    assert_eq!(p.os().made, ["@sys/new"]);
+    let seen = p.os().asks.len();
+    let renamed = call(
+        &mut p,
+        nr::RENAME,
+        &[file.as_ptr() as u64, gone.as_ptr() as u64],
+    );
+    assert_eq!(renamed, 0);
+    assert_eq!(asked_since(&p, seen), [(Sys, "rename x to y in bin")]);
+    let seen = p.os().asks.len();
+    assert_eq!(call(&mut p, nr::UNLINK, &[gone.as_ptr() as u64]), 0);
+    assert_eq!(
+        asked_since(&p, seen),
+        [(Sys, "bin/y"), (Sys, "unlink y in bin")]
+    );
+    // The view's file of that name was not touched by any of it.
+    assert_eq!(p.os().files["/bin/x"], VIEWS);
+    assert!(!p.os().files.contains_key("@sys/bin/x"));
+    assert!(!p.os().files.contains_key("@sys/bin/y"));
+    // Between the image and the view there is no rename: two servers, and neither is asked.
+    let seen = p.os().asks.len();
+    for (from, to) in [(&dir, &other), (&other, &dir)] {
+        let renamed = call(
+            &mut p,
+            nr::RENAME,
+            &[from.as_ptr() as u64, to.as_ptr() as u64],
+        );
+        assert_eq!(renamed, err(EXDEV));
+    }
+    assert_eq!(p.os().asks.len(), seen);
+}
+
+/// Phase 7.7 Task 8 (invariant A8): a marked process that was given no `sys` handle cannot
+/// reach the image at all. Every call on a path at or below `/sys` or `/bin` is `EACCES`,
+/// and the view is not asked about it: it fails closed instead of falling back to the
+/// names its asker chose. Its other paths work as before.
+#[test]
+fn secure_without_sys_fails_closed() {
+    let mut p = started("/sys/lib", MARKED, false);
+    let seen = p.os().asks.len();
+    for path in [
+        "/sys/lib/x",
+        "/bin/x",
+        "/sys",
+        "/bin",
+        "/bin/../bin/x",
+        "/tmp/../sys/lib/x",
+        "x",
+        ".",
+        "../../bin/x",
+        LIBRARY,
+    ] {
+        assert_eq!(open(&mut p, path, 0), err(EACCES), "open {path}");
+        let c = CString::new(path).unwrap();
+        let mut st = [0u8; 144];
+        for (n, args) in [
+            (nr::STAT, [c.as_ptr() as u64, st.as_mut_ptr() as u64, 0]),
+            (nr::ACCESS, [c.as_ptr() as u64, 0, 0]),
+            (nr::OPENAT, [-100i64 as u64, c.as_ptr() as u64, 0]),
+            (nr::MKDIR, [c.as_ptr() as u64, 0o755, 0]),
+            (nr::UNLINK, [c.as_ptr() as u64, 0, 0]),
+            (nr::RENAME, [c.as_ptr() as u64, c.as_ptr() as u64, 0]),
+        ] {
+            assert_eq!(call(&mut p, n, &args), err(EACCES), "call {n} {path}");
+        }
+        // To make a file there is refused the same way.
+        assert_eq!(open(&mut p, path, O_WRONLY | O_CREAT), err(EACCES));
+    }
+    // Nothing was asked of anyone: not of `sys` (there is none), not of the view.
+    assert_eq!(asked_since(&p, seen), []);
+    // A rename into or out of the image is refused before either side is asked.
+    let (inside, outside) = (
+        CString::new("/sys/lib/x").unwrap(),
+        CString::new("/tmp/x").unwrap(),
+    );
+    for (from, to) in [(&inside, &outside), (&outside, &inside)] {
+        let renamed = call(
+            &mut p,
+            nr::RENAME,
+            &[from.as_ptr() as u64, to.as_ptr() as u64],
+        );
+        assert_eq!(renamed, err(EACCES));
+    }
+    assert_eq!(asked_since(&p, seen), []);
+    // Everything else is the view's, as for any program; `/dev/null` opens (musl's start
+    // opens it for a marked program whose descriptors 0 to 2 are not all there).
+    assert_eq!(contents(&mut p, "/tmp/x").as_deref(), Ok(VIEWS));
+    assert_eq!(contents(&mut p, "/system/x").as_deref(), Ok(VIEWS));
+    assert_eq!(contents(&mut p, "../../tmp/x").as_deref(), Ok(VIEWS));
+    assert_eq!(contents(&mut p, "/dev/null"), Ok(Vec::new()));
+    // And no file it can open gives it code.
+    let fd = open(&mut p, COPY, 0);
+    assert!(fd >= 0);
+    assert_eq!(
+        mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0),
+        err(EACCES)
+    );
+}
+
+/// Phase 7.7 Task 8 (invariant A8): the mark is the starter's to set. A start without it
+/// that was handed a handle named `sys` all the same never uses it: every path goes to the
+/// process's own view, the image's included, and code is mapped as for any program (P11).
+#[test]
+fn unmarked_start_ignores_a_sys_handle() {
+    let fresh = || {
+        // The handle is there, and no flags were ever applied.
+        let mut fake = Fake::new();
+        fake.has_sys = true;
+        Posix::new(fake, b"/sys/lib", false)
+    };
+    for mut p in [started("/sys/lib", 0, true), fresh()] {
+        assert!(!p.secure());
+        for path in ["/sys/lib/x", "/bin/x", "x", "../../bin/x"] {
+            assert_eq!(contents(&mut p, path).as_deref(), Ok(VIEWS), "{path}");
+        }
+        assert!(contents(&mut p, "/sys").is_ok());
+        let c = CString::new("/sys/lib/x").unwrap();
+        let mut st = [0u8; 144];
+        assert_eq!(
+            call(
+                &mut p,
+                nr::STAT,
+                &[c.as_ptr() as u64, st.as_mut_ptr() as u64]
+            ),
+            0
+        );
+        assert_eq!(u64_at(&st, 48), VIEWS.len() as u64);
+        // The view's library gives code, as before this task: its server shares it.
+        let fd = open(&mut p, LIBRARY, 0);
+        assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+        assert_eq!(p.os().slices.values().collect::<Vec<_>>(), [LIBRARY]);
+        // Not one request went to `sys`.
+        assert!(!p.os().asks.is_empty());
+        assert!(
+            p.os().asks.iter().all(|(road, _)| *road == Road::View),
+            "{:?}",
+            p.os().asks
+        );
+    }
+}
+
+/// Phase 7.7 Task 8 (pre-flight A6; invariant A8, what the three locks give together): a
+/// marked process maps code only from a file it opened through `sys`. A file it opened
+/// through its view gives none, whatever its path and whatever its server hands out: a name
+/// its asker bound to the image's own files (`/alt` here), a server of the asker's that
+/// hands out any pages of the image it likes under a library's name. The refusal comes
+/// before the server is asked for anything. The same descriptors give an unmarked process
+/// code as before (the window this task closes), and a marked one still reads them as data
+/// (owner's ruling R4).
+#[test]
+fn secure_maps_code_only_from_sys() {
+    const ALT: &str = "/alt/libgreet.so";
+    let with_alt = |flags: u8| {
+        let mut p = started("/tmp", flags, true);
+        let os = p.os_mut();
+        os.dirs.push("/alt".into());
+        os.files.insert(ALT.into(), library());
+        os.shares.push("/alt/".into());
+        p
+    };
+
+    // Through `sys`: the image's own library, mapped to run from the file's own object,
+    // as an unmarked process maps the view's (`file_map_reserves_the_span_and_maps_what_exists`).
+    let mut p = with_alt(MARKED);
+    let fd = open(&mut p, LIBRARY, 0);
+    assert_eq!(
+        p.os().asks.last(),
+        Some(&(Road::Sys, "lib/libgreet.so".to_string()))
+    );
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        (a + PAGE) as i64
+    );
+    assert_eq!(
+        p.os().slices.values().collect::<Vec<_>>(),
+        ["@sys/lib/libgreet.so"]
+    );
+    use Page::{Hole, Shared};
+    assert_eq!(pages(&p, a), [Shared, Shared, Shared, Hole, Hole]);
+    assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+
+    // Through the view, three ways to the same bytes: a name bound to the image's files
+    // (its server shares them), a copy in `/tmp`, and `/boot`.
+    for path in [ALT, COPY, "/boot/hello"] {
+        let fd = open(&mut p, path, 0);
+        assert!(fd >= 0, "{path}");
+        assert_eq!(p.os().asks.last().unwrap().0, Road::View, "{path}");
+        let (vm, asked) = (p.os().vm.len(), p.os().asked);
+        for (prot, flags) in [
+            (PROT_RX, MAP_PRIVATE),
+            (PROT_EXEC, MAP_PRIVATE),
+            (PROT_RX, MAP_SHARED),
+        ] {
+            assert_eq!(
+                mmap(&mut p, 0, 3 * PAGE, prot, flags, fd, 0),
+                err(EACCES),
+                "{path} {prot} {flags}"
+            );
+        }
+        // Nothing reserved or mapped, and the file's server was not asked for its object.
+        assert_eq!(p.os().vm.len(), vm, "{path}");
+        assert_eq!(p.os().asked, asked, "{path}");
+    }
+    // What musl's linker does with a library found under such a name: the span, to read,
+    // which works (data, R4: here the file's own pages, read-only); then the code segment
+    // at its place, which is refused and changes nothing. musl gives the library up.
+    let fd = open(&mut p, ALT, 0);
+    let b = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(pages(&p, b), [Shared, Shared, Shared, Hole, Hole]);
+    let vm = p.os().vm.len();
+    assert_eq!(
+        mmap(
+            &mut p,
+            b + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        err(EACCES)
+    );
+    assert_eq!(p.os().vm.len(), vm);
+    assert_eq!(pages(&p, b), [Shared, Shared, Shared, Hole, Hole]);
+    // `mprotect` gives no page execute either (P10): there is no second way.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[b + PAGE, PAGE, PROT_RX]),
+        err(EACCES)
+    );
+
+    // A descriptor the starter handed in (a file as stdin, say) was not opened through
+    // `sys`, even when it is the image's own file on the image's own server: the rule goes
+    // by how this process came by the descriptor, never by what the file says it is.
+    let (conn, _) = p.os_mut().open(Road::Sys, "lib/libgreet.so", 0).unwrap();
+    let handed = p
+        .fds()
+        .insert(Fd::File(File::new(conn, true, false, false)))
+        .unwrap();
+    assert_eq!(
+        mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, handed.into(), 0),
+        err(EACCES)
+    );
+    assert!(
+        mmap(
+            &mut p,
+            0,
+            3 * PAGE,
+            PROT_READ,
+            MAP_PRIVATE,
+            handed.into(),
+            0
+        ) > 0
+    );
+
+    // The window, for the record: the same name in an unmarked process gives code, since
+    // its server hands out an object (only P11's rule applies there).
+    let mut p = with_alt(0);
+    let fd = open(&mut p, ALT, 0);
+    assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+    assert_eq!(p.os().slices.values().collect::<Vec<_>>(), [ALT]);
 }

@@ -338,9 +338,25 @@ pub fn gives_job(path: &str) -> bool {
     SHELLS.contains(&path)
 }
 
+/// What the name of a variable the C library's run-time linker acts on starts with
+/// (`LD_PRELOAD`, `LD_LIBRARY_PATH`, and whatever a later linker adds).
+pub const LD_PREFIX: &str = "LD_";
+
+/// `env` without every variable whose name starts with `LD_` ([`LD_PREFIX`], in exactly that
+/// case; `LD_` itself too), the rest in its order: the first of the broker's three locks
+/// (phase 7.7 Task 8, invariant A8). Only the name decides: a value is never read, and a
+/// name given twice goes twice. The whole family goes, known to the linker or not, so a
+/// variable a later linker learns cannot slip through a list.
+pub fn strip_ld(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.retain(|(name, _)| !name.starts_with(LD_PREFIX));
+    env
+}
+
 /// A `RUN_AS_ROOT`'s start-up message as the child gets it: its arguments after the program's
-/// own name, its environment, its working directory, all text, and the requester's terminal
-/// marks (phase 7.5b: which of the streams it passes are the console's).
+/// own name, its environment without the `LD_*` variables ([`strip_ld`]), its working
+/// directory, all text, and the requester's terminal marks (phase 7.5b: which of the streams
+/// it passes are the console's). It has no flags: the requester's are not passed on, and
+/// `privd` marks the start itself (phase 7.7 Task 8, invariant A8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupParts {
     pub args: Vec<String>,
@@ -350,7 +366,8 @@ pub struct StartupParts {
 }
 
 /// `bytes` (a start-up message) read, or `None` if it does not decode or is not all text:
-/// read before any box is shown (task 5 review M3).
+/// read before any box is shown (task 5 review M3). The environment comes back without its
+/// `LD_*` variables: this is the one road from the requester's message to the child's.
 pub fn startup_parts(bytes: &[u8]) -> Option<StartupParts> {
     let startup = sumi_proto::startup::Startup::decode(bytes).ok()?;
     let text = |b: &[u8]| std::str::from_utf8(b).ok().map(str::to_string);
@@ -367,7 +384,7 @@ pub fn startup_parts(bytes: &[u8]) -> Option<StartupParts> {
         .collect::<Option<Vec<_>>>()?;
     Some(StartupParts {
         args,
-        env,
+        env: strip_ld(env),
         cwd: text(startup.cwd)?,
         terminal: startup.terminal,
     })

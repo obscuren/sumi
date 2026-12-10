@@ -284,6 +284,7 @@ fn startup_read_before_the_box() {
         env: vec![(b"HOME", b"/home/test")],
         cwd: b"/home/test",
         terminal: 0,
+        flags: 0,
     };
     let mut bytes = vec![0u8; startup.encoded_len()];
     let n = startup.encode(&mut bytes).unwrap();
@@ -297,6 +298,7 @@ fn startup_read_before_the_box() {
         env: vec![],
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     let mut bytes = vec![0u8; not_text.encoded_len()];
     let n = not_text.encode(&mut bytes).unwrap();
@@ -440,11 +442,126 @@ fn marks_passed_to_the_child() {
             env: vec![],
             cwd: b"/",
             terminal: marks,
+            flags: 0,
         };
         let mut bytes = vec![0u8; startup.encoded_len()];
         let n = startup.encode(&mut bytes).unwrap();
         assert_eq!(startup_parts(&bytes[..n]).unwrap().terminal, marks);
     }
+}
+
+/// `pairs` as owned text.
+fn env_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Phase 7.7 Task 8 (invariant A8, the first lock): every variable whose name starts with
+/// `LD_`, in exactly that case, is taken out of a root program's environment, whatever its
+/// value and however often it is given; every other variable stays, in its order, whatever
+/// its value says.
+#[test]
+fn strips_every_ld_variable() {
+    let given = env_of(&[
+        ("PATH", "/bin"),
+        ("LD_PRELOAD", "/sys/lib/libshout.so"),
+        ("ld_preload", "/sys/lib/libshout.so"),
+        ("LD_LIBRARY_PATH", "/sys/lib/second"),
+        ("XLD_PRELOAD", "x"),
+        ("LD_AUDIT", "/sys/lib/libshout.so"),
+        ("LD_", "x"),
+        // An empty value goes too: the name alone decides.
+        ("LD_PRELOAD", ""),
+        // A name given twice goes twice (pre-flight A12 d).
+        ("LD_PRELOAD", "/sys/lib/second/libgreet.so"),
+        // A value is never read: one that looks like a variable stays with its name.
+        ("NOTE", "LD_PRELOAD=/sys/lib/libshout.so"),
+        ("Ld_PRELOAD", "x"),
+        ("LD", "x"),
+        ("_LD_PRELOAD", "x"),
+        ("LD_DEBUG", "all"),
+        ("HOME", "/home/test"),
+    ]);
+    let kept = env_of(&[
+        ("PATH", "/bin"),
+        ("ld_preload", "/sys/lib/libshout.so"),
+        ("XLD_PRELOAD", "x"),
+        ("NOTE", "LD_PRELOAD=/sys/lib/libshout.so"),
+        ("Ld_PRELOAD", "x"),
+        ("LD", "x"),
+        ("_LD_PRELOAD", "x"),
+        ("HOME", "/home/test"),
+    ]);
+    assert_eq!(strip_ld(given), kept);
+    // Nothing to strip, and nothing at all.
+    assert_eq!(strip_ld(kept.clone()), kept);
+    assert_eq!(strip_ld(Vec::new()), Vec::new());
+    // Only `LD_` variables: nothing is left.
+    let only = env_of(&[("LD_PRELOAD", "a"), ("LD_LIBRARY_PATH", "b")]);
+    assert_eq!(strip_ld(only), Vec::new());
+}
+
+/// A start-up message as `sudo` sends it, with `env` and `flags`.
+fn run_startup(env: &[(&[u8], &[u8])], flags: u8) -> Vec<u8> {
+    let startup = sumi_proto::startup::Startup {
+        args: vec![b"cgreet", b"x"],
+        env: env.to_vec(),
+        cwd: b"/tmp",
+        terminal: 0b111,
+        flags,
+    };
+    let mut bytes = vec![0u8; startup.encoded_len()];
+    let n = startup.encode(&mut bytes).unwrap();
+    bytes.truncate(n);
+    bytes
+}
+
+/// Phase 7.7 Task 8 (invariant A8): what `run_as_root` builds the child's start from
+/// ([`startup_parts`]) has the asker's environment without its `LD_*` variables, so the strip
+/// cannot be left out on the way to the spawn.
+#[test]
+fn root_environment_has_no_ld_variables() {
+    let bytes = run_startup(
+        &[
+            (b"LD_PRELOAD", b"/sys/lib/libshout.so"),
+            (b"PATH", b"/bin"),
+            (b"LD_LIBRARY_PATH", b"/sys/lib/second"),
+            (b"TERM", b"sumi"),
+            (b"LD_PRELOAD", b""),
+        ],
+        0,
+    );
+    let parts = startup_parts(&bytes).unwrap();
+    assert_eq!(parts.env, env_of(&[("PATH", "/bin"), ("TERM", "sumi")]));
+    // The rest is the asker's, as before.
+    assert_eq!(parts.args, ["x"]);
+    assert_eq!(parts.cwd, "/tmp");
+    assert_eq!(parts.terminal, 0b111);
+}
+
+/// Phase 7.7 Task 8 (pre-flight A12 b): the mark is `privd`'s to set, never the asker's to
+/// give or to withhold. `privd` builds the child's message itself from [`StartupParts`],
+/// which has no flags: the asker's message with the mark and without it read the same
+/// (`run_as_root` marks every start; the fude-libs boot's `s10.out` shows it).
+#[test]
+fn askers_flags_are_not_passed_on() {
+    let env: &[(&[u8], &[u8])] = &[(b"PATH", b"/bin")];
+    let unmarked = startup_parts(&run_startup(env, 0)).unwrap();
+    let marked = startup_parts(&run_startup(env, sumi_proto::startup::FLAG_SECURE)).unwrap();
+    assert_eq!(unmarked, marked);
+    // The parts hold exactly these four things (a new field must be thought about here).
+    let StartupParts {
+        args: _,
+        env: _,
+        cwd: _,
+        terminal: _,
+    } = marked;
+    // A flag that means nothing is a message that does not read: refused before any box.
+    let mut bad = run_startup(env, 0);
+    *bad.last_mut().unwrap() = 0b10;
+    assert_eq!(startup_parts(&bad), None);
 }
 
 /// Phase 7.7 Task 4: the one shell is `/bin/fude`, the image's (Fude left `/boot/bin`).

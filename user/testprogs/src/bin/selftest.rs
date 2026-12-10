@@ -192,7 +192,7 @@ use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{self, Events, InputEvent};
 use sumi_proto::keeper::Keep;
 use sumi_proto::rtc::{GetTime, Time};
-use sumi_proto::startup::Startup;
+use sumi_proto::startup::{FLAG_SECURE, Startup};
 use sumi_proto::{
     BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
 };
@@ -586,8 +586,10 @@ fn startup_message(env: &Env) -> Result<(), String> {
         args: vec![b"startup_child".as_slice(), b"one", b"two"],
         env: vec![(b"X".as_slice(), b"1".as_slice())],
         cwd: b"/boot",
-        // Version 2's terminal marks travel with the rest (phase 7.5b Task 5).
+        // Version 2's terminal marks travel with the rest (phase 7.5b Task 5), and version
+        // 3's flags (phase 7.7 Task 8).
         terminal: 0b101,
+        flags: FLAG_SECURE,
     };
     let bytes = encode_startup(&sent)?;
     let pad = vec![b'p'; MSG_MAX_BYTES];
@@ -656,6 +658,7 @@ fn garbled_startup() -> Result<Vec<u8>, String> {
         env: vec![(b"X".as_slice(), b"1".as_slice())],
         cwd: b"/boot",
         terminal: 0,
+        flags: 0,
     })?;
     ensure(Startup::decode(&bytes).is_ok(), || {
         "the message to garble does not decode".to_string()
@@ -702,6 +705,7 @@ fn std_start_out_of_memory(env: &Env) -> Result<(), String> {
         env: Vec::new(),
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     })?;
     let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
         .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;

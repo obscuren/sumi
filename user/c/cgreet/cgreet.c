@@ -4,6 +4,8 @@
  *
  *   cgreet              what the library says, and who runs it
  *   cgreet dlopen       the library opened again by name and by path: one library
+ *   cgreet load PATH…   each library opened by its path, in turn (phase 7.7 Task 8):
+ *                       what it says its name is, or why it was not loaded
  *   cgreet text         asks for write on code and constants, each way there is: refused
  *   cgreet smash WHAT   does what must not go through; the kernel ends it there
  *                       (writes: relro, its own constant table; librelro, the
@@ -158,6 +160,22 @@ int main(int argc, char **argv)
 		const char *(*name)(void) = (const char *(*)(void))dlsym(by_path, "greet_name");
 		printf("cgreet: dlopen %s same %d\n", name ? name() : "-", by_name == by_path);
 		return 0;
+	}
+	if (argc > 2 && !strcmp(argv[1], "load")) {
+		/* Each path in turn: a library of its own found there says its name; one
+		 * that cannot be loaded leaves musl's reason. How many were not loaded. */
+		int refused = 0;
+		for (int i = 2; i < argc; i++) {
+			void *lib = dlopen(argv[i], RTLD_NOW | RTLD_LOCAL);
+			if (!lib) {
+				printf("cgreet: load %s: %s\n", argv[i], dlerror());
+				refused++;
+				continue;
+			}
+			const char *(*name)(void) = (const char *(*)(void))dlsym(lib, "greet_name");
+			printf("cgreet: load %s: %s\n", argv[i], name ? name() : "-");
+		}
+		return refused;
 	}
 	printf("cgreet: %s %d uid %d\n", own_table[0](), greet_add(2, 3), (int)getuid());
 	return 0;

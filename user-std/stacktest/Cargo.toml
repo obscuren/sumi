@@ -7,13 +7,17 @@ publish = false
 
 # The fude-start boot's stack checks (phase 7.5b Task 3): `stacktest` recurses through its main
 # stack or a thread's, and reports what its pipeline's job is charged; `bigstack` asks in its
-# file for a main stack over the most, so it never starts.
+# file for a main stack over the most, so it never starts. `stacktest secure…` is the
+# fude-libs boot's starter of marked C programs (phase 7.7 Task 8).
 
 [dependencies]
 # `job_usage` (`stacktest usage`, `stacktest giveback`).
 sumi-sys = { path = "../../user/sumi-sys" }
-# `touch_stack` (`stacktest usage`), `stack::give_back_below` (`stacktest giveback`).
+# `touch_stack` (`stacktest usage`), `stack::give_back_below` (`stacktest giveback`), the
+# namespace client (`stacktest secure…`).
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+# The `Open` flags, the node kinds and the statuses' names (`stacktest secure…`).
+sumi-proto = { path = "../../crates/sumi-proto" }
 
 [[bin]]
 name = "stacktest"

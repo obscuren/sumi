@@ -35,6 +35,16 @@
 //! `_dlstart` instead ([`crate::dlstart`]), which does the same work ([`entry::begin`]) and
 //! hands musl's run-time linker a vector that describes the program ([`Dynamic`]), on the
 //! main stack.
+//!
+//! **A marked start** (phase 7.7 Task 8, invariant A8). When the start-up message's flags
+//! hold `FLAG_SECURE`, the starter gave the program more authority than whoever chose its
+//! environment (`privd`, for `sudo`). The vector then says `AT_SECURE = 1`, in a dynamic
+//! program's (where the entry is always there, 0 otherwise) and in a static one's (which
+//! has it only then, and is otherwise as it was): musl sets `libc.secure`, ignores
+//! `LD_PRELOAD` and `LD_LIBRARY_PATH`, and makes sure descriptors 0–2 are open. The handle
+//! `sys`, the system image as the starter sees it, is kept, and the process's Linux state
+//! is told ([`crate::calls::Posix::mark`]): the image's paths go through `sys` and code is
+//! mapped only from there. The mark is not inherited: nothing here passes it on.
 
 use alloc::vec::Vec;
 
@@ -148,15 +158,12 @@ pub struct Dynamic {
     pub uid: u32,
     /// Its primary group: `AT_GID` and `AT_EGID`.
     pub gid: u32,
-    /// `AT_SECURE`: whether the start is marked as one with more authority than its asker
-    /// (phase 7.7 Task 8; never before it).
-    pub secure: bool,
 }
 
 impl Dynamic {
     /// For the program whose ELF header is `ehdr` (at least its 64 bytes), in memory at the
     /// address `at`, with `libc.so` at `base`, the program's entry point `entry` and the
-    /// process's `uid` and `gid`; unmarked. `None` if `ehdr` is short or no ELF header:
+    /// process's `uid` and `gid`. `None` if `ehdr` is short or no ELF header:
     /// nothing was loaded as a program (`libc.so` was started as one itself).
     pub fn of_program(
         ehdr: &[u8],
@@ -175,7 +182,6 @@ impl Dynamic {
             entry,
             uid,
             gid,
-            secure: false,
         })
     }
 }
@@ -207,12 +213,18 @@ impl Vector {
     /// `AT_PHDR`). That is a static program's. With `dynamic` (a dynamic program's, built
     /// in `libc.so`) the headers are `dynamic`'s and `headers` is not read, and the vector
     /// gains `AT_BASE`, `AT_ENTRY`, the four identity entries and `AT_SECURE`.
+    ///
+    /// `secure`: the start is marked (`FLAG_SECURE` in the start-up message, phase 7.7 Task
+    /// 8). `AT_SECURE` is then 1: in a dynamic vector, where it is 0 otherwise, and in a
+    /// static one, which has the entry only then (an unmarked static vector is as it always
+    /// was).
     pub fn build(
         args: &[&[u8]],
         env: &[(&[u8], &[u8])],
         random: [u8; 16],
         headers: Option<Headers>,
         dynamic: Option<Dynamic>,
+        secure: bool,
     ) -> Vector {
         // The strings first, all of them, so the buffer never moves once pointed into.
         let size = args.iter().map(|a| a.len() + 1).sum::<usize>()
@@ -262,8 +274,10 @@ impl Vector {
                 (AT_EUID, uid),
                 (AT_GID, gid),
                 (AT_EGID, gid),
-                (AT_SECURE, usize::from(d.secure)),
+                (AT_SECURE, usize::from(secure)),
             ]);
+        } else if secure {
+            aux.push((AT_SECURE, 1));
         }
         aux.push((AT_NULL, 0));
 
@@ -365,6 +379,8 @@ pub(crate) mod entry {
         // Where a panic in this library is reported, if the process has a log.
         let log = boot.take("debug_log");
         let ns = boot.take("ns");
+        // The system image as the starter sees it (a marked start's; never used otherwise).
+        let image = boot.take("sys");
         let tty = boot.take("tty:job").or_else(|| boot.take("tty"));
         let ctl = boot.take("ctl");
         let mut fds = Table::new();
@@ -386,13 +402,24 @@ pub(crate) mod entry {
             .env
             .iter()
             .any(|&(k, v)| k == b"SUMI_POSIX_TRACE" && v == b"1");
-        let mut posix = Posix::new(Sumi::new(ns, tty, ctl), startup.cwd, trace);
+        let mut posix = Posix::new(Sumi::new(ns, image, tty, ctl), startup.cwd, trace);
+        // The starter's mark (invariant A8): from here the image's paths go through `sys`
+        // (or nowhere, without one), and the vector says `AT_SECURE`.
+        posix.mark(startup.flags, image.is_some());
+        let secure = posix.secure();
         *posix.fds() = fds;
         let (headers, dynamic) = describe(&mut posix, log);
 
         let mut random = [0u8; 16];
         let _ = sumi_rt::random_get(&mut random);
-        let vector = Vector::build(&startup.args, &startup.env, random, headers, dynamic);
+        let vector = Vector::build(
+            &startup.args,
+            &startup.env,
+            random,
+            headers,
+            dynamic,
+            secure,
+        );
         // musl keeps `argv` and `environ` for the process's life.
         let words = vector.leak();
         drop(startup);

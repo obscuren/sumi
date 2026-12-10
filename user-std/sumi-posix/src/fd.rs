@@ -78,11 +78,16 @@ pub struct File {
     pub dir: bool,
     /// The file's own object, once `mmap` has asked for it.
     pub shared: Shared,
+    /// Opened through the handle `sys`, the system image as the starter of a marked start
+    /// gave it, and not through the process's own view (phase 7.7 Task 8, invariant A8). A
+    /// marked process maps code only from such a file.
+    pub through_sys: bool,
 }
 
 impl File {
     /// The file (or directory, if `dir`) on `conn`, at offset 0, not appending, its object
-    /// not asked for.
+    /// not asked for, and not opened through `sys` (a descriptor the starter handed in never
+    /// is).
     pub const fn new(conn: Handle, readable: bool, writable: bool, dir: bool) -> File {
         File {
             conn,
@@ -92,6 +97,7 @@ impl File {
             append: false,
             dir,
             shared: Shared::Unasked,
+            through_sys: false,
         }
     }
 }

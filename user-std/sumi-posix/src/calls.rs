@@ -115,6 +115,37 @@
 //! with (`sumi_proto::path::join_normalised`: lexical, `..` never past the root). Sumi has no
 //! links, no owners checked here (the server decides) and no `umask`.
 //!
+//! **A marked start** (phase 7.7 Task 8, invariant A8; [`Posix::mark`]). A program whose
+//! starter set `FLAG_SECURE` in its start-up message runs with more authority than whoever
+//! chose its environment, its working directory and its view (`sudo`: `privd` starts it as
+//! root with the asker's `ns`). Its starter also gave it the system image as the starter
+//! itself sees it, the handle `sys`. Then:
+//!
+//! - Every path that, once resolved, is `/sys`, `/bin` or below either goes to `sys`
+//!   ([`Road::Sys`]) as a path below the image's root (`/sys/lib/x` is `lib/x`, `/bin/x` is
+//!   `bin/x`: [`image_path`]), never to the view: for `open`, `openat`, `stat`, `access`,
+//!   `unlink`, `mkdir` and `rename` alike (the last three end at the image's server, which
+//!   is read-only; a rename between the image and the view is `EXDEV`). The path is decided
+//!   after it is resolved, so a relative path from a working directory inside the image
+//!   and one that climbs into it with `..` go to `sys`, and one that climbs out does not.
+//!   A path given to `sys` cannot climb: it holds no `..` once resolved, and a connection
+//!   to a directory never reaches above it (invariant N1).
+//! - Without a `sys` handle those calls fail with `EACCES`: a marked program with no image
+//!   of its starter's loads nothing (fail closed), and asks its view nothing about them.
+//! - `mmap` with `PROT_EXEC` works only on a descriptor opened through `sys`; on any other
+//!   (a file of the view, whatever its path and whatever its server hands out; a
+//!   descriptor the starter handed in) it is `EACCES` before the file's server is asked.
+//!   So a name in the view that leads to the image's files, or a server in the view that
+//!   hands out pages of the image, gives a marked program no code.
+//! - Every other path goes through the process's own view, as for any program (owner's
+//!   ruling R4: a root program's other files still come through the asker's view in phase
+//!   7.7).
+//!
+//! The start-up vector says `AT_SECURE = 1`, so musl ignores `LD_PRELOAD` and
+//! `LD_LIBRARY_PATH` and reads its path file, `/sys/etc/ld-musl-x86_64.path`, and every
+//! library through `sys`. An unmarked start does none of this: a handle `sys` it was given
+//! is never used.
+//!
 //! **Trace**: with `SUMI_POSIX_TRACE=1` in the environment, each call number is written to
 //! stderr once, the first time it is made, as `sumi-posix: call N`.
 //!
@@ -296,8 +327,9 @@ pub trait Os: Space {
     /// Writes to the stream end `h` what it has room for (at least a byte, waiting while it
     /// is full); `EPIPE` once the reader is gone.
     fn stream_write(&mut self, h: Handle, buf: &[u8]) -> Result<usize, Errno>;
-    /// Opens `path` with `dir::Open` flags: the connection and the node's kind.
-    fn open(&mut self, path: &str, flags: u32) -> Result<(Handle, u32), Errno>;
+    /// Opens `path`, on `road`, with `dir::Open` flags: the connection and the node's kind.
+    /// On [`Road::Sys`] with no `sys` handle: `EACCES`.
+    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), Errno>;
     /// One `Read` at `offset` of the file `conn`: how many bytes (0 at its end).
     fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno>;
     /// One `Write` at `offset` of the file `conn`: how many bytes it took.
@@ -312,12 +344,12 @@ pub trait Os: Space {
     fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno>;
     /// Closes a handle.
     fn close(&mut self, h: Handle);
-    /// Makes `name` in the directory `dir`.
-    fn mkdir(&mut self, dir: &str, name: &str, mode: u16) -> Result<(), Errno>;
-    /// Removes `name` from the directory `dir`.
-    fn unlink(&mut self, dir: &str, name: &str) -> Result<(), Errno>;
-    /// Renames `from` to `to`, both below the directory `dir`.
-    fn rename(&mut self, dir: &str, from: &str, to: &str) -> Result<(), Errno>;
+    /// Makes `name` in the directory `dir` (on `road`, as for [`Os::open`]).
+    fn mkdir(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), Errno>;
+    /// Removes `name` from the directory `dir` (on `road`).
+    fn unlink(&mut self, road: Road, dir: &str, name: &str) -> Result<(), Errno>;
+    /// Renames `from` to `to`, both below the directory `dir` (on `road`).
+    fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), Errno>;
     /// The monotonic clock, in nanoseconds since boot.
     fn monotonic_ns(&mut self) -> u64;
     /// The wall-clock time at boot, in nanoseconds since 1970 (0 if it cannot be read).
@@ -360,6 +392,12 @@ pub struct Posix<O: Os> {
     fds: Table,
     mem: Mappings,
     cwd: String,
+    /// Whether the start is marked ([`Posix::mark`]): the image's paths go to `sys`, and
+    /// code is mapped only from there.
+    secure: bool,
+    /// Whether a marked start was given the handle `sys`. Without it the image's paths are
+    /// refused.
+    has_sys: bool,
     trace: bool,
     /// The numbers the trace has written.
     traced: BTreeSet<i64>,
@@ -455,27 +493,59 @@ unsafe fn iovecs<'a>(iov: u64, count: u64) -> Result<Vec<&'a mut [u8]>, Errno> {
     Ok(out)
 }
 
-/// `p` (absolute, normalised) split into the directory that holds it and its last name;
-/// `None` for the root.
+/// Which of a process's two roots a path is sent to (phase 7.7 Task 8, invariant A8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Road {
+    /// The process's own view (its `ns`): the path as the program sees it, absolute.
+    View,
+    /// The system image as the starter of a marked start gave it (the handle `sys`): the
+    /// path below the image's root, with no leading slash (empty: the root itself).
+    Sys,
+}
+
+/// `path` (absolute, normalised) as a path below the system image's root, if it is in the
+/// image: `/sys` and what is below it (`/sys/lib/x` is `lib/x`, `/sys` itself the empty
+/// path), and `/bin` and what is below it (`/bin/x` is `bin/x`: every view's `/bin` is the
+/// image's `bin`, invariant N11). `None` for any other path, a name that only starts like
+/// one (`/system`, `/binx`) among them.
+pub fn image_path(path: &str) -> Option<&str> {
+    let below = |root: &str| match path.strip_prefix(root)? {
+        "" => Some(""),
+        rest => rest.strip_prefix('/'),
+    };
+    if let Some(rest) = below("/sys") {
+        return Some(rest);
+    }
+    // `bin/…`: the path less its leading slash.
+    below("/bin").map(|_| &path[1..])
+}
+
+/// `p` (normalised; absolute, or below a directory with no leading slash) split into the
+/// directory that holds it and its last name; `None` for the root (`/`, or the empty path).
 fn split(p: &str) -> Option<(&str, &str)> {
     match p.rfind('/') {
         Some(i) if i + 1 < p.len() => Some((&p[..i], &p[i + 1..])),
-        _ => None,
+        Some(_) => None,
+        None if p.is_empty() => None,
+        None => Some(("", p)),
     }
 }
 
-/// Where a rename of `old` to `new` (both absolute, normalised) is sent: the deepest directory
-/// holding both, and each path below it (as `std` on Sumi does it). `None` if either is the
-/// root.
+/// Where a rename of `old` to `new` (both normalised, both absolute or both below one
+/// directory with no leading slash) is sent: the deepest directory holding both, and each
+/// path below it (as `std` on Sumi does it). `None` if either is the root.
 fn rename_parts(old: &str, new: &str) -> Option<(String, String, String)> {
     let (old_dir, _) = split(old)?;
     let (new_dir, _) = split(new)?;
+    let absolute = old.starts_with('/');
     let a: Vec<&str> = old_dir.split('/').filter(|c| !c.is_empty()).collect();
     let b: Vec<&str> = new_dir.split('/').filter(|c| !c.is_empty()).collect();
     let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let mut dir = String::new();
     for c in &a[..common] {
-        dir.push('/');
+        if absolute || !dir.is_empty() {
+            dir.push('/');
+        }
         dir.push_str(c);
     }
     let rest = |p: &str| p[dir.len()..].trim_start_matches('/').to_string();
@@ -535,12 +605,43 @@ impl<O: Os> Posix<O> {
             fds: Table::new(),
             mem: Mappings::new(),
             cwd,
+            secure: false,
+            has_sys: false,
             trace,
             traced: BTreeSet::new(),
             warned: BTreeSet::new(),
             wall_at_boot: None,
             termios: None,
             interrupts: false,
+        }
+    }
+
+    /// Applies the start-up message's `flags` (`sumi_proto::startup`): with `FLAG_SECURE`
+    /// the start is marked (see the module docs), and `has_sys` says whether the starter
+    /// gave the handle `sys` (the [`Os`]'s [`Road::Sys`]). Without the flag nothing
+    /// changes, whatever `has_sys` says. Called once, before the program runs.
+    pub fn mark(&mut self, flags: u8, has_sys: bool) {
+        self.secure = flags & sumi_proto::startup::FLAG_SECURE != 0;
+        self.has_sys = self.secure && has_sys;
+    }
+
+    /// Whether the start is marked: `AT_SECURE` in the start-up vector.
+    pub fn secure(&self) -> bool {
+        self.secure
+    }
+
+    /// Where `path` (absolute, normalised: [`Posix::resolve`]'s) is sent, and as what. In a
+    /// marked process a path at or below `/sys` or `/bin` goes to `sys`, as a path below the
+    /// image's root, or is `EACCES` if the starter gave no `sys`; every other path, and
+    /// every path of an unmarked process, goes to the view as it is.
+    fn road<'p>(&self, path: &'p str) -> Result<(Road, &'p str), Errno> {
+        if !self.secure {
+            return Ok((Road::View, path));
+        }
+        match image_path(path) {
+            None => Ok((Road::View, path)),
+            Some(below) if self.has_sys => Ok((Road::Sys, below)),
+            Some(_) => Err(EACCES),
         }
     }
 
@@ -651,7 +752,8 @@ impl<O: Os> Posix<O> {
                 if path == DEV_NULL {
                     return unsafe { put(a[1], &null_stat()) }.map(|()| 0);
                 }
-                let (conn, kind) = self.os.open(&path, 0)?;
+                let (road, to) = self.road(&path)?;
+                let (conn, kind) = self.os.open(road, to, 0)?;
                 let stat = self.node_stat(conn, kind);
                 self.os.close(conn);
                 unsafe { put(a[1], &kstat(kind, &stat?)) }.map(|()| 0)
@@ -737,7 +839,8 @@ impl<O: Os> Posix<O> {
                 if path == DEV_NULL {
                     return Ok(0);
                 }
-                let (conn, _) = self.os.open(&path, 0)?;
+                let (road, to) = self.road(&path)?;
+                let (conn, _) = self.os.open(road, to, 0)?;
                 self.os.close(conn);
                 Ok(0)
             }
@@ -769,8 +872,13 @@ impl<O: Os> Posix<O> {
             nr::RENAME => {
                 let old = self.resolve(unsafe { c_str(a[0])? })?;
                 let new = self.resolve(unsafe { c_str(a[1])? })?;
-                let (dir, from, to) = rename_parts(&old, &new).ok_or(EBUSY)?;
-                match self.os.rename(&dir, &from, &to) {
+                let ((old_road, old), (new_road, new)) = (self.road(&old)?, self.road(&new)?);
+                if old_road != new_road {
+                    // Between the image and the view: two servers.
+                    return Err(EXDEV);
+                }
+                let (dir, from, to) = rename_parts(old, new).ok_or(EBUSY)?;
+                match self.os.rename(old_road, &dir, &from, &to) {
                     // Across servers, as across mounts on Linux.
                     Err(ENOTSUP) => Err(EXDEV),
                     other => other.map(|()| 0),
@@ -778,20 +886,22 @@ impl<O: Os> Posix<O> {
             }
             nr::MKDIR => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
-                let (dir, name) = split(&path).ok_or(EEXIST)?;
+                let (road, to) = self.road(&path)?;
+                let (dir, name) = split(to).ok_or(EEXIST)?;
                 self.os
-                    .mkdir(dir, name, a[1] as u16 & MODE_BITS)
+                    .mkdir(road, dir, name, a[1] as u16 & MODE_BITS)
                     .map(|()| 0)
             }
             nr::UNLINK => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
-                let (conn, kind) = self.os.open(&path, 0)?;
+                let (road, to) = self.road(&path)?;
+                let (conn, kind) = self.os.open(road, to, 0)?;
                 self.os.close(conn);
                 if kind == kind::DIR {
                     return Err(EISDIR);
                 }
-                let (dir, name) = split(&path).ok_or(EISDIR)?;
-                self.os.unlink(dir, name).map(|()| 0)
+                let (dir, name) = split(to).ok_or(EISDIR)?;
+                self.os.unlink(road, dir, name).map(|()| 0)
             }
             nr::ARCH_PRCTL if a[0] == ARCH_SET_FS => self.os.set_fs_base(a[1]).map(|()| 0),
             nr::ARCH_PRCTL => Err(EINVAL),
@@ -1096,7 +1206,8 @@ impl<O: Os> Posix<O> {
         if flags & O_DIRECTORY != 0 {
             open |= dir::DIRECTORY;
         }
-        let (conn, kind) = self.os.open(&path, open)?;
+        let (road, to) = self.road(&path)?;
+        let (conn, kind) = self.os.open(road, to, open)?;
         let is_dir = kind == kind::DIR;
         let refused = if is_dir && writable {
             Some(EISDIR)
@@ -1111,6 +1222,7 @@ impl<O: Os> Posix<O> {
         }
         let fd = Fd::File(File {
             append: flags & O_APPEND != 0,
+            through_sys: road == Road::Sys,
             ..File::new(conn, readable, writable, is_dir)
         });
         match self.fds.insert(fd) {
@@ -1239,6 +1351,12 @@ impl<O: Os> Posix<O> {
         if shared && write {
             return Err(EACCES);
         }
+        // A marked process takes code only from the image as its starter gave it: a file it
+        // opened through its view gives none, whatever its path is and whatever its server
+        // would hand out, and the server is not asked (invariant A8).
+        if exec && self.secure && !file.through_sys {
+            return Err(EACCES);
+        }
         // A mapping to write is a copy whatever the file is: its object is not asked for.
         let object = if write {
             Shared::No
@@ -1247,7 +1365,7 @@ impl<O: Os> Posix<O> {
         };
         // The one place that says whether a file gives executable pages (R1, invariant
         // P11): only one whose server handed out its object, which only the system image's
-        // does. (A6, Task 8: a marked process adds "and it was opened through `sys`".)
+        // does. (A marked process asked more above: the file was opened through `sys`.)
         if exec && !matches!(object, Shared::Object(..) | Shared::Empty) {
             return Err(EACCES);
         }

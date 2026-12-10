@@ -55,6 +55,7 @@ fn auxv_layout() {
         random,
         Some(headers),
         None,
+        false,
     );
     let w = v.words();
     assert_eq!(v.argv(), w.as_ptr());
@@ -98,7 +99,7 @@ fn auxv_has_no_sysinfo_ehdr() {
     let elf = image();
     let bytes = header_bytes(&elf);
     for headers in [Headers::from_elf(bytes, bytes.as_ptr() as usize), None] {
-        let v = Vector::build(&[b"p"], &[], [0; 16], headers, None);
+        let v = Vector::build(&[b"p"], &[], [0; 16], headers, None, false);
         let w = v.words();
         let aux = pairs(w, 4);
         assert!(aux.iter().all(|p| p.0 != AT_SYSINFO_EHDR), "{aux:?}");
@@ -108,7 +109,7 @@ fn auxv_has_no_sysinfo_ehdr() {
 
 #[test]
 fn no_arguments_and_no_environment() {
-    let v = Vector::build(&[], &[], [0; 16], None, None);
+    let v = Vector::build(&[], &[], [0; 16], None, None, false);
     let w = v.words();
     assert_eq!(&w[..3], [0, 0, 0]);
     let aux = pairs(w, 3);
@@ -143,7 +144,7 @@ fn no_own_stack() {
         assert!(!source.contains(gone), "start.rs still has {gone}");
     }
     // The vector is the same wherever it is built: the words stay valid for the vector's life.
-    let v = Vector::build(&[b"p"], &[(b"K", b"V")], [7; 16], None, None);
+    let v = Vector::build(&[b"p"], &[(b"K", b"V")], [7; 16], None, None, false);
     assert_eq!(string(v.words()[1]), "p");
 }
 
@@ -245,6 +246,7 @@ fn dynamic_vector_describes_the_program() {
         [3; 16],
         None,
         Some(dynamic),
+        false,
     );
     let aux = aux_of(&v, 3);
     let get = |t: usize| {
@@ -293,15 +295,96 @@ fn static_vector_is_unchanged() {
         [3; 16],
         headers,
         None,
+        false,
     );
     let tags: Vec<usize> = aux_of(&v, 3).iter().map(|p| p.0).collect();
     assert_eq!(
         tags,
         [AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_RANDOM, AT_NULL]
     );
-    let v = Vector::build(&[b"p"], &[], [3; 16], None, None);
+    let v = Vector::build(&[b"p"], &[], [3; 16], None, None, false);
     let tags: Vec<usize> = aux_of(&v, 1).iter().map(|p| p.0).collect();
     assert_eq!(tags, [AT_PAGESZ, AT_RANDOM, AT_NULL]);
+}
+
+/// Phase 7.7 Task 8 (pre-flight A11, invariant A8): a marked static start adds `AT_SECURE =
+/// 1` to its vector and nothing else (musl's static start then sets `libc.secure` and checks
+/// descriptors 0–2); an unmarked one is unchanged (`static_vector_is_unchanged`). A marked
+/// dynamic vector has the same entries as an unmarked one, with `AT_SECURE` 1 instead of 0,
+/// so its length, which `_dlstart` copies to the stack, does not depend on the mark.
+#[test]
+fn secure_static_start_sets_at_secure() {
+    let elf = image();
+    let bytes = header_bytes(&elf);
+    let headers = Headers::from_elf(bytes, bytes.as_ptr() as usize);
+    let build = |secure| {
+        Vector::build(
+            &[b"chello-static", b"one"],
+            &[(b"A", b"b")],
+            [3; 16],
+            headers,
+            None,
+            secure,
+        )
+    };
+    let (plain, marked) = (build(false), build(true));
+    let tags = |v: &Vector| -> Vec<usize> { aux_of(v, 3).iter().map(|p| p.0).collect() };
+    assert_eq!(
+        tags(&marked),
+        [
+            AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_RANDOM, AT_SECURE, AT_NULL
+        ]
+    );
+    let secure: Vec<usize> = aux_of(&marked, 3)
+        .iter()
+        .filter(|p| p.0 == AT_SECURE)
+        .map(|p| p.1)
+        .collect();
+    assert_eq!(secure, [1]);
+    // Nothing else changed: without that pair the two vectors' tags are the same.
+    let rest: Vec<usize> = tags(&marked)
+        .into_iter()
+        .filter(|&t| t != AT_SECURE)
+        .collect();
+    assert_eq!(rest, tags(&plain));
+    assert!(!tags(&plain).contains(&AT_SECURE));
+    // No headers at all (a file that is no ELF image): still only the one pair more.
+    let v = Vector::build(&[b"p"], &[], [3; 16], None, None, true);
+    let tags: Vec<usize> = aux_of(&v, 1).iter().map(|p| p.0).collect();
+    assert_eq!(tags, [AT_PAGESZ, AT_RANDOM, AT_SECURE, AT_NULL]);
+    // A dynamic vector: the same tags marked or not, the value 1 or 0.
+    let dynamic = Dynamic::of_program(bytes, bytes.as_ptr() as usize, 1, 2, 3, 4).unwrap();
+    let of = |secure| Vector::build(&[b"p"], &[], [3; 16], None, Some(dynamic), secure);
+    let (plain, marked) = (of(false), of(true));
+    let (plain, marked) = (aux_of(&plain, 1), aux_of(&marked, 1));
+    assert_eq!(plain.len(), 13);
+    assert_eq!(marked.len(), 13);
+    for (a, b) in plain.iter().zip(&marked) {
+        assert_eq!(a.0, b.0);
+        match a.0 {
+            AT_SECURE => assert_eq!((a.1, b.1), (0, 1)),
+            AT_RANDOM => {}
+            _ => assert_eq!(a.1, b.1, "tag {}", a.0),
+        }
+    }
+    // The start reads the mark from the start-up message's flags, tells the process's Linux
+    // state, and builds the vector from what that says, in both starts (they share `begin`).
+    let source = include_str!("../src/start.rs");
+    let begin = &source[source.find("pub(crate) fn begin(").unwrap()..];
+    let order = [
+        "let image = boot.take(\"sys\");",
+        "Sumi::new(ns, image, tty, ctl)",
+        "posix.mark(startup.flags, image.is_some());",
+        "let secure = posix.secure();",
+        "secure,\n        );",
+    ];
+    let mut at = 0;
+    for step in order {
+        let found = begin[at..]
+            .find(step)
+            .unwrap_or_else(|| panic!("`{step}` after byte {at}"));
+        at += found + step.len();
+    }
 }
 
 /// Pre-flight A2: `_dlstart`'s assembly puts the vector's words on the main stack, at
@@ -318,7 +401,7 @@ fn vector_words_fit_and_align() {
     let elf = image();
     let bytes = header_bytes(&elf);
     let dynamic = Dynamic::of_program(bytes, bytes.as_ptr() as usize, 1, 2, 3, 4).unwrap();
-    let v = Vector::build(&arg_refs, &env, [0; 16], None, Some(dynamic));
+    let v = Vector::build(&arg_refs, &env, [0; 16], None, Some(dynamic), false);
     assert_eq!(v.words().len(), 1 + 4096 + 1 + 4096 + 1 + 2 * 13);
     assert_eq!(v.words()[0], 4096);
     assert_eq!(string(v.words()[4096]), "a4095");
