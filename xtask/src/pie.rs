@@ -380,7 +380,9 @@ pub struct ImageChecked {
     pub dynamic: usize,
 }
 
-/// [`check_image_bin`] over the built files `programs` (read from disk).
+/// [`check_image_bin`] over the built files `programs` (read from disk). An error too if
+/// `programs` is not empty and none of them is in `bin/`: the checks would pass having
+/// looked at nothing.
 pub fn check_image(programs: &[(&str, std::path::PathBuf)]) -> Result<ImageChecked, String> {
     let mut files = Vec::new();
     for (path, src) in programs.iter().filter(|(path, _)| is_in_bin(path)) {
@@ -389,7 +391,16 @@ pub fn check_image(programs: &[(&str, std::path::PathBuf)]) -> Result<ImageCheck
         files.push((*path, elf));
     }
     let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
-    check_image_bin(&refs)
+    let checked = check_image_bin(&refs)?;
+    // Every image a build makes holds programs in `bin/` (the tools, at least); one that
+    // was given files and none of them there was not looked at (the 7.7 fix wave).
+    if checked.files == 0 && !programs.is_empty() {
+        return Err(format!(
+            "image checks: none of the image's {} files is in bin/, so nothing was checked",
+            programs.len()
+        ));
+    }
+    Ok(checked)
 }
 
 fn is_in_bin(path: &str) -> bool {
@@ -621,9 +632,16 @@ pub fn dynamic_table(elf: &[u8]) -> Result<DynamicTable, String> {
     Ok(table)
 }
 
-/// Made-up files for the tests of this module and of `musl::libc_so_binds_inside`.
+/// Made-up files for the tests of this module, of `musl::libc_so_binds_inside` and of the
+/// image's.
 #[cfg(test)]
 pub mod testing {
+    /// A program as the linker scripts lay one out (static, position-independent): what an
+    /// image's `bin/` may hold.
+    pub fn static_pie() -> Vec<u8> {
+        super::tests::build(3, &super::tests::good())
+    }
+
     /// A shared object of one segment (the whole file, at address 0) with a dynamic section:
     /// the relocations `rela` (`DT_RELA`) and `plt` (`DT_JMPREL`), each `(type, symbol name)`
     /// (an empty name: no symbol), the needed libraries `needed`, text relocations if
@@ -734,7 +752,7 @@ mod tests {
     const W: u32 = 2;
     const X: u32 = 1;
 
-    fn build(e_type: u16, phdrs: &[(u32, u32, u64, u64)]) -> Vec<u8> {
+    pub(super) fn build(e_type: u16, phdrs: &[(u32, u32, u64, u64)]) -> Vec<u8> {
         let mut b = vec![0u8; 64 + 56 * phdrs.len()];
         b[0..4].copy_from_slice(b"\x7fELF");
         (b[4], b[5], b[6]) = (2, 1, 1);
@@ -755,7 +773,7 @@ mod tests {
 
     /// The layout the linker scripts give: headers and read-only data, text, then the
     /// writable segment holding the RELRO run (with the dynamic section) and the data.
-    fn good() -> Vec<(u32, u32, u64, u64)> {
+    pub(super) fn good() -> Vec<(u32, u32, u64, u64)> {
         vec![
             (6, R, 0x40, 0x1c0),
             (PT_LOAD, R, 0, 0x800),
@@ -950,6 +968,25 @@ mod tests {
             std::path::PathBuf::from("/nonexistent/sumi-pie"),
         )];
         assert!(every_image_program_is_pie(&gone).is_err());
+        // The 7.7 fix wave (Task 9's review, m4): an image that was given files and has none
+        // in `bin/` fails, where it passed with "0 files" looked at (a wrong prefix in
+        // `is_in_bin` would have passed every image so). An image given no file at all, as
+        // the tests of the image's other parts make, has nothing to look at.
+        let no_bin = [with_conf.last().expect("the config file").clone()];
+        let e = check_image(&no_bin).unwrap_err();
+        assert!(
+            e.contains("none of the image's 1 files is in bin/")
+                && e.contains("nothing was checked"),
+            "{e}"
+        );
+        assert_eq!(
+            check_image(&[]),
+            Ok(ImageChecked {
+                files: 0,
+                dynamic: 0
+            })
+        );
+        assert_eq!(check_image(&with_conf).map(|c| c.files), Ok(2));
         std::fs::remove_dir_all(scratch()).unwrap();
     }
 

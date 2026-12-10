@@ -37,9 +37,10 @@
 //!   is cargo's to keep fresh, and the link takes a twentieth of a second).
 //! - **`lib/{Scrt1.o,crt1.o,crti.o,crtn.o}`** ([`START_FILES`]): musl's own `crt/`, as its
 //!   `Makefile` builds them. A dynamic program is linked between them.
-//! - **Checked** ([`check`]): `no_raw_syscalls` also over `obj-pic/`, before the link
+//! - **Checked** ([`check`], after the link, for every image that holds the library):
+//!   `no_raw_syscalls` also over `obj-pic/`, the objects as they are before the link
 //!   (`sumi-posix` inside `libc.so` does hold `syscall` instructions: it is the one place
-//!   that may); `libc_so_binds_inside` ([`libc_so_binds_inside`]: every relocation of
+//!   that may), and over the four start files; `libc_so_binds_inside` ([`libc_so_binds_inside`]: every relocation of
 //!   `libc.so` that is not relative names a symbol of `dynamic.list`, no `DT_NEEDED`, no
 //!   `DT_TEXTREL`); the file's layout ([`crate::pie::check_layout_linker`]), its entry
 //!   point, and the symbols musl's second linker stage looks up by name.
@@ -140,6 +141,10 @@ pub const START_FILES: [(&str, &str, bool); 4] = [
     ("crti.o", "crt/x86_64/crti.s", false),
     ("crtn.o", "crt/x86_64/crtn.s", false),
 ];
+
+/// What `no_raw_syscalls` calls the start files ([`START_FILES`]) in its messages: musl's
+/// folder of them.
+const START: &str = "crt";
 
 /// A built sysroot.
 pub struct Sysroot {
@@ -378,7 +383,9 @@ pub fn dynamic_list(text: &str) -> BTreeSet<String> {
 /// the file needs no other library (`DT_NEEDED`) and has no relocations in read-only
 /// segments (`DT_TEXTREL`). So `sumi-posix`'s `_dlstart` can run on the relative
 /// relocations alone, and musl's second linker stage finds every other symbol in
-/// `libc.so` itself. A summary if so: the relocations by type.
+/// `libc.so` itself. And it must have found both kinds, at least one relocation against a
+/// symbol and one relative one (plain or packed): a file in which none was found is one
+/// whose tables were not read. A summary if so: the relocations by type.
 pub fn libc_so_binds_inside(elf: &[u8], list: &BTreeSet<String>) -> Result<String, String> {
     let table = crate::pie::dynamic_table(elf).map_err(|e| format!("libc.so {e}"))?;
     if !table.needed.is_empty() {
@@ -418,6 +425,24 @@ pub fn libc_so_binds_inside(elf: &[u8], list: &BTreeSet<String>) -> Result<Strin
                 .collect::<Vec<_>>()
                 .join("\n")
         ));
+    }
+    // The lower bound (the 7.7 fix wave; Task 6's review, m4): a reader that found no
+    // relocation table would have found nothing wrong either. `libc.so` has both kinds.
+    if table.symbolic.is_empty() {
+        return Err(
+            "libc_so_binds_inside: no relocation against a symbol was found in libc.so, which \
+             has some (environ, at least): its relocation tables were not read, so nothing \
+             was checked"
+                .into(),
+        );
+    }
+    if table.relative == 0 && table.relr_words == 0 {
+        return Err(
+            "libc_so_binds_inside: no relative relocation, plain or packed, was found in \
+             libc.so, which has thousands: its relocation tables were not read, so nothing \
+             was checked"
+                .into(),
+        );
     }
     let mut by_kind: BTreeMap<u32, usize> = BTreeMap::new();
     for (kind, _) in &table.symbolic {
@@ -856,11 +881,17 @@ const LIBC_SO_EXPORTS: [&str; 5] = [
 
 /// Checks a built sysroot. `libc.a`: `no_raw_syscalls` (invariant T5), that it calls
 /// `__sumi_syscall`, and that it defines `malloc` and `__libc_start_main`. The objects of
-/// `libc.so` (`obj-pic/`): `no_raw_syscalls` again, over every one, before they are linked
-/// with `sumi-posix` (which is where the `syscall` instructions are). `libc.so` itself: its
-/// layout ([`crate::pie::check_layout_linker`]), an entry point (`_dlstart`),
-/// `libc_so_binds_inside` ([`libc_so_binds_inside`]) and the symbols it must export. The
-/// headers compile. A summary if so.
+/// `libc.so` (`obj-pic/`): `no_raw_syscalls` again, over every one, as they are before the
+/// link with `sumi-posix` (which is where the `syscall` instructions are; the objects stay
+/// on disk, and the check reads them after `libc.so` is linked: [`build`] links, then
+/// this runs). The start files ([`START_FILES`]): `no_raw_syscalls` over the four (the 7.7
+/// fix wave). `libc.so` itself: its layout ([`crate::pie::check_layout_linker`]), an entry
+/// point (`_dlstart`), `libc_so_binds_inside` ([`libc_so_binds_inside`]) and the symbols it
+/// must export. The headers compile. A summary if so.
+///
+/// When it runs: in `cargo xtask test` (before the kernel's tests) and `cargo xtask musl`,
+/// and for every image that holds the C library (`image::c_library`: `cargo xtask build`
+/// and `run`, the boots of `cargo xtask test` and `test --boots`, the Doom boot).
 pub fn check(sysroot: &Sysroot) -> Result<String, String> {
     let tools = LlvmTools::find()?;
     let root = crate::workspace_root();
@@ -910,6 +941,15 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             return Err(format!("the start file {name} is missing"));
         }
     }
+    // The start files are linked into every C program and are in neither build above.
+    let start: Vec<&str> = START_FILES.iter().map(|(name, _, _)| *name).collect();
+    let start_dump = output(
+        Command::new(&tools.objdump)
+            .current_dir(&sysroot.crt)
+            .args(["-d", "--no-show-raw-insn"])
+            .args(&start),
+    )?;
+    let start_objects = no_raw_syscalls(START, &start_dump, &start.join("\n"))?;
 
     let symbols = output(Command::new(&tools.nm).arg(&sysroot.libc))?;
     let callers = symbols
@@ -945,15 +985,27 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .arg(&c),
     )
     .map_err(|e| format!("the sysroot's headers: {e}"))?;
-    Ok(check_summary(objects, pic_objects, callers, &bound))
+    Ok(check_summary(
+        objects,
+        pic_objects,
+        start_objects,
+        callers,
+        &bound,
+    ))
 }
 
 /// The line [`check`] gives, which the suite prints: it names the check
 /// `libc_so_has_no_raw_syscall` ([`crate::pie::IMAGE_CHECKS`]; invariant T5, `no_raw_syscalls`
 /// over the objects of `libc.a` and of `libc.so`).
-fn check_summary(objects: usize, pic_objects: usize, callers: usize, bound: &str) -> String {
+fn check_summary(
+    objects: usize,
+    pic_objects: usize,
+    start_objects: usize,
+    callers: usize,
+    bound: &str,
+) -> String {
     format!(
-        "libc_so_has_no_raw_syscall: no object of libc.a's {objects} or of libc.so's {pic_objects} enters the kernel itself; {callers} call __sumi_syscall; malloc and __libc_start_main are defined; the headers compile\nxtask: musl: {bound}"
+        "libc_so_has_no_raw_syscall: no object of libc.a's {objects} or of libc.so's {pic_objects}, and none of the {start_objects} start files, enters the kernel itself; {callers} call __sumi_syscall; malloc and __libc_start_main are defined; the headers compile\nxtask: musl: {bound}"
     )
 }
 
@@ -1132,6 +1184,35 @@ mod tests {
             "{check}"
         );
         assert_eq!(OBJ_PIC, "obj-pic");
+    }
+
+    /// The 7.7 fix wave (Task 6's review, m7): the start files, which are linked into every
+    /// C program and are in neither `libc.a` nor `obj-pic/`, are scanned by the same check,
+    /// all four of them; a `syscall` instruction in one is found and named.
+    #[test]
+    fn the_start_files_are_scanned_too() {
+        let names: Vec<&str> = START_FILES.iter().map(|(name, _, _)| *name).collect();
+        let listed = names.join("\n");
+        // As `llvm-objdump -d` prints them: each file by its name.
+        let dump: String = names
+            .iter()
+            .map(|n| format!("\n{n}:\tfile format elf64-x86-64\n\n0000000000000000 <_start>:\n       0: \tretq\n"))
+            .collect();
+        assert_eq!(no_raw_syscalls(START, &dump, &listed), Ok(4));
+        // One that objdump skipped fails the check.
+        let three = &dump[..dump.rfind("\ncrtn.o").expect("the last file")];
+        let e = no_raw_syscalls(START, three, &listed).unwrap_err();
+        assert!(e.contains("3 of crt's 4 objects"), "{e}");
+        // A raw instruction in a start file is found and named with its file.
+        let raw = dump.replacen("retq", "syscall", 1);
+        let e = no_raw_syscalls(START, &raw, &listed).unwrap_err();
+        assert!(e.contains("in crt enter the kernel themselves"), "{e}");
+        assert!(e.contains("Scrt1.o <_start>: syscall"), "{e}");
+        // The check itself scans them.
+        let source = include_str!("musl.rs");
+        let check = &source[source.find("pub fn check(").expect("check")..];
+        let check = &check[..check.find("\n}\n").expect("its end")];
+        assert!(check.contains("no_raw_syscalls(START,"), "{check}");
     }
 
     /// Phase 7.7 Task 6: what goes into `libc.so`. musl's sources of `libc.a` and its
@@ -1343,10 +1424,11 @@ mod tests {
     /// `libc_so_has_no_raw_syscall` (invariant T5, restated for `libc.so`).
     #[test]
     fn the_sysroot_summary_names_the_check() {
-        let line = check_summary(100, 90, 12, "22 relocations");
+        let line = check_summary(100, 90, 4, 12, "22 relocations");
         assert!(
             line.starts_with("libc_so_has_no_raw_syscall: ")
                 && line.contains("no object of libc.a's 100 or of libc.so's 90")
+                && line.contains("none of the 4 start files")
                 && line.contains("22 relocations"),
             "{line}"
         );
@@ -1410,5 +1492,62 @@ mod tests {
         assert!(e.contains("DT_TEXTREL"), "{e}");
         // No ELF file.
         assert!(libc_so_binds_inside(b"not an elf", &list).is_err());
+    }
+
+    /// The made-up file `file` with every entry of its dynamic section that has the tag
+    /// `tag` given a tag no reader knows: the table that entry names is then not found.
+    fn without_tag(mut file: Vec<u8>, tag: u64) -> Vec<u8> {
+        // The dynamic section is the second program header's (`shared_object`).
+        let word =
+            |file: &[u8], at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap());
+        let (at, len) = (
+            word(&file, 64 + 56 + 8) as usize,
+            word(&file, 64 + 56 + 32) as usize,
+        );
+        let mut found = false;
+        for entry in (at..at + len).step_by(16) {
+            if word(&file, entry) == tag {
+                file[entry..entry + 8].copy_from_slice(&0x6000_0000u64.to_le_bytes());
+                found = true;
+            }
+        }
+        assert!(found, "no entry with the tag {tag}");
+        file
+    }
+
+    /// The 7.7 fix wave (Task 6's review, m4): the check has a lower bound. `libc.so` always
+    /// has relative relocations (plain or packed) and relocations against the list's symbols
+    /// (`environ` at least), so a file in which the reader finds none of one kind is a file
+    /// whose tables it did not find, and "everything binds inside" would be said of nothing.
+    #[test]
+    fn a_table_that_was_not_found_fails_the_check() {
+        use crate::pie::testing::shared_object;
+        let list = dynamic_list("{\nenviron;\nmalloc;\n};\n");
+        let good = shared_object(&[(8, ""), (6, "environ")], &[(7, "malloc")], &[], false);
+        assert!(libc_so_binds_inside(&good, &list).is_ok());
+        // Neither relocation table is found (`DT_RELA` 7, `DT_JMPREL` 23): the packed
+        // relative ones are, and nothing against a symbol.
+        let no_tables = without_tag(without_tag(good.clone(), 7), 23);
+        let e = libc_so_binds_inside(&no_tables, &list).unwrap_err();
+        assert!(
+            e.contains("libc_so_binds_inside") && e.contains("no relocation against a symbol"),
+            "{e}"
+        );
+        // No relative relocation of either kind: none in `DT_RELA`, and the packed ones'
+        // size (`DT_RELRSZ` 35) is not found.
+        let symbols_only = shared_object(&[(6, "environ")], &[(7, "malloc")], &[], false);
+        assert!(libc_so_binds_inside(&symbols_only, &list).is_ok());
+        let e = libc_so_binds_inside(&without_tag(symbols_only, 35), &list).unwrap_err();
+        assert!(
+            e.contains("libc_so_binds_inside") && e.contains("no relative relocation"),
+            "{e}"
+        );
+        // Packed relative ones alone count as relative (the built `libc.so` has only those).
+        let packed = shared_object(&[(6, "environ")], &[], &[], false);
+        let said = libc_so_binds_inside(&packed, &list).unwrap();
+        assert!(said.contains("0 relative and 3 words of packed"), "{said}");
+        // A file with a dynamic section and nothing in it.
+        let empty = without_tag(shared_object(&[], &[], &[], false), 35);
+        assert!(libc_so_binds_inside(&empty, &list).is_err());
     }
 }
