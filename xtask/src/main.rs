@@ -3812,6 +3812,20 @@ const FUDE_LIBS: &[qemu::Step] = &[
         tag: "checker",
         text: "s10.out: cgreet: first 5 uid 0",
     },
+    // Phase 7.7 Task 9 (invariant B15): a program whose file names another run-time linker.
+    // `std`'s `Command` reads the name, compares it with the one path Sumi has and refuses;
+    // Fude says why on its standard error (`o1.err`) and the command ends with the code of a
+    // program that could not be started. `checker` reports the two files in one pass, in its
+    // own order.
+    qemu::Step::Type("/sys/share/test/cother 2> /tmp/o1.err; echo $? > /tmp/o1.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: OTHER_LINKER_REFUSED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "o1.out: 126",
+    },
 ];
 
 /// What musl's `dlopen` says of a library whose path the view does not have
@@ -3831,6 +3845,11 @@ const SHOUT_NOT_THROUGH_SYS: &str = "s9.out: cgreet: load /alt/libshout.so: Erro
 /// the start ends with 127.
 const GREET_NO_IMAGE: &str =
     "s5.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)";
+
+/// What `std`'s `Command` says of `cother`, whose file names `/sys/lib/ld-other.so.1`
+/// ([`FUDE_LIBS`]): the last part of Fude's error line, in `o1.err`.
+const OTHER_LINKER_REFUSED: &str =
+    "its run-time linker is /sys/lib/ld-other.so.1; Sumi has only /sys/lib/ld-musl-x86_64.so.1";
 
 /// What musl's linker says of a library it found and could not map to run (the copy in
 /// `/tmp`, [`FUDE_LIBS`]): `EACCES`, `sumi-posix`'s answer to `mmap` with `PROT_EXEC` on a
@@ -5568,8 +5587,18 @@ mod tests {
         let after = " 40.497  checker  g10.out: cgreet: first 5 uid 1002".to_string();
         // What the program prints once its six bytes are in the page, before it calls them.
         let written = " 39.419  checker  s.out: cgreet: shadow written".to_string();
+        // The steps after the `cgreet` (phase 7.7 Task 9): `cother`'s refusal.
+        let cother = [
+            format!(" 41.210  checker  o1.err: cother: {OTHER_LINKER_REFUSED}"),
+            " 41.211  checker  o1.out: 126".to_string(),
+        ];
         let run = |last: &[String]| {
-            let lines: Vec<&str> = first.iter().chain(last).map(String::as_str).collect();
+            let lines: Vec<&str> = first
+                .iter()
+                .chain(last)
+                .chain(&cother)
+                .map(String::as_str)
+                .collect();
             qemu::replay(steps, &fail_on, &lines)
         };
         // Written, then killed at the call: the step passes, and the script with it.
@@ -5652,6 +5681,7 @@ mod tests {
         let fail_on = fude_fail_on(FUDE_LIBS);
         let boxed = " 50.000  dispd    prompt on 2 for run cgreet as root";
         let granted = " 51.000  privd    run-as-root cgreet for shelltest: granted (password)";
+        let o1_err = format!(" 61.000  checker  o1.err: cother: {OTHER_LINKER_REFUSED}");
         let good = [
             boxed,
             granted,
@@ -5675,6 +5705,9 @@ mod tests {
             boxed,
             granted,
             " 60.000  checker  s10.out: cgreet: first 5 uid 0",
+            // Phase 7.7 Task 9: what `cother`'s step waits for, after the locks'.
+            o1_err.as_str(),
+            " 61.000  checker  o1.out: 126",
         ];
         assert_eq!(qemu::replay(steps, &fail_on, &good), Ok(true));
         // What an open window writes instead, a line at a time.
@@ -5914,6 +5947,21 @@ mod tests {
                 }
             ]
         ));
+        // The script ends with `cother`'s refusal (phase 7.7 Task 9), after Task 8's locks.
+        assert!(matches!(
+            lines[lines.len() - 3..],
+            [
+                qemu::Step::Type("/sys/share/test/cother 2> /tmp/o1.err; echo $? > /tmp/o1.out\n"),
+                qemu::Step::SeenAfter {
+                    tag: "checker",
+                    text: OTHER_LINKER_REFUSED
+                },
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text: "o1.out: 126"
+                }
+            ]
+        ));
         // What it types, and the line of `checker` each waits for.
         let typed: Vec<&str> = lines
             .iter()
@@ -5949,6 +5997,7 @@ mod tests {
                 "stacktest secure-nosys\n",
                 "stacktest secure-sudo\n",
                 "sumi-test-password\n",
+                "/sys/share/test/cother 2> /tmp/o1.err; echo $? > /tmp/o1.out\n",
             ]
         );
         let expected: Vec<&str> = lines
@@ -5999,6 +6048,8 @@ mod tests {
                 "s5.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)",
                 "s5.out: exit 127",
                 "s10.out: cgreet: first 5 uid 0",
+                OTHER_LINKER_REFUSED,
+                "o1.out: 126",
             ]
         );
         // The copy in `/tmp` must be there for `g6.out` to mean anything (A17).
@@ -6015,7 +6066,7 @@ mod tests {
         // run met them the other way round and waited out its time): the exit code is the
         // ordered step, the line may come before or after it. The same for `g8.out` and
         // `g8e.out` (Task 7).
-        for code in ["d3.out: 126", "g8.out: 127"] {
+        for code in ["d3.out: 126", "g8.out: 127", "o1.out: 126"] {
             let at = lines
                 .iter()
                 .position(|step| matches!(step, qemu::Step::Expect { text, .. } if *text == code))

@@ -205,6 +205,7 @@ pub fn link_command(
 /// run that ends on a page boundary, where the static programs' script would leave the
 /// dynamic sections wherever they fell. `libs` are the program's own libraries
 /// ([`build_so`]), which it then names before `libc.so`.
+#[cfg(test)]
 pub fn dynamic_link_command(
     rust_lld: &Path,
     crt: &Path,
@@ -213,9 +214,48 @@ pub fn dynamic_link_command(
     libc_so: &Path,
     out: &Path,
 ) -> Command {
+    dynamic_link_command_naming(
+        rust_lld,
+        crate::pie::INTERP_PATH,
+        crt,
+        objects,
+        libs,
+        libc_so,
+        out,
+    )
+}
+
+/// The run-time linker the C program `name` is linked to name: Sumi's one
+/// ([`crate::pie::INTERP_PATH`]), but for `cother` ([`OTHER_INTERP`]).
+pub fn interpreter_of(name: &str) -> &'static str {
+    if name == OTHER_PROGRAM {
+        OTHER_INTERP
+    } else {
+        crate::pie::INTERP_PATH
+    }
+}
+
+/// The one C program that names a run-time linker Sumi does not have (phase 7.7 Task 9):
+/// `cother`, which the fude-libs boot starts to see `std`'s `Command` refuse it.
+pub const OTHER_PROGRAM: &str = "cother";
+/// The name `cother` is linked to give as its run-time linker. No file is there: that is
+/// the test.
+pub const OTHER_INTERP: &str = "/sys/lib/ld-other.so.1";
+
+/// [`dynamic_link_command`] with the run-time linker's name `interp`, which is
+/// [`crate::pie::INTERP_PATH`] for every program but one ([`interpreter_of`]).
+pub fn dynamic_link_command_naming(
+    rust_lld: &Path,
+    interp: &str,
+    crt: &Path,
+    objects: &[PathBuf],
+    libs: &[PathBuf],
+    libc_so: &Path,
+    out: &Path,
+) -> Command {
     let mut cmd = Command::new(rust_lld);
     cmd.args(["-flavor", "gnu", "-pie"])
-        .arg(format!("--dynamic-linker={}", crate::pie::INTERP_PATH))
+        .arg(format!("--dynamic-linker={interp}"))
         .args(["-z", "text", "-z", "relro", "-z", "now"])
         .args([
             "-z",
@@ -350,8 +390,9 @@ pub fn build_c(
             rust_lib,
             &out,
         ),
-        Link::Dynamic => dynamic_link_command(
+        Link::Dynamic => dynamic_link_command_naming(
             &rust_lld,
+            interpreter_of(name),
             &sysroot.crt,
             &objects,
             libs,
@@ -360,7 +401,8 @@ pub fn build_c(
         ),
     })?;
     let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    check_elf(&elf, link).map_err(|e| format!("{}: {e}", out.display()))?;
+    check_elf_naming(&elf, link, interpreter_of(name))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(out)
 }
 
@@ -434,10 +476,17 @@ pub fn sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// ([`crate::pie::check_layout_dynamic`]: it names the one run-time linker, its headers are
 /// in its first segment, the linker's own layout), with the same rule for `PT_TLS`: musl's
 /// linker reads the template through the program's headers.
+#[cfg(test)]
 pub fn check_elf(elf: &[u8], link: Link) -> Result<(), String> {
+    check_elf_naming(elf, link, crate::pie::INTERP_PATH)
+}
+
+/// [`check_elf`] for a dynamic program that must name `interp` as its run-time linker
+/// ([`interpreter_of`]).
+pub fn check_elf_naming(elf: &[u8], link: Link, interp: &str) -> Result<(), String> {
     match link {
         Link::Static => crate::pie::check_layout(elf)?,
-        Link::Dynamic => crate::pie::check_layout_dynamic(elf)?,
+        Link::Dynamic => crate::pie::check_layout_dynamic_naming(elf, interp)?,
     }
     let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |o: usize| {
@@ -682,6 +731,52 @@ mod tests {
                 "/m/lib/crtn.o"
             ]
         );
+    }
+
+    /// Phase 7.7 Task 9: every C program names Sumi's one run-time linker but `cother`, the
+    /// test program that names another to see what `std`'s `Command` says of it; the link
+    /// command carries the name the program is given.
+    #[test]
+    fn only_cother_names_another_linker() {
+        assert_eq!(interpreter_of("chello"), crate::pie::INTERP_PATH);
+        assert_eq!(interpreter_of("cterm"), crate::pie::INTERP_PATH);
+        assert_eq!(interpreter_of("cother"), "/sys/lib/ld-other.so.1");
+        assert_ne!(OTHER_INTERP, crate::pie::INTERP_PATH);
+        let cmd = dynamic_link_command_naming(
+            Path::new("/t/rust-lld"),
+            OTHER_INTERP,
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cother.o")],
+            &[],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cother"),
+        );
+        let a = args(&cmd);
+        assert!(
+            a.iter()
+                .any(|x| x == "--dynamic-linker=/sys/lib/ld-other.so.1"),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("ld-musl")), "{a:?}");
+        // The plain command is the same with Sumi's name.
+        let plain = dynamic_link_command(
+            Path::new("/t/rust-lld"),
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cother.o")],
+            &[],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cother"),
+        );
+        let same = dynamic_link_command_naming(
+            Path::new("/t/rust-lld"),
+            crate::pie::INTERP_PATH,
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cother.o")],
+            &[],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cother"),
+        );
+        assert_eq!(args(&plain), args(&same));
     }
 
     /// Phase 7.7 Task 7: a program's own libraries are linked after its objects and before

@@ -129,7 +129,12 @@ fn sysimage(
     library: Option<&CLibrary>,
 ) -> Result<Vec<u8>, String> {
     use sumi_sysimg::{Data, Source};
-    crate::pie::every_image_program_is_pie(programs)?;
+    let checked = crate::pie::check_image(programs)?;
+    let [pie, interpreters, _, first_load] = crate::pie::IMAGE_CHECKS;
+    println!(
+        "xtask: image checks: {pie}, {interpreters}, {first_load} passed over {} files of bin/ ({} dynamic)",
+        checked.files, checked.dynamic
+    );
     let mut files = vec![
         Source {
             path: "bin".into(),
@@ -151,7 +156,8 @@ fn sysimage(
                 format!("cannot read {}: {e}", src.display())
             }
         })?;
-        let mode = if path.starts_with("bin/") {
+        // Programs run: `bin/`, and the test program of `share/test/` (phase 7.7 Task 9).
+        let mode = if path.starts_with("bin/") || path.starts_with("share/test/") {
             0o755
         } else {
             0o644

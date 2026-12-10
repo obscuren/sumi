@@ -327,12 +327,16 @@ pub fn fetch(root: &Path, from: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How Doom is linked: static (phase 7.7 Task 9, spec section 5). Its glue, `doom-sumi`, is a
+/// Rust library that holds its own `sumi-posix`, so it cannot run on the one inside `libc.so`.
+pub const LINK: crate::c::Link = crate::c::Link::Static;
+
 /// Builds Doom for Sumi: `doom-sumi` (with `sumi-posix` in it) and doomgeneric's [`SOURCES`]
 /// over musl, linked into `target/user-c/bin/doom`; its path.
 pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
     let toolchain = crate::std_toolchain::ensure(root)?;
     let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
-    let rust_lib = crate::c::build_rust_lib(root, &toolchain, PACKAGE, crate::c::Link::Static)?;
+    let rust_lib = crate::c::build_rust_lib(root, &toolchain, PACKAGE, LINK)?;
     let dir = doom.source.join("doomgeneric");
     let sources: Vec<PathBuf> = SOURCES.iter().map(|s| dir.join(format!("{s}.c"))).collect();
     // Static, as it was (phase 7.7 Task 6: Doom stays so).
@@ -341,7 +345,7 @@ pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
         &sysroot,
         "doom",
         &sources,
-        crate::c::Link::Static,
+        LINK,
         &rust_lib,
         &[],
         C_FLAGS,
@@ -580,6 +584,34 @@ mod tests {
         assert!(fetch_args(&mut ["--to".to_string()].into_iter()).is_err());
     }
     /// The title screen's dump: a PPM of one colour fails, a picture passes with its count.
+    /// Phase 7.7 Task 9: Doom stays static (its glue is a Rust library holding its own
+    /// `sumi-posix`: spec section 5): it is built as [`LINK`] says, and the link command of that
+    /// is a static-pie with no run-time linker.
+    #[test]
+    fn doom_links_static() {
+        assert_eq!(LINK, crate::c::Link::Static);
+        let cmd = crate::c::link_command(
+            Path::new("/t/rust-lld"),
+            Path::new("/r/c.ld"),
+            &[PathBuf::from("/o/doom.o")],
+            Path::new("/m/lib/libc.a"),
+            Path::new("/d/libdoom_sumi.a"),
+            Path::new("/b/doom"),
+        );
+        let a: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in ["-static", "--no-dynamic-linker"] {
+            assert!(a.iter().any(|x| x == flag), "{flag}: {a:?}");
+        }
+        assert!(
+            !a.iter().any(|x| x.starts_with("--dynamic-linker")),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.ends_with("libc.so")), "{a:?}");
+    }
+
     #[test]
     fn title_dump_must_not_be_uniform() {
         let ppm = |w: usize, h: usize, px: &dyn Fn(usize) -> [u8; 3]| {

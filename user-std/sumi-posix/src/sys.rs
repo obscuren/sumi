@@ -85,7 +85,13 @@ unsafe extern "C" {
 /// that reads one byte, `0x03`, for each Ctrl+C ([`Posix::interrupt_fd`]); `-1` with `errno`
 /// set if there is none (`EBUSY` once given, `ENOENT` with no `ctl`). Called from `main`, after
 /// musl's start: `errno` is there.
-#[unsafe(no_mangle)]
+///
+/// In `libc.so` (the feature `dso`) the symbol is `__sumi_interrupt_fd`, and the link
+/// (`xtask`'s `libc_so_link_command`, `--defsym`) gives it the name programs bind by: the
+/// link hides every symbol of this library (`--exclude-libs=ALL`), a name made by `--defsym`
+/// belongs to no library, and so it is exported.
+#[cfg_attr(not(feature = "dso"), unsafe(no_mangle))]
+#[cfg_attr(feature = "dso", unsafe(export_name = "__sumi_interrupt_fd"))]
 pub extern "C" fn sumi_interrupt_fd() -> core::ffi::c_int {
     let got = match POSIX.lock().as_mut() {
         Some(posix) => posix.interrupt_fd(),

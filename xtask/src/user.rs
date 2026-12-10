@@ -56,7 +56,8 @@ enum Toolchain {
     /// As `Std`, for Fude, its own workspace (`fude/`, plan 7e Task 2).
     Fude,
     /// A C program on musl and `sumi-posix` (plan 7.5 Task 2, [`crate::c`]): `package` is
-    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6).
+    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6):
+    /// dynamic unless it says [`Link::Static`] (`chello-static` and Doom; Task 9).
     C(crate::c::Link),
 }
 
@@ -1051,7 +1052,7 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "user/c/cstack",
         bin: "cstack",
-        toolchain: Toolchain::C(crate::c::Link::Static),
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cstack", In::Login)),
     },
@@ -1060,7 +1061,7 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "user/c/cterm",
         bin: "cterm",
-        toolchain: Toolchain::C(crate::c::Link::Static),
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cterm", In::Login)),
     },
@@ -1073,6 +1074,16 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cgreet", In::Login)),
+    },
+    // A C program that names a run-time linker Sumi does not have (phase 7.7 Task 9): the
+    // fude-libs boot starts it and sees Fude's error. Outside `bin/`, so the image's checks
+    // of `bin/` ([`crate::pie::IMAGE_CHECKS`]), which refuse such a file, do not meet it.
+    Program {
+        package: "user/c/cother",
+        bin: "cother",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "share/test/cother", In::Login)),
     },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
@@ -1551,7 +1562,11 @@ mod tests {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
-            let name = path.strip_prefix("bin/").unwrap();
+            // `cother` is in `share/test/` (phase 7.7 Task 9).
+            let name = path
+                .strip_prefix("bin/")
+                .or_else(|| path.strip_prefix("share/test/"))
+                .unwrap();
             if named.iter().any(|n| n == name) || HELPERS.contains(&name) {
                 assert_eq!(place, Where::Boot, "{name} is a service or its helper");
                 continue;
@@ -1596,21 +1611,19 @@ mod tests {
                 ("user/c/hello", "chello-static"),
                 ("user/c/cstack", "cstack"),
                 ("user/c/cterm", "cterm"),
-                ("user/c/cgreet", "cgreet")
+                ("user/c/cgreet", "cgreet"),
+                ("user/c/cother", "cother")
             ]
         );
-        // Phase 7.7 Task 6: `chello` is the first dynamic program; the same source linked
-        // static is `chello-static`; `cstack` and `cterm` stay static until Task 9. Task
-        // 7's `cgreet` is dynamic: it has a library of its own.
-        let dynamic: Vec<&str> = c
-            .iter()
-            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
-            .map(|p| p.bin)
-            .collect();
-        assert_eq!(dynamic, ["chello", "cgreet"]);
         for p in c {
             assert!(p.embed.is_none());
-            let path = format!("bin/{}", p.bin);
+            // `cother` is the one that is not in `bin/`: it names a linker Sumi does not
+            // have, so it lies where the image's checks of `bin/` do not look.
+            let path = if p.bin == "cother" {
+                "share/test/cother".to_string()
+            } else {
+                format!("bin/{}", p.bin)
+            };
             assert_eq!(p.in_image(Ramdisk::Login), Some(path.as_str()));
             for other in RAMDISKS {
                 assert_eq!(p.in_ramdisk(other), None);
@@ -1619,6 +1632,35 @@ mod tests {
                 assert_eq!(p.in_image(other), None);
             }
         }
+    }
+
+    /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
+    /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
+    /// `cgreet`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
+    #[test]
+    fn c_programs_are_dynamic_by_default() {
+        const STATIC: [&str; 1] = ["chello-static"];
+        for p in PROGRAMS {
+            let Toolchain::C(link) = p.toolchain else {
+                continue;
+            };
+            let want = if STATIC.contains(&p.bin) {
+                crate::c::Link::Static
+            } else {
+                crate::c::Link::Dynamic
+            };
+            assert_eq!(link, want, "{}", p.bin);
+        }
+        let dynamic: Vec<&str> = PROGRAMS
+            .iter()
+            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
+            .map(|p| p.bin)
+            .collect();
+        assert_eq!(dynamic, ["chello", "cstack", "cterm", "cgreet", "cother"]);
+        // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
+        assert!(!bin_names(Ramdisk::Login).contains(&"cother"));
+        assert!(bin_names(Ramdisk::Login).contains(&"cterm"));
     }
 
     /// Phase 7.7 Task 7: the test libraries are in the login image only, under `lib/` (where
