@@ -53,7 +53,9 @@ const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n
 /// Whether the system image of the build `which` (with the kernel's tests or not) holds the
 /// C library: every image with a session to run C programs in (the shipped one, the login
 /// boots' and Doom's), and not the kernel's test build or the two boots without a shell.
-fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
+/// (The kernel's test build takes the shipped image's programs, the dynamic `chello` among
+/// them since ruling 77-final-I1, without the library: it starts nothing from its image.)
+pub(crate) fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
     !ktest && matches!(which, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom)
 }
 

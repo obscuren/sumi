@@ -1028,15 +1028,18 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/ttytest", In::Login)),
     },
-    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
-    // (ruling 75-L10: only in the login image, whose room it must not take). The first
-    // dynamic program since phase 7.7 Task 6: it holds neither, and runs on `libc.so`.
+    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it.
+    // The first dynamic program since phase 7.7 Task 6: it holds neither, and runs on
+    // `libc.so`. In every image people log in to since phase 7.7's final fix wave (ruling
+    // 77-final-I1, which replaces ruling 75-L10 for this one program: under four pages, where
+    // the static file was 32): the shipped image carries `libc.so`, and this is the dynamic
+    // program it can start. The other C programs stay in the login image only.
     Program {
         package: "user/c/hello",
         bin: "chello",
         toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
-        place: Some((Where::Sys, "bin/chello", In::Login)),
+        place: Some((Where::Sys, "bin/chello", In::Sessions)),
     },
     // The same source linked static, as `chello` was (phase 7.7 Task 6): the fude-libs boot
     // runs the two side by side.
@@ -1048,7 +1051,7 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Sys, "bin/chello-static", In::Login)),
     },
     // A C program that recurses through N MiB of its main stack (phase 7.5b Task 4): the
-    // fude-start boot runs it (the login image only, as `chello`).
+    // fude-start boot runs it (the login image only).
     Program {
         package: "user/c/cstack",
         bin: "cstack",
@@ -1596,7 +1599,8 @@ mod tests {
 
     /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
     /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm`, are in the
-    /// login image only (the fude boots run them), in its system image since phase 7.7.
+    /// login image only (the fude boots run them), in its system image since phase 7.7. All
+    /// but the dynamic `chello` (ruling 77-final-I1, [`the_shipped_image_holds_chello`]).
     #[test]
     fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
@@ -1628,10 +1632,42 @@ mod tests {
             for other in RAMDISKS {
                 assert_eq!(p.in_ramdisk(other), None);
             }
-            for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            let shipped = (p.bin == "chello").then_some("bin/chello");
+            assert_eq!(p.in_image(Ramdisk::Normal), shipped, "{}", p.bin);
+            for other in [Ramdisk::Services, Ramdisk::Consoles] {
                 assert_eq!(p.in_image(other), None);
             }
         }
+    }
+
+    /// The final fix wave of phase 7.7 (ruling 77-final-I1; the spec's done-when: "`cargo
+    /// xtask run` gives a login whose shell is `/bin/fude`, and `chello` there is dynamic"):
+    /// the shipped image holds the dynamic `chello`, so `/bin/chello` is a command there and
+    /// the C library that image carries has a program to run. It holds no other C program;
+    /// and every image that holds a dynamic C program holds the C library it runs on (the
+    /// kernel's test build, which starts nothing from its image, holds the shipped image's
+    /// programs without it).
+    #[test]
+    fn the_shipped_image_holds_chello() {
+        let dynamic = |ramdisk| -> Vec<&str> {
+            PROGRAMS
+                .iter()
+                .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
+                .filter_map(|p| p.in_image(ramdisk))
+                .collect()
+        };
+        assert_eq!(dynamic(Ramdisk::Normal), ["bin/chello"]);
+        assert!(bin_names(Ramdisk::Normal).contains(&"chello"));
+        assert!(!bin_names(Ramdisk::Normal).contains(&"chello-static"));
+        // It needs no library but the C library, which the shipped image holds.
+        assert!(needs("chello").is_empty());
+        for ramdisk in RAMDISKS {
+            assert!(
+                dynamic(ramdisk).is_empty() || crate::image::holds_c_library(ramdisk, false),
+                "{ramdisk:?} holds a dynamic program and no libc.so"
+            );
+        }
+        assert!(dynamic(Ramdisk::Services).is_empty() && dynamic(Ramdisk::Consoles).is_empty());
     }
 
     /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
