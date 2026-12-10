@@ -1,0 +1,234 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/ci.yml"
+      - "**.rs"
+      - "*cargo/config.toml"
+      - "*Cargo.toml"
+      - "*Cargo.lock"
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+jobs:
+  build_and_test:
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain:
+          - nightly
+          - &MSRV "1.99"
+        target:
+          # Tier 1 platforms
+          - aarch64-apple-darwin # ARM64 macOS (11.0+, Big Sur+)
+          - aarch64-pc-windows-msvc # ARM64 Windows MSVC
+          - aarch64-unknown-linux-gnu # ARM64 Linux (kernel 4.1+, glibc 2.17+)
+          - i686-pc-windows-msvc # 32-bit MSVC (Windows 10+, Windows Server 2016+, Pentium 4) 1 2
+          - i686-unknown-linux-gnu # 32-bit Linux (kernel 3.2+, glibc 2.17+, Pentium 4) 1
+          - x86_64-pc-windows-gnu # 64-bit MinGW (Windows 10+, Windows Server 2016+)
+          - x86_64-pc-windows-msvc # 64-bit MSVC (Windows 10+, Windows Server 2016+)
+          - x86_64-unknown-linux-gnu # 64-bit Linux (kernel 3.2+, glibc 2.17+)
+          # Tier 2 platforms
+          - aarch64-linux-android # ARM64 Android
+          - aarch64-unknown-linux-musl # ARM64 Linux with musl 1.2.3
+          - x86_64-unknown-linux-musl # 64-bit Linux with musl 1.2.3
+          - x86_64-apple-darwin # 64-bit macOS (10.12+, Sierra+)
+          - wasm32-wasip1 # WebAssembly with WASIp1
+        include:
+          # Only run coverage on nightly toolchain
+          - toolchain: *MSRV
+            disable-coverage: true
+
+          # Target-specific config
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            disable-coverage: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: i686-pc-windows-msvc
+            os: windows-latest
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-pc-windows-gnu
+            os: windows-latest
+            disable-coverage: true # https://github.com/rust-lang/rust/issues/111098
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-linux-android
+            os: ubuntu-latest
+            disable-tests: true
+            disable-coverage: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: wasm32-wasip1
+            os: ubuntu-latest
+            disable-coverage: true
+
+    runs-on: ${{ matrix.os }}
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install gcc-multilib (i686)
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install gcc-multilib
+      - name: Setup cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          prefix-key: rust-${{ matrix.toolchain }}
+          # Android-only
+          cache-directories: ~/ndk
+      - name: Install dependencies (Android)
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          set -euo pipefail
+          if [[ ! -d ~/ndk ]]; then
+              ci/install_android_ndk.sh ~/ndk
+          fi
+          TOOLCHAIN="$HOME/ndk/toolchains/llvm/prebuilt/linux-x86_64"
+          ANDROID_API_LEVEL=$(jq .max ~/ndk/meta/platforms.json)
+          echo "$TOOLCHAIN/bin" >> "$GITHUB_PATH"
+          TARGET_UPPERCASE=$(sed -e 's/.*/\U&/' -e 's/-/_/g' <<< ${{ matrix.target }})
+          echo "CARGO_TARGET_${TARGET_UPPERCASE}_LINKER=${TOOLCHAIN}/bin/${{ matrix.target }}${ANDROID_API_LEVEL}-clang" >> "$GITHUB_ENV"
+      - name: Install dependencies (WASI)
+        if: matrix.target == 'wasm32-wasip1'
+        run: cargo install --locked --verbose wasmtime-cli
+      - name: Install cargo-nextest
+        run: cargo install --locked --verbose cargo-nextest
+      - name: Install Rust ${{ matrix.toolchain }} toolchain
+        if: matrix.disable-coverage == true
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ matrix.toolchain }} --target ${{ matrix.target }} --profile minimal
+          rustup default ${{ matrix.toolchain }}
+          rustc +${{ matrix.toolchain }} --version --verbose
+      - name: Install Rust ${{ matrix.toolchain }} toolchain, grcov
+        if: matrix.disable-coverage != true
+        run: |
+          set -euo pipefail
+          rustup toolchain install ${{ matrix.toolchain }} --target ${{ matrix.target }} --profile minimal --component llvm-tools-preview
+          rustup default ${{ matrix.toolchain }}
+          rustc +${{ matrix.toolchain }} --version --verbose
+          cargo install --locked --verbose grcov
+      - name: Build and test
+        run: |
+          set -euo pipefail
+          flags='--target ${{ matrix.target }}'
+          if [[ '${{ matrix.disable-tests || false }}' == 'true' ]]; then
+            flags="$flags --no-run-tests"
+          fi
+          if [[ '${{ matrix.disable-coverage || false }}' == 'true' ]]; then
+            flags="$flags --no-coverage"
+          else
+            flags="$flags --output-dir ./coverage"
+          fi
+          # shellcheck disable=SC2086
+          ci/build_and_test.sh $flags
+
+          if [[ '${{ matrix.disable-coverage || false }}' == 'false' ]]; then
+            ls -la coverage
+          fi
+      - name: Upload code coverage results
+        if: matrix.disable-coverage != true
+        uses: coverallsapp/github-action@9d9e89d696a25032d0793b4e628dbe3c3bd7929c # v2.3.7
+        with:
+          file: coverage/lcov.info
+          format: lcov
+          flag-name: ${{ matrix.target }}
+          parallel: true
+
+  finish_coverage:
+    needs: build_and_test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Coveralls Finished
+        uses: coverallsapp/github-action@9d9e89d696a25032d0793b4e628dbe3c3bd7929c # v2.3.7
+        with:
+          parallel-finished: true
+          carryforward: aarch64-apple-darwin,aarch64-unknown-linux-gnu,i686-pc-windows-msvc,i686-unknown-linux-gnu,x86_64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,x86_64-apple-darwin
+
+  static_checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Unix
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+
+          # MacOS
+          - os: macos-latest
+            target: x86_64-apple-darwin
+
+          # Windows
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+
+          # WASI
+          - os: ubuntu-latest
+            target: wasm32-wasip1
+
+    runs-on: ${{ matrix.os }}
+
+    permissions:
+      pull-requests: write
+      checks: write
+
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          prefix-key: rust-nightly
+      - name: Install Rust nightly with clippy and rustfmt
+        run: |
+          rustup toolchain install nightly --target ${{ matrix.target }} --component rustfmt --component clippy --profile minimal --allow-downgrade
+          rustup default nightly
+          rustc +nightly --version --verbose
+      - name: Format
+        run: cargo fmt --check --all
+      - name: Set up cargo-action-fmt
+        if: github.event_name == 'pull_request' && matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: olix0r/cargo-action-fmt/setup@9269f3aa1ff01775d95efc97037e2cbdb41d9684 # v2
+      - name: Check
+        run: cargo check --verbose --all-features --all-targets --target ${{ matrix.target }}
+      - name: Clippy
+        run: cargo clippy --all-features --all-targets --target ${{ matrix.target }}
