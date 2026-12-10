@@ -147,6 +147,14 @@ pub fn in_background() -> bool {
     BACKGROUND.with(Cell::get)
 }
 
+/// Makes the calling thread one that runs background work, for its life: the thread of Fude's
+/// editor on Sumi (`crate::sumi::editor`), where a completion or a hint may start a program
+/// while a line is being read. Such a program is never the terminal's front job, which stays
+/// the shell's own: the editor reads the keys there.
+pub fn set_background() {
+    BACKGROUND.with(|b| b.set(true));
+}
+
 /// How the spawner starts threads: `std`'s ([`StdThreads`]); the tests' stand-ins for a
 /// system that has no memory for another.
 pub trait Threads: Clone + Default + Send + Sync + 'static {

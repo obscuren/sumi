@@ -35,6 +35,7 @@ pub struct FudeHinter<SE: brush_core::ShellExtensions> {
     shell: ShellRef<SE>,
     history: Arc<Mutex<History>>,
     policy: Option<SharedPolicy>,
+    trace: Option<super::trace::Trace>,
     current: String,
 }
 
@@ -59,6 +60,7 @@ impl<SE: brush_core::ShellExtensions> FudeHinter<SE> {
             shell,
             history,
             policy: None,
+            trace: None,
             current: String::new(),
         }
     }
@@ -67,6 +69,13 @@ impl<SE: brush_core::ShellExtensions> FudeHinter<SE> {
     #[must_use]
     pub fn with_policy(mut self, policy: SharedPolicy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Also writes each new suggestion to `trace`.
+    #[must_use]
+    pub fn with_trace(mut self, trace: super::trace::Trace) -> Self {
+        self.trace = Some(trace);
         self
     }
 
@@ -86,7 +95,7 @@ impl<SE: brush_core::ShellExtensions> FudeHinter<SE> {
             if let Some(h) = from_history {
                 return (folder, Err(h));
             }
-            let completions = tokio::runtime::Handle::current().block_on(shell.complete(line, pos));
+            let completions = super::block_on(shell.complete(line, pos));
             (folder, Ok(completions.ok()))
         });
         let _ = folder;
@@ -108,6 +117,9 @@ impl<SE: brush_core::ShellExtensions> reedline::Hinter for FudeHinter<SE> {
         _cwd: &str,
     ) -> String {
         self.current = self.suggestion(line, pos);
+        if let Some(trace) = &self.trace {
+            trace.hint(&self.current);
+        }
         let marker = match &self.policy {
             Some(p) if pos == line.len() => markers(line, &crate::narrow::lock(p)),
             _ => String::new(),

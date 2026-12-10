@@ -28,10 +28,26 @@ pub fn style_for(kind: HighlightKind) -> Style {
     }
 }
 
+/// The name of the colour a command word is drawn in, as the editor's trace has it
+/// ([`super::trace`]): `red` for a command that names nothing, `blue` for one that does;
+/// `None` for text that is no command word.
+#[must_use]
+pub const fn command_colour(kind: HighlightKind) -> Option<&'static str> {
+    match kind {
+        HighlightKind::NotFoundCommand => Some("red"),
+        HighlightKind::Function
+        | HighlightKind::Builtin
+        | HighlightKind::Alias
+        | HighlightKind::ExternalCommand => Some("blue"),
+        _ => None,
+    }
+}
+
 /// Fude's highlighter.
 pub struct FudeHighlighter<SE: brush_core::ShellExtensions> {
     shell: ShellRef<SE>,
     mirror: Option<super::stage_keys::Mirror>,
+    trace: Option<super::trace::Trace>,
 }
 
 impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
@@ -40,7 +56,15 @@ impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
         Self {
             shell,
             mirror: None,
+            trace: None,
         }
+    }
+
+    /// Also writes each command word and its colour to `trace`, when new.
+    #[must_use]
+    pub fn with_trace(mut self, trace: super::trace::Trace) -> Self {
+        self.trace = Some(trace);
+        self
     }
 
     /// Also keeps `mirror` up to date with the line and cursor (for stage jumps).
@@ -50,19 +74,33 @@ impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
         self
     }
 
+    /// The kind of each part of the line.
+    fn spans(&self, line: &str) -> Vec<(HighlightKind, std::ops::Range<usize>)> {
+        // brush leaves the word under the cursor unchecked; Fude checks it too,
+        // so a command still being typed is red until it names something (as fish).
+        with_shell(&self.shell, |shell| {
+            let h = highlight_command(shell, line, line.len() + 1);
+            h.spans()
+                .iter()
+                .map(|s| (s.kind, s.range.clone()))
+                .collect()
+        })
+    }
+
     /// The line as (style, text) pieces. In a line of several stages, the
     /// stage under the cursor is underlined.
     pub fn pieces(&self, line: &str, cursor: usize) -> Vec<(Style, String)> {
-        // brush leaves the word under the cursor unchecked; Fude checks it too,
-        // so a command still being typed is red until it names something (as fish).
-        let spans: Vec<(HighlightKind, std::ops::Range<usize>)> =
-            with_shell(&self.shell, |shell| {
-                let h = highlight_command(shell, line, line.len() + 1);
-                h.spans()
+        let spans = self.spans(line);
+        if let Some(trace) = &self.trace {
+            trace.highlight(
+                spans
                     .iter()
-                    .map(|s| (s.kind, s.range.clone()))
-                    .collect()
-            });
+                    .filter_map(|(kind, range)| {
+                        Some((line.get(range.clone())?.to_owned(), command_colour(*kind)?))
+                    })
+                    .collect(),
+            );
+        }
         let current = if crate::stages::stages(line).len() > 1 {
             crate::stages::stage_at(line, cursor).map(|s| s.range)
         } else {

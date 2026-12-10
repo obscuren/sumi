@@ -4,9 +4,10 @@
 //! runs the shell language, Fude chooses how the shell meets the OS through
 //! brush's `ShellExtensions` seam, and adds its own prompt, editor and builtins.
 //!
-//! One source tree for the Mac and Sumi (plan 7e): on the Mac Fude edits with reedline
-//! ([`editor`]) and starts programs through brush's own launcher; on Sumi ([`sumi`]) it edits
-//! with brush's `vt` editor on the session's terminal and starts programs through Sumi's.
+//! One source tree for the Mac and Sumi (plan 7e): Fude edits with reedline ([`editor`]) on
+//! both (on Sumi since phase 7.5b Task 7, on a thread of its own, over crossterm's Sumi
+//! backend; brush's `vt` editor is the fallback), and starts programs through brush's own
+//! launcher on the Mac, through Sumi's on Sumi ([`sumi`]).
 
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
@@ -15,7 +16,6 @@ pub mod builtins;
 pub mod capture;
 pub mod completions;
 pub mod config;
-#[cfg(not(target_os = "sumi"))]
 pub mod editor;
 pub mod history;
 pub mod launcher;
@@ -145,7 +145,7 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
     #[cfg(target_os = "sumi")]
     let _ = shell.set_env_global(sumi::SESSION_KIB_VAR, sumi::session_kib_variable());
     if options.interactive {
-        // The tools' flags for Tab (ruling T5-I1): brush's completion is the editor's on Sumi.
+        // The tools' flags for Tab (ruling T5-I1): brush's completion, the fallback editor's.
         completions::register(&mut shell)?;
         // brush's own editor (the fallback) shows the same default prompt.
         let _ = shell.set_env_global("PS1", brush_core::ShellVariable::new(prompt::default_ps1()));
@@ -161,17 +161,14 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
     Ok(shell)
 }
 
-/// brush's own history file. On the host it is kept out of the user's home, next to Fude's own
-/// history (with folders), which reedline keeps. On Sumi brush's editor is the editor, so its
-/// history is Fude's: `~/.local/share/fude/history` (in `ramfsd`: gone at shutdown), its folder
-/// made if missing.
+/// brush's own history file: kept out of the user's home, next to Fude's own history (with
+/// folders: `~/.local/share/fude/history`), which Fude's editor keeps on both systems (on
+/// Sumi since phase 7.5b Task 7; in one file each would write over the other's lines). On
+/// Sumi the folder is made if missing (in `ramfsd`: gone at shutdown).
 fn histfile() -> Option<std::path::PathBuf> {
-    let path = history::default_path()?;
+    let dir = history::default_path()?.parent()?.to_path_buf();
     if cfg!(target_os = "sumi") {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        return Some(path);
+        let _ = std::fs::create_dir_all(&dir);
     }
-    Some(path.parent()?.join("brush_history"))
+    Some(dir.join("brush_history"))
 }

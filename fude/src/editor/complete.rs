@@ -104,8 +104,7 @@ pub fn complete_stage<SE: brush_core::ShellExtensions>(
     pos: usize,
 ) -> Vec<reedline::Suggestion> {
     let run = |shell: &mut brush_core::Shell<SE>, line: &str, pos: usize| {
-        tokio::runtime::Handle::current()
-            .block_on(shell.complete(line, pos))
+        super::block_on(shell.complete(line, pos))
             .map(|c| suggestions(line, c))
             .unwrap_or_default()
     };
