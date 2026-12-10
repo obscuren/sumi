@@ -71,8 +71,16 @@
 //!   after <n> jobs`, and runs `/boot/bin/fude` in that job (its streams and connection, its
 //!   stderr through a pipe): that shell gets its sub-session but no job in it, must say so and
 //!   read its lines without job control. Then as `held-fude`.
+//! - `eof-fude`: opens a sub-session and a job in it, puts the job in front, answers `end the
+//!   input` and waits for the job's key input to end (Ctrl+D typed now, at the job's empty
+//!   cooked line, makes the console close it), answers `input ended`, and starts
+//!   `/boot/bin/fude` as `logind` starts a login shell, on that job: the sub-session as its
+//!   session (`tty`), the job as the one it is in front as (`tty:job`, `SUMI_TTY_JOB`), the
+//!   job's streams. That shell's editor finds its key input ended before its first read: it
+//!   must take that as the end of its input and exit (`eof-fude: exit 0`), as on Ctrl+D. A shell
+//!   still running 20 s later is killed, and the case fails.
 //!
-//! Only `waiting`, `spinning`, `raw mode set`, `resumed …` and the three cases' lines above are
+//! Only `waiting`, `spinning`, `raw mode set`, `resumed …` and the four cases' lines above are
 //! answers (to stdout and the out file); `flood` and `take` write nothing else.
 
 #![feature(sumi_ext)]
@@ -813,6 +821,76 @@ fn full_fude(out: &mut Out) -> Result<(), String> {
     result
 }
 
+/// How long `eof-fude` gives its shell to end, in 50 ms steps: 20 s.
+const EOF_FUDE_TRIES: u32 = 400;
+
+/// `eof-fude` (see the module docs).
+fn eof_fude(out: &mut Out) -> Result<(), String> {
+    use std::os::sumi::handle::AsRawHandle;
+    let session = open_sub()?;
+    let (number, [stdin, stdout, stderr, conn]) = open_job(Handle(session.as_raw_handle()))?;
+    let streams = [stdin, stdout, stderr, conn];
+    if let Err(why) = set_front(Handle(session.as_raw_handle()), number) {
+        close(&streams);
+        return Err(why);
+    }
+    out.answer("end the input");
+    // Nothing is typed into this job but the Ctrl+D: whatever comes before the end is dropped.
+    let mut buf = [0u8; 64];
+    let ended = loop {
+        match stream_read(stdin, &mut buf) {
+            Ok(0) | Err(Error::PeerClosed) => break Ok(()),
+            Ok(_) => {}
+            Err(Error::ShouldWait) => {
+                let wanted = SIG_READABLE | SIG_PEER_CLOSED;
+                if let Err(e) = wait_one(stdin, wanted, deadline_after(GRANT_NS)) {
+                    break Err(format!("the job's input did not end: {e:?}"));
+                }
+            }
+            Err(e) => break Err(format!("the job's input: {e:?}")),
+        }
+    };
+    if let Err(why) = ended {
+        close(&streams);
+        return Err(why);
+    }
+    out.answer("input ended");
+    // As `logind` starts a login shell (its `spawn_shell`); a failed spawn consumes the
+    // handles given.
+    let mut command = Command::new(FUDE);
+    if let Some(job) = startup::take("job") {
+        command.handle("job", job);
+    }
+    let mut shell = command
+        .env("SUMI_TTY_JOB", number.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .handle("tty", session)
+        .handle("fd:0", owned(stdin))
+        .handle("fd:1", owned(stdout))
+        .handle("fd:2", owned(stderr))
+        .handle("tty:job", owned(conn))
+        .terminal(0b111)
+        .spawn()
+        .map_err(|e| format!("fude: {e}"))?;
+    for _ in 0..EOF_FUDE_TRIES {
+        match shell.try_wait().map_err(|e| format!("fude: {e}"))? {
+            Some(status) => {
+                match status.code() {
+                    Some(code) => out.answer(&format!("eof-fude: exit {code}")),
+                    None => out.answer(&format!("eof-fude: exit ({status})")),
+                }
+                return Ok(());
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    let _ = shell.kill();
+    let _ = shell.wait();
+    Err("the shell still ran 20 s after its key input had ended".into())
+}
+
 /// A case's result as its exit code; a failure is answered as `FAILED: …`.
 fn answered(out: &mut Out, result: Result<(), String>) -> ExitCode {
     match result {
@@ -844,6 +922,10 @@ fn case(out: &mut Out, args: &[&str]) -> ExitCode {
         }
         ["full-fude"] => {
             let result = full_fude(out);
+            answered(out, result)
+        }
+        ["eof-fude"] => {
+            let result = eof_fude(out);
             answered(out, result)
         }
         _ => {

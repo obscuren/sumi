@@ -26,9 +26,12 @@
 //! - `kill-fude <file> <tick>` (Task 7, Fude inside Fude): starts `/boot/bin/fude` with its
 //!   own streams (a shell on this program's line, which opens a sub-session there), answers
 //!   `started`, waits until the counter in `<tick>` reached 1 (a `ttytest hold <tick>` typed
-//!   into a shell inside that shell is running), kills the shell it started and answers
-//!   `killed`: the console must end that shell's sub-session, and the one inside it, and give
-//!   the keys back to this program's line.
+//!   into a shell inside that shell is running), kills the shell it started (that process
+//!   alone), waits for the counter to stand still and answers `killed, stopped at <n>`: the
+//!   console must end that shell's sub-session and the one inside it, and the shell inside
+//!   must hear that hang-up and kill its program, all while this program still runs (after
+//!   its line ends its shell kills the line's job, everything started here with it). A
+//!   counter that still counts 10 s after the kill fails the case.
 //!
 //! Exit codes: 0 answered, 1 a request failed (the reason on stderr), 2 bad arguments.
 
@@ -220,8 +223,32 @@ fn kill_fude(file: &str, tick: &str) -> Result<(), String> {
     if !ran {
         return Err("the counter never reached 1".into());
     }
-    answer(file, "killed")
+    // The shell inside the killed one heard its sub-session hang up and killed what it ran:
+    // the counter stands still now, while this program still runs. (Once this program's own
+    // line ends, its shell kills the line's job, and with it everything started here: a
+    // counter read after that shows nothing.)
+    let read = || {
+        let n = std::fs::read_to_string(tick).ok()?;
+        n.trim().parse::<u64>().ok()
+    };
+    for _ in 0..STILL_TRIES {
+        let before = read();
+        // Three of the counter's steps.
+        std::thread::sleep(Duration::from_millis(600));
+        if let Some(n) = before
+            && read() == before
+        {
+            return answer(file, &format!("killed, stopped at {n}"));
+        }
+    }
+    // In the file too: the boot stops at a `FAILED` line instead of waiting out its time.
+    let why = "the program in the shell inside the killed shell still counts";
+    let _ = answer(file, &format!("FAILED: {why}"));
+    Err(why.into())
 }
+
+/// How often `kill-fude` looks for a counter that stands still: 10 s in all.
+const STILL_TRIES: u32 = 16;
 
 fn hold(tick: &str) -> Result<(), String> {
     for n in 0u64.. {

@@ -2978,9 +2978,14 @@ const FUDE_TERM: &[qemu::Step] = &[
 ///   only clears the line; Ctrl+Z, `jobs`, `bg`, `fg` are its own; `exit` gives the keys back
 ///   and the outer line goes on.
 /// - **A shell killed with a shell inside it** (behaviours 9 and 12): the console ends its
-///   sub-session and the one below it, the innermost shell's program is gone (its counter
-///   stands still), and the outer line goes on.
+///   sub-session and the one below it, the innermost shell hears that and kills its program
+///   (`ttytest kill-fude` sees the counter stand still before its own line ends), and the
+///   outer line goes on.
 /// - **`sudo fude`**: the same as root.
+/// - **Its editor**: the inner shell and the root one edit with Fude's own editor, each shown
+///   by a trace file of its own (`ie.out`, `re.out`).
+/// - **The key input's end** (`sessiontest eof-fude`): a shell started on a job whose key
+///   input has ended exits with 0, as on Ctrl+D; it does not ask for the cursor for ever.
 /// - **Refused** (behaviour 13): a shell refused a sub-session (its job has one), and one
 ///   refused a job in its sub-session (the console's jobs are taken), each says so and reads
 ///   its lines without job control.
@@ -3052,7 +3057,8 @@ const FUDE_EDITOR: &[qemu::Step] = &[
         text: "o0.out: out0",
     },
     // Its programs have the terminal (a console job of the sub-session, in front) ...
-    qemu::Step::Type("IN=inner; ttytest streams /tmp/is.out\n"),
+    // (The trace is on in the inner shell from its next line: `ie.out` is named here only.)
+    qemu::Step::Type("IN=inner; FUDE_EDITOR_TRACE=/tmp/ie.out; ttytest streams /tmp/is.out\n"),
     qemu::Step::ExpectAtLeast {
         tag: "checker",
         text: "is.out: streams 111 ",
@@ -3064,6 +3070,12 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "ibg.out: streams 000 0x0",
+    },
+    // The inner shell read that line with Fude's own editor, not brush's (review m-1): its trace
+    // names the command the line began with, as the editor coloured it.
+    qemu::Step::Await {
+        tag: "checker",
+        text: "ie.out: highlight ttytest blue",
     },
     // Behaviour 10 again, from a job of the sub-session: its parent's job and the session's are
     // NOT_FOUND.
@@ -3140,9 +3152,11 @@ const FUDE_EDITOR: &[qemu::Step] = &[
         text: "outer.out: outer unset",
     },
     // Behaviours 9 and 12: a shell (started by `ttytest kill-fude`) with a shell inside it, which
-    // runs a counter; the first is killed once the counter runs. The console ends both sub-
-    // sessions, the innermost shell hears its session hang up and kills its pipeline (the counter
-    // stands still), and the outer line goes on.
+    // runs a counter; the first is killed once the counter runs (that process alone). The console
+    // ends both sub-sessions, the innermost shell hears its session hang up and kills its
+    // pipeline: `ttytest` sees the counter stand still before it answers, while this line still
+    // runs (once the line ends, its shell kills the line's job and everything in it, so a counter
+    // read later would show nothing: review I-1). Then the outer line goes on.
     qemu::Step::Type(
         "ttytest kill-fude /tmp/kf.out /tmp/hold.tick; echo after-kill $? > /tmp/ak.out\n",
     ),
@@ -3159,22 +3173,14 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     // `checker` reads the two files in one look, in either order.
     qemu::Step::Seen {
         tag: "checker",
-        text: "kf.out: killed",
+        text: "kf.out: killed, stopped at ",
     },
     qemu::Step::Expect {
         tag: "checker",
         text: "ak.out: after-kill 0",
     },
-    qemu::Step::Type("ttytest stopped /tmp/hold.tick /tmp/st.out\n"),
-    // Its last count, at least 1: it had run.
-    qemu::Step::ExpectAtLeast {
-        tag: "checker",
-        text: "st.out: stopped at ",
-        min: 1,
-        warn: None,
-    },
-    // `sudo fude`: the admin box, then a root shell on the line, with its own job control. (`id`
-    // first: the line's answer before the box's, ruling L13.)
+    // `sudo fude`: the admin box, then a root shell on the line, with its own job control.
+    // (`whoami` first: the line has an answer of its own, ruling L13.)
     qemu::Step::Type("whoami > /tmp/pre.out; sudo fude; echo sudo-back $? > /tmp/sb.out\n"),
     qemu::Step::Expect {
         tag: "dispd",
@@ -3190,7 +3196,7 @@ const FUDE_EDITOR: &[qemu::Step] = &[
         tag: "privd",
         text: "run-as-root fude for shelltest: granted (password)",
     },
-    qemu::Step::Type("id > /tmp/rid.out\n"),
+    qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/re.out; id > /tmp/rid.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "rid.out: uid=0(root)",
@@ -3199,6 +3205,11 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "sp2.out: spinning",
+    },
+    // The root shell edits with Fude's own editor too (its own trace file).
+    qemu::Step::Await {
+        tag: "checker",
+        text: "re.out: highlight ttytest blue",
     },
     qemu::Step::Monitor("sendkey ctrl-c"),
     qemu::Step::Expect {
@@ -3251,6 +3262,26 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "fude exit 0",
+    },
+    // The key input ended (review I-2): a shell whose job's input the console closed (Ctrl+D at
+    // the job's empty cooked line, which a person can type before the editor has set its modes)
+    // takes that as the end of its input and exits, as on Ctrl+D; before the fix its editor
+    // asked for the cursor's position for ever. `sessiontest eof-fude` makes the moment sure:
+    // it holds a job in front, waits for its input to end, and only then starts the shell on
+    // it as `logind` starts a login shell; a shell still running after 20 s fails the case.
+    qemu::Step::Type("sessiontest eof-fude\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "end the input",
+    },
+    qemu::Step::Monitor("sendkey ctrl-d"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "input ended",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "eof-fude: exit 0",
     },
     // Behaviour 5b: brush's own editor in a shell inside the shell (its job's first connection
     // sets the modes there), and Fude's own reads on in the outer shell after it: a suggestion
