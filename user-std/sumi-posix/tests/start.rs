@@ -6,7 +6,8 @@ use std::ffi::CStr;
 
 use sumi_posix::start::{
     AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
-    AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, Dynamic, Headers, Vector, stack_place,
+    AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, Dynamic, Headers, Vector, read_only_runs,
+    stack_place,
 };
 
 /// An ELF header and two program headers (`PT_PHDR`, `PT_TLS`), 8-aligned.
@@ -190,6 +191,33 @@ fn start_protects_relro_first() {
     assert_eq!(code, ["unsafe {"], "{before}");
 }
 
+/// Invariant P10 (phase 7.7 Task 7): both starts tell `mprotect` which pages the kernel
+/// loaded without write, so it refuses write there: a static program's start for its own
+/// file and its RELRO run, `libc.so`'s start for the program's file and its own. A check of
+/// the files' text, as above (they are built for Sumi only); the fude-libs boot's
+/// `cgreet text` is the check on Sumi.
+#[test]
+fn both_starts_note_what_was_loaded_read_only() {
+    let source = include_str!("../src/start.rs");
+    let start = source
+        .find("extern \"C\" fn start() -> ! {")
+        .expect("start");
+    let body = &source[start..];
+    let image = body
+        .find("super::note_image(posix, own)")
+        .expect("the program's own file");
+    let relro = body.find("relro_pages(own)").expect("its RELRO run");
+    let noted = body[relro..]
+        .find("posix.note_lowered(start as u64, (end - start) as u64)")
+        .expect("the run noted");
+    assert!(image < relro + noted);
+    let dynamic = include_str!("../src/dlstart.rs");
+    for file in ["ehdr as *const u8", "base as *const u8"] {
+        let call = format!("crate::start::entry::note_image(posix, {file});");
+        assert_eq!(dynamic.matches(call.as_str()).count(), 1, "{call}");
+    }
+}
+
 /// The auxiliary pairs of `v`, which has `strings` argument and environment strings.
 fn aux_of(v: &Vector, strings: usize) -> Vec<(usize, usize)> {
     pairs(v.words(), 3 + strings)
@@ -326,4 +354,74 @@ fn vector_words_fit_and_align() {
             .unwrap_or_else(|| panic!("dlstart.rs: `{step}` missing or out of order"));
         from += at + step.len();
     }
+}
+
+/// An ELF header of type `kind` and a table of the program headers `(type, flags, vaddr,
+/// memsz)`.
+fn loaded(kind: u16, phdrs: &[(u32, u32, u64, u64)]) -> Vec<u8> {
+    let mut bytes = vec![0u8; 64 + phdrs.len() * 56];
+    bytes[..4].copy_from_slice(b"\x7fELF");
+    bytes[16..18].copy_from_slice(&kind.to_le_bytes()); // e_type
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    bytes[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes()); // e_phnum
+    for (i, &(kind, flags, vaddr, memsz)) in phdrs.iter().enumerate() {
+        let h = &mut bytes[64 + i * 56..][..56];
+        h[..4].copy_from_slice(&kind.to_le_bytes());
+        h[4..8].copy_from_slice(&flags.to_le_bytes());
+        h[16..24].copy_from_slice(&vaddr.to_le_bytes());
+        h[40..48].copy_from_slice(&memsz.to_le_bytes());
+    }
+    bytes
+}
+
+/// Phase 7.7 Task 7 (invariant P10): the pages of a loaded file that were mapped without
+/// write are its `PT_LOAD` segments without `PF_W`, in whole pages, at the load base: the
+/// start tells `mprotect` of them, which then refuses write there.
+#[test]
+fn read_only_runs_are_the_segments_without_write() {
+    let (pt_load, pt_tls, pt_gnu_relro) = (1u32, 7u32, 0x6474_e552u32);
+    let (r, rx, rw) = (4u32, 5u32, 6u32);
+    let base = 0x0000_0400_0000_0000u64;
+    // The layout the linker gives a program: headers and constants, code, the RELRO part
+    // of the data, the data.
+    let phdrs = [
+        (6, r, 0x40, 0x230),
+        (pt_load, r, 0, 0x1234),
+        (pt_load, rx, 0x2240, 0x3001),
+        (pt_load, rw, 0x6250, 0xdb0),
+        (pt_load, rw, 0x8000, 0x4000),
+        (pt_tls, r, 0x6250, 0x10),
+        (pt_gnu_relro, r, 0x6250, 0xdb0),
+    ];
+    // Position-independent (`ET_DYN`): from the base. Only the two loads without write;
+    // the writable ones, the RELRO header and the others are not listed.
+    assert_eq!(
+        read_only_runs(&loaded(3, &phdrs), base),
+        [(base, base + 0x2000), (base + 0x2000, base + 0x6000)]
+    );
+    // A fixed-address file (`ET_EXEC`): its addresses as they are.
+    assert_eq!(
+        read_only_runs(&loaded(2, &phdrs), base),
+        [(0, 0x2000), (0x2000, 0x6000)]
+    );
+    // An empty segment, one that wraps, a table that passes the bytes given, no ELF
+    // header: nothing, and no panic.
+    let odd = [
+        (pt_load, r, 0x1000, 0),
+        (pt_load, r, u64::MAX - 0x10, 0x100),
+        (pt_load, rx, 0x3000, 1),
+    ];
+    assert_eq!(
+        read_only_runs(&loaded(3, &odd), base),
+        [(base + 0x3000, base + 0x4000)]
+    );
+    let mut short = loaded(3, &phdrs);
+    short.truncate(64 + 2 * 56 + 10);
+    assert_eq!(read_only_runs(&short, base), [(base, base + 0x2000)]);
+    let mut huge = loaded(3, &phdrs);
+    huge[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(read_only_runs(&huge, base), []);
+    assert_eq!(read_only_runs(&[0u8; 200], base), []);
+    assert_eq!(read_only_runs(&[], base), []);
 }

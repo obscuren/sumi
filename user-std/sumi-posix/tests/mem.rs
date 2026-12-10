@@ -2,9 +2,14 @@
 //! `mmap`; a `munmap` unmaps exactly the pages it names that are in use (`vm_unmap`, through
 //! [`Space::unmap_range`]) and gives their addresses back, so a later `mmap` may get them
 //! again while the rest of the old mapping stays in use.
+//!
+//! Reservations (phase 7.7 Task 7): a span of addresses taken for a file mapping, whose
+//! pages are unmapped where they are and whose addresses go back only when the last page is
+//! gone; and the pages `mprotect` made read-only, which stay so.
 
+use sumi_abi::Handle;
 use sumi_posix::errno::{EINVAL, ENOMEM};
-use sumi_posix::mem::{Mappings, PAGE, Space};
+use sumi_posix::mem::{Access, Mappings, PAGE, Page, Space};
 
 /// An address allocator like `sumi_rt::vm`: first fit among the ranges given back, else bump.
 #[derive(Default)]
@@ -18,6 +23,10 @@ struct FakeSpace {
     /// What `unmap_range` answers instead of unmapping (the kernel had no room for the
     /// record a mapping cut in two needs).
     refuse: Option<i32>,
+    /// The ranges reserved and not released, and every `release` and `unmap_held` call.
+    reserved: Vec<(u64, u64)>,
+    released: Vec<(u64, u64)>,
+    unmapped_held: Vec<(u64, u64)>,
 }
 
 impl FakeSpace {
@@ -55,6 +64,51 @@ impl Space for FakeSpace {
         self.unmapped.push((start, len));
         self.free.push((start, len));
         Ok(())
+    }
+
+    fn reserve(&mut self, len: u64) -> Result<u64, i32> {
+        if self.full {
+            return Err(ENOMEM);
+        }
+        self.next += len;
+        self.reserved.push((self.next - len, len));
+        Ok(self.next - len)
+    }
+
+    fn release(&mut self, start: u64, len: u64) {
+        let at = self.reserved.iter().position(|&r| r == (start, len));
+        self.reserved
+            .remove(at.expect("a release of a whole reserved range"));
+        self.released.push((start, len));
+        self.free.push((start, len));
+    }
+
+    fn unmap_held(&mut self, start: u64, len: u64) -> Result<(), i32> {
+        if let Some(e) = self.refuse {
+            return Err(e);
+        }
+        self.unmapped_held.push((start, len));
+        Ok(())
+    }
+
+    fn object(&mut self, _len: u64) -> Result<Handle, i32> {
+        unreachable!("the bookkeeping makes no objects")
+    }
+
+    fn write_object(&mut self, _object: Handle, _offset: u64, _bytes: &[u8]) -> Result<(), i32> {
+        unreachable!("the bookkeeping writes no objects")
+    }
+
+    fn map_object(
+        &mut self,
+        _object: Handle,
+        _at: u64,
+        _offset: u64,
+        _len: u64,
+        _access: Access,
+        _replace: bool,
+    ) -> Result<(), i32> {
+        unreachable!("the bookkeeping maps no objects")
     }
 }
 
@@ -203,4 +257,149 @@ fn lengths_round_up_and_bad_arguments_are_einval() {
     assert_eq!(m.mmap(&mut s, u64::MAX), Err(ENOMEM));
     s.full = true;
     assert_eq!(m.mmap(&mut s, PAGE), Err(ENOMEM));
+}
+
+/// Phase 7.7 Task 7: a reservation is one span; a range lies "inside one reservation" only
+/// if every page of it is that reservation's, which is where a fixed mapping may go.
+#[test]
+fn a_range_is_inside_one_reservation_or_not() {
+    let (mut m, mut s) = (Mappings::new(), FakeSpace::new());
+    let anon = m.mmap(&mut s, 2 * PAGE).unwrap();
+    let a = m.reserve(&mut s, 3 * PAGE + 1).unwrap();
+    let b = m.reserve(&mut s, 2 * PAGE).unwrap();
+    // Rounded up to pages, and next to each other here.
+    assert_eq!((a, b), (anon + 2 * PAGE, a + 4 * PAGE));
+    assert_eq!(
+        m.reservations(),
+        [(a, vec![Page::Hole; 4]), (b, vec![Page::Hole; 2])]
+    );
+    for (start, end, inside) in [
+        (a, a + 4 * PAGE, true),
+        (a + PAGE, a + 2 * PAGE, true),
+        (a + 3 * PAGE, a + 4 * PAGE, true),
+        (b, b + 2 * PAGE, true),
+        // Across the two, though the addresses are all reserved.
+        (a + 3 * PAGE, b + PAGE, false),
+        (a, b + 2 * PAGE, false),
+        // Past an end, before a start, the anonymous mapping, nothing at all, empty.
+        (b + PAGE, b + 3 * PAGE, false),
+        (anon + PAGE, a + PAGE, false),
+        (anon, anon + PAGE, false),
+        (b + 2 * PAGE, b + 3 * PAGE, false),
+        (0, PAGE, false),
+        (a + PAGE, a + PAGE, false),
+    ] {
+        assert_eq!(
+            m.in_one_reservation(start, end),
+            inside,
+            "{start:#x}..{end:#x}"
+        );
+    }
+    assert_eq!(m.reserve(&mut s, 0), Err(EINVAL));
+    assert_eq!(m.reserve(&mut s, u64::MAX), Err(ENOMEM));
+    s.full = true;
+    assert_eq!(m.reserve(&mut s, PAGE), Err(ENOMEM));
+    // A reservation nothing was mapped into goes back whole.
+    m.unreserve(&mut s, b);
+    assert_eq!(s.released, [(b, 2 * PAGE)]);
+    assert!(!m.in_one_reservation(b, b + PAGE));
+}
+
+/// A `munmap` of a reservation's pages unmaps the part that holds pages, in place: the
+/// addresses stay the reservation's (a fixed mapping may still go there, and no other
+/// mapping can) until its last page is unmapped; then the whole span goes back.
+#[test]
+fn a_reservation_goes_back_when_its_last_page_is_unmapped() {
+    let (mut m, mut s) = (Mappings::new(), FakeSpace::new());
+    let a = m.reserve(&mut s, 5 * PAGE).unwrap();
+    m.set_pages(a, a + 2 * PAGE, Page::Shared);
+    m.set_pages(a + 2 * PAGE, a + 3 * PAGE, Page::Private);
+    assert_eq!(m.page(a + PAGE), Some(Page::Shared));
+    assert_eq!(m.page(a + 4 * PAGE), Some(Page::Hole));
+    assert_eq!(m.page(a + 5 * PAGE), None);
+    // One page out of the middle: unmapped where it is, nothing released.
+    m.munmap(&mut s, a + PAGE, PAGE).unwrap();
+    assert_eq!(s.unmapped_held, [(a + PAGE, PAGE)]);
+    assert!(s.released.is_empty() && s.unmapped.is_empty());
+    assert_eq!(m.page(a + PAGE), Some(Page::Gone));
+    assert!(m.in_one_reservation(a, a + 5 * PAGE));
+    // The address allocator still does not hand the page out.
+    let other = m.mmap(&mut s, PAGE).unwrap();
+    assert_eq!(other, a + 5 * PAGE);
+    // Pages that hold nothing: nothing to unmap, and still nothing released.
+    m.munmap(&mut s, a + 3 * PAGE, 2 * PAGE).unwrap();
+    assert_eq!(s.unmapped_held.len(), 1);
+    assert!(s.released.is_empty());
+    // A refused unmap (no room for a record) changes nothing.
+    s.refuse = Some(ENOMEM);
+    assert_eq!(m.munmap(&mut s, a, PAGE), Err(ENOMEM));
+    assert_eq!(m.page(a), Some(Page::Shared));
+    s.refuse = None;
+    // The rest, with a range that reaches past both ends (and over the anonymous page
+    // after it, which goes at once): one call for the reservation's part, then its
+    // addresses go back.
+    m.munmap(&mut s, a - PAGE, 8 * PAGE).unwrap();
+    assert_eq!(s.unmapped_held[1..], [(a, 5 * PAGE)]);
+    assert_eq!(s.released, [(a, 5 * PAGE)]);
+    assert_eq!(s.unmapped, [(other, PAGE)]);
+    assert!(m.reservations().is_empty());
+    assert!(!m.in_one_reservation(a, a + PAGE));
+    // Again: no error and no call.
+    m.munmap(&mut s, a, 5 * PAGE).unwrap();
+    assert_eq!((s.unmapped_held.len(), s.released.len()), (2, 1));
+}
+
+/// Pages that lost write are remembered, in a reservation or not, and joined; an anonymous
+/// page's mark goes with the page, and a reservation's with a new mapping of the page.
+#[test]
+fn lowered_pages_are_never_writable() {
+    let (mut m, mut s) = (Mappings::new(), FakeSpace::new());
+    let anon = m.mmap(&mut s, 4 * PAGE).unwrap();
+    let a = m.reserve(&mut s, 4 * PAGE).unwrap();
+    m.set_pages(a, a + PAGE, Page::Shared);
+    m.set_pages(a + PAGE, a + 3 * PAGE, Page::Private);
+    let far = 0x40_0000u64;
+    // A file's shared pages are never writable, lowered or not; private ones are.
+    assert!(m.never_writable(a, a + PAGE));
+    assert!(m.never_writable(a - PAGE, a + 2 * PAGE));
+    assert!(!m.never_writable(a + PAGE, a + 4 * PAGE));
+    assert!(!m.never_writable(anon, anon + 4 * PAGE));
+    assert!(!m.never_writable(far, far + PAGE));
+    // Lowered: two anonymous pages, one private page of the reservation, and memory this
+    // module never mapped (the program's own).
+    m.lower(anon + PAGE, anon + 3 * PAGE);
+    m.lower(a + PAGE, a + 2 * PAGE);
+    m.lower(far, far + 2 * PAGE);
+    m.lower(far + 2 * PAGE, far + 3 * PAGE);
+    assert_eq!(m.page(a + PAGE), Some(Page::Lowered));
+    assert_eq!(m.page(a + 2 * PAGE), Some(Page::Private));
+    for (start, end, never) in [
+        (anon, anon + PAGE, false),
+        (anon, anon + 2 * PAGE, true),
+        (anon + 2 * PAGE, anon + 3 * PAGE, true),
+        (anon + 3 * PAGE, anon + 4 * PAGE, false),
+        (a + PAGE, a + 2 * PAGE, true),
+        (a + 2 * PAGE, a + 4 * PAGE, false),
+        (far - PAGE, far, false),
+        (far + 2 * PAGE, far + 3 * PAGE, true),
+        (far + 3 * PAGE, far + 4 * PAGE, false),
+    ] {
+        assert_eq!(m.never_writable(start, end), never, "{start:#x}..{end:#x}");
+    }
+    // One range over an anonymous run and a reservation: each part is noted its own way.
+    m.lower(anon + 3 * PAGE, a + 3 * PAGE);
+    assert!(m.never_writable(anon + 3 * PAGE, anon + 4 * PAGE));
+    assert_eq!(m.page(a + 2 * PAGE), Some(Page::Lowered));
+    assert_eq!(m.page(a), Some(Page::Shared));
+    assert_eq!(m.page(a + 3 * PAGE), Some(Page::Hole));
+    // An unmapped anonymous page is forgotten: the address may be a new mapping's.
+    m.munmap(&mut s, anon + PAGE, PAGE).unwrap();
+    assert!(!m.never_writable(anon + PAGE, anon + 2 * PAGE));
+    assert!(m.never_writable(anon + 2 * PAGE, anon + 3 * PAGE));
+    let again = m.mmap(&mut s, PAGE).unwrap();
+    assert_eq!(again, anon + PAGE);
+    assert!(!m.never_writable(again, again + PAGE));
+    // A page of a reservation mapped anew is what the new mapping says.
+    m.set_pages(a + PAGE, a + 2 * PAGE, Page::Private);
+    assert!(!m.never_writable(a + PAGE, a + 2 * PAGE));
 }

@@ -24,11 +24,13 @@ use sumi_proto::rtc::{GetTime, Time};
 use sumi_proto::term::{CurrentModes, GetModes, GetSize, Modes, SetModes, Size};
 use sumi_proto::{OK, Status, kind};
 use sumi_rt::sync::Mutex;
-use sumi_rt::{Error, Handle, MAP_WRITE, MsgInfo, WAIT_FOREVER};
+use sumi_rt::{Error, Handle, MAP_EXEC, MAP_REPLACE, MAP_WRITE, MsgInfo, WAIT_FOREVER};
 
 use crate::calls::{Os, Posix};
-use crate::errno::{EAGAIN, ENOENT, ENOTDIR, ENOTTY, EPIPE, Errno, from_error, from_status};
-use crate::mem::Space;
+use crate::errno::{
+    EAGAIN, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPIPE, Errno, from_error, from_status,
+};
+use crate::mem::{Access, Space};
 
 /// The process's Linux state, from `_start`'s [`install`] on.
 static POSIX: Mutex<Option<Posix<Sumi>>> = Mutex::new(None);
@@ -232,6 +234,49 @@ impl Space for Sumi {
         // `ENOMEM`, as Linux answers a `munmap` that would make one mapping too many.
         sumi_rt::vm::unmap_range(start, len).map_err(from_error)
     }
+
+    fn reserve(&mut self, len: u64) -> Result<u64, Errno> {
+        // Addresses of the same zone anonymous mappings come from (its start is random
+        // for each process: invariant M9), with nothing mapped there.
+        sumi_rt::vm::reserve(len).ok_or(ENOMEM)
+    }
+
+    fn release(&mut self, start: u64, len: u64) {
+        sumi_rt::vm::release(start, len);
+    }
+
+    fn unmap_held(&mut self, start: u64, len: u64) -> Result<(), Errno> {
+        // The pages go; the addresses stay out of the allocator's hands.
+        sumi_rt::vm_unmap(start, len).map_err(from_error)
+    }
+
+    fn object(&mut self, len: u64) -> Result<Handle, Errno> {
+        sumi_rt::vmo_create(len).map_err(from_error)
+    }
+
+    fn write_object(&mut self, object: Handle, offset: u64, bytes: &[u8]) -> Result<(), Errno> {
+        sumi_rt::vmo_write(object, offset, bytes).map_err(from_error)
+    }
+
+    fn map_object(
+        &mut self,
+        object: Handle,
+        at: u64,
+        offset: u64,
+        len: u64,
+        access: Access,
+        replace: bool,
+    ) -> Result<(), Errno> {
+        // The kernel asks the handle for the right each flag needs: `MAP_EXEC` works only
+        // on an object that carries `EXECUTE`, which only the system image's do (M12).
+        let access = match access {
+            Access::Read => 0,
+            Access::Write => MAP_WRITE,
+            Access::Exec => MAP_EXEC,
+        };
+        let replace = if replace { MAP_REPLACE } else { 0 };
+        sumi_rt::vmo_map_range(object, at, offset, len, access | replace).map_err(from_error)
+    }
 }
 
 impl Os for Sumi {
@@ -324,6 +369,14 @@ impl Os for Sumi {
         let mut reply = [0u8; StatReply::LEN];
         let len = request_on(conn, &mut request[..n], &mut reply, WAIT_FOREVER)?;
         StatReply::decode(&reply[..len]).map_err(from_status)
+    }
+
+    fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno> {
+        // `UNSUPPORTED` (`/boot`, `ramfsd`) is `ENOTSUP`: the file is not the image's.
+        match sumi_rt::file::get_slice(conn, WAIT_FOREVER).map_err(from_status)? {
+            (Some(object), size) => Ok(Some((object, size))),
+            (None, _) => Ok(None),
+        }
     }
 
     fn close(&mut self, h: Handle) {

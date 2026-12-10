@@ -88,6 +88,45 @@ impl Headers {
     }
 }
 
+/// The pages of a loaded ELF file that the loader mapped without write: every `PT_LOAD` of
+/// `headers` (the file's ELF header and its program-header table) that has no `PF_W`, as
+/// runs of whole pages, start to end, in memory where the file was loaded at `base` (added
+/// to a position-independent file's addresses; a fixed-address file's are taken as they
+/// are). For `mprotect` (phase 7.7 Task 7, invariant P10): asking for write on such a page
+/// is an error, since nothing can give it. Headers that are not ELF's, or a header that
+/// lies outside `headers` or wraps: no run for it.
+pub fn read_only_runs(headers: &[u8], base: u64) -> Vec<(u64, u64)> {
+    const PAGE: u64 = 4096;
+    const ET_DYN: u16 = 3;
+    const PT_LOAD: u32 = 1;
+    const PF_W: u32 = 2;
+    let Some(table) = Headers::from_elf(headers, 0) else {
+        return Vec::new();
+    };
+    let base = match u16::from_le_bytes([headers[16], headers[17]]) {
+        ET_DYN => base,
+        _ => 0,
+    };
+    let u64_at = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().expect("8"));
+    let u32_at = |h: &[u8], at: usize| u32::from_le_bytes(h[at..at + 4].try_into().expect("4"));
+    (0..table.phnum)
+        .filter_map(|i| {
+            let at = table.phdr.checked_add(i.checked_mul(table.phent)?)?;
+            // An `Elf64_Phdr`'s 56 bytes.
+            let h = headers.get(at..at.checked_add(56)?)?;
+            if u32_at(h, 0) != PT_LOAD || u32_at(h, 4) & PF_W != 0 {
+                return None;
+            }
+            let first = base.checked_add(u64_at(h, 16))?;
+            let end = first
+                .checked_add(u64_at(h, 40))?
+                .checked_next_multiple_of(PAGE)?;
+            let start = first - first % PAGE;
+            (start < end).then_some((start, end))
+        })
+        .collect()
+}
+
 /// What the vector of a dynamic program says beside a static one's (phase 7.7 Task 6): musl's
 /// run-time linker (`__dls2`, `__dls3` in `libc.so`) finds the program, itself and the
 /// start's trust through it.
@@ -279,16 +318,31 @@ pub(crate) mod entry {
             let end = if reads { End::Reader } else { End::Writer };
             return Some(Fd::Stream(h, end));
         }
-        boot.take(&format!("fd:{n}:file")).map(|conn| {
-            Fd::File(File {
-                conn,
-                offset: 0,
-                readable: reads,
-                writable: !reads,
-                append: false,
-                dir: false,
-            })
-        })
+        boot.take(&format!("fd:{n}:file"))
+            .map(|conn| Fd::File(File::new(conn, reads, !reads, false)))
+    }
+
+    /// Tells `posix` which pages of a file the kernel loaded for this process were mapped
+    /// without write ([`read_only_runs`](super::read_only_runs)), so `mprotect` refuses
+    /// write there instead of answering a 0 that would be untrue (invariant P10).
+    ///
+    /// # Safety
+    /// `ehdr` is the address a file the kernel loaded for this process was loaded at (the
+    /// program, or `libc.so`), with its ELF header and program-header table mapped
+    /// readable from there, as Sumi's linker scripts and the linker's default layout place
+    /// them.
+    pub(crate) unsafe fn note_image(posix: &mut Posix<Sumi>, ehdr: *const u8) {
+        // SAFETY: the caller's contract: the ELF header's 64 bytes are mapped there.
+        let head = unsafe { core::slice::from_raw_parts(ehdr, sumi_elf::EHDR_SIZE) };
+        let Ok(len) = sumi_elf::headers_len(head) else {
+            return;
+        };
+        // SAFETY: as above, for the header and the table it names (`len` bytes, at most
+        // `HEADERS_MAX`), which the file's first segment holds.
+        let headers = unsafe { core::slice::from_raw_parts(ehdr, len) };
+        for (start, end) in super::read_only_runs(headers, ehdr as u64) {
+            posix.note_lowered(start, end - start);
+        }
     }
 
     /// What every C process does at its start, before any of musl runs, whichever start it
@@ -447,7 +501,20 @@ pub(crate) mod entry {
             // SAFETY: `c.ld` puts the ELF header and the program headers first in the image,
             // at `__ehdr_start`, the load base, and `relocate_or_exit` has run.
             unsafe { sumi_rt::protect_relro_or_exit(core::ptr::addr_of!(__ehdr_start).cast()) };
-            let (argv, _) = begin(|_, _| {
+            let (argv, _) = begin(|posix, _| {
+                // What cannot be written, for `mprotect`: the pages loaded without write,
+                // and the run just lowered. Asking for write there is an error, not a 0
+                // that would be untrue (invariant P10).
+                let own: *const u8 = core::ptr::addr_of!(__ehdr_start).cast();
+                // SAFETY: as for `protect_relro_or_exit` above: the program's own headers,
+                // at its load base.
+                let relro = unsafe {
+                    super::note_image(posix, own);
+                    sumi_elf::reloc::relro_pages(own)
+                };
+                if let Some((start, end)) = relro {
+                    posix.note_lowered(start as u64, (end - start) as u64);
+                }
                 // SAFETY: `c.ld` puts the ELF header and the program headers first in the
                 // image, in its lowest `PT_LOAD`, at address 0 of the file: they are mapped,
                 // and readable at `__ehdr_start`, the load base. No link fails without them:

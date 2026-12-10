@@ -8,11 +8,12 @@
 //! argument and struct layouts, the descriptor rules, the paths) is host-tested.
 //!
 //! **The calls** (the brief's list, ruling 75-L16's additions, and what `chello`'s trace
-//! showed): `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (anonymous
-//! only: [`crate::mem`]), `mprotect` (below), `munmap`, `brk` (0:
+//! showed): `read`, `write`, `open`, `close`, `stat`, `fstat`, `poll` (below), `lseek`,
+//! `mmap`, `mprotect` and `munmap` (below; [`crate::mem`]), `brk` (0:
 //! there is no break, so musl's allocator uses `mmap`), `rt_sigaction` and `rt_sigprocmask`
 //! (0: Sumi sends no signals; `EINVAL` for a signal set's size other than 8, as on Linux),
-//! `ioctl` (the terminal's, below), `readv`, `writev`,
+//! `ioctl` (the terminal's, below), `pread64` (a file, at an offset of the call's; the
+//! descriptor's own stays), `readv`, `writev`,
 //! `access`, `nanosleep`, `getpid`, `exit`, `fcntl`, `getcwd`, `rename`, `mkdir`, `unlink`,
 //! `getuid`, `geteuid`, `getgid` and `getegid` (the uid and gid the kernel stamps on the
 //! process's messages; the real and the effective id are one, Sumi has no set-uid files),
@@ -22,13 +23,69 @@
 //! quietly (musl copes). Anything else is `ENOSYS`, written once per number to stderr as
 //! `sumi-posix: no syscall N` (so `clone` and `fork` are refused, never answered 0).
 //!
-//! **`mprotect`** (phase 7.7 Task 6; the full rules are Task 7's): `PROT_READ` on memory
-//! that is no `mmap` of this library's own (what the kernel loaded: the program, `libc.so`)
-//! takes write away for good, the kernel's `vm_protect`: musl's run-time linker protects a
-//! file's RELRO run so after relocating it, and stops the program if the call fails. Any
-//! other protection there, and every call on this library's own mappings, is answered 0 and
-//! changes nothing: those mappings are read-write whatever is asked (musl's allocator maps
-//! `PROT_NONE` and then asks for read-write).
+//! **`mmap`** (phase 7.7 Task 7, invariants P9 and P11; the bookkeeping is [`crate::mem`]).
+//! What a call gives, by what it asks (`prot`), how (`flags`) and of what:
+//!
+//! - **Anonymous memory**, no fixed place: a fresh object, read-write whatever `prot` says
+//!   (musl's allocator maps `PROT_NONE` and asks for more with `mprotect`); the address hint
+//!   is not read.
+//! - **A file, to read or to run** (`PROT_READ`, with or without `PROT_EXEC`; `PROT_NONE`
+//!   is read as `PROT_READ`), `MAP_PRIVATE` or `MAP_SHARED`: pages of the **file's own
+//!   object**, if its server hands one out (`GetSlice`: the files of the system image). The
+//!   object is asked for once and kept with the descriptor. Nothing is copied, and every
+//!   process that maps the file has the same frames; the pages can never be written. A file
+//!   whose server hands out no object (`/boot`, `/tmp`, `/home`) is **copied** into a fresh
+//!   object mapped read-only, and asking to run it is `EACCES`: executable pages come from
+//!   the image alone (owner's ruling R1). A `MAP_SHARED` copy does not follow the file.
+//! - **A file, to write** (`PROT_READ | PROT_WRITE`, `MAP_PRIVATE`): a fresh object with
+//!   the file's bytes read in, read-write. The file is never written through a mapping:
+//!   `MAP_SHARED` with `PROT_WRITE` is `EACCES`.
+//! - **Without `MAP_FIXED`** a file mapping takes the whole length asked as addresses (a
+//!   *reservation*) and maps the pages the file has from `off` on; the rest holds nothing.
+//!   musl's linker asks for a library's whole span so and then maps each segment into it.
+//! - **`MAP_FIXED`**, of a file or anonymous: only if the whole range lies inside one
+//!   reservation, else `EINVAL` before anything is asked of the system (Review Focus 4: no
+//!   call replaces a page of the program, of `libc.so`, of a stack or of the allocator's).
+//!   There it replaces what is mapped, in one step; pages of the range past the file's end
+//!   hold nothing afterwards.
+//! - **Refused**: `PROT_WRITE | PROT_EXEC` and anonymous `PROT_EXEC` (`EACCES`: nothing is
+//!   writable and executable, and nothing that was writable is ever run);
+//!   `MAP_FIXED_NOREPLACE`, a call with neither or both of `MAP_SHARED` and `MAP_PRIVATE`,
+//!   a length of 0, an offset inside a page (`EINVAL`); a descriptor that is no file
+//!   (`ENODEV`), or not open for reading (`EACCES`).
+//!
+//! `munmap` unmaps the pages it names: anonymous ones give their addresses back at once, a
+//! reservation's when its last page is unmapped.
+//!
+//! **`mprotect`** (phase 7.7 Tasks 6 and 7, invariant P10). Protection only goes down, as
+//! in the kernel:
+//!
+//! - `PROT_READ` alone takes write away for good (the kernel's `vm_protect`, whose error is
+//!   the call's): musl's linker does it to a library's RELRO run and to the program's own
+//!   after relocating them, and stops the program if it fails. The range is remembered.
+//! - Anything with `PROT_WRITE` is `EACCES` where write is known to be gone: a range
+//!   `PROT_READ` was applied to, a static program's own RELRO run (its start lowers it),
+//!   the code and constants of the files the kernel loaded (the program and `libc.so`;
+//!   the start tells of both: [`Posix::note_lowered`]), a file's shared pages, a read-only
+//!   copy of a file. Anywhere else it is answered 0 and changes nothing: anonymous memory
+//!   and a library's data are read-write already (musl's allocator asks for read-write on
+//!   memory it mapped with `PROT_NONE`).
+//! - `PROT_NONE` is answered 0 and changes nothing: the memory stays readable (and
+//!   writable, if it was).
+//! - Anything with `PROT_EXEC` is `EACCES`: no page gains execute.
+//!
+//! The answer 0 to `PROT_WRITE` is a promise only for memory this library knows: on a page
+//! that came some other way and is read-only (a Rust library in the program mapping an
+//! object itself, say) it is answered 0 too, and the page stays as it is: a write there
+//! faults. Nothing `mprotect` answers ever makes a page writable or executable.
+//!
+//! **`poll`** (phase 7.7 Task 7) cannot wait: any timeout but 0 is `ENOSYS` (waiting on
+//! several descriptors is phase 13's). With 0, an entry whose descriptor is not open
+//! answers `POLLNVAL` and any other the events it asked for (nothing is known about what a
+//! descriptor has ready). musl's start uses it to see whether descriptors 0–2 are open.
+//!
+//! **`/dev/null`** is answered here ([`Fd::Null`]): no server has it. Reads are at the end,
+//! writes take everything, `stat` and `fstat` say a character device.
 //!
 //! **The terminal** (phase 7.5b spec §5.2, invariant P7): `ioctl` on a descriptor `_start`
 //! marked a terminal ([`crate::fd::Table::mark_terminal`]) answers `TCGETS` (Linux's kernel
@@ -76,8 +133,8 @@ use sumi_proto::term::{Modes, Size};
 use sumi_proto::{MODE_BITS, dir, kind};
 
 use crate::errno::*;
-use crate::fd::{End, Fd, File, Table};
-use crate::mem::{Mappings, Space};
+use crate::fd::{End, Fd, File, MAX_FDS, Shared, Table};
+use crate::mem::{Access, Mappings, PAGE, Page, Space};
 use crate::termios::{self, KERNEL_TERMIOS_SIZE, Termios};
 
 /// The Linux x86_64 system call numbers `sumi-posix` knows (`bits/syscall.h`; checked by the
@@ -89,6 +146,7 @@ pub mod nr {
     pub const CLOSE: i64 = 3;
     pub const STAT: i64 = 4;
     pub const FSTAT: i64 = 5;
+    pub const POLL: i64 = 7;
     pub const LSEEK: i64 = 8;
     pub const MMAP: i64 = 9;
     pub const MPROTECT: i64 = 10;
@@ -97,6 +155,7 @@ pub mod nr {
     pub const RT_SIGACTION: i64 = 13;
     pub const RT_SIGPROCMASK: i64 = 14;
     pub const IOCTL: i64 = 16;
+    pub const PREAD64: i64 = 17;
     pub const READV: i64 = 19;
     pub const WRITEV: i64 = 20;
     pub const ACCESS: i64 = 21;
@@ -131,6 +190,7 @@ pub mod nr {
         ("close", CLOSE),
         ("stat", STAT),
         ("fstat", FSTAT),
+        ("poll", POLL),
         ("lseek", LSEEK),
         ("mmap", MMAP),
         ("mprotect", MPROTECT),
@@ -139,6 +199,7 @@ pub mod nr {
         ("rt_sigaction", RT_SIGACTION),
         ("rt_sigprocmask", RT_SIGPROCMASK),
         ("ioctl", IOCTL),
+        ("pread64", PREAD64),
         ("readv", READV),
         ("writev", WRITEV),
         ("access", ACCESS),
@@ -183,7 +244,12 @@ const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
 const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 1;
+const MAP_PRIVATE: u64 = 2;
+/// The bits of `mmap`'s flags that say how the mapping is shared.
+const MAP_TYPE: u64 = 0x0f;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
@@ -194,6 +260,8 @@ const CLOCK_MONOTONIC_RAW: u64 = 4;
 const CLOCK_REALTIME_COARSE: u64 = 5;
 const CLOCK_MONOTONIC_COARSE: u64 = 6;
 const CLOCK_BOOTTIME: u64 = 7;
+/// `makedev(1, 3)`: Linux's `/dev/null`.
+const NULL_RDEV: u64 = 0x103;
 const S_IFIFO: u32 = 0o010000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
@@ -208,6 +276,14 @@ const SIGSET_SIZE: u64 = 8;
 /// The most `iovec`s one `readv` or `writev` takes (Linux's `IOV_MAX`).
 const IOV_MAX: u64 = 1024;
 const NANOS: u64 = 1_000_000_000;
+/// `poll`'s answer for a descriptor that is not open.
+const POLLNVAL: u16 = 0x20;
+/// The size of a `struct pollfd` (`{ int fd; short events; short revents; }`).
+const POLLFD_SIZE: u64 = 8;
+/// The path `open` answers itself.
+const DEV_NULL: &str = "/dev/null";
+/// The most bytes of a file one request reads into a copy of it (`mmap`).
+const COPY_CHUNK: u64 = 32 * 1024;
 /// What [`Fd::Interrupt`] reads for each Ctrl+C: the byte the key makes.
 const CTRL_C: u8 = 0x03;
 
@@ -228,6 +304,12 @@ pub trait Os: Space {
     fn write_at(&mut self, conn: Handle, offset: u64, buf: &[u8]) -> Result<usize, Errno>;
     /// The node's `Stat`.
     fn stat(&mut self, conn: Handle) -> Result<StatReply, Errno>;
+    /// The file's own memory object and the file's size in bytes, from a server that shares
+    /// its files (`GetSlice`: the system image's, whose objects may be mapped to read and
+    /// to run and never to write); the handle is the caller's to close. `None` for an empty
+    /// file, which has no object. `ENOTSUP` from a server that shares nothing (`/boot`,
+    /// `/tmp`, `/home`).
+    fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno>;
     /// Closes a handle.
     fn close(&mut self, h: Handle);
     /// Makes `name` in the directory `dir`.
@@ -431,6 +513,15 @@ fn kstat(kind: u32, stat: &StatReply) -> [u8; STAT_SIZE] {
     st
 }
 
+/// Linux's `struct stat` for `/dev/null`: a character device (1, 3) anyone may read and
+/// write, with no file behind it (`st_dev` and `st_ino` are zeros).
+fn null_stat() -> [u8; STAT_SIZE] {
+    let mut st = kstat(kind::FILE, &StatReply::default());
+    st[24..28].copy_from_slice(&(S_IFCHR | 0o666).to_le_bytes());
+    st[40..48].copy_from_slice(&NULL_RDEV.to_le_bytes()); // st_rdev
+    st
+}
+
 impl<O: Os> Posix<O> {
     /// A process over `os` with no descriptors, started in `cwd` (`/` if it is not an
     /// absolute UTF-8 path), tracing calls if `trace`.
@@ -461,6 +552,24 @@ impl<O: Os> Posix<O> {
     /// The system under it.
     pub fn os(&self) -> &O {
         &self.os
+    }
+
+    /// What the process's `mmap`s made.
+    pub fn mappings(&self) -> &Mappings {
+        &self.mem
+    }
+
+    /// Notes that the pages `start .. start + len` lost write for good before this state
+    /// was there (a static program's own start lowers its RELRO run first of all).
+    pub fn note_lowered(&mut self, start: u64, len: u64) {
+        let first = start - start % PAGE;
+        if let Some(end) = start
+            .checked_add(len)
+            .and_then(|end| end.checked_next_multiple_of(PAGE))
+            .filter(|&end| first < end)
+        {
+            self.mem.lower(first, end);
+        }
     }
 
     /// The system under it, to change.
@@ -539,6 +648,9 @@ impl<O: Os> Posix<O> {
             }
             nr::STAT => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
+                if path == DEV_NULL {
+                    return unsafe { put(a[1], &null_stat()) }.map(|()| 0);
+                }
                 let (conn, kind) = self.os.open(&path, 0)?;
                 let stat = self.node_stat(conn, kind);
                 self.os.close(conn);
@@ -552,6 +664,7 @@ impl<O: Os> Posix<O> {
                         st[24..28].copy_from_slice(&(S_IFIFO | 0o600).to_le_bytes());
                         Ok(st)
                     }
+                    Fd::Null => Ok(null_stat()),
                     Fd::File(f) => {
                         let kind = if f.dir { kind::DIR } else { kind::FILE };
                         Ok(kstat(kind, &p.node_stat(f.conn, kind)?))
@@ -560,7 +673,37 @@ impl<O: Os> Posix<O> {
                 unsafe { put(a[1], &st) }.map(|()| 0)
             }
             nr::LSEEK => self.lseek(fd, a[1] as i64, a[2]),
-            nr::MMAP => self.mmap(a[1], a[2], a[3]),
+            nr::PREAD64 => {
+                let buf = unsafe { user(a[1], a[2])? };
+                self.pread(fd, buf, a[3] as i64).map(|n| n as i64)
+            }
+            // The timeout is a C `int`. Waiting is phase 13's.
+            nr::POLL if a[2] as i32 != 0 => Err(ENOSYS),
+            nr::POLL => {
+                if a[1] > MAX_FDS as u64 {
+                    return Err(EINVAL);
+                }
+                let entries = unsafe { user(a[0], a[1] * POLLFD_SIZE)? };
+                let mut ready = 0;
+                // A `struct pollfd`: the descriptor, the events asked, the events found.
+                for entry in entries.as_chunks_mut::<{ POLLFD_SIZE as usize }>().0 {
+                    let n = i32::from_le_bytes(entry[..4].try_into().expect("4 bytes"));
+                    let revents = if n < 0 {
+                        // Linux skips a negative number.
+                        [0, 0]
+                    } else if self.fds.get(n).is_none() {
+                        POLLNVAL.to_le_bytes()
+                    } else {
+                        // The events asked for: nothing is known to the contrary.
+                        [entry[4], entry[5]]
+                    };
+                    entry[6..8].copy_from_slice(&revents);
+                    ready += i64::from(revents != [0, 0]);
+                }
+                Ok(ready)
+            }
+            // A descriptor is a C `int`.
+            nr::MMAP => self.mmap(a[0], a[1], a[2], a[3], a[4] as i32, a[5]),
             nr::MPROTECT => self.mprotect(a[0], a[1], a[2]),
             nr::MUNMAP => self.mem.munmap(&mut self.os, a[0], a[1]).map(|()| 0),
             nr::BRK => Ok(0),
@@ -591,6 +734,9 @@ impl<O: Os> Posix<O> {
             }
             nr::ACCESS => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
+                if path == DEV_NULL {
+                    return Ok(0);
+                }
                 let (conn, _) = self.os.open(&path, 0)?;
                 self.os.close(conn);
                 Ok(0)
@@ -763,6 +909,8 @@ impl<O: Os> Posix<O> {
         self.using(n, |p, fd| match fd {
             Fd::Stream(h, End::Reader) => p.os.stream_read(h, buf, wait),
             Fd::Stream(_, End::Writer) => Err(EBADF),
+            // `/dev/null` is always at its end.
+            Fd::Null => Ok(0),
             Fd::Interrupt(_) if buf.is_empty() => Ok(0),
             Fd::Interrupt(ctl) => {
                 if p.os.next_interrupt(ctl, wait)? {
@@ -777,20 +925,45 @@ impl<O: Os> Posix<O> {
             }) => Err(EBADF),
             Fd::File(File { dir: true, .. }) => Err(EISDIR),
             Fd::File(f) => {
-                let mut done = 0;
-                while done < buf.len() {
-                    match p
-                        .os
-                        .read_at(f.conn, f.offset + done as u64, &mut buf[done..])
-                    {
-                        Ok(0) => break,
-                        Ok(k) => done += k.min(buf.len() - done),
-                        Err(e) if done == 0 => return Err(e),
-                        Err(_) => break,
-                    }
-                }
+                let done = p.read_file(f.conn, f.offset, buf)?;
                 p.set_offset(n, f.offset + done as u64);
                 Ok(done)
+            }
+        })
+    }
+
+    /// Reads the file `conn` from `offset` on into `buf`, as much as there is up to
+    /// `buf`'s length (a server may answer a request with less than was asked); after an
+    /// error, what was read before it.
+    fn read_file(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        let mut done = 0;
+        while done < buf.len() {
+            let Some(at) = offset.checked_add(done as u64) else {
+                break;
+            };
+            match self.os.read_at(conn, at, &mut buf[done..]) {
+                Ok(0) => break,
+                Ok(k) => done += k.min(buf.len() - done),
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// `pread64`: reads the file `n` at `offset` into `buf`; the descriptor's own offset
+    /// stays where it is. `ESPIPE` for what has no places to read at (a stream).
+    fn pread(&mut self, n: i32, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
+        self.using(n, |p, fd| match fd {
+            Fd::Stream(..) | Fd::Interrupt(_) => Err(ESPIPE),
+            Fd::Null => Ok(0),
+            Fd::File(File {
+                readable: false, ..
+            }) => Err(EBADF),
+            Fd::File(File { dir: true, .. }) => Err(EISDIR),
+            Fd::File(f) => {
+                let offset = u64::try_from(offset).map_err(|_| EINVAL)?;
+                p.read_file(f.conn, offset, buf)
             }
         })
     }
@@ -802,6 +975,8 @@ impl<O: Os> Posix<O> {
             // Where a file's bytes go: its end for append (its size first, as `std` on Sumi
             // emulates it), else its offset.
             let start = match fd {
+                // `/dev/null` takes everything and keeps nothing.
+                Fd::Null => return Ok(buf.len()),
                 Fd::Stream(_, End::Reader)
                 | Fd::Interrupt(_)
                 | Fd::File(File {
@@ -819,8 +994,8 @@ impl<O: Os> Posix<O> {
                 let wrote = match fd {
                     Fd::File(f) => p.os.write_at(f.conn, start + done as u64, &buf[done..]),
                     Fd::Stream(h, _) => p.os.stream_write(h, &buf[done..]),
-                    // Never reached: refused above.
-                    Fd::Interrupt(_) => Err(EBADF),
+                    // Never reached: answered above.
+                    Fd::Interrupt(_) | Fd::Null => Err(EBADF),
                 };
                 match wrote {
                     Ok(0) => break,
@@ -896,6 +1071,13 @@ impl<O: Os> Posix<O> {
         if access == O_ACCMODE {
             return Err(EINVAL);
         }
+        if path == DEV_NULL {
+            // No server has it: answered here, with no handle behind the number.
+            if flags & O_DIRECTORY != 0 {
+                return Err(ENOTDIR);
+            }
+            return self.fds.insert(Fd::Null).map(i64::from);
+        }
         let (readable, writable) = (access != 1, access != 0);
         let mut open = 0;
         // Sumi's servers make a file only on a connection that may write it.
@@ -928,12 +1110,8 @@ impl<O: Os> Posix<O> {
             return Err(e);
         }
         let fd = Fd::File(File {
-            conn,
-            offset: 0,
-            readable,
-            writable,
             append: flags & O_APPEND != 0,
-            dir: is_dir,
+            ..File::new(conn, readable, writable, is_dir)
         });
         match self.fds.insert(fd) {
             Ok(n) => Ok(i64::from(n)),
@@ -946,8 +1124,11 @@ impl<O: Os> Posix<O> {
 
     fn lseek(&mut self, n: i32, offset: i64, whence: u64) -> Result<i64, Errno> {
         self.using(n, |p, fd| {
-            let Fd::File(f) = fd else {
-                return Err(ESPIPE);
+            let f = match fd {
+                Fd::File(f) => f,
+                // Always at its start, as on Linux.
+                Fd::Null => return Ok(0),
+                Fd::Stream(..) | Fd::Interrupt(_) => return Err(ESPIPE),
             };
             let base = match whence {
                 SEEK_SET => 0,
@@ -964,39 +1145,274 @@ impl<O: Os> Posix<O> {
         })
     }
 
-    fn mmap(&mut self, len: u64, prot: u64, flags: u64) -> Result<i64, Errno> {
-        if flags & MAP_ANONYMOUS == 0 {
-            // Mapping files: not in 7.5.
-            return Err(ENODEV);
-        }
-        if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+    /// `mmap(addr, len, prot, flags, fd, off)`: see the module docs.
+    fn mmap(
+        &mut self,
+        addr: u64,
+        len: u64,
+        prot: u64,
+        flags: u64,
+        fd: i32,
+        off: u64,
+    ) -> Result<i64, Errno> {
+        if len == 0 {
             return Err(EINVAL);
         }
-        if prot & PROT_EXEC != 0 {
-            return Err(ENOTSUP);
+        let len = len.checked_next_multiple_of(PAGE).ok_or(ENOMEM)?;
+        let shared = match flags & MAP_TYPE {
+            MAP_SHARED => true,
+            MAP_PRIVATE => false,
+            _ => return Err(EINVAL),
+        };
+        if flags & MAP_FIXED_NOREPLACE != 0 {
+            return Err(EINVAL);
         }
-        // Every mapping is read-write, whatever `prot` asks (mallocng maps `PROT_NONE` and
-        // then `mprotect`s it).
-        self.mem.mmap(&mut self.os, len).map(|a| a as i64)
+        // A fixed place: only inside one reservation of this process's own (Review Focus
+        // 4), decided before anything is asked of the system.
+        let at = if flags & MAP_FIXED != 0 {
+            let inside = addr.is_multiple_of(PAGE)
+                && addr
+                    .checked_add(len)
+                    .is_some_and(|end| self.mem.in_one_reservation(addr, end));
+            if !inside {
+                return Err(EINVAL);
+            }
+            Some(addr)
+        } else {
+            None
+        };
+        // W^X: nothing is writable and executable.
+        if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 {
+            return Err(EACCES);
+        }
+        if flags & MAP_ANONYMOUS == 0 {
+            if !off.is_multiple_of(PAGE) {
+                return Err(EINVAL);
+            }
+            return self.using(fd, |p, f| p.map_file(fd, f, at, len, prot, shared, off));
+        }
+        // Anonymous memory is writable, so never executable.
+        if prot & PROT_EXEC != 0 {
+            return Err(EACCES);
+        }
+        let Some(at) = at else {
+            // Read-write whatever `prot` asks (mallocng maps `PROT_NONE` and then
+            // `mprotect`s it).
+            return self.mem.mmap(&mut self.os, len).map(|a| a as i64);
+        };
+        // A library's zero pages: a fresh object in place of what is there.
+        let object = self.os.object(len)?;
+        let mapped = self.os.map_object(object, at, 0, len, Access::Write, true);
+        // The mapping holds the object.
+        self.os.close(object);
+        mapped?;
+        self.mem.set_pages(at, at + len, Page::Private);
+        Ok(at as i64)
     }
 
-    /// `mprotect(addr, len, prot)` (see the module docs): `PROT_READ` on pages that are no
-    /// mapping of this library's own makes them read-only for good; anything else is
-    /// accepted and changes nothing. `EINVAL` for an address inside a page, `ENOMEM` for a
-    /// range past the end of memory (Linux's answers), the kernel's error if it refuses.
+    /// The file part of [`mmap`](Self::mmap): maps `len` bytes (whole pages) of the
+    /// descriptor `n` (`fd`, begun by the caller) from the offset `off` (whole pages), at
+    /// `at` (a range inside one reservation) or in a reservation made for it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mmap's own six, and the descriptor"
+    )]
+    fn map_file(
+        &mut self,
+        n: i32,
+        fd: Fd,
+        at: Option<u64>,
+        len: u64,
+        prot: u64,
+        shared: bool,
+        off: u64,
+    ) -> Result<i64, Errno> {
+        let file = match fd {
+            Fd::File(f) if !f.dir => f,
+            _ => return Err(ENODEV),
+        };
+        if !file.readable {
+            return Err(EACCES);
+        }
+        let (write, exec) = (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0);
+        // A file is never written through a mapping.
+        if shared && write {
+            return Err(EACCES);
+        }
+        // A mapping to write is a copy whatever the file is: its object is not asked for.
+        let object = if write {
+            Shared::No
+        } else {
+            self.file_object(n, file)?
+        };
+        // The one place that says whether a file gives executable pages (R1, invariant
+        // P11): only one whose server handed out its object, which only the system image's
+        // does. (A6, Task 8: a marked process adds "and it was opened through `sys`".)
+        if exec && !matches!(object, Shared::Object(..) | Shared::Empty) {
+            return Err(EACCES);
+        }
+        // Where: the fixed place, or a reservation of the whole length.
+        let (start, fresh) = match at {
+            Some(at) => (at, false),
+            None => (self.mem.reserve(&mut self.os, len)?, true),
+        };
+        let mapped = self.map_file_pages(file, object, start, len, off, write, exec, !fresh);
+        let have = match mapped {
+            Ok(have) => have,
+            Err(e) => {
+                if fresh {
+                    self.mem.unreserve(&mut self.os, start);
+                }
+                return Err(e);
+            }
+        };
+        if !fresh && have < len {
+            // What was mapped where the file does not reach is the old mapping's: gone,
+            // as on Linux those pages are the new mapping's and hold nothing.
+            self.os.unmap_held(start + have, len - have)?;
+            self.mem.set_pages(start + have, start + len, Page::Hole);
+        }
+        Ok(start as i64)
+    }
+
+    /// Maps the pages `file` has in `off .. off + len` at `start` (inside a reservation;
+    /// `replace`: in place of what is there) and notes them: pages of the file's `object`,
+    /// or of a fresh copy (to `write`, or of a file with no object). How many bytes of
+    /// pages were mapped: less than `len` if the file ends before. On an error nothing is
+    /// mapped or noted.
+    #[expect(clippy::too_many_arguments, reason = "one mapping, said once")]
+    fn map_file_pages(
+        &mut self,
+        file: File,
+        object: Shared,
+        start: u64,
+        len: u64,
+        off: u64,
+        write: bool,
+        exec: bool,
+        replace: bool,
+    ) -> Result<u64, Errno> {
+        // The bytes of whole pages the file has from `off` on, at most `len`.
+        let pages_of = |size: u64| {
+            size.div_ceil(PAGE)
+                .saturating_mul(PAGE)
+                .saturating_sub(off)
+                .min(len)
+        };
+        let (have, page) = match object {
+            Shared::Empty => (0, Page::Hole),
+            Shared::Object(object, size) => {
+                let have = pages_of(size);
+                if have > 0 {
+                    let access = if exec { Access::Exec } else { Access::Read };
+                    self.os
+                        .map_object(object, start, off, have, access, replace)?;
+                }
+                (have, Page::Shared)
+            }
+            Shared::No | Shared::Unasked => {
+                let size = self.os.stat(file.conn)?.size;
+                let have = pages_of(size);
+                if have > 0 {
+                    let bytes = size.saturating_sub(off).min(have);
+                    let copy = self.copy_of(file.conn, off, bytes, have)?;
+                    let access = if write { Access::Write } else { Access::Read };
+                    let mapped = self.os.map_object(copy, start, 0, have, access, replace);
+                    // The mapping holds the copy.
+                    self.os.close(copy);
+                    mapped?;
+                }
+                (have, if write { Page::Private } else { Page::Lowered })
+            }
+        };
+        if have > 0 {
+            self.mem.set_pages(start, start + have, page);
+        }
+        Ok(have)
+    }
+
+    /// A fresh object of `len` bytes (whole pages) holding the `bytes` bytes of the file
+    /// `conn` from `off` on, and zeros after them: its handle, the caller's to close.
+    fn copy_of(&mut self, conn: Handle, off: u64, bytes: u64, len: u64) -> Result<Handle, Errno> {
+        let object = self.os.object(len)?;
+        let mut buf = alloc::vec![0u8; bytes.min(COPY_CHUNK) as usize];
+        let mut done = 0;
+        while done < bytes {
+            let want = (bytes - done).min(COPY_CHUNK) as usize;
+            let copied = match self.os.read_at(conn, off + done, &mut buf[..want]) {
+                // The file got shorter meanwhile: zeros from here on.
+                Ok(0) => break,
+                Ok(got) => {
+                    let got = got.min(want);
+                    self.os
+                        .write_object(object, done, &buf[..got])
+                        .map(|()| got as u64)
+                }
+                Err(e) => Err(e),
+            };
+            match copied {
+                Ok(got) => done += got,
+                Err(e) => {
+                    self.os.close(object);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(object)
+    }
+
+    /// What `file`'s server says when asked for the file's own object: asked once, and
+    /// kept with the descriptor `n` (whose handle it then is, closed with it).
+    fn file_object(&mut self, n: i32, file: File) -> Result<Shared, Errno> {
+        if file.shared != Shared::Unasked {
+            return Ok(file.shared);
+        }
+        let shared = match self.os.file_object(file.conn) {
+            Ok(Some((object, size))) => Shared::Object(object, size),
+            Ok(None) => Shared::Empty,
+            Err(ENOTSUP) => Shared::No,
+            Err(e) => return Err(e),
+        };
+        self.fds.update(n, |fd| {
+            if let Fd::File(f) = fd {
+                f.shared = shared;
+            }
+        });
+        Ok(shared)
+    }
+
+    /// `mprotect(addr, len, prot)` (see the module docs): `PROT_READ` alone makes the
+    /// pages read-only for good and remembers them; write is refused where it is known to
+    /// be gone, and execute everywhere; anything else is accepted and changes nothing.
+    /// `EINVAL` for an address inside a page, `ENOMEM` for a range past the end of memory
+    /// (Linux's answers), the kernel's error if it refuses.
     fn mprotect(&mut self, addr: u64, len: u64, prot: u64) -> Result<i64, Errno> {
-        if !addr.is_multiple_of(crate::mem::PAGE) {
+        if !addr.is_multiple_of(PAGE) {
             return Err(EINVAL);
         }
         if len == 0 {
             return Ok(0);
         }
         let end = len
-            .checked_next_multiple_of(crate::mem::PAGE)
+            .checked_next_multiple_of(PAGE)
             .and_then(|len| addr.checked_add(len))
             .ok_or(ENOMEM)?;
-        if prot == PROT_READ && !self.mem.touches(addr, end) {
+        // No page gains execute.
+        if prot & PROT_EXEC != 0 {
+            return Err(EACCES);
+        }
+        if prot & PROT_WRITE != 0 {
+            // Protection only goes down: an error where write is known to be gone, never
+            // a 0 that would be untrue.
+            return if self.mem.never_writable(addr, end) {
+                Err(EACCES)
+            } else {
+                Ok(0)
+            };
+        }
+        if prot == PROT_READ {
             self.os.protect(addr, end - addr)?;
+            self.mem.lower(addr, end);
         }
         Ok(0)
     }
@@ -1009,6 +1425,7 @@ impl<O: Os> Posix<O> {
             F_GETFL => Ok(match fd {
                 Fd::Stream(_, End::Reader) | Fd::Interrupt(_) => 0,
                 Fd::Stream(_, End::Writer) => 1,
+                Fd::Null => 2,
                 Fd::File(f) => {
                     let access = match (f.readable, f.writable) {
                         (true, true) => 2,

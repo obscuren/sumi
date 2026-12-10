@@ -343,6 +343,7 @@ pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
         &sources,
         crate::c::Link::Static,
         &rust_lib,
+        &[],
         C_FLAGS,
     )
 }

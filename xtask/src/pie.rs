@@ -156,6 +156,17 @@ pub fn check_layout_linker(elf: &[u8]) -> Result<(), String> {
     layout(elf, Kind::Linker)
 }
 
+/// Checks that `elf` is a shared library as musl's run-time linker and Sumi's memory rules
+/// need it (phase 7.7 Task 7). A library has the shape of the run-time linker's own file
+/// ([`check_layout_linker`]): position-independent from address 0, naming no run-time
+/// linker, a dynamic section and a RELRO run in a writable segment, the run ending on a
+/// page boundary (musl's linker makes its whole pages read-only: `mprotect`, which is the
+/// kernel's `vm_protect`), no two segments on one page (each is mapped by whole pages:
+/// the code from the image's own pages, the data as a copy), and a `PT_GNU_STACK` header.
+pub fn check_layout_library(elf: &[u8]) -> Result<(), String> {
+    layout(elf, Kind::Linker)
+}
+
 /// The name of the run-time linker `elf` asks for (its first `PT_INTERP`, without the NUL),
 /// if it names one; an error if the header points outside the file or at no string.
 fn interpreter(elf: &[u8], phdrs: &[Phdr]) -> Result<Option<String>, String> {
