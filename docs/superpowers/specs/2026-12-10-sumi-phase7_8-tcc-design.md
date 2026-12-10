@@ -5,10 +5,18 @@ spec and the plan and to build without further input (section 13), so this docum
 decisions; it asks nothing. It builds on the system as phase 7.7 leaves it (branch `phase7_7`,
 8a68ca2, about to merge) and on the fact-finding report `.superpowers/phase7_8-groundwork.md`
 (TCC `mob` at 79ba990 read against Sumi's code). Each decision is marked **[decided]** (the
-owner's), **[ruling C]** (the controller's, adopted), **[ruling D]** (mine, made here) or
-**[builder]** (left to the plan or the implementer). Every ruling is listed in section 13 with
-what it costs if it is wrong. Where a claim about TCC or Sumi was checked against the source
-for this document it says "(read)"; nothing here was built or run.
+owner's), **[ruling C]** (the controller's, adopted), **[ruling D]** (mine, made here),
+**[ruling B]** (from the builder check, below) or **[builder]** (left to the plan or the
+implementer). Every ruling is listed in section 13 with what it costs if it is wrong. Where a
+claim about TCC or Sumi was checked against the source for this document it says "(read)";
+nothing here was built or run.
+
+**After the builder check** (2026-12-10, `.superpowers/phase7_8-builder-check.md`, read-only
+against f7f0b78). Its verdict: nothing blocks planning, and nothing is left for the owner. What
+the project already answers is written into the sections it belongs to, marked "(builder
+check)". Its ten minor items are taken as the checker proposes them, all accepted by the
+controller: rulings 78-B1 to 78-B10 in section 13, with the text and the task list changed to
+match.
 
 ## 1. Why
 
@@ -168,8 +176,15 @@ mappings are still random). Dynamic stays the default and is position-independen
 - **Numbers.** The root job's *limit* does not move (it never counted the modules). Its *usage*
   falls by the two copies: 2 669 + 1 389 frames on the login boot, about 15.9 MiB. From now on
   a page of image costs one page, not two. Because the limit still falls by a page for every
-  page the image grows, `ROOT_FRAMES` (93 000) and its floor are measured again when the image
-  has grown (Task 10) and will be a smaller number with more real room behind it.
+  page the image grows, `ROOT_FRAMES` (93 000) and its floor (`ROOT_FRAMES_FLOOR`, kept equal)
+  are measured again and lowered together in whichever task takes the login boot's root job
+  under the floor, **Task 11 at the latest**, and will be a smaller number with more real room
+  behind it. [ruling B, 78-B1] The arithmetic (builder check): the login root has 93 998
+  frames; Task 10's files (headers 1 104 KiB, `tcc` at most 450, the rest at most 150) take
+  about 430, to about 93 560, still over the floor; Task 11's `libc.a` (2 446 KiB) and static
+  start file (300 to 900 KiB) take about 850 more, to about 92 700, under it. The login
+  configuration still fits at 92 000 (`consoles_fit_the_memory` takes 77 824 frames; half the
+  root for the reserves is 46 000). The close records the final number.
 - **Tests.** ktests: the image object's frames are the module's; the root job is charged
   nothing for either object; dropping the last handle and mapping frees no frame; a write, a
   writable mapping and a pin are refused through a forged `WRITE` handle. The login boot's
@@ -217,6 +232,16 @@ What holds afterwards:
 - A configuration without the grant is a system on which no user code runs; nothing else needs
   changing.
 
+One sentence of the ABI's own text becomes false and is reworded with the call (Task 3):
+`SYS_VM_PROTECT`'s doc in `sumi-abi` says "`EXECUTE` exists only on objects that never had
+`WRITE`". After `vmo_freeze` it reads: `EXECUTE` exists only on objects that can never be
+written again (the image, slices, frozen objects). [ruling B, 78-B10]
+
+Where the flag lives (builder check, read): the counts of writable mappings, writes under way,
+executable mappings and pins are one record under one leaf lock (`Uses`,
+kernel/src/object/memory.rs), and a mapping leaves the counts only after its pages are out of
+every TLB. So the frozen flag has its home there and the `Busy` check is sound as written.
+
 Tests (ktests, with a ring-3 test program as for slices): rights of the new handle; every
 refusal and the order of the checks; `Busy` while a writable mapping, a write or a pin exists,
 and success once they are gone; after the freeze `vmo_write`, `MAP_WRITE` and `dma_pin` are
@@ -238,8 +263,8 @@ race test (one thread maps writable while another freezes: exactly one wins).
     things. `ramfsd` goes on answering `GetVmo` and `GetSlice` with `UNSUPPORTED`.
 - **How it is made.** `vmo_create_charged(quota, size)`, the file's pages written in,
   `vmo_freeze`, the writable handle closed, the frozen one sent. `ramfsd` serves one request at
-  a time, so the copy is the file at one instant. A quota too small is the kernel's
-  `NoMemory`, sent on as `NO_SPACE`.
+  a time (builder check: it runs one thread; nothing in it starts another), so the copy is the
+  file at one instant. A quota too small is the kernel's `NoMemory`, sent on as `NO_SPACE`.
 - **Who may ask: the execute bit.** [decided: the bit is required; ruling D: who checks]
   `ramfsd` answers only on a file connection that may read, and only if the connection's
   identity has **execute** permission on the file by F1's one rule (the owner's bits for the
@@ -260,7 +285,10 @@ race test (one thread maps writable while another freezes: exactly one wins).
   snapshot of it; they keep the old bytes. No write is refused (Linux refuses with `ETXTBSY`;
   the effect on running code is the same).
 - **Modes.** A new file is 0644 as before. `SetMode` exists already (the owner alone may
-  change a mode). A small tool `chmod` (octal modes and `[ugoa][+-=][rwx]`) joins `/bin`.
+  change a mode). It is a directory request that names a path (builder check:
+  crates/sumi-proto/src/dir.rs), so whoever has the path can ask; no new request is needed
+  for `chmod` or for `open`'s mode (5.4). A small tool `chmod` (octal modes and
+  `[ugoa][+-=][rwx]`) joins `/bin`.
 - Without the grant (`code_authority` missing from its handles) `ramfsd` answers
   `UNSUPPORTED`, and the system behaves as 7.7 did.
 
@@ -272,7 +300,10 @@ the bit); `sumi-proto` codec tests; and in a boot (5.4).
 **`Command`** asks for a program's file in this order: `GetSlice` (the image: shared, nothing
 copied); on `Unsupported`, `GetSnapshot` with a quota of the file's size; on `Unsupported`
 again, `GetVmo` (`/boot`). `AccessDenied` from `GetSnapshot` is the end: the error is
-permission denied, the shell's status 126, and there is no fall-back. The run-time linker is
+permission denied, the shell's status 126, and there is no fall-back. The other two file
+servers need no change for this order (builder check): `init`'s `/boot` and `sysfsd` are
+`sumi-bootfs` trees, which answer any request they do not know with `UNSUPPORTED`, and the
+quota that came with a `GetSnapshot` is closed with the message. The run-time linker is
 fetched as before, with `GetSlice` alone, from the one path. The kernel shares a snapshot's
 read-only and executable segments exactly as it shares the image's (its handle has `EXECUTE`
 and `MAP`), and copies the writable ones.
@@ -284,7 +315,8 @@ as long as it runs, and its own job the writable pages.
 
 - **`mmap` of a file.** One object per descriptor. At the first mapping to read or to run,
   `sumi-posix` asks the file's server for the file's own object (`GetSlice`), and if there is
-  none for a snapshot (`GetSnapshot`, with a quota from its own job). With either, every
+  none for a snapshot (`GetSnapshot`, with a quota from its own job: `quota_create(pages)`
+  charges the caller's job and needs no job handle, builder check). With either, every
   mapping of that descriptor comes from that one object: read-only and executable pages
   mapped in place, private writable ones copied out of it. With neither (no execute bit, or a
   server that has neither request) mappings are copies read from the file as today, and
@@ -295,7 +327,9 @@ as long as it runs, and its own job the writable pages.
 - **`open` honours the mode.** A file that `open(O_CREAT, mode)` creates gets
   `mode & ~umask`. `sumi-posix` creates it exclusively first and sets the mode when that
   succeeds; if the file was there, it opens it and the mode is not touched (as POSIX says).
-  The process has a `umask`, 022 at start. TCC's 0777 becomes 0755. [ruling D]
+  The process has a `umask`, 022 at start. TCC's 0777 becomes 0755. [ruling D] `sumi-posix`
+  has the path when `open` runs, and `SetMode` takes a path, so create-exclusive-then-`SetMode`
+  needs nothing new from any server (builder check).
 - **New calls:** `chmod` (the server's `SetMode`), `umask`, and `readlink` (`EINVAL` for a
   path that exists, since Sumi has no links, else `ENOENT`: musl's `realpath` then works, and
   TCC's `#pragma once` with it). `fchmod` stays unanswered.
@@ -313,6 +347,12 @@ has its file overwritten in place between the two lines and prints the old secon
 new start prints the new one; `GetVmo` and `GetSlice` on a `/tmp` file are still
 `UNSUPPORTED` (`stdfs`' case, renamed); the frames a started copy costs are printed.
 
+The tools for that boot are mostly there (builder check): `/bin/cp` makes the copy and the
+overwrite in place. No program prints, waits and prints yet, so one is chosen [ruling B,
+78-B9]: a small C test program of the login image, `cwait`. The copy of it in `/tmp` is
+overwritten with another program of the image (`chello`), so the old text and the new are
+told apart without a second build.
+
 ### 5.5 `spawn` asks `EXECUTE` (Task 4, can be cut)
 
 - `spawn` refuses a program object, or a run-time linker object, whose handle lacks `EXECUTE`
@@ -327,6 +367,13 @@ new start prints the new one; `GetVmo` and `GetSlice` on a `/tmp` file are still
 - Services must cost what they cost today: whether `/boot`'s copies are handed out so that
   the loader copies them (as now) or shares from them is the builder's, by measurement; the
   default is "as now", so no reserve moves.
+  - The mechanism (builder check, read): the loader decides on the handle's rights alone. It
+    shares when the handle has `EXECUTE` and `MAP` and copies otherwise. A frozen copy's
+    handle has both, so it would be shared by default. To keep "as now", the handle given to
+    `spawn` is a duplicate **without `MAP`**: `EXECUTE` passes the new check, and the loader
+    copies.
+  - Nothing a receiver could do before is lost by the freeze: `GetVmo`'s copies already
+    carry no `WRITE` (`answer_get_vmo` hands out `READ | MAP | DUPLICATE | TRANSFER`).
 - If the count of affected tests is too high, the task is dropped. Then the open gap "R1 for
   whole programs" stays in `docs/invariants.md`, reworded: the kernel still runs whatever
   object a holder of a job with `SPAWN` hands in, and no user-written program is given such a
@@ -352,6 +399,11 @@ never run. `libtcc1.a` is built on the Mac too: clang compiles upstream's x86-64
 `alloca-bt.S`, `atomic.S`; not `runmain`, `tcov`, `bt-*`, `bcheck`) as position-independent
 code, and xtask archives them.
 
+**Archives need a symbol index** (builder check, read). TCC reads an archive through its GNU
+symbol index only: the first member must be `/` or `/SYM64/`. With no index it loads nothing
+and says nothing, and the fault shows up later as an unresolved name. So `libtcc1.a`, and
+every archive of 5.7, is written the way `libc.a` already is: `llvm-ar --format=gnu rcs`.
+
 `config.h` says: target x86-64; musl; PIE on; bounds checking, backtraces and the semaphore
 lock off; predefined macros read at run time from TCC's own `tccdefs.h` instead of a
 generated header (ruling D: no generator has to run on the Mac); and the paths of 5.7.
@@ -361,6 +413,9 @@ compiler that runs on the Mac and writes x86-64 ELF (it is not "native", so it h
 either). Only xtask's host tests use it: they compile small programs against the files the
 image will hold and run the layout checks on the result in seconds. Nothing it writes ships
 (a cross TCC on a machine without 80-bit `long double` folds such constants less exactly).
+The Mac build needs no patch to lose `-run` (builder check, read): with the x86-64 target set
+on an Apple host, `tcc.h` does not define `TCC_IS_NATIVE`. Patch 1 matters for the build that
+runs on Sumi alone, where the host and the target are both x86-64.
 
 **Patches** (each a marked change in the file, listed in `SUMI.md`):
 
@@ -370,8 +425,16 @@ image will hold and run the layout checks on the result in seconds. Nothing it w
 2. **RELRO ends on a page.** [ruling C] The linker pads after the last RELRO section, and the
    `PT_GNU_RELRO` header's size reaches the page's end. musl and Sumi's starts round the end
    down, so an unpadded run leaves its last page writable.
+   - What has to grow is the **segment**, not only the header. [ruling B, 78-B3] TCC gives
+     the RELRO sections a `PT_LOAD` of their own (read: the RELRO mark is among the flags
+     that start a new header) and the data that follows starts on the next page. Sumi's
+     layout rule wants the whole `PT_GNU_RELRO` run inside one writable `PT_LOAD`. So the
+     padding is real bytes after the last RELRO section: the RELRO `PT_LOAD`'s size in the
+     file and in memory reaches the page's end, and the `PT_GNU_RELRO` header's with it.
 3. **`PT_GNU_STACK` always, read-write.** [ruling C] Written for every program and library,
-   never executable, whatever the inputs carry.
+   never executable, whatever the inputs carry. The patch gives the header **no size**
+   (builder check): TCC writes `p_memsz` 0, which `sumi-elf` reads as "asked for nothing", so
+   a TCC program gets the default 8 MiB main stack.
 4. **`-static` writes a fixed-address file.** [ruling D] With PIE on, `-static` drops the
    `ET_DYN` mark (4.3).
 5. **`-static` links Sumi's start file** in place of `crt1.o` (5.8). [ruling D]
@@ -381,6 +444,11 @@ image will hold and run the layout checks on the result in seconds. Nothing it w
 Left as upstream, untested: `-g` (TCC writes debug sections; nothing on Sumi reads them).
 Kept and tested: `tcc -ar`, `-c`, `-E`, `-shared`, `-static`, `-l`, `-L`, `-I`, `-Wl,-rpath`.
 Failing with TCC's own message: `-run`, `-b`, `-bt`, `-m32`.
+
+No patch is needed for the `PT_PHDR` rule (builder check, read): a program with an
+interpreter gets `PT_PHDR` and `PT_INTERP` from TCC as it is, and a `-shared` library gets no
+`PT_PHDR`, which the library rule does not ask for. Patches 2 and 3 are the only ones the
+dynamic layout checks need.
 
 Tests (host, with the Mac build): `-run` is refused; a dynamic hello passes
 `check_layout_dynamic` and a `-shared` library `check_layout_library` (which they fail without
@@ -414,6 +482,11 @@ build):
   `libresolv.a`, `libxnet.a`: empty archives, as musl installs them, so `-lm` works.
 - Login image only: `share/test/tcc/` (the test sources) and the checker of 5.9.
 
+Which task adds what [ruling B, 78-B1]: Task 10 adds everything above **except** `libc.a`,
+`crt1-static.o` and the eight empty archives. Those three come with Task 11, which builds the
+start file and is the first to link against them. (Between the two tasks `-lm` finds no
+`libm.a`; no step of Task 10 uses it.)
+
 Already there: `libc.so` under its two names, `crt1.o`, `Scrt1.o`, `crti.o`, `crtn.o`, the
 linker's path file. TCC links `crt1.o`, `crti.o`, the objects, `-lc` (it finds `libc.so`),
 `libtcc1.a`, `crtn.o`; musl takes the name `libc.so` for itself.
@@ -443,18 +516,52 @@ Size, estimated until built: headers 1 104 KiB (measured); `libc.a` 2 446 KiB (m
   `sumi-posix` inside it, since TCC drops no unused section (expect several hundred KiB for
   hello; measured in Task 11).
 
+- **What the RELRO run of a static TCC program covers** [ruling B, 78-B4] (read). Less than
+  in a file clang links. TCC puts in the run: the address table (`.got`), the start and end
+  arrays, thread-local data, and its own constant data *when that needs run-time
+  relocations*. It files clang's `.data.rel.ro*` sections as plain data. So in a static TCC
+  program the `.data.rel.ro` of `libc.a` and of the start file **stays writable**. This is a
+  property of the static output, weaker like its fixed code address (section 8); nothing
+  that gets built changes.
+  - A constant table of pointers in a static TCC program needs no run-time relocation (the
+    addresses are fixed), so TCC puts it in read-only data, not in the run. The boot step
+    below therefore shows **read-only data**, and is worded so. The dynamic step in `fude-tcc`
+    does show RELRO: there the table has relative relocations.
+- **The work starts on the Mac** [ruling B, 78-B2]. Whether TCC's linker can take clang's and
+  rustc's objects at all (risk 2) is first seen in Task 11, because the start file and
+  patches 4 to 6 are made there. So Task 11 begins with the Mac build and no boot: (1) see
+  risk 8's claim, that an unpatched `-static` with PIE writes a file that cannot start; (2)
+  patch; (3) link a static hello and run the fixed-address check. Only then the image and
+  the boot.
+- **Snags to expect in that first link** [ruling B, 78-B6], all under risk 2, none a change
+  of design:
+  - Two strong definitions of one name: `compiler_builtins` inside the start file against a
+    member of `libtcc1.a` that TCC pulls in for another name. TCC stops on that.
+  - TCC merges input sections by exact name only. `.init_array.NNNNN` priority sections
+    would fall outside `__init_array_start` and `_end`, which TCC sets on `.init_array`
+    alone; the prelink merges them, as it merges `.text.*`.
+  - Stripping the local symbols of a relocatable object must keep the section symbols its
+    relocations use.
+  - `libc.a` is built with a section per function, so each function of a member TCC pulls
+    becomes an output section of its own. Harmless (they all land in the one executable
+    segment); merging the start file's sections is tidiness, not a need.
+
 Tests: host (Mac build): a static hello links, is `ET_EXEC`, passes the fixed-address layout
 rules (5.9). Boot **`fude-tcc-static`**: static hello compiled, run, its output and status
 checked; `tcc -c` twice, `tcc -ar` into a library, a static program linked against it; a
-static program that stores to a constant table is killed by a page fault (RELRO); the checker
-passes the file.
+static program that stores to a constant table is killed by a page fault (read-only data,
+78-B4); the checker passes the file.
 
 ### 5.9 What 7.7 left, and the checks on TCC's output
 
 - **Two kernel tests** (Task 2). [ruling C] (1) A server makes slices of an object and maps
   one into a client; the server's job ends; the client's slice and mapping still read the
-  right bytes, and the kernel bytes charged to each job are what M12 says; a stat pair held
-  across a restart of `sysfsd` is recorded as what it is (a new server id). (2) An
+  right bytes, and the kernel bytes charged to each job are what M12 says. A stat pair held
+  across a restart of `sysfsd` is **not** part of the kernel test [ruling B, 78-B5]: it
+  needs a real `sysfsd` and musl's linker, which the kernel-test harness has not. It is
+  written down in the follow-ups as documented behaviour (after a restart the server id is
+  new, so a pair read before and one read after never match), or as a `stdfs` step if that
+  is cheap. (2) An
   out-of-memory sweep over a shared load and over a load with a run-time linker, as the
   existing sweep does for a copied load: at every failing step nothing stays mapped, counted
   or charged.
@@ -476,21 +583,33 @@ passes the file.
 Boots, each planned under 80 s, split further if a measurement says so:
 
 - **`fude-code`** (Tasks 5 and 6): section 5.4. No compiler.
-- **`fude-tcc`** (Task 10):
+- The compiler's steps are **two boots from the start** [ruling B, 78-B7]. A login and a
+  logout alone are a large share of a fude boot (`fude-term`: 53 s for a short list), and the
+  list below is about ten groups of typed lines (7.7 measured about 13 s for 230 typed
+  characters and three boxes). Long command lines may also live as scripts in
+  `/sys/share/test/tcc`.
+- **`fude-tcc`** (Task 10): compile and run.
   - `echo 'int main(void){return 7;}' > /tmp/r.c; tcc -o /tmp/r /tmp/r.c; /tmp/r; echo $?`
     gives 7: the milestone, with a redirect;
   - hello with `<stdio.h>` from `/sys/share/test/tcc`, its line and status;
   - a file that includes the forty most used headers compiles;
+  - `chmod -x` on the program: refused, 126; `chmod +x`: it works again; a file TCC wrote has
+    mode 0755 without any `chmod`;
+  - a running TCC-built program whose file is overwritten keeps printing the old text;
+  - a TCC-built program that stores to a constant table of function pointers is killed
+    (RELRO: the table has relative relocations);
+  - `elfcheck` passes the program; `tcc -run x.c` is refused with TCC's message.
+- **`fude-tcc-libs`** (Task 10): libraries.
   - `tcc -shared -o /tmp/libt.so t.c`; a program linked `-L/tmp -lt` runs with
     `LD_LIBRARY_PATH=/tmp` and, linked with `-Wl,-rpath,/tmp`, without it; another loads the
     library with `dlopen` and calls it;
-  - `chmod -x` on the program: refused, 126; on the library: the load fails with musl's
-    message; `chmod +x`: both work again; a file TCC wrote has mode 0755 without any `chmod`;
-  - a running TCC-built program whose file is overwritten keeps printing the old text;
-  - a TCC-built program that stores to a constant table of function pointers is killed;
-  - `elfcheck` passes the program and the library; `tcc -run x.c` is refused with TCC's
-    message.
+  - `chmod -x` on the library: the load fails with musl's message; `chmod +x`: it loads
+    again;
+  - `elfcheck` passes the library.
 - **`fude-tcc-static`** (Task 11): section 5.8.
+- The four new boots join the table of fude boots, `FUDE_BOOTS` (a fixed array of six whose
+  length two tests assert; both change with it), or get a table of their own with the same
+  common checks. [ruling B, 78-B8] The plan says which.
 - The login boot: `stdfs`' cases (headers present; snapshot rules through the raw requests).
 
 Kernel tests: 5.1, 5.2, 5.5, and the two of 5.9. Host tests: `sumi-ramfs`, `sumi-proto`,
@@ -563,7 +682,11 @@ time.
   only programs below `/bin`, `/sys` and `/boot`.
 - **`ramfsd` holds the code authority.** A bug there could freeze the wrong bytes for whoever
   asks. It cannot change code that exists: frozen objects and the image refuse every write.
-- **Static TCC programs have a fixed code address** (4.3).
+- **Static TCC programs have a fixed code address** (4.3), **and the `.data.rel.ro` of the
+  libraries inside them is not protected** (5.8, 78-B4): tables of pointers that are
+  read-only after start in a program clang links static stay writable in one TCC links
+  static. The RELRO run TCC does make (the address table, the start and end arrays) is
+  protected. Dynamic programs are not affected: `libc.so` is linked by `rust-lld`.
 - **TCC reads hostile input** with its user's rights and no more.
 - **Memory.** A compile and each start are charged to the session's job; the session's cap
   bounds them. A snapshot request makes `ramfsd` copy up to one file (at most a user's
@@ -571,7 +694,7 @@ time.
 
 ## 9. Done when
 
-1. `cargo xtask test` passes three times in a row with the three new boots, none over 80 s.
+1. `cargo xtask test` passes three times in a row with the four new boots, none over 80 s.
 2. On `cargo xtask run`, a person logs in, writes a C file with a redirect, compiles it with
    `tcc` (or `cc`), runs it; builds and loads a shared library; builds a static program.
 3. The image and the ramdisk are each held once, and the numbers are in the follow-ups file.
@@ -587,17 +710,18 @@ its own test.
 1. **Kernel: the modules in place.** Deliverable: 5.1, with the internal frozen state. Test:
    its ktests; the login boot's room recorded before and after; the full suite.
 2. **Kernel: the two tests 7.7 left.** Deliverable: 5.9's ktests, and a fix for whatever they
-   find. Test: themselves, each broken once by hand.
+   find; the stat pair across a restart of `sysfsd` written down as documented behaviour
+   (78-B5). Test: themselves, each broken once by hand.
 3. **Kernel: `vmo_freeze` and the code authority.** Deliverable: 5.2; the call in `sumi-abi`,
-   `sumi-sys`, `sumi-rt`; `init` passes the grant; `sumi-config` knows it. Test: 5.2's ktests;
-   `sumi-config` host tests.
+   `sumi-sys`, `sumi-rt`; `init` passes the grant; `sumi-config` knows it; `SYS_VM_PROTECT`'s
+   doc reworded (78-B10). Test: 5.2's ktests; `sumi-config` host tests.
 4. **Kernel and `init`: `spawn` asks `EXECUTE`** (can be cut). Deliverable: 5.5. Test: ktests
    for the refusal on both objects; every boot still starts its services; the reserves
    unchanged.
 5. **Snapshots: `GetSnapshot`, `ramfsd`, `Command`, `chmod`.** Deliverable: 5.3 and
-   `Command`'s part of 5.4; the tool. Test: host tests (`sumi-proto`, `sumi-ramfs`); the boot
-   `fude-code` with its Rust-side steps (the copied `chello`, the bit, the overwrite); `stdfs`'
-   renamed case.
+   `Command`'s part of 5.4; the tool; the test program `cwait` (78-B9). Test: host tests
+   (`sumi-proto`, `sumi-ramfs`); the boot `fude-code` with its Rust-side steps (the copied
+   `chello`, the bit, the overwrite); `stdfs`' renamed case.
 6. **`sumi-posix`: code from snapshots, modes, three calls.** Deliverable: the rest of 5.4.
    Test: its host tests; `fude-code`'s library steps (`LD_LIBRARY_PATH`, `dlopen`, the bit).
 7. **TCC's source in the repository.** Deliverable: `third_party/tcc/` unpatched, `SUMI.md`,
@@ -608,22 +732,32 @@ its own test.
    kind; every image check prints what it printed.
 9. **xtask builds TCC, twice; patches 1 to 3.** Deliverable: `tcc` for Sumi, the Mac build,
    `libtcc1.a`, `config.h`. Test: 5.6's host tests.
-10. **TCC in the image; the boot `fude-tcc`.** Deliverable: 5.7 (headers on, every new file,
-    `cc`), `ROOT_FRAMES` and the floor measured again. Test: `fude-tcc`; `stdfs` `sys_tree`;
-    the image host tests.
-11. **Static output.** Deliverable: 5.8, patches 4 to 6, `libc.a` and the empty archives in
-    the image. Test: its host tests; the boot `fude-tcc-static`.
-12. **Close.** Deliverable: invariants, follow-ups, measurements (section 6), the rulings file.
-    Test: three full runs.
+10. **TCC in the image; the boots `fude-tcc` and `fude-tcc-libs`.** Deliverable: 5.7 without
+    `libc.a`, `crt1-static.o` and the empty archives (78-B1): headers on, `tcc`, `cc`,
+    `libtcc1.a`, TCC's headers, the test sources, `elfcheck`; the two boots (78-B7) in the
+    boots' table (78-B8); `ROOT_FRAMES` and the floor lowered together here only if this
+    task takes the login root under the floor. Test: the two boots; `stdfs` `sys_tree`; the
+    image host tests.
+11. **Static output.** First, on the Mac build alone (78-B2): risk 8 seen on the unpatched
+    `-static` output, then patches 4 to 6, the start file with the snags of 5.8 (78-B6), a
+    static hello linked and checked. Then: `libc.a`, `crt1-static.o` and the empty archives
+    in the image; `ROOT_FRAMES` and the floor measured again and lowered together (78-B1);
+    the boot `fude-tcc-static`, its store step worded as read-only data (78-B4). Test: its
+    host tests; the boot.
+12. **Close.** Deliverable: invariants, follow-ups (the `.data.rel.ro` gap and the stat pair
+    among them), measurements (section 6, the final `ROOT_FRAMES`), the rulings file. Test:
+    three full runs.
 
 ## 11. Risks
 
 1. **musl's headers under TCC.** Not tried. A header TCC cannot parse fails the forty-header
    step; the fix is a define in `config.h`, or the header is named in the follow-ups.
 2. **TCC's linker against clang's and rustc's objects** (static). It has never read these
-   files: relocation kinds, section counts, speed. The Mac build shows it in Task 9, before
-   any boot depends on it. Fall-back: static slips to a follow-up phase; dynamic does not
-   depend on it.
+   files: relocation kinds, section counts, speed. The Mac build shows it in **Task 11's
+   first step** (78-B2: not in Task 9, since the start file and patches 4 to 6 do not exist
+   before Task 11), before any boot depends on it. The snags known in advance are in 5.8
+   (78-B6). Fall-back: static slips to a follow-up phase; dynamic does not depend on it, and
+   Task 11 is the last feature task.
 3. **Time under QEMU.** A compile reads dozens of files through messages; a static link reads
    a 2.4 MiB archive and writes a large file. If one step takes many seconds the boots are
    split again.
@@ -637,7 +771,7 @@ its own test.
 7. **TCC's allocations.** Each `mmap` in `sumi-posix` is a memory object; a large compile may
    meet the session's kernel-byte cap or the 4096 handles. Measured in Task 10.
 8. **Patch 4 rests on reading**, not on a run: that `-static` with PIE writes a file that
-   cannot start. Task 11's first step is to see it.
+   cannot start. Task 11's first step is to see it, on the Mac build (78-B2).
 9. **A snapshot per start.** A large program in `/tmp` costs its size in `ramfsd` and again
    for each run. Fine for what TCC writes; a cache is the follow-up if it hurts.
 10. **`mob` moves.** The commit is pinned; six patches are re-applied by hand on an update.
@@ -652,8 +786,12 @@ its own test.
 - Whether `/boot`'s frozen copies are shared or copied by the loader (5.5).
 - How the static start file is linked (which roots, whether unused sections can be dropped in
   a relocatable link), and its name.
-- The clang flags for `tcc.c` and for `libtcc1`'s files; how xtask writes archives.
-- The forty headers; the test sources; which boot carries which step; a fourth boot if needed.
+- The clang flags for `tcc.c` and for `libtcc1`'s files. (How xtask writes archives is
+  answered in 5.6: `llvm-ar --format=gnu rcs`, as for `libc.a`.)
+- The forty headers; the test sources; which of the two compiler boots carries which step
+  (78-B7); whether the new boots extend `FUDE_BOOTS` or get a table (78-B8).
+- Whether the stat pair across a restart of `sysfsd` gets a `stdfs` step or only its line in
+  the follow-ups (78-B5).
 - Where `elfcheck` lives (its own program or a subcommand of an existing test program).
 - The wording of every refusal a person can see.
 
@@ -690,7 +828,8 @@ its own test.
 - 78-C6. TCC built by xtask with clang as one unit and a hand-written `config.h`. *Cost:* a
   configuration macro upstream adds later is missed until someone reads its `configure`.
 - 78-C7. The proofs are boots that compile and run on Sumi, none over about 80 s. *Cost:*
-  three more boots in every full run (about a minute of wall time with three jobs).
+  four more boots in every full run (78-B7; about a minute and a half of wall time with
+  three jobs).
 - 78-C8. 7.7's plan risk 6 is handled or ruled: ruled out, 5.9 (78-D12).
 
 **My rulings** (cost if wrong):
@@ -719,8 +858,8 @@ its own test.
 - 78-D10. A second build of TCC runs on the Mac, for xtask's tests only. *Cost:* TCC's code
   runs on the build machine during tests (as brush's does); if unwanted, the same checks run
   only in boots and layout faults are found a minute later.
-- 78-D11. `cc` is a second name of `tcc`; musl's empty `libm.a` and its kin are in the image.
-  *Cost:* nine tiny entries.
+- 78-D11. `cc` is a second name of `tcc`; musl's empty `libm.a` and its kin are in the image
+  (from Task 11 on, 78-B1). *Cost:* nine tiny entries.
 - 78-D12. Risk 6 of 7.7 is ruled out by configuration and pinned by a host test, not built.
   *Cost:* if a later compiler makes `ET_EXEC` dynamic files or copy relocations, the tests are
   owed then.
@@ -736,4 +875,47 @@ its own test.
 - 78-D17. `mmap` in `sumi-posix` keeps one object per descriptor and asks for a snapshot at
   the first read-only or executable mapping. *Cost:* a read-only mapping of a file that has
   the bit costs a whole-file snapshot where a partial copy did.
-- 78-D18. Three new boots: `fude-code`, `fude-tcc`, `fude-tcc-static`. *Cost:* as 78-C7.
+- 78-D18. Four new boots: `fude-code`, `fude-tcc`, `fude-tcc-libs`, `fude-tcc-static` (three
+  before the builder check; 78-B7). *Cost:* as 78-C7.
+
+**The builder check's rulings** (2026-12-10; proposed by the checker, all ten accepted by the
+controller; cost if wrong):
+
+- 78-B1. Task 10 adds 5.7's files without `libc.a`, `crt1-static.o` and the eight empty
+  archives; those come with Task 11. `ROOT_FRAMES` and `ROOT_FRAMES_FLOOR` are lowered
+  together in whichever task takes the login root under the floor, Task 11 at the latest;
+  the close records the final number. *Cost:* between the two tasks `-lm` finds no `libm.a`;
+  the two constants may move twice; if the estimate is off and Task 10 already goes under
+  the floor, Task 10 lowers them and Task 11 does it again.
+- 78-B2. Task 11 starts with a static link on the Mac build alone, which also checks risk 8;
+  risk 2 is first seen there, not in Task 9. *Cost:* the answer to "can TCC link these
+  objects" comes at the last feature task; if it is no, static slips with ten tasks already
+  done (nothing of them is undone).
+- 78-B3. Patch 2 pads after the last RELRO section, so the RELRO `PT_LOAD` itself reaches
+  the page's end and the `PT_GNU_RELRO` header with it. *Cost:* up to a page of padding in
+  every file TCC writes; the patch sits in the layout loop, a busier place to re-apply at an
+  update than one header.
+- 78-B4. The static store step stays and is worded as read-only data; the unprotected
+  `.data.rel.ro` of the libraries inside a static TCC program is recorded in section 8 and
+  the follow-ups. *Cost:* no boot step shows a static TCC program's RELRO run protected (the
+  layout check and the start's own tests stand for it); a wild write in such a program can
+  change a pointer table that a clang-linked static program would fault on.
+- 78-B5. The stat pair across a restart of `sysfsd` is documented behaviour in the
+  follow-ups (or a `stdfs` step if cheap), not a kernel test. *Cost:* if it stays a line of
+  text, nothing fails when the behaviour changes; a program that keeps a pair across a
+  restart takes one library for two.
+- 78-B6. The static-link snags (duplicate definitions, `.init_array.*`, section symbols
+  under a strip, a section per function) are part of Task 11's first step. *Cost:* Task 11
+  grows by what they need; one that cannot be solved in the prelink is a seventh patch in
+  `SUMI.md`, or static slips (risk 2).
+- 78-B7. The compiler's steps are two boots from the start, `fude-tcc` and `fude-tcc-libs`;
+  four new boots in all. *Cost:* one more login and logout in every full run (about 50 s of
+  boot time, a third of that in wall time with three jobs).
+- 78-B8. The new boots extend `FUDE_BOOTS`, with the tests that pin its length updated, or
+  get a table of their own; the plan chooses. *Cost:* a boot outside every table would miss
+  the common host checks of the fude boots; the pinned length changes in two tests.
+- 78-B9. `fude-code`'s print-wait-print program is a small C test program of the login
+  image, `cwait`; its copy is overwritten with `chello`. *Cost:* one more test program in the
+  login image (a page or two).
+- 78-B10. Task 3 rewords `SYS_VM_PROTECT`'s doc in `sumi-abi` with the new call. *Cost:* none
+  in code; left undone, the ABI's own text would state a rule that is false.
