@@ -7,14 +7,10 @@
  *
  * It is built twice (phase 7.7 Task 6): `chello` is a dynamic program, the first on Sumi,
  * which holds no C library and runs on /sys/lib/libc.so, and `chello-static` holds musl and
- * sumi-posix itself, as every C program did before. The fude-libs boot runs both.
- *
- * `chello hold` waits two seconds before it ends, after /tmp/c.out is written: the fude-libs
- * boot reads the session's memory while it runs (phase 7.7 Task 10). */
+ * sumi-posix itself, as every C program did before. The fude-libs boot runs both. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 /* Initialised thread-local storage: right only if musl found PT_TLS through AT_PHDR (not
  * static, so the compiler keeps it in .tdata). */
@@ -56,10 +52,6 @@ int main(int argc, char **argv)
 	}
 	fprintf(out, "chello wrote this; console.conf %s; sum %u\n", lines > 0 ? "read" : "empty", sum);
 	fclose(out);
-
-	/* The boot reads the session's memory in this wait. */
-	if (argc > 1 && strcmp(argv[1], "hold") == 0)
-		sleep(2);
 
 	return 3;
 }

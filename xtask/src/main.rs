@@ -3599,50 +3599,6 @@ const FUDE_LIBS: &[qemu::Step] = &[
         tag: "checker",
         text: "d3.out: 126",
     },
-    // Phase 7.7 Task 10, the measurements (spec §5): what the session is charged
-    // (`$FUDE_SESSION_KIB`, in KiB) alone (`m1`, `m5`), with a second Fude (`m2`) and with a
-    // dynamic and a static `chello` running (`m3`, `m4`: `hold` makes it wait two seconds
-    // after `c.out` is written). The numbers are read from the log; the steps only wait for
-    // them to be written.
-    qemu::Step::Type("echo $FUDE_SESSION_KIB > /tmp/m1.out\n"),
-    qemu::Step::ExpectAtLeast {
-        tag: "checker",
-        text: "m1.out: ",
-        min: 1,
-        warn: None,
-    },
-    qemu::Step::Type("fude -c 'echo $FUDE_SESSION_KIB > /tmp/m2.out'\n"),
-    qemu::Step::ExpectAtLeast {
-        tag: "checker",
-        text: "m2.out: ",
-        min: 1,
-        warn: None,
-    },
-    qemu::Step::Type(
-        "rm -f /tmp/c.out; chello hold > /tmp/h3.txt & until [ -e /tmp/c.out ]; do sleep 0.1; done; echo $FUDE_SESSION_KIB > /tmp/m3.out; wait\n",
-    ),
-    qemu::Step::ExpectAtLeast {
-        tag: "checker",
-        text: "m3.out: ",
-        min: 1,
-        warn: None,
-    },
-    qemu::Step::Type(
-        "rm -f /tmp/c.out; chello-static hold > /tmp/h4.txt & until [ -e /tmp/c.out ]; do sleep 0.1; done; echo $FUDE_SESSION_KIB > /tmp/m4.out; wait\n",
-    ),
-    qemu::Step::ExpectAtLeast {
-        tag: "checker",
-        text: "m4.out: ",
-        min: 1,
-        warn: None,
-    },
-    qemu::Step::Type("echo $FUDE_SESSION_KIB > /tmp/m5.out\n"),
-    qemu::Step::ExpectAtLeast {
-        tag: "checker",
-        text: "m5.out: ",
-        min: 1,
-        warn: None,
-    },
     qemu::Step::Type("cd /tmp; cgreet > g1.out\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -6023,12 +5979,6 @@ mod tests {
                 "chello one > /tmp/d1.out\n",
                 "chello-static one > /tmp/d2.out\n",
                 "/sys/lib/libc.so 2> /tmp/d3e.out; echo $? > /tmp/d3.out\n",
-                // Phase 7.7 Task 10: the measurements.
-                "echo $FUDE_SESSION_KIB > /tmp/m1.out\n",
-                "fude -c 'echo $FUDE_SESSION_KIB > /tmp/m2.out'\n",
-                "rm -f /tmp/c.out; chello hold > /tmp/h3.txt & until [ -e /tmp/c.out ]; do sleep 0.1; done; echo $FUDE_SESSION_KIB > /tmp/m3.out; wait\n",
-                "rm -f /tmp/c.out; chello-static hold > /tmp/h4.txt & until [ -e /tmp/c.out ]; do sleep 0.1; done; echo $FUDE_SESSION_KIB > /tmp/m4.out; wait\n",
-                "echo $FUDE_SESSION_KIB > /tmp/m5.out\n",
                 "cd /tmp; cgreet > g1.out\n",
                 "cgreet dlopen > g3.out\n",
                 "LD_LIBRARY_PATH=/sys/lib/second cgreet > g4.out\n",
