@@ -109,6 +109,9 @@ pub struct Session {
     pub(crate) pending: Option<(Handle, Handle)>,
     /// Whether the wait for the login service was shown (once per wait).
     pub(crate) waiting_said: bool,
+    /// Whether the log already says that a write failed for want of kernel memory
+    /// ([`Console::wrote`]).
+    pub(crate) no_memory_said: bool,
     jobs: BTreeMap<u32, JobIo>,
     /// A `BORROW` sent on to `dispd`, waiting for its answer.
     borrow: Option<PendingBorrow>,
@@ -244,15 +247,34 @@ fn body_reply(
     }
 }
 
-/// Writes `reply` on `conn`; its handles are closed if the write fails.
-fn send(conn: Handle, reply: Reply) {
-    let (bytes, handles) = reply;
-    if channel_write(conn, &bytes, &handles).is_err() {
-        close(&handles);
-    }
-}
-
 impl Console {
+    /// Writes `reply` on `conn`; its handles are closed if the write fails.
+    fn send(&mut self, conn: Handle, reply: Reply) {
+        let (bytes, handles) = reply;
+        let wrote = channel_write(conn, &bytes, &handles);
+        if wrote.is_err() {
+            close(&handles);
+        }
+        self.wrote("a reply", wrote);
+    }
+
+    /// Notes how a write to a client went. A reply or an event the console cannot write is
+    /// dropped: its asker hears nothing (its deadline ends its wait). When the write failed
+    /// for want of kernel memory the log says so (final review M-3), once until a write
+    /// works again, so that a console at its cap writes one line and not one a request.
+    pub(crate) fn wrote(&mut self, what: &str, wrote: Result<(), Error>) {
+        match wrote {
+            Ok(()) => self.session.no_memory_said = false,
+            Err(Error::NoMemory) if !self.session.no_memory_said => {
+                self.session.no_memory_said = true;
+                self.say(format_args!(
+                    "{what} was dropped: no kernel memory to write it (the console is at its cap)"
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+
     pub(crate) fn watch(&self, h: Handle, key: u64) -> Result<(), Error> {
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, key)
     }
@@ -280,7 +302,7 @@ impl Console {
                     close(&handles[..(info.handles as usize).min(handles.len())]);
                     let msg = &buf[..(info.bytes as usize).min(buf.len())];
                     if let Some(reply) = self.session_request(session, msg) {
-                        send(conn, reply);
+                        self.send(conn, reply);
                     }
                 }
                 Err(Error::ShouldWait) => break,
@@ -356,19 +378,24 @@ impl Console {
             // Only to a job this session opened itself: not the job a sub-session hangs off,
             // nor another session's (ruling A7; a job in front may be reading a password).
             term::CONNECT_JOB => match ConnectJob::decode(msg) {
-                Ok(c) if self.jobs.owns(session, c.job) => self.connect(&header, c.job),
-                Ok(_) => status_reply(&header, NOT_FOUND),
+                Ok(c) => self.connect(&header, Some(session), c.job),
                 Err(s) => status_reply(&header, s),
             },
             _ => status_reply(&header, UNSUPPORTED),
         })
     }
 
-    /// Another connection to job `job` (`ConnectJob` from its session, plan 7e Task 3;
-    /// `ConnectAgain` from one of its own connections, phase 7.5b spec §5.1): `NOT_FOUND` for
-    /// a job there is not, `BUSY` past [`CONNS_PER_JOB`](consoled::jobs::CONNS_PER_JOB).
-    fn connect(&mut self, header: &Header, job: u32) -> Reply {
-        let slot = match self.jobs.connect(job) {
+    /// Another connection to job `job`: `ConnectJob` from session `from` (plan 7e Task 3),
+    /// which reaches only a job that session opened itself (`Jobs::connect_in`), or
+    /// `ConnectAgain` from one of the job's own connections (`from` is `None`; phase 7.5b
+    /// spec §5.1). `NOT_FOUND` for a job there is not, or not the session's; `BUSY` past
+    /// [`CONNS_PER_JOB`](consoled::jobs::CONNS_PER_JOB).
+    fn connect(&mut self, header: &Header, from: Option<u32>, job: u32) -> Reply {
+        let connected = match from {
+            Some(session) => self.jobs.connect_in(session, job),
+            None => self.jobs.connect(job),
+        };
+        let slot = match connected {
             Ok(slot) => slot,
             Err(r) => return status_reply(header, refused(r)),
         };
@@ -504,7 +531,7 @@ impl Console {
                         self.job_request(job, slot, msg)
                     };
                     if let Some(reply) = reply {
-                        send(conn, reply);
+                        self.send(conn, reply);
                     }
                 }
                 Err(Error::ShouldWait) => break,
@@ -604,7 +631,7 @@ impl Console {
                 Err(s) => status_reply(&header, s),
             },
             term::CONNECT_AGAIN => match ConnectAgain::decode(msg) {
-                Ok(_) => self.connect(&header, job),
+                Ok(_) => self.connect(&header, None, job),
                 Err(s) => status_reply(&header, s),
             },
             term::OPEN_SUBSESSION => match OpenSubsession::decode(msg) {
@@ -739,7 +766,7 @@ impl Console {
                 status_reply(&header, status)
             }
         };
-        send(conn, reply);
+        self.send(conn, reply);
     }
 
     /// The screen connection is gone: a `BORROW` waiting for `dispd` is answered
@@ -756,7 +783,7 @@ impl Console {
                 txid: p.job_txid,
                 ..Header::new(term::BORROW)
             };
-            send(conn, status_reply(&header, UNAVAILABLE));
+            self.send(conn, status_reply(&header, UNAVAILABLE));
         }
         let _ = self.jobs.taken_back();
     }
@@ -940,7 +967,8 @@ impl Console {
         };
         let mut buf = [0u8; 32];
         if let Ok(len) = (Event { kind }).encode(&mut buf) {
-            let _ = channel_write(conn, &buf[..len], &[]);
+            let wrote = channel_write(conn, &buf[..len], &[]);
+            self.wrote("a session's event", wrote);
         }
     }
 

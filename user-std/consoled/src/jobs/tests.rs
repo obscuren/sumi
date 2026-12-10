@@ -547,6 +547,24 @@ impl Model {
         }
     }
 
+    /// Whether the deepest session there is hangs off `job`, directly or through the jobs
+    /// and sub-sessions between, or `job` is one of its own.
+    fn above_deepest(&self, job: u32) -> bool {
+        let Some(mut session) = self.subs.keys().copied().max_by_key(|s| self.depth(*s)) else {
+            return false;
+        };
+        if self.jobs.get(&job).is_some_and(|j| j.session == session) {
+            return true;
+        }
+        while let Some(sub) = self.subs.get(&session) {
+            if sub.parent == job {
+                return true;
+            }
+            session = self.jobs[&sub.parent].session;
+        }
+        false
+    }
+
     /// `job` is gone, with everything below it: the jobs and sub-sessions that went with it
     /// are added to `jobs` and `subs`.
     fn remove_job(&mut self, job: u32, jobs: &mut Vec<u32>, subs: &mut Vec<u32>) {
@@ -586,7 +604,7 @@ impl Model {
 }
 
 /// What the random sequences came across, so the test can tell it was not idle.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Seen {
     deepest: usize,
     inner_events: usize,
@@ -600,6 +618,7 @@ struct Seen {
     handed_up: usize,
     too_deep: usize,
     typeahead_handed_on: usize,
+    foreign_connects: usize,
 }
 
 /// Arbitrary key bytes and requests in any order never panic, and keep the rules, with
@@ -627,8 +646,8 @@ fn random_sequences_hold_the_rules() {
     ] {
         random_sequence(seed, calm, &mut seen);
     }
-    // The sequences reached what they are meant to test (the numbers are far below what
-    // these seeds give).
+    // The sequences reached what they are meant to test (the numbers are below what these
+    // seeds give, the same every run).
     assert_eq!(seen.deepest, SUBSESSION_DEPTH_MAX);
     assert!(seen.inner_events > 200, "{}", seen.inner_events);
     assert!(seen.inner_inputs > 200, "{}", seen.inner_inputs);
@@ -640,12 +659,17 @@ fn random_sequences_hold_the_rules() {
     assert!(seen.restored_modes > 40, "{}", seen.restored_modes);
     assert!(seen.handed_up > 30, "{}", seen.handed_up);
     assert!(seen.too_deep > 50, "{}", seen.too_deep);
+    assert!(seen.foreign_connects > 100, "{}", seen.foreign_connects);
     assert!(
         seen.typeahead_handed_on > 10,
         "{}",
         seen.typeahead_handed_on
     );
 }
+
+/// The jobs at which a random sequence's console counts as filling up: two short of where a
+/// sub-session's job is refused, so that sub-sessions find room and the tree grows deep.
+const FILLING: usize = MAX_JOBS - SESSION_0_ROOM - 2;
 
 fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
     let mut next = move || {
@@ -707,8 +731,13 @@ fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
         // ends a job instead of opening one (a calm one just opens none), so that
         // sub-sessions find room.
         let op = match next() % 64 {
-            0..=9 if model.jobs.len() >= 20 && calm > 1 => 15,
-            0..=9 if model.jobs.len() >= 20 && next() % 2 == 0 => 8,
+            // (A calm one ends a job the deepest session does not hang off, if this step's
+            // is one: with 16 jobs a console, of which sub-sessions get 8, a tree four deep
+            // with a job at its end, where one more sub-session is refused, forms only
+            // while the jobs off its way make room.)
+            0..=9 if model.jobs.len() >= FILLING && calm > 1 && !model.above_deepest(job) => 8,
+            0..=9 if model.jobs.len() >= FILLING && calm > 1 => 15,
+            0..=9 if model.jobs.len() >= FILLING && next() % 2 == 0 => 8,
             0..=9 => 0,
             10..=14 => 2,
             15..=24 => 3,
@@ -839,11 +868,24 @@ fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
                 jobs.session_ended(session)
             }
             10 => {
-                let may = model
+                let room = model
                     .jobs
                     .get(&job)
                     .is_some_and(|j| j.conns.len() < CONNS_PER_JOB);
-                let connected = jobs.connect(job);
+                // `ConnectJob` comes from a session and reaches only a job that session
+                // opened itself (ruling A7 (1)); `ConnectAgain` comes from the job.
+                let (connected, may) = if step % 2 == 0 {
+                    let own = model.jobs.get(&job).is_some_and(|j| j.session == session);
+                    let foreign = model.jobs.contains_key(&job) && !own;
+                    let connected = jobs.connect_in(session, job);
+                    if foreign {
+                        assert_eq!(connected, Err(Refused::NoSuchJob), "step {step}");
+                        seen.foreign_connects += 1;
+                    }
+                    (connected, room && own)
+                } else {
+                    (jobs.connect(job), room)
+                };
                 assert_eq!(connected.is_ok(), may, "step {step}: {connected:?}");
                 if let Ok(slot) = connected {
                     let j = model.jobs.get_mut(&job).unwrap();
@@ -1615,7 +1657,7 @@ fn one_subsession_per_job() {
 }
 
 /// Invariant D13: sub-sessions' jobs are the console's: numbered with them, and counted in
-/// its [`MAX_JOBS`] (32). A sub-session itself takes no job's place.
+/// its [`MAX_JOBS`] (16). A sub-session itself takes no job's place.
 #[test]
 fn subsessions_share_max_jobs() {
     let mut jobs = Jobs::new();
@@ -1658,9 +1700,12 @@ fn subsessions_leave_session_0_room() {
         inner.push(job);
     }
     assert_eq!(jobs.open_in(sub), Err(Refused::Busy));
-    // 24 jobs, the parent job among them: 8 are left, and session 0 gets every one.
-    assert_eq!(jobs.ids().len(), MAX_JOBS - SESSION_0_ROOM);
-    assert_eq!(inner.len(), 23);
+    // 8 jobs, the parent job among them: 8 are left, and session 0 gets every one.
+    assert_eq!(
+        (MAX_JOBS, jobs.ids().len()),
+        (16, MAX_JOBS - SESSION_0_ROOM)
+    );
+    assert_eq!(inner.len(), 7);
     let own: Vec<u32> = (0..SESSION_0_ROOM).map(|_| jobs.open().unwrap()).collect();
     assert_eq!(jobs.open(), Err(Refused::Full));
     // A nested sub-session is held to the same room.
