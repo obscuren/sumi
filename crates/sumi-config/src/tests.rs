@@ -1897,9 +1897,11 @@ fn logind_is_configured() {
 }
 
 /// The privilege service (plan 7d Task 5), the same in the normal and the login boots: the
-/// identity authority (A3), a view of `/boot` and the paths it decides with (none of files:
-/// carried note O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it
-/// keeps) and before the consoles (ruling K16). The prompt connection is in its view only, in
+/// identity authority (A3), a view of `/boot`, the paths it decides with, and since phase 7.6
+/// Task 1 what a session's view keeps (`/svc` and `/dev` whole, `/tmp`, `/home`: it derives
+/// each root program's view from its own; it still hands out nothing it opened, carried note
+/// O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it keeps) and
+/// before the consoles (ruling K16). The prompt connection is in its view only, in
 /// every configuration, and only `dispd` publishes it.
 #[test]
 fn privd_is_configured() {
@@ -1918,7 +1920,10 @@ fn privd_is_configured() {
                 "/boot",
                 "/sys",
                 "/bin",
-                "/svc/accounts",
+                "/svc",
+                "/tmp",
+                "/home",
+                "/dev",
                 "/admin/devices",
                 "/admin/accounts",
                 "/admin/sessions",
@@ -2045,7 +2050,9 @@ fn display_marks_is_in_no_view() {
 /// a new reader must be added here on purpose. `logind` keeps `/svc` whole (ruling K15: a
 /// session's view keeps `/svc/privilege` once it is bound), so it holds both; it attaches no
 /// screen and reads no log, and its sessions' views keep neither `/svc/display` nor more of
-/// `/svc` than they name.
+/// `/svc` than they name. Since phase 7.6 Task 1 `privd` keeps `/svc` whole too, for the same
+/// reason (it derives each root program's view with the session keep list): it attaches no
+/// screen and reads no log either, and the views it derives keep what a session's does.
 #[test]
 fn display_and_log_reach_only_these_nodes() {
     let holders = |text: &str, path: &str| -> Vec<String> {
@@ -2077,10 +2084,11 @@ fn display_and_log_reach_only_these_nodes() {
     // only what its own `ns` names, and none names these.
     let mut with_logind = screens.to_vec();
     with_logind.insert(1, "logind");
+    with_logind.insert(2, "privd");
     let mut with_apps = with_logind.clone();
     with_apps.push("apps");
     assert_eq!(holders(normal, "/svc/display"), with_apps);
-    assert_eq!(holders(normal, "/svc/log"), ["logind", "apps"]);
+    assert_eq!(holders(normal, "/svc/log"), ["logind", "privd", "apps"]);
     // The test boot: its supervisor and `selftest`, which keep `/svc` for their checks.
     assert_eq!(holders(test, "/svc/display"), ["tests", "selftest"]);
     assert_eq!(holders(test, "/svc/log"), ["tests", "selftest"]);
@@ -2094,7 +2102,7 @@ fn display_and_log_reach_only_these_nodes() {
     // the log for the sessions' records.
     let login = include_str!("../../../user/testconf/login.conf");
     assert_eq!(holders(login, "/svc/display"), with_logind);
-    assert_eq!(holders(login, "/svc/log"), ["logind", "checker"]);
+    assert_eq!(holders(login, "/svc/log"), ["logind", "privd", "checker"]);
 }
 
 #[test]
@@ -2631,5 +2639,89 @@ fn consoles_fit_the_memory() {
             taken + OTHERS_MIN <= ROOT_FRAMES,
             "{name}: {taken} frames of {ROOT_FRAMES}"
         );
+    }
+}
+
+/// Phase 7.7 Task 3 (moved from `logind` in phase 7.6 Task 1, ruling 76-D1, assertions
+/// unchanged): every session's view keeps the system image: `/sys` (the libraries its
+/// programs are linked to, and the loader) and `/bin` (the image's programs), whatever else
+/// is bound. Both are in `logind`'s own view in the shipped configurations (a view keeps only
+/// what the one it is derived from has), and no two kept paths overlap (`nsd` refuses a
+/// derive whose keeps do).
+#[test]
+fn session_keeps_sys_and_bin() {
+    use session_view::{KEEP, OPTIONAL, keeps};
+    assert!(KEEP.contains(&"/sys") && KEEP.contains(&"/bin"), "{KEEP:?}");
+    // Neither is optional: with nothing bound in `/svc` and `/dev`, and with everything.
+    let (bare, missing) = keeps(|_| Vec::new());
+    assert_eq!(
+        bare,
+        ["/boot", "/sys", "/bin", "/svc/accounts", "/tmp", "/home"]
+    );
+    assert_eq!(
+        missing,
+        ["/svc/privilege", "/svc/devices", "/svc/log", "/dev/rtc0"]
+    );
+    let (all, missing) = keeps(|dir| {
+        let names: &[&str] = if dir == "/svc" {
+            &["accounts", "privilege", "devices", "log"]
+        } else {
+            &["rtc0", "fb0"]
+        };
+        names.iter().map(|n| n.to_string()).collect()
+    });
+    assert_eq!(all, KEEP);
+    assert!(missing.is_empty());
+    for (i, a) in KEEP.iter().enumerate() {
+        for b in &KEEP[i + 1..] {
+            assert!(!inside(a, b) && !inside(b, a), "{a} and {b} overlap");
+        }
+    }
+    for &(_, _, path) in OPTIONAL {
+        assert!(KEEP.contains(&path), "{path}");
+    }
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+    ] {
+        let config = parse(text).unwrap();
+        let logind = config.nodes.iter().find(|n| n.name == "logind").unwrap();
+        for keep in KEEP {
+            assert!(
+                logind.ns.iter().any(|scope| inside(keep, scope)),
+                "{keep} is not in logind's view: {:?}",
+                logind.ns
+            );
+        }
+    }
+}
+
+/// Phase 7.6 Task 1 (spec §5.1, ruling 76-D1): `privd` derives the view of every program it
+/// starts as root from its own view with the session keep list, so its own view must hold
+/// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` and
+/// `/dev` are kept whole (a whole-directory keep follows later binds: `/svc/privilege` is
+/// `privd`'s own node, bound after its view is made).
+#[test]
+fn privd_view_covers_the_session_keep_list() {
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+    ] {
+        let config = parse(text).unwrap();
+        let privd = config.nodes.iter().find(|n| n.name == "privd").unwrap();
+        for keep in session_view::KEEP {
+            assert!(
+                privd.ns.iter().any(|scope| inside(keep, scope)),
+                "{keep} is not in privd's view: {:?}",
+                privd.ns
+            );
+        }
+        for whole in ["/svc", "/dev"] {
+            assert!(
+                privd.ns.iter().any(|p| p == whole),
+                "{whole}: {:?}",
+                privd.ns
+            );
+        }
     }
 }

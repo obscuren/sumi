@@ -4,18 +4,21 @@ use std::collections::BTreeMap;
 use std::os::sumi::handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use privd::{
-    Decision, How, Names, Outcome, PasswordGrant, Pending, Privilege, Wanted, Who, device_grant,
-    outcome_line, startup_parts,
+    Decision, How, Names, Outcome, PasswordGrant, Pending, Privilege, RootAccount, RootPrograms,
+    Wanted, Who, device_grant, outcome_line, root_environment, startup_parts,
 };
-use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS};
+use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS, rights};
 use sumi_accounts::Zeroizing;
+use sumi_config::session_view::{self, VIEW_QUOTA_PAGES};
 use sumi_policy::Rule;
-use sumi_proto::accounts::{GetGroup, GroupKey, GroupReply, LookupName, LookupUid, UserReply};
+use sumi_proto::accounts::{
+    GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupName, LookupUid, UserReply,
+};
 use sumi_proto::accounts::{Verify, VerifyReply};
 use sumi_proto::dir::DIRECTORY;
 use sumi_proto::header::{Header, set_txid};
@@ -28,9 +31,10 @@ use sumi_proto::{
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER,
-    bootstrap, call, channel_create, channel_read, channel_write, clock_get, deadline_after,
-    handle_close, handle_duplicate, log_write, ns, port_create, port_queue, port_wait, wait_async,
+    Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
+    WAIT_FOREVER, bootstrap, call, channel_create, channel_read, channel_write, clock_get,
+    deadline_after, handle_close, handle_duplicate, log_write, ns, port_create, port_queue,
+    port_wait, quota_create, wait_async,
 };
 
 const MS: u64 = 1_000_000;
@@ -50,6 +54,10 @@ pub const WORKERS_MAX: usize = 8;
 const WORKER_STACK: usize = 256 << 10;
 /// The port key of a worker's "done" packet (below the server's keys).
 const KEY_DONE: u64 = 1;
+/// The first port key of a root program's end (phase 7.6 Task 1: `privd` watches each one it
+/// started, [`RootPrograms`]); each gets its own, counting up, below the server's keys
+/// (`serve::KEY_BASE`, 2^62).
+const KEY_ROOT_FIRST: u64 = 1 << 32;
 /// A worker's own port keys while its box is up: the answer, and its request withdrawn.
 const KEY_ANSWER: u64 = 1;
 const KEY_WITHDRAWN: u64 = 2;
@@ -147,6 +155,15 @@ struct Shared {
     view: Handle,
     authority: Handle,
     privilege: Mutex<Privilege>,
+    /// The serving loop's port: a root program's end is watched on it.
+    port: Handle,
+    /// The live root programs per requesting app (phase 7.6 Task 1, ruling 76-C8 I9).
+    root_programs: Mutex<RootPrograms>,
+    /// The root programs watched, by port key: the requesting app, and the `WAIT` duplicate of
+    /// the process handle (closed at its end).
+    watched: Mutex<BTreeMap<u64, (u64, Handle)>>,
+    /// The next key of a root program's end.
+    next_key: AtomicU64,
 }
 
 impl Shared {
@@ -298,6 +315,113 @@ impl Shared {
         }
     }
 
+    /// The groups of `uid` as `accountd` has them now (`GROUPS_OF`, the primary first), or
+    /// `None` if it does not answer them: what the policy's group test reads besides the stamp
+    /// (phase 7.6 Task 1, ruling 76-C8 I10; `None` passes no group test).
+    fn groups_of(&self, uid: u32) -> Option<Vec<u32>> {
+        let mut req = encode(|b| GroupsOf { uid }.encode(b)).ok()?;
+        let mut reply = vec![0u8; REPLY_MAX];
+        let (status, len, handles) = self
+            .call(
+                ACCOUNTS_PATH,
+                &mut req,
+                &[],
+                &mut reply,
+                deadline_after(CALL_NS),
+            )
+            .ok()?;
+        close(&handles);
+        (status == OK)
+            .then(|| GroupsReply::decode(&reply[..len]).ok())
+            .flatten()
+            .map(|g| g.gids)
+    }
+
+    /// Root's home and shell (`LOOKUP_UID 0`), for a root program's environment; `HOME=/`
+    /// and the image's shell if `accountd` has no such account or does not answer.
+    fn root_account(&self) -> RootAccount {
+        let looked_up = encode(|b| LookupUid { uid: 0 }.encode(b)).and_then(|mut req| {
+            let mut reply = vec![0u8; REPLY_MAX];
+            let (status, len, handles) = self.call(
+                ACCOUNTS_PATH,
+                &mut req,
+                &[],
+                &mut reply,
+                deadline_after(CALL_NS),
+            )?;
+            close(&handles);
+            if status != OK {
+                return Err(format!("accounts: {}", StatusName(status)));
+            }
+            UserReply::decode(&reply[..len])
+                .map(|u| RootAccount::new(u.user.home, u.user.shell))
+                .map_err(|s| format!("accounts: {}", StatusName(s)))
+        });
+        looked_up.unwrap_or_else(|why| {
+            self.say(LOG_WARN, format_args!("root's account: {why}; HOME=/"));
+            RootAccount::default()
+        })
+    }
+
+    /// The names in the directory `dir` of `privd`'s view (none if it cannot be read).
+    fn names_in(&self, dir: &str) -> Vec<String> {
+        let Ok((conn, _)) = ns::open(self.view, dir, 0, deadline_after(CALL_NS)) else {
+            return Vec::new();
+        };
+        let names = ns::read_dir(conn, deadline_after(CALL_NS))
+            .map(|entries| entries.into_iter().map(|(name, _)| name).collect())
+            .unwrap_or_default();
+        close(&[conn]);
+        names
+    }
+
+    /// A view for a root program (phase 7.6 Task 1; spec §5.1 item 2, ruling 76-D1): derived
+    /// from `privd`'s own with the session keep list ([`session_view::KEEP`], those bound
+    /// now), paid by a quota of `privd`'s own job ([`VIEW_QUOTA_PAGES`]). `privd` keeps no
+    /// connection to it: the program holds it, and it lives as long as the program does.
+    fn root_view(&self) -> Result<Handle, String> {
+        let mut tries = 2;
+        loop {
+            tries -= 1;
+            let (keep, _) = session_view::keeps(|dir| self.names_in(dir));
+            let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
+            match ns::derive(self.view, &keep, &[], quota, deadline_after(CALL_NS)) {
+                Ok(view) => return Ok(view),
+                // One was unbound since it was looked up.
+                Err(s) if s == NOT_FOUND && tries > 0 => {}
+                Err(s) => return Err(format!("its view: {}", StatusName(s))),
+            }
+        }
+    }
+
+    /// Watches the root program `process` (a handle of it with `WAIT`, which this takes) of
+    /// the requesting `app` for its end, on the serving loop's port: [`root_ended`] frees its
+    /// place then. If it cannot be watched, its place is freed now (and said).
+    fn watch_root(&self, app: u64, process: Handle) {
+        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut w) = self.watched.lock() {
+            w.insert(key, (app, process));
+        }
+        if let Err(e) = wait_async(process, SIG_EXITED, self.port, key) {
+            if let Ok(mut w) = self.watched.lock() {
+                w.remove(&key);
+            }
+            close(&[process]);
+            self.root_ended_for(app);
+            self.say(
+                LOG_WARN,
+                format_args!("a root program's end cannot be watched: {e:?}"),
+            );
+        }
+    }
+
+    /// One of `app`'s root programs ended, or was never started.
+    fn root_ended_for(&self, app: u64) {
+        if let Ok(mut r) = self.root_programs.lock() {
+            r.ended(app);
+        }
+    }
+
     /// Shows the admin box and waits for it, or for `watch` to say the requester left (then
     /// the box comes down at once: closing the prompt connection takes it away, `dispd`'s
     /// `prompts_gone`).
@@ -409,25 +533,37 @@ impl Shared {
         status
     }
 
-    /// Starts `run`'s program as root in the caller's job: the reply's handles (the process
-    /// and the child's `ctl`) and its pid. The caller's handles go to the child; if nothing
+    /// Starts `run`'s program as root in the caller's job for `who` (the stamp), whose account
+    /// is `user`: the reply's handles (the process and the child's `ctl`) and its pid. The
+    /// caller's handles go to the child, but for its `ns`, which is closed unread; if nothing
     /// was started, `run` comes back with the error (its handles are the caller's again).
     ///
-    /// **The three locks** (phase 7.7 Task 8, invariant A8). The program gets more authority
-    /// than the caller, who chose its environment, its directory and its view, so it must
-    /// not load code by any of them: its environment has no `LD_*` variable (`startup_parts`
-    /// strips them), its start is marked (`secure`; the caller's own flags are never passed
-    /// on), and it gets a connection to `/sys` opened here, in `privd`'s own view, as the
-    /// handle `sys`, through which a marked C program takes the system image. All three or
-    /// no start: without `/sys` the run is refused with the handles back, never started
-    /// marked and without `sys` (it could load nothing), nor unmarked.
+    /// **The system's view and a fresh environment** (phase 7.6 Task 1; spec §5.1; the owner's
+    /// ruling R4, invariant A8). The program's `ns` is a view `privd` derives from its own
+    /// with the session keep list ([`Shared::root_view`]), so every file it and its children
+    /// reach and every program they start is the system's as a session sees it, never a view
+    /// the asker made. Its environment is built here ([`root_environment`]): `PATH=/bin`,
+    /// root's `HOME`, the asker's `TERM`, `LANG`, `LC_*` and a `TZ` naming no file, and
+    /// nothing else of the asker's. The asker still chooses the arguments and the working
+    /// directory (kept as a path, unchecked: if root cannot enter it, the program's relative
+    /// paths fail there as on Linux), and the box shows the command line.
     ///
-    /// The locks hold for the program started here and no further. What that program starts
-    /// in turn is fetched through its `ns`, which is the caller's, as a whole program,
-    /// unmarked and without `sys`: a caller who made that view chooses the code that runs as
-    /// root one step down (`sudo env X`). Phase 7.6 decides how that is closed (owner's
-    /// ruling R4; invariant A8, "What it does not cover").
-    fn run_as_root(&self, run: Run) -> Result<(u64, [Handle; 2]), (Status, String, Option<Run>)> {
+    /// **The three locks** (phase 7.7 Task 8, invariant A8), for the program itself: no `LD_*`
+    /// variable (a subset of the fresh environment), its start is marked (`secure`; the
+    /// caller's own flags are never passed on), and it gets a connection to `/sys` opened here,
+    /// in `privd`'s own view, as the handle `sys`, through which a marked C program takes the
+    /// system image. All three or no start: without `/sys` the run is refused with the
+    /// handles back, never started marked and without `sys`, nor unmarked.
+    ///
+    /// **At most [`privd::ROOT_PROGRAMS_PER_APP`] live per requesting app** (ruling 76-C8 I9):
+    /// admitted before anything is made (`BUSY` past that, the handles back), and watched on
+    /// the serving loop's port until its end ([`Shared::watch_root`]).
+    fn run_as_root(
+        &self,
+        run: Run,
+        who: &Who,
+        user: &str,
+    ) -> Result<(u64, [Handle; 2]), (Status, String, Option<Run>)> {
         let [job, ns, tty, fd0, fd1, fd2] = run.handles;
         // Both were read before the box (task 5 review M3, M4); read again here, as the
         // request was.
@@ -442,32 +578,59 @@ impl Shared {
             cwd,
             terminal,
         } = parts;
+        // Its place among the app's live root programs, taken first: every failure below
+        // gives it back.
+        let admitted = match self.root_programs.lock() {
+            Ok(mut r) => r.admit(who.app),
+            Err(_) => Err(UNAVAILABLE),
+        };
+        if let Err(status) = admitted {
+            let why = format!(
+                "{} root programs of this session are running",
+                privd::ROOT_PROGRAMS_PER_APP
+            );
+            return Err((status, why, Some(run)));
+        }
+        let unmade = |status: Status, why: String, run: Run, made: &[Handle]| {
+            close(made);
+            self.root_ended_for(who.app);
+            Err((status, why, Some(run)))
+        };
         // The system image as `privd` sees it, for the child's `sys`. Opened first: if it
         // cannot be, nothing was started.
         let sys = match ns::open(self.view, SYS_PATH, DIRECTORY, deadline_after(CALL_NS)) {
             Ok((sys, kind::DIR)) => sys,
             Ok((other, _)) => {
-                close(&[other]);
-                return Err((UNAVAILABLE, format!("{SYS_PATH}: not a folder"), Some(run)));
+                return unmade(
+                    UNAVAILABLE,
+                    format!("{SYS_PATH}: not a folder"),
+                    run,
+                    &[other],
+                );
             }
             Err(status) => {
                 let why = format!("{SYS_PATH}: {}", StatusName(status));
-                return Err((UNAVAILABLE, why, Some(run)));
+                return unmade(UNAVAILABLE, why, run, &[]);
             }
+        };
+        // The program's view: the system's, never the asker's (R4).
+        let view = match self.root_view() {
+            Ok(view) => view,
+            Err(why) => return unmade(UNAVAILABLE, why, run, &[sys]),
         };
         // A shell gets a `job` to start its programs in: the requester's, which has no `APP`
         // (invariant A5). Made before the spawn: if it cannot be, nothing was started.
         let own_job = if privd::gives_job(&path) {
             match handle_duplicate(job, JOB_RIGHTS) {
                 Ok(dup) => Some(dup),
-                Err(e) => {
-                    close(&[sys]);
-                    return Err((UNAVAILABLE, format!("its job: {e:?}"), Some(run)));
-                }
+                Err(e) => return unmade(UNAVAILABLE, format!("its job: {e:?}"), run, &[sys, view]),
             }
         } else {
             None
         };
+        let env = root_environment(&env, &self.root_account(), (who.uid, who.gid, user));
+        // The asker's view goes unread (spec §5.1 item 1: the wire keeps its six handles).
+        close(&[ns]);
         // A failed spawn consumes the handles given (`std` 7b follow-up).
         let mut command = Command::new(&path);
         if let Some(own_job) = own_job {
@@ -477,35 +640,50 @@ impl Shared {
             .args(args)
             .env_clear()
             .envs(env)
-            .env("USER", "root")
-            .env("LOGNAME", "root")
             .current_dir(if cwd.is_empty() { "/".to_string() } else { cwd })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .handle("ns", owned(ns))
+            .handle("ns", owned(view))
             .handle("tty", owned(tty))
             .handle("fd:0", owned(fd0))
             .handle("fd:1", owned(fd1))
             .handle("fd:2", owned(fd2))
-            // `privd`'s own `/sys`: a marked program loads its libraries through it and not
-            // through `ns`, which is the requester's.
+            // `privd`'s own `/sys`: a marked program loads its libraries through it.
             .handle("sys", owned(sys))
-            // The requester chose the environment, the directory and the view, and has less
-            // authority than the child gets.
+            // The requester chose the arguments and the directory, and has less authority
+            // than the child gets.
             .secure()
             // The requester's marks (`sudo`'s own): its terminal's streams stay terminals.
             .terminal(terminal)
             .identity(self.authority.0, 0, 0, &[0])
             .job(owned(job))
             .spawn();
-        let child = spawned.map_err(|e| (UNAVAILABLE, format!("{}: {e}", run.path), None))?;
+        let child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                self.root_ended_for(who.app);
+                return Err((UNAVAILABLE, format!("{}: {e}", run.path), None));
+            }
+        };
         let pid = u64::from(child.id());
         // The child runs on. Its `ctl` end is handed on as it is (a channel end cannot be
         // duplicated); its process handle is narrowed first (no `INSPECT` for the caller:
-        // the spawn's handle has it), and `privd`'s own copy closed.
+        // the spawn's handle has it), `privd` keeps a `WAIT` one to see its end, and the
+        // spawn's own is closed.
         let (process, ctl) = child.into_handles();
-        let process = handle_duplicate(Handle(process.as_raw_handle()), OPENED_PROCESS_RIGHTS);
+        let raw = Handle(process.as_raw_handle());
+        match handle_duplicate(raw, rights::WAIT) {
+            Ok(watched) => self.watch_root(who.app, watched),
+            Err(e) => {
+                self.root_ended_for(who.app);
+                self.say(
+                    LOG_WARN,
+                    format_args!("a root program's end cannot be watched: {e:?}"),
+                );
+            }
+        }
+        let process = handle_duplicate(raw, OPENED_PROCESS_RIGHTS);
         let ctl = Handle(ctl.into_raw_handle());
         match process {
             Ok(p) => Ok((pid, [p, ctl])),
@@ -514,6 +692,16 @@ impl Shared {
                 Err((UNAVAILABLE, format!("its process handle: {e:?}"), None))
             }
         }
+    }
+}
+
+/// The serving loop's part of a root program's end (`key`, from [`Shared::watch_root`]): its
+/// handle closed, its app's place freed. A key not watched (already done) is nothing.
+fn root_ended(shared: &Shared, key: u64) {
+    let entry = shared.watched.lock().ok().and_then(|mut w| w.remove(&key));
+    if let Some((app, process)) = entry {
+        close(&[process]);
+        shared.root_ended_for(app);
     }
 }
 
@@ -670,8 +858,17 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     };
     // The policy's names not found yet are looked up again first (final review I2).
     shared.refresh_names(CALL_NS);
+    // The requester's groups as `accountd` has them now: the group test needs a group there
+    // too (phase 7.6 Task 1, ruling 76-C8 I10; no answer passes none).
+    let current = shared.groups_of(who.uid);
     let decision = match shared.privilege.lock() {
-        Ok(p) => p.decide(&who, session.as_ref(), &wanted, clock_get()),
+        Ok(p) => p.decide(
+            &who,
+            current.as_deref(),
+            session.as_ref(),
+            &wanted,
+            clock_get(),
+        ),
         Err(_) => Decision::Refused,
     };
     let (rule, how): (Rule, How) = match decision {
@@ -735,8 +932,10 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
             }
             Err(e) => Err((UNAVAILABLE, format!("channel: {e:?}"), None)),
         },
-        Wanted::RunAsRoot(_) => match run.take() {
-            Some(r) => shared.run_as_root(r).map(|(pid, hs)| (pid, hs.to_vec())),
+        Wanted::RunAsRoot { .. } => match run.take() {
+            Some(r) => shared
+                .run_as_root(r, &who, &user)
+                .map(|(pid, hs)| (pid, hs.to_vec())),
             None => Err((BAD_MESSAGE, "no handles".into(), None)),
         },
     };
@@ -750,7 +949,7 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
                 format_args!("{}", outcome_line(&wanted, &user, &Outcome::Granted(how))),
             );
             let mut reply = match &wanted {
-                Wanted::RunAsRoot(_) => {
+                Wanted::RunAsRoot { .. } => {
                     let mut bytes = vec![0u8; 64];
                     let written = RunAsRootReply { pid }
                         .encode(&mut bytes)
@@ -999,18 +1198,37 @@ impl Handler for Privd {
                         return Some(reply);
                     }
                 };
-                // A program outside `/bin`, `/sys` and `/boot`, or a start-up message that does not read, is
-                // refused before any box (task 5 review M3, M4), the handles given back.
-                if privd::program_path(r.path).is_none() || startup_parts(r.startup).is_none() {
-                    let mut reply = Reply::status(&header, BAD_MESSAGE);
+                let refused = |status: Status| {
+                    let mut reply = Reply::status(&header, status);
                     reply.handles = handles.to_vec();
-                    return Some(reply);
+                    Some(reply)
+                };
+                // A program outside `/bin`, `/sys/bin` and `/boot`, a start-up message that does
+                // not read, or a command line with a control character is refused before any
+                // box (task 5 review M3, M4; phase 7.6 Task 1), the handles given back.
+                let wanted = match (privd::program_path(r.path), startup_parts(r.startup)) {
+                    (Some(_), Some(parts)) => Wanted::run_as_root(r.path, &parts.args),
+                    _ => Err(BAD_MESSAGE),
+                };
+                let wanted = match wanted {
+                    Ok(w) => w,
+                    Err(s) => return refused(s),
+                };
+                // An app with as many live root programs as it may is refused before any box
+                // too (phase 7.6 Task 1, ruling 76-C8 I9); the start admits it for good.
+                let full = self
+                    .shared
+                    .root_programs
+                    .lock()
+                    .map_or(true, |r| r.full(who.app));
+                if full {
+                    return refused(BUSY);
                 }
                 self.start(Job {
                     conn,
                     header,
                     who,
-                    wanted: Wanted::RunAsRoot(r.path.to_string()),
+                    wanted,
                     run: Some(Run {
                         path: r.path.to_string(),
                         startup: r.startup.to_vec(),
@@ -1127,6 +1345,10 @@ pub fn main() -> ExitCode {
             view,
             authority,
             privilege: Mutex::new(privilege),
+            port,
+            root_programs: Mutex::new(RootPrograms::default()),
+            watched: Mutex::new(BTreeMap::new()),
+            next_key: AtomicU64::new(KEY_ROOT_FIRST),
         }),
         port,
         done,
@@ -1147,6 +1369,8 @@ pub fn main() -> ExitCode {
         };
         if server.owns(packet.key) {
             server.dispatch(&packet, &mut privd);
+        } else if packet.key >= KEY_ROOT_FIRST {
+            root_ended(&privd.shared, packet.key);
         }
         // Finished workers (their packets may be fewer than their answers).
         while let Ok(d) = finished.try_recv() {

@@ -1120,6 +1120,16 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/cwait", In::Login)),
     },
+    // A C program that is not what its copy's name says (phase 7.6 Task 1): it prints
+    // `fake: <its name>`. The fude-libs boot copies it to `/tmp/p/id` and shows that no road
+    // the asker chooses (a made view, `PATH`) gets it run as root in place of the image's `id`.
+    Program {
+        package: "user/c/cfake",
+        bin: "cfake",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/cfake", In::Login)),
+    },
     // A C program that names a run-time linker Sumi does not have (phase 7.7 Task 9): the
     // fude-libs boot starts it and sees Fude's error. Outside `bin/`, so the image's checks
     // of `bin/` ([`crate::pie::IMAGE_CHECKS`]), which refuse such a file, do not meet it.
@@ -1785,6 +1795,7 @@ mod tests {
                 ("user/c/cterm", "cterm"),
                 ("user/c/cgreet", "cgreet"),
                 ("user/c/cwait", "cwait"),
+                ("user/c/cfake", "cfake"),
                 ("user/c/cother", "cother")
             ]
         );
@@ -1841,7 +1852,7 @@ mod tests {
 
     /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
     /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
-    /// `cgreet`, `cwait`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// `cgreet`, `cwait`, `cfake`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
     /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
     #[test]
     fn c_programs_are_dynamic_by_default() {
@@ -1864,7 +1875,9 @@ mod tests {
             .collect();
         assert_eq!(
             dynamic,
-            ["chello", "cstack", "cterm", "cgreet", "cwait", "cother"]
+            [
+                "chello", "cstack", "cterm", "cgreet", "cwait", "cfake", "cother"
+            ]
         );
         // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
         assert!(!bin_names(Ramdisk::Login).contains(&"cother"));

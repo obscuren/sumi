@@ -6,7 +6,8 @@
 //!   remembers per session and user, and the policy's names not found yet
 //!   ([`Privilege::names_due`]: looked up again, at most once every [`NAMES_RETRY_NS`], until
 //!   found, final review I2). [`Privilege::decide`] takes the requester as the kernel's stamp
-//!   says ([`Who`]) and the session `logind` names for the stamp's app, never anything the
+//!   says ([`Who`]), its groups as `accountd` has them now (phase 7.6 Task 1, I10), and the
+//!   session `logind` names for the stamp's app, never anything the
 //!   request carries (Review Focus 4): the box goes on that session's screen, or on the screen
 //!   in front for a requester in no session. Root is asked like anyone (N10).
 //! - [`device_grant`]: the `GRANT` asked of `devd`, which counts for the requester's app
@@ -17,6 +18,10 @@
 //! - [`PasswordGrant`]: the grant for `accounts.change <user>`, which `privd` serves itself:
 //!   one `SET_PASSWORD` of that user, nothing else (ruling T5-I2).
 //! - [`outcome_line`]: the line logged for each decision (`LOG_INFO`).
+//! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
+//!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
+//!   the box shows), [`RootPrograms`] (at most [`ROOT_PROGRAMS_PER_APP`] live per requesting
+//!   app), [`program_path`] and [`gives_job`].
 
 use std::collections::BTreeMap;
 
@@ -61,8 +66,10 @@ pub enum Wanted {
     /// `accounts.change <user>`: in 7d, setting that user's password and nothing else (ruling
     /// T5-I2; adding and removing users and their groups are not reachable through `privd`).
     SetPassword(String),
-    /// `run-as-root <program>` (only through `RUN_AS_ROOT`).
-    RunAsRoot(String),
+    /// `run-as-root <program>` (only through `RUN_AS_ROOT`): the program as the request names
+    /// it (the log's target), and its command line as the box shows it ([`box_command`];
+    /// phase 7.6 Task 1, ruling 76-C8 I2, pre-flight A7).
+    RunAsRoot { program: String, command: String },
 }
 
 impl Wanted {
@@ -84,19 +91,31 @@ impl Wanted {
         }
     }
 
+    /// `run-as-root <path>` with `args` (a `RUN_AS_ROOT`'s program and its arguments after
+    /// its own name): the program as asked, which the log names, and the command line the box
+    /// shows ([`box_command`]: `BAD_MESSAGE` for a control character in either; pre-flight A7).
+    pub fn run_as_root(path: &str, args: &[String]) -> Result<Wanted, Status> {
+        Ok(Wanted::RunAsRoot {
+            program: path.to_string(),
+            command: box_command(path, args)?,
+        })
+    }
+
     /// The policy file's action.
     pub fn action(&self) -> &'static str {
         match self {
             Wanted::Restart(_) => DEVICES_RESTART,
             Wanted::SetPassword(_) => ACCOUNTS_CHANGE,
-            Wanted::RunAsRoot(_) => RUN_AS_ROOT_ACTION,
+            Wanted::RunAsRoot { .. } => RUN_AS_ROOT_ACTION,
         }
     }
 
-    /// The target: a driver, a user, a program.
+    /// The target: a driver, a user, a program (never a `RUN_AS_ROOT`'s arguments: the log,
+    /// which sessions read, names the program only; pre-flight A7).
     pub fn target(&self) -> &str {
         match self {
-            Wanted::Restart(t) | Wanted::SetPassword(t) | Wanted::RunAsRoot(t) => t,
+            Wanted::Restart(t) | Wanted::SetPassword(t) => t,
+            Wanted::RunAsRoot { program, .. } => program,
         }
     }
 
@@ -105,7 +124,7 @@ impl Wanted {
         match self {
             Wanted::Restart(d) => format!("restart the driver {d}"),
             Wanted::SetPassword(u) => format!("set the password of {u}"),
-            Wanted::RunAsRoot(p) => format!("run {p} as root"),
+            Wanted::RunAsRoot { command, .. } => format!("run {command} as root"),
         }
     }
 }
@@ -211,17 +230,31 @@ impl Privilege {
         Some(Names::Missing(missing))
     }
 
-    /// What to do for `who` (the stamp), in `session` (`logind`'s answer for the stamp's app;
-    /// `None`: in no session), wanting `wanted`, at `now_ns` on the monotonic clock.
+    /// What to do for `who` (the stamp), whose groups `accountd` says are `current` now
+    /// (`GROUPS_OF` of the stamp's uid, the primary group included; `None`: no answer), in
+    /// `session` (`logind`'s answer for the stamp's app; `None`: in no session), wanting
+    /// `wanted`, at `now_ns` on the monotonic clock.
+    ///
+    /// The policy's group test sees only the groups both in the stamp and in `current`
+    /// (phase 7.6 Task 1, ruling 76-C8 I10): a user taken out of a group since his login is
+    /// out of it here at once, as Linux's `sudo` reads the group database at each run, and
+    /// `None` passes no group test (it fails closed). The uid is the stamp's, never a field
+    /// of the request (N10). A `user=` line still matches by the stamp's uid.
     pub fn decide(
         &self,
         who: &Who,
+        current: Option<&[u32]>,
         session: Option<&SessionReply>,
         wanted: &Wanted,
         now_ns: u64,
     ) -> Decision {
         let action = wanted.action();
-        let Some(rule) = self.policy.decide(action, who.uid, &who.all_groups()) else {
+        let groups: Vec<u32> = who
+            .all_groups()
+            .into_iter()
+            .filter(|g| current.is_some_and(|c| c.contains(g)))
+            .collect();
+        let Some(rule) = self.policy.decide(action, who.uid, &groups) else {
             return Decision::Refused;
         };
         if session.is_some() && self.remember.covers((who.app, who.uid), action, now_ns) {
@@ -305,13 +338,16 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
 }
 
 /// Where a program `RUN_AS_ROOT` names may lie, in `privd`'s view: the system image's programs
-/// (`/bin`, which is `/sys/bin`), the image (`/sys`) and the boot ramdisk's (`/boot`).
-const PROGRAM_ROOTS: [&str; 3] = ["/bin/", "/sys/", "/boot/"];
+/// (`/bin`, and `/sys/bin`, which is the same folder: N11) and the boot ramdisk's (`/boot`).
+/// Not the rest of `/sys` (phase 7.6 Task 1, ruling 76-D4): a library or a data file of the
+/// image is no program.
+pub const PROGRAM_ROOTS: [&str; 3] = ["/bin/", "/sys/bin/", "/boot/"];
 
 /// The program `RUN_AS_ROOT` names, in `privd`'s view: a bare name is `/bin`'s (the system
-/// image's programs; phase 7.7 Task 4); a path must be below `/bin/`, `/sys/` or `/boot/` with
-/// no `..`, `.` or empty part, else `None` (task 5 review M4: `privd`'s view also holds its
-/// admin paths, which it must never open as a program for someone).
+/// image's programs; phase 7.7 Task 4); a path must be below `/bin/`, `/sys/bin/` or `/boot/`
+/// with no `..`, `.` or empty part, else `None` (task 5 review M4: `privd`'s view also holds
+/// its admin paths, and since phase 7.6 Task 1 `/tmp` and `/home`, which it must never open
+/// as a program for someone).
 pub fn program_path(path: &str) -> Option<String> {
     if path.is_empty() || path == ".." || path == "." {
         return None;
@@ -333,9 +369,171 @@ pub const SHELLS: [&str; 1] = ["/bin/fude"];
 
 /// Whether a root `path` (from [`program_path`]) is a shell, given a `job` of its own: a
 /// duplicate of the requester's job, which has no `APP` (`sudo fude`'s programs then run in
-/// the job the request came from, under its caps).
+/// the job the request came from, under its caps). `/sys/bin/X` is `/bin/X` (N11), so it is
+/// compared as that (phase 7.6 Task 1, ruling 76-D4).
 pub fn gives_job(path: &str) -> bool {
-    SHELLS.contains(&path)
+    let bin = path
+        .strip_prefix("/sys")
+        .filter(|rest| rest.starts_with("/bin/"));
+    SHELLS.contains(&bin.unwrap_or(path))
+}
+
+/// The most live programs `privd` started as root for one requesting app (phase 7.6 Task 1,
+/// ruling 76-C8 I9): each holds a view `privd` derived, which counts for `privd`'s own app at
+/// `nsd` (64 at most, `CONNECTIONS_PER_APP` in `sumi-ns`), so one session alone may not hold
+/// them all.
+pub const ROOT_PROGRAMS_PER_APP: usize = 8;
+
+/// The live root programs per requesting app ([`ROOT_PROGRAMS_PER_APP`] at most each).
+/// `privd` admits one before it starts it, and calls [`RootPrograms::ended`] when the
+/// program's process ends (it watches a `WAIT` duplicate of the process handle on its port)
+/// or when the start failed.
+#[derive(Debug, Default)]
+pub struct RootPrograms {
+    live: BTreeMap<u64, usize>,
+}
+
+impl RootPrograms {
+    /// One more live root program for `app`: `BUSY` if it has [`ROOT_PROGRAMS_PER_APP`].
+    pub fn admit(&mut self, app: u64) -> Result<(), Status> {
+        let n = self.live.entry(app).or_insert(0);
+        if *n >= ROOT_PROGRAMS_PER_APP {
+            return Err(BUSY);
+        }
+        *n += 1;
+        Ok(())
+    }
+
+    /// One of `app`'s root programs ended (or was never started).
+    pub fn ended(&mut self, app: u64) {
+        if let Some(n) = self.live.get_mut(&app) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.live.remove(&app);
+            }
+        }
+    }
+
+    /// Whether `app` has as many live as it may (a request is refused before any box then).
+    pub fn full(&self, app: u64) -> bool {
+        self.live
+            .get(&app)
+            .is_some_and(|&n| n >= ROOT_PROGRAMS_PER_APP)
+    }
+}
+
+/// The most characters of a command line the admin box shows (pre-flight A8): `"session 99
+/// wants to run "` is 24 and `" as root"` 8, and the box's line holds 56 (`dispd`'s
+/// `adminbox::TEXT_MAX`), so a longer one would be cut by the box itself and hide `as root`.
+pub const BOX_COMMAND_MAX: usize = 24;
+
+/// The command line a `RUN_AS_ROOT` box shows (phase 7.6 Task 1; ruling 76-C8 I2): the
+/// program as asked and its arguments, every run of whitespace in or between them one space
+/// (fix round 1, review I2: padding cannot push the rest out of sight), cut to
+/// [`BOX_COMMAND_MAX`] characters with `…` last when cut. `BAD_MESSAGE` if any holds a
+/// control character (as an action's target: the box draws what it is given).
+pub fn box_command(path: &str, args: &[String]) -> Result<String, Status> {
+    let words = std::iter::once(path).chain(args.iter().map(String::as_str));
+    let mut line = String::new();
+    for word in words {
+        if word.chars().any(char::is_control) {
+            return Err(BAD_MESSAGE);
+        }
+        for part in word.split_whitespace() {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(part);
+        }
+    }
+    if line.chars().count() > BOX_COMMAND_MAX {
+        line = line.chars().take(BOX_COMMAND_MAX - 1).collect();
+        line.push('…');
+    }
+    Ok(line)
+}
+
+/// Root's account as `accountd` has it (`LOOKUP_UID 0`): what a root program's `HOME` and
+/// `SHELL` are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootAccount {
+    /// `/` if the account has none.
+    pub home: String,
+    /// The first of [`SHELLS`] if the account has none.
+    pub shell: String,
+}
+
+impl RootAccount {
+    /// From the account's fields (either may be empty).
+    pub fn new(home: &str, shell: &str) -> RootAccount {
+        let or =
+            |value: &str, default: &str| if value.is_empty() { default } else { value }.to_string();
+        RootAccount {
+            home: or(home, "/"),
+            shell: or(shell, SHELLS[0]),
+        }
+    }
+}
+
+impl Default for RootAccount {
+    /// No account found: `HOME=/`, the image's shell.
+    fn default() -> RootAccount {
+        RootAccount::new("", "")
+    }
+}
+
+/// The names of the asker's variables a root program keeps (as Linux's `sudo` does with
+/// `env_reset`), besides every `LC_*` and a `TZ` that cannot name a file
+/// ([`root_environment`], [`tz_names_no_file`]).
+pub const KEPT_VARIABLES: [&str; 2] = ["TERM", "LANG"];
+
+/// The environment of a program `privd` starts as root (phase 7.6 Task 1; spec §5.1 item 5,
+/// rulings 76-C5 and 76-C8 I1): built afresh, as Linux's `sudo` does with `env_reset`, never
+/// the asker's passed on. Kept from `asker`: `TERM`, `LANG`, every `LC_*`, and `TZ` only if
+/// it cannot name a file ([`tz_names_no_file`]: a `TZ` naming a file would reach the root
+/// program's unmarked children, whose musl reads it). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`; `USER` and
+/// `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
+/// uid, gid and name, from the stamp). Nothing else: no `PATH`, `HOME`, `FUDE_INIT` or
+/// `XDG_CONFIG_HOME` of the asker's, which would choose code the box never named; the
+/// `LD_*` strip ([`strip_ld`], A8's first lock) is a subset of this.
+pub fn root_environment(
+    asker: &[(String, String)],
+    root: &RootAccount,
+    asker_ids: (u32, u32, &str),
+) -> Vec<(String, String)> {
+    let kept = |name: &str, value: &str| {
+        KEPT_VARIABLES.contains(&name)
+            || name.starts_with("LC_")
+            || (name == "TZ" && tz_names_no_file(value))
+    };
+    let (uid, gid, user) = asker_ids;
+    let mut env: Vec<(String, String)> =
+        asker.iter().filter(|(k, v)| kept(k, v)).cloned().collect();
+    for (name, value) in [
+        ("PATH", "/bin".to_string()),
+        ("HOME", root.home.clone()),
+        ("USER", "root".to_string()),
+        ("LOGNAME", "root".to_string()),
+        ("SHELL", root.shell.clone()),
+        ("SUDO_USER", user.to_string()),
+        ("SUDO_UID", uid.to_string()),
+        ("SUDO_GID", gid.to_string()),
+    ] {
+        env.push((name.to_string(), value));
+    }
+    env
+}
+
+/// Whether a `TZ` value cannot make musl read a file the asker chose (phase 7.6 Task 1, fix
+/// round 1, review I1): it holds neither `/` nor `.`. musl's `do_tzset`
+/// (third_party/musl/src/time/__tz.c) maps a value that, after an optional `:`, starts with
+/// `/` or `.` as a file, a relative one in the working directory, which is the asker's; any
+/// other name that is no POSIX rule it looks up only in the system's own zoneinfo folders,
+/// and never one holding a `.`. So without both characters a value is a POSIX rule or such a
+/// name. The price: a POSIX rule with a `/` or a date of the `M3.5.0` form is dropped too,
+/// until `sumi_tz`'s parser can tell (Task 3).
+pub fn tz_names_no_file(value: &str) -> bool {
+    !value.contains(['/', '.'])
 }
 
 /// What the name of a variable the C library's run-time linker acts on starts with

@@ -44,6 +44,22 @@
 //!   `privd` starts `cgreet` as root with that view as its `ns` (`s10.out`: the image's own
 //!   library all the same, as uid 0: `privd` marked the start and gave its own `/sys`).
 //!
+//! The fude-libs boot's `sudo` view (phase 7.6 Task 1; spec §5.1, invariant A8). Each makes
+//! what its step needs itself (pre-flight A9: no setup typed), then runs `sudo` in a view of
+//! its own making, binding a *folder* there, and writes what the root program said to a file
+//! in `/tmp`, as above:
+//!
+//! - `stacktest sudo-view-id`: makes `/tmp/p/id`, a copy of `/bin/cfake` (it prints `fake:
+//!   <its name>`) with its execute bit, and `/tmp/h/.config/fude/init`, which writes
+//!   `/tmp/s14f.out` (both for the boot's later steps too: `PATH=/tmp/p:/bin sudo fude -c
+//!   id`, `HOME=/tmp/h sudo fude`). Then `sudo fude -c id` in a view whose `/bin` is
+//!   `/tmp/p` (`s11.out`; a shell, since only a shell started as root gets a `job` to start
+//!   programs in): `privd` gives the root shell the system's view, so it finds the image's
+//!   `id` (`uid=0(root) …`), never `fake: id`.
+//! - `stacktest sudo-view-file`: writes `real` to `/tmp/x` and `made` to `/tmp/m/x`, then
+//!   `sudo cat /tmp/x` in a view whose `/tmp` is `/tmp/m` (`s12.out`): `real`, never `made`.
+//!   Only the child's view is made: this program writes `s12.out` in the real `/tmp`.
+//!
 //! Exit codes: 0 done, 1 refused (the reason on stderr), 2 bad arguments.
 
 #![feature(sumi_ext)]
@@ -416,6 +432,110 @@ fn secure_sudo() -> ExitCode {
     }
 }
 
+/// The folder whose `id` is a copy of `cfake`: a made view's `/bin` (`s11.out`), and the first
+/// folder of the asker's `PATH` (the boot's `s13`).
+const FAKE_BIN: &str = "/tmp/p";
+/// The program that is not what its copy's name says.
+const CFAKE: &str = "/bin/cfake";
+/// The home whose Fude init file a root Fude must not read (the boot's `s14`).
+const FAKE_INIT_DIR: &str = "/tmp/h/.config/fude";
+/// What that init file does if it is run: a file `checker` shows, holding `fake`.
+const FAKE_INIT: &str = "echo fake > /tmp/s14f.out\n";
+/// The folder a made view shows as `/tmp` (`s12.out`).
+const MADE_TMP: &str = "/tmp/m";
+
+/// Makes the files the `sudo` view steps use ([`FAKE_BIN`]'s `id`, [`FAKE_INIT_DIR`]'s
+/// `init`): the setup is not typed (pre-flight A9).
+fn prepare_fakes() -> Result<(), String> {
+    fn at(path: &str) -> impl Fn(std::io::Error) -> String + '_ {
+        move |e| format!("{path}: {e}")
+    }
+    let id = format!("{FAKE_BIN}/id");
+    std::fs::create_dir_all(FAKE_BIN).map_err(at(FAKE_BIN))?;
+    std::fs::copy(CFAKE, &id).map_err(at(&id))?;
+    std::fs::set_permissions(
+        &id,
+        <std::fs::Permissions as std::os::sumi::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .map_err(at(&id))?;
+    std::fs::create_dir_all(FAKE_INIT_DIR).map_err(at(FAKE_INIT_DIR))?;
+    let init = format!("{FAKE_INIT_DIR}/init");
+    std::fs::write(&init, FAKE_INIT).map_err(at(&init))
+}
+
+/// A view of this program's own making that keeps `keep` of its own and shows the folder
+/// `folder_path` of its own at `at`: a connection to its root, to give a child as `ns`.
+fn view_with_folder(keep: &[&str], at: &str, folder_path: &str) -> Result<OwnedHandle, String> {
+    let shown = folder(folder_path)?;
+    let made = sumi_rt::ns::root()
+        .ok_or_else(|| "no namespace".to_string())
+        .and_then(|root| {
+            let quota = sumi_rt::quota_create(16).map_err(|e| format!("a quota: {e:?}"));
+            quota.map(|quota| (root, quota)).inspect_err(|_| {
+                let _ = sumi_rt::handle_close(root);
+            })
+        });
+    let (root, quota) = made.inspect_err(|_| {
+        let _ = sumi_rt::handle_close(shown);
+    })?;
+    // The quota and the folder are given away whatever happens.
+    let view = sumi_rt::ns::derive(
+        root,
+        keep,
+        &[(at, shown)],
+        quota,
+        sumi_rt::deadline_after(NS_NS),
+    );
+    let _ = sumi_rt::handle_close(root);
+    view.map(owned)
+        .map_err(|status| format!("the view: {}", StatusName(status)))
+}
+
+/// `sudo` with `args`, given `view` as its `ns` and this program's `job` (so `privd` starts
+/// the program in it), its output caught into `/tmp/<name>` ([`report`]).
+fn sudo_in(view: OwnedHandle, args: &[&str], name: &str) -> ExitCode {
+    let Some(job) = std::os::sumi::startup::take("job") else {
+        return refused("no job to give sudo".into());
+    };
+    // Its standard input is this program's own (the console's), so it has the three
+    // streams and the `tty` it hands on.
+    let mut command = Command::new("/bin/sudo");
+    command
+        .args(args)
+        .stdin(Stdio::inherit())
+        .handle("job", job)
+        .handle("ns", view);
+    if report(name, &mut command) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn sudo_view_id() -> ExitCode {
+    if let Err(why) = prepare_fakes() {
+        return refused(why);
+    }
+    match view_with_folder(&["/svc", "/sys", "/tmp"], "/bin", FAKE_BIN) {
+        Ok(view) => sudo_in(view, &["fude", "-c", "id"], "s11.out"),
+        Err(why) => refused(why),
+    }
+}
+
+fn sudo_view_file() -> ExitCode {
+    let made = format!("{MADE_TMP}/x");
+    let written = std::fs::write("/tmp/x", "real\n")
+        .and_then(|()| std::fs::create_dir_all(MADE_TMP))
+        .and_then(|()| std::fs::write(&made, "made\n"));
+    if let Err(e) = written {
+        return refused(format!("the files: {e}"));
+    }
+    match view_with_folder(&["/svc", "/sys", "/bin"], "/tmp", MADE_TMP) {
+        Ok(view) => sudo_in(view, &["cat", "/tmp/x"], "s12.out"),
+        Err(why) => refused(why),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -432,10 +552,13 @@ fn main() -> ExitCode {
         ["secure"] => secure(),
         ["secure-nosys"] => secure_nosys(),
         ["secure-sudo"] => secure_sudo(),
+        ["sudo-view-id"] => sudo_view_id(),
+        ["sudo-view-file"] => sudo_view_file(),
         _ => {
             eprintln!(
                 "usage: stacktest deep <MiB, at most 7> | thread <MiB> [deep] | usage | \
-                 giveback <MiB, 1 to 7> | relro | secure | secure-nosys | secure-sudo"
+                 giveback <MiB, 1 to 7> | relro | secure | secure-nosys | secure-sudo | \
+                 sudo-view-id | sudo-view-file"
             );
             ExitCode::from(2)
         }

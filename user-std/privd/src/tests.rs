@@ -5,6 +5,14 @@ const SHIPPED: &str = include_str!("../../../user/conf/policy.conf");
 const TESTCONF: &str = include_str!("../../../user/testconf/policy.conf");
 const ADMIN: u32 = 10;
 const SECOND: u64 = 1_000_000_000;
+/// What `accountd`'s `GROUPS_OF` answers for the requesters of these tests: they are all
+/// still in `admin` (phase 7.6 Task 1: the group test needs the group there too, I10).
+const NOW: Option<&[u32]> = Some(&[1000, ADMIN]);
+
+/// `sudo devctl`.
+fn devctl() -> Wanted {
+    Wanted::run_as_root("devctl", &[]).unwrap()
+}
 
 fn privilege(text: &str) -> Privilege {
     let mut policy = sumi_policy::parse(text).unwrap();
@@ -55,9 +63,25 @@ fn wanted_from_requests() {
         Wanted::from_request("accounts.change", "Not A Name"),
         Err(BAD_MESSAGE)
     );
-    let w = Wanted::RunAsRoot("devctl".into());
+    let w = devctl();
     assert_eq!((w.action(), w.target()), ("run-as-root", "devctl"));
     assert_eq!(w.words(), "run devctl as root");
+    // Phase 7.6 Task 1 (pre-flight A7): the program and the command line, both. The target
+    // (the log's word) stays the program; the box shows the command line.
+    let w = Wanted::run_as_root("env", &["/tmp/evil".to_string()]).unwrap();
+    assert_eq!(
+        w,
+        Wanted::RunAsRoot {
+            program: "env".into(),
+            command: "env /tmp/evil".into()
+        }
+    );
+    assert_eq!((w.action(), w.target()), ("run-as-root", "env"));
+    assert_eq!(w.words(), "run env /tmp/evil as root");
+    assert_eq!(
+        Wanted::run_as_root("env", &["\x1b[2J".to_string()]),
+        Err(BAD_MESSAGE)
+    );
     assert_eq!(
         Wanted::Restart("i8042".into()).words(),
         "restart the driver i8042"
@@ -77,8 +101,8 @@ fn wanted_from_requests() {
 fn screen_from_session_not_request() {
     let p = privilege(SHIPPED);
     let test = who(1000, &[ADMIN], 77);
-    let wanted = Wanted::RunAsRoot("devctl".into());
-    match p.decide(&test, Some(&session(2, 4)), &wanted, 0) {
+    let wanted = devctl();
+    match p.decide(&test, NOW, Some(&session(2, 4)), &wanted, 0) {
         Decision::Ask(ask) => {
             assert_eq!(ask.ticket, [2; 16], "the session's screen, 2");
             assert_eq!(ask.program, "session 4");
@@ -87,7 +111,7 @@ fn screen_from_session_not_request() {
         }
         other => panic!("{other:?}"),
     }
-    match p.decide(&test, None, &wanted, 0) {
+    match p.decide(&test, NOW, None, &wanted, 0) {
         Decision::Ask(ask) => {
             assert_eq!(ask.ticket, [0; 16], "the screen in front");
             assert_eq!(ask.program, "a system service");
@@ -102,7 +126,7 @@ fn policy_refuses_others() {
     let guest = who(1001, &[], 5);
     let restart = Wanted::Restart("i8042".into());
     assert_eq!(
-        p.decide(&guest, Some(&session(3, 2)), &restart, 0),
+        p.decide(&guest, NOW, Some(&session(3, 2)), &restart, 0),
         Decision::Refused
     );
     // Root is asked too, and refused when not in `admin` (N10: no uid is special).
@@ -110,14 +134,14 @@ fn policy_refuses_others() {
         gid: 0,
         ..who(0, &[], 1)
     };
-    assert_eq!(p.decide(&root, None, &restart, 0), Decision::Refused);
+    assert_eq!(p.decide(&root, NOW, None, &restart, 0), Decision::Refused);
     // The primary group counts.
     let admin_primary = Who {
         gid: ADMIN,
         ..who(1002, &[], 1)
     };
     assert!(matches!(
-        p.decide(&admin_primary, None, &restart, 0),
+        p.decide(&admin_primary, NOW, None, &restart, 0),
         Decision::Ask(_)
     ));
 }
@@ -129,22 +153,22 @@ fn remembered_per_session() {
     let mut p = privilege(SHIPPED);
     let test = who(1000, &[ADMIN], 77);
     let restart = Wanted::Restart("i8042".into());
-    let Decision::Ask(ask) = p.decide(&test, Some(&session(2, 4)), &restart, 0) else {
+    let Decision::Ask(ask) = p.decide(&test, NOW, Some(&session(2, 4)), &restart, 0) else {
         panic!("asks first");
     };
     p.granted(&test, Some(&session(2, 4)), &restart, &ask.rule, SECOND);
     assert!(matches!(
-        p.decide(&test, Some(&session(2, 4)), &restart, 2 * SECOND),
+        p.decide(&test, NOW, Some(&session(2, 4)), &restart, 2 * SECOND),
         Decision::Remembered(_)
     ));
     // Another session is another app.
     let elsewhere = who(1000, &[ADMIN], 79);
     assert!(matches!(
-        p.decide(&elsewhere, Some(&session(3, 5)), &restart, 2 * SECOND),
+        p.decide(&elsewhere, NOW, Some(&session(3, 5)), &restart, 2 * SECOND),
         Decision::Ask(_)
     ));
     assert!(matches!(
-        p.decide(&test, Some(&session(2, 4)), &restart, 400 * SECOND),
+        p.decide(&test, NOW, Some(&session(2, 4)), &restart, 400 * SECOND),
         Decision::Ask(_)
     ));
     // Task 5 review M2: keyed by the requester's app and uid. A later session that has the
@@ -152,28 +176,28 @@ fn remembered_per_session() {
     // covered either.
     let later = who(1000, &[ADMIN], 78);
     assert!(matches!(
-        p.decide(&later, Some(&session(2, 4)), &restart, 2 * SECOND),
+        p.decide(&later, NOW, Some(&session(2, 4)), &restart, 2 * SECOND),
         Decision::Ask(_)
     ));
     let other = who(1001, &[ADMIN], 77);
     assert!(matches!(
-        p.decide(&other, Some(&session(2, 4)), &restart, 2 * SECOND),
+        p.decide(&other, NOW, Some(&session(2, 4)), &restart, 2 * SECOND),
         Decision::Ask(_)
     ));
     // Not in a session: never remembered.
     p.granted(&test, None, &restart, &ask.rule, SECOND);
     assert!(matches!(
-        p.decide(&test, None, &restart, 2 * SECOND),
+        p.decide(&test, NOW, None, &restart, 2 * SECOND),
         Decision::Ask(_)
     ));
 
     let mut t = privilege(TESTCONF);
-    let Decision::Ask(ask) = t.decide(&test, Some(&session(2, 4)), &restart, 0) else {
+    let Decision::Ask(ask) = t.decide(&test, NOW, Some(&session(2, 4)), &restart, 0) else {
         panic!("asks first");
     };
     t.granted(&test, Some(&session(2, 4)), &restart, &ask.rule, SECOND);
     assert!(matches!(
-        t.decide(&test, Some(&session(2, 4)), &restart, 2 * SECOND),
+        t.decide(&test, NOW, Some(&session(2, 4)), &restart, 2 * SECOND),
         Decision::Ask(_)
     ));
 }
@@ -209,19 +233,11 @@ fn log_lines() {
         "devices.restart i8042 for test: granted (remembered)"
     );
     assert_eq!(
-        outcome_line(
-            &Wanted::RunAsRoot("devctl".into()),
-            "test",
-            &Outcome::Cancelled
-        ),
+        outcome_line(&devctl(), "test", &Outcome::Cancelled),
         "run-as-root devctl for test: cancelled"
     );
     assert_eq!(
-        outcome_line(
-            &Wanted::RunAsRoot("devctl".into()),
-            "test",
-            &Outcome::Withdrawn
-        ),
+        outcome_line(&devctl(), "test", &Outcome::Withdrawn),
         "run-as-root devctl for test: withdrawn (the requester left)"
     );
     assert_eq!(
@@ -231,9 +247,9 @@ fn log_lines() {
 }
 
 /// `sudo`'s program (phase 7.7 Task 4): a bare name is `/bin`'s (the system image's programs);
-/// a path must be below `/bin/`, `/sys/` or `/boot/` with no `..`, `.` or empty part (task 5
-/// review M4: `privd`'s view holds its admin paths too, which it must never open as a program
-/// for someone).
+/// a path must be below `/bin/`, `/sys/bin/` or `/boot/` with no `..`, `.` or empty part (task
+/// 5 review M4: `privd`'s view holds its admin paths too, which it must never open as a
+/// program for someone; phase 7.6 Task 1, ruling 76-D4: `/sys/` narrowed to `/sys/bin/`).
 #[test]
 fn program_path_takes_bin_sys_and_boot() {
     assert_eq!(program_path("ls").as_deref(), Some("/bin/ls"));
@@ -241,7 +257,7 @@ fn program_path_takes_bin_sys_and_boot() {
     for kept in [
         "/bin/ls",
         "/sys/bin/ls",
-        "/sys/lib/libc.so",
+        "/sys/bin/fude",
         "/boot/bin/devctl",
         "/boot/bin/hello",
     ] {
@@ -261,6 +277,12 @@ fn program_path_takes_bin_sys_and_boot() {
         "/bin/",
         "/sys/bin/",
         "/tmp/x",
+        // Phase 7.6 Task 1 (ruling 76-D4): `/sys` holds programs only in `/sys/bin`; a
+        // library or a data file of the image is no program.
+        "/sys/lib/libc.so",
+        "/sys/lib/ld-musl-x86_64.so.1",
+        "/sys/etc/ld-musl-x86_64.path",
+        "/sys/x",
         "/boot",
         "/bin",
         "/sys",
@@ -313,7 +335,7 @@ fn names_found_late() {
     let mut p = Privilege::new(sumi_policy::parse(TESTCONF).unwrap());
     let test = who(1000, &[ADMIN], 77);
     let restart = Wanted::Restart("i8042".into());
-    assert_eq!(p.decide(&test, None, &restart, 0), Decision::Refused);
+    assert_eq!(p.decide(&test, NOW, None, &restart, 0), Decision::Refused);
     let none = BTreeMap::new();
     // Due at once, then not again until the retry time.
     let (users, groups) = p.names_due(0).expect("due at start");
@@ -328,13 +350,13 @@ fn names_found_late() {
     assert!(p.names_due(NAMES_RETRY_NS).is_some());
     // The same failure again: not logged again.
     assert_eq!(p.names_found(&none, &none), None);
-    assert_eq!(p.decide(&test, None, &restart, 0), Decision::Refused);
+    assert_eq!(p.decide(&test, NOW, None, &restart, 0), Decision::Refused);
     // Found: logged once, and the policy decides again.
     assert!(p.names_due(2 * NAMES_RETRY_NS).is_some());
     let admin = BTreeMap::from([("admin".to_string(), ADMIN)]);
     assert_eq!(p.names_found(&none, &admin), Some(Names::AllFound));
     assert!(matches!(
-        p.decide(&test, None, &restart, 0),
+        p.decide(&test, NOW, None, &restart, 0),
         Decision::Ask(_)
     ));
     // Nothing is due once every name is found.
@@ -590,4 +612,200 @@ fn only_shells_get_job() {
     }
     // What `sudo fude` names is a shell once `privd` has made it a path.
     assert!(gives_job(&program_path("fude").unwrap()));
+    // Phase 7.6 Task 1 (ruling 76-D4): `/sys/bin/fude` is `/bin/fude` (N11), so a shell too.
+    assert!(gives_job("/sys/bin/fude"));
+    for other in [
+        "/sys/bin/fude2",
+        "/sys/bin/",
+        "/sys/fude",
+        "/sys/bin/x/fude",
+    ] {
+        assert!(!gives_job(other), "{other}");
+    }
+}
+
+/// Phase 7.6 Task 1 (spec §5.1 item 5; rulings 76-C5, 76-C8 I1): a root program's environment
+/// is built afresh, as Linux's `sudo` does with `env_reset`. Kept from the asker: `TERM`,
+/// `LANG`, every `LC_*`, and `TZ` only without a `/`; set: `PATH=/bin`, root's `HOME`,
+/// `USER`, `LOGNAME` and `SHELL`, and the asker's `SUDO_USER`, `SUDO_UID`, `SUDO_GID`;
+/// nothing else (so no `PATH` and no `HOME` of the asker's choosing, the roads to code the box
+/// never named).
+#[test]
+fn root_environment_is_reset() {
+    let asker = env_of(&[
+        ("PATH", "/tmp/x:/bin"),
+        ("HOME", "/tmp/h"),
+        ("TERM", "xterm-256color"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C"),
+        ("TZ", "CET-1"),
+        ("COLORTERM", "truecolor"),
+        ("EDITOR", "kibi"),
+        ("LD_PRELOAD", "/tmp/l.so"),
+        ("FOO", "1"),
+    ]);
+    let root = RootAccount::new("/home/root", "/bin/fude");
+    let sorted = |mut env: Vec<(String, String)>| {
+        env.sort();
+        env
+    };
+    let want = sorted(env_of(&[
+        ("TERM", "xterm-256color"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C"),
+        ("TZ", "CET-1"),
+        ("PATH", "/bin"),
+        ("HOME", "/home/root"),
+        ("USER", "root"),
+        ("LOGNAME", "root"),
+        ("SHELL", "/bin/fude"),
+        ("SUDO_USER", "shelltest"),
+        ("SUDO_UID", "1002"),
+        ("SUDO_GID", "1002"),
+    ]));
+    let ids = (1002, 1002, "shelltest");
+    assert_eq!(sorted(root_environment(&asker, &root, ids)), want);
+    // A `TZ` that names a file is dropped (musl would read it in an unmarked child): one
+    // with a `/`, and (fix round 1, review I1) one with a `.`, which musl's `do_tzset` reads
+    // as a file of the working directory, the asker's, when it starts the value (after an
+    // optional `:`). A plain name without either is looked up only in the system's own
+    // zoneinfo folders, and a POSIX rule is parsed, not opened.
+    for tz in [
+        "/etc/localtime",
+        ":Europe/x",
+        ".z",
+        ":.z",
+        "./z",
+        "..",
+        "z.z",
+    ] {
+        let mut asker = asker.clone();
+        asker.retain(|(k, _)| k != "TZ");
+        asker.push(("TZ".into(), tz.into()));
+        let env = root_environment(&asker, &root, ids);
+        assert!(!env.iter().any(|(k, _)| k == "TZ"), "{tz}: {env:?}");
+    }
+    for tz in ["CET-1", "UTC", "<+03>-3", ":UTC", "EST5EDT"] {
+        let mut asker = asker.clone();
+        asker.retain(|(k, _)| k != "TZ");
+        asker.push(("TZ".into(), tz.into()));
+        let env = root_environment(&asker, &root, ids);
+        assert!(env.contains(&("TZ".into(), tz.into())), "{tz}: {env:?}");
+    }
+    // Fude's own roads to an init file of the asker's choosing go with the rest (pre-flight
+    // A9), and every `LC_*` stays.
+    let more = env_of(&[
+        ("FUDE_INIT", "/tmp/h/init"),
+        ("XDG_CONFIG_HOME", "/tmp/h"),
+        ("LC_TIME", "C"),
+        ("LCX", "1"),
+    ]);
+    let env = root_environment(&more, &root, ids);
+    let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(names.contains(&"LC_TIME"), "{names:?}");
+    for gone in ["FUDE_INIT", "XDG_CONFIG_HOME", "LCX"] {
+        assert!(!names.contains(&gone), "{gone}: {names:?}");
+    }
+    // Root without a home: `HOME=/`.
+    let homeless = RootAccount::new("", "/bin/fude");
+    let env = root_environment(&[], &homeless, ids);
+    assert!(env.contains(&("HOME".into(), "/".into())), "{env:?}");
+}
+
+/// The longest line `dispd`'s admin box shows (`TEXT_MAX` in user-std/dispd/src/adminbox.rs,
+/// private there): a longer one is cut by the box itself, which would hide `as root`.
+const BOX_TEXT_MAX: usize = 56;
+
+/// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I2; pre-flight A8): the box shows the command
+/// line, not only the program, cut to [`BOX_COMMAND_MAX`] characters (`…` last when cut) so
+/// that `"session 99 wants to run … as root"` fits the box whole; a control character in it
+/// is refused as for an action's target.
+#[test]
+fn box_shows_the_command_line() {
+    assert_eq!(
+        box_command("env", &["/tmp/evil".to_string()]).as_deref(),
+        Ok("env /tmp/evil")
+    );
+    let w = Wanted::run_as_root("env", &["/tmp/evil".to_string()]).unwrap();
+    assert_eq!(w.words(), "run env /tmp/evil as root");
+    assert_eq!(box_command("ls", &[]).as_deref(), Ok("ls"));
+    let long = "a".repeat(100);
+    let cut = box_command("env", std::slice::from_ref(&long)).unwrap();
+    assert_eq!(cut.chars().count(), BOX_COMMAND_MAX);
+    assert_eq!(BOX_COMMAND_MAX, 24);
+    assert!(cut.ends_with('…') && cut.starts_with("env aaa"), "{cut}");
+    let w = Wanted::run_as_root("env", &[long]).unwrap();
+    let line = format!("session 99 wants to {}", w.words());
+    assert!(line.chars().count() <= BOX_TEXT_MAX, "{line}");
+    assert!(line.ends_with(" as root"), "{line}");
+    // Exactly the limit is not cut.
+    let exact = "b".repeat(BOX_COMMAND_MAX - 4);
+    assert_eq!(
+        box_command("env", std::slice::from_ref(&exact)),
+        Ok(format!("env {exact}"))
+    );
+    for bad in ["\x1b[2J", "a\nb", "\t", "\u{7f}", "\u{9b}"] {
+        assert_eq!(
+            box_command("env", &[bad.to_string()]),
+            Err(BAD_MESSAGE),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(box_command("e\x1bnv", &[]), Err(BAD_MESSAGE));
+    // Fix round 1 (review I2): every run of whitespace is one space, so padding cannot push
+    // the rest of the command out of the box; and a cut line ends with `…`, visibly.
+    let padded = format!("id{}; /tmp/evil", " ".repeat(20));
+    assert_eq!(
+        box_command("fude", &["-c".to_string(), padded]).as_deref(),
+        Ok("fude -c id ; /tmp/evil")
+    );
+    assert_eq!(
+        box_command("fude", &["  -c ".to_string(), "\u{a0}\u{3000}id  ".to_string()]).as_deref(),
+        Ok("fude -c id")
+    );
+    assert_eq!(box_command("ls", &[String::new(), "x".into()]).as_deref(), Ok("ls x"));
+    let cut = box_command("fude", &["-c".to_string(), format!("id;{}", "x".repeat(40))]).unwrap();
+    assert_eq!(cut, format!("fude -c id;{}…", "x".repeat(12)));
+}
+
+/// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I9): each live root program holds a derived view
+/// that counts for `privd`'s app at `nsd` (64 at most), so one requesting app may hold at
+/// most [`ROOT_PROGRAMS_PER_APP`] live at once; another app is not held up by it, and an end
+/// frees a place.
+#[test]
+fn ninth_root_program_is_busy() {
+    assert_eq!(ROOT_PROGRAMS_PER_APP, 8);
+    let mut live = RootPrograms::default();
+    for _ in 0..8 {
+        assert_eq!(live.admit(7), Ok(()));
+    }
+    assert_eq!(live.admit(7), Err(sumi_proto::BUSY));
+    assert_eq!(live.admit(8), Ok(()));
+    live.ended(7);
+    assert_eq!(live.admit(7), Ok(()));
+    assert_eq!(live.admit(7), Err(sumi_proto::BUSY));
+    // An end of an app with none live changes nothing.
+    live.ended(9);
+    assert_eq!(live.admit(9), Ok(()));
+}
+
+/// Phase 7.6 Task 1 (spec §5.2; ruling 76-C8 I10): the policy's group test needs the group in
+/// the stamp *and* in `accountd`'s current `GROUPS_OF` of the stamp's uid, so a user taken out
+/// of `admin` is refused while his session's stamp still says `admin`; no answer passes no
+/// group test (fails closed).
+#[test]
+fn group_test_reads_current_groups() {
+    let p = privilege(TESTCONF);
+    let jeff = who(1002, &[ADMIN], 7);
+    let restart = Wanted::Restart("i8042".into());
+    let current = |c: Option<&[u32]>| p.decide(&jeff, c, Some(&session(2, 4)), &restart, 0);
+    assert_eq!(current(Some(&[1002])), Decision::Refused);
+    assert!(matches!(current(Some(&[1002, ADMIN])), Decision::Ask(_)));
+    assert_eq!(current(None), Decision::Refused);
+    // A group in the current list but not in the stamp counts for nothing either.
+    let outsider = who(1003, &[], 8);
+    assert_eq!(
+        p.decide(&outsider, Some(&[1003, ADMIN]), None, &restart, 0),
+        Decision::Refused
+    );
 }

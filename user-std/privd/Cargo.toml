@@ -23,6 +23,9 @@ bench = false
 sumi-abi = { path = "../../crates/sumi-abi" }
 # Account names (`valid_name`) and the buffers that held a password (`Zeroizing`).
 sumi-accounts = { path = "../../crates/sumi-accounts" }
+# The session keep list (`session_view`), shared with `logind`: a root program's view keeps
+# what a session's does (phase 7.6 Task 1, ruling 76-D1).
+sumi-config = { path = "../../crates/sumi-config" }
 sumi-policy = { path = "../../crates/sumi-policy" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 

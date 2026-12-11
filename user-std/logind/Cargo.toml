@@ -23,11 +23,10 @@ bench = false
 sumi-abi = { path = "../../crates/sumi-abi" }
 # Account names (`valid_name`) and the buffers that held a password (`Zeroizing`).
 sumi-accounts = { path = "../../crates/sumi-accounts" }
-sumi-proto = { path = "../../crates/sumi-proto" }
-
-[dev-dependencies]
-# `tests/budget.rs` reads `logind`'s limits from the shipped configurations.
+# The session keep list (`session_view`), shared with `privd` (phase 7.6 Task 1, ruling
+# 76-D1); `tests/budget.rs` also reads `logind`'s limits from the shipped configurations.
 sumi-config = { path = "../../crates/sumi-config" }
+sumi-proto = { path = "../../crates/sumi-proto" }
 
 # The system calls and the namespace client: only on Sumi (the library is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]

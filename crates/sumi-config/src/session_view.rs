@@ -1,0 +1,59 @@
+//! What a session's view keeps of the view it is derived from (decided; ruling K15; phase 7.7
+//! Task 3), with no system calls: the list, and which of it can be kept now.
+//!
+//! One owner for two users (phase 7.6 Task 1; ruling 76-D1): `logind` derives each session's
+//! view with it, and `privd` derives the view of every program it starts as root with it, so a
+//! root program's files and its children's are the system's as a session sees them (invariant
+//! A8). Both services' own views hold every path of [`KEEP`] in the shipped configurations
+//! (the tests `session_keeps_sys_and_bin` and `privd_view_covers_the_session_keep_list`).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// The paths a session's view keeps. `/sys` and `/bin` are the system image, read-only
+/// (phase 7.7): the libraries a session's programs are linked to, and the image's programs.
+pub const KEEP: &[&str] = &[
+    "/boot",
+    "/sys",
+    "/bin",
+    "/svc/accounts",
+    "/svc/privilege",
+    "/svc/devices",
+    "/svc/log",
+    "/tmp",
+    "/home",
+    "/dev/rtc0",
+];
+
+/// The ones looked up first (directory, name, path): they may not be bound yet.
+pub const OPTIONAL: &[(&str, &str, &str)] = &[
+    ("/svc", "privilege", "/svc/privilege"),
+    ("/svc", "devices", "/svc/devices"),
+    ("/svc", "log", "/svc/log"),
+    ("/dev", "rtc0", "/dev/rtc0"),
+];
+
+/// The deposit a view takes, in pages (`nsd` refuses a view larger than 16 pages): the quota
+/// `logind` and `privd` each make in their own job for a view they derive, so the deriver pays.
+pub const VIEW_QUOTA_PAGES: u64 = 16;
+
+/// The paths a session's view can keep now, and the optional ones it cannot: [`KEEP`]
+/// without each of [`OPTIONAL`] whose name `names_in` does not list in its directory. A view
+/// keeps only what is bound when it is made.
+pub fn keeps(names_in: impl Fn(&str) -> Vec<String>) -> (Vec<&'static str>, Vec<&'static str>) {
+    let (svc, dev) = (names_in("/svc"), names_in("/dev"));
+    let missing: Vec<&'static str> = OPTIONAL
+        .iter()
+        .filter(|&&(dir, name, _)| {
+            let names = if dir == "/svc" { &svc } else { &dev };
+            !names.iter().any(|n| n == name)
+        })
+        .map(|&(_, _, path)| path)
+        .collect();
+    let kept = KEEP
+        .iter()
+        .copied()
+        .filter(|p| !missing.contains(p))
+        .collect();
+    (kept, missing)
+}
