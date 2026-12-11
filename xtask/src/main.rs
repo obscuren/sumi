@@ -1555,18 +1555,27 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "stdfs  sys_slice passed",
     },
-    // The 7.7 fix wave (the owner's ruling R1 for whole programs, invariant P11): `ramfsd`
-    // hands out no memory object of a file a session wrote (`GetSlice` and `GetVmo` are
-    // `UNSUPPORTED`), so `Command` starts no program from `/tmp`.
+    // Phase 7.8 Task 5 (invariants F1, F2, J13; Review Focus 3 and 5): `ramfsd` hands out no
+    // file as an object (`GetSlice` and `GetVmo` stay `UNSUPPORTED`), but a frozen snapshot
+    // of one whose execute bit the session has (`GetSnapshot`): exactly the frozen rights,
+    // never written, the file then zeros to the page's end, charged to the asker's quota
+    // while it lives; without the bit `ACCESS_DENIED` and `Command` is `PermissionDenied`; a
+    // file of five bytes and an empty one are refused at the start with nothing kept.
     qemu::Step::Expect {
         tag: "checker",
-        text: "stdfs  tmp_gives_no_object passed",
+        text: "stdfs  tmp_snapshot_rules passed",
     },
     // Phase 7.7 Task 5: `Command` starts a program of the system image from its file
     // itself (its code shared, not copied), by path and through `PATH`.
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  sys_start passed",
+    },
+    // Phase 7.8 Task 5 (Review Focus 4): a copy in `/tmp` with its bit runs from a snapshot,
+    // and five starts give back all they took (the measured cost is printed before).
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  tmp_start passed",
     },
     qemu::Step::Expect {
         tag: "checker",
@@ -2058,13 +2067,18 @@ fn monitored_login_boot(
 /// inside Fude.
 ///
 /// Phase 7.7 Task 6 adds `fude-libs` ([`FUDE_LIBS`]): programs linked against `libc.so`.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 6] = [
+///
+/// Phase 7.8 Task 5 adds `fude-code` ([`FUDE_CODE`]): programs a session copied into `/tmp`
+/// and its home run from snapshots, with their execute bit and not without (ruling 78-B8: the
+/// new boots of 7.8 extend this table, so the fude boots' common checks run over them).
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 7] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
     ("fude-term", FUDE_TERM),
     ("fude-editor", FUDE_EDITOR),
     ("fude-libs", FUDE_LIBS),
+    ("fude-code", FUDE_CODE),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -3502,6 +3516,103 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
         text: "session 1 ended",
     },
 ];
+
+/// The `fude-code` boot's command lines (phase 7.8 Task 5; spec §5.3, §5.4; invariants F1,
+/// F2, B15, J13, M5): the first code on Sumi that its authors did not put in the image. No
+/// compiler yet: programs of the image are copied into `/tmp` and the home with `cp`, and
+/// run from there. Fude starts each through `std`'s `Command`, which asks the file's server
+/// (`ramfsd`) for a snapshot (`GetSnapshot`): a frozen copy of the file as it is, made only
+/// if the session has the file's execute bit, paid for by the session.
+///
+/// - **Without the bit** (`x1`): `chmod -x` on a copy of `chello`; Fude's line names the
+///   refusal (`x1e.out`) and the command ends with 126 (`x1.out`).
+/// - **With it** (`x2`): `chmod +x`, and the copy runs and prints `chello`'s line.
+/// - **In the home** (`x3`): a copy in `~` runs too, not only one in `/tmp`.
+/// - **Overwritten while it runs** (`x4`, pre-flight amendment A3): a copy of `cwait`
+///   started in the background prints its first line (`x4.out: cwait: one`); only then is
+///   its file overwritten in place with `chello` (`cp` writes into the same file and gives
+///   it `chello`'s mode, 0755: no `chmod` is needed after it) and `/tmp/go` made, which
+///   `cwait` waits for; it then prints its own second line (`x4.out: cwait: two`), from the
+///   snapshot it was started from. A new start of the file runs the new program (`x4n.out`).
+/// - **A file with the bit that is no program** (`x5`, Review Focus 3): five bytes of text,
+///   `chmod +x`: the snapshot is made, `Command` reads that it is too short to be a program
+///   and refuses it (`x5e.out`), 126 (`x5.out`); nothing hangs.
+/// - **`sudo` of the copy** (`x6`, spec §8): refused as before, without a box: `privd` runs
+///   as root only programs below `/bin`, `/sys` and `/boot`, and answers `BAD_MESSAGE`;
+///   `sudo` says so and ends with 3.
+///
+/// The kill line is forbidden throughout (the fail-on list's; this boot allows none).
+const FUDE_CODE: &[qemu::Step] = &[
+    // `checker` reports the two files in one pass, in its own order: the line on standard
+    // error is met whenever it comes after the command is typed.
+    qemu::Step::Type("cd /tmp; cp /bin/chello c; chmod -x c; ./c 2> x1e.out; echo $? > x1.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: CODE_NOT_EXECUTABLE,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x1.out: 126",
+    },
+    qemu::Step::Type("chmod +x c; ./c one > x2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x2.out: chello  argc 2 argv[1] one tls 9",
+    },
+    qemu::Step::Type("cp /bin/chello ~/c; chmod +x ~/c; ~/c home > x3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x3.out: chello  argc 2 argv[1] home tls 9",
+    },
+    qemu::Step::Type("cp /bin/cwait w; chmod +x w; ./w > x4.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4.out: cwait: one",
+    },
+    qemu::Step::Type("cp /bin/chello w; touch go; wait\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4.out: cwait: two",
+    },
+    qemu::Step::Type("./w new > x4n.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4n.out: chello  argc 2 argv[1] new tls 9",
+    },
+    qemu::Step::Type("echo hello > n; chmod +x n; ./n 2> x5e.out; echo $? > x5.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: CODE_TOO_SHORT,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x5.out: 126",
+    },
+    qemu::Step::Type("sudo /tmp/c 2> x6e.out; echo $? > x6.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: CODE_NOT_FOR_ROOT,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x6.out: 3",
+    },
+];
+
+/// Fude's line for a file of `/tmp` without its execute bit ([`FUDE_CODE`], `x1e.out`): brush's
+/// words for a start that failed, then `std`'s `Command`'s (`<program>: permission denied`:
+/// `ramfsd` refused the snapshot).
+const CODE_NOT_EXECUTABLE: &str =
+    "x1e.out: error: failed to execute command './c': c: permission denied";
+
+/// Fude's line for a file with the bit that is five bytes of text ([`FUDE_CODE`], `x5e.out`):
+/// `Command` read the snapshot's first bytes and found no ELF header.
+const CODE_TOO_SHORT: &str =
+    "x5e.out: error: failed to execute command './n': n: is too short to be a program";
+
+/// What `sudo` says of a program in `/tmp` ([`FUDE_CODE`], `x6e.out`): `privd` refuses a path
+/// outside `/bin`, `/sys` and `/boot` before any box, as a request it does not take.
+const CODE_NOT_FOR_ROOT: &str = "x6e.out: sudo: /tmp/c: BAD_MESSAGE";
 
 /// The most bytes the dynamic `chello`'s file may have ([`FUDE_LIBS`]): four pages. It has
 /// under 4 KiB, where the same program linked static, with musl and `sumi-posix` inside, has
@@ -5835,6 +5946,64 @@ mod tests {
         )));
     }
 
+    /// Phase 7.8 Task 5: `fude-code`, the seventh fude boot and the last, is a fude boot like
+    /// the others (on the login image, with their login and logout, failing on their lines),
+    /// so every check of the boots' scripts in this file runs over it too. It allows nothing
+    /// of the fail-on list: the kill line fails it anywhere. Its overwrite step waits for
+    /// `cwait`'s first line before the overwrite is typed (pre-flight A3), and the two lines
+    /// are matched in order, after the commands that make them.
+    #[test]
+    fn fude_code_is_a_fude_boot() {
+        assert_eq!(FUDE_BOOTS.len(), 7);
+        let (name, lines) = FUDE_BOOTS[6];
+        assert_eq!(name, "fude-code");
+        let text = |steps: &[qemu::Step]| -> Vec<String> {
+            steps.iter().map(|step| format!("{step:?}")).collect()
+        };
+        assert_eq!(text(lines), text(FUDE_CODE));
+        let count = pipeline_count();
+        let script = fude_boot_script(lines, &count);
+        assert!(
+            text(&script).starts_with(&text(FUDE_LOGIN))
+                && text(&script).ends_with(&text(FUDE_LOGOUT))
+        );
+        fude_boot_types_what_it_can(name, &script);
+        fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
+        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+        assert!(fude_fail_on(lines).contains(&("", KILLED)));
+        // The overwrite: `one` is met, then the overwrite and `go` are typed, then `two`.
+        let at = |wanted: &qemu::Step| {
+            lines
+                .iter()
+                .position(|step| format!("{step:?}") == format!("{wanted:?}"))
+                .unwrap_or_else(|| panic!("{wanted:?}"))
+        };
+        let one = at(&qemu::Step::Expect {
+            tag: "checker",
+            text: "x4.out: cwait: one",
+        });
+        let overwrite = at(&qemu::Step::Type("cp /bin/chello w; touch go; wait\n"));
+        let two = at(&qemu::Step::Expect {
+            tag: "checker",
+            text: "x4.out: cwait: two",
+        });
+        assert!(one < overwrite && overwrite < two);
+        assert_eq!(overwrite, one + 1);
+        assert!(matches!(lines[one - 1], qemu::Step::Type(t) if t.ends_with("&\n")));
+        // Every result it waits for is `checker`'s, and every refusal's line is pinned whole.
+        for step in lines {
+            if let qemu::Step::Expect { tag, .. } | qemu::Step::SeenAfter { tag, .. } = step {
+                assert_eq!(*tag, "checker");
+            }
+        }
+        for line in [CODE_NOT_EXECUTABLE, CODE_TOO_SHORT, CODE_NOT_FOR_ROOT] {
+            assert!(
+                line.len() <= 128,
+                "{line}: checker cuts a line at 128 bytes"
+            );
+        }
+    }
+
     /// Phase 7.7 Task 6: `fude-libs`, the sixth fude boot, is a fude boot like the others (on
     /// the login image, with their login and logout, failing on their lines, allowing none),
     /// so every check of the boots' scripts in this file runs over it too. It runs the same
@@ -5842,14 +6011,14 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 6);
+        assert_eq!(FUDE_BOOTS.len(), 7);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
             steps.iter().map(|step| format!("{step:?}")).collect()
         };
         assert_eq!(text(lines), text(FUDE_LIBS));
-        // The other five keep their order (the boots' places and times are told by name).
+        // The others keep their order (the boots' places and times are told by name).
         let names: Vec<&str> = FUDE_BOOTS.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
@@ -5859,7 +6028,8 @@ mod tests {
                 "fude-start",
                 "fude-term",
                 "fude-editor",
-                "fude-libs"
+                "fude-libs",
+                "fude-code"
             ]
         );
         let count = pipeline_count();

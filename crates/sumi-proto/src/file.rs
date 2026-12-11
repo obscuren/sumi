@@ -2,7 +2,9 @@
 //! `ramfsd`'s, the system image's under `/sys`). Replies carry their request's ordinal. The
 //! write side ([`Write`], [`SetSize`], [`Sync`]; plan 7d Task 3) is answered on a connection
 //! opened with `dir::WRITE`; a read-only server answers `UNSUPPORTED`. [`GetSlice`] (phase 7.7)
-//! is answered only by a server whose files are ranges of one memory object (`sysfsd`).
+//! is answered only by a server whose files are ranges of one memory object (`sysfsd`);
+//! [`GetSnapshot`] (phase 7.8) only by a server that holds the code authority and checks the
+//! file's execute bit (`ramfsd`).
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, MODE_BITS, Status, kind};
@@ -21,6 +23,8 @@ pub const SET_SIZE: u32 = 0x14;
 pub const SYNC: u32 = 0x15;
 /// [`GetSlice`] and its reply [`GetSliceReply`].
 pub const GET_SLICE: u32 = 0x16;
+/// [`GetSnapshot`] and its reply [`GetSnapshotReply`].
+pub const GET_SNAPSHOT: u32 = 0x17;
 
 /// The most bytes one [`Read`] returns.
 pub const READ_MAX: usize = 32 << 10;
@@ -314,3 +318,48 @@ impl<'a> Body<'a> for GetSliceReply {
 }
 
 codec!(GetSliceReply);
+
+empty_message!(
+    /// Asks for a **snapshot** of the file (phase 7.8): a new memory object holding a copy of
+    /// the file as it is at that moment, frozen (`vmo_freeze`), so that it can be run or
+    /// mapped executable and is never written again. Carries one handle: a **quota** the
+    /// object is created against, as [`GetVmo`]: the asker pays, for as long as the snapshot
+    /// lives. Answered by [`GetSnapshotReply`] by a server that holds the code authority
+    /// (`ramfsd`), on a connection that may read, only if the connection's identity has
+    /// execute permission on the file (`ACCESS_DENIED` otherwise; no uid is special); every
+    /// other server answers `UNSUPPORTED`. Each ask makes a new object: nothing is cached.
+    GetSnapshot = GET_SNAPSHOT
+);
+
+impl GetSnapshot {
+    /// The handles it carries: the quota.
+    pub const HANDLES: usize = 1;
+}
+
+/// The reply to [`GetSnapshot`]: the file's size in bytes. Carries one handle, the frozen
+/// copy (whole pages; the bytes after the file's end are zeros), with `READ | MAP | EXECUTE |
+/// DUPLICATE | TRANSFER` and never `WRITE`, charged to the asker's quota; or **no handle**
+/// for an empty file (`size` 0: there is no object of no pages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetSnapshotReply {
+    pub size: u64,
+}
+
+impl GetSnapshotReply {
+    /// The most handles it carries: the snapshot (none for an empty file).
+    pub const HANDLES: usize = 1;
+}
+
+impl<'a> Body<'a> for GetSnapshotReply {
+    const ORDINAL: u32 = GET_SNAPSHOT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.size)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(GetSnapshotReply { size: r.u64()? })
+    }
+}
+
+codec!(GetSnapshotReply);

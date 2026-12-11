@@ -17,8 +17,8 @@ use crate::dir::{
 };
 use crate::echo::Echo;
 use crate::file::{
-    GetSlice, GetSliceReply, GetVmo, GetVmoReply, Read, ReadReply, SetSize, Stat, StatReply, Sync,
-    Write, WriteReply,
+    GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, GetVmo, GetVmoReply, Read, ReadReply,
+    SetSize, Stat, StatReply, Sync, Write, WriteReply,
 };
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
@@ -942,6 +942,44 @@ fn get_slice_reply_round_trips() {
         crate::file::GET_SLICE
     );
     assert_eq!(n, HEADER_LEN + 8);
+}
+
+/// Phase 7.8 Task 5: `GetSnapshot` asks for a frozen copy of a file, with a quota as
+/// `GetVmo` (the asker pays); its reply is the file's size and, unless the file is empty, one
+/// handle. It is neither of the other two requests, and no reply is another's.
+#[test]
+fn get_snapshot_round_trips() {
+    check_message!(436, GetSnapshot, GetSnapshot);
+    check_message!(437, GetSnapshotReply, GetSnapshotReply { size: 0 });
+    check_message!(438, GetSnapshotReply, GetSnapshotReply { size: 20 });
+    check_message!(439, GetSnapshotReply, GetSnapshotReply { size: u64::MAX });
+    assert_eq!(crate::file::GET_SNAPSHOT, 0x17);
+    assert_eq!((GetSnapshot::HANDLES, GetSnapshotReply::HANDLES), (1, 1));
+    let mut buf = [0u8; 64];
+    let n = GetSnapshot.encode(&mut buf).expect("encodes");
+    assert_eq!(
+        Header::decode(&buf[..n]).expect("a header").ordinal,
+        crate::file::GET_SNAPSHOT
+    );
+    assert_eq!(GetVmo::decode(&buf[..n]), Err(BAD_MESSAGE));
+    assert_eq!(GetSlice::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetVmo.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSnapshot::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetSlice.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSnapshot::decode(&buf[..n]), Err(BAD_MESSAGE));
+    // The replies, each way.
+    let n = GetSnapshotReply { size: 20 }
+        .encode(&mut buf)
+        .expect("encodes");
+    assert_eq!(n, HEADER_LEN + 8);
+    assert_eq!(GetVmoReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    assert_eq!(GetSliceReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetVmoReply { size: 20 }.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSnapshotReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetSliceReply { size: 20 }
+        .encode(&mut buf)
+        .expect("encodes");
+    assert_eq!(GetSnapshotReply::decode(&buf[..n]), Err(BAD_MESSAGE));
 }
 
 /// The write side (plan 7d Task 3): the open flags, the file protocol's `Write`, `SetSize` and

@@ -340,22 +340,35 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   duplicate, can go the other way (`std-rules`' `pipe_directions`). `AsRawHandle` gives a
   pipe end's or a `ChildStd*`'s handle.
 - **Processes** (`process.rs`). `Command::spawn` resolves the program (a name with `/` as a
-  path, else each `PATH` entry of the child's environment in order), fetches its file, and
+  path, else each `PATH` entry of the child's environment in order; since phase 7.8 Task 5 a
+  relative one, name or entry, from the child's working directory when `current_dir` sets
+  one, as on Unix, where the lookup comes after the child's `chdir`: Fude's `cd /tmp; ./c`
+  keeps `/tmp` on the command only; before, it was looked up from this process's own
+  directory), fetches its file, and
   spawns it into `CommandExt::job`'s job or the process's own `job`
   (`Unsupported` without one). **The file** (phase 7.7 Task 5; `ns::get_slice`): it is asked
   for as it is with `GetSlice`, which a server that shares its files answers (`sysfsd`: a
   slice of the system image, with `EXECUTE` and `MAP`, so the kernel maps the program's
   code and read-only data into the child in place, shared with every other program started
-  from that file, invariant M6); any other server answers `UNSUPPORTED`, and the file is
-  fetched as a copy with `GetVmo` as before, paid for from a quota (`/boot`; `ramfsd`
-  refuses that too, as before: no program starts from `/tmp` or a home). Since phase 7.8
+  from that file, invariant M6); any other server answers `UNSUPPORTED`, and then (phase
+  7.8 Task 5, `ns::get_snapshot`) a **snapshot** is asked for with `GetSnapshot`, paid for
+  from a quota of the file's size in pages made from this process's own job: `ramfsd`
+  answers it for a file of `/tmp` or a home whose execute bit this process has, with a
+  frozen copy of the file (`EXECUTE` and `MAP`, never `WRITE`) that the kernel shares into
+  the child as it shares the image's pages, so the snapshot stays charged to this process's
+  job while the child runs; this process closes its handle once the child is started.
+  `ACCESS_DENIED` there (no execute bit) ends the start with `PermissionDenied`,
+  `<program>: permission denied`, and nothing else is tried. A server that makes no
+  snapshots answers `UNSUPPORTED` again, and the file is fetched as a copy with `GetVmo` as
+  before, paid for from a quota (`/boot`; `ramfsd` refuses `GetVmo`). Since phase 7.8
   Task 4 `spawn` runs only code (a handle with `EXECUTE`), and `/boot`'s copies are frozen,
   so they carry it; the copy goes to `spawn` as a duplicate without `MAP` (`run_copied`),
   so the kernel copies the program into the child's job as before rather than share the
-  copy's pages, which stay charged to this process's quota (a copy that cannot be narrowed
-  so goes as it is, and the kernel refuses it: `PermissionDenied`). An
-  empty file, which has no object, is refused as the kernel refuses a file without a
-  header (`<program>: is too short to be a program`). **Its run-time linker** (invariant
+  copy's pages, which stay charged to this process's quota (a copy without those rights,
+  one never frozen, goes as it is, and the kernel refuses it: `PermissionDenied`; since
+  Task 5 any other failure to narrow it, a full handle table, is an error, never the copy
+  with `MAP`). An empty file, which has no object, is refused as the kernel refuses a file
+  without a header (`<program>: is too short to be a program`). **Its run-time linker** (invariant
   B15): a file with a `PT_INTERP` header (`sumi_elf::interp_range`) is started with
   `sumi_abi::INTERP_PATH`, `/sys/lib/ld-musl-x86_64.so.1`, the one linker Sumi has, opened
   through this process's own view and asked for with `GetSlice` alone (no copy: it must be

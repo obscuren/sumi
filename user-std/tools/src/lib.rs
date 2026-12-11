@@ -1,7 +1,7 @@
 //! Sumi's tools (consoles spec §14.1): the file and text tools of plan 7e Task 5 (`ls`, `cat`,
 //! `head`, `tail`, `wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `tee`, `mkdir`, `rm`, `cp`, `mv`,
-//! `touch`) and the system tools of Task 6 (`env`, `sleep`, `id`, `whoami`, `uptime`, `clear`,
-//! `reset`, `bootlog`, and 7d's `devctl`, `passwd`, `sudo`), one binary each (`src/bin/`), each a
+//! `touch`; phase 7.8's `chmod`) and the system tools of Task 6 (`env`, `sleep`, `id`, `whoami`,
+//! `uptime`, `clear`, `reset`, `bootlog`, and 7d's `devctl`, `passwd`, `sudo`), one binary each (`src/bin/`), each a
 //! `std` program that builds for the Mac too, where the host tests run them against temporary
 //! folders (`devctl`, `passwd` and `sudo` need Sumi's services: on the Mac they only parse their
 //! command lines).

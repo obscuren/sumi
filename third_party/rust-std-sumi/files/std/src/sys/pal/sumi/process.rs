@@ -7,11 +7,18 @@
 //!    the child will see it), in order. Its file is asked for as it is (`GetSlice`: a file
 //!    of the system image, whose code and read-only data the kernel then maps into the child
 //!    in place, shared with every other program started from it); a server that does not
-//!    share its files answers `Unsupported`, and the file is fetched as a copy with `GetVmo`
+//!    share its files answers `Unsupported`, and a **snapshot** is asked for (`GetSnapshot`,
+//!    phase 7.8: `ramfsd`, for a file of `/tmp` or a home whose execute bit this process has;
+//!    a frozen copy of the file as it is now, paid for from a quota of its size made from this
+//!    process's own job; its code and read-only data are mapped into the child in place, as
+//!    the image's, so the snapshot stays charged here while the child runs, and this process
+//!    closes its handle once the child is started). `PermissionDenied` there ends the start:
+//!    `<program>: permission denied`, and nothing else is tried. A server that makes no
+//!    snapshots answers `Unsupported` again, and the file is fetched as a copy with `GetVmo`
 //!    (`/boot`: paid for from a quota of its size, frozen by `/boot`'s server, since `spawn`
 //!    runs only code; handed to `spawn` without `MAP`, phase 7.8 Task 4), every byte of which
-//!    the kernel copies again. `ramfsd` refuses both, as before: no program starts from
-//!    `/tmp` or a home.
+//!    the kernel copies again. An empty file has no object: refused as the kernel refuses a
+//!    file too short to be a program.
 //!    **Its run-time linker** (phase 7.7; invariant B15). A file that names one (a
 //!    `PT_INTERP` header: a C program linked against the shared C library) is started with
 //!    it: `sumi_abi::INTERP_PATH`, the one linker Sumi has, opened through this process's own
@@ -378,6 +385,11 @@ impl Command {
         for (_, h) in given {
             let _ = h.into_raw();
         }
+        // The program's object (and the linker's) are no longer needed here: the child's
+        // mappings hold what it shares. A snapshot kept would stay charged to this process's
+        // job start after start (phase 7.8, Review Focus 4).
+        drop(elf);
+        drop(interp);
         let [stdin, stdout, stderr] = ours;
         Ok((
             Process {
@@ -395,9 +407,24 @@ impl Command {
     }
 
     /// The program's resolved path and a connection to it (a file): a path if the name holds a
-    /// `/`, else the first entry of `path_var` (`PATH`) holding a file of that name.
+    /// `/`, else the first entry of `path_var` (`PATH`) holding a file of that name. A relative
+    /// path (the name, or an entry of `PATH`) is taken from the child's working directory when
+    /// the command sets one (phase 7.8 Task 5), as on Unix, where the program is looked up after
+    /// the child's `chdir`: a shell that runs `./prog` after `cd` keeps its directory in its
+    /// commands, not in its process.
     fn find_program(&self, path_var: Option<&[u8]>) -> io::Result<(String, OwnedHandle)> {
         let program = self.program.as_bytes();
+        let resolve = |path: &[u8]| -> io::Result<String> {
+            match &self.cwd {
+                Some(dir) if path.first() != Some(&b'/') => {
+                    let mut joined = ns::resolve(dir.as_bytes())?.into_bytes();
+                    joined.push(b'/');
+                    joined.extend_from_slice(path);
+                    ns::resolve(&joined)
+                }
+                _ => ns::resolve(path),
+            }
+        };
         let found = |path: String| -> io::Result<(String, OwnedHandle)> {
             let (conn, node) = ns::open_resolved(&path)?;
             if node != kind::FILE {
@@ -409,7 +436,7 @@ impl Command {
             Ok((path, conn))
         };
         if program.contains(&b'/') {
-            return found(ns::resolve(program)?);
+            return found(resolve(program)?);
         }
         // One step per entry of `PATH`.
         for dir in path_var.unwrap_or_default().split(|&b| b == b':') {
@@ -419,7 +446,7 @@ impl Command {
             let mut candidate = dir.to_vec();
             candidate.push(b'/');
             candidate.extend_from_slice(program);
-            let Ok(path) = ns::resolve(&candidate) else {
+            let Ok(path) = resolve(&candidate) else {
                 continue;
             };
             match found(path) {
@@ -505,32 +532,50 @@ fn refused(name: &str, why: sumi_elf::ElfError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {why}"))
 }
 
-/// The memory object to start the program behind `conn` from, and the file's size: the
-/// file itself where its server shares its files (`GetSlice`: the system image, whose pages
-/// the kernel maps into the child in place of a copy), else a copy of it (`GetVmo`, which
-/// alone needs a quota; [`run_copied`]). An empty file has no object: it is refused as the
-/// kernel refuses a file with no ELF header (`<name>: is too short to be a program`).
+/// The memory object to start the program behind `conn` from, and the file's size, asked
+/// for in this order (invariant B15): the file itself where its server shares its files
+/// (`GetSlice`: the system image, whose pages the kernel maps into the child in place of a
+/// copy); on `Unsupported`, a snapshot (`GetSnapshot`, phase 7.8: `ramfsd`; frozen, shared
+/// as the image's pages are, and paid for by this process's job while the child runs); on
+/// `Unsupported` again, a copy (`GetVmo`: `/boot`; [`run_copied`]). A snapshot refused
+/// (`PermissionDenied`: the file's execute bit) ends the start, `<name>: permission denied`,
+/// with no fall-back. An empty file has no object: it is refused as the kernel refuses a file
+/// with no ELF header (`<name>: is too short to be a program`).
 fn program_object(conn: Handle, name: &str) -> io::Result<(OwnedHandle, u64)> {
-    match ns::get_slice(conn) {
-        Ok((Some(elf), len)) => Ok((elf, len)),
-        Ok((None, _)) => Err(refused(name, sumi_elf::ElfError::TooShort)),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-            ns::get_vmo(conn).map(|(vmo, len)| (run_copied(vmo), len))
-        }
-        Err(e) => Err(e),
+    let unsupported = |e: &io::Error| e.kind() == io::ErrorKind::Unsupported;
+    let got = match ns::get_slice(conn) {
+        Err(e) if unsupported(&e) => match ns::get_snapshot(conn) {
+            Err(e) if unsupported(&e) => {
+                return ns::get_vmo(conn).and_then(|(vmo, len)| Ok((run_copied(vmo)?, len)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{name}: permission denied"),
+                ));
+            }
+            got => got,
+        },
+        got => got,
+    };
+    match got? {
+        (Some(elf), len) => Ok((elf, len)),
+        (None, _) => Err(refused(name, sumi_elf::ElfError::TooShort)),
     }
 }
 
 /// A `GetVmo` copy as `spawn` gets it (phase 7.8 Task 4): `/boot`'s copies are frozen (code,
 /// which `spawn` asks for), and go without `MAP`, so that the kernel copies the program into
 /// the child's job as before rather than map the copy's pages, which stay charged to this
-/// process's quota. A copy that cannot be narrowed so (not frozen: no `EXECUTE`) goes as it
-/// is, for the kernel to refuse.
-fn run_copied(vmo: OwnedHandle) -> OwnedHandle {
+/// process's quota. A copy that lacks those rights (not frozen: no `EXECUTE`) goes as it is,
+/// for the kernel to refuse and say why; any other failure to narrow it (a full handle
+/// table) is an error, never the copy with `MAP` (Task 4 review).
+fn run_copied(vmo: OwnedHandle) -> io::Result<OwnedHandle> {
     match sumi_sys::handle_duplicate(vmo.sys(), VMO_FROZEN_RIGHTS & !rights::MAP) {
         // `vmo` is closed as it drops.
-        Ok(narrowed) => OwnedHandle::from_raw(narrowed.0),
-        Err(_) => vmo,
+        Ok(narrowed) => Ok(OwnedHandle::from_raw(narrowed.0)),
+        Err(Error::AccessDenied) => Ok(vmo),
+        Err(e) => Err(error(e)),
     }
 }
 

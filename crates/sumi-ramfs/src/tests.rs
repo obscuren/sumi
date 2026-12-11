@@ -1096,3 +1096,77 @@ fn stat_names_the_file() {
     assert_ne!(id(&fs, new), gone);
     assert!(all.iter().all(|x| *x == b || id(&fs, *x) != id(&fs, new)));
 }
+
+/// Phase 7.8 Task 5 (invariant F1, ruling 78-D4): a snapshot, the one way a file of `ramfsd`
+/// becomes code, needs execute permission by `check`'s one rule: the owner's bits for the
+/// owner (even when others' allow more), else the group's for a member, else the others'.
+/// The answer is the file's size; a directory is no file to run.
+#[test]
+fn snapshot_needs_the_execute_bit() {
+    let World { mut fs, tmp, .. } = world(SMALL);
+    let f = put(&mut fs, tmp, "prog", &test(), b"twenty bytes of code").unwrap();
+    let member = Who::new(1002, 1002, &[1000]);
+    let mode = |fs: &mut Fs, mode: u16| fs.set_mode(tmp, "prog", mode, &test(), NOW).unwrap();
+    // A new file has no execute bit at all.
+    assert_eq!(fs.snapshot_allowed(f, &test()), Err(DENIED));
+    // The owner.
+    for (bits, allowed) in [(0o644, false), (0o744, true), (0o077, false), (0o100, true)] {
+        mode(&mut fs, bits);
+        let want = if allowed { Ok(20) } else { Err(DENIED) };
+        assert_eq!(fs.snapshot_allowed(f, &test()), want, "owner, {bits:o}");
+    }
+    // A member of the file's group.
+    for (bits, allowed) in [(0o610, true), (0o601, false), (0o710, true)] {
+        mode(&mut fs, bits);
+        let want = if allowed { Ok(20) } else { Err(DENIED) };
+        assert_eq!(fs.snapshot_allowed(f, &member), want, "group, {bits:o}");
+    }
+    // Anyone else.
+    for (bits, allowed) in [(0o601, true), (0o610, false), (0o770, false)] {
+        mode(&mut fs, bits);
+        let want = if allowed { Ok(20) } else { Err(DENIED) };
+        assert_eq!(fs.snapshot_allowed(f, &guest()), want, "others, {bits:o}");
+    }
+    // An empty file with the bit: allowed, of size 0 (the server sends no object).
+    let e = put(&mut fs, tmp, "empty", &test(), b"").unwrap();
+    fs.set_mode(tmp, "empty", 0o755, &test(), NOW).unwrap();
+    assert_eq!(fs.snapshot_allowed(e, &test()), Ok(0));
+    // A directory, whatever its bits (`x` is search there).
+    let d = fs.mkdir(tmp, "d", 0o777, &test(), NOW).unwrap();
+    assert_eq!(fs.snapshot_allowed(d, &test()), Err(INVALID));
+    assert_eq!(fs.snapshot_allowed(tmp, &test()), Err(INVALID));
+    // A node that is gone.
+    fs.unlink(tmp, "prog", &test(), NOW).unwrap();
+    assert_eq!(fs.snapshot_allowed(f, &test()), Err(NOT_FOUND));
+}
+
+/// Phase 7.8 Task 5 (N10): root is not special for the execute bit either. Root that does not
+/// own a `0o700` file is an other, and has none; root owning a `0o644` file has none.
+#[test]
+fn snapshot_has_no_root_exception() {
+    let World { mut fs, tmp, .. } = world(SMALL);
+    let f = put(&mut fs, tmp, "prog", &test(), b"code").unwrap();
+    fs.set_mode(tmp, "prog", 0o700, &test(), NOW).unwrap();
+    assert_eq!(fs.snapshot_allowed(f, &test()), Ok(4));
+    assert_eq!(fs.snapshot_allowed(f, &root()), Err(DENIED));
+    let r = put(&mut fs, tmp, "root's", &root(), b"code").unwrap();
+    assert_eq!(fs.node(r).unwrap().mode, 0o644);
+    assert_eq!(fs.snapshot_allowed(r, &root()), Err(DENIED));
+    fs.set_mode(tmp, "root's", 0o744, &root(), NOW).unwrap();
+    assert_eq!(fs.snapshot_allowed(r, &root()), Ok(4));
+    assert_eq!(fs.snapshot_allowed(r, &test()), Err(DENIED));
+}
+
+/// Phase 7.8 Task 5: a `GetSnapshot` reads the whole file into a buffer of `ramfsd`'s heap
+/// piece by piece, so it probes the heap first, as a `Read` does; on a directory it is no
+/// request at all.
+#[test]
+fn snapshot_asks_for_heap_room() {
+    use sumi_proto::file;
+    assert!(needs_heap_room(kind::FILE, file::GET_SNAPSHOT));
+    assert!(!needs_heap_room(kind::DIR, file::GET_SNAPSHOT));
+    assert!(!needs_heap_room(kind::FILE, file::GET_VMO));
+    assert!(!needs_heap_room(kind::FILE, file::GET_SLICE));
+    assert_eq!(want::EXECUTE, want::SEARCH);
+    assert_eq!(want::EXECUTE, 1);
+}
