@@ -1585,6 +1585,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "stdfs  tmp_start passed",
     },
+    // Phase 7.8 Task 10 (spec §6's measurements): one compile with `tcc`, in a job of its
+    // own; what it took is printed before (`tcc_cost: N ms, …`), not asserted.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  tcc_cost passed",
+    },
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  all passed",
@@ -2080,7 +2086,11 @@ fn monitored_login_boot(
 /// and its home run from snapshots, with their execute bit and not without, and (Task 6)
 /// libraries load from them the same way (ruling 78-B8: the new boots of 7.8 extend this
 /// table, so the fude boots' common checks run over them).
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 7] = [
+///
+/// Phase 7.8 Task 10 adds `fude-tcc` ([`FUDE_TCC`]): C compiled and run on Sumi, with one
+/// crash; and `fude-tcc-libs` ([`FUDE_TCC_LIBS`]): libraries compiled on Sumi and loaded
+/// (ruling 78-B7: two boots from the start).
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 9] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2088,6 +2098,8 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 7] = [
     ("fude-editor", FUDE_EDITOR),
     ("fude-libs", FUDE_LIBS),
     ("fude-code", FUDE_CODE),
+    ("fude-tcc", FUDE_TCC),
+    ("fude-tcc-libs", FUDE_TCC_LIBS),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -3667,6 +3679,284 @@ const CODE_TOO_SHORT: &str =
 /// What `sudo` says of a program in `/tmp` ([`FUDE_CODE`], `x6e.out`): `privd` refuses a path
 /// outside `/bin`, `/sys` and `/boot` before any box, as a request it does not take.
 const CODE_NOT_FOR_ROOT: &str = "x6e.out: sudo: /tmp/c: BAD_MESSAGE";
+
+/// The `fude-tcc` boot's command lines (phase 7.8 Task 10; spec §6, ruling 78-B7; invariants
+/// B16, T8, M6; Review Focus 1 and 2): C compiled on Sumi, by `tcc` from the image, and run
+/// there. Every program TCC writes is a dynamic program on `libc.so` (`DT_NEEDED libc.so`,
+/// which musl's linker takes for itself), written into `/tmp` with mode `0o777` and the
+/// session's `umask` (022): `0o755`, so it runs with no `chmod`, from a snapshot of its file
+/// (Task 5). The test sources are the image's, `/sys/share/test/tcc/`.
+///
+/// - **The milestone** (`t1`): a program echoed into a file, compiled and run: it ends with 7.
+/// - **Its mode** (`t2`): `rwxr-xr-x`, no `chmod`.
+/// - **`tcc r.c` and `./a.out`** (`t3`, Review Focus 2): no `-o`, a relative path, in `/tmp`.
+/// - **hello** (`t4`): `<stdio.h>`, its arguments and a thread-local variable (musl found
+///   `PT_TLS` through the program's headers); what the session is charged before and after
+///   the compile is written down (`t13`, a measurement).
+/// - **Forty headers** (`t5`) compile, through the name `cc`.
+/// - **A compile that fails** (`t6`, Review Focus 1): TCC's own line with the file and the
+///   line, status 1, no output file.
+/// - **The execute bit** (`t7`, `t8`): `chmod -x` refuses the start (126), `chmod +x` runs it.
+/// - **Overwritten while it runs** (`t9`, pre-flight A3): `wait.c` (`cwait`'s source)
+///   compiled by TCC prints its first line; only then is its file overwritten in place by the
+///   hello program and `/tmp/go` made; it prints its own second line from its snapshot, and
+///   a new start runs the new file.
+/// - **RELRO** (`t10`): a store into a constant table of function pointers, which TCC put in
+///   the RELRO run (it needs a relative relocation), kills the program at a page fault (the
+///   kernel's kill line, allowed only around this step; 137) and `relro: stored` is never
+///   written.
+/// - **`elfcheck`** (`t11`) passes the program TCC wrote, by the build's own rules.
+/// - **`-run`** (`t12`) is refused with TCC's message (patch 1), status 1.
+const FUDE_TCC: &[qemu::Step] = &[
+    // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
+    // instead, but around `t10`'s crash. This first `Forbid` step stands before the login.
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type(
+        "echo 'int main(void){return 7;}' > /tmp/r.c; tcc -o /tmp/r /tmp/r.c; /tmp/r; echo $? > /tmp/t1.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t1.out: 7",
+    },
+    qemu::Step::Type("ls -l /tmp/r > /tmp/t2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t2.out: -rwxr-xr-x ",
+    },
+    qemu::Step::Type("cd /tmp; tcc r.c; ./a.out; echo $? > t3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t3.out: 7",
+    },
+    qemu::Step::Type("echo before $FUDE_SESSION_KIB > t13.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "t13.out: before ",
+        min: 1,
+        warn: None,
+    },
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type("tcc -o h /sys/share/test/tcc/hello.c; ./h one > t4.out; echo $? > t4s.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "t4.out: hello from tcc: argc 2 argv[1] one tls 9",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t4s.out: 0",
+    },
+    qemu::Step::Type("echo after $FUDE_SESSION_KIB >> t13.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "t13.out: after ",
+        min: 1,
+        warn: None,
+    },
+    qemu::Step::Type("cc -c -o f.o /sys/share/test/tcc/forty.c; echo $? > t5.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t5.out: 0",
+    },
+    qemu::Step::Type(
+        "tcc -o b /sys/share/test/tcc/bad.c 2> t6e.out; echo $? > t6.out; ls b; echo $? > t6l.out\n",
+    ),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: TCC_BAD_LINE,
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "t6.out: 1",
+    },
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "t6l.out: ",
+        min: 1,
+        warn: None,
+    },
+    qemu::Step::Type("chmod -x h; ./h 2> t7e.out; echo $? > t7.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: TCC_NOT_EXECUTABLE,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t7.out: 126",
+    },
+    qemu::Step::Type("chmod +x h; ./h two > t8.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t8.out: hello from tcc: argc 2 argv[1] two tls 9",
+    },
+    qemu::Step::Type("tcc -o w /sys/share/test/tcc/wait.c; ./w > t9.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t9.out: cwait: one",
+    },
+    qemu::Step::Type("cp h w; touch go; wait\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t9.out: cwait: two",
+    },
+    qemu::Step::Type("./w three > t9n.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t9n.out: hello from tcc: argc 2 argv[1] three tls 9",
+    },
+    // A store that went through would print this and end with 0: forbidden from before the
+    // line is typed to the boot's end.
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "t10.out: relro: stored",
+    },
+    qemu::Step::Allow {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("tcc -o k /sys/share/test/tcc/relro.c; ./k > t10.out; echo $? > t10s.out\n"),
+    qemu::Step::Expect {
+        tag: "user",
+        text: TCC_RELRO_KILLED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t10s.out: 137",
+    },
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("elfcheck dynamic /tmp/h > t11.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t11.out: elfcheck: /tmp/h: ok",
+    },
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type("tcc -run /tmp/r.c 2> t12e.out; echo $? > t12.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: TCC_RUN_REFUSED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t12.out: 1",
+    },
+];
+
+/// TCC's line for `bad.c` ([`FUDE_TCC`], `t6e.out`): the file as it was named, its third
+/// line, and what TCC found there.
+const TCC_BAD_LINE: &str =
+    "t6e.out: /sys/share/test/tcc/bad.c:3: error: expression expected before ';'";
+
+/// Fude's line for a program TCC wrote, once its execute bit is taken away ([`FUDE_TCC`],
+/// `t7e.out`): as for a copy (`fude-code`'s `x1e.out`).
+const TCC_NOT_EXECUTABLE: &str =
+    "t7e.out: error: failed to execute command './h': h: permission denied";
+
+/// The kernel's line for the program `relro.c` makes, killed at its store into the table
+/// ([`FUDE_TCC`], `t10`).
+const TCC_RELRO_KILLED: &str = "k: killed by #PF page fault at 0x";
+
+/// TCC's line for `-run` ([`FUDE_TCC`], `t12e.out`): patch 1 built it without (`tcc::RUN_REFUSED`).
+const TCC_RUN_REFUSED: &str = "t12e.out: tcc: error: -run is not available in a cross compiler";
+
+/// The `fude-tcc-libs` boot's command lines (phase 7.8 Task 10; spec §6, ruling 78-B7;
+/// invariants B16, P9–P11, T8): a shared library compiled on Sumi with `tcc -shared` into
+/// `/tmp` (mode `0o755` through the `umask`), and loaded from there, from a snapshot of its
+/// file, by musl's linker for a program that needs it (`DT_NEEDED`) and by `dlopen`.
+///
+/// - **The library** (`l1`): `t.c` with `-shared`.
+/// - **`-L/tmp -lt`** (`l2`, `l3`): the program runs with `LD_LIBRARY_PATH=/tmp`; without it
+///   musl looks only in `/sys/lib` (its path file), does not find the library and ends the
+///   start with 127, with its line.
+/// - **An rpath** (`l4`): linked `-Wl,-rpath,/tmp`, it runs without the variable.
+/// - **`dlopen`** (`l5`): another program loads the library by its path and calls it.
+/// - **The execute bit** (`l6`, `l7`): after `chmod -x` musl cannot map the library to run
+///   (`EACCES`, `sumi-posix`'s answer to `mmap` with `PROT_EXEC` on a file whose server
+///   refused a snapshot): its line and 127 for the rpath program, `dlopen`'s error for the
+///   other; after `chmod +x` it loads again.
+/// - **`elfcheck`** (`l8`) passes the library, by the build's own rules.
+///
+/// No step crashes: the boot allows nothing of the fail-on list.
+const FUDE_TCC_LIBS: &[qemu::Step] = &[
+    qemu::Step::Type("cd /tmp; tcc -shared -o libt.so /sys/share/test/tcc/t.c; echo $? > l1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l1.out: 0",
+    },
+    qemu::Step::Type(
+        "tcc -o u /sys/share/test/tcc/uset.c -L/tmp -lt; LD_LIBRARY_PATH=/tmp ./u > l2.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l2.out: uset: t says 42",
+    },
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type("./u 2> l3e.out; echo $? > l3.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: TCC_LIBRARY_NOT_FOUND,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l3.out: 127",
+    },
+    qemu::Step::Type(
+        "tcc -o ur /sys/share/test/tcc/uset.c -L/tmp -lt -Wl,-rpath,/tmp; ./ur > l4.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l4.out: uset: t says 42",
+    },
+    qemu::Step::Type("tcc -o d /sys/share/test/tcc/dl.c; ./d /tmp/libt.so > l5.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l5.out: dl: t says 42",
+    },
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type("chmod -x libt.so; ./ur 2> l6e.out; echo $? > l6.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: TCC_LIBRARY_NOT_EXECUTABLE,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l6.out: 127",
+    },
+    qemu::Step::Type("./d /tmp/libt.so > l6d.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: TCC_DLOPEN_NOT_EXECUTABLE,
+    },
+    qemu::Step::Type("chmod +x libt.so; ./ur > l7.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l7.out: uset: t says 42",
+    },
+    qemu::Step::Type("elfcheck library /tmp/libt.so > l8.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l8.out: elfcheck: /tmp/libt.so: ok",
+    },
+];
+
+/// What musl's linker says of `libt.so` when no folder it looks in holds it ([`FUDE_TCC_LIBS`],
+/// `l3e.out`). (A line for the symbol it then misses follows, and the start ends with 127.)
+const TCC_LIBRARY_NOT_FOUND: &str =
+    "l3e.out: Error loading shared library libt.so: No such file or directory (needed by ./u)";
+
+/// What musl's linker says of `libt.so` without its execute bit, found through the rpath
+/// ([`FUDE_TCC_LIBS`], `l6e.out`): `EACCES` from `sumi-posix`'s `mmap`, as for the copy of
+/// `libgreet.so` in `fude-code`'s `y1e.out`.
+const TCC_LIBRARY_NOT_EXECUTABLE: &str =
+    "l6e.out: Error loading shared library libt.so: Permission denied (needed by ./ur)";
+
+/// What `dlopen` says of `libt.so` without its execute bit ([`FUDE_TCC_LIBS`], `l6d.out`).
+const TCC_DLOPEN_NOT_EXECUTABLE: &str =
+    "l6d.out: dl: cannot load: Error loading shared library /tmp/libt.so: Permission denied";
 
 /// The most bytes the dynamic `chello`'s file may have ([`FUDE_LIBS`]): four pages. It has
 /// under 4 KiB, where the same program linked static, with musl and `sumi-posix` inside, has
@@ -6013,7 +6303,7 @@ mod tests {
         )));
     }
 
-    /// Phase 7.8 Task 5: `fude-code`, the seventh fude boot and the last, is a fude boot like
+    /// Phase 7.8 Task 5: `fude-code`, the seventh fude boot, is a fude boot like
     /// the others (on the login image, with their login and logout, failing on their lines),
     /// so every check of the boots' scripts in this file runs over it too. It allows nothing
     /// of the fail-on list: the kill line fails it anywhere. Its overwrite step waits for
@@ -6021,7 +6311,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 7);
+        assert_eq!(FUDE_BOOTS.len(), 9);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -6076,6 +6366,149 @@ mod tests {
         }
     }
 
+    /// The steps of `lines` as text, to compare scripts by.
+    fn steps_text(steps: &[qemu::Step]) -> Vec<String> {
+        steps.iter().map(|step| format!("{step:?}")).collect()
+    }
+
+    /// Whether `step` forbids the kill line (`Some(false)`), allows it (`Some(true)`), or
+    /// neither.
+    fn kill_step(step: &qemu::Step) -> Option<bool> {
+        match *step {
+            qemu::Step::Forbid {
+                tag: "",
+                text: KILLED,
+            } => Some(false),
+            qemu::Step::Allow {
+                tag: "",
+                text: KILLED,
+            } => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Phase 7.8 Task 10 (ruling 78-B7, 78-B8): `fude-tcc`, the eighth fude boot, is a fude
+    /// boot like the others (on the login image, with their login and logout, failing on
+    /// their lines), so every check of the boots' scripts in this file runs over it too. It
+    /// allows the kill line only around `t10`'s one crash, the program `relro.c` makes, and
+    /// forbids `relro: stored` from before that line is typed. Its overwrite step waits for
+    /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
+    #[test]
+    fn fude_tcc_is_a_fude_boot() {
+        assert_eq!(FUDE_BOOTS.len(), 9);
+        let (name, lines) = FUDE_BOOTS[7];
+        assert_eq!(name, "fude-tcc");
+        assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
+        let count = pipeline_count();
+        let script = fude_boot_script(lines, &count);
+        // Its first step, which forbids the kill line, stands before the login.
+        assert!(
+            steps_text(&script[1..]).starts_with(&steps_text(FUDE_LOGIN))
+                && steps_text(&script).ends_with(&steps_text(FUDE_LOGOUT))
+        );
+        assert_eq!(kill_step(&script[0]), Some(false));
+        fude_boot_types_what_it_can(name, &script);
+        fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
+        let all = fail_on(FUDE_BOOT_FAIL_ON);
+        let kept: Vec<_> = all.iter().copied().filter(|&(_, t)| t != KILLED).collect();
+        assert_eq!(fude_fail_on(lines), kept);
+        // The window: forbidden first (before the login), allowed once, forbidden again; one
+        // line typed inside it, the crash's, and its kill line and code waited for there.
+        let kill = kill_step;
+        assert_eq!(kill(&lines[0]), Some(false));
+        let windows: Vec<bool> = lines.iter().filter_map(kill).collect();
+        assert_eq!(windows, [false, true, false]);
+        let open = lines.iter().position(|s| kill(s) == Some(true)).unwrap();
+        let shut = lines.iter().rposition(|s| kill(s) == Some(false)).unwrap();
+        assert_eq!(
+            steps_text(&lines[open + 1..shut]),
+            steps_text(&[
+                qemu::Step::Type(
+                    "tcc -o k /sys/share/test/tcc/relro.c; ./k > t10.out; echo $? > t10s.out\n",
+                ),
+                qemu::Step::Expect {
+                    tag: "user",
+                    text: TCC_RELRO_KILLED,
+                },
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text: "t10s.out: 137",
+                },
+            ])
+        );
+        let stored = lines
+            .iter()
+            .position(|step| {
+                matches!(
+                    *step,
+                    qemu::Step::Forbid {
+                        tag: "checker",
+                        text: "t10.out: relro: stored"
+                    }
+                )
+            })
+            .expect("relro: stored is forbidden");
+        assert!(stored < open);
+        // The overwrite: `one` is met, then the overwrite and `go` are typed, then `two`.
+        let at = |wanted: &qemu::Step| {
+            lines
+                .iter()
+                .position(|step| format!("{step:?}") == format!("{wanted:?}"))
+                .unwrap_or_else(|| panic!("{wanted:?}"))
+        };
+        let one = at(&qemu::Step::Expect {
+            tag: "checker",
+            text: "t9.out: cwait: one",
+        });
+        let overwrite = at(&qemu::Step::Type("cp h w; touch go; wait\n"));
+        let two = at(&qemu::Step::Expect {
+            tag: "checker",
+            text: "t9.out: cwait: two",
+        });
+        assert_eq!(overwrite, one + 1);
+        assert!(overwrite < two);
+        assert!(matches!(lines[one - 1], qemu::Step::Type(t) if t.ends_with("&\n")));
+        // The texts it pins are whole lines `checker` can show (it cuts at 128 bytes), and the
+        // refusal of `-run` is TCC's text that xtask's own check looks for.
+        for line in [TCC_BAD_LINE, TCC_NOT_EXECUTABLE, TCC_RUN_REFUSED] {
+            assert!(line.len() <= 128, "{line}");
+        }
+        assert!(TCC_RUN_REFUSED.ends_with(tcc::RUN_REFUSED));
+        assert!(TCC_BAD_LINE.contains("bad.c:3: error:"));
+    }
+
+    /// Phase 7.8 Task 10 (ruling 78-B7, 78-B8): `fude-tcc-libs`, the ninth fude boot and the
+    /// last, is a fude boot like the others, allowing nothing of the fail-on list (it has no
+    /// crash). Every result it waits for is `checker`'s.
+    #[test]
+    fn fude_tcc_libs_is_a_fude_boot() {
+        assert_eq!(FUDE_BOOTS.len(), 9);
+        let (name, lines) = FUDE_BOOTS[8];
+        assert_eq!(name, "fude-tcc-libs");
+        assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
+        let count = pipeline_count();
+        let script = fude_boot_script(lines, &count);
+        assert!(
+            steps_text(&script).starts_with(&steps_text(FUDE_LOGIN))
+                && steps_text(&script).ends_with(&steps_text(FUDE_LOGOUT))
+        );
+        fude_boot_types_what_it_can(name, &script);
+        fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
+        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+        for step in lines {
+            if let qemu::Step::Expect { tag, .. } | qemu::Step::SeenAfter { tag, .. } = step {
+                assert_eq!(*tag, "checker");
+            }
+        }
+        for line in [
+            TCC_LIBRARY_NOT_FOUND,
+            TCC_LIBRARY_NOT_EXECUTABLE,
+            TCC_DLOPEN_NOT_EXECUTABLE,
+        ] {
+            assert!(line.len() <= 128, "{line}");
+        }
+    }
+
     /// Phase 7.7 Task 6: `fude-libs`, the sixth fude boot, is a fude boot like the others (on
     /// the login image, with their login and logout, failing on their lines, allowing none),
     /// so every check of the boots' scripts in this file runs over it too. It runs the same
@@ -6083,7 +6516,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 7);
+        assert_eq!(FUDE_BOOTS.len(), 9);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -6101,7 +6534,9 @@ mod tests {
                 "fude-term",
                 "fude-editor",
                 "fude-libs",
-                "fude-code"
+                "fude-code",
+                "fude-tcc",
+                "fude-tcc-libs"
             ]
         );
         let count = pipeline_count();
@@ -6435,7 +6870,7 @@ mod tests {
                 .collect();
             if name == "fude-start" {
                 assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
-            } else if name == "fude-term" || name == "fude-libs" {
+            } else if ["fude-term", "fude-libs", "fude-tcc"].contains(&name) {
                 assert_eq!(allowed, [("", KILLED)]);
             } else {
                 assert!(allowed.is_empty(), "{name}: {allowed:?}");

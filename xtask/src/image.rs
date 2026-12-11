@@ -31,14 +31,28 @@ const INITRD: &str = "boot/sumi.initrd";
 /// The system image's path in the ESP (and so `boot():/boot/sumi.sysimg` for Limine).
 const SYSIMG: &str = "boot/sumi.sysimg";
 
-/// The C library as a system image holds it (phase 7.7 Task 6).
+/// The C library as a system image holds it (phase 7.7 Task 6), and the compiler that goes
+/// with it (phase 7.8 Task 10, ruling 78-D16: wherever the library is).
 struct CLibrary {
     /// `libc.so`: musl and `sumi-posix`, and the run-time linker of every dynamic program.
     so: PathBuf,
-    /// Its other files, `(image path, built file)`: the start files and, with
-    /// [`HEADERS_IN_IMAGE`], the headers ([`library_files`]).
+    /// Its other files, `(image path, built file)`: the start files and the headers
+    /// ([`library_files`]), then TCC's own files ([`compiler_files`]).
     files: Vec<(String, PathBuf)>,
+    /// TCC for Sumi ([`crate::tcc::Built::tcc`]): `bin/tcc`, and `bin/cc` as its second name.
+    tcc: PathBuf,
 }
+
+/// TCC's path in the image (`/bin/tcc`).
+const TCC: &str = "bin/tcc";
+/// Its second name there (ruling 78-D11): `cc` is `tcc`, one file stored once.
+const CC: &str = "bin/cc";
+/// The compiler's paths in `bin/`: what `ls /bin` lists of it in an image that holds the C
+/// library ([`crate::user::bin_names`]).
+pub(crate) const COMPILER: [&str; 2] = [CC, TCC];
+/// TCC's own folder in the image (`{B}`, `/sys/lib/tcc`): `libtcc1.a` and TCC's headers in
+/// `include/`.
+const TCC_DIR: &str = "lib/tcc";
 
 /// `libc.so`'s path in the image.
 const LIBC_SO: &str = "lib/libc.so";
@@ -51,8 +65,9 @@ const LINKER: &str = "lib/ld-musl-x86_64.so.1";
 const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n");
 
 /// Whether the system image of the build `which` (with the kernel's tests or not) holds the
-/// C library: every image with a session to run C programs in (the shipped one, the login
-/// boots' and Doom's), and not the kernel's test build or the two boots without a shell.
+/// C library, and with it (phase 7.8 Task 10, ruling 78-D16) its headers and the compiler:
+/// every image with a session to run C programs in (the shipped one, the login boots' and
+/// Doom's), and not the kernel's test build or the two boots without a shell.
 /// (The kernel's test build takes the shipped image's programs, the dynamic `chello` among
 /// them since ruling 77-final-I1, without the library: it starts nothing from its image.)
 pub(crate) fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
@@ -70,49 +85,73 @@ fn library_files(crt: &Path, includes: &[PathBuf]) -> Result<Vec<(String, PathBu
         .collect();
     let mut headers = Vec::new();
     for include in includes {
-        let mut folders = vec![include.clone()];
-        while let Some(dir) = folders.pop() {
-            for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-                if path.is_dir() {
-                    folders.push(path);
-                } else if let Ok(below) = path.strip_prefix(include) {
-                    headers.push((format!("include/{}", below.to_string_lossy()), path.clone()));
-                }
-            }
-        }
+        headers.extend(folder_files(include, "include")?);
     }
     headers.sort();
     files.extend(headers);
     Ok(files)
 }
 
-/// Whether the image holds the C library's headers, as `include/` (musl's installed ones and
-/// `sumi-posix`'s own; 218 files, 276 pages). Not in phase 7.7 (rulings 77-headers and
-/// 77-T6-headers): the image costs its size twice, and with them the login boot's machine
-/// had 512 KiB of room left when `guest`'s quarter of `ramfsd` was full, where the boot
-/// wants 2048; without them, and with `libc.so` stripped, 3328 KiB. Nothing on Sumi reads them until a compiler
-/// runs there (phase 7.8, which turns this on; the follow-ups say what it costs). The
-/// headers are installed in `target/musl/include` either way: C programs are compiled on
-/// the build machine against those.
-const HEADERS_IN_IMAGE: bool = false;
+/// Every file of the folder `folder`, at any depth, as `(<under>/<its path in the folder>,
+/// file)`, sorted.
+fn folder_files(folder: &Path, under: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(dir) = folders.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(below) = path.strip_prefix(folder) {
+                files.push((format!("{under}/{}", below.to_string_lossy()), path.clone()));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// TCC's own files in the image, as `(image path, file)` (phase 7.8 Task 10; spec §5.7): its
+/// run-time library `lib/tcc/libtcc1.a` and its headers (`tccdefs.h` among them, read at
+/// every compile: `CONFIG_TCC_PREDEFS` is off) under `lib/tcc/include/`. Not `libc.a`, the
+/// static start file or the empty archives: Task 11's (ruling 78-B1).
+fn compiler_files(built: &crate::tcc::Built) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files = vec![(format!("{TCC_DIR}/libtcc1.a"), built.libtcc1.clone())];
+    files.extend(folder_files(&built.include, &format!("{TCC_DIR}/include"))?);
+    Ok(files)
+}
+
+/// The C library and the compiler as an image holds them, from musl's `sysroot` and TCC's
+/// build `tcc`: `libc.so`, the start files, the headers, musl's and `sumi-posix`'s own
+/// (`include/`: 218 files, 276 pages; in every image that holds the library since phase 7.8
+/// Task 10, where 7.7 left them out), and TCC with its files.
+fn c_library_from(
+    root: &Path,
+    sysroot: &crate::musl::Sysroot,
+    tcc: &crate::tcc::Built,
+) -> Result<CLibrary, String> {
+    let includes = [sysroot.include.clone(), root.join(crate::c::POSIX_INCLUDE)];
+    let mut files = library_files(&sysroot.crt, &includes)?;
+    files.extend(compiler_files(tcc)?);
+    Ok(CLibrary {
+        so: sysroot.libc_so.clone(),
+        files,
+        tcc: tcc.tcc.clone(),
+    })
+}
 
 /// The C library for an image: musl's sysroot, built if it is not ([`crate::musl::build`]),
 /// and checked ([`crate::musl::check`], invariant T5: about a second), so that no command
 /// that makes an image (`build` and `run` among them) puts an unchecked `libc.so` or start
-/// file into it (the 7.7 fix wave; Task 6's review, m8).
+/// file into it (the 7.7 fix wave; Task 6's review, m8); and TCC, built from it
+/// ([`crate::tcc::build`]) and checked the same way ([`crate::tcc::check`], invariant T8: a
+/// few seconds), so that no image holds a compiler whose output was not checked.
 fn c_library(root: &Path) -> Result<CLibrary, String> {
     let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
     println!("xtask: musl: {}", crate::musl::check(&sysroot)?);
-    let includes = if HEADERS_IN_IMAGE {
-        vec![sysroot.include.clone(), root.join(crate::c::POSIX_INCLUDE)]
-    } else {
-        Vec::new()
-    };
-    Ok(CLibrary {
-        files: library_files(&sysroot.crt, &includes)?,
-        so: sysroot.libc_so,
-    })
+    let tcc = crate::tcc::build(root, &sysroot)?;
+    println!("xtask: tcc: {}", crate::tcc::check(root, &tcc)?);
+    c_library_from(root, &sysroot, &tcc)
 }
 
 /// The system image of a build (phase 7.7; the format is `sumi-sysimg`'s): the read-only
@@ -128,15 +167,21 @@ fn c_library(root: &Path) -> Result<CLibrary, String> {
 /// With `library` (phase 7.7 Task 6) the image also holds the C library: `lib/libc.so` and
 /// its second name `lib/ld-musl-x86_64.so.1` (one file, stored once; both executable, as
 /// the kernel is handed the file under that name as a program's run-time linker), the
-/// linker's path file ([`LINKER_PATH_FILE`]), the start files in `lib/` and, once
-/// [`HEADERS_IN_IMAGE`] is on, the headers in `include/`.
+/// linker's path file ([`LINKER_PATH_FILE`]), the start files in `lib/` and the headers in
+/// `include/`; and (phase 7.8 Task 10) the compiler: `bin/tcc`, checked with the programs of
+/// `bin/`, `bin/cc` as its second name (one file, stored once), and TCC's own files in
+/// `lib/tcc/`.
 fn sysimage(
     programs: &[(&str, PathBuf)],
     made: &[(String, Vec<u8>)],
     library: Option<&CLibrary>,
 ) -> Result<Vec<u8>, String> {
     use sumi_sysimg::{Data, Source};
-    let checked = crate::pie::check_image(programs)?;
+    let mut in_bin = programs.to_vec();
+    if let Some(library) = library {
+        in_bin.push((TCC, library.tcc.clone()));
+    }
+    let checked = crate::pie::check_image(&in_bin)?;
     let [pie, interpreters, _, first_load] = crate::pie::IMAGE_CHECKS;
     println!(
         "xtask: image checks: {pie}, {interpreters}, {first_load} passed over {} files of bin/ ({} dynamic)",
@@ -208,6 +253,17 @@ fn sysimage(
                 data: Data::Bytes(read(src)?),
             });
         }
+        let tcc = files.len();
+        files.push(Source {
+            path: TCC.into(),
+            mode: 0o755,
+            data: Data::Bytes(read(&library.tcc)?),
+        });
+        files.push(Source {
+            path: CC.into(),
+            mode: 0o755,
+            data: Data::SameAs(tcc),
+        });
     }
     sumi_sysimg::write(&files).map_err(|e| format!("system image: {e:?}"))
 }
@@ -491,12 +547,14 @@ fn compile_with(
     let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
     fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     let made = made_files(root, accounts)?;
+    let mut made_sys = made_sys_files();
+    made_sys.extend(crate::user::test_sources(root, which)?);
     Ok(Image {
         kernel,
         initrd: ramdisk(root, &programs, which, &made)?,
         sysimg: sysimage(
             &sys_programs,
-            &made_sys_files(),
+            &made_sys,
             holds_c_library(which, ktest)
                 .then(|| c_library(root))
                 .transpose()?
@@ -800,12 +858,15 @@ mod tests {
         ] {
             fs::write(dir.join(name), text).unwrap();
         }
+        // The compiler goes with the library (phase 7.8 Task 10): a program, checked as one.
+        fs::write(dir.join("tcc"), crate::pie::testing::static_pie()).unwrap();
         let library = CLibrary {
             so: dir.join("libc.so"),
             files: vec![
                 ("lib/Scrt1.o".into(), dir.join("Scrt1.o")),
                 ("include/stdio.h".into(), dir.join("stdio.h")),
             ],
+            tcc: dir.join("tcc"),
         };
         let bytes = sysimage(&[], &[], Some(&library)).unwrap();
         let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
@@ -815,6 +876,8 @@ mod tests {
             paths,
             [
                 "bin",
+                "bin/cc",
+                "bin/tcc",
                 "etc",
                 "etc/image",
                 "etc/ld-musl-x86_64.path",
@@ -916,6 +979,148 @@ mod tests {
             (Ramdisk::Login, true, false),
         ] {
             assert_eq!(holds_c_library(which, ktest), holds, "{which:?} {ktest}");
+        }
+    }
+
+    /// A built TCC as [`crate::tcc::build`] leaves it, in the scratch folder `dir`: the
+    /// program (a static-pie, which the image checks take), `libtcc1.a`, and TCC's real
+    /// headers (`third_party/tcc/include`).
+    fn fake_tcc(dir: &Path) -> crate::tcc::Built {
+        fs::write(dir.join("tcc"), crate::pie::testing::static_pie()).unwrap();
+        fs::write(dir.join("libtcc1.a"), b"!<arch>\n").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        crate::tcc::Built {
+            tcc: dir.join("tcc"),
+            libtcc1: dir.join("libtcc1.a"),
+            include: root.join(crate::tcc::SOURCE).join("include"),
+            host: dir.join("host-tcc"),
+            host_root: dir.join("root"),
+        }
+    }
+
+    /// A musl sysroot as [`crate::musl::build`] leaves it, in the scratch folder `dir`: the
+    /// four start files, `libc.so`, `libc.a` (which the image does not take yet: Task 11) and
+    /// two headers, one in a folder.
+    fn fake_sysroot(dir: &Path) -> crate::musl::Sysroot {
+        for path in [
+            "lib/libc.so",
+            "lib/libc.a",
+            "lib/Scrt1.o",
+            "lib/crt1.o",
+            "lib/crti.o",
+            "lib/crtn.o",
+            "include/stdio.h",
+            "include/sys/types.h",
+        ] {
+            fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            fs::write(dir.join(path), path).unwrap();
+        }
+        crate::musl::Sysroot {
+            dir: dir.to_path_buf(),
+            include: dir.join("include"),
+            libc: dir.join("lib/libc.a"),
+            libc_so: dir.join("lib/libc.so"),
+            crt: dir.join("lib"),
+        }
+    }
+
+    /// The bytes of the system image that holds what [`c_library_from`] makes of a fake
+    /// sysroot and a fake TCC build.
+    fn image_with_compiler(name: &str) -> Vec<u8> {
+        let dir = scratch(name);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let sysroot = fake_sysroot(&dir.join("musl"));
+        fs::create_dir_all(dir.join("tcc")).unwrap();
+        let tcc = fake_tcc(&dir.join("tcc"));
+        let library = c_library_from(&root, &sysroot, &tcc).unwrap();
+        sysimage(&[], &[], Some(&library)).unwrap()
+    }
+
+    /// Phase 7.8 Task 10 (spec §5.7; rulings 78-D11, 78-D16, 78-B1): wherever the image holds
+    /// the C library, the shipped image and the login image among them, it holds the
+    /// compiler: `bin/tcc` and `bin/cc`, one stored file, both executable; `libtcc1.a` and
+    /// TCC's ten headers under `lib/tcc/`. Not `libc.a` yet (Task 11).
+    #[test]
+    fn the_image_holds_the_compiler() {
+        for which in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
+            assert!(holds_c_library(which, false), "{which:?}");
+        }
+        let bytes = image_with_compiler("compiler");
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
+        let (tcc, cc) = (
+            image.find("bin/tcc").unwrap(),
+            image.find("bin/cc").unwrap(),
+        );
+        assert_eq!(
+            (tcc.offset, tcc.len),
+            (cc.offset, cc.len),
+            "one file, stored once"
+        );
+        assert_eq!(tcc.file_id(), cc.file_id());
+        assert_eq!((tcc.mode, cc.mode), (0o755, 0o755));
+        let data = |path: &str| {
+            let e = image
+                .find(path)
+                .unwrap_or_else(|| panic!("{path}: {paths:?}"));
+            assert_eq!(e.mode, 0o644, "{path}");
+            &bytes[e.offset as usize..][..e.len as usize]
+        };
+        assert_eq!(data("lib/tcc/libtcc1.a"), b"!<arch>\n");
+        let tcc_headers: Vec<&str> = paths
+            .iter()
+            .filter_map(|p| p.strip_prefix("lib/tcc/include/"))
+            .collect();
+        assert_eq!(
+            tcc_headers,
+            [
+                "float.h",
+                "stdalign.h",
+                "stdarg.h",
+                "stdatomic.h",
+                "stdbool.h",
+                "stddef.h",
+                "stdnoreturn.h",
+                "tccdefs.h",
+                "tgmath.h",
+                "varargs.h",
+            ]
+        );
+        assert!(data("lib/tcc/include/tccdefs.h").starts_with(b"/*"));
+        // The static set is Task 11's (ruling 78-B1).
+        for path in ["lib/libc.a", "lib/crt1-static.o", "lib/libm.a"] {
+            assert!(!paths.contains(&path), "{path}: {paths:?}");
+        }
+        // `ls /bin` lists both names where the library is, and neither elsewhere.
+        for (which, holds) in [
+            (Ramdisk::Normal, true),
+            (Ramdisk::Login, true),
+            (Ramdisk::Services, false),
+            (Ramdisk::Consoles, false),
+        ] {
+            let names = crate::user::bin_names(which);
+            for name in ["cc", "tcc"] {
+                assert_eq!(names.contains(&name), holds, "{which:?} {name}");
+            }
+        }
+    }
+
+    /// Phase 7.8 Task 10: the headers are in every image that holds the C library (7.7's
+    /// `HEADERS_IN_IMAGE` is gone): musl's, at any depth, and `sumi-posix`'s own
+    /// (`sumi/interrupt.h`), under `include/`.
+    #[test]
+    fn the_headers_are_always_in() {
+        let bytes = image_with_compiler("headers");
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        for path in [
+            "include/stdio.h",
+            "include/sys/types.h",
+            "include/sumi/interrupt.h",
+        ] {
+            let e = image.find(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(e.mode, 0o644, "{path}");
         }
     }
 
