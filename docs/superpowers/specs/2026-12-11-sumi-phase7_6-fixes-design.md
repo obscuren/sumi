@@ -33,8 +33,8 @@ such place: decision 8 calls the login boot "the suite's critical path", and it 
   `privd` starts. One step down they do not: a program `privd` started fetches the programs it
   starts, and reads its other files, through the view the asker handed over. Since phase 7.8
   Task 5 a person can write a program, so an asker can hand `sudo` a view of their own making
-  and choose the code that runs as root one step down (`sudo env X`, any command typed into
-  `sudo fude`). The owner accepted that gap until 7.6. It is first.
+  and choose the code that runs as root one step down (`sudo fude -c X`, any command typed into
+  `sudo fude`; not `sudo env X`, see 5.1 (a)). The owner accepted that gap until 7.6. It is first.
 - **Accounts cannot change.** `accountd` already answers `ADD_USER`, `REMOVE_USER` and
   `SET_GROUPS` (read), but nobody can reach them: `privd` grants only `SET_PASSWORD`. Kura
   (phase 10) will make the system persistent; with accounts that can be added and removed now,
@@ -210,8 +210,10 @@ The patch is smaller, general, and checked by the layout test TCC already has. S
 5. **A fresh environment.** [ruling C, 76-C5; 76-C8, I1] `privd` builds the program's
    environment itself, as Linux's `sudo` does with `env_reset`; it takes nothing else from the
    asker's:
-   - kept from the asker: `TERM`, `LANG` and every `LC_*`; and `TZ`, only if it holds no `/` (a
-     `TZ` naming a file would reach the root program's unmarked children, whose musl reads it)
+   - kept from the asker: `TERM`, `LANG` and every `LC_*`; and `TZ`, only if it holds no `/` and
+     no `.` (a `TZ` naming a file would reach the root program's unmarked children, whose musl
+     reads it; musl reads `.z` and `:.z` as files of the working directory, the asker's:
+     Task 1's fix round 1, review I1)
      and, once task 3 has landed, only if `sumi_tz::Rule::parse` accepts it; Linux's `sudo`
      checks `TZ` too;
    - set: `PATH=/bin`; `HOME`, `USER`, `LOGNAME` and `SHELL` from root's account (`LOOKUP_UID
@@ -222,7 +224,7 @@ The patch is smaller, general, and checked by the layout test TCC already has. S
      tests that no `LD_*` survives.
 
    Without it, approach A would leave holes (1) and (2) open by another road, since the
-   system's `/tmp` is in the root view: `PATH=/tmp/x:/bin sudo env id` would run `/tmp/x/id` as
+   system's `/tmp` is in the root view: `PATH=/tmp/x:/bin sudo fude -c id` would run `/tmp/x/id` as
    root, and `HOME=/tmp/h sudo fude` would make root's Fude read `/tmp/h/.config/fude/init`,
    shell code the box never named. `startup_parts` keeps reading the asker's arguments and
    directory; its environment goes through the new `root_environment`.
@@ -256,8 +258,10 @@ is unchanged and intended (N10, the owner's no-root-gates rule).
 **What closes.**
 
 - (a) The programs a root program starts are fetched through the system's view and found by
-  `PATH=/bin`. `sudo env X` runs the image's `X`, never a file of a view the asker made or of a
-  folder the asker put in `PATH`.
+  `PATH=/bin`. `sudo fude -c X` runs the image's `X`, never a file of a view the asker made or of
+  a folder the asker put in `PATH`. (Amended after Task 1: this text first named `sudo env X`,
+  but only a shell started as root gets a `job` to start programs in, A5's `gives_job`, so a
+  root `env X` cannot start anything; the road one step down is a root Fude.)
 - (b) Its other files are the system's, and its `HOME` is root's.
 - (c) A Rust program had only (a) and (b) open; nothing is left.
 - The follow-ups' Task 5 m3 (`get_snapshot` sends a quota to any server that answers
@@ -278,8 +282,8 @@ weakens `only` nor gives a way out of it: a narrowed program cannot ask for `sud
 A drops is only handing `sudo` a custom view on purpose.
 
 **The arguments still choose the code, by design.** [ruling C, 76-C8, I2] After A and the fresh
-environment, a program of the session can still call `sudo env /tmp/evil` or `sudo fude -c
-'/tmp/evil'`; and with `remember=5m` on `run-as-root` in the shipped policy, a second call
+environment, a program of the session can still call `sudo fude -c '/tmp/evil'` (`sudo env /tmp/evil`
+starts nothing: 5.1 (a)); and with `remember=5m` on `run-as-root` in the shipped policy, a second call
 within five minutes shows no box at all. That is Linux's model, which the owner chose in
 decision 1: what the arguments name runs. A8 says so as by design, and drops the broader
 promise its "Why" made ("the password would go to code the box never named", whoever the asker
@@ -931,9 +935,9 @@ stays open.
     keep list).
   - The `fude-libs` boot (where `stacktest secure-sudo` already hands `sudo` a made view, read:
     A8): a made view in which `/bin/id` is a program of `/tmp` that prints `fake`. Before,
-    `sudo env id` printed `fake` as uid 0; after, it prints the real `id`'s `uid=0`.
+    `sudo fude -c id` printed `fake` as uid 0; after, it prints the real `id`'s `uid=0`.
   - A made view in which `/tmp/x` is another file: `sudo cat /tmp/x` prints the real one.
-  - The `PATH` route: `PATH=/tmp/x:/bin sudo env id` with an executable `/tmp/x/id` that prints
+  - The `PATH` route: `PATH=/tmp/x:/bin sudo fude -c id` with an executable `/tmp/x/id` that prints
     `fake` runs the image's `id` (`uid=0`). The `HOME` route: `HOME=/tmp/h sudo fude -c 'echo
     $HOME'` with a `/tmp/h/.config/fude/init` that prints `fake` shows root's home and no
     `fake`. [76-C8, I1]
@@ -1011,7 +1015,7 @@ says so.
 - **A8** is rewritten: the three locks now reach one step down because the view is the
   system's. Lock 1 becomes "a fresh environment" (76-C5, I1): `privd` builds it, and the `LD_*`
   strip is a subset. "What it does not cover" shrinks to what is left by design, as on Linux:
-  the asker's arguments choose what runs (`sudo env /tmp/evil`), and the asker's working
+  the asker's arguments choose what runs (`sudo fude -c /tmp/evil`; not `sudo env`, 5.1 (a)), and the asker's working
   directory and a valid `TZ` reach the program (I2). The "Why"'s promise that the password
   never goes to code the box did not name is dropped; the box now shows the command line.
 - **A6** gains the three account actions and `processes.list`; the rule that one account change

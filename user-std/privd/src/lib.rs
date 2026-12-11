@@ -428,20 +428,23 @@ impl RootPrograms {
 pub const BOX_COMMAND_MAX: usize = 24;
 
 /// The command line a `RUN_AS_ROOT` box shows (phase 7.6 Task 1; ruling 76-C8 I2): the
-/// program as asked and its arguments, one space apart, cut to [`BOX_COMMAND_MAX`]
-/// characters with `…` last when cut. `BAD_MESSAGE` if any holds a control character (as an
-/// action's target: the box draws what it is given).
+/// program as asked and its arguments, every run of whitespace in or between them one space
+/// (fix round 1, review I2: padding cannot push the rest out of sight), cut to
+/// [`BOX_COMMAND_MAX`] characters with `…` last when cut. `BAD_MESSAGE` if any holds a
+/// control character (as an action's target: the box draws what it is given).
 pub fn box_command(path: &str, args: &[String]) -> Result<String, Status> {
     let words = std::iter::once(path).chain(args.iter().map(String::as_str));
     let mut line = String::new();
-    for (i, word) in words.enumerate() {
+    for word in words {
         if word.chars().any(char::is_control) {
             return Err(BAD_MESSAGE);
         }
-        if i > 0 {
-            line.push(' ');
+        for part in word.split_whitespace() {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(part);
         }
-        line.push_str(word);
     }
     if line.chars().count() > BOX_COMMAND_MAX {
         line = line.chars().take(BOX_COMMAND_MAX - 1).collect();
@@ -480,14 +483,15 @@ impl Default for RootAccount {
 }
 
 /// The names of the asker's variables a root program keeps (as Linux's `sudo` does with
-/// `env_reset`), besides every `LC_*` and a `TZ` that names no file ([`root_environment`]).
+/// `env_reset`), besides every `LC_*` and a `TZ` that cannot name a file
+/// ([`root_environment`], [`tz_names_no_file`]).
 pub const KEPT_VARIABLES: [&str; 2] = ["TERM", "LANG"];
 
 /// The environment of a program `privd` starts as root (phase 7.6 Task 1; spec §5.1 item 5,
 /// rulings 76-C5 and 76-C8 I1): built afresh, as Linux's `sudo` does with `env_reset`, never
 /// the asker's passed on. Kept from `asker`: `TERM`, `LANG`, every `LC_*`, and `TZ` only if
-/// it holds no `/` (a `TZ` naming a file would reach the root program's unmarked children,
-/// whose musl reads it). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`; `USER` and
+/// it cannot name a file ([`tz_names_no_file`]: a `TZ` naming a file would reach the root
+/// program's unmarked children, whose musl reads it). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`; `USER` and
 /// `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
 /// uid, gid and name, from the stamp). Nothing else: no `PATH`, `HOME`, `FUDE_INIT` or
 /// `XDG_CONFIG_HOME` of the asker's, which would choose code the box never named; the
@@ -500,7 +504,7 @@ pub fn root_environment(
     let kept = |name: &str, value: &str| {
         KEPT_VARIABLES.contains(&name)
             || name.starts_with("LC_")
-            || (name == "TZ" && !value.contains('/'))
+            || (name == "TZ" && tz_names_no_file(value))
     };
     let (uid, gid, user) = asker_ids;
     let mut env: Vec<(String, String)> =
@@ -518,6 +522,18 @@ pub fn root_environment(
         env.push((name.to_string(), value));
     }
     env
+}
+
+/// Whether a `TZ` value cannot make musl read a file the asker chose (phase 7.6 Task 1, fix
+/// round 1, review I1): it holds neither `/` nor `.`. musl's `do_tzset`
+/// (third_party/musl/src/time/__tz.c) maps a value that, after an optional `:`, starts with
+/// `/` or `.` as a file, a relative one in the working directory, which is the asker's; any
+/// other name that is no POSIX rule it looks up only in the system's own zoneinfo folders,
+/// and never one holding a `.`. So without both characters a value is a POSIX rule or such a
+/// name. The price: a POSIX rule with a `/` or a date of the `M3.5.0` form is dropped too,
+/// until `sumi_tz`'s parser can tell (Task 3).
+pub fn tz_names_no_file(value: &str) -> bool {
+    !value.contains(['/', '.'])
 }
 
 /// What the name of a variable the C library's run-time linker acts on starts with

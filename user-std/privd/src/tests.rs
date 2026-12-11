@@ -665,13 +665,32 @@ fn root_environment_is_reset() {
     ]));
     let ids = (1002, 1002, "shelltest");
     assert_eq!(sorted(root_environment(&asker, &root, ids)), want);
-    // A `TZ` that names a file is dropped (musl would read it in an unmarked child).
-    for tz in ["/etc/localtime", ":Europe/x"] {
+    // A `TZ` that names a file is dropped (musl would read it in an unmarked child): one
+    // with a `/`, and (fix round 1, review I1) one with a `.`, which musl's `do_tzset` reads
+    // as a file of the working directory, the asker's, when it starts the value (after an
+    // optional `:`). A plain name without either is looked up only in the system's own
+    // zoneinfo folders, and a POSIX rule is parsed, not opened.
+    for tz in [
+        "/etc/localtime",
+        ":Europe/x",
+        ".z",
+        ":.z",
+        "./z",
+        "..",
+        "z.z",
+    ] {
         let mut asker = asker.clone();
         asker.retain(|(k, _)| k != "TZ");
         asker.push(("TZ".into(), tz.into()));
         let env = root_environment(&asker, &root, ids);
         assert!(!env.iter().any(|(k, _)| k == "TZ"), "{tz}: {env:?}");
+    }
+    for tz in ["CET-1", "UTC", "<+03>-3", ":UTC", "EST5EDT"] {
+        let mut asker = asker.clone();
+        asker.retain(|(k, _)| k != "TZ");
+        asker.push(("TZ".into(), tz.into()));
+        let env = root_environment(&asker, &root, ids);
+        assert!(env.contains(&("TZ".into(), tz.into())), "{tz}: {env:?}");
     }
     // Fude's own roads to an init file of the asker's choosing go with the rest (pre-flight
     // A9), and every `LC_*` stays.
@@ -733,6 +752,20 @@ fn box_shows_the_command_line() {
         );
     }
     assert_eq!(box_command("e\x1bnv", &[]), Err(BAD_MESSAGE));
+    // Fix round 1 (review I2): every run of whitespace is one space, so padding cannot push
+    // the rest of the command out of the box; and a cut line ends with `…`, visibly.
+    let padded = format!("id{}; /tmp/evil", " ".repeat(20));
+    assert_eq!(
+        box_command("fude", &["-c".to_string(), padded]).as_deref(),
+        Ok("fude -c id ; /tmp/evil")
+    );
+    assert_eq!(
+        box_command("fude", &["  -c ".to_string(), "\u{a0}\u{3000}id  ".to_string()]).as_deref(),
+        Ok("fude -c id")
+    );
+    assert_eq!(box_command("ls", &[String::new(), "x".into()]).as_deref(), Ok("ls x"));
+    let cut = box_command("fude", &["-c".to_string(), format!("id;{}", "x".repeat(40))]).unwrap();
+    assert_eq!(cut, format!("fude -c id;{}…", "x".repeat(12)));
 }
 
 /// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I9): each live root program holds a derived view
