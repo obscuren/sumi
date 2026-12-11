@@ -13,7 +13,9 @@
 //!   refusal: `AccessDenied` (the policy, or a wrong password), [`crate::CANCELLED`] (the
 //!   user pressed Esc, or the box went unanswered), `NOT_FOUND`, `UNSUPPORTED` (an action
 //!   `privd` does not know), `BUSY` (a request of the same session is still waiting, or
-//!   `privd` has too many, or, for an account action, another account change is under way).
+//!   `privd` has too many, or, for an account action, another account change is under way),
+//!   `NO_SPACE` (an account action whose box line `dispd` would cut: fewer groups, or a
+//!   shorter name).
 //! - [`RunAsRoot`] `{ path, startup }` (`sudo`, the action `run-as-root`) carries
 //!   [`RunAsRoot::HANDLES`] handles, in order: the caller's job (no `APP`), its namespace, its
 //!   `tty`, and its `fd:0`, `fd:1`, `fd:2`; `startup` is the program's start-up message

@@ -252,6 +252,18 @@ pub enum Decision {
     Remembered(Rule),
     /// Ask the user.
     Ask(Ask),
+    /// An account change the box could not show whole (`<program> wants to <action>` longer
+    /// than [`BOX_LINE_MAX`]): refused before any box (phase 7.6 Task 2b, review I1).
+    TooLong,
+}
+
+/// The most characters of `<program> wants to <action>` the admin box shows: `dispd` cuts a
+/// longer line, ending it in `…` (user-std/dispd/src/adminbox.rs, `TEXT_MAX`).
+pub const BOX_LINE_MAX: usize = 56;
+
+/// The admin box's line naming the action, as `dispd` draws it.
+pub fn box_line(program: &str, action: &str) -> String {
+    format!("{program} wants to {action}")
 }
 
 /// How long after a lookup of the policy's names that did not find them all they are looked
@@ -363,7 +375,7 @@ impl Privilege {
         if session.is_some() && self.remember.covers((who.app, who.uid), action, now_ns) {
             return Decision::Remembered(rule);
         }
-        Decision::Ask(Ask {
+        let ask = Ask {
             rule,
             ticket: session.map_or([0; 16], |s| s.ticket),
             program: session.map_or_else(
@@ -371,7 +383,14 @@ impl Privilege {
                 |s| format!("session {}", s.session),
             ),
             action: wanted.words(),
-        })
+        };
+        // An account change is granted for exactly what the box names (ruling 76-C8 I3, K1):
+        // one whose line `dispd` would cut is refused, never shown in part (review I1).
+        let account = matches!(wanted, Wanted::SetPassword(_)) || wanted.is_account_change();
+        if account && box_line(&ask.program, &ask.action).chars().count() > BOX_LINE_MAX {
+            return Decision::TooLong;
+        }
+        Decision::Ask(ask)
     }
 
     /// `wanted` was granted to `who` under `rule` at `now_ns`: remembered for that user in
@@ -421,6 +440,8 @@ pub enum Outcome {
     /// The requester's connection closed (its program ended, or its job was killed) before
     /// it was decided: the box was taken down and nothing was done (ruling T5-I1).
     Withdrawn,
+    /// An account change the box could not show whole ([`Decision::TooLong`]).
+    TooLong,
     /// Something it needed failed (never a password or what the box was told).
     Failed(String),
 }
@@ -435,6 +456,12 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
         Outcome::RefusedPassword => "refused (password)".to_string(),
         Outcome::Cancelled => "cancelled".to_string(),
         Outcome::Withdrawn => "withdrawn (the requester left)".to_string(),
+        Outcome::TooLong => match wanted {
+            Wanted::SetGroups { .. } => {
+                "refused (too long for the box: change fewer groups at a time)".to_string()
+            }
+            _ => "refused (too long for the box)".to_string(),
+        },
         Outcome::Failed(why) => format!("failed ({why})"),
     };
     format!("{} {} for {user}: {what}", wanted.action(), wanted.target())
@@ -808,11 +835,15 @@ impl AccountGrant {
             (Wanted::SetPassword(user), SET_PASSWORD) => SetPassword::decode(msg)?.name == user,
             (Wanted::AddUser(name), ADD_USER) => {
                 let u = AddUser::decode(msg)?.user;
+                // The full name is the one field the box did not name: it may hold no `:`
+                // and no control character, which would write other fields or other users
+                // into the record (review I2).
                 u.name == name
                     && u.uid == sumi_accounts::PICK
                     && u.gid == sumi_accounts::PICK
                     && u.home == home_of(name)
                     && u.shell == NEW_USER_SHELL
+                    && sumi_accounts::files::valid_full_name(u.full_name)
             }
             (Wanted::RemoveUser { name, .. }, REMOVE_USER) => RemoveUser::decode(msg)?.name == name,
             (Wanted::SetGroups { name, groups }, SET_GROUPS) => {
@@ -894,17 +925,37 @@ enum Holder {
 /// One account change at a time (phase 7.6 spec §5.2, ruling 76-D9; pre-flight A6): `privd`'s
 /// check-then-act steps (no home, add, make the home; look up, no session, remove the home,
 /// remove the user) need no lock in `accountd` or `ramfsd` because no second change runs
-/// between them. The change is held from its `REQUEST` (a second is `BUSY` there, before any
-/// box: no admin types a password for nothing) through its grant, until the grant is spent
-/// or its connection closes.
+/// between them. The change is held from the moment the policy allows its `REQUEST`
+/// ([`AccountChanges::begin_if_allowed`]; a second is `BUSY` there, before any box: no admin
+/// types a password for nothing; a refused one never holds it, review I4) through its grant,
+/// until the grant is spent or its connection closes. A worker that panics takes `privd`
+/// down with it (`panic = "abort"`), and `init` restarts it with no change held.
 #[derive(Debug, Default)]
 pub struct AccountChanges {
     holder: Option<Holder>,
 }
 
 impl AccountChanges {
+    /// `app` wants `wanted`, which [`Privilege::decide`] decided: an account change the policy
+    /// allows (asked or remembered) takes the lock (`Ok(true)`; `BUSY` if a change is under
+    /// way), before the box. Anything else takes nothing (`Ok(false)`): a request the policy
+    /// refused, or the box could not show, never holds the lock, so no one outside the policy
+    /// can keep the admins out (review I4).
+    pub fn begin_if_allowed(
+        &mut self,
+        app: u64,
+        wanted: &Wanted,
+        decision: &Decision,
+    ) -> Result<bool, Status> {
+        let allowed = matches!(decision, Decision::Ask(_) | Decision::Remembered(_));
+        if !wanted.is_account_change() || !allowed {
+            return Ok(false);
+        }
+        self.begin(app).map(|()| true)
+    }
+
     /// `app` asks for an account change: `BUSY` if one is under way.
-    pub fn begin(&mut self, app: u64) -> Result<(), Status> {
+    pub(crate) fn begin(&mut self, app: u64) -> Result<(), Status> {
         if self.holder.is_some() {
             return Err(BUSY);
         }

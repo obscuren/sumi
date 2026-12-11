@@ -3512,6 +3512,28 @@ fn sessions_of_uid_round_trips() {
     );
 }
 
+/// Fix round 1 of phase 7.6 Task 2b (review I3): `END_SESSIONS_OF_UID`, which `privd` sends
+/// after removing a user, round-trips and is a message of its own.
+#[test]
+fn end_sessions_of_uid_round_trips() {
+    use crate::sessions::{END_SESSIONS_OF_UID, EndSessionsOfUid, SESSIONS_OF_UID, SessionsOfUid};
+    assert_eq!(END_SESSIONS_OF_UID, 0xD02);
+    check_message!(908, EndSessionsOfUid, EndSessionsOfUid { uid: 1003 });
+    check_message!(909, EndSessionsOfUid, EndSessionsOfUid { uid: u32::MAX });
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = EndSessionsOfUid { uid: 1003 }.encode(&mut buf).unwrap();
+    assert_eq!(
+        Header::decode(&buf[..n]),
+        Ok(Header::new(END_SESSIONS_OF_UID))
+    );
+    assert_eq!(n, HEADER_LEN + 4);
+    // Not the count's: the two are never taken for each other.
+    assert!(SessionsOfUid::decode(&buf[..n]).is_err());
+    let n = SessionsOfUid { uid: 1003 }.encode(&mut buf).unwrap();
+    assert!(EndSessionsOfUid::decode(&buf[..n]).is_err());
+    assert_ne!(END_SESSIONS_OF_UID, SESSIONS_OF_UID);
+}
+
 /// The homes protocol (phase 7.6 spec §5.2, `/admin/homes`): both messages round-trip with
 /// `again` and `recursive` both ways; a name that is no single component (`/` in it, `.`,
 /// `..`, empty, too long, a control character) is refused both ways.

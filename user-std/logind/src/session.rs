@@ -437,7 +437,7 @@ impl Logind {
         let name = account.name.as_str();
         self.marks(encode(|b| SetUser { ticket, name }.encode(b)));
         // A removal may have passed while this login did (ruling 76-C8 m7): looked up again.
-        self.recheck(id, number, account.uid);
+        let _ = self.recheck(id, number, account.uid);
     }
 
     /// Console `c`'s session `s` ended (its shell ended, its probe failed, or the console

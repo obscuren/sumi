@@ -927,12 +927,24 @@ fn message(
 
 /// An `ADD_USER` of `name` with the fields given.
 fn add_user(name: &str, uid: u32, gid: u32, home: &str, shell: &str) -> Vec<u8> {
+    add_user_called(name, "Bob Dobbs", uid, gid, home, shell)
+}
+
+/// An `ADD_USER` of `name` with the full name `full_name`.
+fn add_user_called(
+    name: &str,
+    full_name: &str,
+    uid: u32,
+    gid: u32,
+    home: &str,
+    shell: &str,
+) -> Vec<u8> {
     use sumi_proto::accounts::{AddUser, User};
     let user = User {
         name,
         uid,
         gid,
-        full_name: "Bob Dobbs",
+        full_name,
         home,
         shell,
     };
@@ -1033,6 +1045,28 @@ fn add_grant_refuses_chosen_fields() {
         (
             "home with a slash",
             add_user("bob", 0, 0, "/home/bob/", "/bin/fude"),
+        ),
+        // Fix round 1, review I2: a full name that would write other fields, or other users,
+        // into the record (`:`, a line break, any control character; one past its bound
+        // cannot be sent: the wire refuses it).
+        (
+            "full name with a line",
+            add_user_called(
+                "bob",
+                "x:/h:/bin/sh\nevil:1:0:y",
+                0,
+                0,
+                "/home/bob",
+                "/bin/fude",
+            ),
+        ),
+        (
+            "full name with a colon",
+            add_user_called("bob", "Bob: admin", 0, 0, "/home/bob", "/bin/fude"),
+        ),
+        (
+            "full name with an escape",
+            add_user_called("bob", "Bob\x1b[2J", 0, 0, "/home/bob", "/bin/fude"),
         ),
     ] {
         assert_eq!(g.request(&msg), Err(denied), "{what}");
@@ -1142,5 +1176,121 @@ fn account_changes_are_one_at_a_time() {
     // A grant for an app that no longer asks takes nothing.
     c.not_granted(9);
     c.granted(9, 600);
+    assert!(!c.busy());
+}
+
+/// Fix round 1, review I1 (ruling: the box must show the whole of an account change, I3):
+/// `dispd` shows `<program> wants to <action>` in at most 56 characters and cuts the rest. An
+/// account request whose line would be cut is refused before any box ([`Decision::TooLong`]),
+/// with the longest program `privd` can name (`session 4294967295`): a list that just fits
+/// is asked, one character more is not.
+#[test]
+fn account_box_line_fits_or_is_refused() {
+    let p = privilege(SHIPPED);
+    let admin = who(1000, &[ADMIN], 7);
+    let longest = session(2, u32::MAX);
+    let groups = |target: &str| Wanted::from_request("accounts.groups", target).unwrap();
+    // `session 4294967295 wants to set the groups of b to admin`: 56.
+    let fits = groups("b admin");
+    match p.decide(&admin, NOW, Some(&longest), &fits, 0) {
+        Decision::Ask(ask) => {
+            let line = box_line(&ask.program, &ask.action);
+            assert_eq!(line.chars().count(), BOX_LINE_MAX, "{line}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // One more: refused, before any box.
+    let over = groups("bb admin");
+    assert_eq!(
+        p.decide(&admin, NOW, Some(&longest), &over, 0),
+        Decision::TooLong
+    );
+    // The review's case: a short session, a list whose end the box would cut.
+    let hidden = groups("bob video,audio,admin");
+    assert_eq!(
+        p.decide(&admin, NOW, Some(&session(2, 4)), &hidden, 0),
+        Decision::TooLong
+    );
+    // The same for the other account actions (a long name), and with no session.
+    for (action, target) in [
+        ("accounts.add", "abcdefghijklmnopqrstuvwxyz012345"),
+        ("accounts.remove", "abcdefghijklmnopqrst -r"),
+        ("accounts.change", "abcdefghijklmnopqrstuvwxyz012345"),
+    ] {
+        let w = Wanted::from_request(action, target).unwrap();
+        assert_eq!(
+            p.decide(&admin, NOW, None, &w, 0),
+            Decision::TooLong,
+            "{action} {target}"
+        );
+    }
+    // A short one is asked, from any session.
+    let short = groups("bob admin,video");
+    assert!(matches!(
+        p.decide(&admin, NOW, Some(&session(2, 4)), &short, 0),
+        Decision::Ask(_)
+    ));
+    // Refused by the policy first: a guest learns nothing about the box.
+    let guest = who(1001, &[], 8);
+    assert_eq!(
+        p.decide(&guest, Some(&[1001]), Some(&longest), &over, 0),
+        Decision::Refused
+    );
+    // The log says what to do.
+    assert_eq!(
+        outcome_line(&over, "test", &Outcome::TooLong),
+        "accounts.groups bb admin for test: refused (too long for the box: change fewer \
+         groups at a time)"
+    );
+    assert_eq!(
+        outcome_line(&Wanted::AddUser("bob".into()), "test", &Outcome::TooLong),
+        "accounts.add bob for test: refused (too long for the box)"
+    );
+}
+
+/// [`BOX_LINE_MAX`] is `dispd`'s: its box is 60 cells wide with 2 cells on each side, and a
+/// longer line is cut (user-std/dispd/src/adminbox.rs).
+#[test]
+fn box_line_max_is_dispds() {
+    let adminbox = include_str!("../../dispd/src/adminbox.rs");
+    assert!(adminbox.contains("pub const COLS: u32 = 60;"));
+    assert!(adminbox.contains("const INDENT: usize = 2;"));
+    assert!(adminbox.contains("const TEXT_MAX: usize = COLS as usize - 2 * INDENT;"));
+    assert!(adminbox.contains("cut(format!(\"{} wants to {}\", view.program, view.action))"));
+    assert_eq!(BOX_LINE_MAX, 60 - 2 * 2);
+    assert_eq!(
+        box_line("session 4", "add user bob"),
+        "session 4 wants to add user bob"
+    );
+}
+
+/// Fix round 1, review I4: the account lock is taken only once the policy allows the request
+/// (and the box can show it), before the box: a refused request never holds it, so no user
+/// outside the policy can keep admins out with `BUSY`.
+#[test]
+fn refused_request_leaves_the_account_lock_free() {
+    let p = privilege(SHIPPED);
+    let mut c = AccountChanges::default();
+    let add = Wanted::AddUser("bob".into());
+    let guest = who(1001, &[], 8);
+    let refused = p.decide(&guest, Some(&[1001]), Some(&session(3, 2)), &add, 0);
+    assert_eq!(refused, Decision::Refused);
+    assert_eq!(c.begin_if_allowed(8, &add, &refused), Ok(false));
+    assert!(!c.busy(), "a refused request holds nothing");
+    let long = Wanted::from_request("accounts.groups", "bob video,audio,admin").unwrap();
+    assert_eq!(c.begin_if_allowed(8, &long, &Decision::TooLong), Ok(false));
+    assert!(!c.busy());
+    // Allowed: taken (a box follows), and a second is `BUSY`.
+    let admin = who(1000, &[ADMIN], 7);
+    let asked = p.decide(&admin, NOW, Some(&session(2, 4)), &add, 0);
+    assert!(matches!(asked, Decision::Ask(_)));
+    assert_eq!(c.begin_if_allowed(7, &add, &asked), Ok(true));
+    assert!(c.busy());
+    assert_eq!(c.begin_if_allowed(9, &add, &asked), Err(sumi_proto::BUSY));
+    // What is no account change takes nothing and is not held up.
+    assert_eq!(c.begin_if_allowed(9, &devctl(), &asked), Ok(false));
+    let password = Wanted::SetPassword("guest".into());
+    assert_eq!(c.begin_if_allowed(9, &password, &asked), Ok(false));
+    c.not_granted(7);
     assert!(!c.busy());
 }

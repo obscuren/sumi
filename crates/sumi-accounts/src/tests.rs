@@ -1050,3 +1050,51 @@ fn pending_hash_needs_the_same_uid() {
     a.set_hash_for("bob", second.uid, phc.clone()).unwrap();
     assert_eq!(a.hash_of("bob"), Some(phc.as_str()));
 }
+
+/// Fix round 1 of Task 2b, review I2: a full name that writes other fields or other users into
+/// the record (the reviewer's `x:/h:/bin/sh\nevil:1:0:y` gave bob another home and shell and
+/// added `evil`, uid 1, group 0) is refused (`Invalid`), and nothing changes: the record must
+/// load back to exactly the users it had plus the new one.
+#[test]
+fn add_refuses_a_full_name_that_writes_the_record() {
+    let mut a = accounts_with("", "");
+    let before = state(&a);
+    for full_name in [
+        "x:/h:/bin/sh\nevil:1:0:y",
+        "x\nevil:1:0:y:/home/e:/bin/fude",
+        "Bob: admin",
+        "Bob\r",
+        "Bob\x1b[2J",
+        "\n# a comment",
+    ] {
+        let mut bob = user("bob", 0, 0);
+        bob.full_name = full_name.to_string();
+        assert_eq!(a.add_user(bob), Err(Refused::Invalid), "{full_name:?}");
+        assert_eq!(state(&a), before, "{full_name:?}");
+    }
+    let mut long = user("bob", 0, 0);
+    long.full_name = "b".repeat(files::FULL_NAME_MAX + 1);
+    assert_eq!(a.add_user(long), Err(Refused::Invalid));
+    // The record still loads back to the same accounts.
+    let r = a.record();
+    let users = files::parse_passwd(&r.passwd).unwrap();
+    assert!(users.iter().all(|u| u.name != "evil"));
+    // A plain full name is added, and the record loads back with it.
+    let bob = a.add_user(user("bob", 0, 0)).unwrap();
+    let back = files::parse_passwd(&a.record().passwd).unwrap();
+    assert_eq!(back.last(), Some(&bob));
+    assert!(files::valid_full_name("Bob Dobbs, room 4"));
+    assert!(!files::valid_full_name("x:y"));
+}
+
+/// Fix round 1 of Task 2b, review I3: once removed, the uid's lookup is a plain `NotFound`
+/// (`accountd` answers `LOOKUP_UID` with `NOT_FOUND`; `logind`'s re-check ends a session on
+/// that alone).
+#[test]
+fn a_removed_uid_is_not_found() {
+    let mut a = accounts_with("", "");
+    let bob = a.add_user(user("bob", 0, 0)).unwrap();
+    assert!(a.user_by_uid(bob.uid).is_some());
+    a.remove_user("bob").unwrap();
+    assert!(a.user_by_uid(bob.uid).is_none());
+}

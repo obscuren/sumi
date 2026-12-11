@@ -27,10 +27,12 @@ use sumi_proto::header::{Header, set_txid};
 use sumi_proto::homes::{MakeHome, RemoveHome};
 use sumi_proto::privilege::{REQUEST, RUN_AS_ROOT, Request, RunAsRoot, RunAsRootReply};
 use sumi_proto::screen::{ANSWER_PASSWORD, Prompt, PromptReply};
-use sumi_proto::sessions::{SessionOf, SessionReply, SessionsCount, SessionsOfUid};
+use sumi_proto::sessions::{
+    EndSessionsOfUid, SessionOf, SessionReply, SessionsCount, SessionsOfUid,
+};
 use sumi_proto::{
-    BAD_MESSAGE, BUSY, CANCELLED, EXISTS, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED,
-    from_error, kind,
+    BAD_MESSAGE, BUSY, CANCELLED, EXISTS, NO_SPACE, NOT_FOUND, OK, Status, UNAVAILABLE,
+    UNSUPPORTED, from_error, kind,
 };
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
@@ -173,9 +175,19 @@ struct Shared {
     watched: Mutex<BTreeMap<u64, (u64, Handle)>>,
     /// The next key of a root program's end.
     next_key: AtomicU64,
+    /// The one account change under way (phase 7.6, ruling 76-D9): taken by a worker once the
+    /// policy allows the change, handed to its grant or freed by the serving loop.
+    changes: Mutex<AccountChanges>,
 }
 
 impl Shared {
+    /// Changes the account lock (the serving loop's side of it).
+    fn account_changes(&self, change: impl FnOnce(&mut AccountChanges)) {
+        if let Ok(mut c) = self.changes.lock() {
+            change(&mut c);
+        }
+    }
+
     fn say(&self, level: u8, args: std::fmt::Arguments<'_>) {
         let _ = log_write(self.log, level, &args.to_string());
     }
@@ -555,6 +567,39 @@ impl Shared {
         }
     }
 
+    /// The user `uid` is removed: `logind` looks each of its sessions up again and ends those
+    /// whose account is gone (`END_SESSIONS_OF_UID`). If it cannot be asked, that is said:
+    /// the removal stands, and a session that raced it may stay until it ends.
+    fn end_sessions_of_uid(&self, uid: u32) {
+        let mut reply = vec![0u8; REPLY_MAX];
+        let asked = encode(|b| EndSessionsOfUid { uid }.encode(b)).and_then(|mut req| {
+            self.call(
+                SESSIONS_PATH,
+                &mut req,
+                &[],
+                &mut reply,
+                deadline_after(CALL_NS),
+            )
+        });
+        match asked {
+            Ok((OK, _, handles)) => close(&handles),
+            Ok((s, _, handles)) => {
+                close(&handles);
+                self.say(
+                    LOG_WARN,
+                    format_args!(
+                        "the sessions of uid {uid} not looked up again: {}",
+                        StatusName(s)
+                    ),
+                );
+            }
+            Err(why) => self.say(
+                LOG_WARN,
+                format_args!("the sessions of uid {uid} not looked up again: {why}"),
+            ),
+        }
+    }
+
     /// Sends `request` (`MAKE_HOME` or `REMOVE_HOME`) to `ramfsd`'s homes node: its status
     /// (`UNAVAILABLE`, said, if it cannot be asked).
     fn homes(&self, mut request: Vec<u8>) -> Status {
@@ -690,7 +735,10 @@ impl Shared {
     /// with a session is `BUSY` (`userdel: bob is logged in`); the home goes first, in one
     /// step (`NOT_EMPTY` without `files` unless it holds only the skeleton; none there: there
     /// is nothing to remove), then the user. If the user cannot be removed, the home is made
-    /// again (empty but for the skeleton) and the error answered.
+    /// again (empty but for the skeleton) and the error answered. Once the user is removed,
+    /// `logind` looks each of the uid's sessions up again and ends them
+    /// (`END_SESSIONS_OF_UID`, review I3): a login that raced the count started none that
+    /// outlives the removal.
     fn remove_user(&self, name: &str, files: bool) -> Status {
         let (uid, gid) = match self.user_named(name) {
             Ok(Some(ids)) => ids,
@@ -730,6 +778,9 @@ impl Shared {
         };
         let removed = encode(|b| RemoveUser { name }.encode(b))
             .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        if removed == OK {
+            self.end_sessions_of_uid(uid);
+        }
         if removed != OK && had_home {
             let again = true;
             let back = encode(|b| {
@@ -1121,6 +1172,17 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
         ),
         Err(_) => Decision::Refused,
     };
+    // One account change at a time (ruling 76-D9, pre-flight A6): one the policy allows takes
+    // the lock here, before the box; a second is `BUSY` (not logged). A refused one never
+    // holds it (review I4). The serving loop frees it, or hands it to the grant ([`finish`]).
+    let lock = shared
+        .changes
+        .lock()
+        .map_err(|_| UNAVAILABLE)
+        .and_then(|mut c| c.begin_if_allowed(who.app, &wanted, &decision));
+    if let Err(status) = lock {
+        return (Reply::status(&header, status), None);
+    }
     let (rule, how): (Rule, How) = match decision {
         Decision::Refused => {
             return ended(
@@ -1130,6 +1192,7 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
                 from_error(Error::AccessDenied),
             );
         }
+        Decision::TooLong => return ended(&mut run, &user, Outcome::TooLong, NO_SPACE),
         Decision::Remembered(rule) => (rule, How::Remembered),
         Decision::Ask(ask) => {
             let password = match shared.prompt(&ask, &user, watch) {
@@ -1254,8 +1317,6 @@ struct Privd {
     access: BTreeMap<u64, Access>,
     /// Requests being decided, one per requester's app (ruling T5-I1).
     pending: Pending<Waker>,
-    /// The one account change under way (phase 7.6, ruling 76-D9).
-    changes: AccountChanges,
     /// Workers running (deciding, or passing a password on).
     busy: usize,
 }
@@ -1447,24 +1508,15 @@ impl Handler for Privd {
                     Ok(w) => w,
                     Err(s) => return bad(s),
                 };
-                // One account change at a time (ruling 76-D9): a second is `BUSY` here,
-                // before any box (pre-flight A6).
-                let change = wanted.is_account_change();
-                if change && let Err(s) = self.changes.begin(who.app) {
-                    return Some(Reply::status(&header, s));
-                }
-                let app = who.app;
-                let refused = self.start(Job {
+                // One account change at a time (ruling 76-D9): the worker takes the lock once
+                // the policy allows it, before the box ([`decide`]; review I4).
+                self.start(Job {
                     conn,
                     header,
                     who,
                     wanted,
                     run: None,
-                });
-                if change && refused.is_some() {
-                    self.changes.not_granted(app);
-                }
-                refused
+                })
             }
             RUN_AS_ROOT => {
                 let Ok(handles) = <[Handle; RunAsRoot::HANDLES]>::try_from(handles) else {
@@ -1529,7 +1581,7 @@ impl Handler for Privd {
         if let Some(Access::Grant(g)) = self.access.remove(&conn)
             && !g.sending()
         {
-            self.changes.grant_ended(conn);
+            self.shared.account_changes(|c| c.grant_ended(conn));
         }
         for waker in self.pending.closed(conn) {
             waker.cancel();
@@ -1553,11 +1605,11 @@ fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
             Some(Access::Grant(grant)) => {
                 grant.answered(status);
                 if grant.spent() {
-                    privd.changes.grant_ended(d.conn);
+                    privd.shared.account_changes(|c| c.grant_ended(d.conn));
                 }
             }
             // Closed while its request was on its way.
-            _ => privd.changes.grant_ended(d.conn),
+            _ => privd.shared.account_changes(|c| c.grant_ended(d.conn)),
         }
     }
     let mut reply = d.reply;
@@ -1580,8 +1632,8 @@ fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
     // The app's account change, if it asked for one: its grant's now, or ended.
     if let Some(app) = d.app {
         match granted {
-            Some(key) => privd.changes.granted(app, key),
-            None => privd.changes.not_granted(app),
+            Some(key) => privd.shared.account_changes(|c| c.granted(app, key)),
+            None => privd.shared.account_changes(|c| c.not_granted(app)),
         }
     }
     server.send_reply(d.conn, reply, privd);
@@ -1654,12 +1706,12 @@ pub fn main() -> ExitCode {
             root_programs: Mutex::new(RootPrograms::default()),
             watched: Mutex::new(BTreeMap::new()),
             next_key: AtomicU64::new(KEY_ROOT_FIRST),
+            changes: Mutex::new(AccountChanges::default()),
         }),
         port,
         done,
         access: BTreeMap::new(),
         pending: Pending::default(),
-        changes: AccountChanges::default(),
         busy: 0,
     };
     // The policy's names, waiting up to `START_NS` for `/svc/accounts`; any not found are

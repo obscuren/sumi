@@ -28,13 +28,19 @@
 //!   for a new session: the login prompt comes back (Review Focus 2).
 //! - **`/admin/sessions`** (node `sessions`, kept only by `privd`'s view): `SESSION_OF` names
 //!   the session an app is ([`sumi_proto::sessions`]); `SESSIONS_OF_UID` counts a user's
-//!   sessions, starting or running (phase 7.6: `privd` removes no user who has one).
+//!   sessions, starting or running (phase 7.6: `privd` removes no user who has one);
+//!   `END_SESSIONS_OF_UID`, which `privd` sends once it has removed a user, looks each of
+//!   that uid's sessions up again (below).
 //! - **A login that raced a removal** (phase 7.6 spec §5.2 step 8, ruling 76-C8 m7):
 //!   `SESSIONS_OF_UID` and `privd`'s `REMOVE_USER` are not one step against a login whose
 //!   `VERIFY` passed before the removal. So once a session's shell has started, `logind` looks
 //!   its uid up again (`LOOKUP_UID` on `/svc/accounts`, without waiting); if `accountd`
 //!   answers that there is no such account any more, the session ends as a hang-up
-//!   (`session N: its account is gone`). No answer (`accountd` gone) ends nothing.
+//!   (`session N: its account is gone`). That lookup can still be answered before the removal
+//!   (review I3), so once `privd` has removed the user it sends `END_SESSIONS_OF_UID`, and
+//!   every session of the uid, started or starting, is looked up again then: after the
+//!   removal, so `NOT_FOUND`. A session counted after that request starts its shell later
+//!   and is looked up after it too. No answer (`accountd` gone) ends nothing.
 //!
 //! Logs: `session 1 is app 24`, `test logged in on 2 (session 1)` and `session 1 ended`
 //! (`LOG_INFO`: `LOG_OK` is the kernel's own); `login incorrect for test on 2` and `too many
@@ -64,10 +70,11 @@ mod program {
     use sumi_proto::dir::{self, OnOpen, Open};
     use sumi_proto::header::{Header, set_txid};
     use sumi_proto::sessions::{
-        SESSION_OF, SESSIONS_OF_UID, SessionOf, SessionReply, SessionsCount, SessionsOfUid,
+        END_SESSIONS_OF_UID, EndSessionsOfUid, SESSION_OF, SESSIONS_OF_UID, SessionOf,
+        SessionReply, SessionsCount, SessionsOfUid,
     };
     use sumi_proto::term::{ATTACH_CONSOLE, AttachConsole, RETICKET, Reticket};
-    use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, kind};
+    use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, kind};
     use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
@@ -362,15 +369,45 @@ mod program {
         /// Looks the account of console `id`'s session `number` (user `uid`) up again, once its
         /// shell has started (ruling 76-C8 m7): [`Logind::looked_up`] ends the session if it is
         /// gone. Nothing is waited for; if it cannot be asked, the session stays.
-        pub fn recheck(&mut self, id: u64, number: u32, uid: u32) {
+        pub fn recheck(&mut self, id: u64, number: u32, uid: u32) -> bool {
             let mut buf = [0u8; 64];
             let sent = LookupUid { uid }
                 .encode(&mut buf)
                 .map_err(|s| format!("{}", StatusName(s)))
                 .and_then(|n| self.accounts.send(self.view, self.port, &mut buf[..n]));
-            if let Ok(txid) = sent {
-                self.rechecks.insert(txid, (id, number));
+            match sent {
+                Ok(txid) => {
+                    self.rechecks.insert(txid, (id, number));
+                    true
+                }
+                Err(_) => false,
             }
+        }
+
+        /// `privd` removed the user `uid` (`END_SESSIONS_OF_UID`; phase 7.6 Task 2b, review
+        /// I3): each of its sessions, started or starting, is looked up again, after the
+        /// removal, so one whose login raced it (counted after `privd`'s `SESSIONS_OF_UID`,
+        /// its own re-check answered before the removal) ends too. `OK` once every lookup is
+        /// sent; `UNAVAILABLE` if one could not be.
+        fn end_sessions_of_uid(&mut self, uid: u32) -> Status {
+            let sessions: Vec<(u64, u32)> = self
+                .consoles
+                .iter()
+                .filter_map(|(&id, c)| c.session.as_ref().map(|s| (id, s)))
+                .filter(|(_, s)| s.uid == uid)
+                .map(|(id, s)| (id, s.number))
+                .collect();
+            let mut all = true;
+            for &(id, number) in &sessions {
+                all &= self.recheck(id, number, uid);
+            }
+            if !sessions.is_empty() {
+                self.say(format_args!(
+                    "uid {uid} removed: {} sessions looked up again",
+                    sessions.len()
+                ));
+            }
+            if all { OK } else { UNAVAILABLE }
         }
 
         /// `/svc/accounts` answered lookups (or is gone: the names are taken as no account's,
@@ -584,6 +621,13 @@ mod program {
                 Some(Access::Login) => Some(self.login_request(&header, msg, handles)),
                 Some(Access::Sessions) => {
                     close(handles);
+                    if header.ordinal == END_SESSIONS_OF_UID {
+                        let status = match EndSessionsOfUid::decode(msg) {
+                            Ok(q) => self.end_sessions_of_uid(q.uid),
+                            Err(s) => s,
+                        };
+                        return Some(Reply::status(&header, status));
+                    }
                     let answer = match header.ordinal {
                         SESSION_OF => SessionOf::decode(msg)
                             .and_then(|q| self.session_of(q))

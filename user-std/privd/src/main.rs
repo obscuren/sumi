@@ -37,9 +37,14 @@
 //!      it looks the user up (a system account is `Invalid`), refuses one with a session
 //!      (`SESSIONS_OF_UID` on `/admin/sessions`: `BUSY`), removes the home (`REMOVE_HOME`:
 //!      `NOT_EMPTY` without `-r` unless it is the skeleton alone), then the user, making the
-//!      home again if that fails. One account change at a time ([`privd::AccountChanges`]):
-//!      a second `REQUEST` for one is `BUSY` before any box, from the first's request until
-//!      its grant is spent or closed;
+//!      home again if that fails, and then has `logind` look each of the uid's sessions up
+//!      again (`END_SESSIONS_OF_UID`), so a login that raced the removal ends. One account
+//!      change at a time ([`privd::AccountChanges`]): once the policy allows one, a second is
+//!      `BUSY` before any box, until the first's grant is spent or closed (a refused request
+//!      holds nothing). An account change whose box line (`session N wants to …`) `dispd`
+//!      would cut is refused before any box (`NO_SPACE`, `… refused (too long for the box)`),
+//!      and an `ADD_USER` whose full name holds `:` or a control character is refused on the
+//!      grant;
 //!    - `run-as-root <program>` (the box shows the command line, cut to
 //!      [`privd::BOX_COMMAND_MAX`] characters): the program started as uid 0, gid 0, groups
 //!      `[0]` in the caller's job with the caller's `tty` and `fd:0`–`fd:2`, the caller's
