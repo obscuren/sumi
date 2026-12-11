@@ -362,7 +362,8 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/chmod", In::All)),
     },
-    // The system tools (plan 7e Task 6), with 7d's `devctl`, `passwd` and `sudo` moved in.
+    // The system tools (plan 7e Task 6), with 7d's `devctl`, `passwd` and `sudo` moved in, and
+    // phase 7.6's account tools `useradd`, `userdel` and `usermod` (Task 2c).
     Program {
         package: "tools",
         bin: "env",
@@ -439,6 +440,27 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Sys, "bin/sudo", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "useradd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/useradd", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "userdel",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/userdel", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "usermod",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/usermod", In::All)),
     },
     Program {
         package: "testprogs",

@@ -19,8 +19,10 @@
 //!   stdin as a script's shell does. Run with `-c` or a script, or with its stdin not the
 //!   terminal, it opens nothing and has no terminal of its own. The
 //!   user's uid comes from `/svc/accounts` (`ME`) as `UID` and `EUID`, which brush's `sumi`
-//!   branch reads (ruling L6). The session's job (`job`) is where the pipelines' jobs are made,
-//!   with half its caps (ruling L28).
+//!   branch reads (ruling L6). Other accounts (`~bob`) and the user's groups are asked of
+//!   `/svc/accounts` too, through brush's accounts seam ([`install_accounts`]; brush patch
+//!   16), so accounts made while the system runs are seen. The session's job (`job`) is where
+//!   the pipelines' jobs are made, with half its caps (ruling L28).
 //! - **The editors' terminals.** Fude's own editor ([`editor`], reedline on a thread of its
 //!   own; phase 7.5b Task 7) edits on `std`'s terminal, which is the shell's own job
 //!   ([`Session::editor`]); brush's `vt` editor, the fallback, on
@@ -52,14 +54,14 @@ use brush_core::openfiles::OpenFile;
 use sumi_abi::{
     JOB_RIGHTS, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES, RANDOM_GET_MAX, STATUS_EXITED, rights,
 };
-use sumi_proto::accounts::{Me, UserReply};
+use sumi_proto::accounts::{GroupsOf, GroupsReply, LookupName, LookupUid, Me, UserReply};
 use sumi_proto::ctl;
 use sumi_proto::header::Header;
 use sumi_proto::term::{
     ConnectJob, CurrentModes, EVENT_INTERRUPT, EVENT_QUIT, EVENT_SUSPEND, GetModes, JobOpened,
     Modes, OpenJob, SetForeground, SetModes,
 };
-use sumi_proto::{OK, Status};
+use sumi_proto::{NOT_FOUND, OK, Status};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, call,
@@ -217,6 +219,7 @@ impl Session {
     /// If the reactor cannot start.
     pub fn start(lines: bool) -> io::Result<Session> {
         let own_job = take_tty_job();
+        install_accounts();
         if let Some(uid) = my_uid() {
             // SAFETY: no other thread runs yet (the reactor and the interpreter start below):
             // nothing reads the environment meanwhile.
@@ -322,6 +325,76 @@ fn my_uid() -> Option<u32> {
         .and_then(|(reply, _)| UserReply::decode(&reply).ok().map(|r| r.user.uid));
     let _ = handle_close(conn);
     uid
+}
+
+/// How long one question of the accounts seam may take: a user's own prompt or a `~name` waits
+/// no longer than this for `accountd`.
+const ACCOUNTS_NS: u64 = 2_000_000_000;
+
+/// Gives brush's `users` the accounts service (brush patch 16, pre-flight A15: brush speaks no
+/// Sumi protocol, so the embedder installs the lookup): a user by name (`LOOKUP_NAME`) or uid
+/// (`LOOKUP_UID`) and the groups of a user (`GROUPS_OF`), each on a connection of its own to
+/// `/svc/accounts`, opened for the question and closed after (brush asks from any thread).
+/// `NOT_FOUND` is [`Answer::Missing`]; any other failure is no answer, and brush reads
+/// `/boot/etc` as it did before. Called from [`Session::start`], before the interpreter runs.
+fn install_accounts() {
+    use brush_core::sys::accounts::{Answer, Query, User, set_accounts};
+    set_accounts(|query| {
+        let reply = match query {
+            Query::UserByName(name) => accounts_call(|b| LookupName { name }.encode(b)),
+            Query::UserByUid(uid) => accounts_call(|b| LookupUid { uid }.encode(b)),
+            Query::GroupsOf(uid) => accounts_call(|b| GroupsOf { uid }.encode(b)),
+        };
+        let reply = match reply {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return Some(Answer::Missing),
+            Err(_) => return None,
+        };
+        match query {
+            Query::GroupsOf(_) => GroupsReply::decode(&reply)
+                .ok()
+                .map(|r| Answer::Groups(r.gids)),
+            _ => UserReply::decode(&reply).ok().map(|r| {
+                Answer::User(User {
+                    name: r.user.name.to_owned(),
+                    uid: r.user.uid,
+                    gid: r.user.gid,
+                    home: r.user.home.to_owned(),
+                    shell: r.user.shell.to_owned(),
+                })
+            }),
+        }
+    });
+}
+
+/// One request on a new connection to `/svc/accounts`: the reply (`Some`), `NOT_FOUND` (`None`),
+/// or why it could not be asked.
+fn accounts_call(
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut request = encoded(encode)?;
+    let view = ns::root().ok_or_else(|| io::Error::other("no namespace"))?;
+    let opened = ns::open(view, "/svc/accounts", 0, deadline_after(ACCOUNTS_NS));
+    let _ = handle_close(view);
+    let (conn, _) = opened.map_err(|s| io::Error::other(StatusName(s).to_string()))?;
+    // The reply is a user's fields or a group list: past `ask`'s 512 bytes.
+    let mut reply = vec![0u8; MSG_MAX_BYTES];
+    let called = call(
+        conn,
+        &mut request,
+        &[],
+        &mut reply,
+        &mut [],
+        deadline_after(ACCOUNTS_NS),
+    );
+    let _ = handle_close(conn);
+    let info = called.map_err(|e| io::Error::other(format!("{e:?}")))?;
+    reply.truncate((info.bytes as usize).min(reply.len()));
+    match status_of(&reply) {
+        OK => Ok(Some(reply)),
+        NOT_FOUND => Ok(None),
+        s => Err(io::Error::other(StatusName(s).to_string())),
+    }
 }
 
 /// A sub-session on the job this shell runs in (`OPEN_SUBSESSION` on the job connection `std`

@@ -29,6 +29,18 @@ mod sumi_etc;
 #[cfg(all(test, not(target_os = "sumi")))]
 #[path = "sys/sumi/signal_names.rs"]
 mod sumi_signal_names;
+// Sumi's accounts seam and its users (Sumi patch 16): `std` and the seam only. `users`
+// reaches the seam and the file parsers as `super::accounts` and `super::etc`.
+#[cfg(all(test, not(target_os = "sumi")))]
+#[path = "sys/sumi/accounts.rs"]
+mod sumi_accounts;
+#[cfg(all(test, not(target_os = "sumi")))]
+#[path = "sys/sumi/users.rs"]
+mod sumi_users;
+#[cfg(all(test, not(target_os = "sumi")))]
+use sumi_accounts as accounts;
+#[cfg(all(test, not(target_os = "sumi")))]
+use sumi_etc as etc;
 // Sumi's terminal echo through the job-control hook (Sumi patch 11): `std` and the hook only.
 #[cfg(all(test, not(target_os = "sumi")))]
 #[path = "sys/sumi/echo.rs"]
@@ -48,6 +60,8 @@ pub(crate) mod tokio_tasks;
 
 pub mod fs;
 
+#[cfg(target_os = "sumi")]
+pub use platform::accounts;
 pub use platform::async_pipe;
 #[cfg(any(unix, windows))]
 pub(crate) use platform::commands;

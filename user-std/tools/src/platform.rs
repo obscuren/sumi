@@ -142,6 +142,28 @@ impl Names {
     pub fn groups_of(&mut self, uid: u32) -> Option<Vec<u32>> {
         self.accounts.groups_of(uid)
     }
+
+    /// The user named `name` (`LOOKUP_NAME`): the account tools look it up before they ask
+    /// `privd` anything.
+    pub fn user_named(&mut self, name: &str) -> Lookup<Me> {
+        self.accounts.user_named(name)
+    }
+
+    /// Whether a group named `name` exists (`GROUP` by name).
+    pub fn group_named(&mut self, name: &str) -> Lookup<()> {
+        self.accounts.group_named(name)
+    }
+}
+
+/// What `/svc/accounts` answered to a look-up by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lookup<T> {
+    /// There is one.
+    Found(T),
+    /// There is none (`NOT_FOUND`).
+    Absent,
+    /// The service did not answer (or the Mac, which has none).
+    NoAnswer,
 }
 
 /// A user, as `/svc/accounts` answers `ME`.
@@ -181,6 +203,14 @@ impl Accounts {
 
     fn groups_of(&mut self, _uid: u32) -> Option<Vec<u32>> {
         None
+    }
+
+    fn user_named(&mut self, _name: &str) -> Lookup<Me> {
+        Lookup::NoAnswer
+    }
+
+    fn group_named(&mut self, _name: &str) -> Lookup<()> {
+        Lookup::NoAnswer
     }
 }
 
@@ -265,7 +295,8 @@ mod sumi {
 
     use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES, SIG_EXITED, STATUS_EXITED, WAIT_FOREVER};
     use sumi_proto::accounts::{
-        GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupUid, Me as AskMe, UserReply,
+        GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupName, LookupUid, Me as AskMe,
+        UserReply,
     };
     use sumi_proto::ctl::Message;
     use sumi_proto::header::{HEADER_LEN, Header};
@@ -278,7 +309,7 @@ mod sumi {
         deadline_after, handle_close, ns, process_kill, process_status, wait_one,
     };
 
-    use super::Me;
+    use super::{Lookup, Me};
 
     const SECOND: u64 = 1_000_000_000;
     /// How long the open and each question may take.
@@ -545,6 +576,52 @@ mod sumi {
         pub fn groups_of(&mut self, uid: u32) -> Option<Vec<u32>> {
             let reply = self.ask(|b| GroupsOf { uid }.encode(b))?;
             Some(GroupsReply::decode(&reply).ok()?.gids)
+        }
+
+        /// Sends the request `encode` writes: the reply, or whether the answer was `NOT_FOUND`
+        /// (`Absent`) or none.
+        fn lookup(
+            &mut self,
+            encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+        ) -> Lookup<Vec<u8>> {
+            let Some(conn) = self.conn() else {
+                return Lookup::NoAnswer;
+            };
+            let mut req = vec![0u8; 256];
+            let Ok(n) = encode(&mut req) else {
+                return Lookup::NoAnswer;
+            };
+            match ask(conn, &mut req[..n]) {
+                Ok(reply) => Lookup::Found(reply),
+                Err(s) if s == NOT_FOUND => Lookup::Absent,
+                Err(_) => Lookup::NoAnswer,
+            }
+        }
+
+        /// The user named `name`.
+        pub fn user_named(&mut self, name: &str) -> Lookup<Me> {
+            match self.lookup(|b| LookupName { name }.encode(b)) {
+                Lookup::Found(reply) => match UserReply::decode(&reply) {
+                    Ok(r) => Lookup::Found(Me {
+                        name: r.user.name.to_owned(),
+                        uid: r.user.uid,
+                        gid: r.user.gid,
+                    }),
+                    Err(_) => Lookup::NoAnswer,
+                },
+                Lookup::Absent => Lookup::Absent,
+                Lookup::NoAnswer => Lookup::NoAnswer,
+            }
+        }
+
+        /// The group named `name`.
+        pub fn group_named(&mut self, name: &str) -> Lookup<()> {
+            let key = GroupKey::Name(name);
+            match self.lookup(|b| GetGroup { key }.encode(b)) {
+                Lookup::Found(_) => Lookup::Found(()),
+                Lookup::Absent => Lookup::Absent,
+                Lookup::NoAnswer => Lookup::NoAnswer,
+            }
         }
     }
 

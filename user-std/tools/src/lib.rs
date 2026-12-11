@@ -1,7 +1,8 @@
 //! Sumi's tools (consoles spec §14.1): the file and text tools of plan 7e Task 5 (`ls`, `cat`,
 //! `head`, `tail`, `wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `tee`, `mkdir`, `rm`, `cp`, `mv`,
 //! `touch`; phase 7.8's `chmod`) and the system tools of Task 6 (`env`, `sleep`, `id`, `whoami`,
-//! `uptime`, `clear`, `reset`, `bootlog`, and 7d's `devctl`, `passwd`, `sudo`), one binary each (`src/bin/`), each a
+//! `uptime`, `clear`, `reset`, `bootlog`, and 7d's `devctl`, `passwd`, `sudo`; phase 7.6's account
+//! tools `useradd`, `userdel`, `usermod`), one binary each (`src/bin/`), each a
 //! `std` program that builds for the Mac too, where the host tests run them against temporary
 //! folders (`devctl`, `passwd` and `sudo` need Sumi's services: on the Mac they only parse their
 //! command lines).
@@ -31,6 +32,11 @@ pub mod platform;
 
 pub mod bootlog;
 pub mod system;
+
+/// What `useradd`, `userdel` and `usermod` share on Sumi: the grant from `privd` and the one
+/// request sent on it.
+#[cfg(target_os = "sumi")]
+pub mod account;
 
 /// The words a tool prints for `e` (ruling L17): `not found`, `permission denied`, `not a
 /// directory`, `is a directory`, `no space`, `exists`, `not empty`, else the error's own text in

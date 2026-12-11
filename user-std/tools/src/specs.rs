@@ -484,9 +484,63 @@ pub const SUDO: sumi_args::Spec = sumi_args::Spec {
     operands: "PROGRAM [ARG]...",
 };
 
+/// `useradd` (phase 7.6 Task 2c; `-G` is left out: `usermod -aG` adds groups).
+pub const USERADD: sumi_args::Spec = sumi_args::Spec {
+    name: "useradd",
+    about: "Add the user NAME, with no password and no groups (privd asks for your password; \
+            passwd sets theirs, usermod -aG adds groups).\n\
+            (until the next start: accounts are kept in memory until Kura)",
+    flags: &[sumi_args::Flag {
+        short: Some('c'),
+        long: "comment",
+        value: Some("FULL_NAME"),
+        about: "the user's full name",
+    }],
+    operands: "NAME",
+};
+
+/// `userdel`.
+pub const USERDEL: sumi_args::Spec = sumi_args::Spec {
+    name: "userdel",
+    about: "Remove the user NAME (privd asks for your password). Refused while NAME is logged \
+            in, and while the home holds more than the skeleton unless -r.\n\
+            (until the next start: accounts are kept in memory until Kura)",
+    flags: &[sumi_args::Flag {
+        short: Some('r'),
+        long: "remove",
+        value: None,
+        about: "remove the home and its files too",
+    }],
+    operands: "NAME",
+};
+
+/// `usermod`.
+pub const USERMOD: sumi_args::Spec = sumi_args::Spec {
+    name: "usermod",
+    about: "Set the groups of the user NAME (privd asks for your password): -G replaces them \
+            with GROUPS (comma separated, empty for none), -aG adds GROUPS to them; at most 16 \
+            groups, the primary group included.\n\
+            (until the next start: accounts are kept in memory until Kura)",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('G'),
+            long: "groups",
+            value: Some("GROUPS"),
+            about: "the groups (the primary group needs no listing)",
+        },
+        sumi_args::Flag {
+            short: Some('a'),
+            long: "append",
+            value: None,
+            about: "with -G: add to the groups rather than replace them",
+        },
+    ],
+    operands: "NAME",
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
-    &PASSWD, &SUDO,
+    &PASSWD, &SUDO, &USERADD, &USERDEL, &USERMOD,
 ];
