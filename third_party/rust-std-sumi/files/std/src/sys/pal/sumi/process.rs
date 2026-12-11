@@ -8,8 +8,10 @@
 //!    of the system image, whose code and read-only data the kernel then maps into the child
 //!    in place, shared with every other program started from it); a server that does not
 //!    share its files answers `Unsupported`, and the file is fetched as a copy with `GetVmo`
-//!    (`/boot`: paid for from a quota of its size), every byte of which the kernel copies
-//!    again. `ramfsd` refuses both, as before: no program starts from `/tmp` or a home.
+//!    (`/boot`: paid for from a quota of its size, frozen by `/boot`'s server, since `spawn`
+//!    runs only code; handed to `spawn` without `MAP`, phase 7.8 Task 4), every byte of which
+//!    the kernel copies again. `ramfsd` refuses both, as before: no program starts from
+//!    `/tmp` or a home.
 //!    **Its run-time linker** (phase 7.7; invariant B15). A file that names one (a
 //!    `PT_INTERP` header: a C program linked against the shared C library) is started with
 //!    it: `sumi_abi::INTERP_PATH`, the one linker Sumi has, opened through this process's own
@@ -55,7 +57,9 @@
 //! `ExitStatus::code()` is the exit code, `None` for a killed process. `Child::kill` is
 //! `process_kill`.
 
-use sumi_abi::{INTERP_PATH, KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
+use sumi_abi::{
+    INTERP_PATH, KILL_BY_MANAGE, SPAWN_NAME_MAX, VMO_FROZEN_RIGHTS, process_name_ok, rights,
+};
 use sumi_proto::kind;
 use sumi_proto::startup::{FLAG_SECURE, Startup, child_terminal};
 use sumi_sys::{
@@ -504,14 +508,29 @@ fn refused(name: &str, why: sumi_elf::ElfError) -> io::Error {
 /// The memory object to start the program behind `conn` from, and the file's size: the
 /// file itself where its server shares its files (`GetSlice`: the system image, whose pages
 /// the kernel maps into the child in place of a copy), else a copy of it (`GetVmo`, which
-/// alone needs a quota). An empty file has no object: it is refused as the kernel refuses a
-/// file with no ELF header (`<name>: is too short to be a program`).
+/// alone needs a quota; [`run_copied`]). An empty file has no object: it is refused as the
+/// kernel refuses a file with no ELF header (`<name>: is too short to be a program`).
 fn program_object(conn: Handle, name: &str) -> io::Result<(OwnedHandle, u64)> {
     match ns::get_slice(conn) {
         Ok((Some(elf), len)) => Ok((elf, len)),
         Ok((None, _)) => Err(refused(name, sumi_elf::ElfError::TooShort)),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => ns::get_vmo(conn),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            ns::get_vmo(conn).map(|(vmo, len)| (run_copied(vmo), len))
+        }
         Err(e) => Err(e),
+    }
+}
+
+/// A `GetVmo` copy as `spawn` gets it (phase 7.8 Task 4): `/boot`'s copies are frozen (code,
+/// which `spawn` asks for), and go without `MAP`, so that the kernel copies the program into
+/// the child's job as before rather than map the copy's pages, which stay charged to this
+/// process's quota. A copy that cannot be narrowed so (not frozen: no `EXECUTE`) goes as it
+/// is, for the kernel to refuse.
+fn run_copied(vmo: OwnedHandle) -> OwnedHandle {
+    match sumi_sys::handle_duplicate(vmo.sys(), VMO_FROZEN_RIGHTS & !rights::MAP) {
+        // `vmo` is closed as it drops.
+        Ok(narrowed) => OwnedHandle::from_raw(narrowed.0),
+        Err(_) => vmo,
     }
 }
 

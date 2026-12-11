@@ -459,12 +459,30 @@ pub mod test_hooks {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use sumi_abi::{CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, rights};
+    use sumi_abi::{
+        CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, VMO_FROZEN_RIGHTS, rights,
+    };
 
     use crate::object::job::Job;
     use crate::object::memory::MemoryObject;
     use crate::object::{Object, authority};
     use crate::user::process::Process;
+
+    /// The rights of a [`code_file`] handed to a test program as `init` hands out its
+    /// programs (phase 7.8 Task 4): [`VMO_FROZEN_RIGHTS`] without `MAP`, so `spawn` takes it
+    /// (it has `EXECUTE`) and the loader copies every page, as before.
+    pub const COPIED_CODE_RIGHTS: u32 = VMO_FROZEN_RIGHTS & !rights::MAP;
+
+    /// `elf` in a memory object charged to `job` and frozen, as `vmo_freeze` freezes one:
+    /// what a test gives a program that starts `elf` through the system call, which runs
+    /// only objects handed over as code (phase 7.8 Task 4, invariant M6). Hand it with
+    /// [`COPIED_CODE_RIGHTS`] (copied) or `VMO_FROZEN_RIGHTS` (shared).
+    pub fn code_file(job: &Arc<Job>, elf: &[u8]) -> Arc<MemoryObject> {
+        let vmo = MemoryObject::create(job, elf.len() as u64).expect("room for the image");
+        vmo.write(0, elf).expect("in range");
+        vmo.freeze().expect("a new object freezes");
+        vmo
+    }
 
     /// `elf` as a file that names a run-time linker: its first program header that is no
     /// segment (`PT_PHDR` in what Sumi's linker scripts make, which nothing at run time
@@ -1996,9 +2014,8 @@ pub(crate) mod tests {
         // The rules: with its own job (for `job_usage`), its own image (to spawn from) and
         // the log source (for `log_read`).
         let images = child_job();
-        let elf = MemoryObject::create(&images, TEST_TOUCH_RULES_ELF.len() as u64)
-            .expect("room for the image");
-        elf.write(0, TEST_TOUCH_RULES_ELF).expect("in range");
+        // Frozen, as `init` hands out its programs: `spawn` runs only code (phase 7.8).
+        let elf = test_hooks::code_file(&images, TEST_TOUCH_RULES_ELF);
         let job = child_job();
         let mut result = None;
         let log = crate::klog::capture(|| {
@@ -2009,7 +2026,7 @@ pub(crate) mod tests {
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
                     (Object::Job(job.clone()), JOB_RIGHTS),
-                    (Object::Memory(elf.clone()), memory::VMO_RIGHTS),
+                    (Object::Memory(elf.clone()), test_hooks::COPIED_CODE_RIGHTS),
                     (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
                 ],
                 b"debug_log\0job\0self_elf\0log_source\0",
@@ -2809,9 +2826,7 @@ pub(crate) mod tests {
         // job of 64 frames there (pre-flight ruling F32), which runs out of memory: the child
         // logs `out of memory` and ends with 101.
         let job = child_job();
-        let elf = MemoryObject::create(&job, TEST_HEAP_RULES_ELF.len() as u64)
-            .expect("room for the image");
-        elf.write(0, TEST_HEAP_RULES_ELF).expect("in range");
+        let elf = test_hooks::code_file(&job, TEST_HEAP_RULES_ELF);
         let mut status = None;
         let log = crate::klog::capture(|| {
             let (_, program) = process::spawn(
@@ -2822,7 +2837,7 @@ pub(crate) mod tests {
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
                     (Object::Job(job.clone()), rights::MANAGE | rights::SPAWN),
-                    (Object::Memory(elf), memory::VMO_RIGHTS),
+                    (Object::Memory(elf), test_hooks::COPIED_CODE_RIGHTS),
                 ],
                 b"debug_log\0job\0elf\0",
             )
@@ -3163,9 +3178,7 @@ pub(crate) mod tests {
         // counter and closing it resumes it, two tokens, a duplicate, the handle's errors, a
         // child job made while suspended, a killed job.
         let job = child_job();
-        let elf =
-            MemoryObject::create(&job, TEST_COUNTER_ELF.len() as u64).expect("room for the image");
-        elf.write(0, TEST_COUNTER_ELF).expect("in range");
+        let elf = test_hooks::code_file(&job, TEST_COUNTER_ELF);
         let mut status = None;
         let log = crate::klog::capture(|| {
             let (_, program) = process::spawn(
@@ -3179,7 +3192,7 @@ pub(crate) mod tests {
                         Object::Job(job.clone()),
                         rights::MANAGE | rights::SPAWN | rights::DUPLICATE
                     ),
-                    (Object::Memory(elf), memory::VMO_RIGHTS),
+                    (Object::Memory(elf), test_hooks::COPIED_CODE_RIGHTS),
                 ],
                 b"debug_log\0job\0elf\0",
             )

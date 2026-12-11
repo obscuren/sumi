@@ -106,7 +106,6 @@ mod tests {
     use crate::object::channel::{self, END_RIGHTS, End, Message};
     use crate::object::handle::HandleTable;
     use crate::object::job::Job;
-    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
     use crate::object::wait::{self, Waitable, deadline_after};
     use crate::object::{DEBUG_LOG_RIGHTS, Object};
     use crate::sched::ExitStatus;
@@ -153,9 +152,8 @@ mod tests {
             },
         );
         let server_job = child(&parent, JobLimits::UNLIMITED);
-        let image = MemoryObject::create(&parent, TEST_QUOTA_RULES_ELF.len() as u64)
-            .expect("room for the image");
-        image.write(0, TEST_QUOTA_RULES_ELF).expect("in range");
+        // Frozen, as `init` hands out its programs: `spawn` runs only code (phase 7.8).
+        let image = crate::user::test_hooks::code_file(&parent, TEST_QUOTA_RULES_ELF);
         let (hook, theirs) = channel::create(&parent).expect("room for a channel");
         let (_, client) = process::spawn(
             &client_job,
@@ -166,7 +164,10 @@ mod tests {
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Channel(theirs), END_RIGHTS),
                 (Object::Job(server_job.clone()), JOB_RIGHTS),
-                (Object::Memory(image), VMO_RIGHTS),
+                (
+                    Object::Memory(image),
+                    crate::user::test_hooks::COPIED_CODE_RIGHTS,
+                ),
             ],
             b"debug_log\0hook\0job\0server\0",
         )

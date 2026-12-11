@@ -973,7 +973,7 @@ mod tests {
 
     use x86_64::instructions::interrupts;
 
-    use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE};
+    use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE, VMO_FROZEN_RIGHTS};
 
     use super::*;
     use crate::arch::x86_64::{cpu, percpu, smp};
@@ -981,7 +981,7 @@ mod tests {
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::object::channel::{self, END_RIGHTS, End, Message};
-    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+    use crate::object::memory::MemoryObject;
     use crate::object::wait::WaiterList;
     use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS};
     use crate::sched::ExitStatus::{Exited, Killed};
@@ -991,7 +991,7 @@ mod tests {
         TEST_BLOCKER_ELF, TEST_CHAN_STORM_ELF, TEST_EXIT_ZERO_ELF, TEST_FPU_TLS_ELF,
         TEST_HANDLE_RULES_ELF, TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SIMD_FAULT_ELF,
         TEST_SPAWN_FAULT_ELF, TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
-        TEST_THREAD_STORM_ELF,
+        TEST_THREAD_STORM_ELF, test_hooks,
     };
 
     const KILLED: ExitStatus = Killed {
@@ -1002,11 +1002,14 @@ mod tests {
         Job::new_child(&Job::root(), limits, false).expect("room for a job")
     }
 
-    /// A memory object charged to `job` holding `elf`.
-    fn elf_object(job: &Arc<Job>, elf: &[u8]) -> Object {
-        let vmo = MemoryObject::create(job, elf.len() as u64).expect("room for the image");
-        vmo.write(0, elf).expect("in range");
-        Object::Memory(vmo)
+    /// A memory object charged to `job` holding `elf`, frozen (`test_hooks::code_file`), and
+    /// the rights a program that starts it through `spawn` is given: it runs only code, and
+    /// without `MAP` the loader copies it, as before (phase 7.8 Task 4).
+    fn elf_object(job: &Arc<Job>, elf: &[u8]) -> (Object, u32) {
+        (
+            Object::Memory(test_hooks::code_file(job, elf)),
+            test_hooks::COPIED_CODE_RIGHTS,
+        )
     }
 
     /// Sleeps until `done` holds; panics after five seconds. (Sleeps, not yields: this
@@ -1086,8 +1089,8 @@ mod tests {
                     Object::Job(crate::object::job::LiveJob::new(job.clone())),
                     job_rights,
                 ),
-                (elf_object(&parent, TEST_HANDLE_RULES_ELF), VMO_RIGHTS),
-                (elf_object(&parent, TEST_SPIN_ELF), VMO_RIGHTS),
+                elf_object(&parent, TEST_HANDLE_RULES_ELF),
+                elf_object(&parent, TEST_SPIN_ELF),
             ];
             let names = b"debug_log\0job\0elf\0spin_elf\0";
             let (_, spawner) = spawn(
@@ -1132,6 +1135,8 @@ mod tests {
         let big = MemoryObject::create(&holder, IMAGE_OBJECT).expect("room for the object");
         big.write(0, TEST_HANDLE_RULES_ELF).expect("in range");
         assert!(TEST_HANDLE_RULES_ELF.len() as u64 <= IMAGE_OBJECT);
+        // Handed over as code (phase 7.8 Task 4), and copied: no `MAP`.
+        big.freeze().expect("a new object freezes");
         let parent = child_job(JobLimits {
             kernel_bytes: SPAWNER_HEAP,
             ..JobLimits::UNLIMITED
@@ -1142,8 +1147,8 @@ mod tests {
             let handles = vec![
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Job(job.clone()), JOB_RIGHTS),
-                (Object::Memory(big), VMO_RIGHTS),
-                (elf_object(&holder, TEST_SPIN_ELF), VMO_RIGHTS),
+                (Object::Memory(big), test_hooks::COPIED_CODE_RIGHTS),
+                elf_object(&holder, TEST_SPIN_ELF),
             ];
             let (_, spawner) = spawn(
                 &parent,
@@ -1212,10 +1217,16 @@ mod tests {
         let job = child_job(JobLimits::UNLIMITED);
         let mut status = None;
         let log = klog::capture(|| {
+            // `elf` with `MAP` (it duplicates it with `MAP` alone), and the code authority,
+            // to freeze an object of its own (phase 7.8 Task 4).
             let handles = vec![
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Job(job.clone()), JOB_RIGHTS),
-                (elf_object(&parent, TEST_EXIT_ZERO_ELF), VMO_RIGHTS),
+                (
+                    Object::Memory(test_hooks::code_file(&parent, TEST_EXIT_ZERO_ELF)),
+                    VMO_FROZEN_RIGHTS,
+                ),
+                test_hooks::code_authority(),
             ];
             let (_, rules) = spawn(
                 &parent,
@@ -1223,7 +1234,7 @@ mod tests {
                 "spawn_rules",
                 Identity::ROOT,
                 handles,
-                b"debug_log\0job\0elf\0",
+                b"debug_log\0job\0elf\0code\0",
             )
             .expect("spawn_rules loads");
             status = Some(rules.wait_exit());
@@ -1237,6 +1248,13 @@ mod tests {
             log.contains("spawn_rules listed handles stayed"),
             "log:\n{log}"
         );
+        // Its objects without EXECUTE (checks 41 to 45), each refusal logged with the name.
+        for what in ["file", "run-time linker"] {
+            let line = alloc::format!(
+                "user x: its {what} was not handed over as code (the handle has no EXECUTE)\n"
+            );
+            assert!(log.contains(&line), "no {line:?}; log:\n{log}");
+        }
         // No spawn succeeded, and none left anything behind.
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
@@ -1257,7 +1275,7 @@ mod tests {
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Job(job.clone()), JOB_RIGHTS),
                 // A child that ran would spin until killed, so it would still be listed.
-                (elf_object(&parent, TEST_SPIN_ELF), VMO_RIGHTS),
+                elf_object(&parent, TEST_SPIN_ELF),
             ];
             let (_, faulter) = spawn(
                 &parent,
@@ -1939,9 +1957,7 @@ mod tests {
         const RING: usize = 8;
         let job = child_job(JobLimits::UNLIMITED);
         let (frames, root) = (pmm::free_frames(), Job::root().usage());
-        let elf = MemoryObject::create(&job, TEST_THREAD_STORM_ELF.len() as u64)
-            .expect("room for the image");
-        elf.write(0, TEST_THREAD_STORM_ELF).expect("in range");
+        let elf = test_hooks::code_file(&job, TEST_THREAD_STORM_ELF);
         let (mut writes, mut reads): (Vec<_>, Vec<_>) = (0..RING)
             .map(|_| {
                 let (w, r) = channel::create(&job).expect("room for a channel");
@@ -1965,7 +1981,7 @@ mod tests {
                         (Object::Channel(next), END_RIGHTS),
                         (Object::Channel(prev), END_RIGHTS),
                         (Object::Job(job.clone()), JOB_RIGHTS),
-                        (Object::Memory(elf.clone()), VMO_RIGHTS),
+                        (Object::Memory(elf.clone()), test_hooks::COPIED_CODE_RIGHTS),
                         (Object::DebugLog, DEBUG_LOG_RIGHTS),
                     ],
                     b"next\0prev\0job\0elf\0debug_log\0",

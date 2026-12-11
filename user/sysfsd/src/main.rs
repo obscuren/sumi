@@ -218,8 +218,10 @@ impl Handler for Sys {
                 close(handles);
                 bytes
             }
+            // A copy, never code: this server holds no code authority (its programs run
+            // from slices, which have EXECUTE).
             Response::GetVmo { header, data } => {
-                return Some(file::answer_get_vmo(&header, data, handles));
+                return Some(file::answer_get_vmo(&header, data, handles, None));
             }
             Response::Slice { header, node } => {
                 // A `GetSlice` carries no handle.

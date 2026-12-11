@@ -348,7 +348,12 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   code and read-only data into the child in place, shared with every other program started
   from that file, invariant M6); any other server answers `UNSUPPORTED`, and the file is
   fetched as a copy with `GetVmo` as before, paid for from a quota (`/boot`; `ramfsd`
-  refuses that too, as before: no program starts from `/tmp` or a home). An
+  refuses that too, as before: no program starts from `/tmp` or a home). Since phase 7.8
+  Task 4 `spawn` runs only code (a handle with `EXECUTE`), and `/boot`'s copies are frozen,
+  so they carry it; the copy goes to `spawn` as a duplicate without `MAP` (`run_copied`),
+  so the kernel copies the program into the child's job as before rather than share the
+  copy's pages, which stay charged to this process's quota (a copy that cannot be narrowed
+  so goes as it is, and the kernel refuses it: `PermissionDenied`). An
   empty file, which has no object, is refused as the kernel refuses a file without a
   header (`<program>: is too short to be a program`). **Its run-time linker** (invariant
   B15): a file with a `PT_INTERP` header (`sumi_elf::interp_range`) is started with
