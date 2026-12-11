@@ -311,7 +311,9 @@ the separate accounts discussion promised before phase 7.
 - Consoles and login never depend on it. If the compositor crashes, its supervisor restarts it; the consoles do not notice.
   Programs lose their windows when the compositor restarts; reconnecting programs is [builder] / later.
 - When it is not on screen (a console is active), it stops drawing entirely. The display manager tells it so.
-- **Settings before the filesystem exists (phases 7–9).** Until phase 10 the only storage is the read-only initial ramdisk.
+- **Settings before the filesystem exists (phases 7–9).** *Superseded 2026-12-11: the owner moved the filesystem (phase 10,
+  Kura) ahead of phases 8 and 9, so the desktop is built on real files and this stopgap is not needed; settings, the "last
+  login" line and app state are designed on Kura. Kept for the record:* Until phase 10 the only storage is the read-only initial ramdisk.
   Until then, all settings (desktop start mode, theme, key bindings, number of desktops) come from a settings file that
   `cargo xtask` builds into the image from a host-side config, and the boot-screen choice goes onto the kernel command line.
   Changes made in the Settings app last until reboot. The "last login" line (§7.3) is left out until there is persistent
@@ -808,7 +810,7 @@ user right-clicks the icon → button event on the tray surface → program: cre
   terminal app, Files (§8.13), Notes, Settings (§8.10) and Devices (§8.11).
 - **Shell (OS design §5.9):** the host channel of §8.13 (reports the working directory; accepts change-directory and set-variable
   requests at the prompt), used by the Files shell pane and the terminal title.
-- **Phase 10 (filesystem):** snapshots and checksums give Files its *Versions* and *Integrity* tabs and instant same-disk copies;
+- **Phase 10 (filesystem; built before phases 8 and 9 since 2026-12-11):** snapshots and checksums give Files its *Versions* and *Integrity* tabs and instant same-disk copies;
   until then those tabs are absent and copies are real copies.
 
 ## 11. Decisions log
@@ -833,7 +835,7 @@ user right-clicks the icon → button event on the tray surface → program: cre
 | Desktop rights | kept by the desktop per connection; kernel needs only generic handle rights | designer |
 | Surface ownership | channel ends move but are never copied; owner = holder, from the kernel stamp | designer |
 | Phase 8 scope | includes observe/manage and minimal widgets so the bar etc. meet R7 from the start | designer |
-| Settings before phase 10 | built into the image by xtask; boot-screen choice on the kernel command line; changes last until reboot | designer |
+| Settings before phase 10 | built into the image by xtask; boot-screen choice on the kernel command line; changes last until reboot | designer (superseded 2026-12-11: Kura comes first, owner) |
 | Sumi menu | variant C: dark SUMI strip; favourites, Launch…, Settings, Devices, Lock / Log out / Shut down; no Programs or Recent files | owner |
 | Starting programs | Super+Space launcher like macOS, programs only; all programs browsable in Files under `/apps` | owner |
 | Settings | one window, categories left, OK / Cancel / Apply; ten pages of §8.10 | owner (layout, pages), designer (details) |
