@@ -1,5 +1,6 @@
 //! The system tools' logic, without system calls (plan 7e Task 6): `sleep`'s times, `id`'s line
-//! and `uptime`'s line. Host-tested; the binaries bring what Sumi's services answer.
+//! and `uptime`'s line; and `chmod`'s modes (phase 7.8 Task 5). Host-tested; the binaries bring
+//! what Sumi's services answer.
 
 use std::time::Duration;
 
@@ -132,4 +133,63 @@ pub fn uptime_line(wall: Duration, since_boot: Option<Duration>) -> String {
         }
     }
     line
+}
+
+/// The mode `chmod`'s `spec` gives a node whose mode is `old` (its `0o7777` bits): an octal
+/// number of one to four digits, at most `7777` (`755`), or one or more comma-separated
+/// clauses `[ugoa]*[+-=][rwx]*` (`+x`, `go-w`, `u=rwx,go=rx`), each applied to what the one
+/// before it gave. A clause's classes are `u` (the owner), `g` (the group) and `o` (others);
+/// none, or `a`, is all three. `+` adds the bits to each class, `-` takes them away, `=`
+/// leaves each class exactly those bits. The bits above `rwx` (the sticky bit) are kept.
+///
+/// # Errors
+///
+/// `invalid mode: <spec>` for anything else (an empty string or clause, a digit past `7`,
+/// more than `7777`, a letter that is not a class or a right, two operators in a clause).
+pub fn chmod_mode(spec: &str, old: u16) -> Result<u16, String> {
+    let bad = || format!("invalid mode: {spec}");
+    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+        if spec.len() > 4 || spec.bytes().any(|b| b > b'7') {
+            return Err(bad());
+        }
+        return u16::from_str_radix(spec, 8).map_err(|_| bad());
+    }
+    let mut mode = old & 0o7777;
+    for clause in spec.split(',') {
+        let at = clause.find(['+', '-', '=']).ok_or_else(bad)?;
+        let (who, rest) = clause.split_at(at);
+        let (op, rights) = rest.split_at(1);
+        // The classes' shifts: the owner's bits are the top three of `rwx`.
+        let mut shifts: Vec<u32> = Vec::new();
+        for c in who.chars() {
+            match c {
+                'u' => shifts.push(6),
+                'g' => shifts.push(3),
+                'o' => shifts.push(0),
+                'a' => shifts.extend([6, 3, 0]),
+                _ => return Err(bad()),
+            }
+        }
+        if shifts.is_empty() {
+            shifts.extend([6, 3, 0]);
+        }
+        let mut bits: u16 = 0;
+        for c in rights.chars() {
+            bits |= match c {
+                'r' => 4,
+                'w' => 2,
+                'x' => 1,
+                _ => return Err(bad()),
+            };
+        }
+        for shift in shifts {
+            let class = 0o7 << shift;
+            mode = match op {
+                "+" => mode | (bits << shift),
+                "-" => mode & !(bits << shift),
+                _ => (mode & !class) | (bits << shift),
+            };
+        }
+    }
+    Ok(mode)
 }

@@ -118,6 +118,9 @@ pub mod want {
     pub const WRITE: u16 = 2;
     /// Search, for a directory (`x`).
     pub const SEARCH: u16 = 1;
+    /// Execute, for a file (`x`, the same bit as [`SEARCH`]; phase 7.8): the file may become
+    /// code, through a snapshot ([`Fs::snapshot_allowed`](crate::Fs::snapshot_allowed)).
+    pub const EXECUTE: u16 = 1;
 }
 
 /// A node's number.
@@ -250,14 +253,18 @@ pub const fn node_cost(name: &str) -> u64 {
 
 /// Whether a request of `ordinal` on a connection of kind `kind` must find heap room first
 /// ([`heap_room`]): those that can grow the heap or need a large reply (a directory's
-/// `ReadDir`, `Mkdir` and `Rename`; a file's `Read` and `Write`). `Unlink`, `SetSize` (which
+/// `ReadDir`, `Mkdir` and `Rename`; a file's `Read` and `Write`, and `GetSnapshot`, which reads
+/// the file into a buffer piece by piece, phase 7.8). `Unlink`, `SetSize` (which
 /// only frees pages, or changes a number), `SetMode`, `Sync` and `Stat` allocate nothing but
 /// their small reply, so a user at the cap can still give room back (task 3 re-review N2).
 pub fn needs_heap_room(kind: u32, ordinal: u32) -> bool {
     if kind == sumi_proto::kind::DIR {
         matches!(ordinal, dir::READ_DIR | dir::MKDIR | dir::RENAME)
     } else {
-        matches!(ordinal, sumi_proto::file::READ | sumi_proto::file::WRITE)
+        matches!(
+            ordinal,
+            sumi_proto::file::READ | sumi_proto::file::WRITE | sumi_proto::file::GET_SNAPSHOT
+        )
     }
 }
 
@@ -917,6 +924,22 @@ impl Fs {
         node.mode = mode & KEPT_MODE;
         node.mtime_ns = now;
         Ok(())
+    }
+
+    /// Whether `who` may have a snapshot of the file `ino` made (phase 7.8, ruling 78-D4): the
+    /// file's size if `who` has execute permission on it by [`check`]'s one rule (the owner's
+    /// bits for its owner, else the group's for a member, else the others'), else
+    /// `ACCESS_DENIED`. No uid is special (N10): root without the bit has none. A directory is
+    /// `Invalid` (its `x` is search), a node that is gone `NOT_FOUND`.
+    pub fn snapshot_allowed(&self, ino: Ino, who: &Who) -> Result<u64, Status> {
+        let node = self.nodes.get(&ino).ok_or(NOT_FOUND)?;
+        let Body::File { size, .. } = &node.body else {
+            return Err(invalid());
+        };
+        if !check(who.uid, &who.groups, node, want::EXECUTE) {
+            return Err(denied());
+        }
+        Ok(*size)
     }
 
     /// The node's size, kind, owner, mode and time.

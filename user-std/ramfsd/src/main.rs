@@ -34,9 +34,31 @@
 //!
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
-//! `Write`, `SetSize` (if opened with `WRITE` by someone who may write) and `Sync`; anything
-//! else is `UNSUPPORTED` (`GetVmo` and `GetSlice` too: its files are written, never shared
-//! as objects), and what does not decode `BAD_MESSAGE`.
+//! `Write`, `SetSize` (if opened with `WRITE` by someone who may write), `Sync` and
+//! `GetSnapshot` (below); anything else is `UNSUPPORTED` (`GetVmo` and `GetSlice` too: its
+//! files are written, never shared as objects; ruling 78-D3), and what does not decode
+//! `BAD_MESSAGE`. Only `GetSnapshot` carries a handle (its quota); every other request's
+//! handles are closed unread.
+//!
+//! **Snapshots** (phase 7.8 Task 5; spec §5.3, invariants F1, F2, J13). `ramfsd` is granted
+//! the code authority (`code_authority`: `CODE`, with which it freezes a memory object into
+//! code; the one service that holds it, ruling 78-D2). A `GetSnapshot` on a file connection
+//! is answered only if the connection may read (`ACCESS_DENIED` otherwise), and only if its
+//! identity has **execute** permission on the file by F1's one rule, the owner's bits for the
+//! owner, else the group's, else the others' (`sumi_ramfs::Fs::snapshot_allowed`; no uid is
+//! special: `ACCESS_DENIED`). An empty file is answered with its size, 0, and no object. Any
+//! other: a memory object of the file's size in whole pages is made against the quota that
+//! came with the request (`vmo_create_charged`: the asker's job pays, frames and record, for
+//! as long as the snapshot lives; a quota too small is the kernel's `NoMemory`, sent on as
+//! `NO_SPACE`), the file's bytes are written in (in pieces of at most `READ_MAX`; the object
+//! is born zeroed, so what lies after the file's end is zeros, never this heap's bytes), it is
+//! frozen (`vmo_freeze`), the writable handle and the quota are closed, and the frozen handle
+//! is sent, with exactly `VMO_FROZEN_RIGHTS` (`READ | MAP | EXECUTE | DUPLICATE | TRANSFER`).
+//! Every ask makes a new object; nothing is cached, and nothing of it counts in the file
+//! owner's quarter. One request is served at a time, so the snapshot is the file at one
+//! instant; later writes, cuts and removals of the file leave it as it was. Without the code
+//! authority (a configuration that does not grant it) `GetSnapshot` is `UNSUPPORTED`, and no
+//! file of `ramfsd` runs.
 //!
 //! A `Stat` names the file (phase 7.7): `file_id` is the node's number (`sumi-ramfs`: never
 //! 0, never given again), `service_id` a random number drawn at start, so no file here is
@@ -50,7 +72,8 @@ use std::time::SystemTime;
 
 use sumi_proto::dir::{self, Entry, Mkdir, NODE, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
-    self, READ_MAX, Read, ReadReply, SetSize, Stat, StatReply, Sync, Write, WriteReply,
+    self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SetSize, Stat, StatReply, Sync,
+    Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{
@@ -62,7 +85,7 @@ use sumi_ramfs::{
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
-    port_create, vmo_create,
+    port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -106,6 +129,8 @@ struct Ramfsd {
     warned: BTreeSet<u32>,
     /// What `Stat` names this server by (phase 7.7): random, drawn at start, never 0.
     service_id: u64,
+    /// The code authority (phase 7.8), with which snapshots are frozen; none: no snapshots.
+    code: Option<Handle>,
 }
 
 /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
@@ -282,6 +307,90 @@ impl Ramfsd {
             _ => Reply::status(header, UNSUPPORTED),
         }
     }
+
+    /// A file connection's `GetSnapshot` with its `handles` (which must be exactly the quota;
+    /// closed either way): see the crate docs.
+    fn snapshot(&mut self, c: &Conn, header: &Header, msg: &[u8], handles: &[Handle]) -> Reply {
+        let quota = match (self.code, GetSnapshot::decode(msg), handles) {
+            (None, _, _) => Err(UNSUPPORTED),
+            (_, Err(s), _) => Err(s),
+            (Some(code), Ok(_), &[quota]) => Ok((code, quota)),
+            _ => Err(BAD_MESSAGE),
+        };
+        let made = match quota {
+            Ok((code, quota)) => {
+                let made = self.make_snapshot(c, code, quota);
+                close(&[quota]);
+                made
+            }
+            Err(s) => {
+                close(handles);
+                Err(s)
+            }
+        };
+        let (object, size) = match made {
+            Ok(made) => made,
+            Err(s) => return Reply::status(header, s),
+        };
+        let mut reply = reply_with(header, HEADER_LEN + 8, |b| {
+            GetSnapshotReply { size }.encode(b)
+        });
+        match object {
+            // A reply that did not encode (it always does) is a status: the object is closed.
+            Some(object) if reply.bytes.len() == HEADER_LEN + 8 => reply.handles.push(object),
+            Some(object) => close(&[object]),
+            None => {}
+        }
+        reply
+    }
+
+    /// The snapshot of the file `c` reaches, made against `quota` and frozen with `code`, and
+    /// the file's size: `None` for an empty file. The quota stays the caller's to close.
+    fn make_snapshot(
+        &self,
+        c: &Conn,
+        code: Handle,
+        quota: Handle,
+    ) -> Result<(Option<Handle>, u64), Status> {
+        if !c.read {
+            return Err(from_error(Error::AccessDenied));
+        }
+        let size = self.fs.snapshot_allowed(c.ino, &c.who)?;
+        if size == 0 {
+            return Ok((None, 0));
+        }
+        // Whole pages (a file is at most `MAX_FILE_SIZE`: no overflow); the asker pays.
+        let pages = size.div_ceil(sumi_ramfs::PAGE as u64) * sumi_ramfs::PAGE as u64;
+        let vmo = vmo_create_charged(quota, pages).map_err(|e| match e {
+            Error::NoMemory => NO_SPACE,
+            e => from_error(e),
+        })?;
+        let frozen = self.fill(c.ino, vmo, size).and_then(|()| {
+            // The new handle has exactly `VMO_FROZEN_RIGHTS`, what the asker needs (run it,
+            // map it, pass it on): `vmo_freeze` gives no more, whatever `vmo` had (ruling
+            // 78-T3-cv), and never `WRITE`.
+            vmo_freeze(code, vmo).map_err(from_error)
+        });
+        // The writable handle: closed whatever happened (its `WRITE` is dead once frozen).
+        close(&[vmo]);
+        frozen.map(|frozen| (Some(frozen), size))
+    }
+
+    /// Writes the `size` bytes of the file `ino` into `vmo` from its start, in pieces of at
+    /// most `READ_MAX`; what lies after them stays the zeros the object was born with.
+    fn fill(&self, ino: Ino, vmo: Handle, size: u64) -> Result<(), Status> {
+        let mut piece = vec![0u8; (size as usize).min(READ_MAX)];
+        let mut at = 0;
+        while at < size {
+            let n = self.fs.read(ino, at, &mut piece)?;
+            if n == 0 {
+                break;
+            }
+            vmo_write(vmo, at, &piece[..n]).map_err(from_error)?;
+            at += n as u64;
+        }
+        Ok(())
+    }
 }
 
 impl Handler for Ramfsd {
@@ -344,14 +453,24 @@ impl Handler for Ramfsd {
     }
 
     fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
-        // No request here carries a handle (a `GetVmo`'s quota is closed: unsupported).
-        close(handles);
         let header = match Header::decode(msg) {
             Ok(h) => h,
-            Err(_) => return Some(Reply::status(&Header::new(0), BAD_MESSAGE)),
+            Err(_) => {
+                close(handles);
+                return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+            }
         };
         // Taken out while it is served, so the tree can be changed; put back after.
-        let c = self.conns.remove(&conn)?;
+        let Some(c) = self.conns.remove(&conn) else {
+            close(handles);
+            return None;
+        };
+        // Only a file's `GetSnapshot` carries a handle (its quota), which `snapshot` takes; any
+        // other request's are closed unread (a `GetVmo`'s quota: unsupported).
+        let snapshot = !c.node && c.kind == kind::FILE && header.ordinal == file::GET_SNAPSHOT;
+        if !snapshot {
+            close(handles);
+        }
         // The reply's buffers come from a block given back (a heap that cannot grow:
         // `NO_SPACE`, never an abort); a request that allocates nothing but a small reply is
         // served anyway, so space can be given back at the cap (task 3 re-review N2).
@@ -361,11 +480,16 @@ impl Handler for Ramfsd {
             heap_room()
         };
         let reply = if let Err(s) = probed {
+            if snapshot {
+                close(handles);
+            }
             Reply::status(&header, s)
         } else if c.node {
             Reply::status(&header, UNSUPPORTED)
         } else if c.kind == kind::DIR {
             self.dir_request(&c, &header, msg)
+        } else if snapshot {
+            self.snapshot(&c, &header, msg, handles)
         } else {
             self.file_request(&c, &header, msg)
         };
@@ -467,6 +591,8 @@ fn main() -> ExitCode {
         let _ = debug_write(log, "a bootstrap handle is missing");
         return ExitCode::from(1);
     };
+    // Phase 7.8: the code authority, if the configuration grants it (`GetSnapshot`).
+    let code = boot.take("code_authority");
     // Ruling T6-NC1: the cap it runs with (its config's `frames`, given as `frames N`), or
     // none at all: a cap it was not meant to have is never served.
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -527,6 +653,7 @@ fn main() -> ExitCode {
         conns: BTreeMap::new(),
         warned: BTreeSet::new(),
         service_id: sumi_rt::file::service_id(),
+        code,
     };
     let e = server.run(&mut r);
     let _ = debug_format(log, format_args!("port failed: {e:?}"));

@@ -23,8 +23,9 @@
 //! - [`Fd::Null`] is `/dev/null` (phase 7.7 Task 7): no handle at all; reads end at once and
 //!   writes take everything.
 //! - A file descriptor keeps what its server said when `mmap` asked it for the file's own
-//!   object ([`Shared`]; phase 7.7 Task 7, invariant P9): the handle of a file of the system
-//!   image, closed with the descriptor (a mapping keeps the object alive without it).
+//!   object or a snapshot ([`Shared`]; phase 7.7 Task 7, phase 7.8 Task 6, invariant P9):
+//!   the handle of a file of the system image or of a frozen snapshot, closed with the
+//!   descriptor (a mapping keeps the object alive without it).
 
 use alloc::vec::Vec;
 
@@ -44,20 +45,24 @@ pub enum End {
     Writer,
 }
 
-/// What a file's server answered when asked for the file's own memory object (`GetSlice`),
-/// which `mmap` maps instead of copying the file.
+/// What a file's server answered when asked for the file's own memory object (`GetSlice`)
+/// and, if it has none, for a snapshot (`GetSnapshot`, phase 7.8): the one object every
+/// `mmap` of the descriptor maps from or copies out of, instead of reading the file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shared {
     /// Not asked yet.
     #[default]
     Unasked,
-    /// The server shares no objects (`UNSUPPORTED`: `/boot`, `/tmp`, `/home`): the file is
-    /// not in the system image, and its pages are never executable (invariant P11).
+    /// Neither: the server shares no objects and makes no snapshots (`UNSUPPORTED` to both:
+    /// `/boot`), or refused a snapshot (`ACCESS_DENIED`: `ramfsd`, for a process without
+    /// the file's execute bit). Its pages are copies read from the file and never
+    /// executable (invariant P11).
     No,
-    /// The file is in the image and empty: there is no object.
+    /// The file is empty: there is no object.
     Empty,
-    /// The file's object (a slice of the system image: read, map and execute, never write)
-    /// and the file's size in bytes. The handle is the descriptor's, closed with it.
+    /// The file's object (a slice of the system image, or a snapshot `ramfsd` froze: read,
+    /// map and execute, never write) and the file's size in bytes. The handle is the
+    /// descriptor's, closed with it.
     Object(Handle, u64),
 }
 

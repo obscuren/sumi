@@ -731,8 +731,9 @@ fn system_image_only_for_inits_children() {
 
 /// `code_authority` (phase 7.8 Task 3): the code authority, with which a holder freezes a
 /// memory object into code (`vmo_freeze`), goes only to `init`'s direct children, as the
-/// other authorities and `system_image` do. No shipped or test configuration grants it yet
-/// (Task 5 gives it to `ramfsd`, with its use).
+/// other authorities and `system_image` do. In the shipped and the login configuration it goes
+/// to exactly one service, `ramfsd`, which freezes snapshots of files with their execute bit
+/// (Task 5, ruling 78-D2); the other test configurations have no `ramfsd` and grant it to none.
 #[test]
 fn code_authority_only_for_inits_children() {
     let config =
@@ -754,32 +755,36 @@ fn code_authority_only_for_inits_children() {
         4,
         "duplicate grant code_authority",
     );
-    for (name, text) in [
+    for (name, text, holders) in [
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
+            &["ramfsd"][..],
         ),
         (
             "testconf/services.conf",
             include_str!("../../../user/testconf/services.conf"),
+            &[],
         ),
         (
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
+            &[],
         ),
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
+            &["ramfsd"],
         ),
     ] {
         let config = load(text).unwrap();
-        assert!(
-            config
-                .nodes
-                .iter()
-                .all(|n| !n.grants.contains(&Grant::CodeAuthority)),
-            "{name}"
-        );
+        let got: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.grants.contains(&Grant::CodeAuthority))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got, holders, "{name}");
     }
 }
 
@@ -1461,7 +1466,7 @@ fn accountd_is_configured() {
 /// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
 /// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
 /// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
-/// it publishes `/tmp` and `/home`.
+/// it publishes `/tmp` and `/home`. Its one grant is the code authority (phase 7.8 Task 5).
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1471,7 +1476,8 @@ fn ramfsd_is_configured() {
         assert_eq!(r.parent.as_deref(), Some(ROOT));
         assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
         assert_eq!(r.restart, Restart::Always);
-        assert!(r.grants.is_empty());
+        // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
+        assert_eq!(r.grants, [Grant::CodeAuthority]);
         assert_eq!(r.ns, ["/boot", "/dev"]);
         assert_eq!(
             r.publish,

@@ -15,7 +15,8 @@
 //!   the queue holds), and nothing `std` writes on the start-up connection waits for a reply on
 //!   it.
 //! - **Requests** on an opened connection ([`call`]: `Stat`, `Read`, `ReadDir`, and the write
-//!   side: `Write`, `SetSize`, `Sync`, `Mkdir`, `Unlink`, `Rename`, `SetMode`) carry a fresh
+//!   side: `Write`, `SetSize`, `Sync`, `Mkdir`, `Unlink`, `Rename`, `SetMode`; and a program's
+//!   object: `GetSlice`, `GetSnapshot`, `GetVmo`) carry a fresh
 //!   `txid`, and the reply is the first message with that `txid` (anything else read meanwhile,
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
 //!   owner (`File`, `ReadDir`, stdin) holds a lock or a `&mut` while it does.
@@ -27,8 +28,8 @@
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::dir::{OnOpen, Open, READ_DIR_MAX, ReadDir, ReadDirReply};
 use sumi_proto::file::{
-    GetSlice, GetSliceReply, GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, SetSize, Stat,
-    StatReply, Sync, WRITE_MAX, Write, WriteReply,
+    GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, GetVmo, GetVmoReply, READ_MAX, Read,
+    ReadReply, SetSize, Stat, StatReply, Sync, WRITE_MAX, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{OK, Status, from_error, path};
@@ -288,7 +289,8 @@ pub(crate) fn get_vmo(conn: Handle) -> io::Result<(OwnedHandle, u64)> {
 /// (`sysfsd`, the system image). The handle can be read, mapped and mapped executable, and
 /// never written; a program started from it shares the file's pages. `(None, 0)` for an
 /// empty file, which has no object. A server that does not share its files answers
-/// `Unsupported`: from `/boot` [`get_vmo`] takes a copy then (`ramfsd` refuses that too).
+/// `Unsupported`: `ramfsd` makes a snapshot then ([`get_snapshot`]), and from `/boot`
+/// [`get_vmo`] takes a copy (`ramfsd` refuses that).
 pub(crate) fn get_slice(conn: Handle) -> io::Result<(Option<OwnedHandle>, u64)> {
     let mut request = [0u8; HEADER_LEN];
     let n = GetSlice.encode(&mut request).map_err(status_error)?;
@@ -307,6 +309,45 @@ pub(crate) fn get_slice(conn: Handle) -> io::Result<(Option<OwnedHandle>, u64)> 
         .map(|h| OwnedHandle::from_raw(h.0))
         .collect();
     let size = GetSliceReply::decode(&reply[..len])
+        .map_err(status_error)?
+        .size;
+    match (got.len(), size) {
+        (0, 0) => Ok((None, 0)),
+        (1, 1..) => Ok((got.pop(), size)),
+        _ => Err(status_error(sumi_proto::BAD_MESSAGE)),
+    }
+}
+
+/// A snapshot of the file `conn` connects to (`GetSnapshot`, phase 7.8): a new memory object
+/// holding the file as it is now, frozen by its server, so that it can be run and mapped
+/// executable and is never written again, paid for from a quota of the file's size in pages
+/// made from this process's own job (as [`get_vmo`]'s); the object and the file's size. The
+/// handle has `READ | MAP | EXECUTE | DUPLICATE | TRANSFER`. `(None, 0)` for an empty file,
+/// which has no object. Only `ramfsd` answers it, and only for a file this process may
+/// execute (its mode's `x` bit): `PermissionDenied` otherwise; every other server answers
+/// `Unsupported`. A file that grew past the quota between the `Stat` and the request is
+/// `StorageFull`.
+pub(crate) fn get_snapshot(conn: Handle) -> io::Result<(Option<OwnedHandle>, u64)> {
+    let size = stat(conn)?.size;
+    let pages = size.div_ceil(PAGE).max(1);
+    let quota = OwnedHandle::from_raw(sumi_sys::quota_create(pages).map_err(error)?.0);
+    let mut request = [0u8; HEADER_LEN];
+    let n = GetSnapshot.encode(&mut request).map_err(status_error)?;
+    let mut reply = [0u8; HEADER_LEN + 8];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let (len, count) = call_with(
+        conn,
+        &mut request[..n],
+        Some(quota),
+        &mut reply,
+        &mut handles,
+        WAIT_FOREVER,
+    )?;
+    let mut got: Vec<OwnedHandle> = handles[..count]
+        .iter()
+        .map(|h| OwnedHandle::from_raw(h.0))
+        .collect();
+    let size = GetSnapshotReply::decode(&reply[..len])
         .map_err(status_error)?
         .size;
     match (got.len(), size) {

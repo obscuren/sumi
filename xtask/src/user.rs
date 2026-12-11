@@ -351,6 +351,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/touch", In::All)),
     },
+    // Phase 7.8 Task 5: a file's mode, so that a file of `/tmp` or a home can be given its
+    // execute bit (and have it taken away). Wherever the tools go (the plan's note 8).
+    Program {
+        package: "tools",
+        bin: "chmod",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/chmod", In::All)),
+    },
     // The system tools (plan 7e Task 6), with 7d's `devctl`, `passwd` and `sudo` moved in.
     Program {
         package: "tools",
@@ -1099,6 +1108,16 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/cgreet", In::Login)),
     },
+    // A C program that prints, waits for `/tmp/go` and prints again (phase 7.8 Task 5;
+    // ruling 78-B9, pre-flight A3): the fude-code boot overwrites its copy in `/tmp` while
+    // it runs from a snapshot (the login image only).
+    Program {
+        package: "user/c/cwait",
+        bin: "cwait",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/cwait", In::Login)),
+    },
     // A C program that names a run-time linker Sumi does not have (phase 7.7 Task 9): the
     // fude-libs boot starts it and sees Fude's error. Outside `bin/`, so the image's checks
     // of `bin/` ([`crate::pie::IMAGE_CHECKS`]), which refuse such a file, do not meet it.
@@ -1619,8 +1638,8 @@ mod tests {
     }
 
     /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
-    /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm`, are in the
-    /// login image only (the fude boots run them), in its system image since phase 7.7. All
+    /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm` (and, since
+    /// phase 7.8, `cwait`), are in the login image only (the fude boots run them), in its system image since phase 7.7. All
     /// but the dynamic `chello` (ruling 77-final-I1, [`the_shipped_image_holds_chello`]).
     #[test]
     fn the_c_programs_are_in_the_login_image() {
@@ -1637,6 +1656,7 @@ mod tests {
                 ("user/c/cstack", "cstack"),
                 ("user/c/cterm", "cterm"),
                 ("user/c/cgreet", "cgreet"),
+                ("user/c/cwait", "cwait"),
                 ("user/c/cother", "cother")
             ]
         );
@@ -1693,7 +1713,7 @@ mod tests {
 
     /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
     /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
-    /// `cgreet`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// `cgreet`, `cwait`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
     /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
     #[test]
     fn c_programs_are_dynamic_by_default() {
@@ -1714,7 +1734,10 @@ mod tests {
             .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
             .map(|p| p.bin)
             .collect();
-        assert_eq!(dynamic, ["chello", "cstack", "cterm", "cgreet", "cother"]);
+        assert_eq!(
+            dynamic,
+            ["chello", "cstack", "cterm", "cgreet", "cwait", "cother"]
+        );
         // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
         assert!(!bin_names(Ramdisk::Login).contains(&"cother"));
         assert!(bin_names(Ramdisk::Login).contains(&"cterm"));

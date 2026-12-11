@@ -356,6 +356,14 @@ pub const TOUCH: sumi_args::Spec = sumi_args::Spec {
     operands: "FILE...",
 };
 
+/// `chmod` (phase 7.8; a MODE that starts with `-` is the mode, not an option).
+pub const CHMOD: sumi_args::Spec = sumi_args::Spec {
+    name: "chmod",
+    about: "Set each FILE's mode: octal (755), or [ugoa][+-=][rwx] clauses joined by commas (+x, go-w).",
+    flags: &[],
+    operands: "MODE FILE...",
+};
+
 /// `env` (its flags end at its first operand: ruling T5-C7).
 pub const ENV: sumi_args::Spec = sumi_args::Spec {
     name: "env",
@@ -479,5 +487,6 @@ pub const SUDO: sumi_args::Spec = sumi_args::Spec {
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
-    &TOUCH, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &CLEAR, &RESET, &BOOTLOG, &DEVCTL, &PASSWD, &SUDO,
+    &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
+    &PASSWD, &SUDO,
 ];

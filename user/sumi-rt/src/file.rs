@@ -1,6 +1,6 @@
 //! The file protocol's client (spec §10.5), on a connection [`ns::open`](crate::ns::open)
-//! returned for a file: [`stat`] and [`stat_full`], [`read`], [`read_all`], [`get_vmo`] and
-//! [`get_slice`]. Each
+//! returned for a file: [`stat`] and [`stat_full`], [`read`], [`read_all`], [`get_vmo`],
+//! [`get_slice`] and [`get_snapshot`]. Each
 //! request waits for its reply until a deadline (absolute; `WAIT_FOREVER` for none). Errors
 //! are protocol statuses, as in [`ns`](crate::ns).
 //!
@@ -16,7 +16,8 @@ use alloc::vec::Vec;
 
 use sumi_abi::{MSG_MAX_HANDLES, VMO_FROZEN_RIGHTS, rights};
 use sumi_proto::file::{
-    GetSlice, GetSliceReply, GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, Stat, StatReply,
+    GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, GetVmo, GetVmoReply, READ_MAX, Read,
+    ReadReply, Stat, StatReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, OK, Status, from_error};
@@ -189,6 +190,43 @@ pub fn get_slice(conn: Handle, deadline_ns: u64) -> Result<(Option<Handle>, u64)
     match (handles.as_slice(), size) {
         ([], 0) => Ok((None, 0)),
         ([slice], 1..) => Ok((Some(*slice), size)),
+        _ => {
+            close(&handles);
+            Err(BAD_MESSAGE)
+        }
+    }
+}
+
+/// A snapshot of the file (phase 7.8): a new memory object holding the file as it is now,
+/// frozen by its server (`ramfsd`, which holds the code authority), created against `quota`
+/// (given away whatever happens; too small a quota is `NO_SPACE`), and the file's size. Its
+/// handle has `READ | MAP | EXECUTE | DUPLICATE | TRANSFER`, never `WRITE`: it can be run,
+/// mapped executable and shared, and nobody writes it again. An empty file has no object:
+/// `(None, 0)`. `ACCESS_DENIED` if this connection's identity may not execute the file (its
+/// mode's `x` bit) or the connection may not read it; `UNSUPPORTED` from a server that makes
+/// no snapshots (`/boot`, `sysfsd`, or `ramfsd` without the code authority).
+pub fn get_snapshot(
+    conn: Handle,
+    quota: Handle,
+    deadline_ns: u64,
+) -> Result<(Option<Handle>, u64), Status> {
+    let (reply, handles) = request(
+        conn,
+        |b| GetSnapshot.encode(b),
+        &[quota],
+        HEADER_LEN + 8,
+        deadline_ns,
+    )?;
+    let size = match GetSnapshotReply::decode(&reply) {
+        Ok(r) => r.size,
+        Err(status) => {
+            close(&handles);
+            return Err(status);
+        }
+    };
+    match (handles.as_slice(), size) {
+        ([], 0) => Ok((None, 0)),
+        ([snapshot], 1..) => Ok((Some(*snapshot), size)),
         _ => {
             close(&handles);
             Err(BAD_MESSAGE)

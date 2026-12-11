@@ -42,13 +42,20 @@
 //!   `GetSlice`s, every handle kept, are all answered (pre-flight amendment A5: the server
 //!   holds one slice a file). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
 //!   and on the directory `/sys/etc` is `UNSUPPORTED`.
-//! - `tmp_gives_no_object` (the 7.7 fix wave; invariant P11, the owner's ruling R1 for whole
-//!   programs): a copy of a real program (`/bin/chello`) written to `/tmp` and made
-//!   executable is a file whose server hands out no memory object of it: `GetSlice` and
-//!   `GetVmo` (with a quota that would pay for the copy) are both `UNSUPPORTED`, and so
-//!   `Command` cannot start it (`Unsupported`). The kernel itself would run any readable
-//!   object handed to `spawn`: that `ramfsd` gives none is all that keeps a session from
-//!   starting a program it wrote.
+//! - `tmp_snapshot_rules` (phase 7.8 Task 5; invariants F1, F2, J13; Review Focus 3 and 5;
+//!   it was `tmp_gives_no_object`): a copy of a real program (`/bin/chello`) written to `/tmp`.
+//!   Mode `0o644`: `GetSnapshot` is `ACCESS_DENIED` and `Command` fails with
+//!   `PermissionDenied` (the execute bit). Mode `0o755`: `GetSlice` and `GetVmo` are still
+//!   `UNSUPPORTED` (`ramfsd` shares no file and copies none for any use); `GetSnapshot` gives
+//!   the file's size and a handle with exactly `VMO_FROZEN_RIGHTS` (each of those rights, and
+//!   no other, can be duplicated from it); `vmo_write` and a `MAP_WRITE` mapping are refused;
+//!   the object is whole pages, which hold the file's bytes and **zeros from its end to the
+//!   page's end**; the quota it came with is charged the file's pages while the handle lives
+//!   and nothing once it is closed. A quota one page too small: `NO_SPACE`, nothing charged.
+//!   A file of 5 bytes with the bit: a one-page snapshot holding them, then zeros; `Command`
+//!   fails with `InvalidInput` (too short to be a program) and the job's settled frames are
+//!   what they were. An empty file with the bit: size 0 and no handle; `Command` fails the
+//!   same way.
 //! - `sys_start` (phase 7.7 Task 5, invariant M6): `Command::new("/bin/id")` starts a program
 //!   of the system image from its file itself (`GetSlice`: the kernel maps its code in place)
 //!   and it runs as this session's user (`uid=1000(test) …`); `Command::new("id")` finds the
@@ -63,6 +70,15 @@
 //!   as its output: the program starts and then waits to print its first line, and the
 //!   frames the job is charged meanwhile are printed for both (a measurement: it only fails
 //!   if either does not run as it should).
+//! - `tmp_start` (phase 7.8 Task 5; Review Focus 4): a copy of `/bin/chello` in `/tmp` with
+//!   its execute bit, started with `Command`, runs from a snapshot and prints `chello`'s line;
+//!   started five times and waited for, the job's settled frames after equal those before
+//!   (each snapshot is this process's and is closed once its child has started; the child's
+//!   mappings hold it until it ends). `./stdfs.start` with `current_dir("/tmp")` runs too (a
+//!   relative program is looked up from the child's directory, as on Unix). Then what one
+//!   running copy costs its starter, printed
+//!   (`tmp_start: a started copy costs N frames`: measured as `sys_start`'s `chello`, not
+//!   asserted).
 //!
 //! With `after` (Review Focus 5 `ramfs_user_limit`), once `filler` has used up `guest`'s
 //! quarter: it writes 256 KiB to `/tmp/after` and reads them back (its own quarter is
@@ -79,13 +95,13 @@ use std::os::sumi::process::CommandExt;
 use std::os::sumi::startup;
 use std::process::{Command, ExitCode, Stdio};
 
-use sumi_abi::{Error, MAP_EXEC, MAP_WRITE};
+use sumi_abi::{Error, MAP_EXEC, MAP_WRITE, VMO_FROZEN_RIGHTS, rights};
 use sumi_proto::file::StatReply;
-use sumi_proto::{Status, UNSUPPORTED, kind};
+use sumi_proto::{NO_SPACE, Status, UNSUPPORTED, from_error, kind};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Handle, deadline_after, file, handle_close, job_usage, ns, quota_create, vm, vmo_read,
-    vmo_write,
+    Handle, deadline_after, file, handle_close, handle_duplicate, job_usage, ns, quota_create,
+    quota_used, vm, vmo_read, vmo_write,
 };
 
 const HOME: &str = "/home/test";
@@ -105,8 +121,9 @@ const CASES: &[Case] = &[
     ("sys_read_only", sys_read_only),
     ("sys_ids", sys_ids),
     ("sys_slice", sys_slice),
-    ("tmp_gives_no_object", tmp_gives_no_object),
+    ("tmp_snapshot_rules", tmp_snapshot_rules),
     ("sys_start", sys_start),
+    ("tmp_start", tmp_start),
 ];
 
 /// The system image's own file, and what it holds (xtask writes it: `image::sysimage`).
@@ -636,39 +653,267 @@ fn no_object(what: &str, got: Result<Option<Handle>, Status>) -> Result<(), Stri
     }
 }
 
-fn tmp_gives_no_object() -> Result<(), String> {
+/// The pages a file of `len` bytes fills (one at least: what a quota for it holds).
+fn pages_of(len: u64) -> u64 {
+    len.div_ceil(PAGE).max(1)
+}
+
+/// A quota of `pages` and a read-only duplicate of it, to watch what it is charged after the
+/// quota itself is given away.
+fn watched_quota(pages: u64) -> Result<(Handle, Handle), String> {
+    let quota = quota_create(pages).map_err(|e| format!("quota_create: {e:?}"))?;
+    match handle_duplicate(quota, rights::READ) {
+        Ok(watch) => Ok((quota, watch)),
+        Err(e) => {
+            close(&[quota]);
+            Err(format!("a duplicate of the quota: {e:?}"))
+        }
+    }
+}
+
+/// `GetSnapshot` of `path` against a quota of `pages`: what it answered, and the pages the
+/// quota is charged right after the answer.
+fn snapshot_of(
+    path: &str,
+    pages: u64,
+) -> Result<(Result<(Option<Handle>, u64), Status>, u64), String> {
+    let (quota, watch) = watched_quota(pages)?;
+    let got = open_raw(path).map(|(conn, _)| {
+        let got = file::get_snapshot(conn, quota, deadline_after(ANSWER_NS));
+        close(&[conn]);
+        got
+    });
+    if got.is_err() {
+        close(&[quota]);
+    }
+    let used = quota_used(watch).map_err(|e| format!("quota_used: {e:?}"));
+    close(&[watch]);
+    match (got, used) {
+        (Ok(got), Ok(used)) => Ok((got, used)),
+        (Ok(got), Err(why)) => {
+            if let Ok((object, _)) = got {
+                close(object.as_slice());
+            }
+            Err(why)
+        }
+        (Err(why), _) => Err(why),
+    }
+}
+
+/// `Command` on `path` must fail with `kind` (its child, if one started, is waited for).
+fn start_fails(path: &str, kind: ErrorKind) -> Result<(), String> {
+    match Command::new(path).arg("x").stdout(Stdio::null()).spawn() {
+        Ok(mut child) => {
+            let _ = child.wait();
+            Err(format!("{path} started"))
+        }
+        Err(e) if e.kind() == kind => Ok(()),
+        Err(e) => Err(format!(
+            "starting {path}: {e} ({:?}), wanted {kind:?}",
+            e.kind()
+        )),
+    }
+}
+
+/// The snapshot `object` of a file holding `bytes`: of exactly `VMO_FROZEN_RIGHTS`, never
+/// written, whole pages holding the bytes and zeros after them.
+fn check_snapshot(object: Handle, bytes: &[u8]) -> Result<(), String> {
+    let kernel = |what: &'static str| move |e: Error| format!("{what}: {e:?}");
+    let denied = Err(Error::AccessDenied);
+    // Exactly its rights: all of them together duplicate, and no other one alone does.
+    let all = handle_duplicate(object, VMO_FROZEN_RIGHTS).map_err(kernel("its rights"))?;
+    close(&[all]);
+    for bit in (0..32)
+        .map(|i| 1u32 << i)
+        .filter(|b| b & VMO_FROZEN_RIGHTS == 0)
+    {
+        if let Ok(extra) = handle_duplicate(object, bit) {
+            close(&[extra]);
+            return Err(format!("the snapshot has the right {bit:#x} too"));
+        }
+    }
+    let len = pages_of(bytes.len() as u64) * PAGE;
+    // Whole pages: the last byte reads, the next does not.
+    let mut byte = [0u8; 1];
+    vmo_read(object, len - 1, &mut byte).map_err(kernel("its last byte"))?;
+    if vmo_read(object, len, &mut byte).is_ok() {
+        return Err(format!("the snapshot is longer than {len} bytes"));
+    }
+    if vmo_write(object, 0, b"x") != denied {
+        return Err("vmo_write on the snapshot was not refused".into());
+    }
+    if vm::map_anywhere(object, len, MAP_WRITE).is_ok() {
+        return Err("a writable mapping of the snapshot was not refused".into());
+    }
+    let at = vm::map_anywhere(object, len, 0).map_err(kernel("map the snapshot read-only"))?;
+    // SAFETY: `len` bytes of the object are mapped readable at `at` until `unmap` below, and
+    // nobody can write a frozen object.
+    let pages = unsafe { core::slice::from_raw_parts(at as *const u8, len as usize) };
+    let held = pages[..bytes.len()] == *bytes;
+    let zeros = pages[bytes.len()..].iter().all(|&b| b == 0);
+    vm::unmap(at, len).map_err(kernel("unmap"))?;
+    match (held, zeros) {
+        (true, true) => Ok(()),
+        (false, _) => Err("the snapshot does not hold the file".into()),
+        (true, false) => Err("the snapshot's last page is not zeros after the file".into()),
+    }
+}
+
+fn tmp_snapshot_rules() -> Result<(), String> {
     const COPY: &str = "/tmp/stdfs.prog";
-    // A real program, where the session may write, and executable.
+    const FIVE: &str = "/tmp/stdfs.five";
+    const EMPTY: &str = "/tmp/stdfs.empty";
+    // A real program, where the session may write.
     let program = ok(fs::read("/bin/chello"), "read /bin/chello")?;
     ok(fs::write(COPY, &program), "write the copy")?;
-    let checked = (|| {
-        ok(
-            fs::set_permissions(COPY, fs::Permissions::from_mode(0o755)),
-            "make the copy executable",
-        )?;
-        let (conn, _) = open_raw(COPY)?;
-        let slice = file::get_slice(conn, deadline_after(ANSWER_NS)).map(|(slice, _)| slice);
-        // A quota that would pay for the whole copy (given away whatever the answer).
-        let copy = quota_create((program.len() as u64).div_ceil(PAGE).max(1))
-            .map_err(|e| format!("quota: {e:?}"))
-            .map(|quota| {
-                file::get_vmo(conn, quota, deadline_after(ANSWER_NS)).map(|(vmo, _)| Some(vmo))
-            });
-        close(&[conn]);
-        no_object("GetSlice", slice)?;
-        no_object("GetVmo", copy?)?;
-        // So nothing starts from it: `Command` asks for the file itself, then for a copy.
-        match Command::new(COPY).arg("x").stdout(Stdio::null()).spawn() {
-            Ok(mut child) => {
-                let _ = child.wait();
-                Err(format!("{COPY} started"))
-            }
-            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(()),
-            Err(e) => Err(format!("starting {COPY}: {e} ({:?})", e.kind())),
-        }
-    })();
-    ok(fs::remove_file(COPY), "remove the copy")?;
+    ok(fs::write(FIVE, b"hello"), "write the five bytes")?;
+    ok(fs::write(EMPTY, b""), "write the empty file")?;
+    let job = startup::take("job").ok_or("no job handle")?;
+    let checked = snapshot_rules(&program, Handle(job.as_raw_handle()), COPY, FIVE, EMPTY);
+    for path in [COPY, FIVE, EMPTY] {
+        ok(fs::remove_file(path), &format!("remove {path}"))?;
+    }
     checked
+}
+
+fn snapshot_rules(
+    program: &[u8],
+    job: Handle,
+    copy: &str,
+    five: &str,
+    empty: &str,
+) -> Result<(), String> {
+    let mode = |path: &str, mode: u32| {
+        ok(
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)),
+            &format!("chmod {mode:o} {path}"),
+        )
+    };
+    let pages = pages_of(program.len() as u64);
+    // Without the execute bit: no snapshot, nothing charged, no start.
+    mode(copy, 0o644)?;
+    match snapshot_of(copy, pages)? {
+        (Err(s), 0) if s == from_error(Error::AccessDenied) => {}
+        (Ok((object, _)), _) => {
+            close(object.as_slice());
+            return Err("GetSnapshot without the execute bit gave a snapshot".into());
+        }
+        (Err(s), used) => {
+            return Err(format!(
+                "GetSnapshot without the execute bit: {} ({used} pages charged)",
+                StatusName(s)
+            ));
+        }
+    }
+    start_fails(copy, ErrorKind::PermissionDenied)?;
+    // With it.
+    mode(copy, 0o755)?;
+    let (conn, _) = open_raw(copy)?;
+    let slice = file::get_slice(conn, deadline_after(ANSWER_NS)).map(|(slice, _)| slice);
+    // A quota that would pay for the whole copy (given away whatever the answer).
+    let vmo = quota_create(pages)
+        .map_err(|e| format!("quota: {e:?}"))
+        .map(|quota| {
+            file::get_vmo(conn, quota, deadline_after(ANSWER_NS)).map(|(vmo, _)| Some(vmo))
+        });
+    close(&[conn]);
+    no_object("GetSlice", slice)?;
+    no_object("GetVmo", vmo?)?;
+    let (quota, watch) = watched_quota(pages)?;
+    let got = open_raw(copy).map(|(conn, _)| {
+        let got = file::get_snapshot(conn, quota, deadline_after(ANSWER_NS));
+        close(&[conn]);
+        got
+    });
+    if got.is_err() {
+        close(&[quota]);
+    }
+    let checked = (|| {
+        let (object, size) = match got? {
+            Ok((Some(object), size)) => (object, size),
+            Ok((None, size)) => return Err(format!("GetSnapshot gave no object ({size} bytes)")),
+            Err(s) => return Err(format!("GetSnapshot with the bit: {}", StatusName(s))),
+        };
+        let checked = (|| {
+            if size != program.len() as u64 {
+                return Err(format!(
+                    "GetSnapshot says {size} bytes of {}",
+                    program.len()
+                ));
+            }
+            check_snapshot(object, program)?;
+            let used = quota_used(watch).map_err(|e| format!("quota_used: {e:?}"))?;
+            if used != pages {
+                return Err(format!("the quota is charged {used} pages, not {pages}"));
+            }
+            Ok(())
+        })();
+        close(&[object]);
+        checked?;
+        let used = quota_used(watch).map_err(|e| format!("quota_used: {e:?}"))?;
+        if used != 0 {
+            return Err(format!(
+                "the quota is charged {used} pages after the snapshot's end"
+            ));
+        }
+        Ok(())
+    })();
+    close(&[watch]);
+    checked?;
+    // A quota one page too small: no room, nothing charged.
+    match snapshot_of(copy, pages - 1)? {
+        (Err(NO_SPACE), 0) => {}
+        (Ok((object, _)), _) => {
+            close(object.as_slice());
+            return Err("GetSnapshot with a quota a page too small gave a snapshot".into());
+        }
+        (Err(s), used) => {
+            return Err(format!(
+                "GetSnapshot with a quota a page too small: {} ({used} pages charged)",
+                StatusName(s)
+            ));
+        }
+    }
+    // Review Focus 3: a file with the bit that is no program. Five bytes: one page of them,
+    // then zeros; refused at the start, and nothing it took is kept.
+    mode(five, 0o755)?;
+    match snapshot_of(five, 1)? {
+        (Ok((Some(object), 5)), 1) => {
+            let checked = check_snapshot(object, b"hello");
+            close(&[object]);
+            checked?;
+        }
+        (Ok((object, size)), used) => {
+            close(object.as_slice());
+            return Err(format!(
+                "five bytes gave {size} bytes, {used} pages charged"
+            ));
+        }
+        (Err(s), _) => return Err(format!("GetSnapshot of five bytes: {}", StatusName(s))),
+    }
+    // Once to warm up (this process's own heap may grow at a first failure), then measured.
+    start_fails(five, ErrorKind::InvalidInput)?;
+    let before = settled_frames(job)?;
+    start_fails(five, ErrorKind::InvalidInput)?;
+    let after = settled_frames(job)?;
+    if after != before {
+        return Err(format!(
+            "a refused start of five bytes left the job at {after} frames, not {before}"
+        ));
+    }
+    // An empty file with the bit: no object at all.
+    mode(empty, 0o755)?;
+    match snapshot_of(empty, 1)? {
+        (Ok((None, 0)), 0) => {}
+        (Ok((object, size)), used) => {
+            close(object.as_slice());
+            return Err(format!(
+                "an empty file gave {size} bytes, {used} pages charged"
+            ));
+        }
+        (Err(s), _) => return Err(format!("GetSnapshot of an empty file: {}", StatusName(s))),
+    }
+    start_fails(empty, ErrorKind::InvalidInput)
 }
 
 /// After `filler`: `test`'s own quarter is untouched by `guest`'s.
@@ -783,6 +1028,68 @@ fn sys_start() -> Result<(), String> {
 
 /// What `chello one` prints first.
 const CHELLO_SAID: &[u8] = b"chello  argc 2 argv[1] one tls 9\n";
+
+/// A copy of `/bin/chello` in `/tmp` with its execute bit (Review Focus 4): it runs from a
+/// snapshot; five starts leave the job as it was; what one running copy costs is printed.
+fn tmp_start() -> Result<(), String> {
+    const COPY: &str = "/tmp/stdfs.start";
+    let program = ok(fs::read("/bin/chello"), "read /bin/chello")?;
+    ok(fs::write(COPY, &program), "write the copy")?;
+    let checked = (|| {
+        ok(
+            fs::set_permissions(COPY, fs::Permissions::from_mode(0o755)),
+            "make the copy executable",
+        )?;
+        let job = startup::take("job").ok_or("no job handle")?;
+        let job = Handle(job.as_raw_handle());
+        let run = || -> Result<(), String> {
+            let out = ok(
+                Command::new(COPY).arg("one").stdin(Stdio::null()).output(),
+                &format!("starting {COPY}"),
+            )?;
+            if out.status.code() != Some(3) || out.stdout != CHELLO_SAID {
+                return Err(format!(
+                    "{COPY}: {} and printed {:?} ({:?} on stderr)",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(())
+        };
+        // The first start also warms this process up (its heap, its pipes).
+        run()?;
+        let before = settled_frames(job)?;
+        for _ in 0..5 {
+            run()?;
+        }
+        let after = settled_frames(job)?;
+        if after != before {
+            return Err(format!(
+                "five starts of {COPY} left the job at {after} frames, not {before}"
+            ));
+        }
+        // A relative program is looked up from the child's working directory, as on Unix
+        // (Fude runs `./prog` after `cd` with the directory set on the command only).
+        let out = ok(
+            Command::new("./stdfs.start")
+                .arg("one")
+                .current_dir("/tmp")
+                .stdin(Stdio::null())
+                .output(),
+            "starting ./stdfs.start from /tmp",
+        )?;
+        if out.status.code() != Some(3) || out.stdout != CHELLO_SAID {
+            return Err(format!("./stdfs.start from /tmp: {}", out.status));
+        }
+        let cost = started_c_cost(job, COPY)?;
+        println!("tmp_start: a started copy costs {cost} frames");
+        Ok(())
+    })();
+    let _ = fs::remove_file("/tmp/c.out");
+    ok(fs::remove_file(COPY), "remove the copy")?;
+    checked
+}
 
 /// The frames `program one` (`chello`, linked either way) costs the job `job` once it has
 /// started and waits. Its output is a pipe that is already full, so its first line, which

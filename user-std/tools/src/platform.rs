@@ -1,5 +1,6 @@
 //! The tools' platform parts (ruling L17), in one place: a node's mode, owner, group and time,
-//! the mode of new folders, setting a file's time, the names of owners and groups; and for the
+//! the mode of new folders, setting a node's mode (phase 7.8: the server's `SetMode`, which
+//! only the node's owner may ask), setting a file's time, the names of owners and groups; and for the
 //! system tools (plan 7e Task 6) who the process runs as, the time since boot, the system log,
 //! the job connection's modes and running a command.
 //!
@@ -16,9 +17,9 @@ use std::io;
 use std::path::Path;
 
 #[cfg(target_os = "sumi")]
-use std::os::sumi::fs::{DirBuilderExt, MetadataExt};
+use std::os::sumi::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 #[cfg(not(target_os = "sumi"))]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 /// The mode bits of `m` (`0o7777`: the `rwx` bits and the sticky bit).
 #[must_use]
@@ -52,6 +53,15 @@ pub fn mtime_ns(m: &Metadata) -> u64 {
     let secs = u64::try_from(m.mtime()).unwrap_or(0);
     let nanos = u64::try_from(m.mtime_nsec()).unwrap_or(0);
     secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+/// Sets the mode of the node at `path` to `mode` (its `0o7777` bits).
+///
+/// # Errors
+///
+/// What the node's server answers: `PermissionDenied` for a node of someone else's.
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777))
 }
 
 /// Makes `builder` make folders of `mode`.

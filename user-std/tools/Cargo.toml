@@ -113,6 +113,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "chmod"
+path = "src/bin/chmod.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "env"
 path = "src/bin/env.rs"
 test = false

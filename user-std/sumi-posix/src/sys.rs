@@ -17,7 +17,7 @@ use sumi_abi::{
     MSG_MAX_BYTES, MSG_MAX_HANDLES, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE,
 };
 use sumi_proto::ctl::Message;
-use sumi_proto::dir::{Mkdir, Rename, Unlink};
+use sumi_proto::dir::{Mkdir, Rename, SetMode, Unlink};
 use sumi_proto::file::{READ_MAX, Read, ReadReply, Stat, StatReply, WRITE_MAX, Write, WriteReply};
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::rtc::{GetTime, Time};
@@ -30,7 +30,7 @@ use crate::calls::{Os, Posix, Road};
 use crate::errno::{
     EACCES, EAGAIN, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPIPE, Errno, from_error, from_status,
 };
-use crate::mem::{Access, Space};
+use crate::mem::{Access, PAGE, Space};
 
 /// The process's Linux state, from `_start`'s [`install`] on.
 static POSIX: Mutex<Option<Posix<Sumi>>> = Mutex::new(None);
@@ -283,6 +283,10 @@ impl Space for Sumi {
         sumi_rt::vmo_write(object, offset, bytes).map_err(from_error)
     }
 
+    fn read_object(&mut self, object: Handle, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        sumi_rt::vmo_read(object, offset, buf).map_err(from_error)
+    }
+
     fn map_object(
         &mut self,
         object: Handle,
@@ -293,7 +297,8 @@ impl Space for Sumi {
         replace: bool,
     ) -> Result<(), Errno> {
         // The kernel asks the handle for the right each flag needs: `MAP_EXEC` works only
-        // on an object that carries `EXECUTE`, which only the system image's do (M12).
+        // on an object that carries `EXECUTE`, which only frozen ones do: the system
+        // image's (M12) and snapshots (M15).
         let access = match access {
             Access::Read => 0,
             Access::Write => MAP_WRITE,
@@ -404,6 +409,22 @@ impl Os for Sumi {
         }
     }
 
+    fn file_snapshot(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno> {
+        // A quota of the file's pages (at least one) from this process's own job, as `std`'s
+        // `Command` asks: the snapshot is the process's memory, for as long as it maps it.
+        let pages = self.stat(conn)?.size.div_ceil(PAGE).max(1);
+        let quota = sumi_rt::quota_create(pages).map_err(from_error)?;
+        // The quota goes with the request whatever happens. `UNSUPPORTED` (`/boot`, the
+        // image's) is `ENOTSUP`, `ACCESS_DENIED` (no execute bit) `EACCES`; a file that
+        // grew past the quota meanwhile, or a job with no room, `ENOMEM`.
+        match sumi_rt::file::get_snapshot(conn, quota, WAIT_FOREVER) {
+            Ok((Some(object), size)) => Ok(Some((object, size))),
+            Ok((None, _)) => Ok(None),
+            Err(sumi_proto::NO_SPACE) => Err(ENOMEM),
+            Err(status) => Err(from_status(status)),
+        }
+    }
+
     fn close(&mut self, h: Handle) {
         let _ = sumi_rt::handle_close(h);
     }
@@ -414,6 +435,10 @@ impl Os for Sumi {
 
     fn unlink(&mut self, road: Road, dir: &str, name: &str) -> Result<(), Errno> {
         self.dir_request(road, dir, |b| Unlink { path: name }.encode(b))
+    }
+
+    fn set_mode(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), Errno> {
+        self.dir_request(road, dir, |b| SetMode { path: name, mode }.encode(b))
     }
 
     fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), Errno> {
