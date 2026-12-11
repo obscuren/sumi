@@ -33,8 +33,9 @@ pub const SOURCE: &str = "third_party/tcc";
 pub const OUT: &str = "target/tcc";
 /// Sumi's own files beside TCC's (`config.h`), relative to the repository root.
 const SUMI: &str = "third_party/tcc/sumi";
-/// The test sources [`check`] compiles, relative to the repository root.
-const TESTS: &str = "user/c/tcctest";
+/// The test sources [`check`] compiles, relative to the repository root (the fude-tcc boots
+/// compile them on Sumi: [`crate::user::test_sources`]).
+const TESTS: &str = crate::user::TEST_SOURCES;
 /// The members of `libtcc1.a`, in TCC's `lib/`: upstream's list for x86-64 Linux (its
 /// `lib/Makefile`: `libtcc1.o`, `COMMON_O`, `va_list.o`, `dsohandle.o`), without what a native
 /// build adds for `-run`, backtraces and bounds checking (`runmain`, `tcov`, `bt-*`, `bcheck`).
@@ -311,12 +312,14 @@ pub fn imports_for_run(undefined: &[String]) -> Option<&'static str> {
 ///   1, on the build that runs on Sumi; the Mac build is never native, so its refusal of `-run`
 ///   shows nothing of it);
 /// - `tcc_program_is_dynamic`: `hello.c`, linked by the Mac's build, passes
-///   [`crate::pie::check_layout_dynamic`] (patches 2 and 3);
+///   [`crate::pie::check_layout_dynamic`] (patches 2 and 3), and so does `relro.c`, whose
+///   constant table of a function pointer needs a relocation; neither has a relocation in a
+///   read-only segment (`DT_TEXTREL`, [`no_text_relocation`]);
 /// - `tcc_library_is_a_library`: `t.c` with `-shared` passes
 ///   [`crate::pie::check_layout_library`] (patches 2 and 3), and so does `t.c` with `-shared
 ///   -nostdlib`: musl's start files carry `.note.GNU-stack` (musl is assembled with
 ///   `-Wa,--noexecstack`), so with them TCC writes `PT_GNU_STACK` unpatched; without any
-///   input that has the note only patch 3 writes it;
+///   input that has the note only patch 3 writes it; neither has `DT_TEXTREL`;
 /// - `tcc_program_has_no_copy_relocation`: `env.c`, which reads `environ` and `stdout` of
 ///   `libc.so`, is `ET_DYN` and its dynamic table holds no `R_X86_64_COPY` (ruling 78-D12);
 /// - `tcc_compiles_forty_headers`: `forty.c` compiles with `-c` (risk 1);
@@ -356,16 +359,25 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
             }
         },
         &|| {
-            crate::pie::check_layout_dynamic(&tcc(&[], "hello.c", "hello")?)
-                .map_err(|e| format!("hello.c {e}"))
+            let hello = tcc(&[], "hello.c", "hello")?;
+            crate::pie::check_layout_dynamic(&hello).map_err(|e| format!("hello.c {e}"))?;
+            no_text_relocation(&hello, "hello.c")?;
+            // A constant table of a function pointer: a relocation in read-only data, which
+            // must land in the RELRO run, not in a read-only segment.
+            let relro = tcc(&[], "relro.c", "relro")?;
+            crate::pie::check_layout_dynamic(&relro).map_err(|e| format!("relro.c {e}"))?;
+            no_text_relocation(&relro, "relro.c")
         },
         &|| {
-            crate::pie::check_layout_library(&tcc(&["-shared"], "t.c", "t.so")?)
-                .map_err(|e| format!("t.c -shared {e}"))?;
+            let library = tcc(&["-shared"], "t.c", "t.so")?;
+            crate::pie::check_layout_library(&library).map_err(|e| format!("t.c -shared {e}"))?;
+            no_text_relocation(&library, "t.c -shared")?;
             // TCC's own object alone: no start file or library brings a `.note.GNU-stack`,
             // so only patch 3 gives it the header.
-            crate::pie::check_layout_library(&tcc(&["-shared", "-nostdlib"], "t.c", "t0.so")?)
-                .map_err(|e| format!("t.c -shared -nostdlib {e}"))
+            let bare = tcc(&["-shared", "-nostdlib"], "t.c", "t0.so")?;
+            crate::pie::check_layout_library(&bare)
+                .map_err(|e| format!("t.c -shared -nostdlib {e}"))?;
+            no_text_relocation(&bare, "t.c -shared -nostdlib")
         },
         &|| {
             let env = tcc(&[], "env.c", "env")?;
@@ -412,7 +424,8 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
         return Err(failed.join("\n"));
     }
     Ok(format!(
-        "{} imports none of {}; hello.c dynamic, t.c a library, env.c ET_DYN with no copy \
+        "{} imports none of {}; hello.c and relro.c dynamic, t.c a library, none with DT_TEXTREL, \
+         env.c ET_DYN with no copy \
          relocation, forty headers compile, -run refused ({})",
         built.tcc.display(),
         NOT_IMPORTED.join(", "),
@@ -422,6 +435,19 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
 
 /// `R_X86_64_COPY`.
 const R_COPY: u32 = 5;
+
+/// An error if the dynamic file `elf` (`what`) has a relocation in a read-only segment
+/// (`DT_TEXTREL`, or `DF_TEXTREL` in `DT_FLAGS`): its loader would have to write code or
+/// read-only data (Task 9's review, m3).
+fn no_text_relocation(elf: &[u8], what: &str) -> Result<(), String> {
+    let table = crate::pie::dynamic_table(elf).map_err(|e| format!("{what} {e}"))?;
+    if table.textrel {
+        return Err(format!(
+            "{what} has relocations in a read-only segment (DT_TEXTREL)"
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,9 @@
  * (`chello`) and makes /tmp/go: the copy, running from a snapshot of its file, must go on
  * and print its own second line, not the new file's. Waiting for /tmp/go, not for a fixed
  * time, tells the order apart: the overwrite is done before the second line, whatever the
- * machine's speed.
+ * machine's speed. The fude-tcc boot does the same with this source compiled by TCC on Sumi
+ * (Task 10: user/c/tcctest/wait.c is a link to this file, and the login image holds it as
+ * /sys/share/test/tcc/wait.c).
  *
  * It prints `cwait: one` (flushed: its output is a file), then looks for /tmp/go every 50 ms
  * for at most 10 s: `cwait: two` and 0 when it is there, `cwait: no /tmp/go after 10 s` and 1

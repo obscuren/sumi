@@ -1174,9 +1174,58 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
 
 /// The names of the programs the system image of `ramdisk`'s build holds in its `bin/` folder
 /// (`/sys/bin` on Sumi, seen as `/bin`), sorted: what `ls /bin` lists (plan 7e Task 5's
-/// pipeline count, ruling L16; phase 7.7 Task 4). Doom's is not among them.
+/// pipeline count, ruling L16; phase 7.7 Task 4). Doom's is not among them. The compiler's
+/// two names (`cc` and `tcc`, phase 7.8 Task 10) are, in an image that holds the C library:
+/// the image puts them there with the library ([`crate::image::COMPILER`]), not from
+/// [`PROGRAMS`].
 pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
-    names_in_bin(PROGRAMS.iter().filter_map(|p| p.in_image(ramdisk)))
+    let compiler = if crate::image::holds_c_library(ramdisk, false) {
+        &crate::image::COMPILER[..]
+    } else {
+        &[]
+    };
+    names_in_bin(
+        PROGRAMS
+            .iter()
+            .filter_map(|p| p.in_image(ramdisk))
+            .chain(compiler.iter().copied()),
+    )
+}
+
+/// The folder of the C test sources the fude-tcc boots compile on Sumi (phase 7.8 Task 10),
+/// from the repository's root; xtask's own check of TCC compiles some of them on the Mac
+/// ([`crate::tcc::check`]).
+pub const TEST_SOURCES: &str = "user/c/tcctest";
+
+/// Where the test sources go in the system image (`/sys/share/test/tcc/` on Sumi).
+pub const TEST_SOURCES_IN_IMAGE: &str = "share/test/tcc";
+
+/// The C test sources the system image of `ramdisk`'s build holds, as `(image path, bytes)`:
+/// every file of [`TEST_SOURCES`] under [`TEST_SOURCES_IN_IMAGE`], in the login image only
+/// (and so the Doom boot's), as the session test programs are; none elsewhere. Read as data
+/// (mode `0o644` in the image), not built.
+pub fn test_sources(root: &Path, ramdisk: Ramdisk) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !In::Login.holds(ramdisk) {
+        return Ok(Vec::new());
+    }
+    let dir = root.join(TEST_SOURCES);
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if path.is_file() {
+            names.push(path);
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((format!("{TEST_SOURCES_IN_IMAGE}/{name}"), bytes))
+        })
+        .collect()
 }
 
 /// The names of the programs `ramdisk` holds in its own `bin/` folder (`/boot/bin` on Sumi),
@@ -1535,6 +1584,56 @@ mod tests {
                 assert_eq!(p.in_image(ramdisk), Some(path.as_str()), "{tool}");
                 assert_eq!(p.in_ramdisk(ramdisk), None, "{tool}");
             }
+        }
+    }
+
+    /// Phase 7.8 Task 10: every file of `user/c/tcctest` (the fude-tcc boots' sources, and
+    /// `wait.c`, which is `cwait`'s own source) goes into the login image under
+    /// `share/test/tcc/`, the bytes as they are, and into the Doom boot's, which is the login
+    /// image's; into no other.
+    #[test]
+    fn the_test_sources_are_in_the_login_image_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let login = test_sources(&root, Ramdisk::Login).unwrap();
+        let names: Vec<&str> = login
+            .iter()
+            .map(|(path, _)| path.strip_prefix("share/test/tcc/").unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "bad.c", "dl.c", "env.c", "forty.c", "hello.c", "relro.c", "t.c", "uset.c",
+                "wait.c"
+            ]
+        );
+        for (path, bytes) in &login {
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(
+                bytes,
+                &std::fs::read(root.join(TEST_SOURCES).join(name)).unwrap(),
+                "{path}"
+            );
+        }
+        let wait = &login
+            .iter()
+            .find(|(p, _)| p.ends_with("/wait.c"))
+            .unwrap()
+            .1;
+        assert_eq!(
+            wait,
+            &std::fs::read(root.join("user/c/cwait/cwait.c")).unwrap()
+        );
+        // `bad.c`'s error is on its third line (the fude-tcc boot's `t6` looks for it).
+        let bad = &login.iter().find(|(p, _)| p.ends_with("/bad.c")).unwrap().1;
+        let third = String::from_utf8_lossy(bad)
+            .lines()
+            .nth(2)
+            .unwrap()
+            .to_owned();
+        assert_eq!(third, "{ return 0 +; }");
+        assert_eq!(test_sources(&root, Ramdisk::Doom).unwrap(), login);
+        for which in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            assert!(test_sources(&root, which).unwrap().is_empty(), "{which:?}");
         }
     }
 

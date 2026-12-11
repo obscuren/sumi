@@ -27,8 +27,11 @@
 //!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4). The C library is there
 //!   (phase 7.7 Task 6): `/sys/etc` also lists `ld-musl-x86_64.path`, which reads `/sys/lib`;
 //!   `/sys/lib` lists `libc.so`, `ld-musl-x86_64.so.1` (two names of one file: the same
-//!   length) and the four start files; there is no `/sys/include` (the headers stay out of
-//!   the image in phase 7.7: ruling 77-T6-headers).
+//!   length) and the four start files. The compiler is there (phase 7.8 Task 10): the
+//!   headers (`/sys/include/stdio.h`, `sumi-posix`'s `/sys/include/sumi/interrupt.h`), TCC's
+//!   own folder (`/sys/lib/tcc/include/tccdefs.h`, `/sys/lib/tcc/libtcc1.a`), each a file
+//!   with bytes, and `/bin/cc` and `/bin/tcc` stat to one `(service_id, file_id)`: one file
+//!   of the image under two names.
 //! - `sys_read_only`: creating `/sys/x` and `/bin/x` is `PermissionDenied`, and so is opening
 //!   `/sys/etc/image` to write; making a directory in `/sys` and removing `/sys/etc/image`
 //!   fail, and the file reads as before.
@@ -79,6 +82,13 @@
 //!   running copy costs its starter, printed
 //!   (`tmp_start: a started copy costs N frames`: measured as `sys_start`'s `chello`, not
 //!   asserted).
+//! - `tcc_cost` (phase 7.8 Task 10; spec §6's measurements; pre-flight A15): `tcc -o
+//!   /tmp/stdfs.h /sys/share/test/tcc/hello.c`, started in a job of its own below this
+//!   process's, must end with 0 and leave a file. While it runs its job's usage is read every
+//!   20 ms, and the time it took, the largest frames and kernel bytes read and the size it
+//!   wrote are printed (`tcc_cost: N ms, F frames and K kernel bytes at most (sampled every
+//!   20 ms), B bytes written`: a measurement, not asserted; the job's report has no peak and
+//!   no handle count).
 //!
 //! With `after` (Review Focus 5 `ramfs_user_limit`), once `filler` has used up `guest`'s
 //! quarter: it writes 256 KiB to `/tmp/after` and reads them back (its own quarter is
@@ -90,7 +100,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::sumi::fs::{MetadataExt, PermissionsExt};
-use std::os::sumi::handle::AsRawHandle;
+use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::sumi::process::CommandExt;
 use std::os::sumi::startup;
 use std::process::{Command, ExitCode, Stdio};
@@ -100,8 +110,8 @@ use sumi_proto::file::StatReply;
 use sumi_proto::{NO_SPACE, Status, UNSUPPORTED, from_error, kind};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Handle, deadline_after, file, handle_close, handle_duplicate, job_usage, ns, quota_create,
-    quota_used, vm, vmo_read, vmo_write,
+    Handle, deadline_after, file, handle_close, handle_duplicate, job_create, job_usage, ns,
+    quota_create, quota_used, vm, vmo_read, vmo_write,
 };
 
 const HOME: &str = "/home/test";
@@ -124,6 +134,7 @@ const CASES: &[Case] = &[
     ("tmp_snapshot_rules", tmp_snapshot_rules),
     ("sys_start", sys_start),
     ("tmp_start", tmp_start),
+    ("tcc_cost", tcc_cost),
 ];
 
 /// The system image's own file, and what it holds (xtask writes it: `image::sysimage`).
@@ -412,10 +423,31 @@ fn sys_tree() -> Result<(), String> {
             linker.len()
         ));
     }
-    // The headers are not in the image in phase 7.7 (ruling 77-T6-headers: they cost the
-    // machine room nothing here uses yet; xtask's `HEADERS_IN_IMAGE`, for phase 7.8).
-    if fs::metadata("/sys/include").is_ok() {
-        return Err("/sys/include is there: the headers were to stay out of the image".into());
+    // Phase 7.8 Task 10: the compiler and what it reads. The C library's headers, musl's and
+    // `sumi-posix`'s own; TCC's folder (`{B}`): its run-time library and its headers.
+    for file in [
+        "/sys/include/stdio.h",
+        "/sys/include/sumi/interrupt.h",
+        "/sys/lib/tcc/include/tccdefs.h",
+        "/sys/lib/tcc/libtcc1.a",
+    ] {
+        let meta = ok(fs::metadata(file), file)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!(
+                "{file}: a file? {}, {} bytes",
+                meta.is_file(),
+                meta.len()
+            ));
+        }
+    }
+    // `cc` is a second name of `tcc` (ruling 78-D11): one file of the image, one id.
+    let (cc, tcc) = (stat_raw("/bin/cc")?, stat_raw("/bin/tcc")?);
+    if (cc.service_id, cc.file_id) != (tcc.service_id, tcc.file_id) || tcc.file_id == 0 {
+        return Err(format!(
+            "/bin/cc is {:?}, /bin/tcc {:?}: not one file",
+            (cc.service_id, cc.file_id),
+            (tcc.service_id, tcc.file_id)
+        ));
     }
     Ok(())
 }
@@ -1146,6 +1178,74 @@ fn started_c_cost(job: Handle, program: &str) -> Result<u64, String> {
         ));
     }
     Ok(cost)
+}
+
+/// How often [`tcc_cost`] reads the compiler's job.
+const SAMPLE_MS: u64 = 20;
+
+/// What one compile costs (phase 7.8 Task 10; spec §6's measurements; pre-flight A15): `tcc`
+/// compiles and links `hello.c` into `/tmp/stdfs.h`, started in a job of its own below this
+/// process's, which holds nothing else. While it runs the job's usage is read every
+/// [`SAMPLE_MS`] ms (the job's report gives what it is charged now: no peak and no handles),
+/// and the largest frames and kernel bytes read are printed with the time the compile took
+/// (a measurement, not asserted). It must end with 0 and leave a file.
+fn tcc_cost() -> Result<(), String> {
+    const OUT: &str = "/tmp/stdfs.h";
+    let job = startup::take("job").ok_or("no job handle")?;
+    let own = job_create(
+        Handle(job.as_raw_handle()),
+        &sumi_abi::JobLimits::UNLIMITED,
+        0,
+    )
+    .map_err(|e| format!("job_create: {e:?}"))?;
+    let measured = (|| {
+        let given = handle_duplicate(own, sumi_abi::JOB_RIGHTS)
+            .map_err(|e| format!("duplicating the job: {e:?}"))?;
+        // SAFETY: `given` is a handle this process owns and gives to the command alone.
+        let given = unsafe { OwnedHandle::from_raw_handle(given.0) };
+        let started = std::time::Instant::now();
+        let mut child = ok(
+            Command::new("/bin/tcc")
+                .args(["-o", OUT, "/sys/share/test/tcc/hello.c"])
+                .job(given)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn(),
+            "starting tcc",
+        )?;
+        let (mut frames, mut kernel_bytes) = (0, 0);
+        let status = loop {
+            if let Ok(usage) = job_usage(own) {
+                frames = frames.max(usage.frames);
+                kernel_bytes = kernel_bytes.max(usage.kernel_bytes);
+            }
+            if let Some(status) = ok(child.try_wait(), "asking for tcc's end")? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(SAMPLE_MS));
+        };
+        let ms = started.elapsed().as_millis();
+        let mut said = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut said);
+        }
+        if !status.success() {
+            return Err(format!("tcc hello.c: {status} ({said:?} on stderr)"));
+        }
+        let len = ok(fs::metadata(OUT), &format!("the size of {OUT}"))?.len();
+        if len == 0 {
+            return Err(format!("tcc hello.c ended with 0 and {OUT} is empty"));
+        }
+        println!(
+            "tcc_cost: {ms} ms, {frames} frames and {kernel_bytes} kernel bytes at most \
+             (sampled every {SAMPLE_MS} ms), {len} bytes written"
+        );
+        Ok(())
+    })();
+    let _ = fs::remove_file(OUT);
+    close(&[own]);
+    measured
 }
 
 fn main() -> ExitCode {
