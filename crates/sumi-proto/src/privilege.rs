@@ -6,11 +6,14 @@
 //! - [`Request`] `{ action, target }` asks for a one-use grant: answered by a bare `OK` header
 //!   carrying one handle (the grant: for `devices.restart`, `devd`'s channel that may restart
 //!   that driver once; for `accounts.change <user>`, a connection `privd` serves that passes on
-//!   one `SET_PASSWORD` of that user to `accountd` and refuses anything else), or by a bare
+//!   one `SET_PASSWORD` of that user to `accountd` and refuses anything else; since phase 7.6,
+//!   for [`ACCOUNTS_ADD`], [`ACCOUNTS_REMOVE`] and [`ACCOUNTS_GROUPS`], such a connection good
+//!   for one `ADD_USER`, `REMOVE_USER` or `SET_GROUPS` of the user and fields the box named,
+//!   which `privd` carries out itself, the home included), or by a bare
 //!   refusal: `AccessDenied` (the policy, or a wrong password), [`crate::CANCELLED`] (the
 //!   user pressed Esc, or the box went unanswered), `NOT_FOUND`, `UNSUPPORTED` (an action
 //!   `privd` does not know), `BUSY` (a request of the same session is still waiting, or
-//!   `privd` has too many).
+//!   `privd` has too many, or, for an account action, another account change is under way).
 //! - [`RunAsRoot`] `{ path, startup }` (`sudo`, the action `run-as-root`) carries
 //!   [`RunAsRoot::HANDLES`] handles, in order: the caller's job (no `APP`), its namespace, its
 //!   `tty`, and its `fd:0`, `fd:1`, `fd:2`; `startup` is the program's start-up message
@@ -39,6 +42,13 @@ pub const STARTUP_MAX: usize = 60 << 10;
 pub const DEVICES_RESTART: &str = "devices.restart";
 /// The action changing an account (target: the user's name).
 pub const ACCOUNTS_CHANGE: &str = "accounts.change";
+/// The action adding a user (phase 7.6 spec §5.2; target: the new user's name).
+pub const ACCOUNTS_ADD: &str = "accounts.add";
+/// The action removing a user (target: `NAME`, or `NAME -r` to remove the home's files too).
+pub const ACCOUNTS_REMOVE: &str = "accounts.remove";
+/// The action setting a user's supplementary groups (target: `NAME LIST`, `LIST` the group
+/// names separated by commas, or `-` for none; ruling 76-C8 I3: the box names the list).
+pub const ACCOUNTS_GROUPS: &str = "accounts.groups";
 /// The action [`RunAsRoot`] asks for.
 pub const RUN_AS_ROOT_ACTION: &str = "run-as-root";
 

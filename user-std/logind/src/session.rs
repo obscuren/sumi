@@ -31,6 +31,9 @@
 //!   session's app, which `SESSION_OF` answers for from then on. The shell starts only then
 //!   (ruling T4-I2): nothing of the user's runs in a session `SESSION_OF` cannot name. A probe
 //!   that fails, says nothing or runs as someone else ends the session (`LOG_ERROR`).
+//! - **Its account, again**: once the shell has started, the uid is looked up again
+//!   (`LOOKUP_UID`; phase 7.6, ruling 76-C8 m7): a session whose account was removed while it
+//!   logged in ends as a hang-up.
 //! - **Its end**: when the shell ends, however it ends, the session's job is killed (every
 //!   pipeline with it), so the session connection closes: the console hangs up, and asks for a
 //!   new session (Review Focus 2). `logind` logs `session N ended` and clears the screen's user.
@@ -433,6 +436,8 @@ impl Logind {
         );
         let name = account.name.as_str();
         self.marks(encode(|b| SetUser { ticket, name }.encode(b)));
+        // A removal may have passed while this login did (ruling 76-C8 m7): looked up again.
+        self.recheck(id, number, account.uid);
     }
 
     /// Console `c`'s session `s` ended (its shell ended, its probe failed, or the console

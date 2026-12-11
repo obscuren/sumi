@@ -15,22 +15,35 @@
 //! - [`Pending`]: at most one request waiting per session, that is per requester's app
 //!   (ruling T5-I1): one program cannot hold every other user's box away; a request whose
 //!   connection closes is cancelled.
-//! - [`PasswordGrant`]: the grant for `accounts.change <user>`, which `privd` serves itself:
-//!   one `SET_PASSWORD` of that user, nothing else (ruling T5-I2).
+//! - [`AccountGrant`]: the grant for an account action, which `privd` serves itself: one
+//!   request of the kind and for the user the box named, nothing else (ruling T5-I2; phase
+//!   7.6 spec §5.2, rulings 76-C8 K1 and I3: `accounts.change` passes one `SET_PASSWORD`,
+//!   `accounts.add` one `ADD_USER` of the fixed shape [`AccountGrant`] says, from which `privd`
+//!   builds its own ([`add_user_request`]), `accounts.remove` one `REMOVE_USER`,
+//!   `accounts.groups` one `SET_GROUPS` with exactly the box's list).
+//! - [`AccountChanges`]: one account change (add, remove, groups) at a time, from its
+//!   request to its grant's end; a second is `BUSY` before any box (pre-flight A6).
 //! - [`outcome_line`]: the line logged for each decision (`LOG_INFO`).
 //! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
 //!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
 //!   the box shows), [`RootPrograms`] (at most [`ROOT_PROGRAMS_PER_APP`] live per requesting
 //!   app), [`program_path`] and [`gives_job`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use sumi_abi::Error;
 use sumi_policy::{Policy, Remember, Rule};
-use sumi_proto::accounts::{SET_PASSWORD, SetPassword};
+use sumi_proto::accounts::{
+    ADD_USER, AddUser, REMOVE_USER, RemoveUser, SET_GROUPS, SET_PASSWORD, SetGroups, SetPassword,
+    User,
+};
 use sumi_proto::devices::{ACTION_RESTART, Grant};
 use sumi_proto::header::Header;
-use sumi_proto::privilege::{ACCOUNTS_CHANGE, DEVICES_RESTART, RUN_AS_ROOT_ACTION};
+use sumi_proto::privilege::{
+    ACCOUNTS_ADD, ACCOUNTS_CHANGE, ACCOUNTS_GROUPS, ACCOUNTS_REMOVE, DEVICES_RESTART,
+    RUN_AS_ROOT_ACTION,
+};
 use sumi_proto::screen::Ticket;
 use sumi_proto::sessions::SessionReply;
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error};
@@ -63,9 +76,18 @@ impl Who {
 pub enum Wanted {
     /// `devices.restart <driver>`.
     Restart(String),
-    /// `accounts.change <user>`: in 7d, setting that user's password and nothing else (ruling
-    /// T5-I2; adding and removing users and their groups are not reachable through `privd`).
+    /// `accounts.change <user>`: setting that user's password and nothing else (ruling
+    /// T5-I2).
     SetPassword(String),
+    /// `accounts.add <user>` (phase 7.6 spec §5.2): adding that user, as `privd` builds it
+    /// (ruling 76-C8 K1).
+    AddUser(String),
+    /// `accounts.remove <user>`, or `<user> -r` (`files`: the home is removed whatever it
+    /// holds; ruling 76-C2).
+    RemoveUser { name: String, files: bool },
+    /// `accounts.groups <user> <list>`: the user's supplementary groups become exactly
+    /// `groups` (`-` in the target: none; ruling 76-C8 I3).
+    SetGroups { name: String, groups: Vec<String> },
     /// `run-as-root <program>` (only through `RUN_AS_ROOT`): the program as the request names
     /// it (the log's target), and its command line as the box shows it ([`box_command`];
     /// phase 7.6 Task 1, ruling 76-C8 I2, pre-flight A7).
@@ -87,8 +109,58 @@ impl Wanted {
             ACCOUNTS_CHANGE => sumi_accounts::files::valid_name(target)
                 .then(|| Wanted::SetPassword(target.to_string()))
                 .ok_or(BAD_MESSAGE),
+            ACCOUNTS_ADD => sumi_accounts::files::valid_name(target)
+                .then(|| Wanted::AddUser(target.to_string()))
+                .ok_or(BAD_MESSAGE),
+            ACCOUNTS_REMOVE => {
+                let words: Vec<&str> = target.split(' ').collect();
+                match words.as_slice() {
+                    [name] if valid_name(name) => Ok(Wanted::RemoveUser {
+                        name: name.to_string(),
+                        files: false,
+                    }),
+                    [name, "-r"] if valid_name(name) => Ok(Wanted::RemoveUser {
+                        name: name.to_string(),
+                        files: true,
+                    }),
+                    _ => Err(BAD_MESSAGE),
+                }
+            }
+            ACCOUNTS_GROUPS => {
+                let words: Vec<&str> = target.split(' ').collect();
+                let [name, list] = words.as_slice() else {
+                    return Err(BAD_MESSAGE);
+                };
+                if !valid_name(name) {
+                    return Err(BAD_MESSAGE);
+                }
+                let groups: Vec<String> = if *list == NO_GROUPS {
+                    Vec::new()
+                } else {
+                    list.split(',').map(str::to_string).collect()
+                };
+                let distinct = groups
+                    .iter()
+                    .enumerate()
+                    .all(|(i, g)| valid_name(g) && !groups[..i].contains(g));
+                distinct
+                    .then(|| Wanted::SetGroups {
+                        name: name.to_string(),
+                        groups,
+                    })
+                    .ok_or(BAD_MESSAGE)
+            }
             _ => Err(UNSUPPORTED),
         }
+    }
+
+    /// Whether it changes an account's existence or groups: one such change at a time
+    /// ([`AccountChanges`]). A password is not (`accounts.change` sets one hash).
+    pub fn is_account_change(&self) -> bool {
+        matches!(
+            self,
+            Wanted::AddUser(_) | Wanted::RemoveUser { .. } | Wanted::SetGroups { .. }
+        )
     }
 
     /// `run-as-root <path>` with `args` (a `RUN_AS_ROOT`'s program and its arguments after
@@ -106,16 +178,28 @@ impl Wanted {
         match self {
             Wanted::Restart(_) => DEVICES_RESTART,
             Wanted::SetPassword(_) => ACCOUNTS_CHANGE,
+            Wanted::AddUser(_) => ACCOUNTS_ADD,
+            Wanted::RemoveUser { .. } => ACCOUNTS_REMOVE,
+            Wanted::SetGroups { .. } => ACCOUNTS_GROUPS,
             Wanted::RunAsRoot { .. } => RUN_AS_ROOT_ACTION,
         }
     }
 
-    /// The target: a driver, a user, a program (never a `RUN_AS_ROOT`'s arguments: the log,
-    /// which sessions read, names the program only; pre-flight A7).
-    pub fn target(&self) -> &str {
+    /// The target, as the request gave it: a driver, a user (`bob`, `bob -r`, `bob
+    /// admin,video`, `bob -`), a program (never a `RUN_AS_ROOT`'s arguments: the log, which
+    /// sessions read, names the program only; pre-flight A7).
+    pub fn target(&self) -> Cow<'_, str> {
         match self {
-            Wanted::Restart(t) | Wanted::SetPassword(t) => t,
-            Wanted::RunAsRoot { program, .. } => program,
+            Wanted::Restart(t) | Wanted::SetPassword(t) | Wanted::AddUser(t) => Cow::Borrowed(t),
+            Wanted::RemoveUser { name, files: false } => Cow::Borrowed(name),
+            Wanted::RemoveUser { name, files: true } => Cow::Owned(format!("{name} -r")),
+            Wanted::SetGroups { name, groups } if groups.is_empty() => {
+                Cow::Owned(format!("{name} {NO_GROUPS}"))
+            }
+            Wanted::SetGroups { name, groups } => {
+                Cow::Owned(format!("{name} {}", groups.join(",")))
+            }
+            Wanted::RunAsRoot { program, .. } => Cow::Borrowed(program),
         }
     }
 
@@ -124,9 +208,28 @@ impl Wanted {
         match self {
             Wanted::Restart(d) => format!("restart the driver {d}"),
             Wanted::SetPassword(u) => format!("set the password of {u}"),
+            Wanted::AddUser(u) => format!("add user {u}"),
+            Wanted::RemoveUser { name, files: false } => format!("remove user {name}"),
+            Wanted::RemoveUser { name, files: true } => {
+                format!("remove user {name} and his files")
+            }
+            Wanted::SetGroups { name, groups } if groups.is_empty() => {
+                format!("set the groups of {name} to none")
+            }
+            Wanted::SetGroups { name, groups } => {
+                format!("set the groups of {name} to {}", groups.join(", "))
+            }
             Wanted::RunAsRoot { command, .. } => format!("run {command} as root"),
         }
     }
+}
+
+/// What `accounts.groups`' target says for no supplementary groups.
+pub const NO_GROUPS: &str = "-";
+
+/// A user's or a group's name, as the account files allow it.
+fn valid_name(name: &str) -> bool {
+    sumi_accounts::files::valid_name(name)
 }
 
 /// What the admin box is to ask.
@@ -643,13 +746,36 @@ impl<T> Pending<T> {
     }
 }
 
-/// The grant for `accounts.change <user>` (ruling T5-I2): a connection `privd` serves that
-/// passes on one `SET_PASSWORD` of `user` to `accountd`'s admin node. Any other request, or
-/// another user's password, is `AccessDenied` and does not spend it; while one is on its way a
-/// second is `BUSY`; one `accountd` refused leaves it usable; one it accepted spends it.
+/// The home every user `privd` adds gets: `/home/NAME` (ruling 76-C8 K1).
+pub fn home_of(name: &str) -> String {
+    format!("/home/{name}")
+}
+
+/// The shell every user `privd` adds gets (ruling 76-C8 K1): the image's shell.
+pub const NEW_USER_SHELL: &str = "/bin/fude";
+
+/// The grant for an account action (ruling T5-I2; phase 7.6 spec §5.2): a connection `privd`
+/// serves that passes on one request of the kind the box named ([`AccountGrant::kind`]) to
+/// `accountd`'s admin node, through `privd`'s own steps for adding and removing. It checks
+/// the request's fields against what the box named, so a program of the admin's session
+/// cannot ask for one thing and send another:
+///
+/// - `accounts.change NAME`: one `SET_PASSWORD` of `NAME`.
+/// - `accounts.add NAME`: one `ADD_USER` of `NAME` with uid 0 and gid 0 (`accountd` picks),
+///   home `/home/NAME` and shell `/bin/fude`; only its full name is the tool's. `privd` does
+///   not pass it on: it builds its own from the name and the full name
+///   ([`add_user_request`]; ruling 76-C8 K1).
+/// - `accounts.remove NAME` (`-r` or not): one `REMOVE_USER` of `NAME`; whether the home's
+///   files go is the grant's, never the request's.
+/// - `accounts.groups NAME LIST`: one `SET_GROUPS` of `NAME` with exactly `LIST`, in its order
+///   (ruling 76-C8 I3).
+///
+/// Any other request, or another user's, or another field, is `AccessDenied` and does not
+/// spend it; while one is on its way a second is `BUSY`; one refused leaves it usable; one
+/// done spends it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PasswordGrant {
-    user: String,
+pub struct AccountGrant {
+    kind: Wanted,
     state: GrantState,
 }
 
@@ -660,32 +786,51 @@ enum GrantState {
     Spent,
 }
 
-impl PasswordGrant {
-    /// The grant for `user`'s password.
-    pub fn new(user: &str) -> PasswordGrant {
-        PasswordGrant {
-            user: user.to_string(),
+impl AccountGrant {
+    /// The grant for `kind` (`Wanted::SetPassword`, `AddUser`, `RemoveUser` or `SetGroups`).
+    pub fn new(kind: Wanted) -> AccountGrant {
+        AccountGrant {
+            kind,
             state: GrantState::Ready,
         }
     }
 
-    /// The user whose password it sets.
-    pub fn user(&self) -> &str {
-        &self.user
+    /// What the box named.
+    pub fn kind(&self) -> &Wanted {
+        &self.kind
     }
 
-    /// A request on the grant: `Ok` to pass it on to `accountd` as it is (and wait for
-    /// [`PasswordGrant::answered`]), else the status to answer.
-    pub fn request(&mut self, msg: &[u8]) -> Result<(), Status> {
+    /// Whether `msg` is the one request the grant passes: of its kind, for its user, with
+    /// exactly the fields the box named.
+    fn passes(&self, msg: &[u8]) -> Result<bool, Status> {
         let header = Header::decode(msg)?;
+        Ok(match (&self.kind, header.ordinal) {
+            (Wanted::SetPassword(user), SET_PASSWORD) => SetPassword::decode(msg)?.name == user,
+            (Wanted::AddUser(name), ADD_USER) => {
+                let u = AddUser::decode(msg)?.user;
+                u.name == name
+                    && u.uid == sumi_accounts::PICK
+                    && u.gid == sumi_accounts::PICK
+                    && u.home == home_of(name)
+                    && u.shell == NEW_USER_SHELL
+            }
+            (Wanted::RemoveUser { name, .. }, REMOVE_USER) => RemoveUser::decode(msg)?.name == name,
+            (Wanted::SetGroups { name, groups }, SET_GROUPS) => {
+                let m = SetGroups::decode(msg)?;
+                m.name == name && m.groups == *groups
+            }
+            _ => false,
+        })
+    }
+
+    /// A request on the grant: `Ok` to act on it (and then [`AccountGrant::answered`]), else
+    /// the status to answer.
+    pub fn request(&mut self, msg: &[u8]) -> Result<(), Status> {
+        let passes = self.passes(msg)?;
         let denied = from_error(Error::AccessDenied);
-        if header.ordinal != SET_PASSWORD {
-            return Err(denied);
-        }
-        let set = SetPassword::decode(msg)?;
         match self.state {
             GrantState::Spent => Err(denied),
-            _ if set.name != self.user => Err(denied),
+            _ if !passes => Err(denied),
             GrantState::Sent => Err(BUSY),
             GrantState::Ready => {
                 self.state = GrantState::Sent;
@@ -694,7 +839,7 @@ impl PasswordGrant {
         }
     }
 
-    /// `accountd` answered the request passed on with `status`.
+    /// The request passed on was answered with `status`.
     pub fn answered(&mut self, status: Status) {
         self.state = if status == OK {
             GrantState::Spent
@@ -703,8 +848,93 @@ impl PasswordGrant {
         };
     }
 
+    /// Whether one request is on its way.
+    pub fn sending(&self) -> bool {
+        self.state == GrantState::Sent
+    }
+
     /// Whether it was used.
     pub fn spent(&self) -> bool {
         self.state == GrantState::Spent
+    }
+}
+
+/// The `ADD_USER` `privd` sends `accountd` for an `accounts.add NAME` grant (ruling 76-C8
+/// K1): built from the grant's name and the full name of the request the grant passed
+/// (`msg`), nothing else of it: uid and gid 0 (`accountd` picks), home `/home/NAME`, shell
+/// `/bin/fude`. `None` if `msg` is no `ADD_USER`.
+pub fn add_user_request(name: &str, msg: &[u8]) -> Option<Vec<u8>> {
+    let full_name = AddUser::decode(msg).ok()?.user.full_name;
+    let home = home_of(name);
+    let add = AddUser {
+        user: User {
+            name,
+            uid: sumi_accounts::PICK,
+            gid: sumi_accounts::PICK,
+            full_name,
+            home: &home,
+            shell: NEW_USER_SHELL,
+        },
+    };
+    let mut buf = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let n = add.encode(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+/// Who holds the one account change ([`AccountChanges`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    /// A request of this app, until it is decided.
+    Asking(u64),
+    /// The grant served on this connection, until it is spent or closed.
+    Grant(u64),
+}
+
+/// One account change at a time (phase 7.6 spec §5.2, ruling 76-D9; pre-flight A6): `privd`'s
+/// check-then-act steps (no home, add, make the home; look up, no session, remove the home,
+/// remove the user) need no lock in `accountd` or `ramfsd` because no second change runs
+/// between them. The change is held from its `REQUEST` (a second is `BUSY` there, before any
+/// box: no admin types a password for nothing) through its grant, until the grant is spent
+/// or its connection closes.
+#[derive(Debug, Default)]
+pub struct AccountChanges {
+    holder: Option<Holder>,
+}
+
+impl AccountChanges {
+    /// `app` asks for an account change: `BUSY` if one is under way.
+    pub fn begin(&mut self, app: u64) -> Result<(), Status> {
+        if self.holder.is_some() {
+            return Err(BUSY);
+        }
+        self.holder = Some(Holder::Asking(app));
+        Ok(())
+    }
+
+    /// `app`'s request was granted: the grant on connection `key` holds the change now.
+    pub fn granted(&mut self, app: u64, key: u64) {
+        if self.holder == Some(Holder::Asking(app)) {
+            self.holder = Some(Holder::Grant(key));
+        }
+    }
+
+    /// `app`'s request ended without a grant (refused, cancelled, failed, withdrawn).
+    pub fn not_granted(&mut self, app: u64) {
+        if self.holder == Some(Holder::Asking(app)) {
+            self.holder = None;
+        }
+    }
+
+    /// The grant on connection `key` is spent, or closed.
+    pub fn grant_ended(&mut self, key: u64) {
+        if self.holder == Some(Holder::Grant(key)) {
+            self.holder = None;
+        }
+    }
+
+    /// Whether a change is under way.
+    pub fn busy(&self) -> bool {
+        self.holder.is_some()
     }
 }

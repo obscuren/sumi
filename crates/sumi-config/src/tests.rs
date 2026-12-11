@@ -1466,7 +1466,8 @@ fn accountd_is_configured() {
 /// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
 /// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
 /// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
-/// it publishes `/tmp` and `/home`. Its one grant is the code authority (phase 7.8 Task 5).
+/// it publishes `/tmp` and `/home`, and since phase 7.6 its homes node `/admin/homes`. Its one
+/// grant is the code authority (phase 7.8 Task 5).
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1483,7 +1484,8 @@ fn ramfsd_is_configured() {
             r.publish,
             [
                 ("tmp".to_string(), "/tmp".to_string()),
-                ("home".to_string(), "/home".to_string())
+                ("home".to_string(), "/home".to_string()),
+                ("admin".to_string(), "/admin/homes".to_string())
             ]
         );
         // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
@@ -1851,6 +1853,59 @@ fn admin_devices_only_in_privds_view() {
     assert_eq!(holders, ["tests", "adminprobe", "selftest"]);
 }
 
+/// `ramfsd`'s homes node (phase 7.6 spec §5.2, invariant F1): in both configurations that run
+/// `ramfsd`, `privd`'s view keeps `/admin/homes` and no other view keeps it (nor `/admin` or
+/// `/`), and only `ramfsd` publishes it; no other configuration publishes or keeps it.
+#[test]
+fn admin_homes_only_in_privds_view() {
+    const HOMES: &str = "/admin/homes";
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let holders: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.view_keeps().into_iter().any(|k| inside(HOMES, k)))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(holders, ["privd"]);
+        let p = config.nodes.iter().find(|n| n.name == "privd").unwrap();
+        assert!(p.ns.iter().any(|k| k == HOMES));
+        let publishers: Vec<(&str, &str)> = config
+            .nodes
+            .iter()
+            .flat_map(|n| {
+                n.publish
+                    .iter()
+                    .filter(|(_, path)| inside(path, HOMES))
+                    .map(|(node, _)| (n.name.as_str(), node.as_str()))
+            })
+            .collect();
+        assert_eq!(publishers, [("ramfsd", "admin")]);
+        // `ramfsd` comes before `privd`, whose view keeps its node.
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("ramfsd") < at("privd"));
+    }
+    for text in [
+        include_str!("../../../user/testconf/services.conf"),
+        include_str!("../../../user/testconf/consoles.conf"),
+    ] {
+        let config = load(text).unwrap();
+        for node in &config.nodes {
+            assert!(
+                !node.publish.iter().any(|(_, p)| inside(p, HOMES)),
+                "{}",
+                node.name
+            );
+            assert!(
+                !node.view_keeps().into_iter().any(|k| inside(HOMES, k)),
+                "{}",
+                node.name
+            );
+        }
+    }
+}
+
 /// The login service (plan 7d Task 4) as the plan gives it, the same in the normal and the
 /// login boots: its grants, its view (ruling K15: `/svc` and `/dev` whole), its two paths, and
 /// its caps (ruling K18), which its sessions share.
@@ -1926,6 +1981,7 @@ fn privd_is_configured() {
                 "/dev",
                 "/admin/devices",
                 "/admin/accounts",
+                "/admin/homes",
                 "/admin/sessions",
                 PROMPT
             ]

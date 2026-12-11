@@ -1009,3 +1009,44 @@ fn record_round_trips() {
         );
     }
 }
+
+/// Ruling 76-T2a-cv (1): a name that a group's member list already holds (only a hand-made
+/// `etc/group` lists a name no user has) is refused (`EXISTS`) and gives no number away: the
+/// new user would come with those groups, `admin` among them, behind a box that says only
+/// `add user NAME`.
+#[test]
+fn add_refuses_a_name_a_group_lists() {
+    let mut a = accounts_with("", "wheel:100:test,ghost\n");
+    let before = state(&a);
+    assert_eq!(a.add_user(user("ghost", 0, 0)), Err(Refused::Exists));
+    assert_eq!(a.add_user(user("ghost", 2000, 2000)), Err(Refused::Exists));
+    assert_eq!(state(&a), before, "a refused add changes nothing");
+    assert!(a.user_by_name("ghost").is_none());
+    // A name no group lists is added, with its own group alone.
+    let bob = a.add_user(user("bob", 0, 0)).unwrap();
+    assert_eq!(a.groups_of(bob.uid), Some(vec![bob.gid]));
+}
+
+/// Ruling 76-T2a-cv (2): a password hash made for a user (`SET_PASSWORD`, `CHANGE_OWN`: the
+/// hash takes a while) is stored only if that user, by name and uid, is still there: removed
+/// and added again in between, the name is another user's, who never gets the old password.
+#[test]
+fn pending_hash_needs_the_same_uid() {
+    let mut a = accounts_with("", "");
+    let first = a.add_user(user("bob", 0, 0)).unwrap();
+    let phc = std::string::String::from("$argon2id$v=19$m=64,t=1,p=1$c2FsdA$aGFzaA");
+    a.remove_user("bob").unwrap();
+    assert_eq!(
+        a.set_hash_for("bob", first.uid, phc.clone()),
+        Err(Refused::NotFound)
+    );
+    let second = a.add_user(user("bob", 0, 0)).unwrap();
+    assert_ne!(second.uid, first.uid);
+    assert_eq!(
+        a.set_hash_for("bob", first.uid, phc.clone()),
+        Err(Refused::NotFound)
+    );
+    assert_eq!(a.hash_of("bob"), None, "the new bob has no password");
+    a.set_hash_for("bob", second.uid, phc.clone()).unwrap();
+    assert_eq!(a.hash_of("bob"), Some(phc.as_str()));
+}

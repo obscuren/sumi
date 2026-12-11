@@ -9,24 +9,28 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use privd::{
-    Decision, How, Names, Outcome, PasswordGrant, Pending, Privilege, RootAccount, RootPrograms,
-    Wanted, Who, device_grant, outcome_line, root_environment, startup_parts,
+    AccountChanges, AccountGrant, Decision, How, Names, Outcome, Pending, Privilege, RootAccount,
+    RootPrograms, Wanted, Who, add_user_request, device_grant, home_of, outcome_line,
+    root_environment, startup_parts,
 };
 use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS, rights};
 use sumi_accounts::Zeroizing;
 use sumi_config::session_view::{self, VIEW_QUOTA_PAGES};
 use sumi_policy::Rule;
 use sumi_proto::accounts::{
-    GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupName, LookupUid, UserReply,
+    GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupName, LookupUid, RemoveUser,
+    UserReply,
 };
 use sumi_proto::accounts::{Verify, VerifyReply};
 use sumi_proto::dir::DIRECTORY;
 use sumi_proto::header::{Header, set_txid};
+use sumi_proto::homes::{MakeHome, RemoveHome};
 use sumi_proto::privilege::{REQUEST, RUN_AS_ROOT, Request, RunAsRoot, RunAsRootReply};
 use sumi_proto::screen::{ANSWER_PASSWORD, Prompt, PromptReply};
-use sumi_proto::sessions::{SessionOf, SessionReply};
+use sumi_proto::sessions::{SessionOf, SessionReply, SessionsCount, SessionsOfUid};
 use sumi_proto::{
-    BAD_MESSAGE, BUSY, CANCELLED, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
+    BAD_MESSAGE, BUSY, CANCELLED, EXISTS, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED,
+    from_error, kind,
 };
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
@@ -44,6 +48,9 @@ const CALL_NS: u64 = 5 * SECOND;
 /// How long `accountd` may take to check a password: its rate limit may delay a check by up
 /// to 30 s, and the check itself comes after (task 5 review M6).
 const VERIFY_NS: u64 = 60 * SECOND;
+/// How long `ramfsd` may take to make or remove a home (`-r` of a full quarter: some 43 000
+/// nodes).
+const HOMES_NS: u64 = 60 * SECOND;
 /// How long the admin box may wait for the user before it counts as cancelled.
 const PROMPT_NS: u64 = 120 * SECOND;
 /// How long the services the policy's names need may take to appear at start.
@@ -72,6 +79,8 @@ const VERIFY_PATH: &str = "/admin/accounts/verify";
 const ADMIN_ACCOUNTS_PATH: &str = "/admin/accounts/admin";
 const DEVICES_PATH: &str = "/admin/devices";
 const SESSIONS_PATH: &str = "/admin/sessions";
+/// `ramfsd`'s homes node (phase 7.6 spec §5.2), in `privd`'s view alone (F1).
+const HOMES_PATH: &str = "/admin/homes";
 const PROMPT_PATH: &str = "/admin/display/prompt";
 
 fn close(handles: &[Handle]) {
@@ -505,7 +514,247 @@ impl Shared {
         }
     }
 
-    /// Passes `request`, a `SET_PASSWORD` a [`PasswordGrant`] let through, on to `accountd`'s
+    /// The uid and gid of the user `name` (`LOOKUP_NAME`; `None`: no such user).
+    fn user_named(&self, name: &str) -> Result<Option<(u32, u32)>, String> {
+        let mut req = encode(|b| LookupName { name }.encode(b))?;
+        let mut reply = vec![0u8; REPLY_MAX];
+        let (status, len, handles) = self.call(
+            ACCOUNTS_PATH,
+            &mut req,
+            &[],
+            &mut reply,
+            deadline_after(CALL_NS),
+        )?;
+        close(&handles);
+        match status {
+            OK => UserReply::decode(&reply[..len])
+                .map(|u| Some((u.user.uid, u.user.gid)))
+                .map_err(|s| format!("accounts: {}", StatusName(s))),
+            NOT_FOUND => Ok(None),
+            s => Err(format!("accounts: {}", StatusName(s))),
+        }
+    }
+
+    /// How many sessions the user `uid` has, as `logind` says (`SESSIONS_OF_UID`).
+    fn sessions_of_uid(&self, uid: u32) -> Result<u32, String> {
+        let mut req = encode(|b| SessionsOfUid { uid }.encode(b))?;
+        let mut reply = vec![0u8; REPLY_MAX];
+        let (status, len, handles) = self.call(
+            SESSIONS_PATH,
+            &mut req,
+            &[],
+            &mut reply,
+            deadline_after(CALL_NS),
+        )?;
+        close(&handles);
+        match status {
+            OK => SessionsCount::decode(&reply[..len])
+                .map(|c| c.count)
+                .map_err(|s| format!("sessions: {}", StatusName(s))),
+            s => Err(format!("sessions: {}", StatusName(s))),
+        }
+    }
+
+    /// Sends `request` (`MAKE_HOME` or `REMOVE_HOME`) to `ramfsd`'s homes node: its status
+    /// (`UNAVAILABLE`, said, if it cannot be asked).
+    fn homes(&self, mut request: Vec<u8>) -> Status {
+        let mut reply = vec![0u8; REPLY_MAX];
+        match self.call(
+            HOMES_PATH,
+            &mut request,
+            &[],
+            &mut reply,
+            deadline_after(HOMES_NS),
+        ) {
+            Ok((status, _, handles)) => {
+                close(&handles);
+                status
+            }
+            Err(why) => {
+                self.say(LOG_WARN, format_args!("{why}"));
+                UNAVAILABLE
+            }
+        }
+    }
+
+    /// Sends `request` to `accountd`'s admin node, on a connection of its own (each admin
+    /// connection makes one change): its status and its reply's bytes (`UNAVAILABLE`, said,
+    /// if it cannot be asked).
+    fn admin(&self, request: &mut [u8]) -> (Status, Vec<u8>) {
+        let mut reply = vec![0u8; REPLY_MAX];
+        match self.call(
+            ADMIN_ACCOUNTS_PATH,
+            request,
+            &[],
+            &mut reply,
+            deadline_after(VERIFY_NS),
+        ) {
+            Ok((status, len, handles)) => {
+                close(&handles);
+                reply.truncate(len);
+                (status, reply)
+            }
+            Err(why) => {
+                self.say(LOG_WARN, format_args!("{why}"));
+                (UNAVAILABLE, Vec::new())
+            }
+        }
+    }
+
+    /// Acts on `request`, the one request the account grant for `kind` let through (phase 7.6
+    /// spec §5.2): its status, and for an added user the `UserReply` to answer with. One runs
+    /// at a time ([`AccountChanges`]), so no other change comes between its steps.
+    fn account_change(&self, kind: &Wanted, request: &mut [u8]) -> (Status, Option<Vec<u8>>) {
+        let (status, reply) = match kind {
+            Wanted::SetPassword(user) => (self.set_password(user, request), None),
+            Wanted::AddUser(name) => self.add_user(name, request),
+            Wanted::RemoveUser { name, files } => (self.remove_user(name, *files), None),
+            // `SET_GROUPS` with exactly the box's list (the grant checked it): `accountd`
+            // refuses a system account, an unknown group and a 17th (I4).
+            Wanted::SetGroups { .. } => (self.admin(request).0, None),
+            _ => (BAD_MESSAGE, None),
+        };
+        if !matches!(kind, Wanted::SetPassword(_)) {
+            self.say(
+                LOG_INFO,
+                format_args!("{}: {}", kind.words(), StatusName(status)),
+            );
+        }
+        (status, reply)
+    }
+
+    /// `accounts.add NAME` (spec §5.2 steps 2 to 5, ruling 76-C8 K1): `privd`'s own `ADD_USER`
+    /// from the name and the tool's full name; no home of that name may exist; then the home
+    /// for the uid and gid `accountd` picked. If the home cannot be made, the user is removed
+    /// again (a second admin connection: the first is spent) and the home's status answered.
+    fn add_user(&self, name: &str, request: &[u8]) -> (Status, Option<Vec<u8>>) {
+        let Some(mut add) = add_user_request(name, request) else {
+            return (BAD_MESSAGE, None);
+        };
+        let home = home_of(name);
+        match ns::open(self.view, &home, 0, deadline_after(CALL_NS)) {
+            Ok((conn, _)) => {
+                close(&[conn]);
+                return (EXISTS, None);
+            }
+            Err(s) if s == NOT_FOUND => {}
+            // Someone's home, whom root may not enter (F1 has no root exception).
+            Err(s) if s == from_error(Error::AccessDenied) => return (EXISTS, None),
+            Err(s) => {
+                self.say(LOG_WARN, format_args!("{home}: {}", StatusName(s)));
+                return (UNAVAILABLE, None);
+            }
+        }
+        let (status, reply) = self.admin(&mut add);
+        if status != OK {
+            return (status, None);
+        }
+        let ids = UserReply::decode(&reply).map(|u| (u.user.uid, u.user.gid));
+        let made = match ids {
+            Ok((uid, gid)) => {
+                let again = false;
+                match encode(|b| {
+                    MakeHome {
+                        name,
+                        uid,
+                        gid,
+                        again,
+                    }
+                    .encode(b)
+                }) {
+                    Ok(req) => self.homes(req),
+                    Err(_) => BAD_MESSAGE,
+                }
+            }
+            Err(s) => s,
+        };
+        if made == OK {
+            return (OK, Some(reply));
+        }
+        // Rolled back: the user goes again.
+        let undone = encode(|b| RemoveUser { name }.encode(b))
+            .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        self.say(
+            LOG_WARN,
+            format_args!(
+                "{home}: {}; the user removed again: {}",
+                StatusName(made),
+                StatusName(undone)
+            ),
+        );
+        (made, None)
+    }
+
+    /// `accounts.remove NAME` (spec §5.2 steps 2 to 5; rulings 76-C2, 76-C8 I4, I5): the user
+    /// looked up (`NOT_FOUND`; a system account `Invalid`, before anything changes); a user
+    /// with a session is `BUSY` (`userdel: bob is logged in`); the home goes first, in one
+    /// step (`NOT_EMPTY` without `files` unless it holds only the skeleton; none there: there
+    /// is nothing to remove), then the user. If the user cannot be removed, the home is made
+    /// again (empty but for the skeleton) and the error answered.
+    fn remove_user(&self, name: &str, files: bool) -> Status {
+        let (uid, gid) = match self.user_named(name) {
+            Ok(Some(ids)) => ids,
+            Ok(None) => return NOT_FOUND,
+            Err(why) => {
+                self.say(LOG_WARN, format_args!("{why}"));
+                return UNAVAILABLE;
+            }
+        };
+        if sumi_accounts::system_account(uid) {
+            return from_error(Error::Invalid);
+        }
+        match self.sessions_of_uid(uid) {
+            Ok(0) => {}
+            Ok(_) => return BUSY,
+            Err(why) => {
+                self.say(LOG_WARN, format_args!("{why}"));
+                return UNAVAILABLE;
+            }
+        }
+        let recursive = files;
+        let gone = match encode(|b| {
+            RemoveHome {
+                name,
+                uid,
+                recursive,
+            }
+            .encode(b)
+        }) {
+            Ok(req) => self.homes(req),
+            Err(_) => BAD_MESSAGE,
+        };
+        let had_home = match gone {
+            OK => true,
+            NOT_FOUND => false,
+            s => return s,
+        };
+        let removed = encode(|b| RemoveUser { name }.encode(b))
+            .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        if removed != OK && had_home {
+            let again = true;
+            let back = encode(|b| {
+                MakeHome {
+                    name,
+                    uid,
+                    gid,
+                    again,
+                }
+                .encode(b)
+            })
+            .map_or(BAD_MESSAGE, |req| self.homes(req));
+            self.say(
+                LOG_WARN,
+                format_args!(
+                    "{name} stays ({}); its home made again: {}",
+                    StatusName(removed),
+                    StatusName(back)
+                ),
+            );
+        }
+        removed
+    }
+
+    /// Passes `request`, a `SET_PASSWORD` an [`AccountGrant`] let through, on to `accountd`'s
     /// admin node: its status.
     fn set_password(&self, user: &str, request: &mut [u8]) -> Status {
         let mut reply = vec![0u8; REPLY_MAX];
@@ -791,11 +1040,12 @@ struct Job {
     run: Option<Run>,
 }
 
-/// A connection for the serving loop to serve as a [`PasswordGrant`], counted for `app`.
+/// A connection for the serving loop to serve as an [`AccountGrant`] for `kind`, counted for
+/// `app`.
 struct Adopt {
     end: Handle,
     app: u64,
-    user: String,
+    kind: Wanted,
 }
 
 /// A worker's answer for the loop to write.
@@ -805,13 +1055,13 @@ struct Done {
     reply: Reply,
     /// The app whose place in [`Pending`] this frees.
     app: Option<u64>,
-    /// A password grant to serve before the reply goes (its client end is in the reply).
+    /// An account grant to serve before the reply goes (its client end is in the reply).
     adopt: Option<Adopt>,
-    /// What `accountd` said to a `SET_PASSWORD` a grant passed on.
-    set_password: Option<Status>,
+    /// How the request an account grant let through ended.
+    grant_answer: Option<Status>,
 }
 
-/// Decides `job` (see `main.rs`): the reply, and a password grant to serve. `watch` says
+/// Decides `job` (see `main.rs`): the reply, and an account grant to serve. `watch` says
 /// whether the requester left; then nothing is done (ruling T5-I1).
 fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     let Job {
@@ -920,13 +1170,17 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
             .grant_restart(&who, driver)
             .map(|h| (0, vec![h]))
             .map_err(|(s, why)| (s, why, None)),
-        // Ruling T5-I2: a connection `privd` serves, good for one `SET_PASSWORD` of `target`.
-        Wanted::SetPassword(target) => match channel_create() {
+        // Ruling T5-I2, phase 7.6 spec §5.2: a connection `privd` serves, good for the one
+        // request the box named ([`AccountGrant`]).
+        Wanted::SetPassword(_)
+        | Wanted::AddUser(_)
+        | Wanted::RemoveUser { .. }
+        | Wanted::SetGroups { .. } => match channel_create() {
             Ok((client, server)) => {
                 adopt = Some(Adopt {
                     end: server,
                     app: who.app,
-                    user: target.clone(),
+                    kind: wanted.clone(),
                 });
                 Ok((0, vec![client]))
             }
@@ -987,8 +1241,9 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
 enum Access {
     /// `/svc/privilege`.
     Client,
-    /// A grant for one password (ruling T5-I2), which `privd` made and serves.
-    Password(PasswordGrant),
+    /// A grant for one account request (ruling T5-I2; phase 7.6), which `privd` made and
+    /// serves.
+    Grant(AccountGrant),
 }
 
 /// The service.
@@ -999,6 +1254,8 @@ struct Privd {
     access: BTreeMap<u64, Access>,
     /// Requests being decided, one per requester's app (ruling T5-I1).
     pending: Pending<Waker>,
+    /// The one account change under way (phase 7.6, ruling 76-D9).
+    changes: AccountChanges,
     /// Workers running (deciding, or passing a password on).
     busy: usize,
 }
@@ -1078,7 +1335,7 @@ impl Privd {
                 reply,
                 app: Some(app),
                 adopt,
-                set_password: None,
+                grant_answer: None,
             }
         });
         if started {
@@ -1124,31 +1381,44 @@ impl Handler for Privd {
         }
         match self.access.get_mut(&conn) {
             Some(Access::Client) => {}
-            Some(Access::Password(grant)) => {
+            Some(Access::Grant(grant)) => {
                 if !handles.is_empty() {
                     return bad(BAD_MESSAGE);
                 }
                 if let Err(status) = grant.request(msg) {
                     return Some(Reply::status(&header, status));
                 }
-                let user = grant.user().to_string();
-                // The new password: cleared once passed on.
+                let kind = grant.kind().clone();
+                // A new password: cleared once passed on.
                 let mut request = Zeroizing::new(msg.to_vec());
                 let started = self.spawn(move |shared| {
-                    let status = shared.set_password(&user, &mut request);
+                    let (status, mut bytes) = shared.account_change(&kind, &mut request);
+                    // An added user's `UserReply`, under the tool's txid.
+                    if let Some(b) = &mut bytes
+                        && set_txid(b, header.txid).is_err()
+                    {
+                        bytes = None;
+                    }
+                    let reply = match bytes {
+                        Some(bytes) => Reply {
+                            bytes,
+                            handles: Vec::new(),
+                        },
+                        None => Reply::status(&header, status),
+                    };
                     Done {
                         conn,
                         header,
-                        reply: Reply::status(&header, status),
+                        reply,
                         app: None,
                         adopt: None,
-                        set_password: Some(status),
+                        grant_answer: Some(status),
                     }
                 });
                 if started {
                     return None;
                 }
-                if let Some(Access::Password(grant)) = self.access.get_mut(&conn) {
+                if let Some(Access::Grant(grant)) = self.access.get_mut(&conn) {
                     grant.answered(BUSY);
                 }
                 return Some(Reply::status(&header, BUSY));
@@ -1177,13 +1447,24 @@ impl Handler for Privd {
                     Ok(w) => w,
                     Err(s) => return bad(s),
                 };
-                self.start(Job {
+                // One account change at a time (ruling 76-D9): a second is `BUSY` here,
+                // before any box (pre-flight A6).
+                let change = wanted.is_account_change();
+                if change && let Err(s) = self.changes.begin(who.app) {
+                    return Some(Reply::status(&header, s));
+                }
+                let app = who.app;
+                let refused = self.start(Job {
                     conn,
                     header,
                     who,
                     wanted,
                     run: None,
-                })
+                });
+                if change && refused.is_some() {
+                    self.changes.not_granted(app);
+                }
+                refused
             }
             RUN_AS_ROOT => {
                 let Ok(handles) = <[Handle; RunAsRoot::HANDLES]>::try_from(handles) else {
@@ -1243,15 +1524,23 @@ impl Handler for Privd {
     /// The requester left (its program ended, or its job was killed): its waiting request is
     /// withdrawn, and its box comes down (ruling T5-I1).
     fn closed(&mut self, conn: u64) {
-        self.access.remove(&conn);
+        // An account grant closed holds no change any more, unless its request is still on
+        // its way: then its worker's end frees it ([`finish`]).
+        if let Some(Access::Grant(g)) = self.access.remove(&conn)
+            && !g.sending()
+        {
+            self.changes.grant_ended(conn);
+        }
         for waker in self.pending.closed(conn) {
             waker.cancel();
         }
     }
 }
 
-/// The loop's part of a finished worker: frees its app's place, serves the password grant it
-/// made, notes what `accountd` said, and writes the reply.
+/// The loop's part of a finished worker: frees its app's place, serves the account grant it
+/// made (which takes over the app's account change, if it asked for one), notes how a grant's
+/// request ended (a spent grant, or one closed meanwhile, ends its change), and writes the
+/// reply.
 fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
     privd.busy = privd.busy.saturating_sub(1);
     if let Some(app) = d.app
@@ -1259,24 +1548,40 @@ fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
     {
         waker.drop_quietly();
     }
-    if let Some(status) = d.set_password
-        && let Some(Access::Password(grant)) = privd.access.get_mut(&d.conn)
-    {
-        grant.answered(status);
+    if let Some(status) = d.grant_answer {
+        match privd.access.get_mut(&d.conn) {
+            Some(Access::Grant(grant)) => {
+                grant.answered(status);
+                if grant.spent() {
+                    privd.changes.grant_ended(d.conn);
+                }
+            }
+            // Closed while its request was on its way.
+            _ => privd.changes.grant_ended(d.conn),
+        }
     }
     let mut reply = d.reply;
+    let mut granted = None;
     if let Some(a) = d.adopt {
         match server.adopt(a.end, a.app) {
             Ok(key) => {
                 privd
                     .access
-                    .insert(key, Access::Password(PasswordGrant::new(&a.user)));
+                    .insert(key, Access::Grant(AccountGrant::new(a.kind)));
+                granted = Some(key);
             }
             Err(e) => {
                 close(&[a.end]);
                 close(&reply.handles);
                 reply = Reply::status(&d.header, from_error(e));
             }
+        }
+    }
+    // The app's account change, if it asked for one: its grant's now, or ended.
+    if let Some(app) = d.app {
+        match granted {
+            Some(key) => privd.changes.granted(app, key),
+            None => privd.changes.not_granted(app),
         }
     }
     server.send_reply(d.conn, reply, privd);
@@ -1354,6 +1659,7 @@ pub fn main() -> ExitCode {
         done,
         access: BTreeMap::new(),
         pending: Pending::default(),
+        changes: AccountChanges::default(),
         busy: 0,
     };
     // The policy's names, waiting up to `START_NS` for `/svc/accounts`; any not found are

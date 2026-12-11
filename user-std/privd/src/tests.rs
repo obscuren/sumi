@@ -64,7 +64,7 @@ fn wanted_from_requests() {
         Err(BAD_MESSAGE)
     );
     let w = devctl();
-    assert_eq!((w.action(), w.target()), ("run-as-root", "devctl"));
+    assert_eq!((w.action(), &*w.target()), ("run-as-root", "devctl"));
     assert_eq!(w.words(), "run devctl as root");
     // Phase 7.6 Task 1 (pre-flight A7): the program and the command line, both. The target
     // (the log's word) stays the program; the box shows the command line.
@@ -76,7 +76,7 @@ fn wanted_from_requests() {
             command: "env /tmp/evil".into()
         }
     );
-    assert_eq!((w.action(), w.target()), ("run-as-root", "env"));
+    assert_eq!((w.action(), &*w.target()), ("run-as-root", "env"));
     assert_eq!(w.words(), "run env /tmp/evil as root");
     assert_eq!(
         Wanted::run_as_root("env", &["\x1b[2J".to_string()]),
@@ -90,6 +90,98 @@ fn wanted_from_requests() {
         Wanted::SetPassword("guest".into()).words(),
         "set the password of guest"
     );
+    // Phase 7.6 (spec §5.2): the three account actions, their targets as the log names them,
+    // and the box's words (Global Constraints, verbatim).
+    let cases: [(&str, &str, Wanted, &str); 6] = [
+        (
+            "accounts.add",
+            "bob",
+            Wanted::AddUser("bob".into()),
+            "add user bob",
+        ),
+        (
+            "accounts.remove",
+            "bob",
+            Wanted::RemoveUser {
+                name: "bob".into(),
+                files: false,
+            },
+            "remove user bob",
+        ),
+        (
+            "accounts.remove",
+            "bob -r",
+            Wanted::RemoveUser {
+                name: "bob".into(),
+                files: true,
+            },
+            "remove user bob and his files",
+        ),
+        (
+            "accounts.groups",
+            "bob admin,video",
+            Wanted::SetGroups {
+                name: "bob".into(),
+                groups: vec!["admin".into(), "video".into()],
+            },
+            "set the groups of bob to admin, video",
+        ),
+        (
+            "accounts.groups",
+            "bob admin",
+            Wanted::SetGroups {
+                name: "bob".into(),
+                groups: vec!["admin".into()],
+            },
+            "set the groups of bob to admin",
+        ),
+        (
+            "accounts.groups",
+            "bob -",
+            Wanted::SetGroups {
+                name: "bob".into(),
+                groups: vec![],
+            },
+            "set the groups of bob to none",
+        ),
+    ];
+    for (action, target, wanted, words) in cases {
+        let w = Wanted::from_request(action, target).unwrap();
+        assert_eq!(w, wanted, "{action} {target}");
+        assert_eq!((w.action(), &*w.target()), (action, target));
+        assert_eq!(w.words(), words);
+        assert!(w.is_account_change());
+    }
+    assert!(!Wanted::SetPassword("bob".into()).is_account_change());
+    // Bad targets: more words, no name, a bad name, a flag that is no `-r`, a bad group,
+    // an empty or doubled group, a list missing.
+    for (action, target) in [
+        ("accounts.add", ""),
+        ("accounts.add", "Bob!"),
+        ("accounts.add", "bob x"),
+        ("accounts.remove", ""),
+        ("accounts.remove", "bob x"),
+        ("accounts.remove", "bob -r x"),
+        ("accounts.remove", "bob -x"),
+        ("accounts.remove", "-r"),
+        ("accounts.remove", "bob  -r"),
+        ("accounts.groups", "bob x y"),
+        ("accounts.groups", ""),
+        ("accounts.groups", " admin"),
+        ("accounts.groups", "bob"),
+        ("accounts.groups", "bob -x"),
+        ("accounts.groups", "bob admin,,video"),
+        ("accounts.groups", "bob admin,"),
+        ("accounts.groups", "bob admin,admin"),
+        ("accounts.groups", "bob Admin"),
+        ("accounts.groups", "bob "),
+    ] {
+        assert_eq!(
+            Wanted::from_request(action, target),
+            Err(BAD_MESSAGE),
+            "{action} {target:?}"
+        );
+    }
 }
 
 /// Review Focus 4: the box goes on the screen of the session `logind` names for the
@@ -418,7 +510,7 @@ fn set_password(name: &str, txid: u32) -> Vec<u8> {
 fn password_grant_is_one_set_password() {
     use sumi_proto::accounts::{AddUser, SetGroups, User};
     let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
-    let mut g = PasswordGrant::new("guest");
+    let mut g = AccountGrant::new(Wanted::SetPassword("guest".into()));
     assert_eq!(g.request(&set_password("root", 1)), Err(denied));
     let mut buf = vec![0u8; 512];
     let n = SetGroups {
@@ -760,11 +852,22 @@ fn box_shows_the_command_line() {
         Ok("fude -c id ; /tmp/evil")
     );
     assert_eq!(
-        box_command("fude", &["  -c ".to_string(), "\u{a0}\u{3000}id  ".to_string()]).as_deref(),
+        box_command(
+            "fude",
+            &["  -c ".to_string(), "\u{a0}\u{3000}id  ".to_string()]
+        )
+        .as_deref(),
         Ok("fude -c id")
     );
-    assert_eq!(box_command("ls", &[String::new(), "x".into()]).as_deref(), Ok("ls x"));
-    let cut = box_command("fude", &["-c".to_string(), format!("id;{}", "x".repeat(40))]).unwrap();
+    assert_eq!(
+        box_command("ls", &[String::new(), "x".into()]).as_deref(),
+        Ok("ls x")
+    );
+    let cut = box_command(
+        "fude",
+        &["-c".to_string(), format!("id;{}", "x".repeat(40))],
+    )
+    .unwrap();
     assert_eq!(cut, format!("fude -c id;{}…", "x".repeat(12)));
 }
 
@@ -808,4 +911,236 @@ fn group_test_reads_current_groups() {
         p.decide(&outsider, Some(&[1003, ADMIN]), None, &restart, 0),
         Decision::Refused
     );
+}
+
+/// `msg` encoded, with `txid`.
+fn message(
+    txid: u32,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, sumi_proto::Status>,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; 4096];
+    let n = encode(&mut buf).unwrap();
+    buf.truncate(n);
+    sumi_proto::header::set_txid(&mut buf, txid).unwrap();
+    buf
+}
+
+/// An `ADD_USER` of `name` with the fields given.
+fn add_user(name: &str, uid: u32, gid: u32, home: &str, shell: &str) -> Vec<u8> {
+    use sumi_proto::accounts::{AddUser, User};
+    let user = User {
+        name,
+        uid,
+        gid,
+        full_name: "Bob Dobbs",
+        home,
+        shell,
+    };
+    message(1, |b| AddUser { user }.encode(b))
+}
+
+fn remove_user(name: &str) -> Vec<u8> {
+    message(1, |b| sumi_proto::accounts::RemoveUser { name }.encode(b))
+}
+
+fn set_groups(name: &str, groups: &[&str]) -> Vec<u8> {
+    let groups = groups.to_vec();
+    message(1, |b| {
+        sumi_proto::accounts::SetGroups { name, groups }.encode(b)
+    })
+}
+
+/// Every request kind but the one a grant passes, for `name`: each `AccessDenied`.
+fn others(name: &str) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("set password", set_password(name, 1)),
+        (
+            "add",
+            add_user(name, 0, 0, &format!("/home/{name}"), "/bin/fude"),
+        ),
+        ("remove", remove_user(name)),
+        ("groups", set_groups(name, &["admin"])),
+    ]
+}
+
+/// A grant's life once its one request passes: on its way a second is `BUSY`; refused, it is
+/// usable again; done, it is spent.
+fn grant_life(g: &mut AccountGrant, good: &[u8]) {
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    assert_eq!(g.request(good), Ok(()));
+    assert!(g.sending());
+    assert_eq!(g.request(good), Err(sumi_proto::BUSY));
+    g.answered(sumi_proto::EXISTS);
+    assert!(!g.sending() && !g.spent());
+    assert_eq!(g.request(good), Ok(()));
+    g.answered(sumi_proto::OK);
+    assert!(g.spent());
+    assert_eq!(g.request(good), Err(denied));
+}
+
+/// Phase 7.6 (spec §5.2, ruling 76-C8 K1): the grant for `accounts.add bob` passes one
+/// `ADD_USER` of bob in the fixed shape (uid and gid 0, `/home/bob`, `/bin/fude`), nothing
+/// else; `privd` then builds its own from the name and the full name.
+#[test]
+fn add_grant_is_one_add_user() {
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    let mut g = AccountGrant::new(Wanted::AddUser("bob".into()));
+    for (what, msg) in others("bob") {
+        if what != "add" {
+            assert_eq!(g.request(&msg), Err(denied), "{what}");
+        }
+    }
+    assert_eq!(
+        g.request(&add_user("carol", 0, 0, "/home/carol", "/bin/fude")),
+        Err(denied),
+        "another user"
+    );
+    assert_eq!(g.request(b"\x00"), Err(BAD_MESSAGE));
+    let good = add_user("bob", 0, 0, "/home/bob", "/bin/fude");
+    // `privd`'s own: the name and the full name, nothing else of the tool's.
+    let built = add_user_request("bob", &good).unwrap();
+    let back = sumi_proto::accounts::AddUser::decode(&built).unwrap().user;
+    assert_eq!(
+        (
+            back.name,
+            back.uid,
+            back.gid,
+            back.full_name,
+            back.home,
+            back.shell
+        ),
+        ("bob", 0, 0, "Bob Dobbs", "/home/bob", "/bin/fude")
+    );
+    assert_eq!(sumi_proto::header::Header::decode(&built).unwrap().txid, 0);
+    assert_eq!(add_user_request("bob", &remove_user("bob")), None);
+    grant_life(&mut g, &good);
+}
+
+/// Ruling 76-C8 K1: an `ADD_USER` that chooses a field the box did not name (admin's gid 10,
+/// a uid, a shell, another user's home) is refused, and the grant stays usable.
+#[test]
+fn add_grant_refuses_chosen_fields() {
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    let mut g = AccountGrant::new(Wanted::AddUser("bob".into()));
+    for (what, msg) in [
+        ("gid 10", add_user("bob", 0, 10, "/home/bob", "/bin/fude")),
+        (
+            "uid 1003",
+            add_user("bob", 1003, 0, "/home/bob", "/bin/fude"),
+        ),
+        ("shell", add_user("bob", 0, 0, "/home/bob", "/tmp/x")),
+        ("home", add_user("bob", 0, 0, "/home/root", "/bin/fude")),
+        (
+            "home with a slash",
+            add_user("bob", 0, 0, "/home/bob/", "/bin/fude"),
+        ),
+    ] {
+        assert_eq!(g.request(&msg), Err(denied), "{what}");
+        assert!(!g.sending() && !g.spent(), "{what}");
+    }
+    assert_eq!(
+        g.request(&add_user("bob", 0, 0, "/home/bob", "/bin/fude")),
+        Ok(())
+    );
+}
+
+/// Phase 7.6: the grant for `accounts.remove bob` (with `-r` or not) passes one
+/// `REMOVE_USER` of bob, nothing else; whether the files go is the grant's.
+#[test]
+fn remove_grant_is_one_remove_user() {
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    for files in [false, true] {
+        let mut g = AccountGrant::new(Wanted::RemoveUser {
+            name: "bob".into(),
+            files,
+        });
+        for (what, msg) in others("bob") {
+            if what != "remove" {
+                assert_eq!(g.request(&msg), Err(denied), "{what}");
+            }
+        }
+        assert_eq!(g.request(&remove_user("root")), Err(denied));
+        assert_eq!(g.request(&remove_user("carol")), Err(denied));
+        grant_life(&mut g, &remove_user("bob"));
+    }
+}
+
+/// Phase 7.6: the grant for `accounts.groups bob admin` passes one `SET_GROUPS` of bob with
+/// that list, nothing else.
+#[test]
+fn groups_grant_is_one_set_groups() {
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    let mut g = AccountGrant::new(Wanted::from_request("accounts.groups", "bob admin").unwrap());
+    for (what, msg) in others("bob") {
+        if what != "groups" {
+            assert_eq!(g.request(&msg), Err(denied), "{what}");
+        }
+    }
+    assert_eq!(g.request(&set_groups("carol", &["admin"])), Err(denied));
+    grant_life(&mut g, &set_groups("bob", &["admin"]));
+}
+
+/// Ruling 76-C8 I3, Review Focus 3: a groups grant passes exactly the list its box named:
+/// `bob admin,video` passes `admin,video`, never `admin,video,wheel`, a part of it, or
+/// another order; `bob -` passes only the empty list.
+#[test]
+fn groups_grant_passes_only_its_list() {
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    let mut g =
+        AccountGrant::new(Wanted::from_request("accounts.groups", "bob admin,video").unwrap());
+    for list in [
+        &["admin", "video", "wheel"][..],
+        &["admin"],
+        &["video", "admin"],
+        &[],
+        &["wheel"],
+    ] {
+        assert_eq!(g.request(&set_groups("bob", list)), Err(denied), "{list:?}");
+    }
+    assert_eq!(g.request(&set_groups("bob", &["admin", "video"])), Ok(()));
+    let mut none = AccountGrant::new(Wanted::from_request("accounts.groups", "bob -").unwrap());
+    assert_eq!(none.kind().words(), "set the groups of bob to none");
+    for list in [&["admin"][..], &["-"], &[""]] {
+        let msg = message(1, |b| {
+            sumi_proto::accounts::SetGroups {
+                name: "bob",
+                groups: list.to_vec(),
+            }
+            .encode(b)
+        });
+        assert_eq!(none.request(&msg), Err(denied), "{list:?}");
+    }
+    assert_eq!(none.request(&set_groups("bob", &[])), Ok(()));
+}
+
+/// Ruling 76-D9, pre-flight A6: one account change at a time, from its request through its
+/// grant; a second is `BUSY` at its request (before any box). A refused request frees it; a
+/// grant holds it until spent or closed.
+#[test]
+fn account_changes_are_one_at_a_time() {
+    let mut c = AccountChanges::default();
+    assert!(!c.busy());
+    assert_eq!(c.begin(7), Ok(()));
+    assert_eq!(c.begin(8), Err(sumi_proto::BUSY));
+    assert_eq!(c.begin(7), Err(sumi_proto::BUSY), "the same app too");
+    // Another app's end frees nothing.
+    c.not_granted(8);
+    c.grant_ended(7);
+    assert!(c.busy());
+    // Refused (policy, password, Esc): free.
+    c.not_granted(7);
+    assert!(!c.busy());
+    assert_eq!(c.begin(8), Ok(()));
+    // Granted: the grant's connection holds it.
+    c.granted(8, 500);
+    c.not_granted(8);
+    assert_eq!(c.begin(9), Err(sumi_proto::BUSY), "held by the grant");
+    c.grant_ended(501);
+    assert_eq!(c.begin(9), Err(sumi_proto::BUSY));
+    c.grant_ended(500);
+    assert_eq!(c.begin(9), Ok(()));
+    // A grant for an app that no longer asks takes nothing.
+    c.not_granted(9);
+    c.granted(9, 600);
+    assert!(!c.busy());
 }
