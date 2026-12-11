@@ -258,6 +258,18 @@ pub enum Decision {
     TooLong,
 }
 
+/// Whether the admin box can be asked to show `<program> wants to <action>` in full: the
+/// line fits `dispd`'s three rows ([`sumi_style::admin_box::fits`]), and the program and the
+/// action fit the `PROMPT` that carries them (`PROGRAM_MAX`, `PROMPT_ACTION_MAX` bytes; ruling
+/// 76-T2b-wire: a line with runs of spaces can wrap into three rows and still be too many
+/// bytes).
+pub fn box_shows(program: &str, action: &str) -> bool {
+    use sumi_proto::screen::{PROGRAM_MAX, PROMPT_ACTION_MAX};
+    program.len() <= PROGRAM_MAX
+        && action.len() <= PROMPT_ACTION_MAX
+        && sumi_style::admin_box::fits(&box_line(program, action))
+}
+
 /// The admin box's line naming the action, as `dispd` draws it (wrapped over at most three
 /// rows, [`sumi_style::admin_box::wrap`]).
 pub fn box_line(program: &str, action: &str) -> String {
@@ -386,7 +398,7 @@ impl Privilege {
         // one whose line `dispd` would cut, even over its three rows, is refused, never shown
         // in part (review I1, ruling 76-T2b-wrap).
         let account = matches!(wanted, Wanted::SetPassword(_)) || wanted.is_account_change();
-        if account && !sumi_style::admin_box::fits(&box_line(&ask.program, &ask.action)) {
+        if account && !box_shows(&ask.program, &ask.action) {
             return Decision::TooLong;
         }
         Decision::Ask(ask)

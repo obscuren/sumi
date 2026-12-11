@@ -1295,3 +1295,54 @@ fn refused_request_leaves_the_account_lock_free() {
     c.not_granted(7);
     assert!(!c.busy());
 }
+
+/// Fix round 2, ruling 76-T2b-wire: an account change the three rows can show also fits the
+/// prompt's wire. Sixteen groups at the largest session number go through the whole path:
+/// `decide` asks, and the `PROMPT` `privd` would send encodes and decodes to the same box.
+#[test]
+fn sixteen_groups_reach_the_box() {
+    use sumi_proto::screen::{PROMPT_ACTION_MAX, Prompt};
+    let p = privilege(SHIPPED);
+    let admin = who(1000, &[ADMIN], 7);
+    let mut names: Vec<String> = (1..16).map(|i| format!("grp{i:02}")).collect();
+    names.push("grp16xx".into());
+    let target = format!("bob {}", names.join(","));
+    let wanted = Wanted::from_request("accounts.groups", &target).unwrap();
+    let Decision::Ask(ask) = p.decide(&admin, NOW, Some(&session(2, u32::MAX)), &wanted, 0) else {
+        panic!("sixteen groups are asked");
+    };
+    let user = "u".repeat(sumi_proto::screen::USER_MAX);
+    let prompt = Prompt {
+        ticket: ask.ticket,
+        program: &ask.program,
+        user: &user,
+        action: &ask.action,
+    };
+    let mut buf = vec![0u8; 4096];
+    let n = prompt
+        .encode(&mut buf)
+        .expect("the prompt carries the action");
+    assert_eq!(Prompt::decode(&buf[..n]), Ok(prompt));
+    // The wire holds any action the three rows show, in 4-byte characters.
+    use sumi_style::admin_box::{ACTION_ROWS, TEXT_MAX};
+    const { assert!(PROMPT_ACTION_MAX >= 4 * ACTION_ROWS * TEXT_MAX) };
+    assert!(ask.action.len() <= PROMPT_ACTION_MAX);
+}
+
+/// Ruling 76-T2b-wire: what the box is asked must fit both bounds, its rows and the prompt's
+/// bytes: a line that wraps into three rows only because the box drops the spaces at its
+/// breaks can still be too many bytes for the wire, and is refused before the lock.
+#[test]
+fn box_shows_needs_rows_and_bytes() {
+    use sumi_proto::screen::PROMPT_ACTION_MAX;
+    assert!(box_shows("session 1", "add user bob"));
+    let spaced = format!("a{}b", " ".repeat(PROMPT_ACTION_MAX));
+    assert!(sumi_style::admin_box::fits(&box_line("session 1", &spaced)));
+    assert!(!box_shows("session 1", &spaced));
+    let long = "x ".repeat(100);
+    assert!(!box_shows("session 1", &long));
+    assert!(!box_shows(
+        &"p".repeat(sumi_proto::screen::PROGRAM_MAX + 1),
+        "add user bob"
+    ));
+}

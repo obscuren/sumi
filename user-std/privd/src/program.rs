@@ -778,7 +778,9 @@ impl Shared {
         };
         let removed = encode(|b| RemoveUser { name }.encode(b))
             .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
-        if removed == OK {
+        // Unless `accountd` refused it cleanly (then nothing was removed), the user may be
+        // gone: a lost answer too (`UNAVAILABLE`) may follow a removal (rereview m2).
+        if matches!(removed, OK | UNAVAILABLE) {
             self.end_sessions_of_uid(uid);
         }
         if removed != OK && had_home {

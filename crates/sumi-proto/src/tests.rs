@@ -3761,7 +3761,7 @@ fn prompt_messages() {
     };
     assert_eq!(PROMPT, 0x838);
     assert_eq!((ANSWER_CANCELLED, ANSWER_PASSWORD), (0, 1));
-    assert_eq!((PROGRAM_MAX, USER_MAX, PROMPT_ACTION_MAX), (64, 32, 128));
+    assert_eq!((PROGRAM_MAX, USER_MAX, PROMPT_ACTION_MAX), (64, 32, 672));
     let program = "p".repeat(PROGRAM_MAX);
     let action = "a".repeat(PROMPT_ACTION_MAX);
     let user = "u".repeat(USER_MAX);
