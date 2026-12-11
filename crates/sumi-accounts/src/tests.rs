@@ -401,9 +401,13 @@ fn accounts_answer_queries() {
 fn accounts_change() {
     let mut a = accounts();
     assert_eq!(a.add_user(user("test", 2000, 2000)), Err(Refused::Exists));
-    assert_eq!(a.add_user(user("new", 1000, 2000)), Err(Refused::Exists));
+    // An explicit uid that is taken breaks the pick's rule (phase 7.6, ruling 76-C8 K1).
+    assert_eq!(a.add_user(user("new", 1000, 2000)), Err(Refused::Invalid));
     assert_eq!(a.add_user(user("Bad", 2000, 2000)), Err(Refused::Invalid));
-    a.add_user(user("new", 2000, 2000)).unwrap();
+    assert_eq!(
+        a.add_user(user("new", 2000, 2000)),
+        Ok(user("new", 2000, 2000))
+    );
     assert_eq!(a.group_by_gid(2000).unwrap().name, "new");
     assert_eq!(a.hash_of("new"), None, "no password yet");
     a.set_groups("new", &["admin"]).unwrap();
@@ -686,4 +690,322 @@ fn password_line_is_bounded() {
     // A read error is passed on.
     let mut failing = [Ok(b'x'), Err(7)].into_iter();
     assert!(matches!(read_password_line(&mut failing), Err(7)));
+}
+
+/// The accounts of [`accounts`] with `passwd` and `group` (lines of each file) added.
+fn accounts_with(passwd: &str, group: &str) -> Accounts {
+    let salt = [3u8; SALT_LEN];
+    let phc = hash_with(CHEAP, b"pw", &salt).unwrap();
+    let hashes = std::format!("root:\ntest:{phc}\n");
+    Accounts::load(
+        &std::format!("{PASSWD}{passwd}"),
+        &std::format!("{GROUP}{group}"),
+        &hashes,
+    )
+    .unwrap()
+}
+
+/// Everything the accounts hold: the record and the numbers retired.
+fn state(a: &Accounts) -> (Record, std::collections::BTreeSet<u32>) {
+    (a.record(), a.retired().clone())
+}
+
+/// Phase 7.6 (ruling 76-C8, K1): uid 0 asks `accountd` to pick the smallest n from 1000 with
+/// no user of uid n and no group of gid n; the user gets uid n, gid n and a group n of its own
+/// name, and the user as stored comes back.
+#[test]
+fn pick_skips_a_taken_gid() {
+    let mut a = accounts_with("", "video:1002:\n");
+    let bob = a.add_user(user("bob", 0, 0)).unwrap();
+    assert_eq!((bob.uid, bob.gid), (1003, 1003));
+    assert_eq!(
+        (bob.home.as_str(), bob.shell.as_str()),
+        ("/home/bob", "/bin/fude")
+    );
+    assert_eq!(a.user_by_name("bob"), Some(&bob));
+    let own = a.group_by_gid(1003).unwrap();
+    assert_eq!((own.name.as_str(), own.members.len()), ("bob", 0));
+    assert_eq!(a.groups_of(1003), Some(vec![1003]));
+    assert_eq!(
+        a.group_by_gid(1002).unwrap().name,
+        "video",
+        "video untouched"
+    );
+    assert!(a.retired().contains(&1003));
+    let carol = a.add_user(user("carol", 0, 0)).unwrap();
+    assert_eq!((carol.uid, carol.gid), (1004, 1004));
+}
+
+/// Ruling 76-C8, K1: an explicit uid or gid is taken only if it meets the pick's rule: never
+/// below 1000, never 65534 (`nobody`), never taken by a user or a group. Gid 10 (`admin`)
+/// would make the new user an admin by primary group behind a box that says `add user bob`.
+#[test]
+fn explicit_admin_gid_refused() {
+    let mut a = accounts();
+    let before = state(&a);
+    for (uid, gid) in [
+        (0, 10),
+        (2000, 10),
+        (999, 0),
+        (65534, 0),
+        (0, 999),
+        (0, 65534),
+        (1000, 0),
+        (0, 1001),
+        (70000, 0),
+        (0, 70000),
+    ] {
+        assert_eq!(
+            a.add_user(user("bob", uid, gid)),
+            Err(Refused::Invalid),
+            "uid {uid} gid {gid}"
+        );
+    }
+    assert_eq!(state(&a), before, "a refused add changes nothing");
+    // Numbers that meet the rule are taken as given.
+    let bob = a.add_user(user("bob", 2000, 0)).unwrap();
+    assert_eq!((bob.uid, bob.gid), (2000, 2000));
+    let carol = a.add_user(user("carol", 0, 3000)).unwrap();
+    assert_eq!((carol.uid, carol.gid), (1002, 3000));
+    assert_eq!(a.group_by_gid(3000).unwrap().name, "carol");
+}
+
+/// Ruling 76-C8, K1: a uid given or removed in this boot is never given again, picked or
+/// explicit, so a new user never inherits a removed one's files.
+#[test]
+fn removed_uid_never_given_again() {
+    let mut a = accounts_with("", "video:1002:\n");
+    assert_eq!(a.add_user(user("bob", 0, 0)).unwrap().uid, 1003);
+    a.remove_user("bob").unwrap();
+    assert_eq!(a.add_user(user("carol", 0, 0)).unwrap().uid, 1004);
+    assert_eq!(a.add_user(user("dave", 1003, 0)), Err(Refused::Invalid));
+    assert_eq!(a.add_user(user("dave", 0, 1003)), Err(Refused::Invalid));
+    // A user of the files, removed in this boot: its uid is retired too.
+    a.remove_user("guest").unwrap();
+    assert_eq!(a.add_user(user("erin", 1001, 0)), Err(Refused::Invalid));
+    assert_eq!(a.add_user(user("erin", 0, 0)).unwrap().uid, 1005);
+    for uid in [1001, 1003, 1004, 1005] {
+        assert!(a.retired().contains(&uid), "{uid}");
+    }
+}
+
+/// Review Focus 4: a name a group has is refused (`EXISTS`), and gives no number away.
+#[test]
+fn add_refuses_a_name_a_group_has() {
+    let mut a = accounts_with("", "video:1002:\n");
+    let before = state(&a);
+    assert_eq!(a.add_user(user("admin", 0, 0)), Err(Refused::Exists));
+    assert_eq!(a.add_user(user("video", 0, 0)), Err(Refused::Exists));
+    assert_eq!(a.add_user(user("video", 2000, 0)), Err(Refused::Exists));
+    assert_eq!(a.add_user(user("test", 0, 0)), Err(Refused::Exists));
+    assert_eq!(state(&a), before);
+    assert!(a.retired().is_empty());
+    assert_eq!(a.add_user(user("bob", 0, 0)).unwrap().uid, 1003);
+}
+
+/// Ruling 76-C8, I4: a system account (uid below 1000, or 65534) is never the target of a
+/// removal or a change of groups: a property of the target, not of who asks.
+#[test]
+fn system_accounts_are_not_targets() {
+    let mut a = accounts_with(
+        "nobody:65534:65534::/:/bin/fude\ndaemon:5:5::/:/bin/fude\n",
+        "nogroup:65534:\ndaemon:5:\n",
+    );
+    let before = state(&a);
+    for name in ["root", "nobody", "daemon"] {
+        assert_eq!(a.remove_user(name), Err(Refused::Invalid), "{name}");
+        assert_eq!(a.set_groups(name, &[]), Err(Refused::Invalid), "{name}");
+        assert_eq!(
+            a.set_groups(name, &["admin"]),
+            Err(Refused::Invalid),
+            "{name}"
+        );
+    }
+    assert_eq!(state(&a), before, "nothing changed");
+    assert_eq!(a.remove_user("ghost"), Err(Refused::NotFound));
+    assert_eq!(a.set_groups("ghost", &[]), Err(Refused::NotFound));
+    // A person is a target.
+    a.set_groups("guest", &["admin"]).unwrap();
+    a.remove_user("guest").unwrap();
+}
+
+/// Ruling 76-D9: a removed user's own group (its name, its primary gid) goes with it, unless
+/// another user has it as primary group or it lists members.
+#[test]
+fn own_group_goes_with_its_user() {
+    let mut a = accounts_with(
+        "carol:1005:1005::/home/carol:/bin/fude\n\
+         dave:1006:1005::/home/dave:/bin/fude\n\
+         erin:1007:1007::/home/erin:/bin/fude\n\
+         gina:1009:1010::/home/gina:/bin/fude\n",
+        "carol:1005:\nerin:1007:test\nshared:1010:\n",
+    );
+    let bob = a.add_user(user("bob", 0, 0)).unwrap();
+    a.set_groups("bob", &["admin"]).unwrap();
+    a.remove_user("bob").unwrap();
+    assert!(a.group_by_gid(bob.gid).is_none());
+    assert!(a.group_by_name("bob").is_none());
+    assert_eq!(a.group_by_name("admin").unwrap().members, ["test"]);
+    assert!(a.retired().contains(&bob.gid));
+    // Dave's primary group stays.
+    a.remove_user("carol").unwrap();
+    assert_eq!(a.group_by_gid(1005).unwrap().name, "carol");
+    // A group that lists members stays.
+    a.remove_user("erin").unwrap();
+    assert_eq!(a.group_by_gid(1007).unwrap().members, ["test"]);
+    // A primary group of another name is not the user's own.
+    a.remove_user("gina").unwrap();
+    assert_eq!(a.group_by_gid(1010).unwrap().name, "shared");
+    // A primary group named after another user stays when its last user goes.
+    a.remove_user("dave").unwrap();
+    assert_eq!(
+        a.group_by_gid(1005).unwrap().name,
+        "carol",
+        "not dave's name"
+    );
+}
+
+/// `etc/group` of [`GROUP`] with `extra` more groups listing `test` (gids 100 and up).
+fn group_with(extra: usize) -> String {
+    let mut group = String::from(GROUP);
+    for i in 0..extra {
+        group.push_str(&std::format!("g{i}:{}:test\n", 100 + i));
+    }
+    group
+}
+
+/// Spec §5.2 (ruling 76-D14): a file with a user in more than 16 groups (the primary group
+/// included) does not load; the error names the uid and the `etc/group` line that adds the
+/// 17th group.
+#[test]
+fn seventeen_groups_refused_at_load() {
+    // `test`: its own group and `admin`, so 15 more make 17; the 17th is the 15th extra line,
+    // after GROUP's four.
+    let err = Accounts::load(PASSWD, &group_with(15), "").unwrap_err();
+    assert_eq!(err.file, "group");
+    assert_eq!(err.line.line, 4 + 15);
+    assert_eq!(err.reason, LoadReason::TooManyGroups { uid: 1000 });
+    assert_eq!(err.line.why, "a user in more than 16 groups");
+    // 16 load.
+    let a = Accounts::load(PASSWD, &group_with(14), "").unwrap();
+    assert_eq!(a.groups_of(1000).unwrap().len(), 16);
+    // A primary group that lists its user counts once.
+    let group = group_with(14).replace("test:1000:\n", "test:1000:test\n");
+    assert!(Accounts::load(PASSWD, &group, "").is_ok());
+    // Other refusals are bad lines.
+    let err = Accounts::load("Bad:1:1::/h:/s\n", GROUP, "").unwrap_err();
+    assert_eq!(err.reason, LoadReason::BadLine);
+}
+
+/// Spec §5.2: `groups_of` gives every group (16 at most, with every way in refused) and never
+/// cuts silently; more than 16 is a bug a debug build stops at.
+#[test]
+fn groups_of_never_truncates() {
+    let a = Accounts::load(PASSWD, &group_with(14), "").unwrap();
+    let mut wanted = vec![1000, 10];
+    wanted.extend(100..114);
+    assert_eq!(a.groups_of(1000), Some(wanted));
+    // Seventeen, made past `load` (only a bug could): stopped, not cut to 16.
+    let mut a = a;
+    a.groups.push(Group {
+        name: "g99".to_string(),
+        gid: 199,
+        members: vec!["test".to_string()],
+    });
+    if cfg!(debug_assertions) {
+        let cut = std::panic::catch_unwind(|| a.groups_of(1000));
+        assert!(cut.is_err(), "17 groups must not be cut to 16: {cut:?}");
+    }
+}
+
+/// Spec §5.2 (ruling 76-D13): the record of a fresh load is the three texts it loaded, byte for
+/// byte (xtask writes them with `write_passwd`, `write_group`, `write_hashes`).
+#[test]
+fn record_of_a_fresh_load_is_the_files() {
+    let salt = [3u8; SALT_LEN];
+    let phc = hash_with(CHEAP, b"pw", &salt).unwrap();
+    let hashes = std::format!("root:\ntest:{phc}\n");
+    let group = std::format!("{GROUP}wheel:100:test,guest\n");
+    let a = Accounts::load(PASSWD, &group, &hashes).unwrap();
+    let record = a.record();
+    assert_eq!(record.passwd, PASSWD);
+    assert_eq!(record.group, group);
+    assert_eq!(record.hashes, hashes);
+    let shown = std::format!("{record:?}");
+    assert!(
+        !shown.contains(&phc) && !shown.contains("argon2id"),
+        "{shown}"
+    );
+}
+
+/// A small seeded generator for [`record_round_trips`].
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+    }
+}
+
+/// Spec §5.2 (ruling 76-D13): after random adds, removes, group changes and new hashes, the
+/// record loads back to the same accounts (the retired numbers aside: they are never in it).
+#[test]
+fn record_round_trips() {
+    let names = [
+        "bob", "carol", "dave", "erin", "frank", "gina", "hal", "ivy", "admin", "guest",
+    ];
+    for seed in [1u64, 0x7A2A, 0xDEAD_BEEF] {
+        let mut rng = Rng(seed);
+        let mut a = accounts_with("", "video:1002:\nwheel:100:guest\n");
+        let (mut added, mut removed, mut regrouped) = (0, 0, 0);
+        for step in 0..300 {
+            assert!(
+                a.user_by_name("root").is_some(),
+                "seed {seed} step {step}: root removed"
+            );
+            let users: Vec<String> = a.users().iter().map(|u| u.name.clone()).collect();
+            let someone = users[rng.below(users.len())].clone();
+            match rng.below(4) {
+                0 => {
+                    let uid = if rng.below(4) == 0 {
+                        1000 + rng.below(40) as u32
+                    } else {
+                        0
+                    };
+                    let name = names[rng.below(names.len())];
+                    added += usize::from(a.add_user(user(name, uid, 0)).is_ok());
+                }
+                1 => removed += usize::from(a.remove_user(&someone).is_ok()),
+                2 => {
+                    let all: Vec<String> = a.groups().iter().map(|g| g.name.clone()).collect();
+                    let wanted: Vec<&str> = all
+                        .iter()
+                        .filter(|_| rng.below(3) == 0)
+                        .map(String::as_str)
+                        .collect();
+                    regrouped += usize::from(a.set_groups(&someone, &wanted).is_ok());
+                }
+                _ => {
+                    let phc = std::format!("$argon2id$v=19$m=64,t=1,p=1$c2FsdA${step}");
+                    let _ = a.set_hash(&someone, phc);
+                }
+            }
+            let record = a.record();
+            let back = Accounts::load(&record.passwd, &record.group, &record.hashes)
+                .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:?}"));
+            assert_eq!(back.users, a.users, "seed {seed} step {step}");
+            assert_eq!(back.groups, a.groups, "seed {seed} step {step}");
+            assert_eq!(back.hashes, a.hashes, "seed {seed} step {step}");
+            assert_eq!(back.record(), record);
+            assert!(back.retired().is_empty());
+        }
+        assert!(
+            added > 5 && removed > 5 && regrouped > 5,
+            "seed {seed}: {added} {removed} {regrouped}"
+        );
+    }
 }

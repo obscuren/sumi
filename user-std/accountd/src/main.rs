@@ -4,8 +4,10 @@
 //!
 //! 1. Reads `/boot/etc/passwd`, `/boot/etc/group` and the hash file, and loads them
 //!    ([`Accounts::load`]); a file it cannot load is logged with its line (never the line's
-//!    text) and `accountd` exits. It keeps them in memory: changes last until reboot
-//!    (spec §16.3).
+//!    text; a user in more than 16 groups by its uid) and `accountd` exits. It keeps them in
+//!    memory: changes last until reboot (spec §16.3). After each change it renders its
+//!    record, the three files' texts ([`Record`]: the form Kura will store, phase 7.6 spec
+//!    §5.2), and keeps it; nothing writes it anywhere until Kura.
 //! 2. Serves on `outgoing` (`serve::Server`), as `init` published it: an open of `""` is a
 //!    query connection (`/svc/accounts`); the nodes `verify` and `admin` (`NODE` opens, only
 //!    from its supervisor) and an open of `""` on such a node's connection are a verify
@@ -18,9 +20,11 @@
 //!   once; `CHANGE_OWN` checks the old password of the stamp's uid's user and sets the new one.
 //! - verify: `VERIFY` checks a name's password and answers the user and its groups, or
 //!   `AccessDenied`.
-//! - admin: `ADD_USER`, `REMOVE_USER`, `SET_GROUPS`, `SET_PASSWORD`; an admin connection is
-//!   answered `OK` at most once (`privd` hands out one-use connections, plan 7d Task 5), then
-//!   `AccessDenied`.
+//! - admin: `ADD_USER` (answered by the `UserReply` of the user as stored: uid 0 is picked,
+//!   ruling 76-C8 K1), `REMOVE_USER`, `SET_GROUPS`, `SET_PASSWORD`; an admin connection makes
+//!   at most one change (`privd` hands out one-use connections, plan 7d Task 5), then
+//!   `AccessDenied`. A system account (uid below 1000, or 65534) is never a target
+//!   (`Invalid`, ruling 76-C8 I4): `sumi_accounts` refuses it, whoever asks.
 //!
 //! Password checks (`VERIFY`, `CHANGE_OWN`) go through the rate limit per user name
 //! ([`Gate`], invariant A2): a name with no account shares one key (`sumi_accounts::limit_key`, host-tested) and verifies a
@@ -43,8 +47,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use sumi_accounts::limit::{Gate, Submitted};
 use sumi_accounts::{
-    Accounts, Memory, PARAMS, Refused, SALT_LEN, Zeroizing, check_password, limit_key,
-    new_password_ok,
+    Accounts, LoadReason, Memory, PARAMS, Record, Refused, SALT_LEN, Zeroizing, check_password,
+    limit_key, new_password_ok,
 };
 use sumi_proto::accounts::{
     self, ADD_USER, AddUser, CHANGE_OWN, ChangeOwn, GROUP, GROUPS_OF, GetGroup, GroupKey,
@@ -166,6 +170,10 @@ struct Accountd {
     /// Whether a wait on the timer is queued.
     watched: bool,
     accounts: Accounts,
+    /// The accounts' record, rendered after each change ([`Accountd::changed`]): what a later
+    /// phase hands to Kura (spec §5.2, ruling 76-D13). Nothing reads it in 7.6.
+    #[allow(dead_code)]
+    record: Record,
     access: BTreeMap<u64, Access>,
     gate: Gate<Pending>,
     /// Checks whose turn has come, waiting for the worker (each counted as running by the
@@ -224,6 +232,11 @@ const GROUP_REPLY_MAX: usize =
 impl Accountd {
     fn say(&self, args: std::fmt::Arguments) {
         let _ = debug_format(self.log, args);
+    }
+
+    /// The accounts changed: the record is rendered again.
+    fn changed(&mut self) {
+        self.record = self.accounts.record();
     }
 
     fn user_reply(&self, header: &Header, user: Option<&sumi_accounts::User>) -> Reply {
@@ -360,6 +373,7 @@ impl Accountd {
         if self.access.get(&conn) == Some(&Access::Admin { spent: true }) {
             return Some(Reply::status(header, denied()));
         }
+        // `Some(user)`: an added user, answered with its `UserReply`; `None`: a bare `OK`.
         let result = match header.ordinal {
             ADD_USER => AddUser::decode(msg).and_then(|m| {
                 let u = m.user;
@@ -371,12 +385,20 @@ impl Accountd {
                     home: u.home.to_string(),
                     shell: u.shell.to_string(),
                 };
-                self.accounts.add_user(user).map_err(refused)
+                self.accounts.add_user(user).map(Some).map_err(refused)
             }),
-            REMOVE_USER => RemoveUser::decode(msg)
-                .and_then(|m| self.accounts.remove_user(m.name).map_err(refused)),
-            SET_GROUPS => SetGroups::decode(msg)
-                .and_then(|m| self.accounts.set_groups(m.name, &m.groups).map_err(refused)),
+            REMOVE_USER => RemoveUser::decode(msg).and_then(|m| {
+                self.accounts
+                    .remove_user(m.name)
+                    .map(|()| None)
+                    .map_err(refused)
+            }),
+            SET_GROUPS => SetGroups::decode(msg).and_then(|m| {
+                self.accounts
+                    .set_groups(m.name, &m.groups)
+                    .map(|()| None)
+                    .map_err(refused)
+            }),
             SET_PASSWORD => match SetPassword::decode(msg) {
                 Ok(m) if self.accounts.user_by_name(m.name).is_none() => Err(NOT_FOUND),
                 Ok(m) if !new_password_ok(m.new) => Err(from_error(Error::Invalid)),
@@ -400,14 +422,17 @@ impl Accountd {
             },
             _ => Err(UNSUPPORTED),
         };
-        let status = match result {
-            Ok(()) => {
+        match result {
+            Ok(added) => {
                 self.access.insert(conn, Access::Admin { spent: true });
-                OK
+                self.changed();
+                Some(match added {
+                    Some(user) => self.user_reply(header, Some(&user)),
+                    None => Reply::status(header, OK),
+                })
             }
-            Err(s) => s,
-        };
-        Some(Reply::status(header, status))
+            Err(s) => Some(Reply::status(header, s)),
+        }
     }
 
     /// Hands the worker the next ready check, if it is free.
@@ -494,7 +519,10 @@ impl Accountd {
                     (false, _) => denied(),
                     (true, None) => from_error(Error::NoMemory),
                     (true, Some(phc)) => match self.accounts.set_hash(&name, phc) {
-                        Ok(()) => OK,
+                        Ok(()) => {
+                            self.changed();
+                            OK
+                        }
                         Err(e) => refused(e),
                     },
                 };
@@ -668,8 +696,13 @@ fn load(hashes: Handle) -> Result<Accounts, String> {
     let passwd = read("/boot/etc/passwd")?;
     let group = read("/boot/etc/group")?;
     let hashes = read_private(hashes)?;
-    Accounts::load(&passwd, &group, &hashes)
-        .map_err(|e| format!("bad {} line {}: {}", e.file, e.line.line, e.line.why))
+    Accounts::load(&passwd, &group, &hashes).map_err(|e| {
+        let whose = match e.reason {
+            LoadReason::TooManyGroups { uid } => format!(" (uid {uid})"),
+            LoadReason::BadLine => String::new(),
+        };
+        format!("bad {} line {}: {}{whose}", e.file, e.line.line, e.line.why)
+    })
 }
 
 fn main() -> ExitCode {
@@ -725,6 +758,7 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     server.set_log(log);
+    let record = accounts.record();
     let mut a = Accountd {
         log,
         port,
@@ -732,6 +766,7 @@ fn main() -> ExitCode {
         armed: None,
         watched: false,
         accounts,
+        record,
         access: BTreeMap::new(),
         gate: Gate::new(),
         ready: VecDeque::new(),
