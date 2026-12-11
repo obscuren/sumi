@@ -197,14 +197,14 @@ pub fn draw(
     }
 }
 
-/// The date and time of `unix_seconds` at `offset_minutes` from UTC, as the row shows them:
-/// `Sun 7 Dec 14:03`.
-pub fn clock(unix_seconds: i64, offset_minutes: i16) -> String {
+/// The date and time of `unix_seconds` in the zone `zone` (a POSIX rule: its offset at that
+/// instant, summer time included, phase 7.6 Task 3), as the row shows them: `Sun 7 Dec 14:03`.
+pub fn clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let t = unix_seconds.saturating_add(i64::from(offset_minutes) * 60);
+    let t = unix_seconds.saturating_add(i64::from(zone.local(unix_seconds).offset_seconds));
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);
     // 1970-01-01 was a Thursday.
@@ -383,21 +383,36 @@ mod tests {
 
     #[test]
     fn clock_text() {
+        let utc = sumi_tz::Rule::UTC;
+        let zone = |rule: &str| sumi_tz::Rule::parse(rule).unwrap();
         // 2026-12-07 14:03:00 UTC, a Monday; 2026-12-08 is a Tuesday.
-        assert_eq!(clock(1_796_652_180, 0), "Mon 7 Dec 14:03");
-        assert_eq!(clock(1_796_652_180 + 59, 0), "Mon 7 Dec 14:03");
-        assert_eq!(clock(1_796_738_580, 0), "Tue 8 Dec 14:03");
+        assert_eq!(clock(1_796_652_180, &utc), "Mon 7 Dec 14:03");
+        assert_eq!(clock(1_796_652_180 + 59, &utc), "Mon 7 Dec 14:03");
+        assert_eq!(clock(1_796_738_580, &utc), "Tue 8 Dec 14:03");
         // An offset that crosses midnight: 23:30 UTC on 7 Dec at +05:30 is 05:00 on 8 Dec.
-        assert_eq!(clock(1_796_686_200, 330), "Tue 8 Dec 05:00");
-        assert_eq!(clock(1_796_686_200, -720), "Mon 7 Dec 11:30");
-        assert_eq!(clock(0, 0), "Thu 1 Jan 00:00");
-        assert_eq!(clock(-1, 0), "Wed 31 Dec 23:59");
+        assert_eq!(clock(1_796_686_200, &zone("<+0530>-5:30")), "Tue 8 Dec 05:00");
+        assert_eq!(clock(1_796_686_200, &zone("<-12>12")), "Mon 7 Dec 11:30");
+        assert_eq!(clock(0, &utc), "Thu 1 Jan 00:00");
+        assert_eq!(clock(-1, &utc), "Wed 31 Dec 23:59");
         // 29 February 2028.
-        assert_eq!(clock(1_835_395_200, 0), "Tue 29 Feb 00:00");
+        assert_eq!(clock(1_835_395_200, &utc), "Tue 29 Feb 00:00");
         // Anything at all: no panic.
         for t in [i64::MIN, i64::MAX, i64::MIN + 1] {
-            let _ = clock(t, 840);
-            let _ = clock(t, -720);
+            let _ = clock(t, &zone("<+14>-14"));
+            let _ = clock(t, &zone("<-12>12"));
+            let _ = clock(t, &zone("CET-1CEST,M3.5.0,M10.5.0/3"));
         }
+    }
+
+    /// Phase 7.6 Task 3: the row follows the rule, summer time included.
+    #[test]
+    fn clock_follows_summer_time() {
+        let cet = sumi_tz::Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        // 2026-12-07 14:03 UTC is 15:03 in winter; 2026-07-07 14:03 UTC is 16:03 in summer.
+        assert_eq!(clock(1_796_652_180, &cet), "Mon 7 Dec 15:03");
+        assert_eq!(clock(1_783_432_980, &cet), "Tue 7 Jul 16:03");
+        // The same wall time one hour apart across the change on 2026-03-29 (01:00 UTC).
+        assert_eq!(clock(1_774_745_999 - 59, &cet), "Sun 29 Mar 01:59");
+        assert_eq!(clock(1_774_746_000, &cet), "Sun 29 Mar 03:00");
     }
 }

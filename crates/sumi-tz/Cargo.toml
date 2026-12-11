@@ -1,0 +1,15 @@
+[package]
+name = "sumi-tz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The time zone (phase 7.6 Task 3; spec §5.3): a POSIX `TZ` rule string, parsed and applied
+# without allocation or system calls. `dispd`, the tools, `logind`, `privd`, `sumi-config` and
+# xtask all use this one parser.
+
+[dependencies]
+
+[dev-dependencies]
+# `tests/libc.rs` compares the rule with the Mac's own `localtime_r`.
+libc = "0.2"

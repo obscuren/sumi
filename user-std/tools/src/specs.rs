@@ -412,8 +412,21 @@ pub const WHOAMI: sumi_args::Spec = sumi_args::Spec {
 /// `uptime`.
 pub const UPTIME: sumi_args::Spec = sumi_args::Spec {
     name: "uptime",
-    about: "Print the time (UTC) and how long since the machine started.",
+    about: "Print the time (in the TZ zone) and how long since the machine started.",
     flags: &[],
+    operands: "",
+};
+
+/// `date`.
+pub const DATE: sumi_args::Spec = sumi_args::Spec {
+    name: "date",
+    about: "Print the date and time, in the TZ zone (the system's by default). It cannot set the clock.",
+    flags: &[sumi_args::Flag {
+        short: Some('u'),
+        long: "utc",
+        value: None,
+        about: "print UTC",
+    }],
     operands: "",
 };
 
@@ -541,6 +554,6 @@ pub const USERMOD: sumi_args::Spec = sumi_args::Spec {
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
-    &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
+    &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &USERADD, &USERDEL, &USERMOD,
 ];

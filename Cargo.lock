@@ -386,6 +386,7 @@ dependencies = [
  "sumi-ns",
  "sumi-proto",
  "sumi-ramfs",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -535,6 +536,13 @@ name = "sumi-sysimg"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-tz"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "sumi-virtio"
 version = "0.1.0"
 
@@ -635,9 +643,11 @@ dependencies = [
  "sumi-abi",
  "sumi-accounts",
  "sumi-args",
+ "sumi-config",
  "sumi-elf",
  "sumi-initrd",
  "sumi-sysimg",
+ "sumi-tz",
 ]
 
 [[package]]

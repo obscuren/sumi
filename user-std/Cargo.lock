@@ -188,6 +188,7 @@ dependencies = [
  "sumi-proto",
  "sumi-rt",
  "sumi-style",
+ "sumi-tz",
  "zeroize",
 ]
 
@@ -319,6 +320,7 @@ dependencies = [
  "sumi-config",
  "sumi-proto",
  "sumi-rt",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -372,6 +374,7 @@ dependencies = [
  "sumi-proto",
  "sumi-rt",
  "sumi-style",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -535,6 +538,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-proto",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -645,6 +649,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-tz"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-virtio"
 version = "0.1.0"
 
@@ -666,8 +674,10 @@ dependencies = [
  "sumi-abi",
  "sumi-accounts",
  "sumi-args",
+ "sumi-config",
  "sumi-proto",
  "sumi-rt",
+ "sumi-tz",
 ]
 
 [[package]]

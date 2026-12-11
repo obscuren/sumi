@@ -619,16 +619,16 @@ impl Default for RootAccount {
 }
 
 /// The names of the asker's variables a root program keeps (as Linux's `sudo` does with
-/// `env_reset`), besides every `LC_*` and a `TZ` that cannot name a file
-/// ([`root_environment`], [`tz_names_no_file`]).
+/// `env_reset`), besides every `LC_*` and a `TZ` that is a rule ([`root_environment`],
+/// [`tz_is_a_rule`]).
 pub const KEPT_VARIABLES: [&str; 2] = ["TERM", "LANG"];
 
 /// The environment of a program `privd` starts as root (phase 7.6 Task 1; spec §5.1 item 5,
 /// rulings 76-C5 and 76-C8 I1): built afresh, as Linux's `sudo` does with `env_reset`, never
 /// the asker's passed on. Kept from `asker`: `TERM`, `LANG`, every `LC_*`, and `TZ` only if
-/// it cannot name a file ([`tz_names_no_file`]: a `TZ` naming a file would reach the root
-/// program's unmarked children, whose musl reads it). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`; `USER` and
-/// `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
+/// it is a POSIX rule ([`tz_is_a_rule`]: a `TZ` naming a file would reach the root program's
+/// unmarked children, whose musl reads it). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`;
+/// `USER` and `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
 /// uid, gid and name, from the stamp). Nothing else: no `PATH`, `HOME`, `FUDE_INIT` or
 /// `XDG_CONFIG_HOME` of the asker's, which would choose code the box never named; the
 /// `LD_*` strip ([`strip_ld`], A8's first lock) is a subset of this.
@@ -640,7 +640,7 @@ pub fn root_environment(
     let kept = |name: &str, value: &str| {
         KEPT_VARIABLES.contains(&name)
             || name.starts_with("LC_")
-            || (name == "TZ" && tz_names_no_file(value))
+            || (name == "TZ" && tz_is_a_rule(value))
     };
     let (uid, gid, user) = asker_ids;
     let mut env: Vec<(String, String)> =
@@ -660,16 +660,16 @@ pub fn root_environment(
     env
 }
 
-/// Whether a `TZ` value cannot make musl read a file the asker chose (phase 7.6 Task 1, fix
-/// round 1, review I1): it holds neither `/` nor `.`. musl's `do_tzset`
-/// (third_party/musl/src/time/__tz.c) maps a value that, after an optional `:`, starts with
-/// `/` or `.` as a file, a relative one in the working directory, which is the asker's; any
-/// other name that is no POSIX rule it looks up only in the system's own zoneinfo folders,
-/// and never one holding a `.`. So without both characters a value is a POSIX rule or such a
-/// name. The price: a POSIX rule with a `/` or a date of the `M3.5.0` form is dropped too,
-/// until `sumi_tz`'s parser can tell (Task 3).
-pub fn tz_names_no_file(value: &str) -> bool {
-    !value.contains(['/', '.'])
+/// Whether a `TZ` value is a POSIX rule `sumi_tz::Rule::parse` accepts (phase 7.6 Task 3,
+/// ruling 76-T1-tz). Only then does a root program keep it: a rule can never name a file, and
+/// musl's `do_tzset` (third_party/musl/src/time/__tz.c) reads a value that, after an optional
+/// `:`, starts with `/` or `.` as a file, a relative one in the working directory, which is the
+/// asker's; a rule starts with a name (letters, or `<`) so none can. Everything else (a path, a
+/// zone name of a database Sumi has none of, junk) is dropped, and the root program's children
+/// fall back to the system's zone. (Task 1's first check, no `/` or `.`, dropped the dates of
+/// `M3.5.0` too.)
+pub fn tz_is_a_rule(value: &str) -> bool {
+    sumi_tz::Rule::parse(value).is_ok()
 }
 
 /// What the name of a variable the C library's run-time linker acts on starts with

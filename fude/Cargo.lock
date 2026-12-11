@@ -1759,6 +1759,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-proto",
+ "sumi-tz",
 ]
 
 [[package]]
@@ -1824,6 +1825,10 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
 ]
+
+[[package]]
+name = "sumi-tz"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-virtio"

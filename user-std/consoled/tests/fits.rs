@@ -63,7 +63,9 @@ fn shipped_configs_hold_their_consoles() {
             (1920, 1200),
         ),
     ] {
-        let (settings, errors) = sumi_config::console::parse(console);
+        // The shipped file says `timezone = host`, which xtask resolves for an image.
+        let console = sumi_config::console::resolve_host(console, "UTC0");
+        let (settings, errors) = sumi_config::console::parse(&console);
         assert_eq!(errors, vec![], "{name}'s console.conf");
         let budget = settings.scrollback;
         let start = at_start(w, h, budget);

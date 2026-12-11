@@ -31,6 +31,9 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 # The admin box's action line, wrapped as `dispd` wraps it: an account change it would cut is
 # refused (phase 7.6 Task 2b, ruling 76-T2b-wrap).
 sumi-style = { path = "../../crates/sumi-style" }
+# A root program keeps the asker's `TZ` only if it is a rule (phase 7.6 Task 3, ruling
+# 76-T1-tz): `Rule::parse` tells.
+sumi-tz = { path = "../../crates/sumi-tz" }
 
 # The system calls and the namespace client: only on Sumi (the library is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]

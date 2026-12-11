@@ -109,3 +109,34 @@ fn ls_columns_on_a_terminal_fill_down_first() {
     assert_eq!(tools::columns(&names, 80), ["a     bb    c     dddd  e"]);
     assert!(tools::columns(&[], 80).is_empty());
 }
+
+/// Phase 7.6 Task 3: `ls -l`'s time is in the zone of `TZ` (UTC when it is no rule).
+#[test]
+fn ls_dash_l_time_is_local() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let d = Dir::new();
+    let f = d.file("f", "x");
+    // 2026-07-07 14:03:00 UTC: summer time in Amsterdam.
+    let mtime = UNIX_EPOCH + Duration::from_secs(1_783_432_980);
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let time_in = |tz: &str| {
+        let out = std::process::Command::new(LS)
+            .arg("-l")
+            .current_dir(d.path())
+            .env("TZ", tz)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let row: Vec<&str> = text.split_whitespace().collect();
+        format!("{} {}", row[4], row[5])
+    };
+    assert_eq!(time_in("CET-1CEST,M3.5.0,M10.5.0/3"), "2026-07-07 16:03");
+    assert_eq!(time_in("UTC0"), "2026-07-07 14:03");
+    assert_eq!(time_in("Europe/Amsterdam"), "2026-07-07 14:03");
+    assert_eq!(time_in("<-03>3"), "2026-07-07 11:03");
+}

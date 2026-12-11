@@ -22,7 +22,9 @@
 //!   connection, moved: `logind` keeps no copy, ruling K19), `fd:0`–`fd:2` and `tty:job` (the
 //!   dialogue's job), `job` and `ns` (the session's view), and the start-up environment
 //!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin`, `TERM=xterm-256color`,
-//!   `COLORTERM=truecolor`, `EDITOR=kibi` (phase 7.6) and `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
+//!   `COLORTERM=truecolor`, `EDITOR=kibi` (phase 7.6), `TZ` (the `timezone` of
+//!   `/boot/etc/console.conf`, read once at start, `UTC0` if it is no rule: phase 7.6 Task 3) and
+//!   `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
 //!   L12; `Account::shell_environment`), in its home. **No `debug_log`** (invariant A4): nothing in a
 //!   session writes to the system log.
 //! - **The probe**: no system call names a job's app id, so `logind` starts a copy of itself
@@ -237,7 +239,7 @@ impl Logind {
         // connection closes, a hang-up.
         let spawned = Command::new(&account.shell)
             .env_clear()
-            .envs(account.shell_environment(term.job))
+            .envs(account.shell_environment(term.job, &self.zone))
             .current_dir(&account.home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

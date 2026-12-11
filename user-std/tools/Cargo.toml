@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 # Sumi's tools (consoles spec §14.1): the file and text tools (plan 7e Task 5) and the system
-# tools (Task 6: `env`, `sleep`, `id`, `whoami`, `uptime`, `clear`, `reset`, `bootlog`, and 7d's
+# tools (Task 6: `env`, `sleep`, `id`, `whoami`, `uptime`, `date`, `clear`, `reset`, `bootlog`, and 7d's
 # `devctl`, `passwd`, `sudo`, moved here): one `std` binary a tool, and a small library they
 # share (`src/lib.rs`). They build for the Mac too, where the host tests run each binary against
 # a temporary folder; the Sumi-only parts (Sumi's services: `/svc/accounts`, `/svc/log`,
@@ -149,6 +149,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "date"
+path = "src/bin/date.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "clear"
 path = "src/bin/clear.rs"
 test = false
@@ -210,6 +216,10 @@ sumi-abi = { path = "../../crates/sumi-abi" }
 # on the Mac too, where the host tests run them.
 sumi-accounts = { path = "../../crates/sumi-accounts" }
 consoled = { path = "../consoled" }
+# The time zone (phase 7.6 Task 3): `date`, `uptime` and `ls -l` show local time, by `TZ` or
+# `console.conf`'s `timezone` (`system::local_zone`).
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-tz = { path = "../../crates/sumi-tz" }
 # Bytes and ASCII only (see `grep`'s documentation): without the Unicode tables and fast paths
 # `grep` is 0.7 MB rather than 2 MB.
 regex = { version = "1", default-features = false, features = ["std"] }

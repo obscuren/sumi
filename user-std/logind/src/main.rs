@@ -298,6 +298,8 @@ mod program {
         /// whether a session is in it.
         pub slots: Vec<(Handle, bool)>,
         pub authority: Handle,
+        /// The system's time zone, every session's `TZ` (phase 7.6 Task 3).
+        pub zone: sumi_tz::Rule,
         verify: Client,
         marks: Client,
         accounts: Client,
@@ -705,6 +707,9 @@ mod program {
             job,
             slots: Vec::new(),
             authority,
+            zone: logind::dialogue::session_zone(
+                std::fs::read(sumi_config::console::PATH).map_err(|e| e.to_string()),
+            ),
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
             accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),

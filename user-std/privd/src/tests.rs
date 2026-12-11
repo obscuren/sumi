@@ -757,11 +757,11 @@ fn root_environment_is_reset() {
     ]));
     let ids = (1002, 1002, "shelltest");
     assert_eq!(sorted(root_environment(&asker, &root, ids)), want);
-    // A `TZ` that names a file is dropped (musl would read it in an unmarked child): one
-    // with a `/`, and (fix round 1, review I1) one with a `.`, which musl's `do_tzset` reads
-    // as a file of the working directory, the asker's, when it starts the value (after an
-    // optional `:`). A plain name without either is looked up only in the system's own
-    // zoneinfo folders, and a POSIX rule is parsed, not opened.
+    // A `TZ` is kept exactly when `sumi_tz::Rule::parse` accepts it (phase 7.6 Task 3, ruling
+    // 76-T1-tz): a rule can never name a file, which musl would read in an unmarked child
+    // (a value that starts, after an optional `:`, with `/` or `.` is a file of the asker's
+    // working directory to it). Everything else goes: a path, a zone name of a database Sumi
+    // has none of, junk.
     for tz in [
         "/etc/localtime",
         ":Europe/x",
@@ -770,6 +770,14 @@ fn root_environment_is_reset() {
         "./z",
         "..",
         "z.z",
+        "/x",
+        ":/x",
+        "junk",
+        "Europe/Amsterdam",
+        ":UTC",
+        "CET",
+        "",
+        "CET-1CEST,M13.1.0",
     ] {
         let mut asker = asker.clone();
         asker.retain(|(k, _)| k != "TZ");
@@ -777,7 +785,16 @@ fn root_environment_is_reset() {
         let env = root_environment(&asker, &root, ids);
         assert!(!env.iter().any(|(k, _)| k == "TZ"), "{tz}: {env:?}");
     }
-    for tz in ["CET-1", "UTC", "<+03>-3", ":UTC", "EST5EDT"] {
+    // The rules stay, with the dots of their `M3.5.0` dates and the slashes of their times.
+    for tz in [
+        "CET-1",
+        "UTC",
+        "<+03>-3",
+        "EST5EDT",
+        "CET-1CEST,M3.5.0,M10.5.0/3",
+        "AEST-10AEDT,M10.1.0,M4.1.0/3",
+        "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1",
+    ] {
         let mut asker = asker.clone();
         asker.retain(|(k, _)| k != "TZ");
         asker.push(("TZ".into(), tz.into()));
