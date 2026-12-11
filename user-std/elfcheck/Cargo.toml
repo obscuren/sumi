@@ -1,0 +1,16 @@
+[package]
+name = "elfcheck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# `elfcheck <dynamic|library|static> <file>` (phase 7.8 Task 8): runs on Sumi the layout rules
+# the build checks every file it makes with (`sumi_elf::layout`, invariant B16), so that what
+# TCC writes in /tmp or a home is held to the rules of the files Sumi's own build makes. A
+# program of its own, not a tool of `tools`: it is a check, and it builds for the Mac too,
+# where its host tests run.
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-elf = { path = "../../crates/sumi-elf" }
