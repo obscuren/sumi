@@ -635,6 +635,7 @@ dependencies = [
  "sumi-abi",
  "sumi-accounts",
  "sumi-args",
+ "sumi-elf",
  "sumi-initrd",
  "sumi-sysimg",
 ]

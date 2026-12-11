@@ -11,11 +11,14 @@
 //! run-time linker ([`ElfError::NeedsInterpreter`], [`ElfError::LinkerNotPlain`],
 //! [`ElfError::HeadersNotLoaded`]).
 //!
+//! [`layout`] is the rules of a program file's layout, one code for the build and for Sumi.
+//!
 //! [`reloc`] is the other half of position independence: the relocator a program's own start
 //! code runs on itself.
 #![no_std]
 extern crate alloc;
 
+pub mod layout;
 pub mod reloc;
 
 use alloc::vec::Vec;

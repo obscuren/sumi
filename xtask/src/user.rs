@@ -1137,6 +1137,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fude", In::Sessions)),
     },
+    // Phase 7.8 Task 8: the build's layout rules (`sumi_elf::layout`) run on Sumi, to check what
+    // TCC writes. A login-image program for now: later tasks run it.
+    Program {
+        package: "elfcheck",
+        bin: "elfcheck",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/elfcheck", In::Login)),
+    },
     // A borrower that paints a box like `dispd`'s admin box (plan 7d Task 5).
     Program {
         package: "fakebox",
