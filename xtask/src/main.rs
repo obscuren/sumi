@@ -1,4 +1,4 @@
-//! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot|musl|doctor>`.
+//! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot|musl|tcc|doctor>`.
 
 mod accounts;
 mod c;
@@ -11,6 +11,7 @@ mod pie;
 mod qemu;
 mod runner;
 mod std_toolchain;
+mod tcc;
 mod user;
 
 use std::fs::{self, File, TryLockError};
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -146,6 +147,13 @@ fn run() -> Result<ExitCode, String> {
             let sysroot = musl::build(&root.join(musl::OUT))?;
             println!("xtask: musl: {}", musl::check(&sysroot)?);
             println!("xtask: musl sysroot in {}", root.join(musl::OUT).display());
+            Ok(ExitCode::SUCCESS)
+        }
+        "tcc" => {
+            let sysroot = musl::build(&root.join(musl::OUT))?;
+            println!("xtask: musl: {}", musl::check(&sysroot)?);
+            let built = tcc::build(&root, &sysroot)?;
+            println!("xtask: tcc: {}", tcc::check(&root, &built)?);
             Ok(ExitCode::SUCCESS)
         }
         "fude-check" => {
@@ -4973,10 +4981,23 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         return Ok(ExitCode::FAILURE);
     }
     // The C library: built once per change to its tree, and checked every run (T5).
-    match musl::build(&root.join(musl::OUT)).and_then(|s| musl::check(&s)) {
-        Ok(summary) => println!("xtask: musl: {summary}"),
+    let sysroot = match musl::build(&root.join(musl::OUT))
+        .and_then(|s| musl::check(&s).map(|summary| (s, summary)))
+    {
+        Ok((sysroot, summary)) => {
+            println!("xtask: musl: {summary}");
+            sysroot
+        }
         Err(e) => {
             eprintln!("xtask: musl failed, kernel tests skipped: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    // TCC, for Sumi and for the Mac, and the checks of what the Mac's build writes (T8).
+    match tcc::build(root, &sysroot).and_then(|built| tcc::check(root, &built)) {
+        Ok(summary) => println!("xtask: tcc: {summary}"),
+        Err(e) => {
+            eprintln!("xtask: tcc failed, kernel tests skipped: {e}");
             return Ok(ExitCode::FAILURE);
         }
     }

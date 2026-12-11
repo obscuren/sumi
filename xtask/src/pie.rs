@@ -62,7 +62,6 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
 /// - its RELRO run starts its writable segment but may start inside a page (the linker's
 ///   own layout; no two segments share a page, so the page's start is the segment's own):
 ///   musl's linker rounds the start down. It still ends on a page boundary.
-#[cfg(test)]
 pub fn check_layout_dynamic(elf: &[u8]) -> Result<(), String> {
     layout::check(elf, Kind::Dynamic, INTERP_PATH)
 }
