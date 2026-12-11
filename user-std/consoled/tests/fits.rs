@@ -8,7 +8,9 @@
 //! Measured with `consoled`'s counting allocator, alone in this binary.
 
 use consoled::heap::{self, Counting};
-use consoled::jobs::{FULL_KERNEL_BYTES, JOB_KERNEL_BYTES, MAX_JOBS};
+use consoled::jobs::{
+    BASE_KERNEL_BYTES, FULL_KERNEL_BYTES, JOB_KERNEL_BYTES, MAX_JOBS, PENDING_MAX,
+};
 use consoled::screen::{
     GROWTH_BYTES, LOG_RECORDS_BYTES, PROGRAM_BYTES, RowCells, grid, history_lines,
 };
@@ -116,10 +118,24 @@ fn shipped_configs_hold_their_consoles() {
 #[test]
 fn shipped_configs_hold_their_consoles_jobs() {
     const MIB: u64 = 1 << 20;
-    // Three streams of two 64 KiB rings each, and a page: 16 jobs and the console itself
-    // are a little over 6 MiB.
-    assert_eq!(JOB_KERNEL_BYTES, 397_312);
-    assert_eq!((MAX_JOBS, FULL_KERNEL_BYTES), (16, 6_455_296));
+    // Four streams of two 64 KiB rings each (stdin, a new one after Ctrl+D, stdout, stderr:
+    // phase 7.6 spec §5.5.1) and 14 pages for 64 connections and the small objects: 16 jobs
+    // and the console itself are a little under 9 MiB (measured on a boot, Task 5a: 16 jobs
+    // with a waiting stdin, a kept read end and 64 connections each, 9 293 824 bytes, on a
+    // base of 102 592).
+    assert_eq!(JOB_KERNEL_BYTES, 581_632);
+    assert_eq!(BASE_KERNEL_BYTES, 102_592);
+    assert!(MAX_JOBS as u64 * JOB_KERNEL_BYTES >= 9_293_824);
+    assert_eq!((MAX_JOBS, FULL_KERNEL_BYTES), (16, 9_408_704));
+    // What the cap holds: one new stdin waiting a job. The others a job may queue (ruling
+    // 76-T5a-eof, up to `PENDING_MAX`), an `OpenInput` stream, streams programs took and
+    // kept, and the messages queued on its channels come from the room the jobs leave (the
+    // cap's slack, less than one stream, and what jobs with fewer connections do not use);
+    // past it the kernel says `NoMemory` and Ctrl+D is as before 7.6.
+    const STREAM: u64 = 2 * sumi_abi::STREAM_CAPACITY as u64;
+    let slack = FULL_KERNEL_BYTES.div_ceil(MIB) * MIB - FULL_KERNEL_BYTES;
+    assert!(slack < STREAM, "{slack}");
+    assert_eq!(PENDING_MAX, 4);
     for (name, services) in [
         (
             "services.conf",

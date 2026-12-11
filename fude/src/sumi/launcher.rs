@@ -14,7 +14,13 @@
 //!   terminal's front job; every foreground pipeline of the line is in it, and each of its
 //!   processes gets a job connection of its own to it as `tty` ([`Spawner::connect_job`]).
 //!   The shell's own stdin is [`ConsoleInput`], the run's stdin, so a builtin's `read` reads
-//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3); it is a terminal, whose
+//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3). Ctrl+D ends one program's
+//!   input, not the line's (phase 7.6 spec §5.5.1): the console then makes the job a new
+//!   stdin, queued after any not yet taken, and each launch that gives a program the
+//!   terminal's input but the run's first asks for the job's next input
+//!   ([`Spawner::take_input`], `TAKE_INPUT`, ruling 76-T5a-eof), as does a builtin's `read`
+//!   after a launch or after one that read to the end; so in `cat; cat` the second reads what
+//!   is typed after the first's Ctrl+D, even when both were typed ahead. It is a terminal, whose
 //!   echo `read -s` turns off on the run's console job (brush patch 11, ruling F-I1). A
 //!   pipeline started in the background gets no console and is not in front: an `&` pipeline
 //!   of plain commands brush launches itself (`LaunchRequest::background`, brush patch 10, so
@@ -253,8 +259,34 @@ pub fn terminal_mask<S: Spawner>(fds: &[Fd<S>; 3], shell_terminal: u8) -> u8 {
 /// to it (its stdout and stderr are the spawner's to close: programs write where brush says).
 pub struct Console<S: Spawner> {
     pub number: u32,
-    pub stdin: S::Stream,
+    /// Its stdin's read end as last taken: `OPEN_JOB`'s, then each [`Spawner::take_input`]'s.
+    stdin: Mutex<Arc<S::Stream>>,
+    /// `OPEN_JOB`'s stream went to a reader (a program, or a builtin's read): every later
+    /// one takes the job's input (ruling 76-T5a-eof: the run's first reader reads its own).
+    handed: AtomicBool,
+    /// A builtin's next read takes the job's input again, as a launch does: a program was
+    /// given it since, or a builtin's read found the end of `stdin`.
+    retake: AtomicBool,
     pub conn: S::Conn,
+}
+
+impl<S: Spawner> Console<S> {
+    /// Console job `number`, with its stdin's read end and the launcher's connection to it.
+    #[must_use]
+    pub fn new(number: u32, stdin: S::Stream, conn: S::Conn) -> Self {
+        Self {
+            number,
+            stdin: Mutex::new(Arc::new(stdin)),
+            handed: AtomicBool::new(false),
+            retake: AtomicBool::new(false),
+            conn,
+        }
+    }
+
+    /// Its stdin's read end as last taken.
+    fn input(&self) -> Arc<S::Stream> {
+        Arc::clone(&self.stdin.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// What the launcher needs from the system (Sumi's in [`crate::sumi`]; a fake in the host
@@ -304,6 +336,14 @@ pub trait Spawner: Send + Sync + Sized + 'static {
     ///
     /// If the console refuses it.
     fn connect_job(&self, number: u32) -> io::Result<Self::Conn>;
+
+    /// A read end of a console job's stdin as it is now (`TAKE_INPUT` on `conn`): after
+    /// Ctrl+D the new stream the console made (phase 7.6 spec §5.5.1).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses it.
+    fn take_input(&self, conn: &Self::Conn) -> io::Result<Self::Stream>;
 
     /// A new stream: its write end and its read end.
     ///
@@ -489,6 +529,8 @@ pub(crate) struct Inner<S: Spawner> {
     pub(crate) stops: watch::Sender<u64>,
     /// Counts the shell's own interrupts (the hook's `interrupt_notification`).
     pub(crate) interrupts: watch::Sender<u64>,
+    /// Whether the shell said that the console refused a `TAKE_INPUT` (once).
+    pub(crate) take_refused_said: AtomicBool,
 }
 
 /// Fude's Sumi launcher (see the module docs). Clones share their state.
@@ -532,6 +574,37 @@ impl<S: Spawner> Inner<S> {
             }
         }
         state.run.clone()
+    }
+
+    /// The input of `console`'s next reader (phase 7.6 spec §5.5.1, ruling 76-T5a-eof): for
+    /// its first, `OPEN_JOB`'s stream; for each after it, the job's input taken from the
+    /// console (`TAKE_INPUT`: the oldest stream a Ctrl+D made that none took, else the one
+    /// input goes into), kept as the one its builtins read. If the console refuses, the one
+    /// taken last, and the shell says so once.
+    pub(crate) fn next_input(&self, console: &Console<S>) -> Arc<S::Stream> {
+        if console.handed.swap(true, Ordering::SeqCst) {
+            match self.spawner.take_input(&console.conn) {
+                Ok(taken) => {
+                    *console.stdin.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(taken);
+                }
+                Err(e) => {
+                    if !self.take_refused_said.swap(true, Ordering::SeqCst) {
+                        eprintln!(
+                            "fude: the console gave no new input for the command ({e}); it reads the input before"
+                        );
+                    }
+                }
+            }
+        }
+        console.input()
+    }
+
+    /// The input for a program launched with `console`'s stdin: [`Inner::next_input`], a
+    /// duplicate; a builtin's next read takes the job's input again, as the next launch does.
+    pub(crate) fn launch_input(&self, console: &Console<S>) -> io::Result<S::Stream> {
+        let input = self.next_input(console);
+        console.retake.store(true, Ordering::SeqCst);
+        input.duplicate()
     }
 
     /// Puts console job `number` in front, unless the launcher put it there last.
@@ -742,6 +815,7 @@ impl<S: Spawner> Launcher<S> {
                 spawner,
                 own,
                 terminal,
+                take_refused_said: AtomicBool::new(false),
                 state: Mutex::new(State {
                     run: None,
                     front: own,
@@ -916,8 +990,9 @@ impl<S: Spawner> Launcher<S> {
                 // (`exec 3<&0; cat <&3 &`) names the shell's console input: opening the
                 // run's console for it would put a job in front over the prompt, and the
                 // background program would read the keys. It reads nothing instead.
+                // Its stdin as it is now: after a Ctrl+D the job's new one (spec §5.5.1).
                 match foreground.then(|| self.inner.run_console(state)).flatten() {
-                    Some(console) => Fd::Console(console.stdin.duplicate()?),
+                    Some(console) => Fd::Console(self.inner.launch_input(&console)?),
                     None => Fd::Null,
                 }
             }
@@ -1293,8 +1368,11 @@ fn drain<E: StreamEnd>(pump: &PumpShared<E>) {
 
 /// The shell's own stdin while it has a terminal: reads the run's console job's input (opening
 /// one if there is none), so a builtin's `read` reads what is typed for its command line and
-/// Ctrl+D ends that line's input alone (ruling T2-I3). The launcher knows it again among a
-/// process's streams (brush patch 7) and gives the process the run's stdin.
+/// Ctrl+D ends that line's input alone (ruling T2-I3). It is a reader of the job's input as a
+/// launched program is: its first read after a launch, or after a read that found the end,
+/// takes the job's input again (`TAKE_INPUT`: after Ctrl+D the next stream; phase 7.6 spec
+/// §5.5.1, ruling 76-T5a-eof), unless it is the run's first reader. The launcher knows it again among a process's streams (brush patch 7) and
+/// gives the process the run's stdin.
 pub struct ConsoleInput<S: Spawner>(Weak<Inner<S>>);
 
 impl<S: Spawner> Clone for ConsoleInput<S> {
@@ -1315,11 +1393,23 @@ impl<S: Spawner> io::Read for ConsoleInput<S> {
         let Some(console) = console else {
             return Ok(0);
         };
+        // Its first read after a launch or an end takes the job's input, as a launch does.
+        let stream = if !console.handed.load(Ordering::SeqCst)
+            || console.retake.swap(false, Ordering::SeqCst)
+        {
+            inner.next_input(&console)
+        } else {
+            console.input()
+        };
         drop(inner);
         loop {
-            match console.stdin.try_read(buf)? {
+            match stream.try_read(buf)? {
+                Some(0) => {
+                    console.retake.store(true, Ordering::SeqCst);
+                    return Ok(0);
+                }
                 Some(n) => return Ok(n),
-                None => console.stdin.wait_readable()?,
+                None => stream.wait_readable()?,
             }
         }
     }

@@ -2104,8 +2104,10 @@ fn monitored_login_boot(
 /// with one crash.
 ///
 /// Phase 7.6 adds `fude-kibi` ([`FUDE_KIBI`]): kibi, the default text editor; Task 3 adds
-/// `fude-tools` ([`FUDE_TOOLS`]): the time zone in `date`, `ls -l` and a C program.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 12] = [
+/// `fude-tools` ([`FUDE_TOOLS`]): the time zone in `date`, `ls -l` and a C program; Task 5a
+/// adds `fude-jobs` ([`FUDE_JOBS`]): Ctrl+D ends one program's input, and type-ahead survives
+/// a command's end.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 13] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2118,6 +2120,7 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 12] = [
     ("fude-tcc-static", FUDE_TCC_STATIC),
     ("fude-kibi", FUDE_KIBI),
     ("fude-tools", FUDE_TOOLS),
+    ("fude-jobs", FUDE_JOBS),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -4318,6 +4321,75 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "p4c.out: 1",
+    },
+];
+
+/// The `fude-jobs` boot's command lines (phase 7.6 Task 5a, spec §5.5.1, §5.5.2). The first
+/// line is `cd /tmp` (pre-flight A19: `checker` reads `/tmp`, not `shelltest`'s home). Each
+/// line that starts a program writes a file first, so the next line is typed only once the
+/// command line's console job is in front (it is from before its first command, plan 7e
+/// Task 3) and goes to the program, not to Fude.
+///
+/// - **j1**: `cat > j1.out; cat > j1b.out`, with `one`, Ctrl+D, `two`, Ctrl+D typed: Ctrl+D
+///   ends the first `cat`'s input alone (ruling 76-D28). `consoled` makes the job a new stdin
+///   at Ctrl+D and Fude takes it (`TAKE_INPUT`) before the second `cat` starts, so that one
+///   reads `two` (before 7.6 it read end of input at once and `j1b.out` stayed empty).
+/// - **j2**: `echo typed > j2.out` typed while `sleep 5` runs: the line is in the sleep's
+///   stdin, unread, when its command ends; `consoled` takes it back into the type-ahead and
+///   Fude's prompt runs it (before 7.6 it was lost with the job). Typing the line takes
+///   about 1.5 s, so it is all typed before the sleep ends.
+/// - **j3** (ruling 76-T5a-flush): `echo late > j3.out` typed while `sleep 5` runs, then
+///   Ctrl+C: the interrupt drops what was typed ahead, as Unix's tty does, so the line never
+///   runs (`j3.out` is forbidden to the end), and the next line typed at the prompt does
+///   (`j3b.out: after`). The run's end (`terminal restored`) is the answer the next line
+///   waits for.
+const FUDE_JOBS: &[qemu::Step] = &[
+    qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j0.out: go",
+    },
+    qemu::Step::Type("one\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j1.out: one",
+    },
+    qemu::Step::Monitor("sendkey ctrl-d"),
+    qemu::Step::Type("two\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j1b.out: two",
+    },
+    qemu::Step::Monitor("sendkey ctrl-d"),
+    qemu::Step::Type("echo go > j2a.out; sleep 5\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j2a.out: go",
+    },
+    qemu::Step::Type("echo typed > j2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j2.out: typed",
+    },
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "j3.out",
+    },
+    qemu::Step::Type("echo go > j3a.out; sleep 5\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j3a.out: go",
+    },
+    qemu::Step::Type("echo late > j3.out\n"),
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: "terminal restored (job",
+    },
+    qemu::Step::Type("echo after > j3b.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j3b.out: after",
     },
 ];
 
@@ -7242,6 +7314,11 @@ mod tests {
                     tag: "console2",
                     text: " echo off",
                 } => answered = true,
+                // A command line's run ended (a Ctrl+C's, fude-jobs' j3): the prompt is next.
+                qemu::Step::Expect {
+                    tag: "console2",
+                    text: "terminal restored (job",
+                } => answered = true,
                 qemu::Step::Expect { tag: "dispd", text } if text.starts_with("prompt on 2") => {
                     boxed = true;
                 }
@@ -7612,7 +7689,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 12);
+        assert_eq!(FUDE_BOOTS.len(), 13);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -7697,7 +7774,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 12);
+        assert_eq!(FUDE_BOOTS.len(), 13);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -7808,7 +7885,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 12);
+        assert_eq!(FUDE_BOOTS.len(), 13);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -7843,7 +7920,7 @@ mod tests {
     /// before that line is typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 12);
+        assert_eq!(FUDE_BOOTS.len(), 13);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -7936,7 +8013,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 12);
+        assert_eq!(FUDE_BOOTS.len(), 13);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -7959,7 +8036,8 @@ mod tests {
                 "fude-tcc-libs",
                 "fude-tcc-static",
                 "fude-kibi",
-                "fude-tools"
+                "fude-tools",
+                "fude-jobs"
             ]
         );
         let count = pipeline_count();
@@ -8349,6 +8427,78 @@ mod tests {
         assert!(root.join(user::TEST_SOURCES).join("tz.c").is_file());
         // The boot is a fude boot in every way (types only after the dialogue, one line a
         // box, nothing before the last line's answer) and gains no kill window.
+        let count = pipeline_count();
+        fude_boot_types_what_it_can(name, &fude_boot_script(lines, &count));
+        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+    }
+
+    /// Phase 7.6 Task 5a: `fude-jobs`, the thirteenth fude boot, is a fude boot like the
+    /// others, allowing nothing of the fail-on list. It starts with `cd /tmp` (pre-flight
+    /// A19) and waits for `checker`'s lines of j1 and j2; the second `cat`'s line is typed
+    /// only after the first's Ctrl+D, and j2's line while the sleep runs.
+    #[test]
+    fn fude_jobs_is_a_fude_boot() {
+        let (name, lines) = FUDE_BOOTS[12];
+        assert_eq!(name, "fude-jobs");
+        let text = |steps: &[qemu::Step]| -> Vec<String> {
+            steps.iter().map(|step| format!("{step:?}")).collect()
+        };
+        assert_eq!(text(lines), text(FUDE_JOBS));
+        let typed: Vec<&str> = FUDE_JOBS
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::Type(line) => Some(*line),
+                _ => None,
+            })
+            .collect();
+        assert!(typed[0].starts_with("cd /tmp; "), "{:?}", typed[0]);
+        assert!(typed.iter().all(|l| !l.contains("/tmp/")), "{typed:?}");
+        let expects: Vec<&str> = FUDE_JOBS
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text,
+                } => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            expects,
+            [
+                "j0.out: go",
+                "j1.out: one",
+                "j1b.out: two",
+                "j2a.out: go",
+                "j2.out: typed",
+                "j3a.out: go",
+                "j3b.out: after"
+            ]
+        );
+        let steps = text(FUDE_JOBS);
+        let at = |step: qemu::Step| {
+            let want = format!("{step:?}");
+            steps.iter().position(|s| *s == want).unwrap()
+        };
+        assert!(at(qemu::Step::Type("two\n")) > at(qemu::Step::Monitor("sendkey ctrl-d")));
+        // j3: `j3.out` is forbidden from before its line is typed, to the end; the line is
+        // typed while the sleep runs and Ctrl+C comes right after it.
+        let forbid = at(qemu::Step::Forbid {
+            tag: "checker",
+            text: "j3.out",
+        });
+        let late = at(qemu::Step::Type("echo late > j3.out\n"));
+        assert!(forbid < late);
+        assert_eq!(
+            steps[late + 1],
+            format!("{:?}", qemu::Step::Monitor("sendkey ctrl-c"))
+        );
+        assert!(
+            !steps[forbid..]
+                .iter()
+                .any(|s| s.starts_with("Allow") && s.contains("j3.out"))
+        );
+        assert!(typed[3].ends_with("; sleep 5\n"), "{:?}", typed[3]);
         let count = pipeline_count();
         fude_boot_types_what_it_can(name, &fude_boot_script(lines, &count));
         assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));

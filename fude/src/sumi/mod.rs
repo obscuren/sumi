@@ -62,7 +62,7 @@ use sumi_proto::ctl;
 use sumi_proto::header::Header;
 use sumi_proto::term::{
     ConnectJob, CurrentModes, EVENT_INTERRUPT, EVENT_QUIT, EVENT_SUSPEND, GetModes, JobOpened,
-    Modes, OpenJob, SetForeground, SetModes,
+    Modes, OpenJob, SetForeground, SetModes, TakeInput,
 };
 use sumi_proto::{NOT_FOUND, OK, Status};
 use sumi_rt::supervise::StatusName;
@@ -836,14 +836,33 @@ impl launcher::Spawner for SumiSpawner {
         let [stdin, _stdout, _stderr, conn]: [OwnedHandle; JobOpened::HANDLES] = handles
             .try_into()
             .map_err(|_| io::Error::other("OpenJob gave too few handles"))?;
-        Ok(launcher::Console {
-            number: opened.job,
-            stdin: SumiStream {
+        Ok(launcher::Console::new(
+            opened.job,
+            SumiStream {
                 h: stdin,
                 writes: false,
             },
-            conn: Owned(conn),
-        })
+            Owned(conn),
+        ))
+    }
+
+    fn take_input(&self, conn: &Owned) -> io::Result<SumiStream> {
+        let mut request = encoded(|b| TakeInput.encode(b))?;
+        let mut handles = [Handle(0); TakeInput::REPLY_HANDLES];
+        let (reply, got) = ask(conn.raw(), &mut request, &mut handles)?;
+        let got = got.min(handles.len());
+        match (status_of(&reply), got) {
+            (OK, 1) => Ok(SumiStream {
+                h: owned(handles[0]),
+                writes: false,
+            }),
+            _ => {
+                for &h in &handles[..got] {
+                    let _ = handle_close(h);
+                }
+                Err(refused("TakeInput", &reply))
+            }
+        }
     }
 
     fn connect_job(&self, number: u32) -> io::Result<Owned> {

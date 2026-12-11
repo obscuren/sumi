@@ -29,10 +29,27 @@
 //! - `Deliver` **only to the effective front**: to its `OpenInput` stream if it has one open,
 //!   else to its stdin; with none, into the type-ahead (at most [`TYPEAHEAD_MAX`] bytes, the
 //!   rest dropped), which the next effective front gets first;
-//! - `EndOfInput` (Ctrl+D on an empty line) closes the effective front's stdin;
+//! - `EndOfInput` (Ctrl+D on an empty line) closes the effective front's stdin and makes the
+//!   job a new one ([`Out::NewStdin`]; phase 7.6 spec §5.5.1), which its next program takes
+//!   (`TakeInput`, [`Jobs::taken`]): Ctrl+D ends one program's input, not the command line's.
+//!   Each Ctrl+D ends the stream input is going into, so new streams not yet taken queue in
+//!   order, at most [`PENDING_MAX`] a job (ruling 76-T5a-eof), and `TakeInput` hands them out
+//!   oldest first; past that, or if none can be made, the stdin stays closed
+//!   ([`Out::NoNewStdin`], [`Jobs::new_stdin_failed`]);
 //! - `Event` (keys as events) to the holder of the session that owns the effective front
 //!   ([`Jobs::event_session`]): the innermost session on the way down, so Ctrl+C in a shell
-//!   inside a shell is the inner shell's.
+//!   inside a shell is the inner shell's. Ctrl+C, Ctrl+\ and Ctrl+Z also flush, as Unix's
+//!   tty does without `NOFLSH` (ruling 76-T5a-flush): the type-ahead is dropped, and so are
+//!   the effective front's records, so nothing typed before them comes back at its end.
+//!
+//! **Type-ahead survives a command's end** (phase 7.6 spec §5.5.2). The program records what
+//! it wrote into each job's stdin ([`Jobs::delivered`]: its length, and whether it was typed
+//! unseen or delivered raw), and when the job ends it reads what no program took out of the
+//! stream and hands it back ([`Jobs::leftover`]): the unseen and raw parts are dropped (D9's
+//! rule; ruling 76-C8 m4), and the cooked lines go in front of the type-ahead for the next job
+//! in front. Only a job that holds the keys when it ends gives anything back: a job that ends
+//! out of front gives back nothing (ruling 76-T5a-flush), so its leftover never reaches a
+//! program it was not typed for.
 //!
 //! A background job's reads just wait: nothing is written to it. Mode changes and
 //! `OpenInput` from a job that is not the effective front are refused (`UNAVAILABLE`, spec
@@ -59,7 +76,7 @@
 //!
 //! No system calls: the program carries out the [`Out`]s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use sumi_term::discipline::{Discipline, DisciplineOut, KeyInput, LINE_MAX, SessionEvent};
 use sumi_term::modes::Modes;
@@ -71,16 +88,25 @@ use sumi_term::modes::Modes;
 pub const MAX_JOBS: usize = 16;
 
 /// The kernel memory a job costs its console, which makes the job's handles and so is the
-/// one charged for them: three streams (stdin, stdout, stderr), each two rings of
-/// [`sumi_abi::STREAM_CAPACITY`] bytes, and a page for the small objects of the streams and
-/// of the job's connection, which the kernel charges by the page. Measured on a boot (the
-/// final fix wave): 393 216 bytes a job, now and then 4 096 more.
-pub const JOB_KERNEL_BYTES: u64 = 3 * 2 * sumi_abi::STREAM_CAPACITY as u64 + 4096;
+/// one charged for them: four streams (stdin, the new one Ctrl+D makes, stdout, stderr:
+/// phase 7.6 spec §5.5.1), each two rings of [`sumi_abi::STREAM_CAPACITY`] bytes, and 14
+/// pages for the small objects of the streams and of its [`CONNS_PER_JOB`] connections with
+/// their watches, which the kernel charges by the page. Measured on a boot (phase 7.6 Task
+/// 5a, 16 jobs each with a pending stdin, a kept read end and 64 connections): 9 293 824
+/// bytes for the 16, 569 344 to 643 072 a job, 580 864 on average; this is that average
+/// rounded up to a page, and 16 of it hold the 16 measured.
+pub const JOB_KERNEL_BYTES: u64 = 4 * 2 * sumi_abi::STREAM_CAPACITY as u64 + 14 * 4096;
 
 /// The kernel memory a console holds with no job open: its connections to the display and
-/// to the log, its port and timers, its threads. Measured on a boot: 94 400 bytes, the same
-/// on each of the five consoles.
-pub const BASE_KERNEL_BYTES: u64 = 96 << 10;
+/// to the log, its port and timers, its threads. Measured on a boot (phase 7.6 Task 5a):
+/// 102 592 bytes, the same on each of the five consoles (94 400 at phase 7.5's close).
+pub const BASE_KERNEL_BYTES: u64 = 102_592;
+
+/// The most new stdins a job has waiting for a `TakeInput`, one for each Ctrl+D typed ahead
+/// of the programs that read them (ruling 76-T5a-eof). Past it a Ctrl+D closes the stdin and
+/// makes none, as before 7.6. The consoles' caps hold one waiting a job ([`JOB_KERNEL_BYTES`]);
+/// the others are made from the cap's room, or not at all (`NoMemory`, the same).
+pub const PENDING_MAX: usize = 4;
 
 /// The kernel memory a console with [`MAX_JOBS`] jobs holds: what its `kernel_bytes` cap
 /// must be at least.
@@ -94,8 +120,9 @@ pub const SUBSESSION_DEPTH_MAX: usize = 4;
 pub const SESSION_0_ROOM: usize = 8;
 
 /// The most connections a job has open at once (`ConnectJob` and `ConnectAgain` past it:
-/// `BUSY`).
-pub const CONNS_PER_JOB: usize = 16;
+/// `BUSY`): one for each program of a pipeline on the terminal (phase 7.6 spec §5.5.5, ruling
+/// 76-D32), so a pipeline of more than 15 stages has a terminal for each.
+pub const CONNS_PER_JOB: usize = 64;
 
 /// The connection slots a job's connections are numbered in: a closed connection's slot is
 /// given again only after all the others, so a packet still on its way for it finds nothing.
@@ -104,6 +131,14 @@ pub const CONN_SLOTS: u64 = 254;
 /// The most bytes of type-ahead kept while no job is in front: one whole line at the
 /// discipline's cap, its newline included (`LINE_MAX` + 1), so a full line is never cut.
 pub const TYPEAHEAD_MAX: usize = LINE_MAX + 1;
+
+/// The most records of deliveries a job keeps ([`Jobs::delivered`]; deliveries alike are one
+/// record): what is left in its stdin when it ends is matched against them from the newest
+/// back, and anything older than the oldest kept is dropped.
+pub const RECORDS_MAX: usize = 128;
+
+/// The bell, rung once when what comes back does not all fit the type-ahead.
+const BELL: u8 = 0x07;
 
 /// Where a job's key input goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,14 +154,26 @@ pub enum Target {
 pub enum Out {
     /// Show these bytes on the terminal.
     Echo(Vec<u8>),
-    /// Write these bytes to `job`'s input.
+    /// Write these bytes to `job`'s input; for its stdin, record what was written
+    /// ([`Jobs::delivered`]) with these marks: typed with echo off (`unseen`), delivered while
+    /// line input was off or not typed at all (`raw`: the terminal's replies).
     Input {
         job: u32,
         target: Target,
         bytes: Vec<u8>,
+        unseen: bool,
+        raw: bool,
     },
     /// Close `job`'s stdin write end (it reads end of input).
     CloseStdin { job: u32 },
+    /// Make `job` a new stdin stream (after its [`Out::CloseStdin`], Ctrl+D): key input goes
+    /// there, and it joins the end of the job's queue of streams not yet taken, which
+    /// `TakeInput` hands out oldest first (ruling 76-T5a-eof). If none can be made:
+    /// [`Jobs::new_stdin_failed`].
+    NewStdin { job: u32 },
+    /// Ctrl+D with [`PENDING_MAX`] new stdins of `job`'s waiting: none is made, the stdin
+    /// stays closed (after its [`Out::CloseStdin`]) as before 7.6; the program says so once.
+    NoNewStdin { job: u32 },
     /// Send this event on `session`'s connection (0: the console's own session).
     Event { session: u32, event: SessionEvent },
     /// The effective front ended: restore the terminal (`Terminal::reset`; the modes in force
@@ -176,6 +223,22 @@ struct Job {
     /// The connections that changed its modes, oldest first, each with the modes before its
     /// first change (at most one entry a connection).
     setters: Vec<(u64, Modes)>,
+    /// New stdins made at Ctrl+D and waiting for a `TakeInput`, at most [`PENDING_MAX`]
+    /// (ruling 76-T5a-eof).
+    pending: usize,
+    /// What was written into its current stdin, oldest first (at most [`RECORDS_MAX`], and
+    /// [`sumi_abi::STREAM_CAPACITY`] bytes in all: no more can be unread).
+    delivered: VecDeque<Delivery>,
+}
+
+/// What the program wrote into a job's stdin at once, or several such writes alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Delivery {
+    len: usize,
+    /// Typed with echo off (a password): never handed back.
+    unseen: bool,
+    /// Delivered with line input off, or not typed (the terminal's replies): never handed back.
+    raw: bool,
 }
 
 /// One sub-session.
@@ -268,6 +331,8 @@ impl Jobs {
                 conns: vec![0],
                 next_slot: 1,
                 setters: Vec::new(),
+                pending: 0,
+                delivered: VecDeque::new(),
             },
         );
         Ok(id)
@@ -455,14 +520,15 @@ impl Jobs {
         if let Some(job) = before.filter(|b| !self.jobs.contains_key(b)) {
             outs.push(Out::Restore { job });
         }
+        let raw = !self.modes().canonical;
         if front.is_some() && !self.typeahead.is_empty() {
             let bytes = std::mem::take(&mut self.typeahead);
-            outs.extend(self.deliver(bytes));
+            outs.extend(self.deliver(bytes, false, raw));
         }
-        if !self.modes().canonical {
+        if raw {
             let typed = self.discipline.line().to_vec();
             self.discipline.clear();
-            outs.extend(self.deliver(typed));
+            outs.extend(self.deliver(typed, false, true));
         }
     }
 
@@ -577,7 +643,9 @@ impl Jobs {
         }
         let typed = self.discipline.line().to_vec();
         self.discipline.clear();
-        self.deliver(typed).into_iter().collect()
+        self.deliver(typed, false, !modes.canonical)
+            .into_iter()
+            .collect()
     }
 
     /// `job` opens a key-input stream: only while it is the effective front. Key input goes
@@ -603,8 +671,9 @@ impl Jobs {
     }
 
     /// Input for the effective front (D9): its `OpenInput` stream, else its stdin, else
-    /// nothing (both closed); with none, the type-ahead, up to its cap.
-    fn deliver(&mut self, bytes: Vec<u8>) -> Option<Out> {
+    /// nothing (both closed); with none, the type-ahead, up to its cap. `unseen` and `raw` mark
+    /// it for [`Jobs::delivered`].
+    fn deliver(&mut self, bytes: Vec<u8>, unseen: bool, raw: bool) -> Option<Out> {
         let Some(job) = self.effective_front() else {
             let room = TYPEAHEAD_MAX.saturating_sub(self.typeahead.len());
             self.typeahead
@@ -619,28 +688,201 @@ impl Jobs {
         } else {
             return None;
         };
-        (!bytes.is_empty()).then_some(Out::Input { job, target, bytes })
+        (!bytes.is_empty()).then_some(Out::Input {
+            job,
+            target,
+            bytes,
+            unseen,
+            raw,
+        })
+    }
+
+    /// `len` bytes went into `job`'s stdin (all or the start of an [`Out::Input`]'s, as the
+    /// write took them), with its marks: kept, newest last, to match against what is left
+    /// when the job ends ([`Jobs::leftover`]). Bounded: past [`sumi_abi::STREAM_CAPACITY`]
+    /// bytes the oldest were read (no more fit the stream), and past [`RECORDS_MAX`] records
+    /// the oldest go (what is left before them is dropped then).
+    pub fn delivered(&mut self, job: u32, len: usize, unseen: bool, raw: bool) {
+        let Some(j) = self.jobs.get_mut(&job) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let records = &mut j.delivered;
+        if let Some(last) = records.back_mut()
+            && (last.unseen, last.raw) == (unseen, raw)
+        {
+            last.len += len;
+        } else {
+            records.push_back(Delivery { len, unseen, raw });
+        }
+        while records.len() > RECORDS_MAX {
+            records.pop_front();
+        }
+        // The oldest bytes past the stream's ring were read: at most `RECORDS_MAX` steps.
+        let mut over = records
+            .iter()
+            .map(|d| d.len)
+            .sum::<usize>()
+            .saturating_sub(sumi_abi::STREAM_CAPACITY);
+        while over > 0
+            && let Some(oldest) = records.front_mut()
+        {
+            if oldest.len > over {
+                oldest.len -= over;
+                break;
+            }
+            over -= oldest.len;
+            records.pop_front();
+        }
+    }
+
+    /// `job` is ending (its last connection closed) and `bytes` were left unread in its stdin
+    /// (phase 7.6 spec §5.5.2): call it just before [`Jobs::ended`]. They are the end of what
+    /// was delivered; matched against the records from the newest back, what was typed unseen
+    /// or delivered raw is dropped (D9; ruling 76-C8 m4), and so is anything before the oldest
+    /// record (Ctrl+C, Ctrl+\ and Ctrl+Z drop the records: nothing typed before them comes
+    /// back). The rest goes in front of the type-ahead, for the next job in front, up to
+    /// [`TYPEAHEAD_MAX`], if `job` holds the keys ([`Jobs::holds_the_keys`]); a job that ends
+    /// out of front gives back nothing (ruling 76-T5a-flush). If any did not fit, the bell
+    /// rings once.
+    pub fn leftover(&mut self, job: u32, bytes: &[u8]) -> Vec<Out> {
+        let in_front = self.holds_the_keys(job);
+        let Some(j) = self.jobs.get_mut(&job) else {
+            return Vec::new();
+        };
+        let records = std::mem::take(&mut j.delivered);
+        if !in_front {
+            return Vec::new();
+        }
+        let mut end = bytes.len();
+        let mut parts = Vec::new();
+        for r in records.iter().rev() {
+            if end == 0 {
+                break;
+            }
+            let start = end.saturating_sub(r.len);
+            if !r.unseen && !r.raw {
+                parts.push(&bytes[start..end]);
+            }
+            end = start;
+        }
+        let mut back: Vec<u8> = parts.into_iter().rev().flatten().copied().collect();
+        if back.is_empty() {
+            return Vec::new();
+        }
+        let mut outs = Vec::new();
+        back.append(&mut self.typeahead);
+        if back.len() > TYPEAHEAD_MAX {
+            back.truncate(TYPEAHEAD_MAX);
+            outs.push(Out::Echo(vec![BELL]));
+        }
+        self.typeahead = back;
+        outs
+    }
+
+    /// Whether `job` is `ancestor`, or a job of a sub-session below it.
+    fn at_or_below(&self, mut job: u32, ancestor: u32) -> bool {
+        // At most `SUBSESSION_DEPTH_MAX` steps up.
+        for _ in 0..=SUBSESSION_DEPTH_MAX {
+            if job == ancestor {
+                return true;
+            }
+            let Some(parent) = self
+                .session_of(job)
+                .and_then(|s| self.subs.get(&s))
+                .map(|sub| sub.parent)
+            else {
+                return false;
+            };
+            job = parent;
+        }
+        false
+    }
+
+    /// Whether `job` holds the keys: the effective front is `job` or a job of a sub-session
+    /// below it, or a sub-session below it holds the front with nothing in front (the keys
+    /// wait as type-ahead for it).
+    pub fn holds_the_keys(&self, job: u32) -> bool {
+        let (session, front) = self.innermost();
+        let holder = match front {
+            Some(front) => front,
+            None if session != 0 => match self.subs.get(&session) {
+                Some(sub) => sub.parent,
+                None => return false,
+            },
+            None => return false,
+        };
+        self.at_or_below(holder, job)
+    }
+
+    /// A new stdin for `job` could not be made at Ctrl+D (ruling 76-C8): its stdin stays
+    /// closed, as before 7.6, and keys for it go nowhere.
+    pub fn new_stdin_failed(&mut self, job: u32) {
+        if let Some(j) = self.jobs.get_mut(&job) {
+            j.stdin_open = false;
+            j.pending = j.pending.saturating_sub(1);
+        }
+    }
+
+    /// `TakeInput` on one of `job`'s connections handed out the oldest new stdin waiting.
+    pub fn taken(&mut self, job: u32) {
+        if let Some(j) = self.jobs.get_mut(&job) {
+            j.pending = j.pending.saturating_sub(1);
+        }
+    }
+
+    /// How many new stdins of `job`'s wait for a `TakeInput`.
+    pub fn pending(&self, job: u32) -> usize {
+        self.jobs.get(&job).map_or(0, |j| j.pending)
     }
 
     /// A key press, as the bytes `keys::encode` made for it.
     pub fn key(&mut self, bytes: &[u8]) -> Vec<Out> {
         let modes = self.modes();
+        // A cooked line is unseen if any of it was typed with echo off: before this key, or by
+        // it (the discipline forgets once the line is delivered).
+        let unseen = modes.canonical && (self.discipline.unseen() || !modes.echo);
         let mut outs = Vec::new();
         for out in self.discipline.key(&modes, KeyInput::from_bytes(bytes)) {
             match out {
                 DisciplineOut::Echo(e) => outs.push(Out::Echo(e)),
-                DisciplineOut::Deliver(d) => outs.extend(self.deliver(d)),
-                DisciplineOut::Event(event) => outs.push(Out::Event {
-                    session: self.event_session(),
-                    event,
-                }),
+                DisciplineOut::Deliver(d) => {
+                    outs.extend(self.deliver(d, unseen, !modes.canonical));
+                }
+                // Ctrl+C, Ctrl+\, Ctrl+Z flush what was typed ahead (ruling 76-T5a-flush, as
+                // Unix's tty without `NOFLSH`): the type-ahead, and the front's records, so
+                // what it left unread does not come back at its end.
+                DisciplineOut::Event(event) => {
+                    self.typeahead.clear();
+                    if let Some(front) = self.effective_front()
+                        && let Some(j) = self.jobs.get_mut(&front)
+                    {
+                        j.delivered.clear();
+                    }
+                    outs.push(Out::Event {
+                        session: self.event_session(),
+                        event,
+                    });
+                }
+                // Ctrl+D: the stream it was typed into ends, and the job gets a new one (spec
+                // §5.5.1), queued after any still waiting to be taken, at most `PENDING_MAX`
+                // (ruling 76-T5a-eof); past it the stdin stays closed.
                 DisciplineOut::EndOfInput => {
                     if let Some(job) = self.effective_front()
                         && let Some(j) = self.jobs.get_mut(&job)
                         && j.stdin_open
                     {
-                        j.stdin_open = false;
+                        j.delivered.clear();
                         outs.push(Out::CloseStdin { job });
+                        if j.pending < PENDING_MAX {
+                            j.pending += 1;
+                            outs.push(Out::NewStdin { job });
+                        } else {
+                            j.stdin_open = false;
+                            outs.push(Out::NoNewStdin { job });
+                        }
                     }
                 }
             }
@@ -654,7 +896,9 @@ impl Jobs {
         if self.effective_front().is_none() {
             return Vec::new();
         }
-        self.deliver(bytes.to_vec()).into_iter().collect()
+        self.deliver(bytes.to_vec(), false, true)
+            .into_iter()
+            .collect()
     }
 
     /// Whether `job` may borrow the screen: only while it is the effective front (spec §9.2),
