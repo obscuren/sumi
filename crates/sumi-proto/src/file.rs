@@ -1,7 +1,8 @@
 //! The file protocol (spec §10.5), spoken by a connection to a file (`/boot`'s files,
 //! `ramfsd`'s, the system image's under `/sys`). Replies carry their request's ordinal. The
 //! write side ([`Write`], [`SetSize`], [`Sync`]; plan 7d Task 3) is answered on a connection
-//! opened with `dir::WRITE`; a read-only server answers `UNSUPPORTED`. [`GetSlice`] (phase 7.7)
+//! opened with `dir::WRITE`; a read-only server answers `UNSUPPORTED`. [`SetTimes`] (phase
+//! 7.6) sets the time of the last change; its server decides who may. [`GetSlice`] (phase 7.7)
 //! is answered only by a server whose files are ranges of one memory object (`sysfsd`);
 //! [`GetSnapshot`] (phase 7.8) only by a server that holds the code authority and checks the
 //! file's execute bit (`ramfsd`).
@@ -25,6 +26,8 @@ pub const SYNC: u32 = 0x15;
 pub const GET_SLICE: u32 = 0x16;
 /// [`GetSnapshot`] and its reply [`GetSnapshotReply`].
 pub const GET_SNAPSHOT: u32 = 0x17;
+/// [`SetTimes`] (phase 7.6).
+pub const SET_TIMES: u32 = 0x18;
 
 /// The most bytes one [`Read`] returns.
 pub const READ_MAX: usize = 32 << 10;
@@ -270,6 +273,33 @@ impl<'a> Body<'a> for SetSize {
 }
 
 codec!(SetSize);
+
+/// [`SetTimes::mtime_ns`] that asks for the server's own time now (phase 7.6; Linux's
+/// `UTIME_NOW`): the one time a writer that does not own the file may set, on a connection
+/// opened with `dir::WRITE`. Any other time is the owner's to set.
+pub const SET_TIMES_NOW: u64 = u64::MAX;
+
+/// Sets the file's time of the last change (`StatReply::mtime_ns`, phase 7.6): nanoseconds
+/// since 1970, or [`SET_TIMES_NOW`]. Sumi keeps no access times, so there is none to set.
+/// Answered by a bare status header; a server that keeps no times answers `UNSUPPORTED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetTimes {
+    pub mtime_ns: u64,
+}
+
+impl<'a> Body<'a> for SetTimes {
+    const ORDINAL: u32 = SET_TIMES;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.mtime_ns)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(SetTimes { mtime_ns: r.u64()? })
+    }
+}
+
+codec!(SetTimes);
 
 empty_message!(
     /// Asks that what was written be kept (a file system in RAM keeps it already: answered

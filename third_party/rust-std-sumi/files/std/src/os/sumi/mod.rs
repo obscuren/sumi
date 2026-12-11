@@ -6,7 +6,7 @@
 //!   values.
 //! - [`startup`]: the handles the process was started with, by name.
 //! - [`ns`]: opening paths through `std`'s own namespace client.
-//! - [`fs`]: a file's mode, owner, group and time.
+//! - [`fs`]: a file's mode, owner, group and time; setting its time to now.
 //! - [`log`]: writing a line to the system log through `debug_log`.
 //! - [`interrupt`]: handling Ctrl+C (`ctl`'s `Interrupt`) instead of being killed.
 //! - [`process`]: passing a child extra handles, or another job, and reaching its `ctl`.
@@ -33,7 +33,7 @@ pub mod prelude {
     #[doc(no_inline)]
     pub use super::ffi::{OsStrExt, OsStringExt};
     #[doc(no_inline)]
-    pub use super::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    pub use super::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
     #[doc(no_inline)]
     pub use super::handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
     #[doc(no_inline)]

@@ -72,6 +72,23 @@
 //!   second to map over the first would fail. The case cannot fail on its own: with
 //!   `sumi-rt`'s allocator linked in, this program would abort (101) the first time `std`
 //!   grows its heap, so the boot's `stdrules crashed` line is the real check.
+//! - `std_passes_the_cmdline` (phase 7.6 §5.11, invariant J14): `std-child "a b" é`, given
+//!   this program's `job`, reads its own command line back from `process_info` through it:
+//!   `std-child a b é`, what `std` passed (`cmdline_of` of the arguments, the program's name
+//!   first, as the child sees them).
+//! - `std_passes_session_on` (phase 7.6 §5.11, invariant P2): `std-child session` is given
+//!   this program's `job` and, as `session`, a job handle with all of `JOB_RIGHTS`
+//!   (`CommandExt::session(Some(…))`: the child gets that one). It starts two grandchildren:
+//!   by default the grandchild holds `session` with exactly `SESSION_RIGHTS` (`std` hands on a
+//!   narrowed duplicate of its own); with `session(None)` it holds none.
+//! - `no_memory_reads_not_enough_memory` (phase 7.6 §5.11): `std-child open-error`, whose `ns`
+//!   is this program's own channel, opens `/q`; the `Open` is answered `NO_MEMORY`
+//!   (`from_error(Error::NoMemory)`), and the error `std` makes of that answer is
+//!   `OutOfMemory`, `not enough memory` (`status_error`).
+//! - `cap_refusal_reads_not_enough_memory` (pre-flight A14): a start in a job whose cap
+//!   allows no process is refused by the kernel with `NoMemory`, which `std` gives as
+//!   `OutOfMemory` displaying `not enough memory` (`format_error`), not `NoMemory (os error
+//!   -6)`.
 
 #![feature(sumi_ext)]
 
@@ -92,8 +109,8 @@ use std::time::{Duration, Instant};
 use sumi_proto::ctl::Message;
 use sumi_proto::dir::Open;
 use sumi_proto::header::HEADER_LEN;
-use sumi_proto::{OK, kind};
-use sumi_sys::{Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE};
+use sumi_proto::{OK, from_error, kind};
+use sumi_sys::{Error, Handle, JobLimits, MsgInfo, SESSION_RIGHTS, SIG_PEER_CLOSED, SIG_READABLE};
 
 /// The longest any one wait of a case may take before the case fails (no case hangs).
 const WAIT: Duration = Duration::from_secs(20);
@@ -125,6 +142,16 @@ const CASES: &[(&str, Case)] = &[
     ("interrupt_opt_in", interrupt_opt_in),
     ("one_heap", one_heap),
     ("silent_console", silent_console),
+    ("std_passes_the_cmdline", std_passes_the_cmdline),
+    ("std_passes_session_on", std_passes_session_on),
+    (
+        "no_memory_reads_not_enough_memory",
+        no_memory_reads_not_enough_memory,
+    ),
+    (
+        "cap_refusal_reads_not_enough_memory",
+        cap_refusal_reads_not_enough_memory,
+    ),
 ];
 
 /// Where `std-child` is.
@@ -1123,4 +1150,151 @@ fn pipe_directions() -> Result<(), String> {
         return Err(format!("std-child 0 ended with {status}"));
     }
     Ok(())
+}
+
+/// This program's `job` (a duplicate with its rights: `std` keeps its own).
+fn own_job() -> Result<OwnedHandle, String> {
+    std::os::sumi::startup::take("job").ok_or_else(|| "this program has no job".to_string())
+}
+
+/// Reads `child`'s piped stdout to its end, then waits for it.
+fn output_of(child: &mut Child) -> Result<(String, ExitStatus), String> {
+    let mut out = String::new();
+    let mut stdout = child.stdout.take().ok_or("no stdout pipe")?;
+    ok(stdout.read_to_string(&mut out), "reading the child")?;
+    let status = wait_child(child)?;
+    Ok((out, status))
+}
+
+fn std_passes_the_cmdline() -> Result<(), String> {
+    let mut child = ok(
+        std_child("a b")
+            .arg("é")
+            .handle("job", own_job()?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn(),
+        "spawn std-child \"a b\" é",
+    )?;
+    let (out, status) = output_of(&mut child)?;
+    if out != "cmdline std-child a b é\n" || status.code() != Some(0) {
+        return Err(format!(
+            "the child wrote {out:?} and ended with {status}, not \"cmdline std-child a b é\""
+        ));
+    }
+    Ok(())
+}
+
+fn std_passes_session_on() -> Result<(), String> {
+    // More than `SESSION_RIGHTS` (`MANAGE`, `SPAWN`): what the child hands on must be narrowed.
+    let session = own_job()?;
+    let mut child = ok(
+        std_child("session")
+            .handle("job", own_job()?)
+            .session(Some(session))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn(),
+        "spawn std-child session",
+    )?;
+    let (out, status) = output_of(&mut child)?;
+    let lines: Vec<&str> = out.lines().collect();
+    let want = [
+        format!("default session {SESSION_RIGHTS:#x}"),
+        "none session none".to_string(),
+    ];
+    if lines != want || status.code() != Some(0) {
+        return Err(format!(
+            "the child wrote {out:?} and ended with {status}, not {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn no_memory_reads_not_enough_memory() -> Result<(), String> {
+    let (client, server) = sumi_sys::channel_create().map_err(|e| format!("channel: {e:?}"))?;
+    // SAFETY: `client` was just made and nothing else owns it; the command takes it.
+    let ns = unsafe { OwnedHandle::from_raw_handle(client.0) };
+    let spawned = std_child("open-error")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .handle("ns", ns)
+        .spawn();
+    let result = match spawned {
+        Ok(mut child) => {
+            let answered = answer_open(server, from_error(Error::NoMemory));
+            if answered.is_err() {
+                let _ = child.kill();
+            }
+            answered.and_then(|()| output_of(&mut child))
+        }
+        Err(e) => Err(format!("spawn std-child open-error: {e}")),
+    };
+    let _ = sumi_sys::handle_close(server);
+    let (out, status) = result?;
+    let want = "error OutOfMemory: not enough memory\n";
+    if out != want || status.code() != Some(0) {
+        return Err(format!(
+            "the child wrote {out:?} and ended with {status}, not {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Answers the first `Open` that comes on `server` with `status` (at most [`WAIT`]).
+fn answer_open(server: Handle, status: sumi_proto::Status) -> Result<(), String> {
+    let deadline = sumi_sys::clock_get() + WAIT.as_nanos() as u64;
+    sumi_sys::wait_one(server, SIG_READABLE, deadline)
+        .map_err(|e| format!("waiting for the Open: {e:?}"))?;
+    let mut buf = [0u8; 2048];
+    let mut handles = [Handle(0); 4];
+    let mut info = MsgInfo::default();
+    sumi_sys::channel_read(server, &mut buf, &mut handles, &mut info)
+        .map_err(|e| format!("reading the Open: {e:?}"))?;
+    let got = &handles[..(info.handles as usize).min(handles.len())];
+    let bytes = &buf[..(info.bytes as usize).min(buf.len())];
+    match (Open::decode(bytes), got) {
+        // `on_open` closes the end after an answer that is not `OK`.
+        (Ok(_), &[end]) => sumi_rt::serve::on_open(end, status, 0)
+            .map_err(|e| format!("answering the Open: {e:?}")),
+        (decoded, _) => {
+            for &h in got {
+                let _ = sumi_sys::handle_close(h);
+            }
+            Err(format!(
+                "not an Open with its end: {} handles, status {:?}",
+                got.len(),
+                decoded.err()
+            ))
+        }
+    }
+}
+
+fn cap_refusal_reads_not_enough_memory() -> Result<(), String> {
+    let job = own_job()?;
+    let none = JobLimits {
+        processes: 0,
+        ..JobLimits::UNLIMITED
+    };
+    let capped = sumi_sys::job_create(Handle(job.as_raw_handle()), &none, 0)
+        .map_err(|e| format!("job_create: {e:?}"))?;
+    // SAFETY: `capped` was just made and nothing else owns it; the command takes it.
+    let capped = unsafe { OwnedHandle::from_raw_handle(capped.0) };
+    match std_child("7").stdin(Stdio::null()).job(capped).spawn() {
+        Ok(mut child) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err("a child started in a job that allows no process".to_string())
+        }
+        Err(e)
+            if e.kind() == ErrorKind::OutOfMemory
+                && e.to_string().contains("not enough memory") =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "the start was refused with {e} ({:?}), not \"not enough memory\"",
+            e.kind()
+        )),
+    }
 }

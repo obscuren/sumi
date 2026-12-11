@@ -21,14 +21,33 @@
 //!   must fail with `TimedOut` after `std`'s deadline for a console's answer (10 s; between
 //!   9 and 18 s here), and exits with 10 plus the bits. No terminal: 30; an answer: 31;
 //!   another error: 32; too soon or too late: 33.
+//! - `a b` (phase 7.6, `std_passes_the_cmdline`; started as `std-child "a b" é`): writes
+//!   `cmdline <line>`, the command line `process_info` gives for its own pid through the
+//!   `job` it was given (`std` passes `cmdline_of` of the arguments, the program's name
+//!   first), and exits 0; without a `job`, or with no answer, it writes why and exits 8.
+//! - `session` (phase 7.6, `std_passes_session_on`): starts `std-child session-rights` twice
+//!   in the `job` it was given, its output piped, first as `Command` does by default (`std`
+//!   hands on a `SESSION_RIGHTS` duplicate of the `session` it was given), then with
+//!   `CommandExt::session(None)`; writes `default <line>` and `none <line>`, each child's
+//!   line, and exits 0.
+//! - `session-rights`: writes `session <rights>` (hex), the rights of the `session` handle
+//!   it was started with (each right tried alone with `handle_duplicate`), or `session none`;
+//!   exits 0.
+//! - `open-error` (phase 7.6, `no_memory_reads_not_enough_memory`): takes the `metadata` of
+//!   `/q` through its `ns` (`std-rules`' own server, which answers `NO_MEMORY`) and writes
+//!   `error <kind>: <message>` (the `io::Error` `std` made of the answer), or `opened`;
+//!   exits 0.
 //!
 //! Anything else, or no argument, exits 4.
 
 #![feature(sumi_ext)]
 
 use std::io::{ErrorKind, IsTerminal, Read, Write};
+use std::os::sumi::handle::AsRawHandle;
 use std::os::sumi::interrupt::on_interrupt;
-use std::process::exit;
+use std::os::sumi::process::CommandExt;
+use std::os::sumi::startup;
+use std::process::{Command, exit};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +61,10 @@ fn main() {
         }
         Some("interrupt") => interrupt(),
         Some("terminal") => terminal(),
+        Some("a b") => cmdline(),
+        Some("session") => session(),
+        Some("session-rights") => session_rights(),
+        Some("open-error") => open_error(),
         Some("opens") => match args.get(2).and_then(|n| n.parse::<usize>().ok()) {
             Some(n) => opens(n),
             None => exit(4),
@@ -138,4 +161,81 @@ fn opens(n: usize) -> ! {
         .filter(|ok| !ok)
         .count();
     exit(failed.min(100) as i32)
+}
+
+/// Writes `text` to stdout whole and exits with `code` (6 if it cannot be written).
+fn write_out(text: &str, code: i32) -> ! {
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(text.as_bytes()).is_err() || stdout.flush().is_err() {
+        exit(6)
+    }
+    exit(code)
+}
+
+/// `a b`: this process's command line as `process_info` gives it.
+fn cmdline() -> ! {
+    let Some(job) = startup::take("job") else {
+        write_out("no job\n", 8)
+    };
+    let pid = match sumi_sys::own_pid() {
+        Ok(pid) => pid,
+        Err(e) => write_out(&format!("own_pid: {e:?}\n"), 8),
+    };
+    match sumi_sys::process_info(sumi_sys::Handle(job.as_raw_handle()), pid) {
+        Ok(info) => write_out(
+            &format!("cmdline {}\n", String::from_utf8_lossy(info.cmdline())),
+            0,
+        ),
+        Err(e) => write_out(&format!("process_info: {e:?}\n"), 8),
+    }
+}
+
+/// `session`: what a child gets as `session`, by default and with `session(None)`.
+fn session() -> ! {
+    let mut out = String::new();
+    for (how, none) in [("default", false), ("none", true)] {
+        let mut cmd = Command::new("std-child");
+        cmd.arg("session-rights");
+        if none {
+            cmd.session(None);
+        }
+        match cmd.output() {
+            Ok(o) => out.push_str(&format!("{how} {}", String::from_utf8_lossy(&o.stdout))),
+            Err(e) => out.push_str(&format!("{how} spawn: {e}\n")),
+        }
+    }
+    write_out(&out, 0)
+}
+
+/// `session-rights`: the rights of the `session` this process was started with.
+fn session_rights() -> ! {
+    let line = match startup::take("session") {
+        None => "session none\n".to_string(),
+        Some(h) => format!("session {:#x}\n", rights_of(h.as_raw_handle())),
+    };
+    write_out(&line, 0)
+}
+
+/// The rights the handle `h` holds: each right a duplicate can be made with alone (the
+/// kernel does not say which a handle holds).
+fn rights_of(h: u64) -> u32 {
+    let mut held = 0;
+    // One step per defined right.
+    for bit in 0..sumi_sys::rights::ALL.count_ones() {
+        let right = 1u32 << bit;
+        if let Ok(probe) = sumi_sys::handle_duplicate(sumi_sys::Handle(h), right) {
+            let _ = sumi_sys::handle_close(probe);
+            held |= right;
+        }
+    }
+    held
+}
+
+/// `open-error`: the error `std` makes of the answer to an open of `/q`.
+fn open_error() -> ! {
+    let line = match std::fs::metadata("/q") {
+        Ok(_) => "opened\n".to_string(),
+        Err(e) => format!("error {:?}: {e}\n", e.kind()),
+    };
+    write_out(&line, 0)
 }

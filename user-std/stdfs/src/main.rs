@@ -22,6 +22,12 @@
 //!   `File::create("/home/guest/x")` are `PermissionDenied` (`guest`'s home, mode `0o700`);
 //!   `File::create("/boot/x")` is `PermissionDenied` (`/boot` takes no writes).
 //! - `tmp_is_shared`: `/tmp` is `0o1777`, root's; a file made in it is `test`'s.
+//! - `set_times_reaches_the_server` (phase 7.6 §5.11; pre-flight A13): on a file of `/tmp`
+//!   `File::set_times` (a modification time) and `FileExt::set_modified_now` are sent to
+//!   `ramfsd` (`SET_TIMES`), which does not keep times yet: both fail with `status_error`'s
+//!   `UNSUPPORTED` message, `the node does not support the request` (never `std`'s own
+//!   "unsupported on this platform": the request reached the server). Task 6 makes them
+//!   succeed.
 //! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
 //!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
 //!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4). The C library is there
@@ -102,7 +108,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::sumi::fs::{MetadataExt, PermissionsExt};
+use std::os::sumi::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::sumi::process::CommandExt;
 use std::os::sumi::startup;
@@ -132,6 +138,7 @@ const CASES: &[Case] = &[
     ("metadata_and_modes", metadata_and_modes),
     ("others_refused", others_refused),
     ("tmp_is_shared", tmp_is_shared),
+    ("set_times_reaches_the_server", set_times_reaches_the_server),
     ("sys_tree", sys_tree),
     ("sys_read_only", sys_read_only),
     ("sys_ids", sys_ids),
@@ -343,6 +350,28 @@ fn tmp_is_shared() -> Result<(), String> {
         return Err(format!("/tmp/stdfs is uid {}'s", m.uid()));
     }
     ok(fs::remove_file(path), "remove /tmp/stdfs")
+}
+
+fn set_times_reaches_the_server() -> Result<(), String> {
+    let path = "/tmp/stdfs.times";
+    let file = ok(File::create(path), "create /tmp/stdfs.times")?;
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let times = std::fs::FileTimes::new().set_modified(when);
+    let results = [
+        ("set_times", file.set_times(times)),
+        ("set_modified_now", file.set_modified_now()),
+    ];
+    drop(file);
+    ok(fs::remove_file(path), "remove /tmp/stdfs.times")?;
+    let want = "the node does not support the request";
+    for (what, result) in results {
+        match result {
+            Err(e) if e.kind() == ErrorKind::Unsupported && e.to_string() == want => {}
+            Ok(()) => return Err(format!("{what}: succeeded, wanted {want:?}")),
+            Err(e) => return Err(format!("{what}: {e} ({:?}), wanted {want:?}", e.kind())),
+        }
+    }
+    Ok(())
 }
 
 /// The names in the directory `path`, sorted.

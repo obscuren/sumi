@@ -15,7 +15,7 @@
 //!   the queue holds), and nothing `std` writes on the start-up connection waits for a reply on
 //!   it.
 //! - **Requests** on an opened connection ([`call`]: `Stat`, `Read`, `ReadDir`, and the write
-//!   side: `Write`, `SetSize`, `Sync`, `Mkdir`, `Unlink`, `Rename`, `SetMode`; and a program's
+//!   side: `Write`, `SetSize`, `SetTimes`, `Sync`, `Mkdir`, `Unlink`, `Rename`, `SetMode`; and a program's
 //!   object: `GetSlice`, `GetSnapshot`, `GetVmo`) carry a fresh
 //!   `txid`, and the reply is the first message with that `txid` (anything else read meanwhile,
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
@@ -29,7 +29,7 @@ use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::dir::{OnOpen, Open, READ_DIR_MAX, ReadDir, ReadDirReply};
 use sumi_proto::file::{
     GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, GetVmo, GetVmoReply, READ_MAX, Read,
-    ReadReply, SetSize, Stat, StatReply, Sync, WRITE_MAX, Write, WriteReply,
+    ReadReply, SetSize, SetTimes, Stat, StatReply, Sync, WRITE_MAX, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{OK, Status, from_error, path};
@@ -415,6 +415,17 @@ pub(crate) fn set_size(conn: Handle, size: u64) -> io::Result<()> {
     status_call(conn, &mut request[..n])
 }
 
+/// Sets the time of the last change of the file `conn` connects to (`SetTimes`, phase 7.6):
+/// `mtime_ns` nanoseconds since 1970, or `sumi_proto::file::SET_TIMES_NOW` for the server's
+/// own time now. The server decides who may (a server that keeps no times: `Unsupported`).
+pub(crate) fn set_times(conn: Handle, mtime_ns: u64) -> io::Result<()> {
+    let mut request = [0u8; HEADER_LEN + 8];
+    let n = SetTimes { mtime_ns }
+        .encode(&mut request)
+        .map_err(status_error)?;
+    status_call(conn, &mut request[..n])
+}
+
 /// Asks the server to keep what was written (`Sync`).
 pub(crate) fn sync(conn: Handle) -> io::Result<()> {
     let mut request = [0u8; HEADER_LEN];
@@ -501,15 +512,18 @@ const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
 const INVALID: Status = from_error(Error::Invalid);
 const TIMED_OUT: Status = from_error(Error::TimedOut);
 const PEER_CLOSED: Status = from_error(Error::PeerClosed);
+const NO_MEMORY: Status = from_error(Error::NoMemory);
 
 /// The `io::Error` of a protocol status (plan 7b Task 6 with ruling G12; plan 7d Task 3 with
 /// ruling K5): `NOT_FOUND` → `NotFound`, `NOT_DIR` → `NotADirectory`, `BAD_PATH` →
 /// `InvalidInput`, access denied (the kernel's `AccessDenied` passed through) →
 /// `PermissionDenied`, `UNSUPPORTED` → `Unsupported`, `BUSY` → `ResourceBusy`, `NO_SPACE` →
 /// `StorageFull`, `EXISTS` → `AlreadyExists`, `NOT_EMPTY` → `DirectoryNotEmpty`, the
-/// kernel's `Invalid` → `InvalidInput`, `TimedOut` → `TimedOut`, `PeerClosed` → `BrokenPipe`;
-/// every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`, `CANCELLED` (plan 7d Task 5: the
-/// user pressed Esc in the admin box), other kernel errors) → `Other`.
+/// kernel's `Invalid` → `InvalidInput`, `TimedOut` → `TimedOut`, `PeerClosed` → `BrokenPipe`,
+/// `NoMemory` → `OutOfMemory`, `not enough memory` (phase 7.6: the words a kernel `NoMemory`
+/// reads as too, `error.rs`); every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`,
+/// `CANCELLED` (plan 7d Task 5: the user pressed Esc in the admin box), other kernel errors)
+/// → `Other`.
 pub fn status_error(status: Status) -> io::Error {
     use io::ErrorKind::*;
     match status {
@@ -527,6 +541,7 @@ pub fn status_error(status: Status) -> io::Error {
         INVALID => io::const_error!(InvalidInput, "a request the server refuses as invalid"),
         TIMED_OUT => io::const_error!(TimedOut, "timed out"),
         PEER_CLOSED => io::const_error!(BrokenPipe, "the server closed the connection"),
+        NO_MEMORY => io::const_error!(OutOfMemory, "not enough memory"),
         sumi_proto::UNAVAILABLE => io::const_error!(Other, "a mounted server is gone or full"),
         sumi_proto::IO => io::const_error!(Other, "a device error"),
         sumi_proto::BAD_MESSAGE => io::const_error!(Other, "a message that does not decode"),

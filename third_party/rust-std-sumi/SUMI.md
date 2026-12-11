@@ -102,7 +102,8 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
   - `handle.rs`: `OwnedHandle` (closes on drop), `RawHandle = u64`, `AsRawHandle`,
     `FromRawHandle`, `IntoRawHandle`.
   - `startup.rs`: `take(name)` and `names()`, the handles the process was started with. The
-    names `std` keeps (`fd:0`–`fd:2` or their `:file` forms, `debug_log`, `job`) give a
+    names `std` keeps (`fd:0`–`fd:2` or their `:file` forms, `debug_log`, `job`, and since
+    phase 7.6 `session`) give a
     duplicate each time and `ns` a fresh root connection, so `std` goes on using its own;
     the job connection `std` keeps (`tty:job`, else `tty`; phase 7.5b) gives another
     connection to its job (`ConnectAgain`); any other is taken once. `terminal_marks()`: the
@@ -126,12 +127,16 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     plan 7d Task 5, `privd`'s `RUN_AS_ROOT`), `CommandExt::terminal` (phase 7.5b: the
     child's terminal marks, instead of those of the streams it inherits) and
     `CommandExt::secure` (phase 7.7 Task 8: marks the child's start, `FLAG_SECURE` in its
-    start-up message; for a broker, `privd`, invariant A8).
+    start-up message; for a broker, `privd`, invariant A8) and `CommandExt::session` (phase
+    7.6 Task 4b: the child's `session`, `Some` that handle or `None` none, instead of a
+    `SESSION_RIGHTS` duplicate of this process's own; invariant P2).
   - `thread.rs` (phase 7.5b Task 9): `stack_bounds()`, the calling thread's stack (its
     lowest address and its top) for the main thread and every `std::thread`; what
     `sumi_rt::stack::give_back_below` needs to hand a stack's pages back (`vm_give_back`).
   - `fs.rs` (plan 7d Task 3): `PermissionsExt::{mode, set_mode, from_mode}`,
-    `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`. Modes are Unix's
+    `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`; `FileExt::
+    set_modified_now` (phase 7.6 Task 4b: `SetTimes` with `SET_TIMES_NOW`, Linux's
+    `UTIME_NOW`). Modes are Unix's
     `rwx` bits and the sticky bit (`0o7777`, `sumi_proto::MODE_BITS`); there are no file-type
     bits in them.
 - `std/src/sys/io/is_terminal/sumi.rs` (phase 7.5b Task 6, pre-flight A18):
@@ -161,8 +166,10 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     the log lines and exits with `main`'s result.
   - `startup.rs`: reads the bootstrap message (`Handle(1)`) as `sumi-rt`'s `bootstrap` does:
     into a `SPAWN_NAMES_MAX` buffer, else into one of its size on the heap; keeps the handles
-    by name; decodes the start-up message (`sumi_proto::startup`), an undecodable one being
-    no arguments, no environment, `/`, with one `LOG_WARN` line on `debug_log`. Keeps the
+    by name (`fd:0`–`fd:2`, `debug_log`, `ns`, `job` and, since phase 7.6 Task 4b, `session`
+    kept for `std`'s own use); decodes the start-up message (`sumi_proto::startup`), an
+    undecodable one being no arguments, no environment, `/`, with one `LOG_WARN` line on
+    `debug_log`. Keeps the
     job connection (`tty:job`, else `tty`) out of the table, and the terminal marks with it
     (phase 7.5b: `is_terminal(which)` is a mark with a kept connection and the stream's own
     handle, invariant P7).
@@ -289,7 +296,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   speaks (spec §11.4, decided by the builder): `fd:N` is a stream (`stream_read` and
   `stream_write`, waiting on the signal on `ShouldWait`; a read of a closed stream is the
   end), `fd:N:file` a file connection (`Read` at an offset `std` keeps; writing to
-  one is still `Unsupported`: plan 7d Task 3 gave `std::fs` its writes, not stdio). Without `fd:1` or `fd:2`, whole lines (at most 440 bytes,
+  one is still `Unsupported`: plan 7d Task 3 gave `std::fs` its writes, not stdio; phase 7.6
+  Task 4b put that in `stdio.rs`' own docs too, which still said "until plan 7d"). Without
+  `fd:1` or `fd:2`, whole lines (at most 440 bytes,
   the log's line length) go to `debug_log` at `LOG_INFO` (stderr too), else nowhere; they
   are flushed at exit and on abort.
 - **The namespace client** (`ns.rs`). A path is resolved first, lexically, against the
@@ -311,7 +320,8 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
   `NO_SPACE` `StorageFull`, `EXISTS` `AlreadyExists`, `NOT_EMPTY` `DirectoryNotEmpty`,
   `Invalid`'s code `InvalidInput` (plan 7d Task 3, ruling K5), `TimedOut`'s and
-  `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, others `Other` (ruling G12). Opens carry
+  `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, `NoMemory`'s code (`NO_MEMORY`) `OutOfMemory`
+  with `not enough memory` (phase 7.6 Task 4b), others `Other` (ruling G12). Opens carry
   `OpenOptions`' flags (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`; never `NODE`, which the
   namespace refuses on a mount), forwarded unchanged to the server.
 - **Files** (`fs.rs`; the write side plan 7d Task 3, for `ramfsd`'s `/tmp` and `/home`).
@@ -333,7 +343,16 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   `CrossesDevices`. `remove_dir_all` is upstream's common one; `copy` is upstream's but skips
   the mode when the source has none (`/boot`). `read_dir` reads every `ReadDir` page at
   once; `canonicalize` is the resolved path; `symlink_metadata` is `metadata` (no links);
-  links, `rename` without replacing, and `set_times` are `Unsupported`.
+  links, `rename` without replacing, and the path forms of `set_times` are `Unsupported`.
+  **Times** (phase 7.6 Task 4b): `File::set_times` sends `SetTimes` with the modification
+  time it is given, in nanoseconds since 1970 (access times are not kept and are dropped;
+  `FileTimes` without a modification time sends nothing; a time past `u64::MAX - 1` ns,
+  in 2554, is `InvalidInput`, since `u64::MAX` is `SET_TIMES_NOW`), and
+  `std::os::sumi::fs::FileExt::set_modified_now` sends `SET_TIMES_NOW`, the server's time
+  now. Neither is refused here on a connection opened without `WRITE`: the server decides
+  (the owner sets any time, a writer who is not the owner only "now"); a server that keeps
+  no times answers `UNSUPPORTED` (`ramfsd` until phase 7.6 Task 6). `stdfs`'
+  `set_times_reaches_the_server` checks that the request reaches `ramfsd`.
 - **Pipes** (`pipe.rs`): the two ends of a kernel stream (`stream_create`), each narrowed at
   once to its own direction (spec §11.3): the read end keeps `READ | WAIT | DUPLICATE |
   TRANSFER`, the write end `WRITE | WAIT | DUPLICATE | TRANSFER`, so neither, nor a child's
@@ -386,11 +405,21 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   there, since two holders of one file connection would read each other's replies; null:
   none; piped: a new stream, one end kept; a `File`: its connection as `fd:N:file`, given
   away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
-  `CommandExt::handle` handles (an `ns` among them replaces the fresh root), and the
-  start-up message (arguments with the program as given first, the environment, the working
+  `CommandExt::handle` handles (an `ns` among them replaces the fresh root), **`session`**
+  (phase 7.6 Task 4b, invariant P2: the one `CommandExt::session` chose, or none for
+  `session(None)`; else, unless a `session` came through `CommandExt::handle`, a duplicate of
+  this process's own `session` with exactly `SESSION_RIGHTS`, none if it has none or has one
+  that cannot be duplicated with those rights; any other failure to duplicate fails the
+  start), and the start-up message (arguments with the program as given first, the environment, the working
   directory, and the terminal marks: phase 7.5b, invariant P7, the child's `fd:i` marked when
   it is one of this process's own streams that is a terminal here, `child_terminal`, unless
-  `CommandExt::terminal` says otherwise). A child with a mark and no `tty`/`tty:job` given
+  `CommandExt::terminal` says otherwise). **The command line** (phase 7.6 Task 4b,
+  invariant J14): every start goes through `spawn_with_cmdline` with
+  `sumi_abi::cmdline_of` of the arguments, the program as given first (as the child sees
+  them; bytes that are not UTF-8 as U+FFFD), which the kernel keeps for `process_info`
+  (`ps`); `cmdline_of` cuts it to 256 bytes on a character boundary and turns what the
+  kernel refuses into `?`, so no start fails for its arguments (`std-rules`'
+  `std_passes_the_cmdline`). A child with a mark and no `tty`/`tty:job` given
   gets `tty`, another connection to the job of `terminal::current()` (`ConnectAgain`); if
   the console refuses one (`BUSY`), the child starts with no `tty` and no marks. **The mark**
   (phase 7.7 Task 8, invariant A8): the start-up message is version 3 and ends in one byte
@@ -411,7 +440,12 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   the exit code, `None` for a killed process. `output` reads stdout and stderr together
   (stderr on a second thread).
 - **Errors.** A raw OS error is the kernel's negative error code; `ErrorKind`s map from it
-  (`error.rs`). `errno` is always 0 (no `errno` on Sumi).
+  (`error.rs`). `errno` is always 0 (no `errno` on Sumi). Its text is the error's name
+  (`AccessDenied (os error -5)`), but `NoMemory` reads `not enough memory (os error -6)`
+  (phase 7.6 Task 4b, pre-flight A14): a start refused by a job's cap (`Job::charge` in the
+  kernel) says what a person can act on, as a server's `NO_MEMORY` answer does
+  (`std-rules`' `cap_refusal_reads_not_enough_memory` and
+  `no_memory_reads_not_enough_memory`).
 - **Working directory.** From the start-up message (`/` if none). `chdir` resolves its path
   (relative ones too) against it, opens it, and stores it only if it is a directory
   (`NotADirectory` otherwise).
