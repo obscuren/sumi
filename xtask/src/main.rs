@@ -3487,7 +3487,8 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 
 /// The `fude-kibi` boot's command lines (phase 7.6; `third_party/kibi/SUMI.md`): kibi, the
 /// default text editor, on Fude's console. kibi writes its files as `/tmp/*.out`, so `checker`
-/// logs what it saved. Each `kibi` line is followed by [`KIBI_UP`]: keys typed before kibi's
+/// logs what it saved; kibi writes no newline after the last line and `checker` logs only
+/// whole lines, so each text ends with Enter before Ctrl+S. Each `kibi` line is followed by [`KIBI_UP`]: keys typed before kibi's
 /// job is in front would go to the shell. Ctrl keys go as `sendkey`.
 ///
 /// - **`EDITOR`** is `kibi` in a new session.
@@ -3510,7 +3511,7 @@ const FUDE_KIBI: &[qemu::Step] = &[
     // Edit and save.
     qemu::Step::Type("kibi /tmp/k.out\n"),
     qemu::Step::Pause(KIBI_UP),
-    qemu::Step::Type("hello kibi"),
+    qemu::Step::Type("hello kibi\n"),
     qemu::Step::Monitor("sendkey ctrl-s"),
     qemu::Step::Expect {
         tag: "checker",
@@ -3525,7 +3526,7 @@ const FUDE_KIBI: &[qemu::Step] = &[
     qemu::Step::Monitor("sendkey ctrl-f"),
     qemu::Step::Type("zz"),
     qemu::Step::Monitor("sendkey esc"),
-    qemu::Step::Type("C"),
+    qemu::Step::Type("C\n"),
     qemu::Step::Monitor("sendkey ctrl-s"),
     qemu::Step::Expect {
         tag: "checker",
@@ -3541,6 +3542,7 @@ const FUDE_KIBI: &[qemu::Step] = &[
     qemu::Step::Type("x"),
     qemu::Step::Monitor("sendkey ctrl-e"),
     qemu::Step::Type("cat /tmp/ed.out\n"),
+    qemu::Step::Type("\n"),
     qemu::Step::Monitor("sendkey ctrl-s"),
     qemu::Step::Expect {
         tag: "checker",
@@ -3561,20 +3563,16 @@ const FUDE_KIBI: &[qemu::Step] = &[
         text: "ro.out: ro 0",
     },
     qemu::Step::Type("ls /sys/k.txt; echo ls $? > /tmp/ro2.out\n"),
-    qemu::Step::ExpectAtLeast {
+    qemu::Step::Expect {
         tag: "checker",
-        text: "ro2.out: ls ",
-        min: 1,
-        warn: None,
+        text: "ro2.out: ls 1",
     },
     // Not a terminal: refused at once, and the next line runs.
     qemu::Step::Type("kibi /tmp/n.txt < /tmp/ed.out; echo nt $? > /tmp/nt.out\n"),
     qemu::Step::Within(10),
-    qemu::Step::ExpectAtLeast {
+    qemu::Step::Expect {
         tag: "checker",
-        text: "nt.out: nt ",
-        min: 1,
-        warn: None,
+        text: "nt.out: nt 1",
     },
     qemu::Step::Type("echo after > /tmp/af.out\n"),
     qemu::Step::Expect {

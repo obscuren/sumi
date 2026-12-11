@@ -647,6 +647,13 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 - **Open: `cpowl` does not link, static or dynamic** (Task 6): `src/complex/cpowl.c` needs `__mulxc3` (`long double` complex multiplication), which neither `compiler_builtins` as Sumi builds it nor musl defines; it is left out of `libc.so` (`musl::NOT_IN_LIBC_SO`) so that the one missing symbol does not stop every dynamic program. No program on Sumi calls it. Closing it means a `__mulxc3` in `sumi-posix` or from compiler-rt.
 - **Open: `Command`'s refusal of a program that names another run-time linker is not run by any test** (B15; Task 6 built the first program with a `PT_INTERP`, which names the right one). A file with another name would have to be built for it.
 
+## Phase 7.6: kibi (the default text editor)
+
+- **Blocked on 7.8: the plan's Task 4** (write a C file in kibi, compile it with TCC on Sumi, run it). TCC is not on Sumi yet; the step is written in the 7.6 kibi plan.
+- **Open: a user's kibi config is lost at reboot.** `~/.config/kibi/config.ini` works (owner checked by hand, 2026-12-11), but homes live in `ramfsd`. A system-wide `/sys/etc/kibi/config.ini` is not installed; kibi's defaults apply.
+- **Open (review minors, 2026-12-11):** no boot shows kibi gone after a hang-up (the shell kills its pipeline first; T8); if the console closed but its key stream stayed open, kibi would wait for keys instead of exiting; a failing terminal restore can hide kibi's first error (upstream); the L13 exemption in `the_fude_boots_type_what_they_can` keys on the two `Pause` values `KIBI_UP`/`KIBI_DOWN`, so another script pausing for 3000 ms would turn it off by accident; the boot's lone-Esc step has about 100 ms of margin under a busy guest (it would fail, never pass falsely); a paste costs one wait and read per byte (the 1-byte reader).
+- **Noted: kibi writes no newline after a file's last line** (upstream). `checker` logs only whole lines, so the fude-kibi boot presses Enter before each Ctrl+S.
+
 ## Phase 16: real hardware
 
 **Carried from phase 5** (QEMU TCG does not model these):
