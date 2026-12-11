@@ -51,6 +51,8 @@ fn main() -> i64 {
         startup: core::ptr::null(),
         startup_len: 0,
         interp_vmo: 0,
+        cmdline: core::ptr::null(),
+        cmdline_len: 0,
     };
     check!(
         1,

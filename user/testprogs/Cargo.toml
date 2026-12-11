@@ -357,6 +357,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "procinfo_rules"
+path = "src/bin/procinfo_rules.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "selftest"
 path = "src/bin/selftest.rs"
 test = false

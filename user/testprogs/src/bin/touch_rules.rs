@@ -489,6 +489,8 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
         startup: core::ptr::null(),
         startup_len: 0,
         interp_vmo: 0,
+        cmdline: core::ptr::null(),
+        cmdline_len: 0,
     };
     check!(124, spawn_raw(&args as *const SpawnArgs as u64) > 0);
     let child = Handle(peek_u64(p));

@@ -20,11 +20,13 @@ pub use sumi_abi::{
     LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord, LogRecordView, MAP_EXEC, MAP_REPLACE,
     MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT,
     OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS, PORT_USER_PACKETS_MAX,
-    PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
-    QUOTA_RIGHTS, RANDOM_GET_MAX, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS,
-    SUSPEND_TOKEN_RIGHTS, SYSIMAGE_RIGHTS, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
-    TIMER_RIGHTS, TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, WAIT_FOREVER, rights,
+    PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_ENDED, PROCESS_LIST_RIGHTS,
+    PROCESS_RIGHTS, PROCESS_RUNNING, PROCESS_SUSPENDED, Packet, ProcessInfo, ProcessStatus,
+    QUOTA_RIGHTS, RANDOM_GET_MAX, SESSION_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
+    SIG_SIGNALED, SIG_WRITABLE, SPAWN_CMDLINE_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING,
+    STREAM_CAPACITY, STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS, SYSIMAGE_RIGHTS, SpawnArgs,
+    SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS,
+    VMO_SLICE_RIGHTS, WAIT_FOREVER, cmdline_of, rights,
 };
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_CLOCK_GET, SYS_CPU_CURRENT,
@@ -34,10 +36,10 @@ use sumi_abi::{
     SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
     SYS_JOB_SUSPEND, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ, SYS_LOG_READER_CREATE,
     SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
-    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE, SYS_SPAWN,
-    SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_INFO, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY,
+    SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE,
+    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE,
+    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VM_PROTECT, SYS_VM_UNMAP,
     SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_FREEZE, SYS_VMO_MAP,
     SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC,
@@ -851,7 +853,8 @@ pub fn vm_protect(addr: u64, len: u64) -> Result<(), Error> {
 /// its start-up message ([`Startup::encode`]'s bytes; empty for none), which the kernel
 /// carries after the names, unread: names and start-up bytes together at most 64 KiB
 /// (`Invalid` past it). Returns its pid and a handle to it. On error every handle stays with
-/// this process.
+/// this process. It declares no command line ([`spawn_with_cmdline`] does).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     job: Handle,
     elf: Handle,
@@ -861,6 +864,35 @@ pub fn spawn(
     name: &str,
     identity: Option<&SpawnIdentity>,
     startup: &[u8],
+) -> Result<(u64, Handle), Error> {
+    spawn_with_cmdline(
+        job,
+        elf,
+        interp,
+        handles,
+        names,
+        name,
+        identity,
+        startup,
+        &[],
+    )
+}
+
+/// [`spawn`], declaring `cmdline` as the child's command line (phase 7.6): at most
+/// [`SPAWN_CMDLINE_MAX`] bytes of UTF-8 without controls or bidi overrides
+/// ([`sumi_abi::process_name_ok`]), else `Invalid`; [`cmdline_of`] makes one from arguments
+/// that always passes. Empty: none. [`process_info`] shows it to whoever may list the child.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_with_cmdline(
+    job: Handle,
+    elf: Handle,
+    interp: Option<Handle>,
+    handles: &[Handle],
+    names: &[u8],
+    name: &str,
+    identity: Option<&SpawnIdentity>,
+    startup: &[u8],
+    cmdline: &[u8],
 ) -> Result<(u64, Handle), Error> {
     let mut process = 0u64;
     let args = SpawnArgs {
@@ -877,6 +909,8 @@ pub fn spawn(
         startup: startup.as_ptr(),
         startup_len: u32::try_from(startup.len()).map_err(|_| Error::Invalid)?,
         interp_vmo: interp.map_or(0, |h| h.0),
+        cmdline: cmdline.as_ptr(),
+        cmdline_len: u32::try_from(cmdline.len()).map_err(|_| Error::Invalid)?,
     };
     let pid = check(spawn_raw(&args as *const SpawnArgs as u64))?;
     Ok((pid, Handle(process)))
@@ -929,8 +963,9 @@ pub fn job_create_raw(parent: Handle, limits: u64, flags: u64) -> i64 {
     syscall6(SYS_JOB_CREATE, [parent.0, limits, flags, 0, 0, 0])
 }
 
-/// Fills the start of `pids` with the pids of the live processes in the job `h` and the jobs
-/// below it; returns how many there are, which may be more than `pids.len()`.
+/// Fills the start of `pids` with the pids of the live processes in the job `h` (which needs
+/// [`rights::READ`]) and the jobs below it; returns how many there are, which may be more
+/// than `pids.len()`.
 pub fn job_list(h: Handle, pids: &mut [u64]) -> Result<u64, Error> {
     check(job_list_raw(h, pids.as_mut_ptr() as u64, pids.len() as u64))
 }
@@ -953,7 +988,7 @@ pub fn job_suspend(job: Handle) -> Result<Handle, Error> {
     handle(syscall6(SYS_JOB_SUSPEND, [job.0, 0, 0, 0, 0, 0]))
 }
 
-/// The current usage of the job `h` (which needs [`rights::MANAGE`]) and the jobs below it:
+/// The current usage of the job `h` (which needs [`rights::READ`]) and the jobs below it:
 /// kernel bytes, frames, processes and threads, in real use (`max_priority` and the reserves
 /// read 0).
 pub fn job_usage(h: Handle) -> Result<JobLimits, Error> {
@@ -968,7 +1003,7 @@ pub fn job_usage_raw(h: Handle, out: u64) -> i64 {
     syscall6(SYS_JOB_USAGE, [h.0, out, 0, 0, 0, 0])
 }
 
-/// The caps in force for the job `h` (which needs [`rights::MANAGE`]): each the lowest of its
+/// The caps in force for the job `h` (which needs [`rights::READ`]): each the lowest of its
 /// own and every ancestor's, the ceiling in force, and the job's own reserves.
 pub fn job_info(h: Handle) -> Result<JobLimits, Error> {
     let mut out = [0u8; size_of::<JobLimits>()];
@@ -980,6 +1015,21 @@ pub fn job_info(h: Handle) -> Result<JobLimits, Error> {
 /// [`Error`] code.
 pub fn job_info_raw(h: Handle, out: u64) -> i64 {
     syscall6(SYS_JOB_INFO, [h.0, out, 0, 0, 0, 0])
+}
+
+/// What the kernel keeps of the live process `pid` in the job `h` (which needs
+/// [`rights::READ`]) or a job below it (phase 7.6): its ids, state, threads, CPU time,
+/// resident pages, name and command line. `Invalid` if no such process is in that subtree.
+pub fn process_info(h: Handle, pid: u64) -> Result<ProcessInfo, Error> {
+    let mut out = [0u8; size_of::<ProcessInfo>()];
+    check(process_info_raw(h, pid, out.as_mut_ptr() as u64))?;
+    Ok(ProcessInfo::from_bytes(&out))
+}
+
+/// The raw `process_info(h, pid, out)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn process_info_raw(h: Handle, pid: u64, out: u64) -> i64 {
+    syscall6(SYS_PROCESS_INFO, [h.0, pid, out, 0, 0, 0])
 }
 
 /// A handle (with [`OPENED_PROCESS_RIGHTS`], never `INSPECT`) to the process `pid` in the job

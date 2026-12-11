@@ -268,7 +268,7 @@ use alloc::sync::{Arc, Weak};
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use sumi_abi::{KILL_BY_MANAGE, PRIORITY_DEFAULT as PRIORITY_DEFAULT_ABI};
 use x86_64::instructions::interrupts;
@@ -365,11 +365,16 @@ pub struct CoreSched {
     /// switches to it. Compared by address only, never followed: a suspend sends the cores
     /// running a job it suspended a reschedule IPI ([`cores_running`]).
     running_job: AtomicPtr<Job>,
+    /// When the running thread's stretch on this core began, as far as its CPU time has been
+    /// counted ([`account`]): the clock at the last switch or tick here (0: none yet). Only
+    /// this core reads or writes it, with interrupts off.
+    run_since: AtomicU64,
 }
 
 impl CoreSched {
     pub const fn new() -> CoreSched {
         CoreSched {
+            run_since: AtomicU64::new(0),
             idle: AtomicPtr::new(ptr::null_mut()),
             slice_ticks: AtomicU32::new(0),
             prev: AtomicPtr::new(ptr::null_mut()),
@@ -940,9 +945,11 @@ fn reap(t: Arc<Thread>) -> ExitStatus {
 fn tick() {
     let cpu = percpu::current();
     #[cfg(feature = "ktest")]
-    budget::record(budget::Path::Tick, || check_deadlines(cpu));
+    let now = budget::record(budget::Path::Tick, || check_deadlines(cpu));
     #[cfg(not(feature = "ktest"))]
-    check_deadlines(cpu);
+    let now = check_deadlines(cpu);
+    // A thread that runs on and on is counted at every tick, not only when it is switched.
+    account(cpu.core_sched(), me(), now);
     // The idle thread uses no slice.
     let slice_used = !me().idle
         && percpu::current()
@@ -957,7 +964,8 @@ fn tick() {
 /// The tick's deadline check (interrupt context): kicks core `cpu`'s deferred-work thread if
 /// the earliest deadline in its timer queue has passed, or a log line waits for its readers
 /// (`deferred::log_pending`, ruling F7). Constant work: it looks at the root and one flag.
-fn check_deadlines(cpu: &PerCpu) {
+/// Returns the clock it read, which the tick counts the running thread's CPU time by.
+fn check_deadlines(cpu: &PerCpu) -> u64 {
     #[cfg(feature = "ktest")]
     tick_trace::enter();
     #[cfg(feature = "ktest")]
@@ -973,6 +981,25 @@ fn check_deadlines(cpu: &PerCpu) {
     }
     #[cfg(feature = "ktest")]
     tick_trace::leave();
+    now
+}
+
+/// Counts the CPU time of `cur`, the thread core `core` runs, up to `now` (the clock the
+/// scheduler reads, `time::nanos_since_boot`): the stretch since the last switch or tick on
+/// this core goes to the thread's `run_ns` and to its process's sum (`Process::cpu_ns`), and
+/// the next stretch begins at `now`. An idle thread's time is not counted. Interrupts off, on
+/// the core itself (phase 7.6, invariant J14): two atomic adds, no lock, no walk.
+fn account(core: &CoreSched, cur: &Thread, now: u64) {
+    let since = core.run_since.swap(now, Ordering::Relaxed);
+    if cur.idle || since == 0 {
+        return;
+    }
+    let ran = now.saturating_sub(since);
+    // Relaxed: counts, read by `process_info` as they are; each only grows.
+    cur.run_ns.fetch_add(ran, Ordering::Relaxed);
+    if let Some(process) = cur.process.as_deref() {
+        process.add_cpu_ns(ran);
+    }
 }
 
 /// What the tick's deadline check does on each core (ktest builds), for `tick_only_kicks`:
@@ -1148,6 +1175,8 @@ fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
     while next.on_cpu.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
+    // `cur`'s stretch ends here, `next`'s begins.
+    account(cpu.core_sched(), cur, time::nanos_since_boot());
     // Relaxed: until `next` is queued again (under a run-queue lock, which orders this store
     // before anyone reads it there), only this core looks at it.
     next.on_cpu.store(true, Ordering::Relaxed);

@@ -2,8 +2,8 @@
 //! with 0 if every rule held, otherwise with the number of the first check that failed.
 //!
 //! Its bootstrap passes `debug_log` and `job`: an empty job the kernel test made below the root
-//! job, with caps of [`KERNEL_BYTES`] and [`FRAMES`] and no others, given with `MANAGE`,
-//! `SPAWN`, `DUPLICATE` and `READ` (the last only so that a `READ`-only duplicate can be made).
+//! job, with caps of [`KERNEL_BYTES`] and [`FRAMES`] and no others, given with `JOB_RIGHTS`
+//! (`READ` among them: it lists and describes, phase 7.6).
 //! Every job it makes there is closed before it exits, so the test can check that the job's
 //! usage and claims are back to nothing.
 #![no_std]
@@ -258,13 +258,21 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
         close(&[again]);
     }
 
-    // `job_info` needs MANAGE, like `job_usage`.
+    // `job_info` and `job_usage` need READ (phase 7.6), which alone is enough...
     let read_only = handle_duplicate(job, rights::READ).map_err(|_| 17)?;
-    check!(18, job_info(read_only) == Err(Error::AccessDenied));
-    check!(19, job_usage(read_only) == Err(Error::AccessDenied));
+    check!(
+        18,
+        job_info(read_only).is_ok_and(|i| i.kernel_bytes == KERNEL_BYTES)
+    );
+    check!(19, job_usage(read_only).is_ok());
     let spawn_only = handle_duplicate(job, rights::SPAWN).map_err(|_| 20)?;
     check!(21, job_info(spawn_only) == Err(Error::AccessDenied));
-    close(&[read_only, spawn_only]);
+    // ...and MANAGE without it describes nothing.
+    let manage = handle_duplicate(job, rights::MANAGE | rights::SPAWN | rights::DUPLICATE)
+        .map_err(|_| 50)?;
+    check!(51, job_info(manage) == Err(Error::AccessDenied));
+    check!(52, job_usage(manage) == Err(Error::AccessDenied));
+    close(&[read_only, spawn_only, manage]);
     check!(22, job_info(log) == Err(Error::WrongType));
     check!(23, job_info_raw(job, KERNEL_PTR) == Error::Fault as i64);
     // A page of this program's own code: mapped, and not writable.

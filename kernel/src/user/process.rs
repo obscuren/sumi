@@ -59,11 +59,12 @@ use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 #[cfg(feature = "ktest")]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{
-    Error, Handle, KILL_BY_MANAGE, MSG_MAX_BYTES, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX,
-    Stamp, THREAD_RIGHTS, rights,
+    Error, Handle, KILL_BY_MANAGE, MSG_MAX_BYTES, SIG_EXITED, SPAWN_CMDLINE_MAX, SPAWN_MAX_HANDLES,
+    SPAWN_NAME_MAX, Stamp, THREAD_RIGHTS, rights,
 };
 use sumi_elf::ElfError;
 use x86_64::instructions::interrupts;
@@ -73,7 +74,7 @@ use super::loader::{self, ElfSource, LoadError, Loaded};
 use super::next_pid;
 use crate::klog::kwarn;
 use crate::mm::heap;
-use crate::mm::vmm::{AddressSpace, Root};
+use crate::mm::vmm::{AddressSpace, Resident, Root};
 use crate::object::Object;
 use crate::object::channel::Bootstrap;
 use crate::object::handle::HandleTable;
@@ -109,6 +110,11 @@ pub struct Process {
     pub job: Arc<Job>,
     /// Tags the process's `debug_write` output; at most `SPAWN_NAME_MAX` bytes.
     pub name: String,
+    /// The command line its starter declared (`SpawnArgs::cmdline`, phase 7.6): at most
+    /// `SPAWN_CMDLINE_MAX` bytes, as `process_name_ok` allows; empty if it declared none.
+    /// The starter's word, shown by `process_info` and never checked against anything.
+    /// Charged to the job with the process.
+    pub cmdline: String,
     /// Who the process acts as; the kernel stamps it on every message the process sends.
     pub identity: Identity,
     /// The address space; `None` once the process has ended (see [`Process::space`]).
@@ -150,6 +156,14 @@ pub struct Process {
     space: Mutex<Option<AddressSpace>>,
     /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
     root: Root,
+    /// The resident pages of `space`, read without the lock (`process_info`); 0 once the
+    /// space is gone.
+    resident: Resident,
+    /// The CPU time its threads have run, ended ones included, in nanoseconds: each stretch
+    /// is added to it as it is added to the thread's own count (`sched::account`, at each
+    /// switch and tick), so it never goes down and nothing walks the threads to sum it
+    /// (invariant L7).
+    cpu_ns: AtomicU64,
     /// What the process can refer to; every system call that acts on an object names it here.
     /// Emptied when the process ends.
     pub handles: IrqSpinLock<HandleTable>,
@@ -292,7 +306,9 @@ impl Process {
     /// A process in the job of `slot` (from [`Process::reserve`]) called `name`, acting as
     /// `identity`, with a new pid, from an address space and a handle table charged to that
     /// job. Allocated for that job in a charging scope taken before anything is allocated
-    /// ([`PROCESS_HEADROOM`] and its name): `NoMemory` if the job has no room.
+    /// ([`PROCESS_HEADROOM`] and its name): `NoMemory` if the job has no room. With no command
+    /// line (ktest builds: `prepare_linked` gives one, [`Process::new_with_cmdline`]).
+    #[cfg(feature = "ktest")]
     pub fn new(
         slot: Charge,
         name: &str,
@@ -300,10 +316,25 @@ impl Process {
         space: AddressSpace,
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
+        Process::new_with_cmdline(slot, name, "", identity, space, handles)
+    }
+
+    /// [`Process::new`], with the command line `cmdline` (at most `SPAWN_CMDLINE_MAX` bytes,
+    /// checked by the caller), charged with the rest.
+    pub fn new_with_cmdline(
+        slot: Charge,
+        name: &str,
+        cmdline: &str,
+        identity: Identity,
+        space: AddressSpace,
+        handles: HandleTable,
+    ) -> Result<Arc<Process>, Error> {
         let job = slot.job().clone();
-        let headroom = PROCESS_HEADROOM + heap::array_headroom::<u8>(name.len());
+        let headroom = PROCESS_HEADROOM
+            + heap::array_headroom::<u8>(name.len())
+            + heap::array_headroom::<u8>(cmdline.len());
         heap::charging(&job.clone(), headroom, move || {
-            Process::make(job, slot, name, identity, space, handles)
+            Process::make(job, slot, name, cmdline, identity, space, handles)
         })?
     }
 
@@ -312,15 +343,21 @@ impl Process {
         job: Arc<Job>,
         slot: Charge,
         name: &str,
+        cmdline: &str,
         identity: Identity,
         space: AddressSpace,
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
-        let mut owned = String::new();
-        owned
-            .try_reserve_exact(name.len())
-            .map_err(|_| Error::NoMemory)?;
-        owned.push_str(name);
+        let copy = |text: &str| {
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(text.len())
+                .map_err(|_| Error::NoMemory)?;
+            owned.push_str(text);
+            Ok::<String, Error>(owned)
+        };
+        let owned = copy(name)?;
+        let cmdline = copy(cmdline)?;
         let end = ExitSignal::new();
         let timers = TimerCount::new();
         let pid = next_pid();
@@ -332,8 +369,11 @@ impl Process {
                 pid,
                 job,
                 name: owned,
+                cmdline,
                 identity,
                 root: space.root(),
+                resident: space.resident(),
+                cpu_ns: AtomicU64::new(0),
                 space: Mutex::new(Some(space)),
                 handles: IrqSpinLock::new(handles),
                 threads: IrqSpinLock::new(ProcessThreads {
@@ -359,6 +399,32 @@ impl Process {
     /// The PML4 of the process's address space, to switch to it.
     pub fn root(&self) -> Root {
         self.root
+    }
+
+    /// Adds `ns` to its CPU time (`sched::account`, interrupts off, for a thread of it that
+    /// ran that long).
+    pub fn add_cpu_ns(&self, ns: u64) {
+        // Relaxed: a count that only grows, read as it is.
+        self.cpu_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// The CPU time its threads have run, ended ones included, in nanoseconds; it never goes
+    /// down. A thread's running stretch counts at the next tick or switch on its core.
+    pub fn cpu_ns(&self) -> u64 {
+        self.cpu_ns.load(Ordering::Relaxed)
+    }
+
+    /// The user pages mapped present in its address space, device memory not counted; 0 once
+    /// the address space is gone. Takes no lock.
+    pub fn resident_pages(&self) -> u64 {
+        self.resident.pages()
+    }
+
+    /// How many of its threads are live (started and not ending), and whether it is ending:
+    /// one hold of its list's lock, constant work (the list keeps its length).
+    pub fn thread_state(&self) -> (usize, bool) {
+        let threads = self.threads.lock();
+        (threads.live.len(), threads.ending.is_some())
     }
 
     /// The address space, locked. Only for the process's own running threads (in their system
@@ -754,12 +820,24 @@ pub fn prepare<S: ElfSource + ?Sized>(
     names: &[u8],
     startup_len: usize,
 ) -> Result<Prepared, SpawnError> {
-    prepare_linked(job, elf, None, name, identity, nhandles, names, startup_len)
+    prepare_linked(
+        job,
+        elf,
+        None,
+        name,
+        "",
+        identity,
+        nhandles,
+        names,
+        startup_len,
+    )
 }
 
 /// Makes a process of `job` from the image `elf` holds (read from it as it loads, never copied
 /// whole: see `loader`) and, if that file names a run-time linker, from the linker's file
-/// `interp` with it, called `name` and acting as `identity`, whose
+/// `interp` with it, called `name`, with the command line `cmdline` (at most
+/// `SPAWN_CMDLINE_MAX` bytes, checked by the caller; charged with the process) and acting as
+/// `identity`, whose
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
 /// a NUL) and then `startup_len` start-up bytes (zero until [`Prepared::startup_mut`] fills
 /// them in), but does not start it. Charges, in this order: the process slot, the image (a
@@ -790,6 +868,7 @@ pub fn prepare_linked<S: ElfSource + ?Sized>(
     elf: &S,
     interp: Option<&dyn ElfSource>,
     name: &str,
+    cmdline: &str,
     identity: Identity,
     nhandles: usize,
     names: &[u8],
@@ -798,6 +877,7 @@ pub fn prepare_linked<S: ElfSource + ?Sized>(
     let oom = |_| SpawnError::OutOfMemory;
     let slot = Process::reserve(job).map_err(oom)?;
     if name.len() > SPAWN_NAME_MAX
+        || cmdline.len() > SPAWN_CMDLINE_MAX
         || nhandles > SPAWN_MAX_HANDLES
         || !names_match(names, nhandles)
         || names.len().saturating_add(startup_len) > MSG_MAX_BYTES
@@ -828,7 +908,8 @@ pub fn prepare_linked<S: ElfSource + ?Sized>(
     handles
         .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
         .map_err(oom)?;
-    let process = Process::new(slot, name, identity, space, handles).map_err(oom)?;
+    let process =
+        Process::new_with_cmdline(slot, name, cmdline, identity, space, handles).map_err(oom)?;
     let thread = first_thread(&process, entry, stack_top, linked).ok_or(SpawnError::OutOfMemory)?;
     Ok(Prepared {
         process,
@@ -907,6 +988,7 @@ pub fn spawn_linked<S: ElfSource + ?Sized>(
         elf,
         interp,
         name,
+        "",
         Identity::ROOT,
         handles.len(),
         names,

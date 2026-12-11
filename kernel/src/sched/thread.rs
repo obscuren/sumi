@@ -135,6 +135,12 @@ pub struct Thread {
     /// address-space lock to fill a page (`sched::current_holds_mutex`). Only the thread
     /// itself reads or writes it.
     pub mutexes_held: AtomicU32,
+    /// The CPU time it has run, in nanoseconds (phase 7.6): added by the core running it at
+    /// each switch away from it and at each timer tick, from the clock the scheduler reads
+    /// (`sched::account`), so the stretch it is in now counts at the next of those. Its
+    /// process's own sum grows with it (`Process::cpu_ns`). 0 for an idle thread, whose time
+    /// is not counted.
+    pub run_ns: AtomicU64,
     /// The address of a user copy of the system call under way that faulted where it could
     /// not fill a page, plus one; 0 for none (ktest builds: `usercopy::settle_miss`). Only
     /// the thread itself reads or writes it.
@@ -273,6 +279,7 @@ impl Thread {
             user: UnsafeCell::new(context),
             charging: ChargeContext::new(),
             mutexes_held: AtomicU32::new(0),
+            run_ns: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             missed_fill: AtomicU64::new(0),
             #[cfg(feature = "ktest")]

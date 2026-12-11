@@ -188,12 +188,54 @@ pub struct AddressSpace {
 /// a [`Root`] without the address-space lock. An `Arc`, not a `Box`: a `Box` would claim unique
 /// access to the mask whenever the address space is borrowed mutably, while other cores update
 /// it. It is allocated for the address space's job ([`ACTIVE_HEADROOM`]).
+///
+/// The same allocation holds the address space's count of resident pages ([`Counts`]), for
+/// the same reason: it is read without the address-space lock, by `process_info`.
 struct Active {
-    cores: Arc<AtomicU64>,
+    counts: Arc<Counts>,
 }
 
-/// The headroom of an address space's [`Active`] mask: an `Arc` allocation of one `u64`.
-const ACTIVE_HEADROOM: u64 = heap::arc_headroom::<AtomicU64>();
+/// The counts of a user address space that are read without its lock: the cores that have it
+/// loaded ([`Active`]) and its resident pages ([`Resident`]).
+struct Counts {
+    cores: AtomicU64,
+    /// The user pages mapped present (phase 7.6, invariant J14): one more as an entry turns
+    /// present, one less as it is cleared, in every path that writes a leaf entry
+    /// (`map_page`, `map_page_with_pat`, `unmap_page`, `clear_present` and the entry writes
+    /// of `map_range_as`), all under the `&mut self` borrow. Pages of device memory (a
+    /// physical object, the framebuffer: entries with [`DEVICE`]) are not counted. Back to 0
+    /// when the address space is dropped.
+    resident: AtomicU64,
+}
+
+/// The headroom of an address space's [`Counts`]: an `Arc` allocation of two `u64`s, in the
+/// same size class as the one `u64` it held before phase 7.6.
+const ACTIVE_HEADROOM: u64 = heap::arc_headroom::<Counts>();
+
+/// A software bit of a user page-table entry (ignored by the hardware): the page is device
+/// memory (a page of a physical object or of the framebuffer), which is not counted as
+/// resident ([`Counts::resident`]). Set by `map_object_as` and `map_range_as` from
+/// [`MemoryObject::is_physical`]; `protect_range` keeps it, as it keeps every bit but write.
+const DEVICE: PageTableFlags = PageTableFlags::BIT_9;
+
+/// Whether a leaf entry `raw` of a user address space counts as a resident page: present,
+/// and not device memory.
+fn counts_resident(raw: u64) -> bool {
+    raw & PageTableFlags::PRESENT.bits() != 0 && raw & DEVICE.bits() == 0
+}
+
+/// The resident pages of a user address space ([`AddressSpace::resident`]), readable without
+/// its lock, and after it is gone (then 0): its process keeps one.
+#[derive(Clone)]
+pub struct Resident(Arc<Counts>);
+
+impl Resident {
+    /// The user pages mapped present now, device memory not counted.
+    pub fn pages(&self) -> u64 {
+        // Relaxed: a count, changed under the address-space lock and read as it is.
+        self.0.resident.load(Ordering::Relaxed)
+    }
+}
 
 /// What a memory-object mapping allows besides reading. Never writing and executing both
 /// (W^X), nor, across mappings, one object writable in one and executable in another (see
@@ -645,7 +687,13 @@ impl AddressSpace {
     /// kernel. `None` if there is no free frame for its PML4, or the job has no room for it.
     pub fn new_user(job: &Arc<Job>) -> Option<AddressSpace> {
         let charge = Job::charge(job, ChargeKind::Frames, 1).ok()?;
-        let cores = heap::charging(job, ACTIVE_HEADROOM, || Arc::new(AtomicU64::new(0))).ok()?;
+        let counts = heap::charging(job, ACTIVE_HEADROOM, || {
+            Arc::new(Counts {
+                cores: AtomicU64::new(0),
+                resident: AtomicU64::new(0),
+            })
+        })
+        .ok()?;
         // On `None` the charge and the mask are dropped, released.
         let pml4 = try_alloc_table()?;
         let kernel = kernel().lock();
@@ -663,7 +711,7 @@ impl AddressSpace {
         Some(AddressSpace {
             pml4,
             frames: Some(charge),
-            active: Some(Active { cores }),
+            active: Some(Active { counts }),
             mappings: LinkedList::new(),
         })
     }
@@ -681,8 +729,60 @@ impl AddressSpace {
             .expect("vmm: root of the kernel address space");
         Root {
             pml4: self.pml4,
-            active: NonNull::from(&*active.cores),
+            active: NonNull::from(&active.counts.cores),
         }
+    }
+
+    /// Its resident pages, to read without the lock (user address spaces only).
+    pub fn resident(&self) -> Resident {
+        let active = self
+            .active
+            .as_ref()
+            .expect("vmm: resident pages of the kernel address space");
+        Resident(active.counts.clone())
+    }
+
+    /// Counts `n` more resident pages (`gained`) or fewer; nothing in the kernel address
+    /// space. Under the `&mut self` borrow of every path that changes a leaf entry.
+    fn count_resident(&self, n: u64, gained: bool) {
+        if let Some(active) = &self.active
+            && n != 0
+        {
+            // Relaxed: a count; the borrow orders every change of it.
+            if gained {
+                active.counts.resident.fetch_add(n, Ordering::Relaxed);
+            } else {
+                active.counts.resident.fetch_sub(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The user pages mapped present in this address space by a walk of its page tables,
+    /// leaving out the pages of every record whose object is device memory (ktest builds):
+    /// what [`resident`](Self::resident) must read. Also checks that a page carries
+    /// [`DEVICE`] exactly when it lies in such a record.
+    #[cfg(feature = "ktest")]
+    pub fn resident_by_walk(&self) -> u64 {
+        let device = |at: u64| {
+            self.mappings
+                .iter()
+                .any(|m| m.range().contains(&at) && m.object.object().is_physical())
+        };
+        let mut pages = 0;
+        let mut walk = |at: u64, raw: u64| {
+            let flagged = raw & DEVICE.bits() != 0;
+            assert_eq!(
+                flagged,
+                device(at),
+                "vmm: the device bit of the page at {at:#x}"
+            );
+            if !flagged {
+                pages += 1;
+            }
+        };
+        let pml4 = self.pml4.start_address();
+        walk_present(pml4, 4, 0, 0..256, &mut walk);
+        pages
     }
 
     /// The cores that have this address space loaded, for a shootdown after a page-table
@@ -693,7 +793,7 @@ impl AddressSpace {
         atomic::fence(Ordering::SeqCst);
         self.active
             .as_ref()
-            .map_or(0, |a| a.cores.load(Ordering::SeqCst))
+            .map_or(0, |a| a.counts.cores.load(Ordering::SeqCst))
     }
 
     /// Marks this address space active on the cores of `mask` as well (ktest builds): as if
@@ -701,7 +801,7 @@ impl AddressSpace {
     #[cfg(feature = "ktest")]
     pub fn mark_active(&self, mask: u64) {
         if let Some(active) = &self.active {
-            active.cores.fetch_or(mask, Ordering::SeqCst);
+            active.counts.cores.fetch_or(mask, Ordering::SeqCst);
         }
     }
 
@@ -798,6 +898,7 @@ impl AddressSpace {
         match res {
             Ok(flush) => {
                 flush.flush();
+                self.count_resident(u64::from(counts_resident(flags.bits())), true);
                 Ok(())
             }
             Err(MapToError::PageAlreadyMapped(_)) => Err(MapError::AlreadyMapped),
@@ -839,13 +940,13 @@ impl AddressSpace {
         let entry = self
             .entry_4k(virt)
             .expect("vmm: the tables of a page just mapped are present");
+        let raw = phys.as_u64() | (flags | PageTableFlags::PRESENT).bits() | PAT_4K;
         // SAFETY: the entry of a page this address space just mapped (not present), in one of
         // its page tables, which the `&mut self` borrow lets only us write. An aligned 8-byte
         // write is atomic, so a page walk sees the old entry or the new one.
-        unsafe {
-            entry.write_volatile(phys.as_u64() | (flags | PageTableFlags::PRESENT).bits() | PAT_4K)
-        };
+        unsafe { entry.write_volatile(raw) };
         x86_64::instructions::tlb::flush(virt);
+        self.count_resident(u64::from(counts_resident(raw)), true);
         Ok(())
     }
 
@@ -859,6 +960,7 @@ impl AddressSpace {
         }
         // A page with the PAT bit ([`map_page_with_pat`](Self::map_page_with_pat)): the mapper
         // would take bit 7 for a huge page and refuse it, so the entry is cleared here.
+        let mut old = 0;
         if let Some(entry) = self.entry_4k(virt) {
             // SAFETY: as in `map_page_with_pat`: an entry of our own tables, read and written
             // under the `&mut self` borrow.
@@ -867,12 +969,16 @@ impl AddressSpace {
                 // SAFETY: as above; the aligned write is atomic.
                 unsafe { entry.write_volatile(0) };
                 x86_64::instructions::tlb::flush(virt);
+                self.count_resident(u64::from(counts_resident(raw)), false);
                 return Ok(PhysAddr::new(raw & ENTRY_ADDR_MASK));
             }
+            old = raw;
         }
         match Self::mapper(&mut self.pml4).unmap(page) {
             Ok((frame, flush)) => {
                 flush.flush();
+                // The entry read above is the one the mapper cleared (present, or it fails).
+                self.count_resident(u64::from(counts_resident(old)), false);
                 Ok(frame.start_address())
             }
             Err(
@@ -1007,6 +1113,9 @@ impl AddressSpace {
         // write-back.
         let cache = object.cache_type();
         flags |= cache.flags();
+        if object.is_physical() {
+            flags |= DEVICE;
+        }
         for i in 0..pages {
             #[cfg(feature = "ktest")]
             if i == KILL_MAP_AT.load(Ordering::SeqCst) {
@@ -1248,7 +1357,12 @@ impl AddressSpace {
             // Device memory uncached, the framebuffer as the kernel's own mapping of it,
             // RAM write-back: as `map_object`.
             let cache = object.cache_type();
-            let flags = (access_flags(access) | cache.flags()).bits()
+            let device = if object.is_physical() {
+                DEVICE
+            } else {
+                PageTableFlags::empty()
+            };
+            let flags = (access_flags(access) | cache.flags() | device).bits()
                 | if cache.pat() { PAT_4K } else { 0 };
             for i in 0..pages {
                 #[cfg(feature = "ktest")]
@@ -1260,7 +1374,8 @@ impl AddressSpace {
                     // like any unmap (another thread may have touched it meanwhile).
                     if i != 0 {
                         // SAFETY: our own PML4, borrowed mutably; the pages lie in the range.
-                        unsafe { clear_present(pml4, start, i) };
+                        let (_, resident) = unsafe { clear_present(pml4, start, i) };
+                        self.count_resident(resident, false);
                         tlb::shootdown(self.active_cores(), user_range(start, i * PAGE_SIZE));
                     }
                     return Err(wait::KILLED);
@@ -1274,12 +1389,14 @@ impl AddressSpace {
                 // SAFETY: an entry of our own tables, read and written under the `&mut self`
                 // borrow. The aligned write is atomic: a page walk on another core sees the
                 // old page or the new one, never none.
-                unsafe {
-                    if slot.read_volatile() & PageTableFlags::PRESENT.bits() != 0 {
-                        gone += 1;
-                    }
-                    slot.write_volatile(new);
+                let old = unsafe { slot.read_volatile() };
+                if old & PageTableFlags::PRESENT.bits() != 0 {
+                    gone += 1;
                 }
+                // SAFETY: as above.
+                unsafe { slot.write_volatile(new) };
+                self.count_resident(u64::from(counts_resident(old)), false);
+                self.count_resident(u64::from(counts_resident(new)), true);
             }
         }
         self.insert(&mut entry);
@@ -1659,9 +1776,11 @@ impl AddressSpace {
             if clear {
                 // SAFETY: our own PML4, and the `&mut self` borrow is exclusive access to
                 // the tables; the pages lie inside a record, below `USER_TOP`.
-                cleared += unsafe {
+                let (n, resident) = unsafe {
                     clear_present(pml4, inside.start, (inside.end - inside.start) / PAGE_SIZE)
                 };
+                cleared += n;
+                self.count_resident(resident, false);
             }
             if theirs.start < start {
                 // Its head stays.
@@ -1863,7 +1982,8 @@ impl AddressSpace {
     /// expects a page to be there ([`clear_present`]). The frames stay their object's.
     fn unmap_present(&mut self, start: u64, pages: u64) {
         // SAFETY: our own PML4, and the `&mut self` borrow is exclusive access to the tables.
-        unsafe { clear_present(self.pml4.start_address(), start, pages) };
+        let (_, resident) = unsafe { clear_present(self.pml4.start_address(), start, pages) };
+        self.count_resident(resident, false);
         // Nothing of the range is left, by another walk (ktest builds).
         #[cfg(feature = "ktest")]
         for i in 0..pages {
@@ -1939,6 +2059,7 @@ impl AddressSpace {
         // (1) Out of the page tables, in every mapping of the object.
         let mut killed = false;
         let mut cleared = 0;
+        let mut lost = 0;
         let mut done = 0;
         while done < pages {
             if done != 0 && crate::sched::killed() {
@@ -1949,10 +2070,13 @@ impl AddressSpace {
             for at in places(&self.mappings, &object, first + done) {
                 // SAFETY: our own PML4, and the `&mut self` borrow is exclusive access to
                 // the tables; `at..at + step` pages lie inside a mapping, below `USER_TOP`.
-                cleared += unsafe { clear_present(pml4, at, step) };
+                let (n, resident) = unsafe { clear_present(pml4, at, step) };
+                cleared += n;
+                lost += resident;
             }
             done += step;
         }
+        self.count_resident(lost, false);
         // (2) Out of every core's TLB, before any frame is freed.
         if cleared != 0 {
             let cores = self.active_cores();
@@ -2100,6 +2224,11 @@ impl Drop for AddressSpace {
         let pml4 = self.pml4.start_address();
         free_lower_tables(pml4, 4, 0..256);
         pmm::free_frame(pml4);
+        // The address space's own pages went with its tables: nothing is resident any more
+        // (its process may still read the count).
+        if let Some(active) = &self.active {
+            active.counts.resident.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2142,16 +2271,18 @@ unsafe fn entry_4k_under(pml4: PhysAddr, virt: VirtAddr) -> Option<*mut u64> {
 /// aligned, the range below `USER_TOP`) in the page tables under `pml4`, flushing each from
 /// the running core's TLB; returns how many it cleared. A stretch with no page table is
 /// skipped 2 MiB at a time. The frames are untouched, and the caller shoots the range down
-/// on the other cores.
+/// on the other cores. Also returns how many of the cleared entries counted as resident
+/// pages ([`counts_resident`]), for the caller to take off its count.
 ///
 /// # Safety
 /// `pml4` is the PML4 frame of a live user address space, and the caller has exclusive
 /// access to its page tables (it holds the address space mutably).
-unsafe fn clear_present(pml4: PhysAddr, start: u64, pages: u64) -> u64 {
+unsafe fn clear_present(pml4: PhysAddr, start: u64, pages: u64) -> (u64, u64) {
     /// What one page table maps.
     const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
     let end = start + pages * PAGE_SIZE;
     let mut cleared = 0;
+    let mut resident = 0;
     let mut at = start;
     while at < end {
         // `at < end <= USER_TOP`: canonical.
@@ -2164,15 +2295,57 @@ unsafe fn clear_present(pml4: PhysAddr, start: u64, pages: u64) -> u64 {
         // SAFETY: as in `unmap_page`: an entry of the address space's own tables, read and
         // written under the caller's exclusive access; the aligned write is atomic.
         unsafe {
-            if entry.read_volatile() & PageTableFlags::PRESENT.bits() != 0 {
+            let raw = entry.read_volatile();
+            if raw & PageTableFlags::PRESENT.bits() != 0 {
                 entry.write_volatile(0);
                 x86_64::instructions::tlb::flush(virt);
                 cleared += 1;
+                resident += u64::from(counts_resident(raw));
             }
         }
         at += PAGE_SIZE;
     }
-    cleared
+    (cleared, resident)
+}
+
+/// Calls `f` with the address and the raw entry of every present 4 KiB page under the
+/// entries `range` of the level-`level` table at `table`, which maps from `base` (ktest
+/// builds, for [`AddressSpace::resident_by_walk`]).
+#[cfg(feature = "ktest")]
+fn walk_present(
+    table: PhysAddr,
+    level: u8,
+    base: u64,
+    range: Range<usize>,
+    f: &mut dyn FnMut(u64, u64),
+) {
+    let span = PAGE_SIZE << (9 * (u32::from(level) - 1));
+    for i in range {
+        // SAFETY: a page table of a live address space, mapped by the HHDM; tests walk it
+        // while no mapping changes. A raw read: no reference is kept.
+        let raw = unsafe {
+            ((boot::hhdm_offset() + table.as_u64() + i as u64 * 8) as *const u64).read_volatile()
+        };
+        if raw & PageTableFlags::PRESENT.bits() == 0 {
+            continue;
+        }
+        let at = base + i as u64 * span;
+        if level == 1 {
+            f(at, raw);
+        } else {
+            assert!(
+                raw & PageTableFlags::HUGE_PAGE.bits() == 0,
+                "vmm: huge page in a user address space"
+            );
+            walk_present(
+                PhysAddr::new(raw & ENTRY_ADDR_MASK),
+                level - 1,
+                at,
+                0..512,
+                f,
+            );
+        }
+    }
 }
 
 /// The whole lower half, as a range for `tlb::shootdown`. It ends at the half's last byte, as
