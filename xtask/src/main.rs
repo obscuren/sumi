@@ -1311,13 +1311,14 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 ///
 /// The login image is the largest of the boots that check this floor, and the shipped
 /// configuration's own boot (normal) has more frames than it (94 672 against 93 997 at
-/// phase 7.7's close). It is not the largest image a test boots: the Doom boot's is the
+/// phase 7.7's close; 93 565 against 92 820 at phase 7.8 Task 11, when the static set went
+/// into the image and both numbers went from 93 000 to 92 000). It is not the largest image a test boots: the Doom boot's is the
 /// login image with Doom and the owner's WAD added, its root job has fewer frames than this
 /// number (92 846 at phase 7.7's close), and that boot checks no floor. The owner's local
 /// build with Doom is the shipped image with the same files added (about 93 500 frames by
 /// arithmetic, above the number), but no test boots it: nothing says so if it falls under
 /// (the follow-ups, phase 7.7's measurements).
-const ROOT_FRAMES_FLOOR: u64 = 93_000;
+const ROOT_FRAMES_FLOOR: u64 = 92_000;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
@@ -2090,7 +2091,10 @@ fn monitored_login_boot(
 /// Phase 7.8 Task 10 adds `fude-tcc` ([`FUDE_TCC`]): C compiled and run on Sumi, with one
 /// crash; and `fude-tcc-libs` ([`FUDE_TCC_LIBS`]): libraries compiled on Sumi and loaded
 /// (ruling 78-B7: two boots from the start).
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 9] = [
+///
+/// Phase 7.8 Task 11 adds `fude-tcc-static` ([`FUDE_TCC_STATIC`]): `tcc -static` on Sumi,
+/// with one crash.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 10] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2100,6 +2104,7 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 9] = [
     ("fude-code", FUDE_CODE),
     ("fude-tcc", FUDE_TCC),
     ("fude-tcc-libs", FUDE_TCC_LIBS),
+    ("fude-tcc-static", FUDE_TCC_STATIC),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -3942,6 +3947,106 @@ const FUDE_TCC_LIBS: &[qemu::Step] = &[
         text: "l8.out: elfcheck: /tmp/libt.so: ok",
     },
 ];
+
+/// The `fude-tcc-static` boot's command lines (phase 7.8 Task 11; spec §5.8, §6; rulings
+/// 78-B4, 78-D6; invariants M9, T8): programs `tcc -static` links on Sumi, fixed-address files
+/// (`ET_EXEC`) holding musl's `libc.a` and Sumi's start file, which `Command` starts as any
+/// program.
+///
+/// - **hello** (`s1`): linked static and run, its output and status. Its thread-local
+///   variable lies in TCC's RELRO run, which the program's own start makes read-only before
+///   `main`: it must still read 9 after.
+/// - **Its size** (`s2`, a measurement): the whole of `sumi-posix`'s start is inside.
+/// - **An archive** (`s3`): `tcc -c` twice, `tcc -ar` into `libab.a`, a static program linked
+///   against it with `-L/tmp -lab`.
+/// - **`-lm`** (`s4`): `m.c` linked static and dynamic, each finding musl's empty `libm.a`.
+/// - **Read-only data** (`s5`): `relro.c`'s store into its constant table of a function
+///   pointer kills the program at a page fault (the kernel's kill line, allowed only around
+///   this step; 137), and `relro: stored` is never written. In a static link the table
+///   needs no run-time relocation, so TCC puts it in read-only data, not in the RELRO run:
+///   this step shows read-only data, **not** RELRO (ruling 78-B4; the dynamic `t10` of
+///   `fude-tcc` shows RELRO).
+/// - **`elfcheck static`** (`s6`) passes the static hello, by the build's own rules.
+const FUDE_TCC_STATIC: &[qemu::Step] = &[
+    // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
+    // instead, but around `s5`'s crash. This first `Forbid` step stands before the login.
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type(
+        "cd /tmp; tcc -static -o hs /sys/share/test/tcc/hello.c; ./hs one > s1.out; echo $? > s1s.out\n",
+    ),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s1.out: hello from tcc: argc 2 argv[1] one tls 9",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s1s.out: 0",
+    },
+    qemu::Step::Type("wc -c < hs > s2.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "s2.out: ",
+        min: 1,
+        warn: None,
+    },
+    qemu::Step::Type(
+        "tcc -c -o a.o /sys/share/test/tcc/a.c; tcc -c -o b.o /sys/share/test/tcc/b.c; tcc -ar rcs libab.a a.o b.o; tcc -static -o ab /sys/share/test/tcc/ab.c -L/tmp -lab; ./ab > s3.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s3.out: ab: 3",
+    },
+    qemu::Step::Type("tcc -static -o ms /sys/share/test/tcc/m.c -lm; ./ms 16 > s4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s4.out: m: 4",
+    },
+    qemu::Step::Type("tcc -o md /sys/share/test/tcc/m.c -lm; ./md 16 > s4d.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s4d.out: m: 4",
+    },
+    // A store that went through would print this and end with 0: forbidden from before the
+    // line is typed to the boot's end.
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "s5.out: relro: stored",
+    },
+    qemu::Step::Allow {
+        tag: "",
+        text: KILLED,
+    },
+    // Read-only data, not the RELRO run (ruling 78-B4): in a static link the table needs no
+    // run-time relocation, and TCC puts it with the other constants.
+    qemu::Step::Type(
+        "tcc -static -o ks /sys/share/test/tcc/relro.c; ./ks > s5.out; echo $? > s5s.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "user",
+        text: TCC_STATIC_STORE_KILLED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s5s.out: 137",
+    },
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("elfcheck static /tmp/hs > s6.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s6.out: elfcheck: /tmp/hs: ok",
+    },
+];
+
+/// The kernel's line for the static program `relro.c` makes, killed at its store into the
+/// table, which lies in read-only data ([`FUDE_TCC_STATIC`], `s5`).
+const TCC_STATIC_STORE_KILLED: &str = "ks: killed by #PF page fault at 0x";
 
 /// What musl's linker says of `libt.so` when no folder it looks in holds it ([`FUDE_TCC_LIBS`],
 /// `l3e.out`). (A line for the symbol it then misses follows, and the start ends with 127.)
@@ -6311,7 +6416,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 9);
+        assert_eq!(FUDE_BOOTS.len(), 10);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -6395,7 +6500,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 9);
+        assert_eq!(FUDE_BOOTS.len(), 10);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -6477,12 +6582,12 @@ mod tests {
         assert!(TCC_BAD_LINE.contains("bad.c:3: error:"));
     }
 
-    /// Phase 7.8 Task 10 (ruling 78-B7, 78-B8): `fude-tcc-libs`, the ninth fude boot and the
-    /// last, is a fude boot like the others, allowing nothing of the fail-on list (it has no
+    /// Phase 7.8 Task 10 (ruling 78-B7, 78-B8): `fude-tcc-libs`, the ninth fude boot, is a
+    /// fude boot like the others, allowing nothing of the fail-on list (it has no
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 9);
+        assert_eq!(FUDE_BOOTS.len(), 10);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -6509,6 +6614,96 @@ mod tests {
         }
     }
 
+    /// Phase 7.8 Task 11 (ruling 78-B8): `fude-tcc-static`, the tenth fude boot and the last,
+    /// is a fude boot like the others (on the login image, with their login and logout,
+    /// failing on their lines), so every check of the boots' scripts in this file runs over
+    /// it too. It allows the kill line only around `s5`'s one crash, the static program
+    /// `relro.c` makes (read-only data, ruling 78-B4), and forbids `relro: stored` from
+    /// before that line is typed.
+    #[test]
+    fn fude_tcc_static_is_a_fude_boot() {
+        assert_eq!(FUDE_BOOTS.len(), 10);
+        let (name, lines) = FUDE_BOOTS[9];
+        assert_eq!(name, "fude-tcc-static");
+        assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
+        let count = pipeline_count();
+        let script = fude_boot_script(lines, &count);
+        // Its first step, which forbids the kill line, stands before the login.
+        assert!(
+            steps_text(&script[1..]).starts_with(&steps_text(FUDE_LOGIN))
+                && steps_text(&script).ends_with(&steps_text(FUDE_LOGOUT))
+        );
+        assert_eq!(kill_step(&script[0]), Some(false));
+        fude_boot_types_what_it_can(name, &script);
+        fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
+        let all = fail_on(FUDE_BOOT_FAIL_ON);
+        let kept: Vec<_> = all.iter().copied().filter(|&(_, t)| t != KILLED).collect();
+        assert_eq!(fude_fail_on(lines), kept);
+        // The window: forbidden first, allowed once, forbidden again; one line typed inside
+        // it, the crash's, and its kill line and code waited for there.
+        let windows: Vec<bool> = lines.iter().filter_map(kill_step).collect();
+        assert_eq!(windows, [false, true, false]);
+        let open = lines
+            .iter()
+            .position(|s| kill_step(s) == Some(true))
+            .unwrap();
+        let shut = lines
+            .iter()
+            .rposition(|s| kill_step(s) == Some(false))
+            .unwrap();
+        assert_eq!(
+            steps_text(&lines[open + 1..shut]),
+            steps_text(&[
+                qemu::Step::Type(
+                    "tcc -static -o ks /sys/share/test/tcc/relro.c; ./ks > s5.out; echo $? > s5s.out\n",
+                ),
+                qemu::Step::Expect {
+                    tag: "user",
+                    text: TCC_STATIC_STORE_KILLED,
+                },
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text: "s5s.out: 137",
+                },
+            ])
+        );
+        let stored = lines
+            .iter()
+            .position(|step| {
+                matches!(
+                    *step,
+                    qemu::Step::Forbid {
+                        tag: "checker",
+                        text: "s5.out: relro: stored"
+                    }
+                )
+            })
+            .expect("relro: stored is forbidden");
+        assert!(stored < open);
+        // Every program it links is static but `md`, the dynamic `-lm` one; and the
+        // checker passes the static hello as a fixed-address file.
+        let typed: Vec<&str> = lines
+            .iter()
+            .filter_map(|step| match step {
+                qemu::Step::Type(text) => Some(*text),
+                _ => None,
+            })
+            .collect();
+        let links: Vec<&str> = typed
+            .iter()
+            .flat_map(|t| t.split("; "))
+            .filter(|c| c.starts_with("tcc ") && !c.starts_with("tcc -c") && !c.contains("-ar"))
+            .collect();
+        assert_eq!(links.len(), 5, "{links:?}");
+        for link in &links {
+            assert_eq!(link.contains("-static"), !link.contains(" md "), "{link}");
+        }
+        assert!(typed.contains(&"elfcheck static /tmp/hs > s6.out\n"));
+        // The kill line it pins is the kernel's for the program named `ks`, not `k`'s.
+        assert!(TCC_STATIC_STORE_KILLED.starts_with("ks: "));
+        assert!(TCC_STATIC_STORE_KILLED.ends_with(&TCC_RELRO_KILLED[1..]));
+    }
+
     /// Phase 7.7 Task 6: `fude-libs`, the sixth fude boot, is a fude boot like the others (on
     /// the login image, with their login and logout, failing on their lines, allowing none),
     /// so every check of the boots' scripts in this file runs over it too. It runs the same
@@ -6516,7 +6711,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 9);
+        assert_eq!(FUDE_BOOTS.len(), 10);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -6536,7 +6731,8 @@ mod tests {
                 "fude-libs",
                 "fude-code",
                 "fude-tcc",
-                "fude-tcc-libs"
+                "fude-tcc-libs",
+                "fude-tcc-static"
             ]
         );
         let count = pipeline_count();
@@ -6860,7 +7056,8 @@ mod tests {
     /// Phase 7.5b Task 3: a fude boot fails on every line of [`FUDE_BOOT_FAIL_ON`] but those its
     /// script allows; those it forbids itself from the start, so they fail it everywhere but in
     /// the window it opens. Only the fude-start boot opens one, for its kill, fude-term, for
-    /// its two crashes, and fude-libs, for `cgreet`'s four (phase 7.7 Task 7).
+    /// its two crashes, fude-libs, for `cgreet`'s four (phase 7.7 Task 7), and fude-tcc and
+    /// fude-tcc-static for one store each (phase 7.8 Tasks 10 and 11).
     #[test]
     fn a_fude_boot_forbids_what_it_allows_outside_the_window() {
         for (name, lines) in FUDE_BOOTS {
@@ -6870,7 +7067,7 @@ mod tests {
                 .collect();
             if name == "fude-start" {
                 assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
-            } else if ["fude-term", "fude-libs", "fude-tcc"].contains(&name) {
+            } else if ["fude-term", "fude-libs", "fude-tcc", "fude-tcc-static"].contains(&name) {
                 assert_eq!(allowed, [("", KILLED)]);
             } else {
                 assert!(allowed.is_empty(), "{name}: {allowed:?}");

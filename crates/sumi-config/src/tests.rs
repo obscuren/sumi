@@ -1527,14 +1527,16 @@ fn ramfsd_is_configured() {
 /// with the C library and its start files in the image, 10 732 KiB in the login boot, phase
 /// 7.7 Task 6; with the library's headers too it was 93655, and they are left out until
 /// phase 7.8; 94672 normal, 95454 services, 95621 consoles, 93997 login at phase 7.7's
-/// close), rounded down. The image costs its size twice (the module
+/// close; 93518 login with the compiler and the headers, phase 7.8 Task 10; 93565 normal,
+/// 95401 services, 95569 consoles, 92820 login with the static set, `libc.a` and Sumi's static
+/// start file, phase 7.8 Task 11), rounded down. The image costs its size twice (the module
 /// and the kernel's copy of it), so N falls as files move into it: each task that grows the
 /// image reads the login boot's line again (pre-flight amendment A4), and the login boot
 /// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal:
 /// xtask's test `the_root_frames_floor_is_the_configs_number` reads the line below). The
 /// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
 /// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
-const ROOT_FRAMES: u64 = 93_000;
+const ROOT_FRAMES: u64 = 92_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is

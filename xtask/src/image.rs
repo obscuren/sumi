@@ -37,7 +37,8 @@ struct CLibrary {
     /// `libc.so`: musl and `sumi-posix`, and the run-time linker of every dynamic program.
     so: PathBuf,
     /// Its other files, `(image path, built file)`: the start files and the headers
-    /// ([`library_files`]), then TCC's own files ([`compiler_files`]).
+    /// ([`library_files`]), then TCC's own files ([`compiler_files`]) and what `tcc -static`
+    /// links ([`static_files`]).
     files: Vec<(String, PathBuf)>,
     /// TCC for Sumi ([`crate::tcc::Built::tcc`]): `bin/tcc`, and `bin/cc` as its second name.
     tcc: PathBuf,
@@ -113,12 +114,33 @@ fn folder_files(folder: &Path, under: &str) -> Result<Vec<(String, PathBuf)>, St
 
 /// TCC's own files in the image, as `(image path, file)` (phase 7.8 Task 10; spec §5.7): its
 /// run-time library `lib/tcc/libtcc1.a` and its headers (`tccdefs.h` among them, read at
-/// every compile: `CONFIG_TCC_PREDEFS` is off) under `lib/tcc/include/`. Not `libc.a`, the
-/// static start file or the empty archives: Task 11's (ruling 78-B1).
+/// every compile: `CONFIG_TCC_PREDEFS` is off) under `lib/tcc/include/`.
 fn compiler_files(built: &crate::tcc::Built) -> Result<Vec<(String, PathBuf)>, String> {
     let mut files = vec![(format!("{TCC_DIR}/libtcc1.a"), built.libtcc1.clone())];
     files.extend(folder_files(&built.include, &format!("{TCC_DIR}/include"))?);
     Ok(files)
+}
+
+/// What `tcc -static` links besides the start files the dynamic programs share, as `(image
+/// path, file)` (phase 7.8 Task 11; spec §5.7, ruling 78-B1): musl's `lib/libc.a` from
+/// `libc`, Sumi's static start file `lib/crt1-static.o` ([`crate::tcc::static_start`]) and
+/// musl's eight empty archives in `lib/` (`libm.a` and its kin,
+/// [`crate::tcc::EMPTY_ARCHIVES`]), so that `-lm` finds one.
+fn static_files(libc: &Path, built: &crate::tcc::Built) -> Vec<(String, PathBuf)> {
+    let mut files = vec![
+        ("lib/libc.a".to_string(), libc.to_path_buf()),
+        (
+            format!("lib/{}", crate::tcc::STATIC_START),
+            built.static_start.clone(),
+        ),
+    ];
+    files.extend(
+        crate::tcc::EMPTY_ARCHIVES
+            .iter()
+            .zip(&built.empty)
+            .map(|(name, path)| (format!("lib/{name}"), path.clone())),
+    );
+    files
 }
 
 /// The C library and the compiler as an image holds them, from musl's `sysroot` and TCC's
@@ -133,6 +155,7 @@ fn c_library_from(
     let includes = [sysroot.include.clone(), root.join(crate::c::POSIX_INCLUDE)];
     let mut files = library_files(&sysroot.crt, &includes)?;
     files.extend(compiler_files(tcc)?);
+    files.extend(static_files(&sysroot.libc, tcc));
     Ok(CLibrary {
         so: sysroot.libc_so.clone(),
         files,
@@ -170,7 +193,8 @@ fn c_library(root: &Path) -> Result<CLibrary, String> {
 /// linker's path file ([`LINKER_PATH_FILE`]), the start files in `lib/` and the headers in
 /// `include/`; and (phase 7.8 Task 10) the compiler: `bin/tcc`, checked with the programs of
 /// `bin/`, `bin/cc` as its second name (one file, stored once), and TCC's own files in
-/// `lib/tcc/`.
+/// `lib/tcc/`; and (Task 11) the static set: `lib/libc.a`, `lib/crt1-static.o` and the empty
+/// archives.
 fn sysimage(
     programs: &[(&str, PathBuf)],
     made: &[(String, Vec<u8>)],
@@ -983,11 +1007,19 @@ mod tests {
     }
 
     /// A built TCC as [`crate::tcc::build`] leaves it, in the scratch folder `dir`: the
-    /// program (a static-pie, which the image checks take), `libtcc1.a`, and TCC's real
-    /// headers (`third_party/tcc/include`).
+    /// program (a static-pie, which the image checks take), `libtcc1.a`, TCC's real headers
+    /// (`third_party/tcc/include`), the static start file and the eight empty archives.
     fn fake_tcc(dir: &Path) -> crate::tcc::Built {
         fs::write(dir.join("tcc"), crate::pie::testing::static_pie()).unwrap();
         fs::write(dir.join("libtcc1.a"), b"!<arch>\n").unwrap();
+        fs::write(dir.join("crt1-static.o"), b"start").unwrap();
+        let empty: Vec<PathBuf> = crate::tcc::EMPTY_ARCHIVES
+            .iter()
+            .map(|name| dir.join(name))
+            .collect();
+        for path in &empty {
+            fs::write(path, crate::tcc::EMPTY_ARCHIVE).unwrap();
+        }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         crate::tcc::Built {
             tcc: dir.join("tcc"),
@@ -995,12 +1027,14 @@ mod tests {
             include: root.join(crate::tcc::SOURCE).join("include"),
             host: dir.join("host-tcc"),
             host_root: dir.join("root"),
+            static_start: dir.join("crt1-static.o"),
+            empty,
         }
     }
 
     /// A musl sysroot as [`crate::musl::build`] leaves it, in the scratch folder `dir`: the
-    /// four start files, `libc.so`, `libc.a` (which the image does not take yet: Task 11) and
-    /// two headers, one in a folder.
+    /// four start files, `libc.so`, `libc.a` (which the image takes from Task 11 on) and two
+    /// headers, one in a folder.
     fn fake_sysroot(dir: &Path) -> crate::musl::Sysroot {
         for path in [
             "lib/libc.so",
@@ -1039,7 +1073,8 @@ mod tests {
     /// Phase 7.8 Task 10 (spec §5.7; rulings 78-D11, 78-D16, 78-B1): wherever the image holds
     /// the C library, the shipped image and the login image among them, it holds the
     /// compiler: `bin/tcc` and `bin/cc`, one stored file, both executable; `libtcc1.a` and
-    /// TCC's ten headers under `lib/tcc/`. Not `libc.a` yet (Task 11).
+    /// TCC's ten headers under `lib/tcc/`. (The static set: Task 11,
+    /// `the_image_holds_the_static_set`.)
     #[test]
     fn the_image_holds_the_compiler() {
         for which in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
@@ -1088,10 +1123,6 @@ mod tests {
             ]
         );
         assert!(data("lib/tcc/include/tccdefs.h").starts_with(b"/*"));
-        // The static set is Task 11's (ruling 78-B1).
-        for path in ["lib/libc.a", "lib/crt1-static.o", "lib/libm.a"] {
-            assert!(!paths.contains(&path), "{path}: {paths:?}");
-        }
         // `ls /bin` lists both names where the library is, and neither elsewhere.
         for (which, holds) in [
             (Ramdisk::Normal, true),
@@ -1104,6 +1135,50 @@ mod tests {
                 assert_eq!(names.contains(&name), holds, "{which:?} {name}");
             }
         }
+    }
+
+    /// Phase 7.8 Task 11 (spec §5.7, ruling 78-B1): wherever the image holds the C library, it
+    /// holds what `tcc -static` links: `lib/libc.a`, `lib/crt1-static.o` and musl's eight
+    /// empty archives in `lib/`, each read-only data (`0o644`), each the file it was built as.
+    #[test]
+    fn the_image_holds_the_static_set() {
+        let bytes = image_with_compiler("static-set");
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let data = |path: &str| {
+            let e = image.find(path).unwrap_or_else(|| panic!("{path}"));
+            assert_eq!(e.mode, 0o644, "{path}");
+            &bytes[e.offset as usize..][..e.len as usize]
+        };
+        assert_eq!(data("lib/libc.a"), b"lib/libc.a");
+        assert_eq!(data("lib/crt1-static.o"), b"start");
+        // Every file of `lib/` itself that is an empty archive, by its bytes.
+        let empty: Vec<&str> = image
+            .entries()
+            .filter(|e| {
+                e.path
+                    .strip_prefix("lib/")
+                    .is_some_and(|name| !name.contains('/'))
+                    && bytes[e.offset as usize..][..e.len as usize] == crate::tcc::EMPTY_ARCHIVE[..]
+            })
+            .map(|e| e.path)
+            .collect();
+        for path in &empty {
+            data(path);
+        }
+        assert_eq!(
+            empty,
+            [
+                "lib/libcrypt.a",
+                "lib/libdl.a",
+                "lib/libm.a",
+                "lib/libpthread.a",
+                "lib/libresolv.a",
+                "lib/librt.a",
+                "lib/libutil.a",
+                "lib/libxnet.a",
+            ]
+        );
     }
 
     /// Phase 7.8 Task 10: the headers are in every image that holds the C library (7.7's

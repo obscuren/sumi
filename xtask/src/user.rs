@@ -1587,7 +1587,8 @@ mod tests {
         }
     }
 
-    /// Phase 7.8 Task 10: every file of `user/c/tcctest` (the fude-tcc boots' sources, and
+    /// Phase 7.8 Task 10 (Task 11 adds `a.c`, `b.c`, `ab.c`, `m.c`): every file of
+    /// `user/c/tcctest` (the fude-tcc boots' sources, and
     /// `wait.c`, which is `cwait`'s own source) goes into the login image under
     /// `share/test/tcc/`, the bytes as they are, and into the Doom boot's, which is the login
     /// image's; into no other.
@@ -1602,8 +1603,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "bad.c", "dl.c", "env.c", "forty.c", "hello.c", "relro.c", "t.c", "uset.c",
-                "wait.c"
+                "a.c", "ab.c", "b.c", "bad.c", "dl.c", "env.c", "forty.c", "hello.c", "m.c",
+                "relro.c", "t.c", "uset.c", "wait.c"
             ]
         );
         for (path, bytes) in &login {

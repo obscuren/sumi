@@ -1792,8 +1792,15 @@ ST_FUNC void tccelf_add_crtbegin(TCCState *s1)
     else
         tcc_add_crt(s1, "crtbegin_dynamic.o");
 #else
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 5: -static links Sumi's start file (SUMI.md) */
+    /* musl's crt1.o enters musl's own start, which expects a Linux kernel's stack; a
+       static program on Sumi starts in sumi-posix's _start, prelinked into one object. */
+    if (s1->output_type != TCC_OUTPUT_DLL)
+        tcc_add_crt(s1, s1->static_link ? "crt1-static.o" : "crt1.o");
+#else
     if (s1->output_type != TCC_OUTPUT_DLL)
         tcc_add_crt(s1, "crt1.o");
+#endif
     tcc_add_crt(s1, "crti.o");
 #endif
 }
@@ -1925,6 +1932,14 @@ static void tcc_add_linker_symbols(TCCState *s1)
     set_linker_sym(s1, "_etext", text_section, 0);
     set_linker_sym(s1, "_edata", data_section, 0);
     set_linker_sym(s1, "_end", bss_section, 0);
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 6: __ehdr_start (SUMI.md) */
+    /* The address of the file's first byte in memory, as GNU ld and lld define it: the
+       first PT_LOAD starts there and holds the ELF header (layout_sections). An absolute
+       symbol: only a fixed-address file (-static, patch 4) knows its address now. */
+    if (s1->static_link && s1->output_type == TCC_OUTPUT_EXE)
+        set_global_sym(s1, "__ehdr_start", NULL,
+                       s1->has_text_addr ? s1->text_addr : ELF_START_ADDR);
+#endif
 #if TARGETOS_OpenBSD
     set_global_sym(s1, "__executable_start", NULL, ELF_START_ADDR);
 #endif
@@ -2548,8 +2563,12 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
 #ifdef CONFIG_TCC_SUMI /* Sumi patch 2: the RELRO run ends on a page (SUMI.md) */
         /* After the last RELRO section, real padding (zeros in the file) up to the next
            page: the RELRO PT_LOAD and PT_GNU_RELRO reach the page's end in the file and in
-           memory, so all of the run's pages, and nothing else, can be made read-only. */
-        if ((f & SHFX_RELRO) && (i + 1 == s1->nb_sections
+           memory, so all of the run's pages, and nothing else, can be made read-only.
+           Only for a run that holds a byte: an empty RELRO section starts no PT_LOAD
+           (sort_sections), so padding after a run of them would stretch the segment before
+           it (the code) and make the header cover that segment's last page. */
+        if ((f & SHFX_RELRO) && d->phdr[d->relro].p_memsz != 0
+                && (i + 1 == s1->nb_sections
                 || !(sec_order[i + 1 + s1->nb_sections] & SHFX_RELRO))) {
             tmp = addr;
             addr = (addr + ELF_PAGE_SIZE - 1) & ~(addr_t)(ELF_PAGE_SIZE - 1);

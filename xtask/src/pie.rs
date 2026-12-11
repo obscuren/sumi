@@ -95,11 +95,11 @@ pub fn check_layout_library(elf: &[u8]) -> Result<(), String> {
 
 /// Checks that `elf` is a fixed-address program as `tcc -static` writes one and Sumi's loader
 /// runs it (phase 7.8 Task 8; [`Kind::Fixed`]): `ET_EXEC` that `sumi_elf::parse` accepts, no
-/// interpreter, no dynamic section, its first `PT_LOAD` from the file's first byte holding the
+/// interpreter, no dynamic section, every segment between `EXEC_START` and `EXEC_END` (what
+/// the kernel's loader takes), its first `PT_LOAD` from the file's first byte holding the
 /// program headers, no two segments on a page and none writable and executable, a RELRO run
 /// that starts its writable segment and ends on a page boundary, and a `PT_GNU_STACK` header.
-// Not yet called outside its test: the static TCC programs are checked with it when they are built.
-#[allow(dead_code)]
+/// `tcc::check` runs it on what the Mac's TCC writes with `-static` (phase 7.8 Task 11).
 pub fn check_layout_fixed(elf: &[u8]) -> Result<(), String> {
     layout::check(elf, Kind::Fixed, INTERP_PATH)
 }

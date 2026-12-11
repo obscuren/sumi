@@ -16,6 +16,11 @@
 //!   folder cannot be given on TCC's command line). Only [`check`] runs it; nothing it writes
 //!   ships.
 //!
+//! - **The static set** (phase 7.8 Task 11, spec §5.8, ruling 78-D6): what `tcc -static`
+//!   links besides musl's `libc.a`: Sumi's start file [`STATIC_START`], `sumi-posix`'s static
+//!   library prelinked into one relocatable object ([`static_start`]), and musl's eight empty
+//!   archives ([`EMPTY_ARCHIVES`], so that `-lm` finds `libm.a`).
+//!
 //! [`check`] then compiles the test sources of `user/c/tcctest` with the Mac's build and runs
 //! the layout checks on what it wrote ([`CHECKS`]). `cargo xtask tcc` builds both and checks;
 //! `cargo xtask test` runs the check once, after musl's.
@@ -24,8 +29,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::doctor::{CLANG, LlvmTools};
+use crate::doctor::{C_TARGET, CLANG, LlvmTools};
 use crate::musl::Sysroot;
+use crate::std_toolchain::Toolchain;
 
 /// TCC's vendored source, relative to the repository root.
 pub const SOURCE: &str = "third_party/tcc";
@@ -58,14 +64,39 @@ pub const NOT_IMPORTED: [&str; 4] = ["dlopen", "dlsym", "mprotect", "sigaction"]
 /// What TCC says of `-run` when it is not built in: the text the fude-tcc boot looks for.
 pub const RUN_REFUSED: &str = "-run is not available in a cross compiler";
 /// The checks [`check`] makes, by name; each is named in its own error (invariant T8).
-pub const CHECKS: [&str; 6] = [
+pub const CHECKS: [&str; 11] = [
     "tcc_imports_nothing_for_run",
     "tcc_program_is_dynamic",
     "tcc_library_is_a_library",
     "tcc_program_has_no_copy_relocation",
     "tcc_compiles_forty_headers",
     "tcc_refuses_run",
+    "tcc_static_is_fixed",
+    "tcc_static_start_defines_no_library_name",
+    "tcc_static_links_an_archive",
+    "tcc_links_libm",
+    "tcc_empty_relro_run_stays_empty",
 ];
+/// Sumi's static start file (phase 7.8 Task 11): its name in TCC's start-file folder
+/// (`/sys/lib`), which `tcc -static` links in place of musl's `crt1.o` (patch 5).
+pub const STATIC_START: &str = "crt1-static.o";
+/// The linker script of the static start file's prelink, relative to the repository root.
+pub const STATIC_START_SCRIPT: &str = "third_party/musl/sumi/crt1-static.ld";
+/// The empty archives musl installs beside `libc.a` (its `Makefile`'s `EMPTY_LIB_NAMES`): its
+/// math, threads, real-time, `dl` and other functions are all in the C library, and these
+/// names exist so that `-lm` and its kin find something and add nothing.
+pub const EMPTY_ARCHIVES: [&str; 8] = [
+    "libm.a",
+    "libpthread.a",
+    "librt.a",
+    "libdl.a",
+    "libutil.a",
+    "libcrypt.a",
+    "libresolv.a",
+    "libxnet.a",
+];
+/// An archive with no member: its magic and nothing else.
+pub const EMPTY_ARCHIVE: &[u8; 8] = b"!<arch>\n";
 
 /// What [`build`] made.
 pub struct Built {
@@ -81,6 +112,10 @@ pub struct Built {
     /// The Mac build's `CONFIG_SYSROOT`: `target/tcc/root`, with `sys/` staged as the image
     /// holds it.
     pub host_root: PathBuf,
+    /// Sumi's static start file ([`static_start`]): `target/tcc/crt1-static.o`.
+    pub static_start: PathBuf,
+    /// The empty archives ([`EMPTY_ARCHIVES`], in that order), in `target/tcc/empty/`.
+    pub empty: Vec<PathBuf>,
 }
 
 /// The clang command that compiles TCC for Sumi into the object `out`: one unit, `tcc.c`
@@ -143,6 +178,217 @@ pub fn host(built: &Built) -> Command {
     cmd
 }
 
+/// The relocatable link (`rust-lld -flavor gnu -r`) of `sumi-posix`'s static library `lib`
+/// into Sumi's static start file `out`, with the script `script` ([`STATIC_START_SCRIPT`]):
+/// only what `_start` and musl's system-call hook (`__sumi_syscall`, which `libc.a` calls)
+/// reach (`--gc-sections` from those two), with the sections merged by name, no debug
+/// information and no local symbols but the section symbols the relocations use
+/// (`--discard-all` keeps those).
+pub fn static_start_command(rust_lld: &Path, script: &Path, lib: &Path, out: &Path) -> Command {
+    let mut cmd = Command::new(rust_lld);
+    cmd.args([
+        "-flavor",
+        "gnu",
+        "-r",
+        "--gc-sections",
+        "-e",
+        "_start",
+        "-u",
+        "__sumi_syscall",
+        "--strip-debug",
+        "--discard-all",
+        "-T",
+    ])
+    .arg(script)
+    .arg("-o")
+    .arg(out)
+    .arg(lib);
+    cmd
+}
+
+/// Builds Sumi's static start file, `target/tcc/crt1-static.o` (phase 7.8 Task 11; spec
+/// §5.8, ruling 78-D6): `sumi-posix` built for a static program (the library clang's static
+/// C programs link, [`crate::c::build_rust_lib`] with [`crate::c::Link::Static`]) and linked
+/// into one relocatable object ([`static_start_command`]), which must be one
+/// ([`static_start_shape`]); its path.
+///
+/// Why one object: the Rust library and `libc.a` need each other, and TCC searches one
+/// archive at a time; and TCC makes one output section per input section name, so the
+/// library's thousands of `.text.<function>` sections would each be a section of every
+/// static program.
+pub fn static_start(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
+    let lib = crate::c::build_rust_lib(root, toolchain, crate::c::POSIX, crate::c::Link::Static)?;
+    let out = root.join(OUT).join(STATIC_START);
+    mkdir(&root.join(OUT))?;
+    let rust_lld = LlvmTools::find()?.ar.with_file_name("rust-lld");
+    let linked = output(&mut static_start_command(
+        &rust_lld,
+        &root.join(STATIC_START_SCRIPT),
+        &lib,
+        &out,
+    ))
+    .and_then(|_| fs::read(&out).map_err(|e| format!("{}: {e}", out.display())))
+    .and_then(|elf| static_start_shape(&elf));
+    if let Err(e) = linked {
+        // No half-made start file for an image or the Mac's TCC to take.
+        let _ = fs::remove_file(&out);
+        return Err(format!("{STATIC_START}: {e}"));
+    }
+    Ok(out)
+}
+
+/// `ET_REL`.
+const ET_REL: u16 = 1;
+/// `SHT_SYMTAB`.
+const SHT_SYMTAB: u32 = 2;
+
+/// A section of an ELF file, as [`elf_sections`] reads it: `(name, sh_type, sh_link, offset,
+/// size)`.
+type Section = (String, u32, u32, usize, usize);
+
+/// The sections of the ELF file `elf`; an error if its section headers or their names lie
+/// outside it.
+fn elf_sections(elf: &[u8]) -> Result<Vec<Section>, String> {
+    use sumi_elf::layout::bytes;
+    let short = || "is cut short".to_string();
+    let u16_at = |at: usize| bytes(elf, at).map(u16::from_le_bytes).ok_or_else(short);
+    let u32_at = |at: usize| bytes(elf, at).map(u32::from_le_bytes).ok_or_else(short);
+    let u64_at = |at: usize| {
+        bytes(elf, at)
+            .map(u64::from_le_bytes)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(short)
+    };
+    if elf.get(..6) != Some(b"\x7fELF\x02\x01") {
+        return Err("is no 64-bit little-endian ELF file".into());
+    }
+    let (shoff, shentsize) = (u64_at(40)?, usize::from(u16_at(58)?));
+    let (shnum, shstrndx) = (usize::from(u16_at(60)?), usize::from(u16_at(62)?));
+    if shentsize < 64 {
+        return Err(format!("has section headers of {shentsize} bytes"));
+    }
+    if shnum
+        .checked_mul(shentsize)
+        .and_then(|len| len.checked_add(shoff))
+        .is_none_or(|end| end > elf.len())
+    {
+        return Err(short());
+    }
+    let header = |i: usize| -> Result<(u32, u32, u32, usize, usize), String> {
+        let at = shoff.checked_add(i * shentsize).ok_or_else(short)?;
+        Ok((
+            u32_at(at)?,
+            u32_at(at + 4)?,
+            u32_at(at + 40)?,
+            u64_at(at + 24)?,
+            u64_at(at + 32)?,
+        ))
+    };
+    let (_, _, _, names_at, names_len) = header(shstrndx)?;
+    let names = elf
+        .get(names_at..)
+        .and_then(|rest| rest.get(..names_len))
+        .ok_or_else(short)?;
+    (0..shnum)
+        .map(|i| {
+            let (name, kind, link, offset, size) = header(i)?;
+            let name = names
+                .get(name as usize..)
+                .and_then(|rest| rest.split(|&b| b == 0).next())
+                .ok_or_else(short)?;
+            Ok((
+                String::from_utf8_lossy(name).into_owned(),
+                kind,
+                link,
+                offset,
+                size,
+            ))
+        })
+        .collect()
+}
+
+/// Checks that `elf` is a start file as [`static_start`] must make it: a relocatable object
+/// (`ET_REL`) that defines `_start` (a global symbol in a section), with one `.text` and no
+/// `.text.<name>` section (the sections are merged: [`STATIC_START_SCRIPT`]), and no debug
+/// section (`.debug_*`); the error says what is wrong.
+pub fn static_start_shape(elf: &[u8]) -> Result<(), String> {
+    let kind = sumi_elf::layout::bytes(elf, 16).map(u16::from_le_bytes);
+    if elf.get(..4) != Some(b"\x7fELF") || kind != Some(ET_REL) {
+        return Err("is not a relocatable object (ET_REL)".into());
+    }
+    let sections = elf_sections(elf)?;
+    let texts = sections.iter().filter(|s| s.0 == ".text").count();
+    if texts != 1 {
+        return Err(format!("has {texts} sections named .text, not one"));
+    }
+    if let Some(s) = sections.iter().find(|s| s.0.starts_with(".text.")) {
+        return Err(format!(
+            "has the section {}: the sections are not merged",
+            s.0
+        ));
+    }
+    if let Some(s) = sections.iter().find(|s| s.0.starts_with(".debug")) {
+        return Err(format!("has the debug section {}", s.0));
+    }
+    let short = || "has a symbol table cut short".to_string();
+    let defines_start = sections.iter().filter(|s| s.1 == SHT_SYMTAB).try_fold(
+        false,
+        |found, &(_, _, link, offset, size)| {
+            let (_, _, _, str_at, str_len) = sections.get(link as usize).ok_or_else(short)?;
+            let strings = elf
+                .get(*str_at..)
+                .and_then(|rest| rest.get(..*str_len))
+                .ok_or_else(short)?;
+            let table = elf
+                .get(offset..)
+                .and_then(|rest| rest.get(..size))
+                .ok_or_else(short)?;
+            Ok::<_, String>(
+                found
+                    || table.as_chunks::<24>().0.iter().any(|sym| {
+                        let name = u32::from_le_bytes(sym[0..4].try_into().expect("4 bytes"));
+                        let global = sym[4] >> 4 == 1;
+                        let shndx = u16::from_le_bytes(sym[6..8].try_into().expect("2 bytes"));
+                        global
+                            && shndx != 0
+                            && strings
+                                .get(name as usize..)
+                                .and_then(|rest| rest.split(|&b| b == 0).next())
+                                == Some(b"_start")
+                    }),
+            )
+        },
+    )?;
+    if !defines_start {
+        return Err("does not define _start".into());
+    }
+    Ok(())
+}
+
+/// Writes musl's empty archives ([`EMPTY_ARCHIVES`]) into `dir`, each made anew by
+/// `llvm-ar --format=gnu rcs` with no member (as musl's `Makefile` makes them with its `ar`);
+/// their paths, in that order. Each must be [`EMPTY_ARCHIVE`] and nothing else.
+pub fn empty_archives(ar: &Path, dir: &Path) -> Result<Vec<PathBuf>, String> {
+    mkdir(dir)?;
+    EMPTY_ARCHIVES
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            let _ = fs::remove_file(&path);
+            output(Command::new(ar).args(["--format=gnu", "rcs"]).arg(&path))?;
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if bytes != EMPTY_ARCHIVE {
+                return Err(format!(
+                    "{} is not an empty archive ({} bytes)",
+                    path.display(),
+                    bytes.len()
+                ));
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
 /// Runs `cmd`; its standard output if it succeeds (its standard error, a compiler's warnings,
 /// printed), else its standard error in the message.
 fn output(cmd: &mut Command) -> Result<String, String> {
@@ -190,24 +436,34 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds TCC for Sumi, `libtcc1.a` and TCC for the Mac, and stages the Mac build's root
-/// (`target/tcc/root/sys/`: `lib/{libc.so,crt1.o,crti.o,crtn.o}`, `lib/tcc/{libtcc1.a,include/}`,
+/// Builds TCC for Sumi, `libtcc1.a` and TCC for the Mac, the static set (phase 7.8 Task 11:
+/// [`static_start`], [`empty_archives`]), and stages the Mac build's root
+/// (`target/tcc/root/sys/`: `lib/{libc.so,crt1.o,crti.o,crtn.o}`, `lib/libc.a`,
+/// `lib/crt1-static.o`, the empty archives in `lib/`, `lib/tcc/{libtcc1.a,include/}`,
 /// `include/` with musl's headers and `sumi-posix`'s) from musl's `sysroot`. The three
 /// compiles run at once. TCC for Sumi is checked as a dynamic program.
 pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
     let out = root.join(OUT);
+    let toolchain = crate::std_toolchain::ensure(root)?;
+    let static_start = static_start(root, &toolchain)?;
     let built = Built {
         tcc: out.join("tcc"),
         libtcc1: out.join("libtcc1.a"),
         include: root.join(SOURCE).join("include"),
         host: out.join("host/tcc"),
         host_root: out.join("root"),
+        static_start,
+        empty: Vec::new(),
     };
     let host_cmd = host_compile_command(root, &built.host)?;
     let obj = out.join("obj");
     mkdir(&obj)?;
     mkdir(&out.join("host"))?;
     let tools = LlvmTools::find()?;
+    let built = Built {
+        empty: empty_archives(&tools.ar, &out.join("empty"))?,
+        ..built
+    };
     println!("xtask: building tcc into {}", out.display());
 
     let tcc_o = obj.join("tcc.o");
@@ -282,6 +538,11 @@ pub fn build(root: &Path, sysroot: &Sysroot) -> Result<Built, String> {
     for name in ["crt1.o", "crti.o", "crtn.o"] {
         copy(&sysroot.crt.join(name), &sys.join("lib").join(name))?;
     }
+    copy(&sysroot.libc, &sys.join("lib/libc.a"))?;
+    copy(&built.static_start, &sys.join("lib").join(STATIC_START))?;
+    for (name, path) in EMPTY_ARCHIVES.iter().zip(&built.empty) {
+        copy(path, &sys.join("lib").join(name))?;
+    }
     copy(&built.libtcc1, &sys.join("lib/tcc/libtcc1.a"))?;
     copy_tree(&built.include, &sys.join("lib/tcc/include"))?;
     copy_tree(&sysroot.include, &sys.join("include"))?;
@@ -323,7 +584,22 @@ pub fn imports_for_run(undefined: &[String]) -> Option<&'static str> {
 /// - `tcc_program_has_no_copy_relocation`: `env.c`, which reads `environ` and `stdout` of
 ///   `libc.so`, is `ET_DYN` and its dynamic table holds no `R_X86_64_COPY` (ruling 78-D12);
 /// - `tcc_compiles_forty_headers`: `forty.c` compiles with `-c` (risk 1);
-/// - `tcc_refuses_run`: the Mac's build with `-run` fails with [`RUN_REFUSED`].
+/// - `tcc_refuses_run`: the Mac's build with `-run` fails with [`RUN_REFUSED`];
+/// - `tcc_static_is_fixed` (phase 7.8 Task 11, patches 4 to 6): `hello.c` linked `-static`
+///   is `ET_EXEC` and passes [`crate::pie::check_layout_fixed`] (which also refuses an
+///   interpreter), and, linked with `-g` too (TCC writes a symbol table only then),
+///   `__ehdr_start` is an absolute symbol at the first `PT_LOAD`'s address and there is no
+///   PLT slot (nothing is bound at run time);
+/// - `tcc_static_start_defines_no_library_name`: [`STATIC_START`] defines no global name
+///   that `libtcc1.a` or `libc.a` defines (two strong definitions of one name stop TCC's
+///   link when an archive member is pulled in for another name; ruling 78-B6);
+/// - `tcc_static_links_an_archive`: `a.c` and `b.c` compiled with `-c`, archived with `tcc
+///   -ar rcs libab.a`, and `ab.c` linked `-static -L<folder> -lab`, a fixed-address file;
+/// - `tcc_links_libm`: `m.c` links `-static -lm` (a fixed-address file) and, dynamic, `-lm`
+///   (a dynamic program): the empty `libm.a` is found and nothing is missing;
+/// - `tcc_empty_relro_run_stays_empty`: a static `-nostdlib` link of an object with an empty
+///   RELRO section (an empty `.init_array`) gets no RELRO run over another segment (patch 2
+///   pads only a run that holds a byte; Task 9's review, m1).
 pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     let tools = LlvmTools::find()?;
     let tests = root.join(TESTS);
@@ -334,20 +610,28 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     }
     mkdir(&scratch)?;
 
-    // Compiles `source` of the tests with the Mac's build and `args` into `out` in the
-    // scratch folder; the file's bytes.
-    let tcc = |args: &[&str], source: &str, out: &str| {
+    // Compiles `input` (a test source, or a file of the scratch folder) with the Mac's build,
+    // `args` before it and `after` after it, into `out` in the scratch folder; the file's
+    // bytes.
+    let tcc_with = |args: &[&str], input: &Path, after: &[&str], out: &str| {
         let path = scratch.join(out);
         output(
             host(built)
                 .args(args)
                 .arg("-o")
                 .arg(&path)
-                .arg(tests.join(source)),
+                .arg(input)
+                .args(after),
         )?;
         fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
     };
-    let checks: [&dyn Fn() -> Result<(), String>; 6] = [
+    // `tcc_with` for a test source and no arguments after it.
+    let tcc =
+        |args: &[&str], source: &str, out: &str| tcc_with(args, &tests.join(source), &[], out);
+    let fixed = |elf: &[u8], what: &str| {
+        crate::pie::check_layout_fixed(elf).map_err(|e| format!("{what} {e}"))
+    };
+    let checks: [&dyn Fn() -> Result<(), String>; 11] = [
         &|| {
             let undefined = undefined_names(&tools.nm, &built.tcc)?;
             match imports_for_run(&undefined) {
@@ -414,6 +698,123 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
             }
             Ok(())
         },
+        &|| {
+            let hello = tcc(&["-static"], "hello.c", "hs")?;
+            let kind = sumi_elf::layout::headers(&hello)
+                .map_err(|e| format!("hello.c -static {e}"))?
+                .kind;
+            if kind != sumi_elf::layout::ET_EXEC {
+                return Err(format!(
+                    "hello.c -static is not a fixed-address file (e_type {kind}, not ET_EXEC)"
+                ));
+            }
+            fixed(&hello, "hello.c -static")?;
+            // TCC writes a symbol table only with `-g`; the layout is the same.
+            let with_symbols = tcc(&["-static", "-g"], "hello.c", "hsg")?;
+            let first = sumi_elf::layout::headers(&with_symbols)
+                .map_err(|e| format!("hello.c -static -g {e}"))?
+                .phdrs
+                .iter()
+                .find(|p| p.kind == sumi_elf::layout::PT_LOAD)
+                .map(|p| p.vaddr)
+                .ok_or("hello.c -static -g has no PT_LOAD")?;
+            let symbols = output(Command::new(&tools.nm).arg(scratch.join("hsg")))?;
+            let ehdr = symbols
+                .lines()
+                .find(|l| l.split_whitespace().nth(2) == Some("__ehdr_start"))
+                .ok_or("hello.c -static -g defines no __ehdr_start")?;
+            let want = format!("{first:016x} A __ehdr_start");
+            if ehdr.trim() != want {
+                return Err(format!(
+                    "hello.c -static -g has {:?}, not {want:?}: __ehdr_start is the first \
+                     PT_LOAD's address, absolute",
+                    ehdr.trim()
+                ));
+            }
+            // Nothing is bound at run time in a static program: a PLT slot is a reference TCC
+            // could not resolve (an undefined weak one, `_DYNAMIC` before the start file's
+            // script defined it), and the code that takes its address gets code.
+            if let Some(slot) = symbols.lines().find(|l| l.ends_with("@plt")) {
+                return Err(format!(
+                    "hello.c -static -g has a PLT slot ({:?}): a reference left to run time",
+                    slot.trim()
+                ));
+            }
+            Ok(())
+        },
+        &|| {
+            let defined = |path: &Path| -> Result<Vec<String>, String> {
+                // `--quiet`: no word for `libc.a`'s members that define nothing.
+                Ok(output(
+                    Command::new(&tools.nm)
+                        .args(["--defined-only", "-g", "--quiet"])
+                        .arg(path),
+                )?
+                .lines()
+                .filter_map(|l| {
+                    let mut words = l.split_whitespace();
+                    let (_, kind, name) = (words.next()?, words.next()?, words.next()?);
+                    // Weak definitions give way to a strong one: no clash.
+                    (!matches!(kind, "W" | "V")).then(|| name.to_owned())
+                })
+                .collect())
+            };
+            let start = defined(&built.static_start)?;
+            if !start.iter().any(|name| name == "_start") {
+                return Err(format!("{STATIC_START} defines no _start"));
+            }
+            let libc = built.host_root.join("sys/lib/libc.a");
+            for library in [&built.libtcc1, &libc] {
+                let theirs = defined(library)?;
+                if let Some(name) = start.iter().find(|name| theirs.contains(name)) {
+                    return Err(format!(
+                        "{STATIC_START} and {} both define {name}",
+                        library.display()
+                    ));
+                }
+            }
+            Ok(())
+        },
+        &|| {
+            tcc(&["-c"], "a.c", "a.o")?;
+            tcc(&["-c"], "b.c", "b.o")?;
+            let archive = scratch.join("libab.a");
+            let _ = fs::remove_file(&archive);
+            output(
+                host(built)
+                    .args(["-ar", "rcs"])
+                    .arg(&archive)
+                    .arg(scratch.join("a.o"))
+                    .arg(scratch.join("b.o")),
+            )?;
+            let folder = format!("-L{}", scratch.display());
+            let ab = tcc_with(&["-static", &folder], &tests.join("ab.c"), &["-lab"], "ab")?;
+            fixed(&ab, "ab.c -static -lab")
+        },
+        &|| {
+            let ms = tcc_with(&["-static"], &tests.join("m.c"), &["-lm"], "ms")?;
+            fixed(&ms, "m.c -static -lm")?;
+            let md = tcc_with(&[], &tests.join("m.c"), &["-lm"], "md")?;
+            crate::pie::check_layout_dynamic(&md).map_err(|e| format!("m.c -lm {e}"))
+        },
+        &|| {
+            // An object (clang's: TCC's assembler writes no section type) whose only RELRO
+            // section is empty, linked alone.
+            let source = scratch.join("empty-relro.s");
+            fs::write(&source, EMPTY_RELRO_SOURCE)
+                .map_err(|e| format!("{}: {e}", source.display()))?;
+            let object = scratch.join("empty-relro.o");
+            output(
+                Command::new(CLANG)
+                    .arg(format!("--target={C_TARGET}"))
+                    .arg("-c")
+                    .arg(&source)
+                    .arg("-o")
+                    .arg(&object),
+            )?;
+            let elf = tcc_with(&["-static", "-nostdlib"], &object, &[], "empty-relro")?;
+            relro_run_in_writable_segment(&elf).map_err(|e| format!("empty-relro.o {e}"))
+        },
     ];
     let failed: Vec<String> = CHECKS
         .iter()
@@ -426,11 +827,51 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     Ok(format!(
         "{} imports none of {}; hello.c and relro.c dynamic, t.c a library, none with DT_TEXTREL, \
          env.c ET_DYN with no copy \
-         relocation, forty headers compile, -run refused ({})",
+         relocation, forty headers compile, -run refused; hello.c, ab.c (an archive) and m.c \
+         (-lm) static at fixed addresses, __ehdr_start the first segment's, {STATIC_START} \
+         clashing with no library, an empty RELRO run left empty ({})",
         built.tcc.display(),
         NOT_IMPORTED.join(", "),
         CHECKS.join(", ")
     ))
+}
+
+/// What `tcc_empty_relro_run_stays_empty` assembles (with clang) and links alone: an entry
+/// point, and an `.init_array` with nothing in it (a RELRO section in TCC's layout: it
+/// starts no segment of its own, being empty).
+const EMPTY_RELRO_SOURCE: &str = "\t.section .init_array,\"aw\",@init_array\n\
+                                  \t.text\n\
+                                  \t.globl _start\n\
+                                  _start:\n\
+                                  \tjmp _start\n";
+
+/// An error if `elf` has a RELRO run (`PT_GNU_RELRO`) with bytes that does not lie inside a
+/// writable `PT_LOAD`: what would be made read-only there is part of another segment (code,
+/// or read-only data), which patch 2 once stretched over an empty run (Task 9's review, m1).
+/// An empty run marks nothing and passes.
+fn relro_run_in_writable_segment(elf: &[u8]) -> Result<(), String> {
+    use sumi_elf::layout::{PF_W, PT_GNU_RELRO, PT_LOAD};
+    let phdrs = sumi_elf::layout::headers(elf)?.phdrs;
+    for run in phdrs
+        .iter()
+        .filter(|p| p.kind == PT_GNU_RELRO && p.memsz > 0)
+    {
+        let end = run.vaddr.saturating_add(run.memsz);
+        let inside = phdrs.iter().any(|l| {
+            l.kind == PT_LOAD
+                && l.flags & PF_W != 0
+                && l.vaddr <= run.vaddr
+                && end <= l.vaddr.saturating_add(l.memsz)
+        });
+        if !inside {
+            return Err(format!(
+                "has a RELRO run at {:#x} with {:#x} bytes outside every writable segment: \
+                 another segment's pages would be made read-only",
+                run.vaddr, run.memsz
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `R_X86_64_COPY`.
@@ -564,6 +1005,8 @@ mod tests {
             include: "/r/third_party/tcc/include".into(),
             host: "/r/target/tcc/host/tcc".into(),
             host_root: "/r/target/tcc/root".into(),
+            static_start: "/r/target/tcc/crt1-static.o".into(),
+            empty: Vec::new(),
         };
         let cmd = host(&built);
         assert_eq!(cmd.get_program(), "/r/target/tcc/host/tcc");
@@ -688,6 +1131,8 @@ mod tests {
             (1..=listed.len() as u32).collect::<Vec<_>>(),
             "numbered from 1"
         );
+        // Patches 1 to 3 (Task 9) and 4 to 6 (Task 11: `-static`).
+        assert_eq!(listed.len(), 6, "six patches");
     }
 
     #[test]
@@ -700,6 +1145,213 @@ mod tests {
             marked_regions(c),
             [Ok(1), Err("#ifdef CONFIG_TCC_SUMI".to_string())]
         );
+    }
+
+    /// A relocatable object with the sections `names` (each empty, of type `PROGBITS`), a
+    /// symbol table and its strings, and the symbols `symbols` (`(name, global, defined)`:
+    /// defined ones in the first section), as `e_type` `kind`.
+    fn object(kind: u16, names: &[&str], symbols: &[(&str, bool, bool)]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut table = vec![0u8; 24];
+        for &(name, global, defined) in symbols {
+            let mut sym = [0u8; 24];
+            sym[..4].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+            sym[4] = if global { 0x10 } else { 0 };
+            sym[6..8].copy_from_slice(&u16::from(defined).to_le_bytes());
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+            table.extend_from_slice(&sym);
+        }
+        // The section names: the given ones, then the three tables'.
+        let mut all: Vec<&str> = names.to_vec();
+        all.extend([".symtab", ".strtab", ".shstrtab"]);
+        let mut shstr = vec![0u8];
+        let mut name_at = Vec::new();
+        for name in &all {
+            name_at.push(shstr.len() as u32);
+            shstr.extend_from_slice(name.as_bytes());
+            shstr.push(0);
+        }
+        let mut file = vec![0u8; 64];
+        let place = |file: &mut Vec<u8>, bytes: &[u8]| {
+            file.resize(file.len().next_multiple_of(8), 0);
+            let at = file.len() as u64;
+            file.extend_from_slice(bytes);
+            at
+        };
+        let table_at = place(&mut file, &table);
+        let strings_at = place(&mut file, &strings);
+        let shstr_at = place(&mut file, &shstr);
+        file.resize(file.len().next_multiple_of(8), 0);
+        let shoff = file.len() as u64;
+        // The null section, then each named one.
+        let count = all.len() + 1;
+        let symtab_index = names.len() + 1;
+        file.extend_from_slice(&[0u8; 64]);
+        for (i, name) in all.iter().enumerate() {
+            let mut sh = [0u8; 64];
+            sh[..4].copy_from_slice(&name_at[i].to_le_bytes());
+            let (kind, link, offset, size) = match *name {
+                ".symtab" => (2u32, symtab_index as u32 + 1, table_at, table.len() as u64),
+                ".strtab" => (3, 0, strings_at, strings.len() as u64),
+                ".shstrtab" => (3, 0, shstr_at, shstr.len() as u64),
+                _ => (1, 0, 0, 0),
+            };
+            sh[4..8].copy_from_slice(&kind.to_le_bytes());
+            sh[24..32].copy_from_slice(&offset.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            sh[40..44].copy_from_slice(&link.to_le_bytes());
+            file.extend_from_slice(&sh);
+        }
+        file[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        file[16..18].copy_from_slice(&kind.to_le_bytes());
+        file[18..20].copy_from_slice(&62u16.to_le_bytes());
+        file[40..48].copy_from_slice(&shoff.to_le_bytes());
+        file[58..60].copy_from_slice(&64u16.to_le_bytes());
+        file[60..62].copy_from_slice(&(count as u16).to_le_bytes());
+        file[62..64].copy_from_slice(&(count as u16 - 1).to_le_bytes());
+        file
+    }
+
+    /// Phase 7.8 Task 11: Sumi's static start file is one object, its sections merged.
+    #[test]
+    fn static_start_is_one_object() {
+        let start = [("_start", true, true), ("__sumi_syscall", true, true)];
+        let good = [".text", ".rodata", ".data.rel.ro", ".data", ".bss"];
+        assert_eq!(static_start_shape(&object(ET_REL, &good, &start)), Ok(()));
+        // A section of one function left unmerged.
+        let e = static_start_shape(&object(ET_REL, &[".text", ".text.f"], &start)).unwrap_err();
+        assert_eq!(e, "has the section .text.f: the sections are not merged");
+        // Two code sections of one name, or none.
+        let e = static_start_shape(&object(ET_REL, &[".text", ".text"], &start)).unwrap_err();
+        assert_eq!(e, "has 2 sections named .text, not one");
+        let e = static_start_shape(&object(ET_REL, &[".data"], &start)).unwrap_err();
+        assert_eq!(e, "has 0 sections named .text, not one");
+        // Debug information kept.
+        let e = static_start_shape(&object(ET_REL, &[".text", ".debug_info"], &start)).unwrap_err();
+        assert_eq!(e, "has the debug section .debug_info");
+        // No `_start`: missing, only referred to, or local.
+        for symbols in [
+            &[("__sumi_syscall", true, true)][..],
+            &[("_start", true, false)],
+            &[("_start", false, true)],
+        ] {
+            let e = static_start_shape(&object(ET_REL, &good, symbols)).unwrap_err();
+            assert_eq!(e, "does not define _start", "{symbols:?}");
+        }
+        // Not a relocatable object.
+        let e = static_start_shape(&object(3, &good, &start)).unwrap_err();
+        assert_eq!(e, "is not a relocatable object (ET_REL)");
+        let e = static_start_shape(b"\x7fELF").unwrap_err();
+        assert_eq!(e, "is not a relocatable object (ET_REL)");
+        // Cut short anywhere: an error, never a panic.
+        let file = object(ET_REL, &good, &start);
+        for len in 0..file.len() {
+            assert!(static_start_shape(&file[..len]).is_err(), "{len}");
+        }
+    }
+
+    /// Phase 7.8 Task 11: the start file's prelink, as the spec's starting point gives it.
+    #[test]
+    fn static_start_is_prelinked_so() {
+        let cmd = static_start_command(
+            Path::new("/t/rust-lld"),
+            Path::new("/r/third_party/musl/sumi/crt1-static.ld"),
+            Path::new("/r/target/user-c/libsumi_posix.a"),
+            Path::new("/r/target/tcc/crt1-static.o"),
+        );
+        assert_eq!(cmd.get_program(), "/t/rust-lld");
+        assert_eq!(
+            args(&cmd),
+            [
+                "-flavor",
+                "gnu",
+                "-r",
+                "--gc-sections",
+                "-e",
+                "_start",
+                "-u",
+                "__sumi_syscall",
+                "--strip-debug",
+                "--discard-all",
+                "-T",
+                "/r/third_party/musl/sumi/crt1-static.ld",
+                "-o",
+                "/r/target/tcc/crt1-static.o",
+                "/r/target/user-c/libsumi_posix.a",
+            ]
+        );
+        assert_eq!(STATIC_START_SCRIPT, "third_party/musl/sumi/crt1-static.ld");
+        assert!(crate::workspace_root().join(STATIC_START_SCRIPT).is_file());
+    }
+
+    /// Phase 7.8 Task 11: musl's eight empty archives, each its magic and nothing else, made
+    /// by the same `llvm-ar` as `libtcc1.a`.
+    #[test]
+    fn the_empty_archives_are_archives() {
+        assert_eq!(EMPTY_ARCHIVE, b"!<arch>\n");
+        let dir = crate::workspace_root().join("target/xtask-tests/tcc/empty");
+        let _ = fs::remove_dir_all(&dir);
+        let ar = LlvmTools::find().expect("llvm-ar").ar;
+        let made = empty_archives(&ar, &dir).expect("made");
+        assert_eq!(made.len(), 8);
+        for (path, name) in made.iter().zip(EMPTY_ARCHIVES) {
+            assert_eq!(path, &dir.join(name));
+            assert_eq!(fs::read(path).unwrap(), EMPTY_ARCHIVE, "{name}");
+        }
+        // Made anew: a file that was there is replaced, not added to.
+        fs::write(&made[0], b"not an archive").unwrap();
+        empty_archives(&ar, &dir).expect("made again");
+        assert_eq!(fs::read(&made[0]).unwrap(), EMPTY_ARCHIVE);
+    }
+
+    /// The headers `phdrs` (`(type, flags, vaddr, memsz)`) alone, as `sumi_elf::layout::headers`
+    /// reads them.
+    fn with_headers(phdrs: &[(u32, u32, u64, u64)]) -> Vec<u8> {
+        let mut file = vec![0u8; 64];
+        file[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        file[16..18].copy_from_slice(&2u16.to_le_bytes());
+        file[18..20].copy_from_slice(&62u16.to_le_bytes());
+        file[32..40].copy_from_slice(&64u64.to_le_bytes());
+        file[54..56].copy_from_slice(&56u16.to_le_bytes());
+        file[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        for &(kind, flags, vaddr, memsz) in phdrs {
+            let mut ph = [0u8; 56];
+            ph[..4].copy_from_slice(&kind.to_le_bytes());
+            ph[4..8].copy_from_slice(&flags.to_le_bytes());
+            ph[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+            file.extend_from_slice(&ph);
+        }
+        file
+    }
+
+    /// Task 9's review, m1: an empty RELRO run passes; one stretched over a read-only segment
+    /// (what patch 2 did before it padded only a run with bytes) fails.
+    #[test]
+    fn an_empty_relro_run_marks_nothing() {
+        use sumi_elf::layout::{PT_GNU_RELRO, PT_LOAD};
+        let (r, w, x) = (4, 2, 1);
+        let code = (PT_LOAD, r | x, 0x40_0000, 0x328);
+        let data = (PT_LOAD, r, 0x40_1328, 0x18);
+        // Upstream: an empty header where the run would have begun.
+        let empty = with_headers(&[code, data, (PT_GNU_RELRO, r | w, 0x40_1340, 0)]);
+        assert_eq!(relro_run_in_writable_segment(&empty), Ok(()));
+        // Padded to the page's end: it covers the read-only segment's tail.
+        let stretched = with_headers(&[
+            code,
+            (PT_LOAD, r, 0x40_1328, 0xcd8),
+            (PT_GNU_RELRO, r | w, 0x40_1340, 0xcc0),
+        ]);
+        let e = relro_run_in_writable_segment(&stretched).unwrap_err();
+        assert!(e.contains("outside every writable segment"), "{e}");
+        // A run in its writable segment, as every program has one.
+        let good = with_headers(&[
+            code,
+            (PT_LOAD, r | w, 0x40_2d18, 0x12e8),
+            (PT_GNU_RELRO, r | w, 0x40_2d18, 0x12e8),
+        ]);
+        assert_eq!(relro_run_in_writable_segment(&good), Ok(()));
     }
 
     #[test]
