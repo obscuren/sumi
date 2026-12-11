@@ -52,8 +52,16 @@
 //!   Unix's open-file description is. A process's exit is reported only after what it wrote
 //!   is in the file. When the last process given a read file's pump exits, the pump stops and
 //!   the file goes back by what it read and no process took (ruling T3-I2), so a builtin `read`
-//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`;
-//!   descriptors past 2 are not handed on at all.
+//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`.
+//! - **Descriptors from 3 up** (phase 7.6 spec §5.5.4, ruling 76-D31 as amended by 76-C8 I7):
+//!   every one the launch request holds is handed on as `fd:N` ([`Launch::more_fds`]), as 0 to
+//!   2 are: a file through its pump (the same one as for any other descriptor of that file,
+//!   so `exec 3>f` keeps one offset for every program given it), a pipe end as it is, one of
+//!   the shell's own streams as a duplicate, the terminal's input as the run's. A file is
+//!   pumped the way it was opened ([`writes`]): written to if it was opened for writing
+//!   (`3>f`, `3>>f`, and `3<>f`, which a one-way stream cannot give both ways), else read
+//!   from. Each costs a pump thread for the program's life. More than [`FDS_PASSED_MAX`] of
+//!   them refuse the start, with one line and 126, before anything is made for it.
 //! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
 //! - **Narrowing** (plan 7e Task 4; Fude spec §3): a launch whose environment carries
 //!   [`ONLY_VAR`] (what `only` or a rule gives it, handed on by
@@ -91,6 +99,37 @@ pub const QUIT_STATUS: u8 = 131;
 
 /// How much a pump reads at once (ruling L10).
 pub const PUMP_CHUNK: usize = 32 * 1024;
+
+/// The most descriptors from 3 up a program is given (phase 7.6 spec §5.5.4): past that its
+/// start is refused ([`too_many_fds`]). With [`FIXED_HANDLES`] they fit one spawn's
+/// `SPAWN_MAX_HANDLES` (64): 8 + 32 = 40.
+pub const FDS_PASSED_MAX: usize = 32;
+
+/// The handles a program may be started with besides its descriptors from 3 up (pre-flight
+/// A24): the pipeline's `job`, its view `ns`, its console connection `tty`, the `session`,
+/// `std`'s own `ctl`, and `fd:0`-`fd:2`.
+pub const FIXED_HANDLES: [&str; 8] = ["job", "ns", "tty", "session", "ctl", "fd:0", "fd:1", "fd:2"];
+
+/// The status of a start refused for its descriptors (bash's "cannot execute").
+const REFUSED_STATUS: u8 = 126;
+
+/// The line a start refused for its descriptors prints (phase 7.6 spec §5.5.4), with its
+/// newline: `fude: PROG: too many open files to pass (at most 32 besides 0 to 2)`.
+#[must_use]
+pub fn too_many_fds(program: &str) -> String {
+    format!(
+        "fude: {program}: too many open files to pass (at most {FDS_PASSED_MAX} besides 0 to 2)\n"
+    )
+}
+
+/// Whether `file` was opened for writing: an empty write is refused on a file opened for
+/// reading alone (Sumi's `std` says so before it asks the file's server; a Unix kernel checks
+/// the descriptor's mode first), so its pump copies the stream into it; else the file into
+/// the stream.
+#[must_use]
+pub fn writes(file: &std::fs::File) -> bool {
+    (&*file).write(&[]).is_ok()
+}
 /// A pump thread's stack.
 const PUMP_STACK: usize = 64 * 1024;
 
@@ -198,6 +237,9 @@ pub struct Launch<S: Spawner> {
     pub cwd: PathBuf,
     /// `fd:0`, `fd:1`, `fd:2`.
     pub fds: [Fd<S>; 3],
+    /// The descriptors from 3 up, by number, lowest first: each `fd:N` (phase 7.6 spec
+    /// §5.5.4), at most [`FDS_PASSED_MAX`].
+    pub more_fds: Vec<(u32, Fd<S>)>,
     /// Its own connection to its pipeline's console job, if it has one.
     pub tty: Option<S::Conn>,
     /// Which of `fds` are terminals (bit `i`: `fd:i`; [`terminal_mask`]), for its start-up
@@ -1009,6 +1051,55 @@ impl<S: Spawner> Launcher<S> {
         })
     }
 
+    /// What a process gets as descriptor `n` from 3 up (phase 7.6 spec §5.5.4), as [`Self::fd`]
+    /// gives 0 to 2: `None` for what is not handed on (nothing there, a stream of no kind it
+    /// knows, the terminal's input in the background). `fds` are the process's 0 to 2: the
+    /// terminal's input there is given again, not taken a second time.
+    fn more_fd(
+        &self,
+        state: &mut State<S>,
+        file: OpenFile,
+        foreground: bool,
+        fds: &[Fd<S>; 3],
+        pumps: &mut Vec<(Arc<PumpShared<S::Stream>>, bool)>,
+    ) -> io::Result<Option<Fd<S>>> {
+        Ok(Some(match file {
+            OpenFile::Stdin(_) => Fd::Shell(0),
+            OpenFile::Stdout(_) => Fd::Shell(1),
+            OpenFile::Stderr(_) => Fd::Shell(2),
+            file @ (OpenFile::PipeReader(_) | OpenFile::PipeWriter(_)) => Fd::Pipe(file),
+            OpenFile::Stream(stream)
+                if stream
+                    .as_any()
+                    .is_some_and(|a| a.downcast_ref::<ConsoleInput<S>>().is_some()) =>
+            {
+                if let Some(given) = fds.iter().find_map(|fd| match fd {
+                    Fd::Console(s) => Some(s),
+                    _ => None,
+                }) {
+                    Fd::Console(given.duplicate()?)
+                } else {
+                    match foreground.then(|| self.inner.run_console(state)).flatten() {
+                        Some(console) => Fd::Console(self.inner.launch_input(&console)?),
+                        None => return Ok(None),
+                    }
+                }
+            }
+            OpenFile::File(file) => {
+                let input = !writes(&file);
+                let pump = self.pump(state, &file, input)?;
+                let end = pump.end.duplicate()?;
+                if input {
+                    pump.users += 1;
+                }
+                pumps.push((Arc::clone(&pump.shared), input));
+                Fd::Stream(end)
+            }
+            // A stream of no kind it knows, or one brush adds later.
+            _ => return Ok(None),
+        }))
+    }
+
     /// The pump of `file` (one a file, whichever way it goes), started if it has none.
     fn pump<'s>(
         &self,
@@ -1061,6 +1152,25 @@ impl<S: Spawner> Launcher<S> {
             }
             None => None,
         };
+        // Its descriptors from 3 up, lowest first: more than it may be given refuse the start,
+        // before anything is made for it (phase 7.6 spec §5.5.4).
+        let mut more: Vec<brush_core::ShellFd> = request
+            .open_files
+            .iter_fds()
+            .map(|(fd, _)| fd)
+            .filter(|&fd| fd > OpenFiles::STDERR_FD)
+            .collect();
+        more.sort_unstable();
+        if more.len() > FDS_PASSED_MAX {
+            let line = too_many_fds(&request.argv0);
+            if let Some(mut err) = request.open_files.remove_fd(OpenFiles::STDERR_FD) {
+                let _ = err.write_all(line.as_bytes());
+                let _ = err.flush();
+            }
+            return Ok(ChildProcess::from_future(std::future::ready(Ok(
+                ExecutionResult::new(REFUSED_STATUS),
+            ))));
+        }
         // In the background: a stage of an `&` pipeline brush launched itself (brush patch 10),
         // or a launch from an `&` list's task.
         let foreground = !request.background && !crate::tasks::in_background();
@@ -1117,22 +1227,34 @@ impl<S: Spawner> Launcher<S> {
                 ))));
             }
             let mut fds = [Fd::Null, Fd::Null, Fd::Null];
-            for (fd, slot) in fds.iter_mut().enumerate() {
-                let fd = fd as brush_core::ShellFd;
-                let file = request.open_files.remove_fd(fd);
-                match self.fd(&mut state, fd, file, foreground, &mut pumps) {
-                    Ok(given) => *slot = given,
-                    Err(e) => {
-                        // It never starts: the files it was to read are let go, as for a
-                        // failed spawn, so their pumps stop (final review item 8).
-                        for (pump, reads) in &pumps {
-                            if *reads {
-                                inner.reader_exited(&mut state, pump);
-                            }
-                        }
-                        return Err(e);
+            let mut more_fds = Vec::with_capacity(more.len());
+            let given = (|| {
+                for (fd, slot) in fds.iter_mut().enumerate() {
+                    let fd = fd as brush_core::ShellFd;
+                    let file = request.open_files.remove_fd(fd);
+                    *slot = self.fd(&mut state, fd, file, foreground, &mut pumps)?;
+                }
+                for &fd in &more {
+                    let Some(file) = request.open_files.remove_fd(fd) else {
+                        continue;
+                    };
+                    if let Some(given) =
+                        self.more_fd(&mut state, file, foreground, &fds, &mut pumps)?
+                    {
+                        more_fds.push((u32::try_from(fd).unwrap_or(u32::MAX), given));
                     }
                 }
+                Ok::<(), io::Error>(())
+            })();
+            if let Err(e) = given {
+                // It never starts: the files it was to read are let go, as for a failed
+                // spawn, so their pumps stop (final review item 8).
+                for (pump, reads) in &pumps {
+                    if *reads {
+                        inner.reader_exited(&mut state, pump);
+                    }
+                }
+                return Err(e);
             }
             let Some(g) = state.groups.get_mut(&id) else {
                 return Err(io::Error::other("the pipeline is gone"));
@@ -1154,6 +1276,7 @@ impl<S: Spawner> Launcher<S> {
                 env: std::mem::take(&mut request.env),
                 cwd: std::mem::take(&mut request.working_dir),
                 fds,
+                more_fds,
                 tty,
                 terminal,
                 // Narrowed: no session (ruling 76-C8 m3).

@@ -3525,3 +3525,36 @@ fn readlink_is_einval_or_enoent() {
     assert_eq!(buf, [0xaa; 16]);
     assert!(stderr(&p).is_empty());
 }
+
+/// Phase 7.6 spec §5.5.4: descriptor 3 as the start finds it (`start::descriptors`, a stream's
+/// read end) reads what its stream holds, and one the starter passed as a write end is written.
+#[test]
+fn fd_three_from_the_start_reads_its_stream() {
+    let mut fake = Fake::new();
+    fake.streams.insert(13, b"three\n".to_vec());
+    fake.streams.insert(17, Vec::new());
+    let mut p = Posix::new(fake, b"/tmp", false);
+    let given = ["fd:0", "fd:1", "fd:2", "fd:3", "fd:7"];
+    let handles = [10, 11, 12, 13, 17];
+    for (n, fd) in sumi_posix::start::descriptors(
+        |name| {
+            given
+                .iter()
+                .position(|g| *g == name)
+                .map(|i| Handle(handles[i]))
+        },
+        |h| h == Handle(13),
+    ) {
+        p.fds().insert_at(n, fd).unwrap();
+    }
+    let mut buf = [0u8; 64];
+    assert_eq!(call(&mut p, nr::READ, &[3, buf.as_mut_ptr() as u64, 64]), 6);
+    assert_eq!(&buf[..6], b"three\n");
+    let text = b"sev";
+    assert_eq!(call(&mut p, nr::WRITE, &[7, ptr(&text[0]), 3]), 3);
+    assert_eq!(p.os().streams[&17], b"sev");
+    assert_eq!(
+        call(&mut p, nr::READ, &[7, buf.as_mut_ptr() as u64, 64]),
+        -i64::from(EBADF)
+    );
+}

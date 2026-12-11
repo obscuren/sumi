@@ -4,10 +4,12 @@
 
 use std::ffi::CStr;
 
+use sumi_abi::Handle;
+use sumi_posix::fd::{End, Fd, File};
 use sumi_posix::start::{
     AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
-    AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, Dynamic, Headers, Vector, read_only_runs,
-    stack_place,
+    AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, Dynamic, Headers, Vector, descriptors,
+    read_only_runs, stack_place,
 };
 
 /// An ELF header and two program headers (`PT_PHDR`, `PT_TLS`), 8-aligned.
@@ -507,4 +509,41 @@ fn read_only_runs_are_the_segments_without_write() {
     assert_eq!(read_only_runs(&huge, base), []);
     assert_eq!(read_only_runs(&[0u8; 200], base), []);
     assert_eq!(read_only_runs(&[], base), []);
+}
+
+/// Phase 7.6 spec §5.5.4: the start takes every `fd:N` and `fd:N:file` its starter gave, not
+/// only 0 to 2, so a C program sees `3>file` as fd 3. 0 is read and 1 and 2 written, as
+/// before; from 3 up a stream is read or written as its handle allows (`fd:3` here reads: Fude
+/// passes a read file's pump that way), and a file connection is read and written as its
+/// server allows. Each handle is taken once; nothing else is.
+#[test]
+fn takes_every_fd_n() {
+    let mut given: std::collections::BTreeMap<String, u64> = [
+        ("fd:0", 10),
+        ("fd:1:file", 11),
+        ("fd:2", 12),
+        ("fd:3", 13),
+        ("fd:4:file", 14),
+        ("fd:7", 17),
+        ("fd:1023", 33),
+        ("tty", 20),
+    ]
+    .into_iter()
+    .map(|(n, h)| (n.to_string(), h))
+    .collect();
+    let table = descriptors(|name| given.remove(name).map(Handle), |h| h == Handle(13));
+    assert_eq!(
+        table,
+        [
+            (0, Fd::Stream(Handle(10), End::Reader)),
+            (1, Fd::File(File::new(Handle(11), false, true, false))),
+            (2, Fd::Stream(Handle(12), End::Writer)),
+            (3, Fd::Stream(Handle(13), End::Reader)),
+            (4, Fd::File(File::new(Handle(14), true, true, false))),
+            (7, Fd::Stream(Handle(17), End::Writer)),
+            (1023, Fd::Stream(Handle(33), End::Writer)),
+        ]
+    );
+    // Every descriptor's handle taken, nothing else.
+    assert_eq!(given.into_keys().collect::<Vec<_>>(), ["tty"]);
 }

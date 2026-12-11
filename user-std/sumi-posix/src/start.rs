@@ -5,8 +5,9 @@
 //! data holds, `sumi_elf::reloc`, before any other code runs), then takes write away from the
 //! run the linker marked read-only after relocation (invariant M6, phase 7.7:
 //! `sumi_rt::protect_relro_or_exit`, exit 104 if the kernel refuses). It then reads the bootstrap and the
-//! start-up message (`sumi_rt::bootstrap`), opens descriptors 0–2 from `fd:0`–`fd:2` (streams; or
-//! `fd:N:file`, a file connection), keeps the job connection (`tty:job` if the starter gave one, as
+//! start-up message (`sumi_rt::bootstrap`), opens a descriptor for every `fd:N` it was given
+//! (streams; or `fd:N:file`, a file connection: [`descriptors`], phase 7.6 spec §5.5.4, so a C
+//! program sees `3>file` as fd 3), keeps the job connection (`tty:job` if the starter gave one, as
 //! `logind` does a login shell, else `tty`; for a C program's Rust library: [`crate::tty`]), marks
 //! the descriptors the start-up message says are the console's terminals when it has one (phase
 //! 7.5b spec §5.1, invariant P7: a mark without the connection is no terminal), and builds what
@@ -48,6 +49,10 @@
 
 use alloc::vec::Vec;
 
+use sumi_abi::Handle;
+
+use crate::fd::{End, Fd, File, MAX_FDS};
+
 pub const AT_NULL: usize = 0;
 pub const AT_PHDR: usize = 3;
 pub const AT_PHENT: usize = 4;
@@ -67,6 +72,76 @@ pub const AT_SECURE: usize = 23;
 pub const AT_RANDOM: usize = 25;
 /// The vDSO's address: never given (see the module docs).
 pub const AT_SYSINFO_EHDR: usize = 33;
+
+/// The descriptors a process starts with (phase 7.6 spec §5.5.4): one for each `fd:N` (a
+/// stream) or `fd:N:file` (a file connection) among its start-up handles, N below
+/// [`MAX_FDS`], lowest first, each handle taken with `take` (once: a name names one handle).
+/// Descriptor 0 is read, 1 and 2 written, as a starter passes them. From 3 up the name says
+/// nothing of the way: a stream is read if `reads` says its handle may read (Fude passes a
+/// read file's pump that way, `3<f`), else written; a file connection is read and written,
+/// its server's rights deciding.
+pub fn descriptors(
+    mut take: impl FnMut(&str) -> Option<Handle>,
+    mut reads: impl FnMut(Handle) -> bool,
+) -> Vec<(i32, Fd)> {
+    let mut table = Vec::new();
+    // `fd:N:file`'s bytes, written in place (no allocation a name).
+    let mut name = [0u8; 16];
+    for n in 0..MAX_FDS {
+        let len = fd_name(n, &mut name);
+        // The bytes written are ASCII.
+        let Ok(stream_name) = core::str::from_utf8(&name[..len]) else {
+            continue;
+        };
+        let standard = n < 3;
+        if let Some(h) = take(stream_name) {
+            let end = match n {
+                0 => End::Reader,
+                1 | 2 => End::Writer,
+                _ if reads(h) => End::Reader,
+                _ => End::Writer,
+            };
+            table.push((n as i32, Fd::Stream(h, end)));
+            continue;
+        }
+        name[len..len + 5].copy_from_slice(b":file");
+        let Ok(file_name) = core::str::from_utf8(&name[..len + 5]) else {
+            continue;
+        };
+        if let Some(conn) = take(file_name) {
+            let (readable, writable) = if standard {
+                (n == 0, n != 0)
+            } else {
+                (true, true)
+            };
+            table.push((
+                n as i32,
+                Fd::File(File::new(conn, readable, writable, false)),
+            ));
+        }
+    }
+    table
+}
+
+/// Writes `fd:N` for `n` into `out`: its length.
+fn fd_name(n: usize, out: &mut [u8; 16]) -> usize {
+    out[..3].copy_from_slice(b"fd:");
+    let mut digits = [0u8; 8];
+    let mut count = 0;
+    let mut rest = n;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    for i in 0..count {
+        out[3 + i] = digits[count - 1 - i];
+    }
+    3 + count
+}
 
 /// Where the program headers are, for the auxiliary vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,25 +390,23 @@ impl Vector {
 
 #[cfg(target_os = "sumi")]
 pub(crate) mod entry {
-    use alloc::format;
-
     use sumi_rt::Handle;
 
     use super::{Dynamic, Headers, Vector};
     use crate::calls::Posix;
-    use crate::fd::{End, Fd, File, Table};
+    use crate::fd::Table;
     use crate::sys::{self, Sumi};
 
-    /// Descriptor `n` (0–2) from the start-up handles: the stream `fd:N`, or the file
-    /// connection `fd:N:file`; stdin is read, stdout and stderr written.
-    fn standard(boot: &mut sumi_rt::Bootstrap, n: usize) -> Option<Fd> {
-        let reads = n == 0;
-        if let Some(h) = boot.take(&format!("fd:{n}")) {
-            let end = if reads { End::Reader } else { End::Writer };
-            return Some(Fd::Stream(h, end));
+    /// Whether the stream end `h` may be read: a duplicate with `READ` alone is made (and
+    /// closed) only if `h` has it, since a duplicate's rights are a subset of its handle's.
+    fn stream_reads(h: Handle) -> bool {
+        match sumi_rt::handle_duplicate(h, sumi_abi::rights::READ) {
+            Ok(probe) => {
+                let _ = sumi_rt::handle_close(probe);
+                true
+            }
+            Err(_) => false,
         }
-        boot.take(&format!("fd:{n}:file"))
-            .map(|conn| Fd::File(File::new(conn, reads, !reads, false)))
     }
 
     /// Tells `posix` which pages of a file the kernel loaded for this process were mapped
@@ -361,8 +434,8 @@ pub(crate) mod entry {
 
     /// What every C process does at its start, before any of musl runs, whichever start it
     /// has (a static program's `_start`, or `libc.so`'s `_dlstart` for a dynamic one): reads
-    /// the bootstrap and the start-up message, opens descriptors 0–2, keeps the job
-    /// connection and `ctl`, marks the terminals, makes the process's Linux state
+    /// the bootstrap and the start-up message, opens its descriptors (every `fd:N`), keeps the
+    /// job connection and `ctl`, marks the terminals, makes the process's Linux state
     /// ([`Posix`]), builds the start-up vector and installs the state for musl's system
     /// calls. The bootstrap message is read here, once: whoever runs this owns it.
     ///
@@ -384,11 +457,10 @@ pub(crate) mod entry {
         let tty = boot.take("tty:job").or_else(|| boot.take("tty"));
         let ctl = boot.take("ctl");
         let mut fds = Table::new();
-        for n in 0..3 {
-            if let Some(fd) = standard(&mut boot, n) {
-                // An empty table has room for three.
-                let _ = fds.insert_at(n as i32, fd);
-            }
+        // Every `fd:N` and `fd:N:file` (phase 7.6 spec §5.5.4), each below `MAX_FDS`: the
+        // table has room for each.
+        for (n, fd) in super::descriptors(|name| boot.take(name), stream_reads) {
+            let _ = fds.insert_at(n, fd);
         }
         let startup = boot.startup();
         if tty.is_some() {

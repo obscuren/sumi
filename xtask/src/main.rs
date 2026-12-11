@@ -4343,6 +4343,25 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   runs (`j3.out` is forbidden to the end), and the next line typed at the prompt does
 ///   (`j3b.out: after`). The run's end (`terminal restored`) is the answer the next line
 ///   waits for.
+///
+/// Task 5b's (spec §5.5.4, §5.5.5, §5.5.7, §5.5.8; its brief's j3 to j6, numbered on from 5a's):
+///
+/// - **j4**: `exec 3>j4.out; echo three | ccat3; exec 3>&-`: Fude hands the shell's fd 3 on as
+///   `fd:3`, through the file's pump, and `ccat3` (a C program) writes its stdin there
+///   (`j4.out: three`; before, nothing past 2 was handed on).
+/// - **j5**: pipelines of 20 stages (`echo` and 19 programs; a builtin stage starts no
+///   process): `cat`s carry their line to the end (`j5.out: twenty`), and the 19th program of
+///   the second, `ttytest streams`, still has the terminal: its stdout and stderr are the
+///   console's (`j5t.out: streams 011 …`). With 16 connections a job it was past the 15 a job
+///   gave its programs, got no `tty` (Fude printed `no terminal for …`) and answered
+///   `streams 000 0x0`.
+/// - **j6**: `always ls = ~/nope`, then `ls`: refused with one plain line (`j6e.out`, the
+///   rule as the shell expanded it) and status 126 (`j6.out`), not brush's `error: failed to
+///   execute command …`.
+/// - **j7** (pre-flight A10): a `fude -c` in a narrowed view prints its uid and euid, read
+///   from the kernel's stamp (`j7.out: 1002 1002`), and `env` sees no `UID` (`j7e.out: 0`):
+///   `UID` and `EUID` are shell variables, not exported (before, Fude set both in its
+///   environment, so every program inherited them).
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4390,6 +4409,43 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j3b.out: after",
+    },
+    qemu::Step::Type("exec 3>j4.out; echo three | ccat3; exec 3>&-\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j4.out: three",
+    },
+    qemu::Step::Type(
+        "p=cat; for i in {2..18}; do p=\"$p|cat\"; done; eval \"echo twenty|$p|cat >j5.out\"\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j5.out: twenty",
+    },
+    qemu::Step::Type("eval \"echo t|$p|ttytest streams j5t.out\"\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j5t.out: streams 011 ",
+    },
+    qemu::Step::Type("always ls = ~/nope; ls 2> j6e.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j6e.out: fude: ls: not run: the rule \"always ls = /home/shelltest/nope\" cannot be applied: /home/shelltest/nope does not exist",
+    },
+    qemu::Step::Type("echo $? > j6.out; always -r ls\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j6.out: 126",
+    },
+    qemu::Step::Type("only /tmp -- fude -c 'echo $UID $EUID' > j7.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j7.out: 1002 1002",
+    },
+    qemu::Step::Type("env | grep -c '^UID=' > j7e.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j7e.out: 0",
     },
 ];
 
@@ -8435,7 +8491,8 @@ mod tests {
     /// Phase 7.6 Task 5a: `fude-jobs`, the thirteenth fude boot, is a fude boot like the
     /// others, allowing nothing of the fail-on list. It starts with `cd /tmp` (pre-flight
     /// A19) and waits for `checker`'s lines of j1 and j2; the second `cat`'s line is typed
-    /// only after the first's Ctrl+D, and j2's line while the sleep runs.
+    /// only after the first's Ctrl+D, and j2's line while the sleep runs. Task 5b adds j4 to
+    /// j7, each line typed after the one before it was answered.
     #[test]
     fn fude_jobs_is_a_fude_boot() {
         let (name, lines) = FUDE_BOOTS[12];
@@ -8472,9 +8529,24 @@ mod tests {
                 "j2a.out: go",
                 "j2.out: typed",
                 "j3a.out: go",
-                "j3b.out: after"
+                "j3b.out: after",
+                "j4.out: three",
+                "j5.out: twenty",
+                "j5t.out: streams 011 ",
+                "j6e.out: fude: ls: not run: the rule \"always ls = /home/shelltest/nope\" cannot be applied: /home/shelltest/nope does not exist",
+                "j6.out: 126",
+                "j7.out: 1002 1002",
+                "j7e.out: 0"
             ]
         );
+        // Task 5b: j5's pipelines have 20 stages (`echo` and 19 programs, 18 `cat`s made by
+        // the loop and one more), j6's line fits `checker`'s 128 bytes, and j7's `fude -c`
+        // runs narrowed.
+        let j5 = typed.iter().position(|l| l.starts_with("p=cat; ")).unwrap();
+        assert!(typed[j5].contains("{2..18}") && typed[j5].contains("echo twenty|$p|cat "));
+        assert!(typed[j5 + 1].contains("echo t|$p|ttytest streams "));
+        assert!(expects.iter().all(|e| e.len() <= 128), "{expects:?}");
+        assert!(typed.iter().any(|l| l.starts_with("only /tmp -- fude -c ")));
         let steps = text(FUDE_JOBS);
         let at = |step: qemu::Step| {
             let want = format!("{step:?}");

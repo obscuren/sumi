@@ -23,7 +23,8 @@ pub mod signal;
 mod signal_names;
 pub(crate) use crate::sys::tokio_tasks as tasks;
 pub mod terminal;
-pub(crate) mod users;
+/// Public for its embedder seam, `set_own_ids` (Sumi patch 18); the rest is the crate's.
+pub mod users;
 
 /// Platform-specific errors.
 #[derive(Debug, thiserror::Error)]

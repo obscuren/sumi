@@ -76,6 +76,10 @@ pub use platform::resource;
 pub use platform::signal;
 pub(crate) use platform::tasks;
 pub use platform::terminal;
+#[cfg(not(target_os = "sumi"))]
 pub(crate) use platform::users;
+// Sumi's for its embedder seam, `set_own_ids` (Sumi patch 18), as `accounts` is (patch 16).
+#[cfg(target_os = "sumi")]
+pub use platform::users;
 
 pub use platform::PlatformError;

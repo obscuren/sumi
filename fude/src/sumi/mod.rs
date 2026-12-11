@@ -18,8 +18,10 @@
 //!   jobs are all taken), it says so and runs without job control, reading its lines from its
 //!   stdin as a script's shell does. Run with `-c` or a script, or with its stdin not the
 //!   terminal, it opens nothing and has no terminal of its own. The
-//!   user's uid comes from `/svc/accounts` (`ME`) as `UID` and `EUID`, which brush's `sumi`
-//!   branch reads (ruling L6). Other accounts (`~bob`) and the user's groups are asked of
+//!   user's uid is the kernel's stamp on a message the shell sends itself ([`own_uid`]: no
+//!   service asked, so no wait; phase 7.6 spec §5.5.7), handed to brush before the shell is
+//!   built (brush patch 18, `set_own_ids`), which makes `UID` and `EUID` shell variables that
+//!   are not exported, as bash does. Other accounts (`~bob`) and the user's groups are asked of
 //!   `/svc/accounts` too, through brush's accounts seam ([`install_accounts`]; brush patch
 //!   16), so accounts made while the system runs are seen. The session's job (`job`) is where
 //!   the pipelines' jobs are made, with half its caps (ruling L28). Every program it starts
@@ -57,7 +59,7 @@ use brush_core::openfiles::OpenFile;
 use sumi_abi::{
     JOB_RIGHTS, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES, RANDOM_GET_MAX, STATUS_EXITED, rights,
 };
-use sumi_proto::accounts::{GroupsOf, GroupsReply, LookupName, LookupUid, Me, UserReply};
+use sumi_proto::accounts::{GroupsOf, GroupsReply, LookupName, LookupUid, UserReply};
 use sumi_proto::ctl;
 use sumi_proto::header::Header;
 use sumi_proto::term::{
@@ -223,13 +225,10 @@ impl Session {
     pub fn start(lines: bool) -> io::Result<Session> {
         let own_job = take_tty_job();
         install_accounts();
-        if let Some(uid) = my_uid() {
-            // SAFETY: no other thread runs yet (the reactor and the interpreter start below):
-            // nothing reads the environment meanwhile.
-            unsafe {
-                std::env::set_var("UID", uid.to_string());
-                std::env::set_var("EUID", uid.to_string());
-            }
+        // Who the shell runs as, from the kernel (brush patch 18): `UID` and `EUID` are
+        // brush's shell variables, never the environment's, so no program inherits them.
+        if let Some(uid) = own_uid() {
+            brush_core::sys::users::set_own_ids(uid, uid);
         }
         // The session's job, where the pipelines' jobs are made (ruling L28).
         if let Some(job) = startup::take("job")
@@ -327,19 +326,19 @@ fn take_tty_job() -> Option<u32> {
     value?.parse().ok().filter(|&n| n != 0)
 }
 
-/// This user's uid, from `/svc/accounts` (`ME`, answered from the kernel's stamp on the
-/// request): `None` if the service cannot say.
-fn my_uid() -> Option<u32> {
-    let view = ns::root()?;
-    let opened = ns::open(view, "/svc/accounts", 0, deadline_after(ANSWER_NS));
-    let _ = handle_close(view);
-    let (conn, _) = opened.ok()?;
-    let uid = encoded(|b| Me.encode(b))
-        .and_then(|mut request| ask(conn, &mut request, &mut []))
-        .ok()
-        .and_then(|(reply, _)| UserReply::decode(&reply).ok().map(|r| r.user.uid));
-    let _ = handle_close(conn);
-    uid
+/// This process's uid, as the kernel stamps it on the messages it writes: read from a message
+/// it sends itself through a fresh channel, as `sumi-posix`'s `own_identity` does (phase 7.6
+/// spec §5.5.7). No service is asked, so a start never waits for one (before, `/svc/accounts`'
+/// `ME`, with a 10 s deadline). `None` only without room for a channel. An answer for `$UID`,
+/// never a gate: what the shell may do is its handles'.
+fn own_uid() -> Option<u32> {
+    let (a, b) = sumi_rt::channel_create().ok()?;
+    let mut info = MsgInfo::default();
+    let read =
+        channel_write(a, b"u", &[]).and_then(|()| channel_read(b, &mut [0; 1], &mut [], &mut info));
+    let _ = handle_close(a);
+    let _ = handle_close(b);
+    read.ok().map(|()| info.stamp.uid)
 }
 
 /// How long one question of the accounts seam may take: a user's own prompt or a `~name` waits
@@ -921,6 +920,19 @@ impl launcher::Spawner for SumiSpawner {
                 command.handle(name, stream);
             }
         }
+        // Its descriptors from 3 up (phase 7.6 spec §5.5.4), each by name: a stream as `fd:N`
+        // (a file's comes through its pump, ruling L10), or one of the shell's own streams as
+        // it has it.
+        for (n, given) in launch.more_fds {
+            if let Some((file, handle)) = more_handle(given)? {
+                let name = if file {
+                    format!("fd:{n}:file")
+                } else {
+                    format!("fd:{n}")
+                };
+                command.handle(&name, handle);
+            }
+        }
         if let Some(tty) = launch.tty {
             command.handle("tty", tty.0);
         }
@@ -1039,6 +1051,34 @@ fn stdio(given: launcher::Fd<SumiSpawner>) -> io::Result<(Stdio, Option<OwnedHan
         launcher::Fd::Console(stream) | launcher::Fd::Stream(stream) => {
             (Stdio::null(), Some(stream.h))
         }
+    })
+}
+
+/// What a process gets as a descriptor from 3 up (phase 7.6 spec §5.5.4): a handle to give it
+/// by name, and whether it is a file connection (`fd:N:file`; only one of the shell's own
+/// streams that is one, as `Stdio::from` gives it for 0 to 2: a file the shell opened comes
+/// through its pump). `None` for nothing.
+fn more_handle(given: launcher::Fd<SumiSpawner>) -> io::Result<Option<(bool, OwnedHandle)>> {
+    let duplicate = |h: u64, rights: u32| {
+        handle_duplicate(Handle(h), rights)
+            .map(owned)
+            .map_err(io_error)
+    };
+    Ok(match given {
+        launcher::Fd::Null => None,
+        launcher::Fd::Shell(n) => {
+            // `std` keeps its own `fd:0`-`fd:2`: `take` gives a duplicate.
+            let stream = startup::take(&format!("fd:{n}")).map(|h| (false, h));
+            stream.or_else(|| startup::take(&format!("fd:{n}:file")).map(|h| (true, h)))
+        }
+        launcher::Fd::Pipe(OpenFile::PipeReader(r)) => {
+            Some((false, duplicate(r.as_raw_handle(), READ_END)?))
+        }
+        launcher::Fd::Pipe(OpenFile::PipeWriter(w)) => {
+            Some((false, duplicate(w.as_raw_handle(), WRITE_END)?))
+        }
+        launcher::Fd::Pipe(_) => None,
+        launcher::Fd::Console(stream) | launcher::Fd::Stream(stream) => Some((false, stream.h)),
     })
 }
 

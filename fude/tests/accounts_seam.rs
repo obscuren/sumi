@@ -9,7 +9,9 @@ fn the_accounts_seam_is_installed_at_start() {
     let start = source
         .find("pub fn start(lines: bool)")
         .expect("Session::start");
-    let end = start + source[start..].find("my_uid()").expect("its uid look-up");
+    // Phase 7.6 Task 5b: the uid is the kernel's stamp (`own_uid`), no longer asked of a
+    // service, and handed to brush (patch 18); the seam still comes first.
+    let end = start + source[start..].find("own_uid()").expect("its uid look-up");
     assert!(
         source[start..end]
             .lines()
