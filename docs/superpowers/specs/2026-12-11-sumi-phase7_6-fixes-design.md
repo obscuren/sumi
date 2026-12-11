@@ -602,14 +602,16 @@ pages a process has in use.
 2. **`process_info(job, pid, out)`**, syscall 78 (`SYS_VMO_FREEZE` is 77, the last, read).
    [ruling D, 76-D21] For a live process `pid` in the subtree of `job` (with `READ`), it writes
    a `ProcessInfo`: pid, uid, gid, app, state (running, suspended, ended), number of live
-   threads, CPU time in nanoseconds, resident pages, the name and the command line. `NotFound`
-   for a pid not in the subtree, so a handle tells nothing about processes outside it (J5).
+   threads, CPU time in nanoseconds, resident pages, the name and the command line. `Invalid`
+   for a pid not in the subtree or already reaped, the same answer `job_open_process` gives, so
+   a handle tells nothing about processes outside it (J5). (Ruling 76-T4a-err, at build:
+   `sumi_abi::Error` has no `NotFound`; adding one is the overlay's change, not 4a's.)
 3. **CPU time.** [ruling D, 76-D22] Each `Thread` gets a run-time counter. `switch_to`
    (`kernel/src/sched/mod.rs`) adds the time since the outgoing thread was switched in, from
-   the clock the scheduler already reads. A process sums its live threads' counters and keeps
-   the sum of its ended threads, added when each is reaped. `process_info` reads the sum under
-   the process's thread list lock, a hold that grows with the process's live threads: it goes
-   into the L7 list of bounded holds not counted in steps, with the rest of the walks there.
+   the clock it reads at the switch, and adds the same time to one counter on the process
+   (`Process::cpu_ns`), so ended threads' time stays and the total never falls. `process_info`
+   reads that one counter without a walk. (Ruling 76-T4a-cpu, at build: a sum over live
+   threads under the thread list lock would have been a hold growing with the thread count.)
 4. **Resident pages.** [ruling D, 76-D23] `AddressSpace` keeps a count of user pages mapped
    present, changed wherever a page-table entry is set present or cleared (mapping an object,
    filling a page on touch, giving back, unmapping, the address space's end). A walk of the
@@ -972,7 +974,7 @@ stays open.
     test rule.
   - A C program's `localtime` agrees with `date`.
 - **`ps`.**
-  - ktests: `READ`-only handles list but cannot kill or open; `process_info` answers `NotFound`
+  - ktests: `READ`-only handles list but cannot kill or open; `process_info` answers `Invalid`
     outside the subtree; CPU time grows with a spinning thread and keeps ended threads' share;
     the resident counter equals a walk; the command line is checked and charged.
   - `fude-tools`: `ps` shows `fude` and `ps` itself with their command lines. `only /tmp -- ps`
