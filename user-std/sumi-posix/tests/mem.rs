@@ -99,6 +99,10 @@ impl Space for FakeSpace {
         unreachable!("the bookkeeping writes no objects")
     }
 
+    fn read_object(&mut self, _object: Handle, _offset: u64, _buf: &mut [u8]) -> Result<(), i32> {
+        unreachable!("the bookkeeping reads no objects")
+    }
+
     fn map_object(
         &mut self,
         _object: Handle,

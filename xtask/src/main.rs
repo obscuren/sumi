@@ -2069,8 +2069,9 @@ fn monitored_login_boot(
 /// Phase 7.7 Task 6 adds `fude-libs` ([`FUDE_LIBS`]): programs linked against `libc.so`.
 ///
 /// Phase 7.8 Task 5 adds `fude-code` ([`FUDE_CODE`]): programs a session copied into `/tmp`
-/// and its home run from snapshots, with their execute bit and not without (ruling 78-B8: the
-/// new boots of 7.8 extend this table, so the fude boots' common checks run over them).
+/// and its home run from snapshots, with their execute bit and not without, and (Task 6)
+/// libraries load from them the same way (ruling 78-B8: the new boots of 7.8 extend this
+/// table, so the fude boots' common checks run over them).
 const FUDE_BOOTS: [(&str, &[qemu::Step]); 7] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
@@ -3541,7 +3542,19 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 ///   as root only programs below `/bin`, `/sys` and `/boot`, and answers `BAD_MESSAGE`;
 ///   `sudo` says so and ends with 3.
 ///
-/// The kill line is forbidden throughout (the fail-on list's; this boot allows none).
+/// Phase 7.8 Task 6 (ruling 78-D17; invariants P9, P11): libraries too. A copy of the
+/// image's second build of `libgreet.so` in `/tmp`, which `cgreet` (linked against the
+/// first) loads through `sumi-posix`'s `mmap`: its code from a snapshot of the file, which
+/// `ramfsd` makes only with the execute bit, and its data copied out of that snapshot.
+///
+/// - **Without the bit** (`y1`): `LD_LIBRARY_PATH=/tmp` finds the copy first and cannot map
+///   it to run; musl says so and ends the start with 127, looking no further (as 7.7's
+///   `g8` step in `fude-libs`, where the copy has no bit either).
+/// - **With it** (`y2`): the copy is loaded in place of the image's library, and the
+///   program greets as `second`.
+/// - **`dlopen` by its path** (`y3`, `y4`; `cgreet dlopen-path`), beside the image's
+///   library the program was linked with: with the bit it loads and says `second`; after
+///   `chmod -x` it fails.
 const FUDE_CODE: &[qemu::Step] = &[
     // `checker` reports the two files in one pass, in its own order: the line on standard
     // error is met whenever it comes after the command is typed.
@@ -3597,7 +3610,40 @@ const FUDE_CODE: &[qemu::Step] = &[
         tag: "checker",
         text: "x6.out: 3",
     },
+    qemu::Step::Type(
+        "cp /sys/lib/second/libgreet.so .; chmod -x libgreet.so; LD_LIBRARY_PATH=/tmp cgreet 2> y1e.out; echo $? > y1.out\n",
+    ),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: LIBRARY_NOT_EXECUTABLE,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "y1.out: 127",
+    },
+    qemu::Step::Type("chmod +x libgreet.so; LD_LIBRARY_PATH=/tmp cgreet > y2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "y2.out: cgreet: second 5 uid 1002",
+    },
+    qemu::Step::Type("cgreet dlopen-path /tmp/libgreet.so > y3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "y3.out: cgreet: dlopen-path second",
+    },
+    qemu::Step::Type("chmod -x libgreet.so; cgreet dlopen-path /tmp/libgreet.so > y4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "y4.out: cgreet: dlopen-path failed",
+    },
 ];
+
+/// What musl's linker says of a library in `/tmp` without its execute bit ([`FUDE_CODE`],
+/// `y1e.out`): `EACCES`, `sumi-posix`'s answer to `mmap` with `PROT_EXEC` on a file whose
+/// server refused a snapshot. (A line for each symbol it then misses follows, and the start
+/// ends with 127.)
+const LIBRARY_NOT_EXECUTABLE: &str =
+    "y1e.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)";
 
 /// Fude's line for a file of `/tmp` without its execute bit ([`FUDE_CODE`], `x1e.out`): brush's
 /// words for a start that failed, then `std`'s `Command`'s (`<program>: permission denied`:
@@ -5996,7 +6042,12 @@ mod tests {
                 assert_eq!(*tag, "checker");
             }
         }
-        for line in [CODE_NOT_EXECUTABLE, CODE_TOO_SHORT, CODE_NOT_FOR_ROOT] {
+        for line in [
+            CODE_NOT_EXECUTABLE,
+            CODE_TOO_SHORT,
+            CODE_NOT_FOR_ROOT,
+            LIBRARY_NOT_EXECUTABLE,
+        ] {
             assert!(
                 line.len() <= 128,
                 "{line}: checker cuts a line at 128 bytes"

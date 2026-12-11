@@ -19,7 +19,8 @@
 //! process's messages; the real and the effective id are one, Sumi has no set-uid files),
 //! `arch_prctl` (`ARCH_SET_FS` only), `set_tid_address`, `clock_gettime` (the monotonic
 //! clocks; the real-time ones from `/dev/rtc0`, read once), `exit_group`, `openat`
-//! (`AT_FDCWD`, or an absolute path) and `getrandom`. `madvise` and `mremap` are `ENOSYS`
+//! (`AT_FDCWD`, or an absolute path) and `getrandom`; since phase 7.8 `chmod`, `umask` and
+//! `readlink` (below; `fchmod` stays unanswered). `madvise` and `mremap` are `ENOSYS`
 //! quietly (musl copes). Anything else is `ENOSYS`, written once per number to stderr as
 //! `sumi-posix: no syscall N` (so `clone` and `fork` are refused, never answered 0).
 //!
@@ -29,17 +30,28 @@
 //! - **Anonymous memory**, no fixed place: a fresh object, read-write whatever `prot` says
 //!   (musl's allocator maps `PROT_NONE` and asks for more with `mprotect`); the address hint
 //!   is not read.
+//! - **One object per descriptor** (phase 7.8 Task 6, ruling 78-D17). At the first mapping
+//!   of a descriptor to read or to run, its file's server is asked for the **file's own
+//!   object** (`GetSlice`: the files of the system image), and if it has none (`ENOTSUP`)
+//!   for a **snapshot** (`GetSnapshot`, with a quota of the file's size from the process's
+//!   own job: `ramfsd`, for a file of `/tmp` or a home whose execute bit the process has).
+//!   Either is frozen: nobody writes it again. The answer, whichever it is, is kept with the
+//!   descriptor and closed with it, and every later mapping of the descriptor comes from
+//!   that one object, so a library is loaded from one moment of its file.
 //! - **A file, to read or to run** (`PROT_READ`, with or without `PROT_EXEC`; `PROT_NONE`
-//!   is read as `PROT_READ`), `MAP_PRIVATE` or `MAP_SHARED`: pages of the **file's own
-//!   object**, if its server hands one out (`GetSlice`: the files of the system image). The
-//!   object is asked for once and kept with the descriptor. Nothing is copied, and every
-//!   process that maps the file has the same frames; the pages can never be written. A file
-//!   whose server hands out no object (`/boot`, `/tmp`, `/home`) is **copied** into a fresh
-//!   object mapped read-only, and asking to run it is `EACCES`: executable pages come from
-//!   the image alone (owner's ruling R1). A `MAP_SHARED` copy does not follow the file.
-//! - **A file, to write** (`PROT_READ | PROT_WRITE`, `MAP_PRIVATE`): a fresh object with
-//!   the file's bytes read in, read-write. The file is never written through a mapping:
-//!   `MAP_SHARED` with `PROT_WRITE` is `EACCES`.
+//!   is read as `PROT_READ`), `MAP_PRIVATE` or `MAP_SHARED`: pages of the descriptor's
+//!   object, mapped in place. Nothing is copied, and every process that maps the object has
+//!   the same frames; the pages can never be written. A file that has neither (`/boot`,
+//!   whose server makes neither; a file without its execute bit, `EACCES` from `ramfsd`) is
+//!   **copied** into a fresh object mapped read-only, and asking to run it is `EACCES`:
+//!   executable pages come only from frozen objects, the image's and snapshots (owner's
+//!   ruling R1, and the execute bit since 7.8). A `MAP_SHARED` copy does not follow the
+//!   file.
+//! - **A file, to write** (`PROT_READ | PROT_WRITE`, `MAP_PRIVATE`): a fresh object,
+//!   read-write, with the bytes **copied out of the descriptor's object** if it has one
+//!   (never read from the file again), else read from the file. A mapping to write asks for
+//!   no object itself. The file is never written through a mapping: `MAP_SHARED` with
+//!   `PROT_WRITE` is `EACCES`.
 //! - **Without `MAP_FIXED`** a file mapping takes the whole length asked as addresses (a
 //!   *reservation*) and maps the pages the file has from `off` on; the rest holds nothing.
 //!   musl's linker asks for a library's whole span so and then maps each segment into it.
@@ -113,7 +125,20 @@
 //!
 //! **Paths** not starting with `/` are joined to the working directory the process started
 //! with (`sumi_proto::path::join_normalised`: lexical, `..` never past the root). Sumi has no
-//! links, no owners checked here (the server decides) and no `umask`.
+//! links and no owners checked here (the server decides).
+//!
+//! **Modes** (phase 7.8 Task 6, ruling 78-D14). The process has a `umask`, `0o022` at start;
+//! `umask(mask)` sets the mask's `0o777` bits and answers the old one. A file `open` creates
+//! (`O_CREAT`) gets `mode & 0o777 & !umask`: it is created exclusively first, and when that
+//! made it the mode is set with the server's `SetMode` on the directory that holds it; if the
+//! file was there (and `O_EXCL` was not asked) it is opened as before and its mode is not
+//! touched. So a new file is the server's `0o644` for the moment between the two. A server
+//! that keeps no modes keeps its own; any other refusal of the mode removes the new file and
+//! fails the `open`. `mkdir` passes its mode to the server as it is (no `umask`). `chmod`
+//! sends `SetMode` with the mode's `0o7777` bits (only the owner may: the server decides).
+//! `fchmod` is not answered. `readlink` is `EINVAL` for a path that exists (there are no
+//! links) and the open's error (`ENOENT`) for one that does not, so musl's `realpath`
+//! works; nothing is written to its buffer.
 //!
 //! **A marked start** (phase 7.7 Task 8, invariant A8; [`Posix::mark`]). A program whose
 //! starter set `FLAG_SECURE` in its start-up message runs with more authority than whoever
@@ -124,8 +149,9 @@
 //! - Every path that, once resolved, is `/sys`, `/bin` or below either goes to `sys`
 //!   ([`Road::Sys`]) as a path below the image's root (`/sys/lib/x` is `lib/x`, `/bin/x` is
 //!   `bin/x`: [`image_path`]), never to the view: for `open`, `openat`, `stat`, `access`,
-//!   `unlink`, `mkdir` and `rename` alike (the last three end at the image's server, which
-//!   is read-only; a rename between the image and the view is `EXDEV`). The path is decided
+//!   `readlink`, `unlink`, `mkdir`, `rename` and `chmod` alike (the last four end at the
+//!   image's server, which is read-only; a rename between the image and the view is
+//!   `EXDEV`). The path is decided
 //!   after it is resolved, so a relative path from a working directory inside the image
 //!   and one that climbs into it with `..` go to `sys`, and one that climbs out does not.
 //!   A path given to `sys` cannot climb: it holds no `..` once resolved, and a connection
@@ -134,9 +160,10 @@
 //!   of its starter's loads nothing (fail closed), and asks its view nothing about them.
 //! - `mmap` with `PROT_EXEC` works only on a descriptor opened through `sys`; on any other
 //!   (a file of the view, whatever its path and whatever its server hands out; a
-//!   descriptor the starter handed in) it is `EACCES` before the file's server is asked.
-//!   So a name in the view that leads to the image's files, or a server in the view that
-//!   hands out pages of the image, gives a marked program no code.
+//!   descriptor the starter handed in) it is `EACCES` before the file's server is asked
+//!   for anything (an object or a snapshot). So a name in the view that leads to the
+//!   image's files, a server in the view that hands out pages of the image, or a file of
+//!   `/tmp` with its execute bit gives a marked program no code.
 //! - Every other path goes through the process's own view, as for any program (owner's
 //!   ruling R4: a root program's other files still come through the asker's view in phase
 //!   7.7).
@@ -207,6 +234,9 @@ pub mod nr {
     pub const RENAME: i64 = 82;
     pub const MKDIR: i64 = 83;
     pub const UNLINK: i64 = 87;
+    pub const READLINK: i64 = 89;
+    pub const CHMOD: i64 = 90;
+    pub const UMASK: i64 = 95;
     pub const GETUID: i64 = 102;
     pub const GETGID: i64 = 104;
     pub const GETEUID: i64 = 107;
@@ -251,6 +281,9 @@ pub mod nr {
         ("rename", RENAME),
         ("mkdir", MKDIR),
         ("unlink", UNLINK),
+        ("readlink", READLINK),
+        ("chmod", CHMOD),
+        ("umask", UMASK),
         ("getuid", GETUID),
         ("getgid", GETGID),
         ("geteuid", GETEUID),
@@ -318,8 +351,13 @@ const POLLNVAL: u16 = 0x20;
 const POLLFD_SIZE: u64 = 8;
 /// The path `open` answers itself.
 const DEV_NULL: &str = "/dev/null";
-/// The most bytes of a file one request reads into a copy of it (`mmap`).
+/// The most bytes of a file one request reads into a copy of it, or one read of a file's
+/// object copies (`mmap`).
 const COPY_CHUNK: u64 = 32 * 1024;
+/// The process's `umask` at start (phase 7.8 Task 6, ruling 78-D14): as on Unix.
+const UMASK_AT_START: u32 = 0o022;
+/// The permission bits of a mode (`open` and `umask` keep no others).
+const PERMISSIONS: u32 = 0o777;
 /// What [`Fd::Interrupt`] reads for each Ctrl+C: the byte the key makes.
 const CTRL_C: u8 = 0x03;
 
@@ -347,12 +385,23 @@ pub trait Os: Space {
     /// file, which has no object. `ENOTSUP` from a server that shares nothing (`/boot`,
     /// `/tmp`, `/home`).
     fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno>;
+    /// A snapshot of the file and the file's size in bytes (`GetSnapshot`, phase 7.8): a
+    /// frozen copy of the file as it is now, paid for by a quota of the file's size made
+    /// from the process's own job, which may be mapped to read and to run and never to
+    /// write; the handle is the caller's to close. `None` for an empty file. `EACCES` when
+    /// the server refuses (`ramfsd`: the process lacks the file's execute bit), `ENOTSUP`
+    /// from a server that makes none (`/boot`, the image's), `ENOMEM` when the job has no
+    /// room for it.
+    fn file_snapshot(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno>;
     /// Closes a handle.
     fn close(&mut self, h: Handle);
     /// Makes `name` in the directory `dir` (on `road`, as for [`Os::open`]).
     fn mkdir(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), Errno>;
     /// Removes `name` from the directory `dir` (on `road`).
     fn unlink(&mut self, road: Road, dir: &str, name: &str) -> Result<(), Errno>;
+    /// Sets the mode of `name` in the directory `dir` (on `road`) to `mode` (bits of
+    /// `MODE_BITS`): the server's `SetMode`, which only the node's owner may send.
+    fn set_mode(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), Errno>;
     /// Renames `from` to `to`, both below the directory `dir` (on `road`).
     fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), Errno>;
     /// The monotonic clock, in nanoseconds since boot.
@@ -414,6 +463,8 @@ pub struct Posix<O: Os> {
     termios: Option<Termios>,
     /// Whether `sumi_interrupt_fd` has given its descriptor.
     interrupts: bool,
+    /// The permission bits a file `open` creates never gets (`umask`).
+    umask: u32,
 }
 
 /// A slice of the program's memory.
@@ -496,6 +547,15 @@ unsafe fn iovecs<'a>(iov: u64, count: u64) -> Result<Vec<&'a mut [u8]>, Errno> {
         out.push(unsafe { user(base, len)? });
     }
     Ok(out)
+}
+
+/// Where a copy's bytes come from ([`Posix::copy_of`]).
+#[derive(Clone, Copy)]
+enum Source {
+    /// The file on this connection, read with `Read` requests.
+    File(Handle),
+    /// The descriptor's object (the image's, or a snapshot), read with `vmo_read`.
+    Object(Handle),
 }
 
 /// Which of a process's two roots a path is sent to (phase 7.7 Task 8, invariant A8).
@@ -618,6 +678,7 @@ impl<O: Os> Posix<O> {
             wall_at_boot: None,
             termios: None,
             interrupts: false,
+            umask: UMASK_AT_START,
         }
     }
 
@@ -735,7 +796,8 @@ impl<O: Os> Posix<O> {
             }
             nr::READV => self.readv(fd, unsafe { iovecs(a[1], a[2])? }),
             nr::WRITEV => self.writev(fd, unsafe { iovecs(a[1], a[2])? }),
-            nr::OPEN => self.open(unsafe { c_str(a[0])? }, a[1]),
+            // The mode is a C `mode_t` (`unsigned int`).
+            nr::OPEN => self.open(unsafe { c_str(a[0])? }, a[1], a[2] as u32),
             nr::OPENAT => {
                 let path = unsafe { c_str(a[1])? };
                 if fd != AT_FDCWD && !path.starts_with('/') {
@@ -746,7 +808,7 @@ impl<O: Os> Posix<O> {
                         EBADF
                     });
                 }
-                self.open(path, a[2])
+                self.open(path, a[2], a[3] as u32)
             }
             nr::CLOSE => {
                 let os = &mut self.os;
@@ -896,6 +958,33 @@ impl<O: Os> Posix<O> {
                 self.os
                     .mkdir(road, dir, name, a[1] as u16 & MODE_BITS)
                     .map(|()| 0)
+            }
+            nr::CHMOD => {
+                let path = self.resolve(unsafe { c_str(a[0])? })?;
+                let (road, to) = self.road(&path)?;
+                // Sumi has no root to set a mode on through a directory: as Linux answers a
+                // node that is not the caller's.
+                let (dir, name) = split(to).ok_or(EPERM)?;
+                // A C `mode_t`: the bits a mode has.
+                let mode = (a[1] as u32 & u32::from(MODE_BITS)) as u16;
+                self.os.set_mode(road, dir, name, mode).map(|()| 0)
+            }
+            nr::UMASK => {
+                let old = self.umask;
+                self.umask = a[0] as u32 & PERMISSIONS;
+                Ok(i64::from(old))
+            }
+            // Sumi has no links: a path that is there is not one (`EINVAL`), else `ENOENT`
+            // (or whatever else the server answers). The buffer is never written.
+            nr::READLINK => {
+                let path = self.resolve(unsafe { c_str(a[0])? })?;
+                if path == DEV_NULL {
+                    return Err(EINVAL);
+                }
+                let (road, to) = self.road(&path)?;
+                let (conn, _) = self.os.open(road, to, 0)?;
+                self.os.close(conn);
+                Err(EINVAL)
             }
             nr::UNLINK => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
@@ -1178,9 +1267,14 @@ impl<O: Os> Posix<O> {
         Ok(total as i64)
     }
 
-    /// `open` of the program's `path` with Linux's `flags` (the mode is the server's: no
-    /// `umask`, files `0o644`).
-    fn open(&mut self, path: &str, flags: u64) -> Result<i64, Errno> {
+    /// `open` of the program's `path` with Linux's `flags` and, for a file it creates, `mode`
+    /// (phase 7.8 Task 6, ruling 78-D14): with `O_CREAT` the file is first created
+    /// exclusively, and if that made it, its mode is set to `mode`'s permission bits less the
+    /// `umask` ([`Os::set_mode`]); if it was there already (and `O_EXCL` was not asked) it is
+    /// opened as before, its mode untouched. A server that keeps no modes (`ENOTSUP`) keeps
+    /// its own; any other refusal of the mode removes the new file again and fails the open,
+    /// so a file never stands with a mode wider than was asked for.
+    fn open(&mut self, path: &str, flags: u64, mode: u32) -> Result<i64, Errno> {
         let path = self.resolve(path)?;
         let access = flags & O_ACCMODE;
         if access == O_ACCMODE {
@@ -1194,16 +1288,14 @@ impl<O: Os> Posix<O> {
             return self.fds.insert(Fd::Null).map(i64::from);
         }
         let (readable, writable) = (access != 1, access != 0);
+        let creates = flags & O_CREAT != 0;
         let mut open = 0;
         // Sumi's servers make a file only on a connection that may write it.
-        if writable || flags & O_CREAT != 0 {
+        if writable || creates {
             open |= dir::WRITE;
         }
-        if flags & O_CREAT != 0 {
+        if creates {
             open |= dir::CREATE;
-            if flags & O_EXCL != 0 {
-                open |= dir::EXCLUSIVE;
-            }
         }
         if writable && flags & O_TRUNC != 0 {
             open |= dir::TRUNCATE;
@@ -1212,7 +1304,19 @@ impl<O: Os> Posix<O> {
             open |= dir::DIRECTORY;
         }
         let (road, to) = self.road(&path)?;
-        let (conn, kind) = self.os.open(road, to, open)?;
+        let (conn, kind) = if creates {
+            match self.os.open(road, to, open | dir::EXCLUSIVE) {
+                Ok((conn, kind)) => {
+                    let mode = mode & PERMISSIONS & !self.umask;
+                    self.created(road, to, conn, mode)?;
+                    (conn, kind)
+                }
+                Err(EEXIST) if flags & O_EXCL == 0 => self.os.open(road, to, open)?,
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.os.open(road, to, open)?
+        };
         let is_dir = kind == kind::DIR;
         let refused = if is_dir && writable {
             Some(EISDIR)
@@ -1234,6 +1338,25 @@ impl<O: Os> Posix<O> {
             Ok(n) => Ok(i64::from(n)),
             Err(e) => {
                 self.os.close(conn);
+                Err(e)
+            }
+        }
+    }
+
+    /// Gives the file `open` has just made at `to` (on `road`; its connection `conn`) its
+    /// `mode`. A server that keeps no modes (`ENOTSUP`) is let be; on any other error the
+    /// file is removed again (as far as the server lets it) and `conn` closed.
+    fn created(&mut self, road: Road, to: &str, conn: Handle, mode: u32) -> Result<(), Errno> {
+        // An exclusive create made a node, so `to` names one below a directory.
+        let Some((dir, name)) = split(to) else {
+            return Ok(());
+        };
+        // At most 0o777: fits.
+        match self.os.set_mode(road, dir, name, mode as u16) {
+            Ok(()) | Err(ENOTSUP) => Ok(()),
+            Err(e) => {
+                self.os.close(conn);
+                let _ = self.os.unlink(road, dir, name);
                 Err(e)
             }
         }
@@ -1362,15 +1485,20 @@ impl<O: Os> Posix<O> {
         if exec && self.secure && !file.through_sys {
             return Err(EACCES);
         }
-        // A mapping to write is a copy whatever the file is: its object is not asked for.
+        // One object per descriptor (ruling 78-D17): a mapping to read or to run asks for it
+        // (once: the answer is the descriptor's). A mapping to write is a copy whatever the
+        // file is and asks for nothing: of the descriptor's object if it has one, else of
+        // the file.
         let object = if write {
-            Shared::No
+            file.shared
         } else {
             self.file_object(n, file)?
         };
         // The one place that says whether a file gives executable pages (R1, invariant
-        // P11): only one whose server handed out its object, which only the system image's
-        // does. (A marked process asked more above: the file was opened through `sys`.)
+        // P11): only one whose server handed out its object (the system image's) or a
+        // snapshot (`ramfsd`, for a process with the file's execute bit): frozen objects,
+        // which nobody writes again. (A marked process asked more above: the file was
+        // opened through `sys`.)
         if exec && !matches!(object, Shared::Object(..) | Shared::Empty) {
             return Err(EACCES);
         }
@@ -1399,10 +1527,11 @@ impl<O: Os> Posix<O> {
     }
 
     /// Maps the pages `file` has in `off .. off + len` at `start` (inside a reservation;
-    /// `replace`: in place of what is there) and notes them: pages of the file's `object`,
-    /// or of a fresh copy (to `write`, or of a file with no object). How many bytes of
-    /// pages were mapped: less than `len` if the file ends before. On an error nothing is
-    /// mapped or noted.
+    /// `replace`: in place of what is there) and notes them: pages of the file's `object`
+    /// mapped in place, or a fresh copy (to `write`: copied out of `object` if the
+    /// descriptor has one, else read from the file; to read a file with no object: read
+    /// from the file). How many bytes of pages were mapped: less than `len` if the file (or
+    /// the object) ends before. On an error nothing is mapped or noted.
     #[expect(clippy::too_many_arguments, reason = "one mapping, said once")]
     fn map_file_pages(
         &mut self,
@@ -1424,6 +1553,20 @@ impl<O: Os> Posix<O> {
         };
         let (have, page) = match object {
             Shared::Empty => (0, Page::Hole),
+            Shared::Object(object, size) if write => {
+                let have = pages_of(size);
+                if have > 0 {
+                    let bytes = size.saturating_sub(off).min(have);
+                    let copy = self.copy_of(Source::Object(object), off, bytes, have)?;
+                    let mapped = self
+                        .os
+                        .map_object(copy, start, 0, have, Access::Write, replace);
+                    // The mapping holds the copy.
+                    self.os.close(copy);
+                    mapped?;
+                }
+                (have, Page::Private)
+            }
             Shared::Object(object, size) => {
                 let have = pages_of(size);
                 if have > 0 {
@@ -1438,7 +1581,7 @@ impl<O: Os> Posix<O> {
                 let have = pages_of(size);
                 if have > 0 {
                     let bytes = size.saturating_sub(off).min(have);
-                    let copy = self.copy_of(file.conn, off, bytes, have)?;
+                    let copy = self.copy_of(Source::File(file.conn), off, bytes, have)?;
                     let access = if write { Access::Write } else { Access::Read };
                     let mapped = self.os.map_object(copy, start, 0, have, access, replace);
                     // The mapping holds the copy.
@@ -1454,15 +1597,22 @@ impl<O: Os> Posix<O> {
         Ok(have)
     }
 
-    /// A fresh object of `len` bytes (whole pages) holding the `bytes` bytes of the file
-    /// `conn` from `off` on, and zeros after them: its handle, the caller's to close.
-    fn copy_of(&mut self, conn: Handle, off: u64, bytes: u64, len: u64) -> Result<Handle, Errno> {
+    /// A fresh object of `len` bytes (whole pages) holding the `bytes` bytes of `from` from
+    /// `off` on, and zeros after them: its handle, the caller's to close.
+    fn copy_of(&mut self, from: Source, off: u64, bytes: u64, len: u64) -> Result<Handle, Errno> {
         let object = self.os.object(len)?;
         let mut buf = alloc::vec![0u8; bytes.min(COPY_CHUNK) as usize];
         let mut done = 0;
         while done < bytes {
             let want = (bytes - done).min(COPY_CHUNK) as usize;
-            let copied = match self.os.read_at(conn, off + done, &mut buf[..want]) {
+            let read = match from {
+                Source::File(conn) => self.os.read_at(conn, off + done, &mut buf[..want]),
+                Source::Object(of) => self
+                    .os
+                    .read_object(of, off + done, &mut buf[..want])
+                    .map(|()| want),
+            };
+            let copied = match read {
                 // The file got shorter meanwhile: zeros from here on.
                 Ok(0) => break,
                 Ok(got) => {
@@ -1484,16 +1634,26 @@ impl<O: Os> Posix<O> {
         Ok(object)
     }
 
-    /// What `file`'s server says when asked for the file's own object: asked once, and
-    /// kept with the descriptor `n` (whose handle it then is, closed with it).
+    /// The descriptor `n`'s object (ruling 78-D17): what `file`'s server says when asked for
+    /// the file's own object (`GetSlice`), and if it has none (`ENOTSUP`) for a snapshot
+    /// (`GetSnapshot`). Asked once, and kept with the descriptor (whose handle it then is,
+    /// closed with it): a refusal of both (`EACCES` or `ENOTSUP`) is kept too, as
+    /// [`Shared::No`]. Any other error is the caller's, and nothing is kept.
     fn file_object(&mut self, n: i32, file: File) -> Result<Shared, Errno> {
         if file.shared != Shared::Unasked {
             return Ok(file.shared);
         }
+        let found = |got: Option<(Handle, u64)>| match got {
+            Some((object, size)) => Shared::Object(object, size),
+            None => Shared::Empty,
+        };
         let shared = match self.os.file_object(file.conn) {
-            Ok(Some((object, size))) => Shared::Object(object, size),
-            Ok(None) => Shared::Empty,
-            Err(ENOTSUP) => Shared::No,
+            Ok(got) => found(got),
+            Err(ENOTSUP) => match self.os.file_snapshot(file.conn) {
+                Ok(got) => found(got),
+                Err(EACCES | ENOTSUP) => Shared::No,
+                Err(e) => return Err(e),
+            },
             Err(e) => return Err(e),
         };
         self.fds.update(n, |fd| {

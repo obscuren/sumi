@@ -116,6 +116,23 @@ struct Fake {
     /// The ranges `vm_protect` was asked to make read-only, and the error it gives if any.
     protected: Vec<(u64, u64)>,
     refuse_protect: Option<i32>,
+    /// Files of `/tmp` and `/home` whose execute bit the process has (phase 7.8 Task 6):
+    /// their server (`ramfsd`) makes a snapshot of them for [`Os::file_snapshot`] and
+    /// refuses one of the others (`EACCES`); no other server makes any (`ENOTSUP`).
+    executable: Vec<String>,
+    /// The snapshots made, by handle: the file's bytes as they were then, in whole pages
+    /// (zeros after the file's end).
+    snapshots: BTreeMap<u64, Vec<u8>>,
+    /// How many times a server was asked for a snapshot.
+    snapshot_asked: u32,
+    /// How many `Read`s of a file were made ([`Os::read_at`]).
+    reads: u32,
+    /// The `dir::Open` flags of every [`Os::open`], in order.
+    open_flags: Vec<u32>,
+    /// Every mode set ([`Os::set_mode`]): the node's path, and the mode.
+    chmods: Vec<(String, u16)>,
+    /// What [`Os::set_mode`] answers instead of working.
+    refuse_set_mode: Option<i32>,
 }
 
 impl Fake {
@@ -228,6 +245,26 @@ impl Space for Fake {
         Ok(())
     }
 
+    fn read_object(&mut self, object: Handle, offset: u64, buf: &mut [u8]) -> Result<(), i32> {
+        // A slice of the image is the file's bytes and zeros to its last page's end.
+        let data = match (
+            self.objects.get(&object.0),
+            self.snapshots.get(&object.0),
+            self.slices.get(&object.0),
+        ) {
+            (Some(data), _, _) | (_, Some(data), _) => data.clone(),
+            (_, _, Some(path)) => {
+                let mut data = self.files[path].clone();
+                data.resize(data.len().next_multiple_of(PAGE as usize), 0);
+                data
+            }
+            _ => return Err(EBADF),
+        };
+        let from = offset as usize;
+        buf.copy_from_slice(data.get(from..from + buf.len()).ok_or(EINVAL)?);
+        Ok(())
+    }
+
     fn map_object(
         &mut self,
         object: Handle,
@@ -239,7 +276,9 @@ impl Space for Fake {
     ) -> Result<(), i32> {
         self.refuse_vm.map_or(Ok(()), Err)?;
         assert!(
-            self.objects.contains_key(&object.0) || self.slices.contains_key(&object.0),
+            self.objects.contains_key(&object.0)
+                || self.slices.contains_key(&object.0)
+                || self.snapshots.contains_key(&object.0),
             "no object {object:?}"
         );
         self.vm.push(Vm::Map {
@@ -273,6 +312,7 @@ impl Os for Fake {
 
     fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), i32> {
         use sumi_proto::dir::{CREATE, EXCLUSIVE, TRUNCATE};
+        self.open_flags.push(flags);
         let path = &self.key(road, path, "")?;
         let path = path.as_str();
         let kind = if self.dirs.iter().any(|d| d == path) {
@@ -286,6 +326,15 @@ impl Os for Fake {
             }
             kind::FILE
         } else if flags & CREATE != 0 {
+            // Only in a folder that is there.
+            let parent = match path.rsplit_once('/') {
+                Some(("", _)) => "/",
+                Some((dir, _)) => dir,
+                None => SYS,
+            };
+            if !self.dirs.iter().any(|d| d == parent) {
+                return Err(ENOENT);
+            }
             self.files.insert(path.into(), Vec::new());
             kind::FILE
         } else {
@@ -298,6 +347,7 @@ impl Os for Fake {
 
     fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
         let path = self.conns.get(&conn.0).ok_or(EBADF)?;
+        self.reads += 1;
         let data = &self.files[path];
         let start = (offset as usize).min(data.len());
         // At most 4 bytes a request, as a server may answer less.
@@ -360,9 +410,40 @@ impl Os for Fake {
         Ok(Some((Handle(self.next), size)))
     }
 
+    fn file_snapshot(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, i32> {
+        let path = self.conns.get(&conn.0).ok_or(EBADF)?.clone();
+        self.snapshot_asked += 1;
+        if !(path.starts_with("/tmp/") || path.starts_with("/home/")) {
+            return Err(ENOTSUP);
+        }
+        if !self.executable.contains(&path) {
+            return Err(EACCES);
+        }
+        let mut frozen = self.files.get(&path).ok_or(ENOENT)?.clone();
+        let size = frozen.len() as u64;
+        if size == 0 {
+            return Ok(None);
+        }
+        frozen.resize(frozen.len().next_multiple_of(PAGE as usize), 0);
+        self.next += 1;
+        self.snapshots.insert(self.next, frozen);
+        Ok(Some((Handle(self.next), size)))
+    }
+
     fn close(&mut self, h: Handle) {
         self.conns.remove(&h.0);
         self.closed.push(h.0);
+    }
+
+    fn set_mode(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("set mode {mode:o} of {name} in "))?;
+        let path = format!("{}/{name}", dir.trim_end_matches('/'));
+        if !self.files.contains_key(&path) && !self.dirs.contains(&path) {
+            return Err(ENOENT);
+        }
+        self.refuse_set_mode.map_or(Ok(()), Err)?;
+        self.chmods.push((path, mode));
+        Ok(())
     }
 
     fn mkdir(&mut self, road: Road, dir: &str, name: &str, _mode: u16) -> Result<(), i32> {
@@ -1804,16 +1885,110 @@ fn private_writable_file_map_copies() {
     assert_eq!(p.os().vm.len(), seen);
 }
 
-/// R1 (invariant P11): executable pages come only from a file of the system image, whose
-/// server hands out the file's object. A file anywhere else (`/tmp`, `/home`, `/boot`) can
-/// be mapped to read, as a private copy that is never writable, and never to run, whatever
-/// its bytes are: a copy of a library in `/tmp` is not loaded.
+/// The handle of the one snapshot the fake has made.
+fn snapshot(p: &Posix<Fake>) -> u64 {
+    assert_eq!(p.os().snapshots.len(), 1, "{:?}", p.os().snapshots.keys());
+    *p.os().snapshots.keys().next().unwrap()
+}
+
+/// Phase 7.8 Task 6 (ruling 78-D17, invariant P11): a file of `/tmp` or a home whose server
+/// makes a snapshot of it (`ramfsd`, for a process with the file's execute bit) maps to run
+/// from that snapshot, in place, as a file of the image maps from its own object: the
+/// server is asked for its own object first (`GetSlice`, which `ramfsd` has not), then for
+/// the snapshot. Nothing is read from the file and nothing is copied.
 #[test]
-fn non_image_file_is_never_executable() {
+fn snapshot_file_maps_executable_from_it() {
+    use Page::{Hole, Shared};
+    const HOME: &str = "/home/test/libgreet.so";
+    let mut p = posix();
+    p.os_mut()
+        .dirs
+        .extend(["/home".into(), "/home/test".into()]);
+    p.os_mut().files.insert(HOME.into(), library());
+    p.os_mut().executable.extend([COPY.into(), HOME.into()]);
+    let fd = open(&mut p, COPY, 0);
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) as u64;
+    let snap = snapshot(&p);
+    assert_eq!(
+        p.os().vm,
+        [
+            Vm::Reserve(a, 5 * PAGE),
+            Vm::Map {
+                object: snap,
+                at: a,
+                offset: 0,
+                len: 3 * PAGE,
+                access: Access::Exec,
+                replace: false
+            }
+        ]
+    );
+    assert_eq!(pages(&p, a), [Shared, Shared, Shared, Hole, Hole]);
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (1, 1));
+    assert_eq!(p.os().reads, 0);
+    assert!(p.os().objects.is_empty());
+    // The code segment at its place, and a shared mapping to run alone: the same
+    // snapshot's pages, and the server is not asked again.
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        (a + PAGE) as i64
+    );
+    assert_eq!(
+        p.os().vm.last(),
+        Some(&Vm::Map {
+            object: snap,
+            at: a + PAGE,
+            offset: PAGE,
+            len: PAGE,
+            access: Access::Exec,
+            replace: true
+        })
+    );
+    let b = mmap(&mut p, 0, PAGE, PROT_EXEC, MAP_SHARED, fd, 2 * PAGE) as u64;
+    assert_eq!(
+        p.os().vm.last(),
+        Some(&Vm::Map {
+            object: snap,
+            at: b,
+            offset: 2 * PAGE,
+            len: PAGE,
+            access: Access::Exec,
+            replace: false
+        })
+    );
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (1, 1));
+    // Its pages are never written: `mprotect` gives neither write nor anything else.
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a, PAGE, PROT_RW]), err(EACCES));
+    assert!(p.os().protected.is_empty());
+    assert_eq!(p.os().reads, 0);
+    // A file in a home: the same.
+    let fd = open(&mut p, HOME, 0);
+    let c = mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(pages(&p, c), [Shared, Shared, Shared]);
+    assert_eq!(p.os().snapshots.len(), 2);
+    assert_eq!(p.os().reads, 0);
+}
+
+/// R1 for libraries, phase 7.8 (invariant P11): a file whose server makes no snapshot of it
+/// (`EACCES` from `ramfsd`: the process lacks the execute bit; `ENOTSUP` from `/boot`, which
+/// makes none) never maps to run, whatever its bytes are. Read-only it is a private copy
+/// read from the file, which is never writable. Each server is asked once for each request,
+/// and the answer is the descriptor's.
+#[test]
+fn refused_snapshot_never_maps_executable() {
     let mut p = posix();
     for path in [COPY, "/boot/hello"] {
         let fd = open(&mut p, path, 0);
         let (seen, asked) = (p.os().vm.len(), p.os().asked);
+        let snapshots = p.os().snapshot_asked;
         assert_eq!(
             mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0),
             err(EACCES),
@@ -1827,11 +2002,12 @@ fn non_image_file_is_never_executable() {
             mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_SHARED, fd, 0),
             err(EACCES)
         );
-        // Nothing reserved, nothing made; its server was asked once, and the answer is
-        // the descriptor's.
+        // Nothing reserved, nothing made.
         assert_eq!(p.os().vm.len(), seen);
         assert_eq!(p.os().asked, asked + 1);
+        assert_eq!(p.os().snapshot_asked, snapshots + 1);
     }
+    assert!(p.os().snapshots.is_empty());
     // What musl's linker does with a library: the span first, to read (the lowest segment
     // has no code), then the code segment at its place, to run. The first is a copy; the
     // second is refused and changes nothing.
@@ -1878,6 +2054,7 @@ fn non_image_file_is_never_executable() {
     assert_eq!(p.os().vm.len(), seen);
     assert!(p.os().protected.is_empty());
     assert_eq!(pages(&p, a), [Lowered, Lowered, Lowered, Hole, Hole]);
+    assert!(p.os().snapshots.is_empty());
     // The same calls on the file in the image: the code segment is the image's page.
     let fd = open(&mut p, LIBRARY, 0);
     let b = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
@@ -1910,6 +2087,144 @@ fn non_image_file_is_never_executable() {
         mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, stream_like, 0),
         err(ENODEV)
     );
+}
+
+/// Phase 7.8 Task 6 (ruling 78-D17): once a descriptor has its object, every mapping of it
+/// comes from that object. A library's data segment (a private mapping to write) is copied
+/// out of the snapshot, never read from the file again, so it holds the bytes the code was
+/// mapped from even when the file has changed meanwhile: a library is loaded from one
+/// moment of its file. The image's files too: their data is copied out of their own object.
+#[test]
+fn data_segment_copies_from_the_same_object() {
+    use Page::{Hole, Private, Shared};
+    let mut p = posix();
+    p.os_mut().executable.push(COPY.into());
+    let fd = open(&mut p, COPY, 0);
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let snap = snapshot(&p);
+    // The file is written after the snapshot (another process, while the library loads).
+    p.os_mut()
+        .files
+        .insert(COPY.into(), vec![0xee; 4 * PAGE as usize]);
+    let seen = p.os().vm.len();
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            4 * PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        (a + PAGE) as i64
+    );
+    let object = *p.os().objects.keys().next_back().unwrap();
+    assert_eq!(
+        p.os().vm[seen..],
+        [
+            Vm::Object(object, 2 * PAGE),
+            Vm::Map {
+                object,
+                at: a + PAGE,
+                offset: 0,
+                len: 2 * PAGE,
+                access: Access::Write,
+                replace: true
+            },
+            Vm::UnmapHeld(a + 3 * PAGE, 2 * PAGE)
+        ]
+    );
+    // The snapshot's bytes from the offset on (the file as it was), then zeros.
+    let mut want = library()[PAGE as usize..].to_vec();
+    want.resize(2 * PAGE as usize, 0);
+    assert_eq!(p.os().objects[&object], want);
+    assert_eq!(pages(&p, a), [Shared, Private, Private, Hole, Hole]);
+    // The copy's handle is closed (its mapping holds it); the snapshot's is the
+    // descriptor's.
+    assert_eq!(p.os().closed.last(), Some(&object));
+    assert!(!p.os().closed.contains(&snap));
+    // A mapping to write with no fixed place: the same.
+    let b = mmap(&mut p, 0, PAGE, PROT_RW, MAP_PRIVATE, fd, 0) as u64;
+    let object = *p.os().objects.keys().next_back().unwrap();
+    assert_eq!(p.os().objects[&object], library()[..PAGE as usize]);
+    assert_eq!(pages(&p, b), [Private]);
+    assert_eq!(p.os().reads, 0);
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (1, 1));
+    // The image's library: its data copied out of its own object, nothing read.
+    let lib = open(&mut p, LIBRARY, 0);
+    let c = mmap(&mut p, 0, 3 * PAGE, PROT_READ, MAP_PRIVATE, lib, 0) as u64;
+    assert_eq!(
+        mmap(
+            &mut p,
+            c + PAGE,
+            2 * PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_FIXED,
+            lib,
+            PAGE
+        ),
+        (c + PAGE) as i64
+    );
+    let object = *p.os().objects.keys().next_back().unwrap();
+    assert_eq!(p.os().objects[&object], want);
+    assert_eq!(p.os().reads, 0);
+}
+
+/// Phase 7.8 Task 6 (ruling 78-D17): one object per descriptor. However many mappings, the
+/// server is asked once for its own object and once for a snapshot, and the answer is kept
+/// with the descriptor: a snapshot, a refusal, the image's object alike. The object is
+/// closed with the descriptor (its mappings keep it); another descriptor of the same file
+/// asks again and gets an object of its own.
+#[test]
+fn one_object_per_descriptor() {
+    let mut p = posix();
+    p.os_mut().executable.push(COPY.into());
+    let fd = open(&mut p, COPY, 0);
+    let conn = *p.os().conns.keys().next_back().unwrap();
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    for (at, prot, off) in [(a + PAGE, PROT_RX, PAGE), (a + 2 * PAGE, PROT_RW, 2 * PAGE)] {
+        assert_eq!(
+            mmap(&mut p, at, PAGE, prot, MAP_PRIVATE | MAP_FIXED, fd, off),
+            at as i64
+        );
+    }
+    let snap = snapshot(&p);
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (1, 1));
+    // Closed with the descriptor, connection and snapshot; nothing is unmapped.
+    let vm = p.os().vm.len();
+    assert_eq!(call(&mut p, nr::CLOSE, &[fd as u64]), 0);
+    assert_eq!(p.os().closed[p.os().closed.len() - 2..], [conn, snap]);
+    assert_eq!(p.os().vm.len(), vm);
+    // A second descriptor of the file: a snapshot of its own.
+    let fd = open(&mut p, COPY, 0);
+    assert!(mmap(&mut p, 0, PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (2, 2));
+    assert_eq!(p.os().snapshots.len(), 2);
+    // A refusal is the descriptor's too: three mappings, one question of each kind.
+    let mut p = posix();
+    let fd = open(&mut p, COPY, 0);
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        err(EACCES)
+    );
+    assert!(mmap(&mut p, 0, PAGE, PROT_READ, MAP_SHARED, fd, 0) > 0);
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (1, 1));
+    // The image's object: one `GetSlice`, no snapshot asked.
+    let lib = open(&mut p, LIBRARY, 0);
+    for _ in 0..3 {
+        assert!(mmap(&mut p, 0, PAGE, PROT_RX, MAP_PRIVATE, lib, 0) > 0);
+    }
+    assert_eq!((p.os().asked, p.os().snapshot_asked), (2, 1));
 }
 
 /// W^X and the image's files: nothing is ever writable and executable, anonymous memory is
@@ -2968,6 +3283,9 @@ fn secure_maps_code_only_from_sys() {
             0
         ) > 0
     );
+    // No server was asked for a snapshot (phase 7.8 Task 6): code from a file of the view,
+    // of `/tmp` too, is refused before anything is asked.
+    assert_eq!(p.os().snapshot_asked, 0);
 
     // The window, for the record: the same name in an unmarked process gives code, since
     // its server hands out an object (only P11's rule applies there).
@@ -2975,4 +3293,177 @@ fn secure_maps_code_only_from_sys() {
     let fd = open(&mut p, ALT, 0);
     assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
     assert_eq!(p.os().slices.values().collect::<Vec<_>>(), [ALT]);
+}
+
+// ---- Phase 7.8 Task 6: the mode `open` asks for, `umask`, `chmod`, `readlink` ----
+
+/// `open(path, flags, mode)`.
+fn open_mode(p: &mut Posix<Fake>, path: &str, flags: u64, mode: u64) -> i64 {
+    let path = CString::new(path).unwrap();
+    call(p, nr::OPEN, &[path.as_ptr() as u64, flags, mode])
+}
+
+/// A call that takes a path and a number (`chmod`, `readlink`'s first two).
+fn path_call(p: &mut Posix<Fake>, n: i64, path: &str, rest: &[u64]) -> i64 {
+    let path = CString::new(path).unwrap();
+    let mut args = vec![path.as_ptr() as u64];
+    args.extend_from_slice(rest);
+    call(p, n, &args)
+}
+
+/// Ruling 78-D14: a file `open` creates gets the mode asked for less the `umask` (022 at
+/// start), by an exclusive create and then the server's `SetMode`. Only the permission
+/// bits count: set-uid, set-gid and sticky are dropped. TCC's 0777 becomes 0755.
+#[test]
+fn open_creates_with_mode_and_umask() {
+    use sumi_proto::dir::{CREATE, EXCLUSIVE, TRUNCATE, WRITE};
+    let mut p = posix();
+    let flags = p.os().open_flags.len();
+    let fd = open_mode(&mut p, "a.out", O_WRONLY | O_CREAT | O_TRUNC, 0o777);
+    assert_eq!(fd, 3);
+    // One open, exclusive: it made the file.
+    assert_eq!(
+        p.os().open_flags[flags..],
+        [WRITE | CREATE | EXCLUSIVE | TRUNCATE]
+    );
+    assert_eq!(p.os().chmods, [("/tmp/a.out".to_string(), 0o755)]);
+    let text = b"#!";
+    assert_eq!(call(&mut p, nr::WRITE, &[3, ptr(&text[0]), 2]), 2);
+    assert_eq!(p.os().files["/tmp/a.out"], text);
+    // A mask of the process's own; `openat` takes its mode as the fourth argument.
+    assert_eq!(call(&mut p, nr::UMASK, &[0o077]), 0o022);
+    let path = CString::new("/tmp/private").unwrap();
+    assert!(
+        call(
+            &mut p,
+            nr::OPENAT,
+            &[
+                (-100i64) as u64,
+                path.as_ptr() as u64,
+                O_RDWR | O_CREAT | O_EXCL,
+                0o666
+            ]
+        ) >= 0
+    );
+    assert!(open_mode(&mut p, "script", O_WRONLY | O_CREAT, 0o4777) >= 0);
+    assert_eq!(
+        p.os().chmods[1..],
+        [
+            ("/tmp/private".to_string(), 0o600),
+            ("/tmp/script".to_string(), 0o700)
+        ]
+    );
+    // Nothing made: no mode set.
+    assert_eq!(
+        open_mode(&mut p, "/tmp/none/x", O_WRONLY | O_CREAT, 0o777),
+        err(ENOENT)
+    );
+    assert_eq!(p.os().chmods.len(), 3);
+    // The server refusing the mode: the file it made is taken away again and the open
+    // fails, its connection closed (the file never stands with a mode nobody asked for).
+    p.os_mut().refuse_set_mode = Some(EACCES);
+    let closed = p.os().closed.len();
+    assert_eq!(
+        open_mode(&mut p, "refused", O_WRONLY | O_CREAT, 0o700),
+        err(EACCES)
+    );
+    assert!(!p.os().files.contains_key("/tmp/refused"));
+    assert_eq!(p.os().closed.len(), closed + 1);
+    // A server with no modes (`UNSUPPORTED`) keeps its own: the open goes on.
+    p.os_mut().refuse_set_mode = Some(ENOTSUP);
+    assert!(open_mode(&mut p, "plain", O_WRONLY | O_CREAT, 0o700) >= 0);
+    assert!(p.os().files.contains_key("/tmp/plain"));
+}
+
+/// Ruling 78-D14, as POSIX says: `O_CREAT` on a file that is there opens it as before and
+/// leaves its mode alone; with `O_EXCL` it is `EEXIST`. No mode is set either way.
+#[test]
+fn open_existing_leaves_the_mode() {
+    use sumi_proto::dir::{CREATE, EXCLUSIVE, WRITE};
+    let mut p = posix();
+    let flags = p.os().open_flags.len();
+    assert!(open_mode(&mut p, COPY, O_WRONLY | O_CREAT, 0o777) >= 0);
+    // The exclusive create found it; then the open as before.
+    assert_eq!(
+        p.os().open_flags[flags..],
+        [WRITE | CREATE | EXCLUSIVE, WRITE | CREATE]
+    );
+    assert_eq!(p.os().files[COPY], library());
+    assert_eq!(
+        open_mode(&mut p, COPY, O_RDWR | O_CREAT | O_EXCL, 0o777),
+        err(EEXIST)
+    );
+    // Without `O_CREAT` nothing is created and nothing exclusive asked.
+    let flags = p.os().open_flags.len();
+    assert!(open_mode(&mut p, COPY, O_RDWR, 0o777) >= 0);
+    assert_eq!(p.os().open_flags[flags..], [WRITE]);
+    assert!(p.os().chmods.is_empty());
+}
+
+/// `chmod(path, mode)` is the server's `SetMode` on the directory that holds the path, with
+/// the mode's `0o7777` bits; the server's answer is the call's.
+#[test]
+fn chmod_sets_the_mode() {
+    let mut p = posix();
+    assert_eq!(path_call(&mut p, nr::CHMOD, "x.so", &[0o755]), 0);
+    assert_eq!(path_call(&mut p, nr::CHMOD, COPY, &[0o104_755]), 0);
+    assert_eq!(path_call(&mut p, nr::CHMOD, "/tmp", &[0o1777]), 0);
+    assert_eq!(
+        p.os().chmods,
+        [
+            (COPY.to_string(), 0o755),
+            (COPY.to_string(), 0o4755),
+            ("/tmp".to_string(), 0o1777)
+        ]
+    );
+    assert_eq!(
+        path_call(&mut p, nr::CHMOD, "/tmp/none", &[0o644]),
+        err(ENOENT)
+    );
+    assert_eq!(path_call(&mut p, nr::CHMOD, "", &[0o644]), err(ENOENT));
+    p.os_mut().refuse_set_mode = Some(EACCES);
+    assert_eq!(path_call(&mut p, nr::CHMOD, COPY, &[0o644]), err(EACCES));
+    assert_eq!(p.os().chmods.len(), 3);
+    // `fchmod` stays unanswered.
+    assert_eq!(call(&mut p, 91, &[3, 0o755]), err(ENOSYS));
+    assert_eq!(stderr(&p), "sumi-posix: no syscall 91\n");
+}
+
+/// `umask(mask)` sets the mask's `0o777` bits and answers the old mask: 022 at start.
+#[test]
+fn umask_returns_the_old() {
+    let mut p = posix();
+    assert_eq!(call(&mut p, nr::UMASK, &[0o077]), 0o022);
+    assert_eq!(call(&mut p, nr::UMASK, &[0o7777]), 0o077);
+    assert_eq!(call(&mut p, nr::UMASK, &[0]), 0o777);
+    assert_eq!(call(&mut p, nr::UMASK, &[0o022]), 0);
+    assert!(stderr(&p).is_empty());
+}
+
+/// Sumi has no links: `readlink` of a path that exists is `EINVAL` ("not a link"), of one
+/// that does not `ENOENT`, so musl's `realpath` walks a path without finding a link in it.
+/// Nothing is written to the buffer, and the connection opened to look is closed.
+#[test]
+fn readlink_is_einval_or_enoent() {
+    let mut p = posix();
+    let mut buf = [0xaau8; 16];
+    let at = buf.as_mut_ptr() as u64;
+    for path in [COPY, "x.so", "/tmp", "/", "../boot/hello", "/dev/null"] {
+        let conns = p.os().conns.len();
+        assert_eq!(
+            path_call(&mut p, nr::READLINK, path, &[at, 16]),
+            err(EINVAL),
+            "{path}"
+        );
+        assert_eq!(p.os().conns.len(), conns, "{path}");
+    }
+    for path in ["/tmp/none", "none/x", ""] {
+        assert_eq!(
+            path_call(&mut p, nr::READLINK, path, &[at, 16]),
+            err(ENOENT),
+            "{path}"
+        );
+    }
+    assert_eq!(buf, [0xaa; 16]);
+    assert!(stderr(&p).is_empty());
 }

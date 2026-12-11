@@ -85,6 +85,9 @@ pub trait Space {
     fn object(&mut self, len: u64) -> Result<Handle, Errno>;
     /// Copies `bytes` into `object` at `offset`.
     fn write_object(&mut self, object: Handle, offset: u64, bytes: &[u8]) -> Result<(), Errno>;
+    /// Fills `buf` from `object` at `offset` (a file's own object, to copy a part of it:
+    /// phase 7.8 Task 6).
+    fn read_object(&mut self, object: Handle, offset: u64, buf: &mut [u8]) -> Result<(), Errno>;
     /// Maps the pages `offset .. offset + len` of `object` at `at` (all whole pages, inside
     /// a reserved range) for `access`; with `replace`, in place of whatever pages are mapped
     /// there, in one step (the kernel's `vmo_map_range` with `MAP_REPLACE`). On an error
@@ -108,8 +111,8 @@ pub enum Page {
     Hole,
     /// Nothing: a `munmap` took it. Still the reservation's address.
     Gone,
-    /// A page of a file's own object, shared with every process that maps the file: read
-    /// or run, never written.
+    /// A page of a file's own object (the image's, or a frozen snapshot of the file), shared
+    /// with every process that maps the same object: read or run, never written.
     Shared,
     /// A page of an object of this process's alone, read and written.
     Private,
