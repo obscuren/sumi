@@ -57,8 +57,6 @@ use sumi_rt::{
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
 use crate::program::{Logind, NS_NS, close, encode};
 
-/// The deposit a view takes (`nsd` refuses a view larger than 16 pages).
-const VIEW_QUOTA_PAGES: u64 = 16;
 /// The probe: this program.
 const SELF_PATH: &str = "/boot/bin/logind";
 const PAGE: u64 = 4096;
@@ -139,7 +137,8 @@ impl Logind {
         loop {
             tries -= 1;
             let keep = self.keeps();
-            let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
+            let quota =
+                quota_create(view::VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
             match ns::derive(self.view, &keep, &[], quota, deadline_after(NS_NS)) {
                 Ok(view) => return Ok(view),
                 // One was unbound since it was looked up.

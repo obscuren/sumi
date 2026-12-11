@@ -4300,6 +4300,27 @@ const DYNAMIC_CHELLO_MAX: u64 = 16 << 10;
 /// With the three locks taken out the same steps answered `preloaded 5 uid 0`, `second 5
 /// uid 0`, and `second 5 uid 0` for `s10.out` (Task 8's report);
 /// `fude_libs_tells_the_locks_from_the_window` walks the script over such logs.
+///
+/// Phase 7.6 Task 1 (invariant A8; spec §5.1): the root program's view is the system's and
+/// its environment fresh, so nothing the asker chooses besides the arguments and the
+/// directory reaches root one step down. From the first of these steps on, a `checker` line
+/// holding `fake` (`cfake`'s word, or the planted init file's) or `s12.out: made` fails the
+/// boot at once. Each `sudo` shows the box.
+///
+/// - **s11, `stacktest sudo-view-id`**: `sudo fude -c id` in a view whose `/bin` is a folder
+///   holding a copy of `cfake` as `id`: `s11.out: uid=0(root)`, the image's `id`. A shell,
+///   not `env`: only a shell started as root gets a `job` to start programs in (invariant
+///   A5; a root `env id` answers `this process may not start programs`).
+/// - **s12, `stacktest sudo-view-file`**: `sudo cat /tmp/x` in a view whose `/tmp` holds an
+///   `x` that says `made`: `s12.out: real`, the system's `/tmp/x`.
+/// - **s13, the `PATH` road**: `PATH=/tmp/p:/bin sudo fude -c id`, `cfake` first in that
+///   `PATH`: `uid=0(root)` (the root program's `PATH` is `/bin`).
+/// - **s14, the `HOME` road**: `HOME=/tmp/h sudo fude`, interactive (an init file is read
+///   only then), whose `/tmp/h/.config/fude/init` would write `s14f.out: fake`: the root
+///   shell's `$HOME` is `/home/root`, and the planted file is never run.
+/// - **s15, from a home root cannot enter** (Review Focus 1; a guard, not a fix: it answered
+///   the same before Task 1): `cd ~; sudo ls`: `ls: .: permission denied`, status 1, and the
+///   step ends.
 const FUDE_LIBS: &[qemu::Step] = &[
     // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the four crashes. This first `Forbid` step stands before the
@@ -4563,7 +4584,119 @@ const FUDE_LIBS: &[qemu::Step] = &[
         tag: "checker",
         text: "o1.out: 126",
     },
+    // Phase 7.6 Task 1 (invariant A8): the root program's view and environment are the
+    // system's. From here on no line `checker` shows may hold `fake` (what `cfake` and the
+    // planted init file write), nor `s12.out: made`: either is the asker's choice reaching
+    // root, and fails the boot at once.
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "fake",
+    },
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "s12.out: made",
+    },
+    // s11: `sudo fude -c id` in a view whose `/bin` holds `cfake` as `id`.
+    qemu::Step::Type("stacktest sudo-view-id\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: SUDO_ID,
+    },
+    // s12: `sudo cat /tmp/x` in a view whose `/tmp/x` holds `made`.
+    qemu::Step::Type("stacktest sudo-view-file\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root cat for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s12.out: real",
+    },
+    // s13: the `PATH` road, `cfake` first in it.
+    qemu::Step::Type("PATH=/tmp/p:/bin sudo fude -c id > s13.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s13.out: uid=0(root)",
+    },
+    // s14: the `HOME` road, a root Fude, interactive (pre-flight A9: only then is an init
+    // file read), with `HOME=/tmp/h`, whose init file writes `s14f.out: fake`.
+    qemu::Step::Type("HOME=/tmp/h sudo fude; echo $? > s14s.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Type("echo $HOME > s14.out; exit\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s14.out: /home/root",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s14s.out: 0",
+    },
+    // s15 (Review Focus 1): `sudo` from a home root cannot enter (`0700`; F1 has no root
+    // exception). The root program's directory is a path it cannot read: a plain error and
+    // a status that is not 0, and the step ends.
+    qemu::Step::Type("cd ~; sudo ls > /tmp/s15.out 2>&1; echo $? >> /tmp/s15.out; cd /tmp\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root ls for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: SUDO_HOME_REFUSED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: SUDO_HOME_STATUS,
+    },
 ];
+
+/// What the image's `id` says for a root program ([`FUDE_LIBS`], `s11.out`): `cfake`, the
+/// program a made view or a `PATH` of the asker's would have run in its place, says `fake:
+/// id`.
+const SUDO_ID: &str = "s11.out: uid=0(root)";
+
+/// What `sudo ls` says from a home root cannot enter ([`FUDE_LIBS`], `s15.out`, Review Focus
+/// 1): `ls`'s own error for its directory, which root cannot read (F1 has no root exception).
+const SUDO_HOME_REFUSED: &str = "s15.out: ls: .: permission denied";
+
+/// The status of that `sudo ls` ([`FUDE_LIBS`], `s15.out`): `ls`'s 1 (it reported a
+/// failure), not 0.
+const SUDO_HOME_STATUS: &str = "s15.out: 1";
 
 /// What musl's `dlopen` says of a library whose path the view does not have
 /// ([`FUDE_LIBS`], `s8.out`: in the view `stacktest` makes, `/sys/lib` is the image's
@@ -6221,7 +6354,7 @@ mod tests {
     /// whose shell is Fude (L24), and ends with `exit` ending the session. Keys that go elsewhere
     /// are not Fude's lines (plan 7e Task 6): a line typed while another console is in front (its
     /// login dialogue), and the one line typed into `dispd`'s admin box once it is up (`prompt on
-    /// 2`).
+    /// 2`). A root Fude's first line waits for `privd`'s word that it was started.
     #[test]
     fn the_fude_boots_type_what_they_can() {
         let count = pipeline_count();
@@ -6254,6 +6387,14 @@ mod tests {
                 | qemu::Step::ExpectAtLeast { tag: "checker", .. }
                 | qemu::Step::ExpectAtMost { tag: "checker", .. }
                 | qemu::Step::Await { tag: "checker", .. } => answered = true,
+                // A root Fude started by `sudo fude` reads a line of its own: its start (after
+                // the box) is the answer the line before it waits for (phase 7.6 Task 1).
+                qemu::Step::Expect { tag: "privd", text }
+                    if text.starts_with("run-as-root fude for ")
+                        && text.ends_with(": granted (password)") =>
+                {
+                    answered = true;
+                }
                 // `read -s` waits for its line once the console's echo is off.
                 qemu::Step::Expect {
                     tag: "console2",
@@ -6464,6 +6605,24 @@ mod tests {
             // Phase 7.7 Task 9: what `cother`'s step waits for, after the locks'.
             o1_err.as_str(),
             " 61.000  checker  o1.out: 126",
+            // Phase 7.6 Task 1: the `sudo` view and environment.
+            " 62.000  dispd    prompt on 2",
+            " 63.000  privd    run-as-root fude for shelltest: granted (password)",
+            " 63.400  checker  s11.out: uid=0(root) gid=0(root) groups=0(root)",
+            " 64.000  dispd    prompt on 2",
+            " 65.000  privd    run-as-root cat for shelltest: granted (password)",
+            " 65.400  checker  s12.out: real",
+            " 66.000  dispd    prompt on 2",
+            " 67.000  privd    run-as-root fude for shelltest: granted (password)",
+            " 67.400  checker  s13.out: uid=0(root) gid=0(root) groups=0(root)",
+            " 68.000  dispd    prompt on 2",
+            " 69.000  privd    run-as-root fude for shelltest: granted (password)",
+            " 71.000  checker  s14.out: /home/root",
+            " 71.200  checker  s14s.out: 0",
+            " 72.000  dispd    prompt on 2",
+            " 73.000  privd    run-as-root ls for shelltest: granted (password)",
+            " 73.400  checker  s15.out: ls: .: permission denied",
+            " 73.400  checker  s15.out: 1",
         ];
         assert_eq!(qemu::replay(steps, &fail_on, &good), Ok(true));
         // What an open window writes instead, a line at a time.
@@ -6534,7 +6693,7 @@ mod tests {
             })
             .map(|(at, _)| at)
             .collect();
-        assert_eq!(sudos.len(), 3);
+        assert_eq!(sudos.len(), 8);
         for at in sudos {
             assert!(
                 matches!(
@@ -6550,6 +6709,47 @@ mod tests {
                 "{:?}",
                 steps[at]
             );
+        }
+        // Phase 7.6 Task 1: with the asker's view or environment reaching root, the steps
+        // fail at once on the line that shows it (a `Forbid`), or never complete.
+        let forbidden: &[(&str, &str)] = &[
+            // s11: the made view's `/bin/id`.
+            (
+                "s11.out: uid=0(root) gid=0(root) groups=0(root)",
+                "s11.out: fake: /bin/id",
+            ),
+            // s12: the made view's `/tmp/x`.
+            ("s12.out: real", "s12.out: made"),
+            // s13: the asker's `PATH`.
+            (
+                "s13.out: uid=0(root) gid=0(root) groups=0(root)",
+                "s13.out: fake: /tmp/p/id",
+            ),
+            // s14: the asker's `HOME`, whose init file a root Fude ran.
+            ("s14.out: /home/root", "s14f.out: fake"),
+        ];
+        for (closed, opened) in forbidden {
+            let lines: Vec<String> = good
+                .iter()
+                .map(|line| line.replace(closed, opened))
+                .collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let failed = qemu::replay(steps, &fail_on, &lines).expect_err(opened);
+            assert!(failed.contains("forbidden"), "{opened}: {failed}");
+        }
+        // s14's other half, and s15's: the asker's `HOME` kept, or a listing where root
+        // cannot read: never done.
+        for (closed, opened) in [
+            ("s14.out: /home/root", "s14.out: /tmp/h"),
+            ("s15.out: ls: .: permission denied", "s15.out: bin"),
+            ("s15.out: 1", "s15.out: 0"),
+        ] {
+            let lines: Vec<String> = good
+                .iter()
+                .map(|line| line.replace(closed, opened))
+                .collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            assert_eq!(qemu::replay(steps, &fail_on, &lines), Ok(false), "{opened}");
         }
         // One exit code for the marked start without `sys`, and only that one.
         assert_eq!(GREET_NO_IMAGE.matches("Permission denied").count(), 1);
@@ -7033,9 +7233,22 @@ mod tests {
                 }
             ]
         ));
-        // The script ends with `cother`'s refusal (phase 7.7 Task 9), after Task 8's locks.
+        // `cother`'s refusal (phase 7.7 Task 9) comes after Task 8's locks, and the `sudo`
+        // view's steps (phase 7.6 Task 1) after it, from their two `Forbid`s on.
+        let task1 = lines
+            .iter()
+            .position(|step| {
+                matches!(
+                    step,
+                    qemu::Step::Forbid {
+                        tag: "checker",
+                        text: "fake"
+                    }
+                )
+            })
+            .expect("the sudo view's steps");
         assert!(matches!(
-            lines[lines.len() - 3..],
+            lines[task1 - 3..task1],
             [
                 qemu::Step::Type("/sys/share/test/cother 2> /tmp/o1e.out; echo $? > /tmp/o1.out\n"),
                 qemu::Step::SeenAfter {
@@ -7084,6 +7297,18 @@ mod tests {
                 "stacktest secure-sudo\n",
                 "sumi-test-password\n",
                 "/sys/share/test/cother 2> /tmp/o1e.out; echo $? > /tmp/o1.out\n",
+                // Phase 7.6 Task 1: the `sudo` view and environment (s11 to s15).
+                "stacktest sudo-view-id\n",
+                "sumi-test-password\n",
+                "stacktest sudo-view-file\n",
+                "sumi-test-password\n",
+                "PATH=/tmp/p:/bin sudo fude -c id > s13.out\n",
+                "sumi-test-password\n",
+                "HOME=/tmp/h sudo fude; echo $? > s14s.out\n",
+                "sumi-test-password\n",
+                "echo $HOME > s14.out; exit\n",
+                "cd ~; sudo ls > /tmp/s15.out 2>&1; echo $? >> /tmp/s15.out; cd /tmp\n",
+                "sumi-test-password\n",
             ]
         );
         let expected: Vec<&str> = lines
@@ -7136,6 +7361,13 @@ mod tests {
                 "s10.out: cgreet: first 5 uid 0",
                 OTHER_LINKER_REFUSED,
                 "o1.out: 126",
+                SUDO_ID,
+                "s12.out: real",
+                "s13.out: uid=0(root)",
+                "s14.out: /home/root",
+                "s14s.out: 0",
+                SUDO_HOME_REFUSED,
+                SUDO_HOME_STATUS,
             ]
         );
         // The copy in `/tmp` must be there for `g6.out` to mean anything (A17).
