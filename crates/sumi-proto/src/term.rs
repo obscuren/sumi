@@ -30,11 +30,14 @@
 //! set are put back as they were before its first `SetModes` when it closes (phase 7.5b
 //! spec §5.4). The job ends when the last of its job connections closes.
 //!
-//! A program passes its terminal on (phase 7.5b spec §5.1, §5.5) with two more requests on its
-//! job connection:
+//! A program passes its terminal on (phase 7.5b spec §5.1, §5.5; phase 7.6 spec §5.5.1) with
+//! three more requests on its job connection:
 //! - [`ConnectAgain`] → a bare `OK` header with one handle, the client end of another
 //!   connection to the same job (`BUSY` past the console's limit of connections a job), for a
 //!   child whose stream is the console's;
+//! - [`TakeInput`] → a bare `OK` header with one handle, a read end of the job's current stdin:
+//!   after Ctrl+D the new stream the console made for the job, which a shell asks for before
+//!   each program it starts on the terminal (phase 7.6 spec §5.5.1);
 //! - [`OpenSubsession`] → a bare `OK` header with one handle, the session connection of a new
 //!   **sub-session** of that job, for a shell inside a shell (`BUSY` if the job has one, or
 //!   it would be more than four below the console's own session). It speaks the session
@@ -70,6 +73,8 @@ pub const BORROW: u32 = 0x913;
 pub const CONNECT_AGAIN: u32 = 0x914;
 /// [`OpenSubsession`] (job connection; answered by a bare `OK` header and one handle).
 pub const OPEN_SUBSESSION: u32 = 0x915;
+/// [`TakeInput`] (job connection; answered by a bare `OK` header and one handle).
+pub const TAKE_INPUT: u32 = 0x916;
 /// [`AttachConsole`] (on `/admin/login`; answered by a bare status header).
 pub const ATTACH_CONSOLE: u32 = 0x920;
 /// [`Reticket`] (on `/admin/login`; answered by a bare status header).
@@ -476,6 +481,19 @@ empty_message!(
 );
 
 impl OpenSubsession {
+    pub const REPLY_HANDLES: usize = 1;
+}
+
+empty_message!(
+    /// Takes the job's current stdin (phase 7.6 spec §5.5.1, ruling 76-D28): Ctrl+D on an
+    /// empty line ends the input of the stream it was typed into and the console makes the
+    /// job a new one, which the next program to read the terminal asks for with this. Answered
+    /// by a bare `OK` header with [`TakeInput::REPLY_HANDLES`] handle, a read end (`READ`) of
+    /// that new stream if one waits, else of the one key input goes to now.
+    TakeInput = TAKE_INPUT
+);
+
+impl TakeInput {
     pub const REPLY_HANDLES: usize = 1;
 }
 

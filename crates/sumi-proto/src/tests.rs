@@ -2857,6 +2857,27 @@ fn open_subsession_round_trips() {
     assert_eq!(OpenSubsession::decode(&buf[..n]), Err(BAD_MESSAGE));
 }
 
+/// `TakeInput` (phase 7.6 spec §5.5.1, ruling 76-D28): the job's current key-input stream, the
+/// new one Ctrl+D made if one waits. A bare header of ordinal 0x916 that round-trips and gets
+/// [`check`]'s truncations and 10 000 seeded inputs; its reply is a bare status header with
+/// one handle, the stream's read end.
+#[test]
+fn take_input_round_trips() {
+    use crate::term::{self, TakeInput};
+    assert_eq!(term::TAKE_INPUT, 0x916);
+    check_message!(146, TakeInput, TakeInput);
+    assert_eq!(TakeInput::REPLY_HANDLES, 1);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    assert_eq!(TakeInput.encode(&mut buf), Ok(HEADER_LEN));
+    assert_eq!(
+        Header::decode(&buf[..HEADER_LEN]),
+        Ok(Header::new(term::TAKE_INPUT))
+    );
+    assert_eq!(TakeInput::decode(&buf[..HEADER_LEN + 1]), Err(BAD_MESSAGE));
+    let n = crate::term::OpenInput.encode(&mut buf).unwrap();
+    assert_eq!(TakeInput::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
 /// What the terminal protocol refuses, both ways: consoles other than 1–5 (the log screen
 /// hands no session over), job 0 in `JobOpened`, event kinds other than 1–3, and booleans
 /// other than 0 and 1.

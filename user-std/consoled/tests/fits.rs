@@ -116,10 +116,13 @@ fn shipped_configs_hold_their_consoles() {
 #[test]
 fn shipped_configs_hold_their_consoles_jobs() {
     const MIB: u64 = 1 << 20;
-    // Three streams of two 64 KiB rings each, and a page: 16 jobs and the console itself
-    // are a little over 6 MiB.
-    assert_eq!(JOB_KERNEL_BYTES, 397_312);
-    assert_eq!((MAX_JOBS, FULL_KERNEL_BYTES), (16, 6_455_296));
+    // Four streams of two 64 KiB rings each (stdin, a new one after Ctrl+D, stdout, stderr:
+    // phase 7.6 spec §5.5.1) and 14 pages for 64 connections and the small objects: 16 jobs
+    // and the console itself are a little under 9 MiB (measured on a boot, Task 5a: 16 jobs
+    // with a pending stdin, a kept read end and 64 connections each, 9 293 824 bytes).
+    assert_eq!(JOB_KERNEL_BYTES, 581_632);
+    assert!(MAX_JOBS as u64 * JOB_KERNEL_BYTES >= 9_293_824);
+    assert_eq!((MAX_JOBS, FULL_KERNEL_BYTES), (16, 9_404_416));
     for (name, services) in [
         (
             "services.conf",
