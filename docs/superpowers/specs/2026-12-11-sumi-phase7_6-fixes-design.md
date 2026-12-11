@@ -3,11 +3,25 @@
 Written 2026-12-11. The owner decided every question in a design talk with the controller the
 same day (section 13), so this document records decisions; it asks nothing. It builds on `main`
 at a55aa54 (phase 7.8 and the kibi part of 7.6 merged). The kibi part of 7.6 is done and is not
-redesigned here. Each decision is marked **[decided]** (the owner's) or **[ruling D]** (mine,
-made here, a "designer's call"), or **[builder]** (left to the plan or the implementer, with
-the bounds it must keep). Every ruling is listed in section 13 with what it costs if it is
-wrong. Where a claim about the code was checked against the source for this document it says
-"(read)"; nothing here was built or run, and no `cargo xtask` was run.
+redesigned here. Each decision is marked **[decided]** (the owner's), **[ruling C]** (the
+controller's, under the owner's go), **[ruling D]** (mine, made here, a "designer's call"), or
+**[builder]** (left to the plan or the implementer, with the bounds it must keep). Every ruling
+is listed in section 13 with what it costs if it is wrong. Where a claim about the code was
+checked against the source for this document it says "(read)"; nothing here was built or run,
+and no `cargo xtask` was run.
+
+**After the builder check** (2026-12-11, `.superpowers/phase7_6-builder-check.md`, read-only
+against c2b35d7). It found one Critical item (K1), ten Important (I1 to I10) and eight Minor
+(m1 to m8), and nothing for the owner. The owner's go covers the answers: "If you can answer
+the questions please proceed to building the phase". The controller ruled on the seven points
+my first draft left open (76-C1 to 76-C7, `.superpowers/phase7_6-controller-rulings.md`) and
+accepted every answer the check proposes, as proposed (76-C8). They are written into the
+sections they belong to, marked **[ruling C]** with the check's item (for example "76-C8, K1"),
+and listed in section 13. Where one changes a ruling of mine, that ruling says "amended by".
+The largest changes: `privd` builds the root program's environment as well as its view (76-C5,
+I1); `privd` builds the `AddUser` itself and `accountd` picks uid and gid by a stricter rule
+(K1); `userdel` removes only an empty home without `-r` (76-C2, I5); fds 3 and up go through
+pumps (I7).
 
 Where the code disagrees with a decision, the text says so and gives a ruling. There is one
 such place: decision 8 calls the login boot "the suite's critical path", and it no longer is
@@ -48,11 +62,15 @@ such place: decision 8 calls the login boot "the suite's critical path", and it 
 1. `privd` builds the root program's view itself, from the system's own `/boot`, `/sys`,
    `/bin`, `/svc`, `/tmp`, `/home` and `/dev`, as a login session's view is built. The asker's
    view is ignored; the working directory is kept. Holes (1) and (2) of A8's "What it does not
-   cover" close. [decided]
+   cover" close. [decided] `privd` also builds the program's environment, as Linux's `sudo`
+   resets it, so neither the view nor `PATH` or `HOME` route the program to files of the
+   asker's choosing. [ruling C, 76-C5]
 2. `useradd`, `userdel` and setting a user's groups, by members of `admin` through the admin
-   box, as changing another user's password works today. A new user's home exists at once.
-   Accounts are kept in a form Kura can later store as they are; until Kura nothing persists
-   across a reboot, and the system says so. More than 16 groups is refused clearly. [decided]
+   box, as changing another user's password works today. A new user's home exists at once;
+   `userdel` removes it if it is empty and with `-r` if it is not, and otherwise refuses
+   [ruling C, 76-C2]. Accounts are kept in a form Kura can later store as they are; until Kura
+   nothing persists across a reboot, and the system says so. More than 16 groups is refused
+   clearly. [decided]
 3. A POSIX `TZ` rule as the time zone: a system default built into the image from the Mac's
    zone, overridable per user by `TZ`; one small parser for the Rust tools; local times in `ls
    -l`, `uptime`, a new `date` and the status row. [decided]
@@ -114,7 +132,10 @@ such place: decision 8 calls the login boot "the suite's critical path", and it 
 - **A. `privd` builds the view.** [decided] It derives a view from its own with the same keep
   list a login session gets, and gives that as the program's `ns`. The asker's `ns` is closed
   unused. Every file the program and its children reach is the system's. Closes (1) and (2);
-  (3), Rust programs, falls with them since a Rust program's only road was the view.
+  (3), Rust programs, falls with them since a Rust program's only road was the view. With the
+  system's `/tmp` in that view, the asker's environment would be a second road
+  (`PATH=/tmp/x:/bin`, `HOME=/tmp/h`), so A comes with Linux's `env_reset` (5.1, [ruling C,
+  76-C5]; builder check I1).
 - **B. Pass the mark and `sys` to every child.** Rejected by the owner: it closes (1) only for
   programs of the image and leaves (2).
 - **C. `logind` makes the view on `privd`'s request** (over `/admin/sessions`). Not taken: the
@@ -181,12 +202,30 @@ The patch is smaller, general, and checked by the layout test TCC already has. S
    `logind`'s `Session::session_view` does with `keeps(names_in)`. The quota is made in
    `privd`'s own job, `VIEW_QUOTA_PAGES` (16) pages as `logind`'s, so `privd` pays for it. The
    view lives as long as the program: the program holds its connection, and `privd` keeps none.
-3. It gives that view as `ns`, beside `sys`, the mark and the stripped environment, exactly as
-   now.
+3. It gives that view as `ns`, beside `sys` and the mark, exactly as now.
 4. The working directory is the asker's, as Linux's `sudo` keeps it. It is a path, resolved in
    the new view; `privd` does not check it. If the path does not exist there, the program's
    relative paths fail as they would on Linux for a directory root cannot enter. [ruling D,
    76-D3]
+5. **A fresh environment.** [ruling C, 76-C5; 76-C8, I1] `privd` builds the program's
+   environment itself, as Linux's `sudo` does with `env_reset`; it takes nothing else from the
+   asker's:
+   - kept from the asker: `TERM`, `LANG` and every `LC_*`; and `TZ`, only if it holds no `/` (a
+     `TZ` naming a file would reach the root program's unmarked children, whose musl reads it)
+     and, once task 3 has landed, only if `sumi_tz::Rule::parse` accepts it; Linux's `sudo`
+     checks `TZ` too;
+   - set: `PATH=/bin`; `HOME`, `USER`, `LOGNAME` and `SHELL` from root's account (`LOOKUP_UID
+     0` on `/svc/accounts`; `HOME=/` if it has none);
+   - set: `SUDO_USER`, `SUDO_UID`, `SUDO_GID`, the asker's, from the stamp;
+   - dropped: everything else, `COLORTERM` and `EDITOR` included (Linux drops them too). The
+     `LD_*` strip (A8's lock 1) is now a subset of this; `strip_ld` and its tests stay, as
+     tests that no `LD_*` survives.
+
+   Without it, approach A would leave holes (1) and (2) open by another road, since the
+   system's `/tmp` is in the root view: `PATH=/tmp/x:/bin sudo env id` would run `/tmp/x/id` as
+   root, and `HOME=/tmp/h sudo fude` would make root's Fude read `/tmp/h/.config/fude/init`,
+   shell code the box never named. `startup_parts` keeps reading the asker's arguments and
+   directory; its environment goes through the new `root_environment`.
 
 **The keep list has one owner.** [ruling D, 76-D1] `KEEP`, `OPTIONAL` and `keeps` move from
 `user-std/logind/src/view.rs` into `sumi-config` (a module `session_view`), used by `logind`
@@ -197,16 +236,18 @@ checks `privd`'s `ns` too.
 
 **`privd`'s own view widens.** To derive that view `privd` must hold it. Its `ns` in
 `user/conf/services.conf` and `user/testconf/login.conf` becomes `/boot /sys /bin /svc /tmp
-/home /dev /admin/devices /admin/accounts /admin/sessions /admin/display/prompt /admin/homes`
-(`/admin/homes` is task 2's, 5.2). `/svc` and `/dev` are kept whole, as `logind`'s are, because
-a view keeps only what is bound when it is made and a whole-directory keep follows later binds:
-`/svc/privilege` is `privd`'s own node, bound after its view is made, and `/dev/rtc0` comes
-when the driver does. The comment above `[service privd]` ("Its view keeps no files but /boot
-and the system image … nothing it opens can reach a requester", carried note O1) is rewritten:
-`privd` still opens nothing it hands over. A view is not an open directory: an open through the
-derived view reaches `ramfsd` forwarded by `nsd` with the opener's stamp, the root program's,
-not `privd`'s (F1). So O1's rule (a privileged process must not hand out a directory connection
-it opened) still holds, and the trust assumption grows by one line (section 8).
+/home /dev /admin/devices /admin/accounts /admin/sessions /admin/display/prompt` in task 1.
+Task 2 adds `/admin/homes` (5.2) in the same change that makes `ramfsd` publish it: a service
+view whose keep path is unbound fails to derive [ruling C, 76-C8, m6]. `/svc` and `/dev` are
+kept whole, as `logind`'s are, because a view keeps only what is bound when it is made and a
+whole-directory keep follows later binds: `/svc/privilege` is `privd`'s own node, bound after
+its view is made, and `/dev/rtc0` comes when the driver does. The comment above `[service
+privd]` ("Its view keeps no files but /boot and the system image … nothing it opens can reach a
+requester", carried note O1) is rewritten: `privd` still opens nothing it hands over. A view is
+not an open directory: an open through the derived view reaches `ramfsd` forwarded by `nsd`
+with the opener's stamp, the root program's, not `privd`'s (F1). So O1's rule (a privileged
+process must not hand out a directory connection it opened) still holds, and the trust
+assumption grows by one line (section 8).
 
 **What root can do in that view.** Files keep F1's rule, which has no root exception: a sudo'd
 program can read `/tmp` and what `0755` leaves open, but not another user's `0700` home. That
@@ -214,10 +255,10 @@ is unchanged and intended (N10, the owner's no-root-gates rule).
 
 **What closes.**
 
-- (a) The programs a root program starts are fetched through the system's view. `sudo env X`
-  runs the image's `X` or a real file of `/tmp` or a home, never a file of a view the asker
-  made.
-- (b) Its other files are the system's.
+- (a) The programs a root program starts are fetched through the system's view and found by
+  `PATH=/bin`. `sudo env X` runs the image's `X`, never a file of a view the asker made or of a
+  folder the asker put in `PATH`.
+- (b) Its other files are the system's, and its `HOME` is root's.
 - (c) A Rust program had only (a) and (b) open; nothing is left.
 - The follow-ups' Task 5 m3 (`get_snapshot` sends a quota to any server that answers
   `UNSUPPORTED` to `GetSlice`, "goes with R4 to 7.6") is closed by the same change: a root
@@ -236,6 +277,25 @@ lists `/sys/lib/libc.so` as kept today; it moves to the refused list.
 weakens `only` nor gives a way out of it: a narrowed program cannot ask for `sudo` at all. What
 A drops is only handing `sudo` a custom view on purpose.
 
+**The arguments still choose the code, by design.** [ruling C, 76-C8, I2] After A and the fresh
+environment, a program of the session can still call `sudo env /tmp/evil` or `sudo fude -c
+'/tmp/evil'`; and with `remember=5m` on `run-as-root` in the shipped policy, a second call
+within five minutes shows no box at all. That is Linux's model, which the owner chose in
+decision 1: what the arguments name runs. A8 says so as by design, and drops the broader
+promise its "Why" made ("the password would go to code the box never named", whoever the asker
+is). One cheap improvement: the box shows the command line, cut to the box's width, not only
+the program (`run env /tmp/evil as root`, where today it reads `run env as root`). `privd`
+builds that text from the arguments it already has; control characters are refused as for an
+action's target.
+
+**At most 8 live root programs per requester.** [ruling C, 76-C8, I9] Every live root program
+now holds a derived view that counts for `privd`'s app, and `nsd` allows 64 derived views per
+client app (`CONNECTIONS_PER_APP` in `sumi-ns`). So the whole system has 64 live root programs,
+and one admin session could hold them all (`sudo sleep 1000 &`, 64 times within the remembered
+five minutes) so that every other user's `sudo` fails. `privd` keeps the process handle of each
+root program it starts, watches for its end, and refuses a ninth live one for the same
+requesting app with `BUSY`. A6 states the system-wide 64.
+
 ### 5.2 Accounts (decision 2, task 2)
 
 **Who may.** [decided] Members of `admin`, through the admin box, as `passwd OTHER` works
@@ -253,62 +313,116 @@ accounts.remove  group=admin  password=yes  remember=0
 accounts.groups  group=admin  password=yes  remember=0
 ```
 
-The box names the action: `add user bob`, `remove user bob`, `set the groups of bob`. A grant
-is a connection `privd` serves, which passes on exactly one request of the matching kind for
-that name and refuses anything else (`ACCESS_DENIED`), as `PasswordGrant` does (read:
-`user-std/privd/src/lib.rs`). `PasswordGrant` generalises to an `AccountGrant { kind, name }`
-with the same three states (Ready, Sent, Spent). `Wanted` gains `AddUser`, `RemoveUser` and
-`SetGroups`. The host test `password_grant_is_one_set_password` keeps its meaning (an
-`accounts.change` grant passes nothing but `SET_PASSWORD`) and gains a twin for each new kind.
+The box names the action: `add user bob`, `remove user bob` (`remove user bob and his files`
+with `-r`), and, for groups, the whole list: the target of `accounts.groups` is the name and
+the list (`bob admin,video`), and the box reads `set the groups of bob to admin, video` [ruling
+C, 76-C8, I3]. A grant is a connection `privd` serves, which passes on exactly one request of
+the matching kind for that name and refuses anything else (`ACCESS_DENIED`), as `PasswordGrant`
+does (read: `user-std/privd/src/lib.rs`). The grant also checks the request's fields against
+what the box named: a `SET_GROUPS` passes only with exactly the list of the target (I3), and an
+`ADD_USER` is not taken from the tool at all (K1, below). Otherwise a program of the admin's
+session could ask for one thing and send another (`usermod -aG video bob` typed, `admin` sent).
+`PasswordGrant` generalises to an `AccountGrant { kind, name }` with the same three states
+(Ready, Sent, Spent). `Wanted` gains `AddUser`, `RemoveUser` and `SetGroups`. The host test
+`password_grant_is_one_set_password` keeps its meaning (an `accounts.change` grant passes
+nothing but `SET_PASSWORD`) and gains a twin for each new kind.
 
 **`privd` serialises account changes.** [ruling D, 76-D9] One account change at a time; a
 second is answered `BUSY`. This makes the check-then-act steps below safe without a lock in
 `accountd` or `ramfsd`.
 
+**The policy's group test reads the current groups.** [ruling C, 76-C8, I10] `privd` decides
+`group=admin` by the stamp's groups, which are fixed at login. After `usermod -G video jeff`
+(out of `admin`), jeff's open session would still pass until he logs out, where Linux's `sudo`
+reads the group database at each run. So the group test, for every action, needs the group both
+in the stamp and in `accountd`'s current `GROUPS_OF` of the stamp's uid. The uid is the
+stamp's, not a request field, so N10 holds. If `accountd` does not answer, the test fails
+closed (`ACCESS_DENIED`).
+
+**System accounts are not targets.** [ruling C, 76-C8, I4] `accountd` refuses `REMOVE_USER` and
+`SET_GROUPS` for a uid below 1000 or 65534 (`INVALID`), as 76-D8 does for adds. Otherwise
+`userdel root` would pass (root has no session) and break the `HOME` lookup of 5.1, `ps -a`'s
+names and `/home/root`. It is a property of the target account, not a gate on the caller, so it
+keeps N10 and the no-root-gates rule.
+
 **`useradd NAME [-c FULL_NAME] [-G GROUP,…]`.**
 
-1. The tool asks for `accounts.add NAME`; on the grant it sends `ADD_USER` with uid 0, gid 0,
-   home `/home/NAME`, shell `/bin/fude` and the full name.
-2. `privd` checks that `/home/NAME` does not exist (it has `/home` in its view now) and refuses
+1. The tool asks for `accounts.add NAME`; on the grant it sends the name and the full name.
+2. **`privd` builds the `AddUser` itself.** [ruling C, 76-C8, K1] From the grant's name and the
+   tool's full name only: uid 0, gid 0, home `/home/NAME`, shell `/bin/fude`. A request on the
+   grant that carries any other value in any other field is refused `ACCESS_DENIED`. Today
+   `AddUser` carries a whole `User` and `add_user` takes every field as given (read), so a
+   grant that passed the tool's message on would let any program of the admin's session choose
+   gid 10 (`admin`, `ADMIN_GID` in `xtask/src/accounts.rs`) and make the new user a member of
+   `admin` by primary group, behind a box that says `add user bob`; or choose a shell, a home
+   of another user's name, or a removed user's uid.
+3. `privd` checks that `/home/NAME` does not exist (it has `/home` in its view now) and refuses
    with `EXISTS` if it does.
-3. `privd` passes `ADD_USER` to `accountd` on a fresh admin connection. **uid 0 means "pick
-   one".** [ruling D, 76-D7] `accountd` takes one above the highest uid it has given or loaded
-   in this boot, at least 1000, never a uid removed in this boot. The gid is the same number, a
-   new group named after the user. An explicit uid below 1000, or 65534 (`nobody`), is refused
-   `INVALID`. [ruling D, 76-D8] `ADD_USER`'s answer changes from a bare `OK` to the `UserReply`
-   of the new user, so the tool can print the uid.
-4. `privd` sends `MAKE_HOME { name, uid, gid }` to `ramfsd`'s new admin node (below). If that
+4. `privd` passes the `AddUser` to `accountd` on a fresh admin connection. **uid 0 means "pick
+   one".** [ruling C, 76-C8, K1; amends 76-D7] `accountd` picks the smallest n with n ≥ 1000
+   and n < 65534 such that no user has uid n, no group has gid n, and n was never given or
+   removed in this boot. The user gets uid n and gid n, a new group n named after the user; if
+   a group of that name exists, the add is `EXISTS`. Picking "one above the highest uid" with
+   "the same gid" could land on an existing group (the owner's `accounts.local` may give gids
+   that are not uids, and extra groups are numbered from 100), and `add_user` silently reuses a
+   gid that exists. **Explicit numbers.** [ruling C, 76-C8, K1; amends 76-D8] An explicit uid
+   or gid from any client is refused `INVALID` unless it meets the same rule; that refuses
+   below 1000 and 65534 (`nobody`) as before, and also a uid removed in this boot. `ADD_USER`'s
+   answer changes from a bare `OK` to the `UserReply` of the new user, so the tool can print
+   the uid.
+5. `privd` sends `MAKE_HOME { name, uid, gid }` to `ramfsd`'s new admin node (below). If that
    fails, `privd` removes the user again through a second admin connection (the first is spent)
    and reports the home's error.
-5. With `-G`, the tool then asks for `accounts.groups NAME` and sets the groups (a second box).
-   The first version may leave `-G` out if the box twice is clumsy; [builder] chooses, and if
-   it is left out `usermod -G` does it.
+6. With `-G`, the tool then asks for `accounts.groups NAME LIST` and sets the groups (a second
+   box, naming the list, I3). The first version may leave `-G` out if the box twice is clumsy;
+   [builder] chooses, and if it is left out `usermod -G` does it.
 
 A new user has no password and cannot log in until `passwd NAME` sets one, as on Linux;
 `useradd` says so in its last line. [ruling D, 76-D11]
 
-**`userdel NAME`.**
+**`userdel [-r] NAME`.** [ruling C, 76-C2 and 76-C8, I4, I5, m7; amends 76-D9]
 
-1. The tool asks for `accounts.remove NAME`.
-2. `privd` refuses a user who has a live session: `logind`'s `/admin/sessions` gains
+1. The tool asks for `accounts.remove NAME` (with `-r`, the target says so and the box reads
+   `remove user bob and his files`).
+2. `privd` looks the user up (`LOOKUP_NAME`) for the uid the next steps need, and stops with
+   `INVALID` on a system account (uid below 1000, or 65534), the rule `accountd` applies to
+   `REMOVE_USER` (I4, above), so nothing is removed before the refusal. `NOT_FOUND` for no such
+   user.
+3. `privd` refuses a user who has a live session: `logind`'s `/admin/sessions` gains
    `SESSIONS_OF_UID { uid }` (answered with a count), beside `SESSION_OF` (read:
    `crates/sumi-proto/src/sessions.rs`). The tool prints `userdel: bob is logged in`.
-3. `privd` passes `REMOVE_USER` to `accountd`, then sends `REMOVE_HOME { name, uid }` to
-   `ramfsd`, which removes `/home/NAME` and everything below it if the directory's owner is
-   that uid.
-4. **The home always goes.** [ruling D, 76-D9] Linux's `userdel` keeps it unless given `-r`. On
-   Sumi a kept home would be a `0700` directory that nobody can enter (F1 has no root
-   exception) and that blocks adding the name again. Files the user owns in `/tmp` stay, owned
-   by a uid that is never reused in this boot.
-5. `remove_user` in `crates/sumi-accounts/src/lib.rs` leaves the user's own group behind today
+4. **The home goes first.** [I5] `privd` sends `REMOVE_HOME { name, uid, recursive }` to
+   `ramfsd`, which checks and removes in one step: without `recursive` (plain `userdel`) it
+   removes the home only if it is empty and answers `NOT_EMPTY` otherwise, changing nothing;
+   with it (`-r`) it removes the whole tree. Either way only if the directory's owner is that
+   uid. On `NOT_EMPTY` the tool prints `userdel: /home/bob holds files; nothing removed
+   (userdel -r removes them)` and the user stays. **Empty** means: it holds only the skeleton's
+   directories and files, each byte-equal to the skeleton (`ramfsd` keeps the skeleton's bytes
+   from its start). `make_home` puts `.config/fude/init` in every home (read), so a home is
+   never literally empty, and a plain `userdel` of a user who never changed anything must work.
+5. Then `privd` passes `REMOVE_USER` to `accountd`. If that fails, `privd` makes the home again
+   (`MAKE_HOME`; a removed `-r` home comes back as a fresh skeleton, its files gone, and the
+   tool says so) and reports the error.
+6. **Nothing a user wrote is deleted without asking.** [76-C2] As on Linux, plain `userdel`
+   keeps a home with files in it, by refusing. Unlike Linux it does not remove the account and
+   leave the home behind: on Sumi a kept home would be a `0700` directory nobody can enter (F1
+   has no root exception) that blocks adding the name again. Either the home goes (empty, or
+   `-r`) or the user stays. Files the user owns in `/tmp` stay, owned by a uid that is never
+   given again in this boot.
+7. `remove_user` in `crates/sumi-accounts/src/lib.rs` leaves the user's own group behind today
    (read). It now removes the group too when no other user has it as primary group and it has
    no members. [ruling D, 76-D9]
+8. **A login in progress.** [m7] `SESSIONS_OF_UID` followed by `REMOVE_USER` is not atomic
+   against a login whose `VERIFY` has already passed. `logind` looks the uid up again
+   (`LOOKUP_UID`) after it has started the session's shell, and ends the session (as a hang-up)
+   if the account is gone.
 
 **`usermod -G GROUP,… NAME` and `usermod -aG GROUP,… NAME`.** [ruling D, 76-D12] Linux's names:
 `-G` replaces the supplementary groups, `-aG` adds. The tool reads the current groups
-(`GROUPS_OF` on `/svc/accounts`), works out the full list, asks for `accounts.groups NAME` and
-sends `SET_GROUPS`. An unknown group is refused by `set_groups` (`NotFound`). There is no
-`groupadd` in 7.6: a new group needs an image rebuild until a later round.
+(`GROUPS_OF` on `/svc/accounts`), works out the full list, asks for `accounts.groups NAME LIST`
+(the box names the list, I3) and sends `SET_GROUPS` with exactly that list. A system account is
+refused (I4). An unknown group is refused by `set_groups` (`NotFound`). There is no `groupadd`
+in 7.6: a new group needs an image rebuild until a later round.
 
 **`ramfsd`'s admin node.** [ruling D, 76-D10] `ramfsd` publishes `admin:/admin/homes` beside
 `tmp:/tmp` and `home:/home`, kept only in `privd`'s view (as `/admin/accounts/admin` is in
@@ -317,13 +431,18 @@ never by the caller's uid:
 
 - `MAKE_HOME { name, uid, gid }`: makes `/home/NAME`, owned by that uid and gid, mode `0700`,
   with the skeleton files `make_home` and `skel_files` make at start today (read:
-  `user-std/ramfsd/src/main.rs`). `EXISTS` if the name is there. The home's nodes are charged
-  to the new uid's quarter (F2).
-- `REMOVE_HOME { name, uid }`: removes the tree, charges given back. `NOT_FOUND` if there is no
-  such directory; `ACCESS_DENIED` if its owner is another uid. `sumi-ramfs` gains
-  `Fs::remove_tree`, with a bound on depth (an explicit stack, not recursion: the follow-ups'
-  line 468 is about the tools' own recursion, and `ramfsd` must not fault on a deep tree
-  either).
+  `user-std/ramfsd/src/main.rs`). `EXISTS` if the name is there, and also `EXISTS` if the uid
+  already owns any node anywhere in `ramfsd` (F2 counts per uid already) [ruling C, 76-C8, I6]:
+  a uid with files left from an earlier holder is never given to a new user. `privd` then rolls
+  the add back and the tool says why. The home's nodes are charged to the new uid's quarter
+  (F2).
+- `REMOVE_HOME { name, uid, recursive }`: checks and removes in one step, charges given back.
+  Without `recursive`, only an empty home (only the skeleton's directories and files,
+  byte-equal to it), else `NOT_EMPTY` and nothing changed; with it, the whole tree. `NOT_FOUND`
+  if there is no such directory; `ACCESS_DENIED` if its owner is another uid. `sumi-ramfs`
+  gains `Fs::remove_tree` and `Fs::is_skeleton_only`, with a bound on depth (an explicit stack,
+  not recursion: the follow-ups' line 468 is about the tools' own recursion, and `ramfsd` must
+  not fault on a deep tree either). [ruling C, 76-C2 and 76-C8, I5]
 
 **The form Kura stores.** [ruling D, 76-D13] Accounts are kept as the three texts xtask already
 writes into the ramdisk: `etc/passwd`, `etc/group` and the hashes file, in exactly today's
@@ -333,13 +452,21 @@ memory and keeps them as its current record; a later phase hands that record to 
 Two host tests prove the form: `load` of the rendered record gives back the same accounts
 (round trip, after random adds, removes and group changes), and the record of a fresh load
 equals the files xtask wrote byte for byte. No new format and no version line: the formats are
-Unix's and Kura stores files. The next uid is not stored: it is one above the highest uid in
-the record, which is right across a reboot as long as removed users' files do not survive the
-reboot, as they do not until Kura. When Kura arrives, the record gains a high-water mark, or
-Kura's design says how removed uids stay retired. The record is not written anywhere in 7.6.
+Unix's and Kura stores files. The memory of uids given and removed in this boot is not stored:
+after a reboot the pick (K1) starts again from the record, which is right as long as removed
+users' files do not survive the reboot, as they do not until Kura. When Kura arrives, the
+record gains a list or high-water mark of retired uids, or Kura's design says how removed uids
+stay retired. The record is not written anywhere in 7.6.
 
 **Saying that nothing persists.** `useradd`, `userdel` and `usermod` end with one line: `(until
 the next start: accounts are kept in memory until Kura)`. The `--help` of each says the same.
+
+**Restarts lose run-time changes until Kura.** [ruling C, 76-C8, I6] `accountd` runs with
+`restart = always` and reloads the image's files on a restart: users added at run time vanish
+while their homes stay in `ramfsd`, removed users come back with their passwords, and the
+memory of removed uids is lost. `ramfsd`'s restart rebuilds homes only from `/boot/etc/passwd`.
+Both are written as open gaps until Kura. The guard in `MAKE_HOME` above keeps the one promise
+that matters across an `accountd` restart: a new user never gets a uid that still owns files.
 
 **More than 16 groups.** [decided, details ruling D, 76-D14] Today `groups_of` truncates
 silently at `MAX_GROUPS` (16, the primary group included), `logind`'s probe copies at most 16,
@@ -383,14 +510,20 @@ prints a warning. The override is a file `conf/timezone.local` in `dev/os/conf` 
 rule; if present it wins over the Mac's. A rule is checked with the same parser the system uses
 before it goes into the image. The test configuration `user/testconf/console.conf` names a
 fixed rule (`CET-1CEST,M3.5.0,M10.5.0/3`), so test images do not depend on the machine that
-builds them.
+builds them. **`host` exists at build time only.** [ruling C, 76-C8, m8] xtask resolves it
+before the file goes into the image; the run-time parser in `sumi-config` refuses `host` like
+any other invalid rule, so nothing on Sumi ever sees it. `sumi-config`'s tests that parse
+`user/conf/console.conf` directly first substitute a fixed rule for `host` through the same
+function xtask uses. The time zone stays changeable by an installer later (the owner, [ruling
+C, 76-C6]).
 
 **Per user.** [ruling D, 76-D18] `logind` reads `timezone` from `/boot/etc/console.conf` and
 sets `TZ` to it in every session's environment, beside `HOME`, `USER` and the rest (read: the
 list in `user-std/logind/src/session.rs`'s module docs). A user overrides it with `export
 TZ=…`. musl reads `TZ` already; a C program's `localtime` follows it. musl also accepts a `TZ`
-naming a file, which Sumi does not ship; such a value gives UTC with musl's own fallback, and a
-marked (`sudo`) program ignores a file `TZ` anyway (A8).
+naming a file, which Sumi does not ship; such a value gives UTC with musl's own fallback. A
+marked (`sudo`) program ignores a file `TZ` (A8), and `privd` passes on only a `TZ` without `/`
+that `Rule::parse` accepts (5.1), so no file `TZ` reaches a root program's children either.
 
 **One parser.** [ruling D, 76-D17] A new `no_std` crate, `crates/sumi-tz`, with no allocation:
 `Rule::parse(&str)`, and `Rule::local(utc_seconds) -> Local { offset_seconds, abbreviation,
@@ -434,9 +567,10 @@ test      41  2.1M  0:00.84  fude
 - `ps` with no arguments: the processes of the caller's login session (its session job and
   everything below it).
 - `ps -a`: every process on the system with its user, the services too, after the admin box.
-- MEM is resident memory (76-D23), TIME the CPU time used, COMMAND the command line the starter
-  declared, or the process name in brackets if it declared none (the services, which `init`
-  starts).
+- MEM is the process's own resident memory (76-D23; device mappings such as `dispd`'s
+  framebuffer are not counted, and `ps --help` says so: [ruling C, 76-C8, m8]), TIME the CPU
+  time used, COMMAND the command line the starter declared, or the process name in brackets if
+  it declared none (the services, which `init` starts).
 - User names come from `/svc/accounts` (`LOOKUP_UID`), numbers if the lookup fails.
 
 **What the kernel has today** (read). `job_list(h, pids, cap)` (syscall 23) lists the pids of a
@@ -454,7 +588,13 @@ pages a process has in use.
    `READ`. `JOB_RIGHTS` and `APP_JOB_RIGHTS` gain `READ`, so every handle that could list
    before still can. A `READ`-only duplicate (H2: rights only shrink) can list and describe and
    nothing else: no `MANAGE` (no kill, no `job_open_process`), no `SPAWN`. `INSPECT` stays the
-   spawner's alone (H7, the SIP rule in `sumi-abi`'s tests).
+   spawner's alone (H7, the SIP rule in `sumi-abi`'s tests). **`READ` is required; `MANAGE`
+   alone no longer lists.** [ruling C, 76-C8, m1] The ktest `job_rules`' checks 18 and 19,
+   which assert today that a `READ`-only duplicate is refused `job_info` and `job_usage`, flip;
+   a new check gives a handle `MANAGE` without `READ` and is refused all four calls. The kernel
+   ktests that build job rights by hand as `MANAGE | SPAWN` (`kernel/src/user/mod.rs`, near
+   lines 2839 and 3193) gain `READ` where they list. J10's "with `MANAGE`" becomes "with
+   `READ`".
 2. **`process_info(job, pid, out)`**, syscall 78 (`SYS_VMO_FREEZE` is 77, the last, read).
    [ruling D, 76-D21] For a live process `pid` in the subtree of `job` (with `READ`), it writes
    a `ProcessInfo`: pid, uid, gid, app, state (running, suspended, ended), number of live
@@ -473,7 +613,9 @@ pages a process has in use.
    address-space lock that grows with the mapping. The counter is read without the lock. A page
    shared with other processes (the image's code, a library) counts in each, as Linux's RSS
    does. A ktest maps, touches, gives back and unmaps in every way the kernel has and compares
-   the counter with a walk after each step.
+   the counter with a walk after each step. Device mappings (hardware objects mapped by a
+   driver or `dispd`) are not counted: the counter is the process's own memory, not the
+   machine's. [ruling C, 76-C8, m8]
 5. **A command line.** [ruling D, 76-D24] `SpawnArgs` gains `cmdline: *const u8` and
    `cmdline_len: u32` at its end (as `interp_vmo` was added in 7.7, read): at most
    `SPAWN_CMDLINE_MAX` (256) bytes of UTF-8, checked as `process_name_ok` checks a name (no
@@ -490,12 +632,17 @@ starts a handle `session`: its own `session` if it was given one, else a `READ`-
 of its `job`. `std` passes a `session` it holds on to the children it starts unless the starter
 names one, so `env ps` works too. A program without `session` (one a service started) lists its
 own job's subtree, which its `job` handle allows. A program learns pids, names, command lines
-and usage of its own session, as on Linux; nothing outside it.
+and usage of its own session, as on Linux; nothing outside it. Two edges [ruling C, 76-C8, m2
+and m3]: a launch narrowed by `only` or `always` gets no `session` (a narrowed program should
+not read the session's command lines; it lists its own job's subtree); and `privd` passes no
+`session` to a root program, so under `sudo fude` a `ps` lists only the requester's job (the
+`sudo` pipeline's), not the session. `ps --help` says so.
 
 **`ps -a`.** [ruling D, 76-D26]
 
 - A new `privd` action `processes.list` (no target), policy `group=admin password=yes`,
-  `remember=5m` in the shipped policy and `remember=0` in the test policy, as `run-as-root`.
+  `remember=5m` in the shipped policy and `remember=0` in the test policy, as `run-as-root`
+  [ruling C, 76-C7].
 - `privd` holds a `READ`-only duplicate of the root job: a new `init` grant `process_list`
   (`grants = identity_authority process_list` on `[service privd]`), which `sumi-config`
   accepts for `privd` alone, by a test as `code_authority_only_for_inits_children` does for the
@@ -524,6 +671,10 @@ Fude's launcher asks for it before each launch that gives a program the console'
 place of handing on the stream it took at the run's start. The program that saw end of input
 has the closed one; the next one gets the new one. One round trip per launch that reads the
 terminal. A program started in the background gets no console stdin today and still gets none.
+**One pending stream per job.** [ruling C, 76-C8, I8] `consoled` holds at most one new stream
+per job not yet taken; a second Ctrl+D before a `TakeInput` replaces it. If the new stream
+cannot be made (`NoMemory`), Ctrl+D behaves as today (the stdin closed, no new stream) and
+`consoled` logs it once.
 
 #### 5.5.2 Type-ahead survives a command's end
 
@@ -533,10 +684,12 @@ stream without waiting, and puts it back in front of the console's type-ahead qu
 (`TYPEAHEAD_MAX` bounds it; what does not fit is dropped and the bell sounds once). It knows
 the boundaries of the lines it delivered and which were typed with echo off (it records, per
 delivered line, its length and whether it was unseen, a small queue bounded by the stream's
-ring); unseen lines are dropped, as D9's rule wants. Fude's editor then reads the queue first:
-complete lines run one by one as typed, a partial line appears in the editor, as bash does.
-Host tests in `consoled`'s `Jobs` tests; a boot step types `sleep 2` then `echo typed` before
-`sleep` ends and sees `typed`.
+ring); unseen lines are dropped, as D9's rule wants. **Only cooked input comes back.** [ruling
+C, 76-C8, m4] Bytes delivered while the job had line input off (raw mode: kibi, `read -n 1`)
+are marked in the same record and dropped too, so a program's leftover escape sequences never
+reach the prompt. Fude's editor then reads the queue first: complete lines run one by one as
+typed, a partial line appears in the editor, as bash does. Host tests in `consoled`'s `Jobs`
+tests; a boot step types `sleep 2` then `echo typed` before `sleep` ends and sees `typed`.
 
 #### 5.5.3 `&` gives pids for every list
 
@@ -558,9 +711,11 @@ other `&` list runs in a Fude of its own:
    removes. `$!` is the child Fude's pid at once. `kill %1`, `wait %1`, `wait $!` and `jobs -l`
    reach it as a process. The programs it starts are in its job, below its pipeline job, so a
    kill of the job ends them all.
-4. Readonly variables are recreated readonly. What text cannot carry (open fds other than 0 to
-   2, coprocesses) is not carried; a list that uses one is run as a task as today, with a line
-   saying why.
+4. Readonly variables are recreated readonly. Open fds from 3 up are not text: the child Fude
+   gets them as any program does, through pumps as `fd:N` (5.5.4) [ruling C, 76-C8, I7].
+   Whether a list uses one cannot be told from its text (a function it calls, or `eval`, may
+   use fd 3), so they are always passed. Only coprocesses cannot be carried; a list while a
+   coprocess is open runs as a task as today, with a line saying why.
 
 Without the hook (scripts, tests on the Mac), `&` lists stay tasks as upstream.
 
@@ -575,13 +730,17 @@ only 0 to 2 (read: `user-std/sumi-posix/src/start.rs`).
 
 [ruling D, 76-D31]
 
-- The launcher hands every open fd of the launch request from 3 up, as `fd:N` (a stream end) or
-  `fd:N:file` (a file connection), the same names `std`'s `Command` uses for 0 to 2.
+- The launcher hands every open fd of the launch request from 3 up as `fd:N`, a stream fed by a
+  pump, as it does 0 to 2. [ruling C, 76-C8, I7; amends 76-D31] The launcher's rule L10 (its
+  module header in `fude/src/sumi/launcher.rs`) holds: a file is never handed on as
+  `fd:N:file`. One pump per file keeps one shared offset, as Unix's open-file description does;
+  two programs given one file connection each would not share it. Each passed fd costs a pump
+  thread for the program's life.
 - At most 32 of them; past that the start is refused with `fude: PROG: too many open files to
   pass (at most 32 besides 0 to 2)`. 32 leaves room in `SPAWN_MAX_HANDLES` (64) for the fixed
   handles, which the launcher's host test sums.
-- `sumi-posix` takes every `fd:N` and `fd:N:file` the start-up message has, so a C program sees
-  `3>file` as fd 3.
+- `sumi-posix` takes every `fd:N` the start-up message has, so a C program sees `3>file` as fd
+  3; it also takes `fd:N:file`, for starters other than Fude that pass a file connection.
 - A Rust program takes them by name with `std::os::sumi::startup::take("fd:3")`, which exists
   (read); no `std` change.
 
@@ -592,7 +751,13 @@ connection, so the 16th stage of a pipeline gets `no terminal for …`. [ruling 
 `CONNS_PER_JOB` becomes 64. A connection is a channel, paid by `consoled` from its kernel bytes
 (each console's `kernel_bytes:7M`); 16 jobs of 64 connections is 1024 channels at most per
 console, which the builder measures against the cap and records. A stage past 64 still runs
-without a terminal and the line stays.
+without a terminal and the line stays. **The console's memory.** [ruling C, 76-C8, I8] D13 (5)
+leaves about 0.85 MiB above 16 jobs in the 7M console cap (`JOB_KERNEL_BYTES`,
+`FULL_KERNEL_BYTES`, `fits.rs` in `consoled`). The pending stream of 5.5.1, the kept read end
+of 5.5.2 and four times the connections can pass it together. So `JOB_KERNEL_BYTES` grows by
+one stdin stream and the extra channels, as measured; each console's cap and the `consoles`
+supervisor's 35M follow, as `fits.rs` computes them; and the root-frames floors
+(`ROOT_FRAMES_FLOOR`, and the Doom boot's of 5.9) are measured again.
 
 #### 5.5.6 `wait PID` returns that process's status
 
@@ -677,10 +842,12 @@ execute"). The narrowing still fails closed.
   says a server "may refuse or ignore" (read). `serve::Handler` gains `fn open_flags(&self) ->
   u32`, the flags the server honours, default `NODE | DIRECTORY`. `serve::Server` refuses an
   open that asks for `WRITE`, `CREATE`, `EXCLUSIVE` or `TRUNCATE` the handler does not honour
-  with `ACCESS_DENIED`, and an unknown bit with `INVALID`, before the handler sees it. Every
-  implementor is checked (`init`, `echo`, the driver helper, the test programs, `virtio-blk`,
-  `rtc`, `devd`, `sysfsd`, `accountd`, `dispd`, `termtest`, `logind`, `consoled`, `privd`,
-  `ramfsd`); `ramfsd` declares all of them, the read-only ones none.
+  with `ACCESS_DENIED`, before the handler sees it. An unknown bit stays `BAD_MESSAGE`:
+  `sumi-proto` already refuses bits outside `OPEN_FLAGS` when it decodes the open [ruling C,
+  76-C8, m5; amends 76-D40]. Every implementor is checked (`init`, `echo`, the driver helper,
+  the test programs, `virtio-blk`, `rtc`, `devd`, `sysfsd`, `accountd`, `dispd`, `termtest`,
+  `logind`, `consoled`, `privd`, `ramfsd`); `ramfsd` declares all of them, the read-only ones
+  none.
 
 ### 5.8 Test speed (decision 8, task 8)
 
@@ -766,16 +933,33 @@ stays open.
     A8): a made view in which `/bin/id` is a program of `/tmp` that prints `fake`. Before,
     `sudo env id` printed `fake` as uid 0; after, it prints the real `id`'s `uid=0`.
   - A made view in which `/tmp/x` is another file: `sudo cat /tmp/x` prints the real one.
-  - Both steps are checked to fail with task 1 taken out.
+  - The `PATH` route: `PATH=/tmp/x:/bin sudo env id` with an executable `/tmp/x/id` that prints
+    `fake` runs the image's `id` (`uid=0`). The `HOME` route: `HOME=/tmp/h sudo fude -c 'echo
+    $HOME'` with a `/tmp/h/.config/fude/init` that prints `fake` shows root's home and no
+    `fake`. [76-C8, I1]
+  - Every one of these steps is checked to fail with task 1 taken out.
+  - `privd` host tests: `root_environment` keeps exactly `TERM`, `LANG`, `LC_*` and a valid
+    `TZ`, sets the rest, drops a `TZ` with `/`; the box text holds the command line (I2); a
+    ninth live root program of one app is `BUSY` (I9); the group test fails for a user taken
+    out of `admin` while his stamp still says `admin` (I10).
 - **Accounts.**
-  - `sumi-accounts` host tests: uid choice, refusals, own group removed, 16 groups at load, the
+  - `sumi-accounts` host tests: uid choice (a fixture where uid n is free but gid n is a group:
+    n is skipped), an explicit gid 10 refused, a removed uid refused, system accounts refused
+    as targets of `REMOVE_USER` and `SET_GROUPS`, own group removed, 16 groups at load, the
     record's round trip and its equality with xtask's files.
-  - `privd`: each grant passes its one request.
-  - `ramfsd`: `MAKE_HOME`, `REMOVE_HOME`, `remove_tree` on a deep tree.
+  - `privd`: each grant passes its one request; an `accounts.add` grant refuses a request with
+    any field the tool may not set (K1); an `accounts.groups` grant refuses a list other than
+    its target's (I3).
+  - `ramfsd`: `MAKE_HOME` (and `EXISTS` for a uid that owns nodes, I6), `REMOVE_HOME` with and
+    without `recursive` (a skeleton-only home is empty; one changed byte of the skeleton is
+    not), `remove_tree` on a deep tree.
   - xtask: a fixture with 17 groups is refused.
   - In `login-admin`, `shelltest` runs `useradd bob`, `passwd bob`, `usermod -aG admin bob` and
-    `userdel bob`, through the box. In between, a login as `bob` on another console shows his
-    home, `id`, and `userdel bob` refused while he is logged in.
+    `userdel bob`, through the box, each box's text checked (the groups box names the list). In
+    between, a login as `bob` on another console shows his home, `id`, and `userdel bob`
+    refused while he is logged in. Then `useradd carol`, a file written in her home as `carol`,
+    `userdel carol` refused (`holds files`, nothing removed), `userdel -r carol` done. `userdel
+    root` refused.
 - **The time zone.**
   - `sumi-tz` against the Mac's C library.
   - `sumi-config`: the new rule, `host`, and the old `UTC+HH:MM` refused.
@@ -787,12 +971,14 @@ stays open.
   - ktests: `READ`-only handles list but cannot kill or open; `process_info` answers `NotFound`
     outside the subtree; CPU time grows with a spinning thread and keeps ended threads' share;
     the resident counter equals a walk; the command line is checked and charged.
-  - `fude-tools`: `ps` shows `fude` and `ps` itself with their command lines.
+  - `fude-tools`: `ps` shows `fude` and `ps` itself with their command lines. `only /tmp -- ps`
+    shows only its own job.
   - `login-admin`: `ps -a` after the box shows `[init]`, `[dispd]` and the session's processes
     with user names; refused for `guest` by policy.
 - **Fude.**
-  - Host tests in `consoled` (`TakeInput`, the type-ahead drain with unseen lines dropped) and
-    in Fude (the prelude round trip, the fd budget, the remembered statuses).
+  - Host tests in `consoled` (`TakeInput`, one pending stream a job and today's behaviour on
+    `NoMemory`, the type-ahead drain with unseen and raw-mode lines dropped) and in Fude (the
+    prelude round trip, the fd budget, the remembered statuses).
   - `fude-jobs`:
     - `cat; cat` with Ctrl+D twice.
     - Type-ahead during `sleep`.
@@ -823,28 +1009,38 @@ says so.
 ## 7. Invariants to add and amend
 
 - **A8** is rewritten: the three locks now reach one step down because the view is the
-  system's. "What it does not cover" shrinks to what is left: the asker's environment (minus
-  `LD_*`) and working directory still reach the program, by design.
-- **A6** gains the three account actions and `processes.list`, and the rule that one account
-  change runs at a time.
+  system's. Lock 1 becomes "a fresh environment" (76-C5, I1): `privd` builds it, and the `LD_*`
+  strip is a subset. "What it does not cover" shrinks to what is left by design, as on Linux:
+  the asker's arguments choose what runs (`sudo env /tmp/evil`), and the asker's working
+  directory and a valid `TZ` reach the program (I2). The "Why"'s promise that the password
+  never goes to code the box did not name is dropped; the box now shows the command line.
+- **A6** gains the three account actions and `processes.list`; the rule that one account change
+  runs at a time; that a grant checks the request's fields against what the box named (K1, I3);
+  that the policy's group test also needs the group in `accountd`'s current `GROUPS_OF` (I10);
+  and that at most 8 root programs of one requesting app live at once, under `nsd`'s
+  system-wide 64 derived views per app (I9).
 - **A1**'s open gap shrinks (5.7).
 - **A3** is unchanged (no new holder of the identity authority).
 - **F1** says that homes are made and removed while the system runs, only through
   `/admin/homes`, kept in `privd`'s view alone. Its `homes_for_root_and_every_person` stays for
   the start.
-- **F2**: the home's charge goes to the new uid.
+- **F2**: the home's charge goes to the new uid; `MAKE_HOME` refuses a uid that already owns
+  nodes (I6).
 - **N10**: `privd` remains the one service deciding by user and group; `ramfsd`'s admin node
   decides by capability.
 - **H1** and **J5**: `READ` on a job and what it allows.
-- **J10** extends to `job_list` and `job_usage` taking `READ`.
+- **J10** extends to `job_list` and `job_usage` taking `READ`; "with `MANAGE`" becomes "with
+  `READ`", and `MANAGE` alone no longer lists (m1).
 - A new **J14**: `process_info` tells only about the subtree, the command line is the starter's
-  word, CPU time and resident pages are kept exactly.
+  word, CPU time and resident pages are kept exactly, device mappings not counted (m8).
 - **H7** is unchanged and says that `process_info` reads no memory.
-- **P2**: the `session` handle, and `fd:N` from 3 up.
+- **P2**: the `session` handle (none for narrowed launches or root programs, m2, m3), and
+  `fd:N` from 3 up, through pumps, L10 kept (I7).
 - **D9**, **D10** and **D13**: `EndOfInput` makes a new stream, `TakeInput`, type-ahead taken
-  back with unseen lines dropped, 64 connections a job.
+  back with unseen and raw lines dropped (m4), at most one pending stream a job, 64 connections
+  a job, `JOB_KERNEL_BYTES` and the consoles' caps as measured (I8).
 - **P3**: an `&` list in a Fude of its own.
-- **V5**: the Doom boot's floor.
+- **V5**: the Doom boot's floor, and both floors measured again after I8.
 - **T8**: seven patches.
 - **M9** and **P11**, the static program's paragraph: `.data.rel.ro` is protected.
 - **L7**'s list: the thread-sum hold.
@@ -852,27 +1048,37 @@ says so.
   - 3 (init's grants) adds `process_list`.
   - A new line: `privd`'s view is as wide as a session's, so a fault in `privd` that opened a
     path would reach what a session reaches.
-- Open gaps: R4's lines in A8's paragraph go; the A1 line shrinks; a new line says that
-  `process_info`'s command line can be anything the starter wrote, within the rules for a name.
+- Open gaps: R4's lines in A8's paragraph go; the A1 line shrinks; a new line: `accountd`'s and
+  `ramfsd`'s restarts lose the accounts and homes changed at run time, until Kura (I6); a new
+  line: `userdel` checks sessions before it removes and `logind` ends a session whose account
+  is gone after its start, so a login racing a removal is cut short rather than refused (m7); a
+  new line says that `process_info`'s command line can be anything the starter wrote, within
+  the rules for a name.
 
 The "As of" line names phase 7.6 and lists the entries changed.
 
 ## 8. Security
 
-- **`sudo`.** The asker now chooses the arguments, the environment (without `LD_*`) and the
-  directory; never the files, the programs or the libraries. The box names the first program;
-  everything it starts comes from the system's view. That is Linux's model, with no custom
-  view.
+- **`sudo`.** The asker now chooses the arguments and the directory, and passes on only `TERM`,
+  `LANG`, `LC_*` and a valid `TZ`; never the files, the programs, the libraries or the search
+  path. The arguments choose what runs, as on Linux, and the box shows them (I2). The box names
+  the command line; everything it starts comes from the system's view. That is Linux's model,
+  with no custom view.
 - **`privd` grows.** Its view gains `/svc`, `/tmp`, `/home` and `/dev`, and its grants gain
   `process_list`. It still opens nothing it hands over: the view goes to the program as a view,
   whose opens carry the program's stamp. A fault in `privd` would reach more than before; the
   new trust-assumption line says so.
 - **Accounts.**
-  - Each change needs `admin` membership, the asker's password and a box naming the change.
-  - A grant passes one request of one kind for one name.
+  - Each change needs `admin` membership (in the stamp and in the current group list, I10), the
+    asker's password and a box naming the change, groups included (I3).
+  - A grant passes one request of one kind for one name, with the fields the box named; `privd`
+    builds an `AddUser` itself (K1).
+  - System accounts cannot be removed or regrouped (I4).
+  - Nothing a user wrote is removed without `-r` (76-C2).
   - Changes are serialised.
-  - Uids are never reused in a boot, so a new user never inherits a removed user's `/tmp`
-    files.
+  - Uids and gids are picked free and never reused in a boot, and `MAKE_HOME` refuses a uid
+    that owns files, so a new user never inherits a removed user's files, even after an
+    `accountd` restart (K1, I6).
   - A new user's home is made by `ramfsd` on `privd`'s word, not on the new user's.
   - `REMOVE_HOME` checks the owner.
 - **`ps`.**
@@ -887,10 +1093,11 @@ The "As of" line names phase 7.6 and lists the entries changed.
 
 ## 9. Done when
 
-1. `sudo` gives the root program the system's view; the boot step with a made view prints the
-   real program's output.
-2. `useradd`, `userdel`, `usermod` work through the box in `login-admin`; a new user logs in to
-   their new home; more than 16 groups is refused at build, at load and at `usermod`.
+1. `sudo` gives the root program the system's view and a fresh environment; the boot steps with
+   a made view, a `PATH` and a `HOME` of the asker's print the real program's output.
+2. `useradd`, `userdel` (with and without `-r`), `usermod` work through the box in
+   `login-admin`; a new user logs in to their new home; more than 16 groups is refused at
+   build, at load and at `usermod`.
 3. `date`, `ls -l`, `uptime` and the status row show local time by the image's rule and the
    user's `TZ`; the image's rule comes from the Mac or `conf/timezone.local`.
 4. `ps` and `ps -a` show what 5.4 says.
@@ -907,13 +1114,21 @@ The "As of" line names phase 7.6 and lists the entries changed.
 In the owner's order. Each task is one reviewed change with its tests, merged on its own.
 Kernel tasks go to the strongest model.
 
-1. **The `sudo` view.** Deliverable: 5.1; the keep list in `sumi-config`; `privd`'s `ns` in
-   both configurations; hole (4); A8 and O1 rewritten. Test: host tests; the two `fude-libs`
-   steps, each seen failing without the change.
+1. **The `sudo` view and environment.** Deliverable: 5.1; the keep list in `sumi-config`;
+   `privd`'s `ns` in both configurations (without `/admin/homes`, m6); the fresh environment
+   (76-C5, I1); the command line in the box (I2); at most 8 live root programs per app (I9);
+   the group test against `GROUPS_OF` (I10); hole (4); A8, A6 and O1 rewritten. Test: host
+   tests; the four `fude-libs` steps (made view twice, `PATH`, `HOME`), each seen failing
+   without the change.
 2. **Accounts.** Split in three if the review asks:
-   - (a) The 16-group refusals; `sumi-accounts`' uid choice, group removal and record.
-   - (b) `ramfsd`'s `/admin/homes`; `privd`'s three actions and grants; `SESSIONS_OF_UID`.
-   - (c) The tools and brush patch 16.
+   - (a) The 16-group refusals; `sumi-accounts`' and `accountd`'s uid and gid pick and
+     explicit-number rule (K1), system accounts refused as targets (I4), group removal and
+     record.
+   - (b) `ramfsd`'s `/admin/homes` (`MAKE_HOME` with the owned-nodes guard, I6; `REMOVE_HOME`
+     with `recursive` and the skeleton rule, I5) and `privd`'s `ns` gaining it (m6); `privd`'s
+     three actions and grants, building the `AddUser` itself (K1) and checking the groups list
+     (I3); `SESSIONS_OF_UID`; `logind`'s look-up after a session starts (m7).
+   - (c) The tools (`userdel -r`, 76-C2) and brush patch 16.
 
    Test: host tests; the `login-admin` steps (the boot itself is made in task 8; until then the
    steps run at the end of the login boot, and task 8 moves them).
@@ -926,13 +1141,15 @@ Kernel tasks go to the strongest model.
    - (b) **The overlay**: 5.11; one toolchain rebuild.
    - (c) **`ps`**, Fude's `session`, `processes.list`, `init`'s grant.
 5. **Fude.**
-   - (a) Ctrl+D and type-ahead (`consoled` and Fude).
-   - (b) fds 3 and up, 64 connections, the uid, the `always` line.
+   - (a) Ctrl+D and type-ahead (`consoled` and Fude), with one pending stream a job, raw input
+     dropped, and `consoled`'s caps measured and raised (I8, m4).
+   - (b) fds 3 and up through pumps (I7), 64 connections, the uid, the `always` line; no
+     `session` for narrowed launches (m3, which needs 4c's `session`).
    - (c) `wait PID` (brush patch 17).
    - (d) `&` lists in a Fude of their own.
 6. **Tools.** `sumi-args`' number flag; `rm -r`; `SET_TIMES` in `ramfsd` and `touch`; `grep`.
-7. **System.** The idle timeout; the wipes; the process cap; the open flags. The `NO_MEMORY`
-   arm is already in from 4b; this task adds its boot step.
+7. **System.** The idle timeout; the wipes; the process cap; the open flags (unknown bits stay
+   `BAD_MESSAGE`, m5). The `NO_MEMORY` arm is already in from 4b; this task adds its boot step.
 8. **Test speed.** `login-admin`, `fude-jobs`, `fude-tools`; the three boots over 80 s brought
    under it; the steps of earlier tasks moved to their boots; the times table.
 9. **7.8's leftovers.** The Doom floor; the room line.
@@ -962,12 +1179,20 @@ against the code, three full runs.
 8. **`grep` grows past what the image affords.** The size is measured; if it passes 1 MiB,
    `unicode-case` alone is kept and `\w` stays ASCII, written in the follow-ups.
 9. **The toolchain rebuild of 4b fails or takes long.** It is one task, early, alone.
+10. **`consoled`'s caps grow** (I8). Raising `JOB_KERNEL_BYTES` raises the consoles' and the
+    supervisor's caps and lowers what is left at the root; the floors are measured again in the
+    same task, and if the login boot's falls under `ROOT_FRAMES_FLOOR`, `CONNS_PER_JOB` comes
+    down (32) before any floor does.
+11. **A pump per passed fd** (I7) costs a thread for the program's life. 32 fds is 32 threads,
+    inside the session's thread cap of 76-D39 only if few run at once; the cap's measurement
+    includes a run with fds passed.
 
 ## 12. Left to the builder
 
 - Message layouts and ordinals of `MAKE_HOME`, `REMOVE_HOME`, `SESSIONS_OF_UID`, `TakeInput`,
   the `processes.list` reply, and `ProcessInfo`'s field order, within the bounds given.
-- Whether `useradd -G` ships or waits for `usermod` (5.2).
+- Whether `useradd -G` ships or waits for `usermod` (5.2); if it ships, its box names the list
+  (I3).
 - The exact step lists that move between boots, keeping each under 80 s.
 - Where `local_zone()` caches the rule in the tools.
 - The `ps` column widths.
@@ -1019,10 +1244,86 @@ against the code, three full runs.
     the owner.
 12. **Build shape.** One phase, in the order 1 to 10, built task by task and merged per
     reviewed task, as in 7.7 and 7.8.
+13. **The go, after the design.** "If you can answer the questions please proceed to building
+    the phase". The controller's rulings below are made under it.
 
 Standing rules applied throughout: no root or uid-0 gates; invariants kept in
 `docs/invariants.md`; every boot under about 80 s, none over 100 s; host tests and boots as
 proofs.
+
+**The controller's rulings** (2026-12-11, under the owner's go, decision 13; cost if wrong).
+76-C1 to 76-C7 answer the seven points my first draft left for the owner
+(`.superpowers/phase7_6-controller-rulings.md`); 76-C8 accepts the builder check
+(`.superpowers/phase7_6-builder-check.md`) as it proposes. Each of 76-C8's items is listed with
+its own cost.
+
+- 76-C1. The login split stays (76-D44): the owner's aim is a faster suite, which the split
+  plus bringing `fude`, `fude-pipes` and `fude-editor` under 80 s serves. *Cost:* more boots to
+  maintain.
+- 76-C2. `userdel NAME` removes the home only if it is empty; a home with files needs `userdel
+  -r NAME`, else the tool refuses, says so and removes nothing; nothing a user wrote is deleted
+  without asking. Amends 76-D9. *Cost:* one more flag and a refusal path.
+- 76-C3. `&` lists in a Fude of their own (76-D30) are in scope. *Cost:* two to four days.
+- 76-C4. TCC patch 7, as recommended (76-D48). *Cost:* seven patches to carry.
+- 76-C5. Linux's `env_reset` under `sudo`: `TERM`, `TZ`, `LANG`, `LC_*` kept; `PATH=/bin`;
+  `HOME`, `USER`, `LOGNAME` from root's account (`HOME=/` without one); `SUDO_USER`,
+  `SUDO_UID`, `SUDO_GID` the asker's; everything else dropped; the directory kept. *Cost:* a
+  script that relied on its own variables under `sudo` loses them, as on Linux.
+- 76-C6. The time zone comes from the building Mac (76-D16); an installer changes it later.
+  *Cost:* an image built elsewhere carries that machine's zone.
+- 76-C7. `ps -a`'s grant is remembered 5 minutes in the shipped policy, as `run-as-root`.
+  *Cost:* five minutes in which a program of the admin's session can list the system without a
+  box.
+- 76-C8. Every answer of the builder check, as proposed:
+  - K1. `privd` builds the `AddUser` from the name and full name only and refuses other field
+    values; `accountd` picks the smallest n ≥ 1000, < 65534, with uid n and gid n both free and
+    never given or removed this boot; any other explicit uid or gid is refused. Amends 76-D7
+    and 76-D8. *Cost:* an admin cannot choose a uid, a gid, a home or a shell at run time.
+  - I1. 76-C5 folded into task 1; A8's lock 1 becomes a fresh environment; `fude-libs` steps
+    for the `PATH` and `HOME` routes; `TZ` kept only without `/` and, after task 3, only if it
+    parses. *Cost:* task 1 grows; `COLORTERM` and `EDITOR` are dropped under `sudo` (root's
+    `kibi` loses true colour).
+  - I2. A8 states that the arguments choose the code under `sudo`, as on Linux, and the box
+    shows the command line. *Cost:* A8 promises less than its "Why" did; a long command line is
+    cut in the box.
+  - I3. The groups box names the list; the grant passes only that list. *Cost:* a longer target
+    and box text.
+  - I4. Uids below 1000 and 65534 are refused as targets of `REMOVE_USER` and `SET_GROUPS`, a
+    property of the account, not a gate on the caller. *Cost:* root's groups cannot change at
+    run time.
+  - I5. A home holding only unchanged skeleton files is empty; the home goes first, in one
+    atomic `REMOVE_HOME`, then the user, with `MAKE_HOME` again if the user's removal fails.
+    *Cost:* `ramfsd` keeps the skeleton's bytes; a failed removal after `-r` leaves a fresh
+    skeleton, the files gone.
+  - I6. `accountd`'s and `ramfsd`'s restarts losing run-time changes are open gaps until Kura;
+    `MAKE_HOME` refuses a uid that owns any node. *Cost:* an `accountd` restart can still bring
+    back a removed user (with no home if it was removed).
+  - I7. fds 3 and up go through pumps as `fd:N`, L10 kept; the child Fude of an `&` list gets
+    them the same way; only coprocesses fall back to a task. Amends 76-D31. *Cost:* a thread
+    per passed fd.
+  - I8. One pending stdin stream per job; `consoled`'s caps measured and raised; on `NoMemory`
+    at Ctrl+D, today's behaviour. *Cost:* less room at the root; the floors measured again.
+  - I9. At most 8 live root programs per requesting app; A6 states the system-wide 64. *Cost:*
+    a ninth `sudo` of one session waits for one to end (`BUSY`).
+  - I10. The policy's group test also needs the group in `accountd`'s current `GROUPS_OF`.
+    *Cost:* one more request per decision; `accountd` down means every group-ruled action is
+    refused.
+  - m1. `READ` required; `MANAGE` alone no longer lists; `job_rules` checks 18 and 19 flip;
+    ktests with hand-built rights gain `READ`. *Cost:* churn in ktests.
+  - m2. Under `sudo fude`, `ps` lists the requester's job, not the session; said in `ps
+    --help`. *Cost:* a less useful `ps` as root.
+  - m3. Narrowed launches get no `session`. *Cost:* `ps` under `only` shows its own job only.
+  - m4. Type-ahead drains only cooked deliveries. *Cost:* keys typed during a raw-mode program
+    are lost at its end.
+  - m5. Unknown open bits stay `BAD_MESSAGE`. Amends 76-D40. *Cost:* none known.
+  - m6. `/admin/homes` joins `privd`'s view in task 2, with `ramfsd`'s publish. *Cost:* none
+    known.
+  - m7. `logind` looks the uid up again after starting a session and ends it if the account is
+    gone. *Cost:* one more request per login; a racing login is cut short after its start
+    rather than refused.
+  - m8. `timezone = host` is resolved by xtask at build time only; the run time refuses it. MEM
+    counts the process's own resident pages, device mappings excluded, and says so. *Cost:*
+    `dispd`'s MEM looks smaller than the memory it maps.
 
 **My rulings, designer's calls** (cost if wrong):
 
@@ -1031,9 +1332,9 @@ proofs.
   at once (intended).
 - 76-D2. `RunAsRoot` keeps six handles; the `ns` slot is closed unread. *Cost:* one handle sent
   for nothing on every `sudo`; a later protocol version can drop it.
-- 76-D3. The working directory is passed as a path, unchecked. *Cost:* a directory that exists
-  only in the asker's view gives the program a working directory that resolves to nothing;
-  relative paths fail.
+- 76-D3. *The environment beside it: 76-C5.* The working directory is passed as a path,
+  unchecked. *Cost:* a directory that exists only in the asker's view gives the program a
+  working directory that resolves to nothing; relative paths fail.
 - 76-D4. `PROGRAM_ROOTS`' `/sys/` narrows to `/sys/bin/`; `gives_job` maps `/sys/bin/X` to
   `/bin/X`. *Cost:* `sudo /sys/lib/X` is refused even for a library that is also a program
   (none is today but `libc.so`, run as the loader, which nobody needs as root).
@@ -1042,16 +1343,20 @@ proofs.
 - 76-D6. Three new actions, `accounts.add`, `accounts.remove` and `accounts.groups`, policy as
   `accounts.change`; the grant generalises to `AccountGrant`. *Cost:* three policy lines to
   keep; three box texts.
-- 76-D7. `accountd` picks the uid for uid 0 (at least 1000, one above the highest given or
-  loaded, never one removed in this boot); the gid is a new own group of the same number;
-  `ADD_USER` answers `UserReply`. *Cost:* uids only grow within a boot; an `ADD_USER` client
-  that expected a bare `OK` (only `privd` and tests) changes.
-- 76-D8. An explicit uid below 1000 or 65534 is refused. *Cost:* no system account can be added
-  at run time.
-- 76-D9. `privd` runs one account change at a time; `userdel` refuses a logged-in user (new
-  `SESSIONS_OF_UID`), always removes the home, and removes the user's own group when unused.
-  *Cost:* no way to keep a removed user's home (until Kura's backups); a second admin waits;
-  one more request in the sessions protocol.
+- 76-D7. *Amended by 76-C8 (K1): the pick is the smallest n with uid n and gid n both free,
+  never given or removed this boot, and `privd` builds the `AddUser`.* `accountd` picks the uid
+  for uid 0 (at least 1000, one above the highest given or loaded, never one removed in this
+  boot); the gid is a new own group of the same number; `ADD_USER` answers `UserReply`. *Cost:*
+  uids only grow within a boot; an `ADD_USER` client that expected a bare `OK` (only `privd`
+  and tests) changes.
+- 76-D8. *Amended by 76-C8 (K1): any explicit uid or gid that does not meet the pick's rule is
+  refused.* An explicit uid below 1000 or 65534 is refused. *Cost:* no system account can be
+  added at run time.
+- 76-D9. *Amended by 76-C2 and 76-C8 (I5): the home is removed only if empty, or with `-r`, and
+  before the user.* `privd` runs one account change at a time; `userdel` refuses a logged-in
+  user (new `SESSIONS_OF_UID`), ~~always removes the home~~, and removes the user's own group
+  when unused. *Cost:* no way to keep a removed user's home (until Kura's backups); a second
+  admin waits; one more request in the sessions protocol.
 - 76-D10. `ramfsd` publishes `/admin/homes` (`MAKE_HOME`, `REMOVE_HOME`), kept in `privd`'s
   view alone; `Fs::remove_tree` without recursion. *Cost:* one more admin node and protocol;
   `ramfsd` gains a second way to remove a tree.
@@ -1067,10 +1372,11 @@ proofs.
   groups stops building, with a message.
 - 76-D15. brush patch 16: Fude's `users` asks `/svc/accounts`, falling back to the files.
   *Cost:* one more brush patch; a lookup per `~name` expansion.
-- 76-D16. `timezone` in `console.conf` holds the POSIX rule; `host` is filled by xtask from the
-  Mac's TZif footer, `conf/timezone.local` overrides; the old `UTC±HH:MM` is refused; test
-  images use a fixed rule. *Cost:* an image built on another machine carries that machine's
-  zone; an old `console.conf` stops parsing, with a message.
+- 76-D16. *Confirmed by 76-C6; `host` at build time only, 76-C8 (m8).* `timezone` in
+  `console.conf` holds the POSIX rule; `host` is filled by xtask from the Mac's TZif footer,
+  `conf/timezone.local` overrides; the old `UTC±HH:MM` is refused; test images use a fixed
+  rule. *Cost:* an image built on another machine carries that machine's zone; an old
+  `console.conf` stops parsing, with a message.
 - 76-D17. A `no_std` crate `sumi-tz`, checked against the Mac's C library. *Cost:* one more
   crate; its test binary runs alone.
 - 76-D18. `logind` sets `TZ` in every session; tools read `TZ`, then `console.conf`, then UTC.
@@ -1101,11 +1407,13 @@ proofs.
 - 76-D29. `consoled` drains a run's leftover input back into its type-ahead queue at the run's
   end, dropping unseen lines. *Cost:* `consoled` keeps a read end per run and a queue of line
   marks.
-- 76-D30. Every `&` list that is not a plain pipeline runs in a Fude of its own with a prelude
-  of shell text, when the job-control hook is installed. *Cost:* a process and a start per such
-  list; days of work; state that text cannot carry falls back to a task.
-- 76-D31. Open fds from 3 up are passed as `fd:N`/`fd:N:file`, at most 32; `sumi-posix` takes
-  them. *Cost:* handles per start grow with open fds; a 33rd refuses the start.
+- 76-D30. *Confirmed by 76-C3; fds per 76-C8 (I7).* Every `&` list that is not a plain pipeline
+  runs in a Fude of its own with a prelude of shell text, when the job-control hook is
+  installed. *Cost:* a process and a start per such list; days of work; state that text cannot
+  carry falls back to a task.
+- 76-D31. *Amended by 76-C8 (I7): through pumps as `fd:N` only, L10 kept.* Open fds from 3 up
+  are passed as `fd:N`/`fd:N:file`, at most 32; `sumi-posix` takes them. *Cost:* handles per
+  start grow with open fds; a 33rd refuses the start.
 - 76-D32. `CONNS_PER_JOB` 64. *Cost:* up to four times the channels in `consoled`'s kernel
   bytes.
 - 76-D33. brush patch 17: `wait PID` waits for the process, statuses of the last 64 ended
@@ -1123,21 +1431,23 @@ proofs.
 - 76-D39. Session caps `processes: 128`, `threads: 512`, raised if under four times the
   measured peaks. *Cost:* a session that legitimately needs more is refused, with "not enough
   memory".
-- 76-D40. `Handler::open_flags`; `Server` refuses unhonoured write flags (`ACCESS_DENIED`) and
-  unknown bits (`INVALID`). *Cost:* every server must declare its flags; one that forgets
-  refuses writes it used to take.
+- 76-D40. *Amended by 76-C8 (m5): unknown bits stay `BAD_MESSAGE`.* `Handler::open_flags`;
+  `Server` refuses unhonoured write flags (`ACCESS_DENIED`) and unknown bits (`INVALID`).
+  *Cost:* every server must declare its flags; one that forgets refuses writes it used to take.
 - 76-D41. `sumi-args` gains a number flag per spec. *Cost:* none known.
 - 76-D42. `rm -r` reports each failure and goes on, exit 1. *Cost:* none known.
 - 76-D43. `SET_TIMES` (`0x18`) with Linux's rules; atime not kept. *Cost:* one more file
   request.
-- 76-D44. The login boot is split as decided even though it is no longer the critical path; two
-  more boots; the three over 80 s brought under it. *Cost:* three more boots in every full run.
+- 76-D44. *Confirmed by 76-C1.* The login boot is split as decided even though it is no longer
+  the critical path; two more boots; the three over 80 s brought under it. *Cost:* three more
+  boots in every full run.
 - 76-D45. `grep` with `unicode-perl` and `unicode-case`. *Cost:* a larger `grep` (measured);
   `\p{…}` still refused.
 - 76-D46. The Doom boot's floor is 91 000. *Cost:* a drift of up to 668 frames goes unseen.
 - 76-D47. `Room` writes `at least N KiB`. *Cost:* the parser reads two forms.
-- 76-D48. TCC patch 7 sends `.data.rel.ro*` into the RELRO run (recommended over a script for
-  `libc.a`). *Cost:* seven patches to carry at every update of TCC.
+- 76-D48. *Confirmed by 76-C4.* TCC patch 7 sends `.data.rel.ro*` into the RELRO run
+  (recommended over a script for `libc.a`). *Cost:* seven patches to carry at every update of
+  TCC.
 - 76-D49. kibi's leftovers stay out of scope. *Cost:* they stay open.
 - 76-D50. The idle timeout is a `logind` argument, 5 s in the test configuration. *Cost:* the
   shipped 60 s is shown by host tests only.
