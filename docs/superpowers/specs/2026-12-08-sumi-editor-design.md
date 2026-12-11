@@ -37,8 +37,19 @@ Why B: the owner found kibi "perfect really", and chose kibi's own keys over rew
 ## When [decided]
 Phase 7.6, together with TCC (os-design §7, item 7.6). kibi itself needs only phase 7 (consoles, `std`, spawn), not musl or TCC. Done for 7.6 when a C file can be written in kibi, compiled with TCC and run, all on Sumi.
 
+**Done 2026-12-11:** the fude-kibi boot's last step writes a C file in kibi, compiles it with `tcc` and runs it (`hi.out: written in kibi`).
+
 ## Left to the builder
 - The exact upstream commit to pin (latest master was "Add Ctrl-O to open a file", 2026-10-27, newer than release v0.3.3).
 - Whether the platform file can stay within kibi's 1024-line budget (only matters if we upstream it).
 - Which syntax files ship: all of upstream's, or a chosen set.
 - Tests: kibi's own tests on the host; on Sumi, a boot check that `kibi` opens, edits and saves a file in `/tmp`.
+
+## Update 2026-12-10 (owner talk; checks before the plan)
+- **Syntax files [decided]:** all 52 of upstream's, in the system image at `/sys/share/kibi/syntax.d`, beside Fude's completions in `/sys/share` (phase 7.7's layout; there is no `/share`). `sumi.rs` gives `/sys/share` as kibi's system data folder and `/sys/etc` as its system config folder.
+- **When [decided 2026-12-09]:** build order 7.7 → 7.8 (TCC) → 7.6, so 7.6 checks kibi against the TCC that 7.8 brought. Plan: `docs/superpowers/plans/2026-12-10-sumi-phase7_6-kibi.md` (kibi only; 7.6's fix wave is its own plan).
+- **Pinned commit:** `d42f6e3` (2026-10-27).
+- **Rust version:** kibi asks for 1.99; Sumi's `std` programs build with `nightly-2026-12-01` (rustc 1.102). kibi's 1.99 bump changed no code, and it also checks on 1.98.
+- **The platform file needs nothing new from Sumi.** kibi reads keys with a 0.1 s read timeout (`VMIN 0`, `VTIME 1`): a lone Esc and a pending resize are both seen only when a read comes back empty. `std::os::sumi::terminal` already has what that needs (`wait` with a timeout, `Resized` events, `read_input`, raw mode, size), as crossterm's Sumi backend uses in 7.5b. One trap: the key input's end must become an error, or kibi spins.
+- **Item 5 dropped:** kibi already shows its key help on start, so Sumi adds no reminder line.
+- **kibi's own tests do not run here:** its `rstest` dev-dependency is not in Cargo's cache and nothing is fetched at build time, so the manifest drops `[dev-dependencies]` (as crossterm's did); boots check the port.

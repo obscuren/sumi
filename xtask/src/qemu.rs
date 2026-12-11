@@ -421,6 +421,10 @@ pub enum Step<'a> {
     /// character ([`type_keys`]: printable ASCII and `\n` for Return), each held
     /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
     Type(&'a str),
+    /// Wait this many milliseconds before the next monitor command or typed key; met as soon
+    /// as it is reached (phase 7.6: a program started by a typed line, kibi, has its job in
+    /// front before the keys meant for it are typed).
+    Pause(u64),
     /// The next ordered step must be met within this many seconds of the steps before it
     /// (wall-clock time); met as soon as it is reached.
     Within(u64),
@@ -920,6 +924,17 @@ impl<'a> Script<'a> {
         }
     }
 
+    /// If the script has reached a `Pause` step: meets it and returns its time.
+    fn take_pause(&mut self) -> Option<Duration> {
+        let Some(&Step::Pause(ms)) = self.steps.get(self.next) else {
+            return None;
+        };
+        self.met[self.next] = true;
+        self.next += 1;
+        self.skip_met();
+        Some(Duration::from_millis(ms))
+    }
+
     /// If the script has reached a `Within` step: meets it and returns its seconds and the
     /// index of the step it bounds.
     fn take_within(&mut self) -> Option<(u64, usize)> {
@@ -1039,6 +1054,10 @@ pub fn run_until(
     // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
     let mut not_within: Option<(Instant, u64, usize)> = None;
     let result = loop {
+        if let Some(pause) = script.take_pause() {
+            next_send = next_send.max(Instant::now() + pause);
+            continue;
+        }
         if let Some((secs, step)) = script.take_within() {
             within = Some((Instant::now() + Duration::from_secs(secs), secs, step));
             continue;
@@ -1822,6 +1841,31 @@ mod tests {
         s.sent();
         assert_eq!(s.monitor_commands(), None);
         assert_eq!(s.progress(), Progress::Done);
+    }
+
+    /// Phase 7.6 (kibi): a `Pause` step is met when it is reached and gives its time, which
+    /// holds back the next monitor command or typed key (a program started by a typed line
+    /// has its job in front before the keys meant for it go).
+    #[test]
+    fn pause_holds_back_the_next_command() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "checker",
+                text: "ready",
+            },
+            Step::Pause(1500),
+            Step::Monitor("sendkey ctrl-s"),
+        ];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.take_pause(), None, "not reached yet");
+        assert_eq!(s.feed("  1.000  checker  ready"), Progress::Waiting);
+        assert_eq!(s.monitor_commands(), None, "the pause comes first");
+        assert_eq!(s.take_pause(), Some(Duration::from_millis(1500)));
+        assert!(s.is_met(1));
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey ctrl-s".to_string()]))
+        );
     }
 
     #[test]

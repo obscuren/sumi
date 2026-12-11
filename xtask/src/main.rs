@@ -6,6 +6,7 @@ mod completions;
 mod doctor;
 mod doom;
 mod image;
+mod kibi;
 mod musl;
 mod pie;
 mod qemu;
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -159,6 +160,11 @@ fn run() -> Result<ExitCode, String> {
         "fude-check" => {
             std_toolchain::fude_check(&root)?;
             println!("xtask: fude-check passed");
+            Ok(ExitCode::SUCCESS)
+        }
+        "kibi-check" => {
+            std_toolchain::kibi_check(&root)?;
+            println!("xtask: kibi-check passed");
             Ok(ExitCode::SUCCESS)
         }
         "test" if boots_only => boots(&root, jobs),
@@ -2095,7 +2101,9 @@ fn monitored_login_boot(
 ///
 /// Phase 7.8 Task 11 adds `fude-tcc-static` ([`FUDE_TCC_STATIC`]): `tcc -static` on Sumi,
 /// with one crash.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 10] = [
+///
+/// Phase 7.6 adds `fude-kibi` ([`FUDE_KIBI`]): kibi, the default text editor.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 11] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2106,6 +2114,7 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 10] = [
     ("fude-tcc", FUDE_TCC),
     ("fude-tcc-libs", FUDE_TCC_LIBS),
     ("fude-tcc-static", FUDE_TCC_STATIC),
+    ("fude-kibi", FUDE_KIBI),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -3543,6 +3552,125 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
         text: "session 1 ended",
     },
 ];
+
+/// The `fude-kibi` boot's command lines (phase 7.6; `third_party/kibi/SUMI.md`): kibi, the
+/// default text editor, on Fude's console. kibi writes its files as `/tmp/*.out`, so `checker`
+/// logs what it saved; kibi writes no newline after the last line and `checker` logs only
+/// whole lines, so each text ends with Enter before Ctrl+S. Each `kibi` line is followed by [`KIBI_UP`]: keys typed before kibi's
+/// job is in front would go to the shell. Ctrl keys go as `sendkey`.
+///
+/// - **`EDITOR`** is `kibi` in a new session.
+/// - **Edit and save**: text typed, Ctrl+S, Ctrl+Q.
+/// - **A lone Esc** (Review Focus 1) ends a search at once: the `C` typed after it is
+///   written. Were kibi's read to wait for the next key, `ESC C` would be read as one key and
+///   no `C` written.
+/// - **Ctrl+E** (Review Focus 4): a program that does not exist leaves kibi editing; `cat`'s
+///   output is pasted.
+/// - **A file in `/sys`** (Review Focus 5): saving is refused, kibi quits at the second
+///   Ctrl+Q with 0, and `/sys` holds no such file.
+/// - **Not a terminal** (Review Focus 3): `kibi` with its input from a file refuses at once
+///   (not 0), and the next line runs.
+/// - **C** (Task 4, phase 7.8's TCC): a program typed in kibi, compiled with `tcc` and run.
+const FUDE_KIBI: &[qemu::Step] = &[
+    qemu::Step::Type("echo editor $EDITOR > /tmp/ed.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ed.out: editor kibi",
+    },
+    // Edit and save.
+    qemu::Step::Type("kibi /tmp/k.out\n"),
+    qemu::Step::Pause(KIBI_UP),
+    qemu::Step::Type("hello kibi\n"),
+    qemu::Step::Monitor("sendkey ctrl-s"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k.out: hello kibi",
+    },
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Pause(KIBI_DOWN),
+    // A lone Esc.
+    qemu::Step::Type("kibi /tmp/e.out\n"),
+    qemu::Step::Pause(KIBI_UP),
+    qemu::Step::Type("ab"),
+    qemu::Step::Monitor("sendkey ctrl-f"),
+    qemu::Step::Type("zz"),
+    qemu::Step::Monitor("sendkey esc"),
+    qemu::Step::Type("C\n"),
+    qemu::Step::Monitor("sendkey ctrl-s"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e.out: abC",
+    },
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Pause(KIBI_DOWN),
+    // Ctrl+E: a program that does not exist, then `cat`'s output pasted after the `x`.
+    qemu::Step::Type("kibi /tmp/c.out\n"),
+    qemu::Step::Pause(KIBI_UP),
+    qemu::Step::Monitor("sendkey ctrl-e"),
+    qemu::Step::Type("nosuchprog\n"),
+    qemu::Step::Type("x"),
+    qemu::Step::Monitor("sendkey ctrl-e"),
+    qemu::Step::Type("cat /tmp/ed.out\n"),
+    qemu::Step::Type("\n"),
+    qemu::Step::Monitor("sendkey ctrl-s"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c.out: xeditor kibi",
+    },
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Pause(KIBI_DOWN),
+    // A file in `/sys`: the save is refused, the text is unsaved, the second Ctrl+Q quits.
+    qemu::Step::Type("kibi /sys/k.txt; echo ro $? > /tmp/ro.out\n"),
+    qemu::Step::Pause(KIBI_UP),
+    qemu::Step::Type("y"),
+    qemu::Step::Monitor("sendkey ctrl-s"),
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Pause(KIBI_DOWN),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ro.out: ro 0",
+    },
+    qemu::Step::Type("ls /sys/k.txt; echo ls $? > /tmp/ro2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ro2.out: ls 1",
+    },
+    // Not a terminal: refused at once, and the next line runs.
+    qemu::Step::Type("kibi /tmp/n.txt < /tmp/ed.out; echo nt $? > /tmp/nt.out\n"),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "nt.out: nt 1",
+    },
+    qemu::Step::Type("echo after > /tmp/af.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "af.out: after",
+    },
+    // C written in kibi, compiled by TCC on Sumi and run (Task 4).
+    qemu::Step::Type("kibi /tmp/hi.c; echo kibi $? > /tmp/hk.out\n"),
+    qemu::Step::Pause(KIBI_UP),
+    qemu::Step::Type("#include <stdio.h>\nint main(void) { puts(\"written in kibi\"); return 0; }\n"),
+    qemu::Step::Monitor("sendkey ctrl-s"),
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Pause(KIBI_DOWN),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hk.out: kibi 0",
+    },
+    qemu::Step::Type("tcc -o /tmp/hi /tmp/hi.c; /tmp/hi > /tmp/hi.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hi.out: written in kibi",
+    },
+];
+
+/// How long a typed `kibi` line is given before keys are typed for it ([`FUDE_KIBI`]): Fude
+/// starts it and puts its job in front, and kibi sets raw mode (milliseconds).
+const KIBI_UP: u64 = 3000;
+/// How long kibi is given to end after its last Ctrl+Q, before the shell is typed to.
+const KIBI_DOWN: u64 = 1500;
 
 /// The `fude-code` boot's command lines (phase 7.8 Task 5; spec §5.3, §5.4; invariants F1,
 /// F2, B15, J13, M5): the first code on Sumi that its authors did not put in the image. No
@@ -6110,6 +6238,8 @@ mod tests {
         // The console in front, and whether the admin box takes the next line.
         let mut front = 2;
         let mut boxed = false;
+        // A program typed to (kibi, between its two pauses): its keys are not shell lines.
+        let mut program = false;
         for step in script {
             match step {
                 qemu::Step::Await {
@@ -6137,13 +6267,15 @@ mod tests {
                         front = n.parse().unwrap_or(0);
                     }
                 }
+                qemu::Step::Pause(KIBI_UP) => program = true,
+                qemu::Step::Pause(KIBI_DOWN) => program = false,
                 qemu::Step::Type(text) => {
                     assert!(marked, "{text:?} typed before the dialogue");
                     assert!(qemu::type_keys(text).is_ok(), "{text:?}");
                     if boxed {
                         assert!(text.ends_with('\n'), "{text:?}: one line for the box");
                         boxed = false;
-                    } else if logged_in && front == 2 {
+                    } else if logged_in && front == 2 && !program {
                         assert!(answered, "{text:?} typed before the last line's answer");
                         answered = false;
                     }
@@ -6438,7 +6570,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 10);
+        assert_eq!(FUDE_BOOTS.len(), 11);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -6523,7 +6655,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 10);
+        assert_eq!(FUDE_BOOTS.len(), 11);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -6634,7 +6766,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 10);
+        assert_eq!(FUDE_BOOTS.len(), 11);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -6669,7 +6801,7 @@ mod tests {
     /// before that line is typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 10);
+        assert_eq!(FUDE_BOOTS.len(), 11);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -6762,7 +6894,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 10);
+        assert_eq!(FUDE_BOOTS.len(), 11);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -6783,7 +6915,8 @@ mod tests {
                 "fude-code",
                 "fude-tcc",
                 "fude-tcc-libs",
-                "fude-tcc-static"
+                "fude-tcc-static",
+                "fude-kibi"
             ]
         );
         let count = pipeline_count();
@@ -7046,6 +7179,39 @@ mod tests {
             bin.contains(&"chello") && bin.contains(&"chello-static"),
             "{bin:?}"
         );
+    }
+
+    /// Phase 7.6: `fude-kibi` is the seventh fude boot ([`FUDE_KIBI`]), and every `kibi`
+    /// line gives kibi its time before keys are typed for it.
+    #[test]
+    fn fude_kibi_is_a_fude_boot() {
+        let (name, lines) = FUDE_BOOTS[10];
+        assert_eq!(name, "fude-kibi");
+        let text = |steps: &[qemu::Step]| -> Vec<String> {
+            steps.iter().map(|step| format!("{step:?}")).collect()
+        };
+        assert_eq!(text(lines), text(FUDE_KIBI));
+        // Every line that starts kibi on the terminal is given its time before keys are typed
+        // for it (the one with its input from a file types nothing for kibi).
+        for (i, step) in FUDE_KIBI.iter().enumerate() {
+            if let qemu::Step::Type(line) = step
+                && line.starts_with("kibi ")
+                && !line.contains(" < ")
+            {
+                assert!(
+                    matches!(FUDE_KIBI[i + 1], qemu::Step::Pause(KIBI_UP)),
+                    "step {}: {line:?}",
+                    i + 1
+                );
+            }
+        }
+        // Each Review Focus line of the plan has its step.
+        for text in ["e.out: abC", "c.out: xeditor kibi", "ro.out: ro 0", "ed.out: editor kibi"] {
+            assert!(
+                FUDE_KIBI.iter().any(|s| matches!(s, qemu::Step::Expect { text: t, .. } if *t == text)),
+                "{text}"
+            );
+        }
     }
 
     /// Plan 7e Task 5: the fude boots' pipeline count is filled in, once, with the number of

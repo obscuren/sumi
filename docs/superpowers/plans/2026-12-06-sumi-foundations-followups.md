@@ -808,6 +808,13 @@ Built on `phase7_8` (2026-12-10 and 11; spec `../specs/2026-12-10-sumi-phase7_8-
 - **Task 11** (2fc2bc3). ~~m1 static programs cannot call `sumi_interrupt_fd` (the prelink drops it; `-u` would keep it)~~ fixed in the 7.8 fix wave. m2 `musl::shadowed` localizes strong names too. ~~m3 `s5`'s kill line cannot tell the store's fault from another~~ fixed in the 7.8 fix wave. m4 the boot steps had no RED. m5 `relro_run_in_writable_segment` restates part of the layout rule without saying why. m6 stale numbers (corrected at this close, with the Doom measurement). m7 `tcc_static_start_defines_no_library_name` drops weak definitions on the start file's side. m8 `xtask/src/tcc.rs` is 1 367 lines. m9 several doc lines run far past the width.
 - **Task 12** (this close): none from its own review yet.
 
+## Phase 7.6: kibi (the default text editor)
+
+- **Done 2026-12-11: the milestone** (the plan's Task 4): a C file written in kibi, compiled with `tcc` and run, all on Sumi, is the last step of the fude-kibi boot (`hi.out: written in kibi`).
+- **Open: a user's kibi config is lost at reboot.** `~/.config/kibi/config.ini` works (owner checked by hand, 2026-12-11), but homes live in `ramfsd`. A system-wide `/sys/etc/kibi/config.ini` is not installed; kibi's defaults apply.
+- **Open (review minors, 2026-12-11):** no boot shows kibi gone after a hang-up (the shell kills its pipeline first; T9); if the console closed but its key stream stayed open, kibi would wait for keys instead of exiting; a failing terminal restore can hide kibi's first error (upstream); the L13 exemption in `the_fude_boots_type_what_they_can` keys on the two `Pause` values `KIBI_UP`/`KIBI_DOWN`, so another script pausing for 3000 ms would turn it off by accident; the boot's lone-Esc step has about 100 ms of margin under a busy guest (it would fail, never pass falsely); a paste costs one wait and read per byte (the 1-byte reader).
+- **Noted: kibi writes no newline after a file's last line** (upstream). `checker` logs only whole lines, so the fude-kibi boot presses Enter before each Ctrl+S.
+
 ## Phase 16: real hardware
 
 **Carried from phase 5** (QEMU TCG does not model these):
