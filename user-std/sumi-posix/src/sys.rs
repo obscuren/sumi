@@ -17,18 +17,20 @@ use sumi_abi::{
     MSG_MAX_BYTES, MSG_MAX_HANDLES, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE,
 };
 use sumi_proto::ctl::Message;
-use sumi_proto::dir::{Mkdir, Rename, Unlink};
+use sumi_proto::dir::{Mkdir, Rename, SetMode, Unlink};
 use sumi_proto::file::{READ_MAX, Read, ReadReply, Stat, StatReply, WRITE_MAX, Write, WriteReply};
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::rtc::{GetTime, Time};
 use sumi_proto::term::{CurrentModes, GetModes, GetSize, Modes, SetModes, Size};
 use sumi_proto::{OK, Status, kind};
 use sumi_rt::sync::Mutex;
-use sumi_rt::{Error, Handle, MAP_WRITE, MsgInfo, WAIT_FOREVER};
+use sumi_rt::{Error, Handle, MAP_EXEC, MAP_REPLACE, MAP_WRITE, MsgInfo, WAIT_FOREVER};
 
-use crate::calls::{Os, Posix};
-use crate::errno::{EAGAIN, ENOENT, ENOTDIR, ENOTTY, EPIPE, Errno, from_error, from_status};
-use crate::mem::Space;
+use crate::calls::{Os, Posix, Road};
+use crate::errno::{
+    EACCES, EAGAIN, ENOENT, ENOMEM, ENOTDIR, ENOTTY, EPIPE, Errno, from_error, from_status,
+};
+use crate::mem::{Access, PAGE, Space};
 
 /// The process's Linux state, from `_start`'s [`install`] on.
 static POSIX: Mutex<Option<Posix<Sumi>>> = Mutex::new(None);
@@ -83,7 +85,13 @@ unsafe extern "C" {
 /// that reads one byte, `0x03`, for each Ctrl+C ([`Posix::interrupt_fd`]); `-1` with `errno`
 /// set if there is none (`EBUSY` once given, `ENOENT` with no `ctl`). Called from `main`, after
 /// musl's start: `errno` is there.
-#[unsafe(no_mangle)]
+///
+/// In `libc.so` (the feature `dso`) the symbol is `__sumi_interrupt_fd`, and the link
+/// (`xtask`'s `libc_so_link_command`, `--defsym`) gives it the name programs bind by: the
+/// link hides every symbol of this library (`--exclude-libs=ALL`), a name made by `--defsym`
+/// belongs to no library, and so it is exported.
+#[cfg_attr(not(feature = "dso"), unsafe(no_mangle))]
+#[cfg_attr(feature = "dso", unsafe(export_name = "__sumi_interrupt_fd"))]
 pub extern "C" fn sumi_interrupt_fd() -> core::ffi::c_int {
     let got = match POSIX.lock().as_mut() {
         Some(posix) => posix.interrupt_fd(),
@@ -97,10 +105,15 @@ pub extern "C" fn sumi_interrupt_fd() -> core::ffi::c_int {
     })
 }
 
-/// Sumi, for [`Posix`]: the namespace root, the job connection and `ctl` the process was
-/// started with, and the buffers file requests use.
+/// Sumi, for [`Posix`]: the namespace root, the system image as the starter gave it (a
+/// marked start's), the job connection and `ctl` the process was started with, and the
+/// buffers file requests use.
 pub struct Sumi {
     root: Option<Handle>,
+    /// The start-up handle `sys`: a connection to the image's root that the starter opened
+    /// in its own view ([`Road::Sys`]; invariant A8). [`Posix`] sends a path there only in a
+    /// marked process.
+    sys: Option<Handle>,
     tty: Option<Handle>,
     ctl: Option<Handle>,
     timer: Option<Handle>,
@@ -131,11 +144,18 @@ fn own_identity() -> (u32, u32) {
 }
 
 impl Sumi {
-    /// Over the namespace connection `root` (the start-up `ns`), the job connection `tty` (the
-    /// terminal's requests) and the control channel `ctl` (`sumi_interrupt_fd`).
-    pub fn new(root: Option<Handle>, tty: Option<Handle>, ctl: Option<Handle>) -> Sumi {
+    /// Over the namespace connection `root` (the start-up `ns`), the image connection `sys`
+    /// (the start-up `sys`), the job connection `tty` (the terminal's requests) and the
+    /// control channel `ctl` (`sumi_interrupt_fd`).
+    pub fn new(
+        root: Option<Handle>,
+        sys: Option<Handle>,
+        tty: Option<Handle>,
+        ctl: Option<Handle>,
+    ) -> Sumi {
         Sumi {
             root,
+            sys,
             tty,
             ctl,
             timer: None,
@@ -145,25 +165,32 @@ impl Sumi {
         }
     }
 
-    /// Opens `path` until `deadline`.
+    /// Opens `path` on `road` until `deadline`: through the view's root (`ENOENT` without
+    /// one), or below the image connection `sys` (`EACCES` without one: a marked start that
+    /// was given no image loads nothing).
     fn open_until(
         &mut self,
+        road: Road,
         path: &str,
         flags: u32,
         deadline: u64,
     ) -> Result<(Handle, u32), Errno> {
-        let root = self.root.ok_or(ENOENT)?;
+        let root = match road {
+            Road::View => self.root.ok_or(ENOENT)?,
+            Road::Sys => self.sys.ok_or(EACCES)?,
+        };
         sumi_rt::ns::open(root, path, flags, deadline).map_err(from_status)
     }
 
-    /// Opens the directory `dir`, sends the request `encode` writes on it and waits for its
-    /// bare status reply.
+    /// Opens the directory `dir` on `road`, sends the request `encode` writes on it and waits
+    /// for its bare status reply.
     fn dir_request(
         &mut self,
+        road: Road,
         dir: &str,
         encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
     ) -> Result<(), Errno> {
-        let (conn, node) = self.open_until(dir, 0, WAIT_FOREVER)?;
+        let (conn, node) = self.open_until(road, dir, 0, WAIT_FOREVER)?;
         let result = if node == kind::DIR {
             let mut request = vec![0u8; HEADER_LEN + 2 * (2 + sumi_proto::PATH_MAX) + 2];
             match encode(&mut request) {
@@ -232,6 +259,54 @@ impl Space for Sumi {
         // `ENOMEM`, as Linux answers a `munmap` that would make one mapping too many.
         sumi_rt::vm::unmap_range(start, len).map_err(from_error)
     }
+
+    fn reserve(&mut self, len: u64) -> Result<u64, Errno> {
+        // Addresses of the same zone anonymous mappings come from (its start is random
+        // for each process: invariant M9), with nothing mapped there.
+        sumi_rt::vm::reserve(len).ok_or(ENOMEM)
+    }
+
+    fn release(&mut self, start: u64, len: u64) {
+        sumi_rt::vm::release(start, len);
+    }
+
+    fn unmap_held(&mut self, start: u64, len: u64) -> Result<(), Errno> {
+        // The pages go; the addresses stay out of the allocator's hands.
+        sumi_rt::vm_unmap(start, len).map_err(from_error)
+    }
+
+    fn object(&mut self, len: u64) -> Result<Handle, Errno> {
+        sumi_rt::vmo_create(len).map_err(from_error)
+    }
+
+    fn write_object(&mut self, object: Handle, offset: u64, bytes: &[u8]) -> Result<(), Errno> {
+        sumi_rt::vmo_write(object, offset, bytes).map_err(from_error)
+    }
+
+    fn read_object(&mut self, object: Handle, offset: u64, buf: &mut [u8]) -> Result<(), Errno> {
+        sumi_rt::vmo_read(object, offset, buf).map_err(from_error)
+    }
+
+    fn map_object(
+        &mut self,
+        object: Handle,
+        at: u64,
+        offset: u64,
+        len: u64,
+        access: Access,
+        replace: bool,
+    ) -> Result<(), Errno> {
+        // The kernel asks the handle for the right each flag needs: `MAP_EXEC` works only
+        // on an object that carries `EXECUTE`, which only frozen ones do: the system
+        // image's (M12) and snapshots (M15).
+        let access = match access {
+            Access::Read => 0,
+            Access::Write => MAP_WRITE,
+            Access::Exec => MAP_EXEC,
+        };
+        let replace = if replace { MAP_REPLACE } else { 0 };
+        sumi_rt::vmo_map_range(object, at, offset, len, access | replace).map_err(from_error)
+    }
 }
 
 impl Os for Sumi {
@@ -271,8 +346,8 @@ impl Os for Sumi {
         }
     }
 
-    fn open(&mut self, path: &str, flags: u32) -> Result<(Handle, u32), Errno> {
-        self.open_until(path, flags, WAIT_FOREVER)
+    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), Errno> {
+        self.open_until(road, path, flags, WAIT_FOREVER)
     }
 
     fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
@@ -326,20 +401,48 @@ impl Os for Sumi {
         StatReply::decode(&reply[..len]).map_err(from_status)
     }
 
+    fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno> {
+        // `UNSUPPORTED` (`/boot`, `ramfsd`) is `ENOTSUP`: the file is not the image's.
+        match sumi_rt::file::get_slice(conn, WAIT_FOREVER).map_err(from_status)? {
+            (Some(object), size) => Ok(Some((object, size))),
+            (None, _) => Ok(None),
+        }
+    }
+
+    fn file_snapshot(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, Errno> {
+        // A quota of the file's pages (at least one) from this process's own job, as `std`'s
+        // `Command` asks: the snapshot is the process's memory, for as long as it maps it.
+        let pages = self.stat(conn)?.size.div_ceil(PAGE).max(1);
+        let quota = sumi_rt::quota_create(pages).map_err(from_error)?;
+        // The quota goes with the request whatever happens. `UNSUPPORTED` (`/boot`, the
+        // image's) is `ENOTSUP`, `ACCESS_DENIED` (no execute bit) `EACCES`; a file that
+        // grew past the quota meanwhile, or a job with no room, `ENOMEM`.
+        match sumi_rt::file::get_snapshot(conn, quota, WAIT_FOREVER) {
+            Ok((Some(object), size)) => Ok(Some((object, size))),
+            Ok((None, _)) => Ok(None),
+            Err(sumi_proto::NO_SPACE) => Err(ENOMEM),
+            Err(status) => Err(from_status(status)),
+        }
+    }
+
     fn close(&mut self, h: Handle) {
         let _ = sumi_rt::handle_close(h);
     }
 
-    fn mkdir(&mut self, dir: &str, name: &str, mode: u16) -> Result<(), Errno> {
-        self.dir_request(dir, |b| Mkdir { path: name, mode }.encode(b))
+    fn mkdir(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), Errno> {
+        self.dir_request(road, dir, |b| Mkdir { path: name, mode }.encode(b))
     }
 
-    fn unlink(&mut self, dir: &str, name: &str) -> Result<(), Errno> {
-        self.dir_request(dir, |b| Unlink { path: name }.encode(b))
+    fn unlink(&mut self, road: Road, dir: &str, name: &str) -> Result<(), Errno> {
+        self.dir_request(road, dir, |b| Unlink { path: name }.encode(b))
     }
 
-    fn rename(&mut self, dir: &str, from: &str, to: &str) -> Result<(), Errno> {
-        self.dir_request(dir, |b| Rename { from, to }.encode(b))
+    fn set_mode(&mut self, road: Road, dir: &str, name: &str, mode: u16) -> Result<(), Errno> {
+        self.dir_request(road, dir, |b| SetMode { path: name, mode }.encode(b))
+    }
+
+    fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), Errno> {
+        self.dir_request(road, dir, |b| Rename { from, to }.encode(b))
     }
 
     fn monotonic_ns(&mut self) -> u64 {
@@ -350,7 +453,7 @@ impl Os for Sumi {
     /// so 1970 plus the time since boot) if it cannot be read, as `std` on Sumi does.
     fn wall_at_boot_ns(&mut self) -> u64 {
         let deadline = sumi_rt::deadline_after(RTC_READ_NS);
-        let Ok((conn, _)) = self.open_until(RTC_PATH, 0, deadline) else {
+        let Ok((conn, _)) = self.open_until(Road::View, RTC_PATH, 0, deadline) else {
             return 0;
         };
         let mut request = [0u8; HEADER_LEN];

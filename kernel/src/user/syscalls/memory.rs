@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 
 use sumi_abi::{
     Error, FRAMEBUFFER_MEMORY_RIGHTS, FramebufferInfo, Handle, MAP_EXEC, MAP_REPLACE, MAP_WRITE,
-    QUOTA_RIGHTS, VMO_SLICE_RIGHTS, rights,
+    QUOTA_RIGHTS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, rights,
 };
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
@@ -102,6 +102,47 @@ pub(super) fn vmo_slice(h: u64, offset: u64, len: u64) -> Result<u64, Error> {
     // With no lock held: another thread may have closed `h` meanwhile.
     drop(vmo);
     insert_vmo(&process, slice, have & VMO_SLICE_RIGHTS)
+}
+
+/// `vmo_freeze(code, h)`: freezes the memory object `h` for good through the code authority
+/// `code` ([`MemoryObject::freeze`], invariant M15) and returns a new handle to it with
+/// [`VMO_FROZEN_RIGHTS`], the one call that gives a handle a right (`EXECUTE`) its source
+/// lacked. The caller's `h` stays (its `WRITE` is dead: the object refuses every write);
+/// nothing is charged anew.
+///
+/// Order of checks; a call that fails has changed nothing: `code` (`BadHandle`, `WrongType`
+/// if it is not the code authority, `AccessDenied` without `CODE`); `h` (`BadHandle`,
+/// `WrongType`, `AccessDenied` without all of `READ`, `WRITE` and `DUPLICATE`); the object
+/// (`Invalid`: a slice, fill-on-touch, physical, the framebuffer's, or frozen already); room
+/// for the new handle (`NoMemory`, as `vmo_slice` for a full table), its slot taken before
+/// the freeze; then the freeze itself (`Busy` while the object is mapped writable anywhere,
+/// being written or pinned). All of it in one hold of the caller's handle-table lock, so the
+/// handles it checked are the ones it acts on, and the new handle goes into the slot it
+/// made room for.
+pub(super) fn vmo_freeze(code: u64, h: u64) -> Result<u64, Error> {
+    let (code, h) = (handle_arg(code)?, handle_arg(h)?);
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let (frozen, vmo) = {
+        let mut table = process.handles.lock();
+        let authority = lookup(&table, code, rights::CODE, |object| match object {
+            Object::CodeAuthority(authority) => Some(authority),
+            _ => None,
+        })?;
+        // A clone, which the table still holds: dropping it under the lock (on an error
+        // below) tears nothing down.
+        let vmo = memory_object(&table, h, rights::READ | rights::WRITE | rights::DUPLICATE)?;
+        vmo.can_freeze()?;
+        table.make_room()?;
+        authority.freeze(&vmo)?;
+        let frozen = table
+            .insert(Object::Memory(vmo.clone()), VMO_FROZEN_RIGHTS)
+            .expect("vmo_freeze: room was made in this hold of the table");
+        (frozen, vmo)
+    };
+    // With no lock held: another thread may have closed `h` meanwhile (the new handle holds
+    // the object anyway).
+    drop(vmo);
+    Ok(frozen.0)
 }
 
 /// The quota `h` names, if `h` holds `required`.

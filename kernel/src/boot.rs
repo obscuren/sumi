@@ -401,7 +401,9 @@ pub struct Module {
     /// Its path in the boot volume, with a leading `/` (`/boot/sumi.initrd`).
     pub path: &'static str,
     /// Its contents. Its pages hold nothing else, lie in memory the kernel never allocates
-    /// or hands out (executable-and-modules), and are never written.
+    /// or hands out (executable-and-modules), and are never written, but for the zeroed tail
+    /// of a module that is not whole pages (`MemoryObject::over_module`); xtask pads both
+    /// modules to whole pages, so none is.
     pub bytes: &'static [u8],
 }
 
@@ -433,7 +435,8 @@ pub fn modules() -> impl Iterator<Item = Module> {
             file.address + hhdm
         };
         // SAFETY: Limine loaded `size` bytes at `address`, mapped through the HHDM (as
-        // executable-and-modules memory) for the whole kernel lifetime; nothing writes them.
+        // executable-and-modules memory) for the whole kernel lifetime; nothing writes them
+        // (`MemoryObject::over_module` zeroes only the rest of a last page, past them).
         let bytes =
             unsafe { core::slice::from_raw_parts(address as *const u8, file.size as usize) };
         Module { path, bytes }

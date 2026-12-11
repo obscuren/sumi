@@ -1,10 +1,13 @@
 //! Exercises the argument and rights checks of `spawn`, above all that a failed spawn leaves
 //! every listed handle with the caller (`spawn_moves_handles_atomically`). Its bootstrap
-//! passes `debug_log`, `job` and `elf` (a memory object holding a valid image). No spawn here
-//! succeeds; check 22 is a process name with a control or bidi character. Every check has its
-//! own number (not in order: later checks took the numbers 23 to 40; a check in a loop repeats
-//! its number), and so does every setup failure (31, 32, 34, 35, 36, then 100 and 101 before
-//! any check), so an exit code names one. Exits with 0 if every check held, otherwise with the
+//! passes `debug_log`, `job`, `elf` (a frozen memory object holding a valid image, with
+//! `VMO_FROZEN_RIGHTS`: handed over as code) and `code` (the code authority, to freeze an
+//! object of its own: phase 7.8 Task 4). No spawn here succeeds; check 22 is a process name
+//! with a control or bidi character; checks 41 to 45 are objects without `EXECUTE`, each
+//! refusal logged by the kernel with the name `x`. Every check has its own number (not in
+//! order: later checks took the numbers 23 to 45; a check in a loop repeats its number), and
+//! so does every setup failure (31, 32, 34, 35, 36, 46, 47, then 100 and 101 before any
+//! check), so an exit code names one. Exits with 0 if every check held, otherwise with the
 //! number of the first that failed; logs `listed handles stayed` once the stale-handle case
 //! has passed.
 #![no_std]
@@ -13,7 +16,7 @@
 use sumi_abi::{MSG_MAX_BYTES, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SpawnArgs};
 use sumi_rt::{
     Error, Handle, SpawnIdentity, bootstrap, debug_write, handle_close, handle_duplicate, rights,
-    spawn, spawn_raw, vmo_create, vmo_write,
+    spawn, spawn_raw, vmo_create, vmo_freeze, vmo_write,
 };
 
 macro_rules! check {
@@ -30,9 +33,12 @@ const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
-    let (Some(log), Some(job), Some(elf)) =
-        (boot.take("debug_log"), boot.take("job"), boot.take("elf"))
-    else {
+    let (Some(log), Some(job), Some(elf), Some(code)) = (
+        boot.take("debug_log"),
+        boot.take("job"),
+        boot.take("elf"),
+        boot.take("code"),
+    ) else {
         return 100;
     };
     let send = || handle_duplicate(log, rights::WRITE | rights::TRANSFER);
@@ -227,14 +233,48 @@ fn main() -> i64 {
         40,
         spawn(job, no_read, Some(log), &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
-    // A memory object that holds no executable.
+    // Only code runs (phase 7.8 Task 4): a handle without EXECUTE, for the program or for
+    // its run-time linker, is `AccessDenied`, checked after every argument, so a bad name or
+    // names that do not match the handles still win; `a` stays ours throughout.
+    let Ok(no_execute) = handle_duplicate(
+        elf,
+        rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER,
+    ) else {
+        return 46;
+    };
+    check!(
+        41,
+        spawn(job, no_execute, None, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
+    );
+    check!(
+        42,
+        spawn(job, elf, Some(no_execute), &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
+    );
+    check!(
+        43,
+        spawn(job, no_execute, None, &[a], b"a\0", "x\n", None, &[]) == Err(Error::Invalid)
+    );
+    check!(
+        44,
+        spawn(job, no_execute, None, &[a], b"", "x", None, &[]) == Err(Error::Invalid)
+    );
+    // A memory object that holds no executable: as this program made it, without EXECUTE
+    // (refused as no code); frozen through the code authority, it is code, and refused as
+    // no executable.
     let Ok(junk) = vmo_create(4096) else {
         return 36;
     };
     check!(19, vmo_write(junk, 0, b"\x7fELF").is_ok());
     check!(
         20,
-        spawn(job, junk, None, &[a], b"a\0", "x", None, &[]) == Err(Error::Invalid)
+        spawn(job, junk, None, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
+    );
+    let Ok(frozen) = vmo_freeze(code, junk) else {
+        return 47;
+    };
+    check!(
+        45,
+        spawn(job, frozen, None, &[a], b"a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     // A name with a control or bidi character (one of each kind): Invalid, and `a` stays
     // ours. A name tags every log line its process writes (invariant B10).

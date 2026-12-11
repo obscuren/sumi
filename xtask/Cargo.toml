@@ -12,6 +12,9 @@ sumi-sysimg = { path = "../crates/sumi-sysimg", features = ["alloc"] }
 # The one path of a run-time linker (phase 7.7 Task 6: `INTERP_PATH`), which the build checks
 # every dynamic program names: the constant `std`'s `Command` compares it with.
 sumi-abi = { path = "../crates/sumi-abi" }
+# The layout rules (phase 7.8 Task 8: `sumi_elf::layout`), the code `elfcheck` runs on Sumi: the
+# build checks every file it makes with them.
+sumi-elf = { path = "../crates/sumi-elf" }
 # The first accounts (plan 7d Task 2): hashed on the Mac with the code `accountd` checks them
 # with, salts from the Mac's random source (`OsRng`, through `password-hash`'s `getrandom`;
 # only xtask links it, ruling K11).

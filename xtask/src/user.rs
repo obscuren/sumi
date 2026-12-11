@@ -58,7 +58,8 @@ enum Toolchain {
     /// As `Fude`, for kibi, the text editor (`third_party/kibi`, phase 7.6).
     Kibi,
     /// A C program on musl and `sumi-posix` (plan 7.5 Task 2, [`crate::c`]): `package` is
-    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6).
+    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6):
+    /// dynamic unless it says [`Link::Static`] (`chello-static` and Doom; Task 9).
     C(crate::c::Link),
 }
 
@@ -352,6 +353,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/touch", In::All)),
     },
+    // Phase 7.8 Task 5: a file's mode, so that a file of `/tmp` or a home can be given its
+    // execute bit (and have it taken away). Wherever the tools go (the plan's note 8).
+    Program {
+        package: "tools",
+        bin: "chmod",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/chmod", In::All)),
+    },
     // The system tools (plan 7e Task 6), with 7d's `devctl`, `passwd` and `sudo` moved in.
     Program {
         package: "tools",
@@ -529,6 +539,27 @@ const PROGRAMS: &[Program] = &[
         bin: "slice_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SLICE_RULES_ELF"),
+        place: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "frozen_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_FROZEN_RULES_ELF"),
+        place: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "freeze_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_FREEZE_RULES_ELF"),
+        place: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "freeze_race",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_FREEZE_RACE_ELF"),
         place: None,
     },
     Program {
@@ -1029,15 +1060,18 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/ttytest", In::Login)),
     },
-    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
-    // (ruling 75-L10: only in the login image, whose room it must not take). The first
-    // dynamic program since phase 7.7 Task 6: it holds neither, and runs on `libc.so`.
+    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it.
+    // The first dynamic program since phase 7.7 Task 6: it holds neither, and runs on
+    // `libc.so`. In every image people log in to since phase 7.7's final fix wave (ruling
+    // 77-final-I1, which replaces ruling 75-L10 for this one program: under four pages, where
+    // the static file was 32): the shipped image carries `libc.so`, and this is the dynamic
+    // program it can start. The other C programs stay in the login image only.
     Program {
         package: "user/c/hello",
         bin: "chello",
         toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
-        place: Some((Where::Sys, "bin/chello", In::Login)),
+        place: Some((Where::Sys, "bin/chello", In::Sessions)),
     },
     // The same source linked static, as `chello` was (phase 7.7 Task 6): the fude-libs boot
     // runs the two side by side.
@@ -1049,11 +1083,11 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Sys, "bin/chello-static", In::Login)),
     },
     // A C program that recurses through N MiB of its main stack (phase 7.5b Task 4): the
-    // fude-start boot runs it (the login image only, as `chello`).
+    // fude-start boot runs it (the login image only).
     Program {
         package: "user/c/cstack",
         bin: "cstack",
-        toolchain: Toolchain::C(crate::c::Link::Static),
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cstack", In::Login)),
     },
@@ -1062,9 +1096,39 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "user/c/cterm",
         bin: "cterm",
-        toolchain: Toolchain::C(crate::c::Link::Static),
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cterm", In::Login)),
+    },
+    // A C program with a library of its own (phase 7.7 Task 7): linked against
+    // `libgreet.so` ([`LIBRARIES`], [`NEEDS`]), which musl's run-time linker loads for it;
+    // the fude-libs boot runs it.
+    Program {
+        package: "user/c/cgreet",
+        bin: "cgreet",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/cgreet", In::Login)),
+    },
+    // A C program that prints, waits for `/tmp/go` and prints again (phase 7.8 Task 5;
+    // ruling 78-B9, pre-flight A3): the fude-code boot overwrites its copy in `/tmp` while
+    // it runs from a snapshot (the login image only).
+    Program {
+        package: "user/c/cwait",
+        bin: "cwait",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/cwait", In::Login)),
+    },
+    // A C program that names a run-time linker Sumi does not have (phase 7.7 Task 9): the
+    // fude-libs boot starts it and sees Fude's error. Outside `bin/`, so the image's checks
+    // of `bin/` ([`crate::pie::IMAGE_CHECKS`]), which refuse such a file, do not meet it.
+    Program {
+        package: "user/c/cother",
+        bin: "cother",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "share/test/cother", In::Login)),
     },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
@@ -1082,6 +1146,15 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Kibi,
         embed: None,
         place: Some((Where::Sys, "bin/kibi", In::Sessions)),
+    },
+    // Phase 7.8 Task 8: the build's layout rules (`sumi_elf::layout`) run on Sumi, to check what
+    // TCC writes. A login-image program for now: later tasks run it.
+    Program {
+        package: "elfcheck",
+        bin: "elfcheck",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/elfcheck", In::Login)),
     },
     // A borrower that paints a box like `dispd`'s admin box (plan 7d Task 5).
     Program {
@@ -1111,9 +1184,58 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
 
 /// The names of the programs the system image of `ramdisk`'s build holds in its `bin/` folder
 /// (`/sys/bin` on Sumi, seen as `/bin`), sorted: what `ls /bin` lists (plan 7e Task 5's
-/// pipeline count, ruling L16; phase 7.7 Task 4). Doom's is not among them.
+/// pipeline count, ruling L16; phase 7.7 Task 4). Doom's is not among them. The compiler's
+/// two names (`cc` and `tcc`, phase 7.8 Task 10) are, in an image that holds the C library:
+/// the image puts them there with the library ([`crate::image::COMPILER`]), not from
+/// [`PROGRAMS`].
 pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
-    names_in_bin(PROGRAMS.iter().filter_map(|p| p.in_image(ramdisk)))
+    let compiler = if crate::image::holds_c_library(ramdisk, false) {
+        &crate::image::COMPILER[..]
+    } else {
+        &[]
+    };
+    names_in_bin(
+        PROGRAMS
+            .iter()
+            .filter_map(|p| p.in_image(ramdisk))
+            .chain(compiler.iter().copied()),
+    )
+}
+
+/// The folder of the C test sources the fude-tcc boots compile on Sumi (phase 7.8 Task 10),
+/// from the repository's root; xtask's own check of TCC compiles some of them on the Mac
+/// ([`crate::tcc::check`]).
+pub const TEST_SOURCES: &str = "user/c/tcctest";
+
+/// Where the test sources go in the system image (`/sys/share/test/tcc/` on Sumi).
+pub const TEST_SOURCES_IN_IMAGE: &str = "share/test/tcc";
+
+/// The C test sources the system image of `ramdisk`'s build holds, as `(image path, bytes)`:
+/// every file of [`TEST_SOURCES`] under [`TEST_SOURCES_IN_IMAGE`], in the login image only
+/// (and so the Doom boot's), as the session test programs are; none elsewhere. Read as data
+/// (mode `0o644` in the image), not built.
+pub fn test_sources(root: &Path, ramdisk: Ramdisk) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !In::Login.holds(ramdisk) {
+        return Ok(Vec::new());
+    }
+    let dir = root.join(TEST_SOURCES);
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        if path.is_file() {
+            names.push(path);
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            Ok((format!("{TEST_SOURCES_IN_IMAGE}/{name}"), bytes))
+        })
+        .collect()
 }
 
 /// The names of the programs `ramdisk` holds in its own `bin/` folder (`/boot/bin` on Sumi),
@@ -1132,6 +1254,55 @@ fn names_in_bin(paths: impl Iterator<Item = &'static str>) -> Vec<&'static str> 
     names.dedup();
     names
 }
+
+/// A shared library of the system image, built from C ([`crate::c::build_so`]; phase 7.7
+/// Task 7).
+struct Library {
+    /// The folder of its `.c` files.
+    package: &'static str,
+    /// Its path in the system image (`lib/…`); its file name is the name programs ask
+    /// musl's linker for.
+    place: &'static str,
+    /// What its sources are compiled with besides the usual.
+    flags: &'static [&'static str],
+    /// Which ramdisks' builds hold it.
+    holds: In,
+}
+
+/// The libraries (phase 7.7 Task 7): the test libraries of the fude-libs boot, in the login
+/// image only, as its test programs are. (The C library is not one of them: [`crate::musl`]
+/// builds it, and every image that holds a C program holds it.)
+///
+/// - `lib/libgreet.so`, which `cgreet` is linked against: `/sys/lib` is where musl's
+///   linker looks (`/sys/etc/ld-musl-x86_64.path`).
+/// - `lib/second/libgreet.so`: the same source built to say `second`, in a folder the
+///   linker looks in only when `LD_LIBRARY_PATH` names it.
+/// - `lib/libshout.so`: its own `greet_name`, for `LD_PRELOAD`.
+const LIBRARIES: &[Library] = &[
+    Library {
+        package: "user/c/greet",
+        place: "lib/libgreet.so",
+        flags: &[],
+        holds: In::Login,
+    },
+    Library {
+        package: "user/c/greet",
+        place: "lib/second/libgreet.so",
+        flags: &["-DGREET_SECOND"],
+        holds: In::Login,
+    },
+    Library {
+        package: "user/c/shout",
+        place: "lib/libshout.so",
+        flags: &[],
+        holds: In::Login,
+    },
+];
+
+/// The libraries ([`LIBRARIES`], by their paths in the image) each dynamic C program is
+/// linked against besides the C library: `(the program, its libraries)`. A program not
+/// listed needs none.
+const NEEDS: &[(&str, &[&str])] = &[("cgreet", &["lib/libgreet.so"])];
 
 /// Built programs: `(name, ELF path)` pairs.
 pub type Elfs = Vec<(&'static str, PathBuf)>;
@@ -1187,12 +1358,28 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
         let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
         let posix =
             crate::c::build_rust_lib(root, &toolchain, crate::c::POSIX, crate::c::Link::Static)?;
+        // The libraries first: a program is linked against the built file.
+        let mut libraries: Vec<(&str, PathBuf)> = Vec::new();
+        for library in LIBRARIES.iter().filter(|l| l.holds.holds(ramdisk)) {
+            let sources = crate::c::sources(&root.join(library.package))?;
+            let so = crate::c::build_so(root, &sysroot, library.place, &sources, library.flags)?;
+            built.sys.push((library.place, so.clone()));
+            libraries.push((library.place, so));
+        }
         for p in &c {
             let Toolchain::C(link) = p.toolchain else {
                 continue;
             };
             let sources = crate::c::sources(&root.join(p.package))?;
-            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, link, &posix, &[])?;
+            let mut libs = Vec::new();
+            for place in needs(p.bin) {
+                let (_, so) = libraries
+                    .iter()
+                    .find(|(built, _)| built == place)
+                    .ok_or_else(|| format!("{} needs {place}, which this image lacks", p.bin))?;
+                libs.push(so.clone());
+            }
+            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, link, &posix, &libs, &[])?;
             built.add(
                 &[*p],
                 elf.parent().expect("in target/user-c/bin"),
@@ -1225,6 +1412,14 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
         built.add(&std, &out, ktest, ramdisk);
     }
     Ok(built)
+}
+
+/// The libraries the C program `bin` is linked against ([`NEEDS`]).
+fn needs(bin: &str) -> &'static [&'static str] {
+    NEEDS
+        .iter()
+        .find(|(program, _)| *program == bin)
+        .map_or(&[], |(_, libraries)| libraries)
 }
 
 /// Checks each of `programs`, built into `out` with the `std` toolchain (phase 7.5b Task 3:
@@ -1411,6 +1606,57 @@ mod tests {
         }
     }
 
+    /// Phase 7.8 Task 10 (Task 11 adds `a.c`, `b.c`, `ab.c`, `m.c`): every file of
+    /// `user/c/tcctest` (the fude-tcc boots' sources, and
+    /// `wait.c`, which is `cwait`'s own source) goes into the login image under
+    /// `share/test/tcc/`, the bytes as they are, and into the Doom boot's, which is the login
+    /// image's; into no other.
+    #[test]
+    fn the_test_sources_are_in_the_login_image_only() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let login = test_sources(&root, Ramdisk::Login).unwrap();
+        let names: Vec<&str> = login
+            .iter()
+            .map(|(path, _)| path.strip_prefix("share/test/tcc/").unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "a.c", "ab.c", "b.c", "bad.c", "dl.c", "env.c", "forty.c", "hello.c", "m.c",
+                "relro.c", "t.c", "uset.c", "wait.c"
+            ]
+        );
+        for (path, bytes) in &login {
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(
+                bytes,
+                &std::fs::read(root.join(TEST_SOURCES).join(name)).unwrap(),
+                "{path}"
+            );
+        }
+        let wait = &login
+            .iter()
+            .find(|(p, _)| p.ends_with("/wait.c"))
+            .unwrap()
+            .1;
+        assert_eq!(
+            wait,
+            &std::fs::read(root.join("user/c/cwait/cwait.c")).unwrap()
+        );
+        // `bad.c`'s error is on its third line (the fude-tcc boot's `t6` looks for it).
+        let bad = &login.iter().find(|(p, _)| p.ends_with("/bad.c")).unwrap().1;
+        let third = String::from_utf8_lossy(bad)
+            .lines()
+            .nth(2)
+            .unwrap()
+            .to_owned();
+        assert_eq!(third, "{ return 0 +; }");
+        assert_eq!(test_sources(&root, Ramdisk::Doom).unwrap(), login);
+        for which in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            assert!(test_sources(&root, which).unwrap().is_empty(), "{which:?}");
+        }
+    }
+
     /// What `ls /bin` lists: the programs a build's image holds in `bin/`, sorted; and what
     /// `ls /boot/bin` lists: the services and their helpers.
     #[test]
@@ -1487,7 +1733,11 @@ mod tests {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
-            let name = path.strip_prefix("bin/").unwrap();
+            // `cother` is in `share/test/` (phase 7.7 Task 9).
+            let name = path
+                .strip_prefix("bin/")
+                .or_else(|| path.strip_prefix("share/test/"))
+                .unwrap();
             if named.iter().any(|n| n == name) || HELPERS.contains(&name) {
                 assert_eq!(place, Where::Boot, "{name} is a service or its helper");
                 continue;
@@ -1516,8 +1766,9 @@ mod tests {
     }
 
     /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
-    /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm`, are in the
-    /// login image only (the fude boots run them), in its system image since phase 7.7.
+    /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm` (and, since
+    /// phase 7.8, `cwait`), are in the login image only (the fude boots run them), in its system image since phase 7.7. All
+    /// but the dynamic `chello` (ruling 77-final-I1, [`the_shipped_image_holds_chello`]).
     #[test]
     fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
@@ -1531,26 +1782,158 @@ mod tests {
                 ("user/c/hello", "chello"),
                 ("user/c/hello", "chello-static"),
                 ("user/c/cstack", "cstack"),
-                ("user/c/cterm", "cterm")
+                ("user/c/cterm", "cterm"),
+                ("user/c/cgreet", "cgreet"),
+                ("user/c/cwait", "cwait"),
+                ("user/c/cother", "cother")
             ]
         );
-        // Phase 7.7 Task 6: `chello` is the one dynamic program; the same source linked
-        // static is `chello-static`; the other two stay static until Task 9.
-        let dynamic: Vec<&str> = c
-            .iter()
-            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
-            .map(|p| p.bin)
-            .collect();
-        assert_eq!(dynamic, ["chello"]);
         for p in c {
             assert!(p.embed.is_none());
-            let path = format!("bin/{}", p.bin);
+            // `cother` is the one that is not in `bin/`: it names a linker Sumi does not
+            // have, so it lies where the image's checks of `bin/` do not look.
+            let path = if p.bin == "cother" {
+                "share/test/cother".to_string()
+            } else {
+                format!("bin/{}", p.bin)
+            };
             assert_eq!(p.in_image(Ramdisk::Login), Some(path.as_str()));
             for other in RAMDISKS {
                 assert_eq!(p.in_ramdisk(other), None);
             }
-            for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            let shipped = (p.bin == "chello").then_some("bin/chello");
+            assert_eq!(p.in_image(Ramdisk::Normal), shipped, "{}", p.bin);
+            for other in [Ramdisk::Services, Ramdisk::Consoles] {
                 assert_eq!(p.in_image(other), None);
+            }
+        }
+    }
+
+    /// The final fix wave of phase 7.7 (ruling 77-final-I1; the spec's done-when: "`cargo
+    /// xtask run` gives a login whose shell is `/bin/fude`, and `chello` there is dynamic"):
+    /// the shipped image holds the dynamic `chello`, so `/bin/chello` is a command there and
+    /// the C library that image carries has a program to run. It holds no other C program;
+    /// and every image that holds a dynamic C program holds the C library it runs on (the
+    /// kernel's test build, which starts nothing from its image, holds the shipped image's
+    /// programs without it).
+    #[test]
+    fn the_shipped_image_holds_chello() {
+        let dynamic = |ramdisk| -> Vec<&str> {
+            PROGRAMS
+                .iter()
+                .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
+                .filter_map(|p| p.in_image(ramdisk))
+                .collect()
+        };
+        assert_eq!(dynamic(Ramdisk::Normal), ["bin/chello"]);
+        assert!(bin_names(Ramdisk::Normal).contains(&"chello"));
+        assert!(!bin_names(Ramdisk::Normal).contains(&"chello-static"));
+        // It needs no library but the C library, which the shipped image holds.
+        assert!(needs("chello").is_empty());
+        for ramdisk in RAMDISKS {
+            assert!(
+                dynamic(ramdisk).is_empty() || crate::image::holds_c_library(ramdisk, false),
+                "{ramdisk:?} holds a dynamic program and no libc.so"
+            );
+        }
+        assert!(dynamic(Ramdisk::Services).is_empty() && dynamic(Ramdisk::Consoles).is_empty());
+    }
+
+    /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
+    /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
+    /// `cgreet`, `cwait`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
+    #[test]
+    fn c_programs_are_dynamic_by_default() {
+        const STATIC: [&str; 1] = ["chello-static"];
+        for p in PROGRAMS {
+            let Toolchain::C(link) = p.toolchain else {
+                continue;
+            };
+            let want = if STATIC.contains(&p.bin) {
+                crate::c::Link::Static
+            } else {
+                crate::c::Link::Dynamic
+            };
+            assert_eq!(link, want, "{}", p.bin);
+        }
+        let dynamic: Vec<&str> = PROGRAMS
+            .iter()
+            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
+            .map(|p| p.bin)
+            .collect();
+        assert_eq!(
+            dynamic,
+            ["chello", "cstack", "cterm", "cgreet", "cwait", "cother"]
+        );
+        // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
+        assert!(!bin_names(Ramdisk::Login).contains(&"cother"));
+        assert!(bin_names(Ramdisk::Login).contains(&"cterm"));
+    }
+
+    /// Phase 7.7 Task 7: the test libraries are in the login image only, under `lib/` (where
+    /// musl's linker looks) or a folder below it (where it looks only when told), and never
+    /// in `bin/`; each has sources; and a program is linked only against libraries its
+    /// own images hold, and only if it is dynamic.
+    #[test]
+    fn the_libraries_are_in_the_login_image() {
+        let places: Vec<&str> = LIBRARIES.iter().map(|l| l.place).collect();
+        assert_eq!(
+            places,
+            [
+                "lib/libgreet.so",
+                "lib/second/libgreet.so",
+                "lib/libshout.so"
+            ]
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for l in LIBRARIES {
+            assert!(
+                l.place.starts_with("lib/") && l.place.ends_with(".so"),
+                "{}",
+                l.place
+            );
+            for ramdisk in RAMDISKS {
+                let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
+                assert_eq!(l.holds.holds(ramdisk), login, "{} {ramdisk:?}", l.place);
+            }
+            let sources = crate::c::sources(&root.join(l.package)).unwrap();
+            assert!(!sources.is_empty(), "{}", l.package);
+        }
+        // The two builds of one source differ by a flag.
+        assert_eq!(LIBRARIES[0].package, LIBRARIES[1].package);
+        assert_ne!(LIBRARIES[0].flags, LIBRARIES[1].flags);
+        // No library's path is a program's, and none is the C library's.
+        for l in LIBRARIES {
+            assert!(
+                PROGRAMS
+                    .iter()
+                    .all(|p| p.place.map(|(_, path, _)| path) != Some(l.place))
+            );
+            assert!(!l.place.ends_with("libc.so") && !l.place.contains("ld-musl"));
+        }
+        assert_eq!(needs("cgreet"), ["lib/libgreet.so"]);
+        assert!(needs("chello").is_empty() && needs("fude").is_empty());
+        for (program, libraries) in NEEDS {
+            let p = PROGRAMS
+                .iter()
+                .find(|p| p.bin == *program)
+                .unwrap_or_else(|| panic!("{program} is no program"));
+            assert!(
+                p.toolchain == Toolchain::C(crate::c::Link::Dynamic),
+                "{program}"
+            );
+            for place in *libraries {
+                let l = LIBRARIES
+                    .iter()
+                    .find(|l| l.place == *place)
+                    .unwrap_or_else(|| panic!("{place} is no library"));
+                for ramdisk in RAMDISKS {
+                    assert!(
+                        p.in_image(ramdisk).is_none() || l.holds.holds(ramdisk),
+                        "{program} without {place} in {ramdisk:?}"
+                    );
+                }
             }
         }
     }

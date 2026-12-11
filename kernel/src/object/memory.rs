@@ -3,12 +3,12 @@
 //! holder can do with one is checked against its handle's rights by the system calls, and the
 //! object itself only hands out its frames to the address-space code that maps them.
 //!
-//! An object owns its frames. They and the object's own heap memory are charged to the job of
-//! the process that created it, before anything is allocated, and released when the object is
-//! destroyed: when its last handle is closed and its last mapping is gone (each mapping holds
-//! the object). Unmapping releases nothing of the object's. An object made against a quota
-//! (`vmo_create_charged`) is charged to the quota's job instead, and holds its pages of the
-//! quota until it is destroyed (see `quota`).
+//! An object owns its frames (but for a boot module's, below). They and the object's own heap
+//! memory are charged to the job of the process that created it, before anything is
+//! allocated, and released when the object is destroyed: when its last handle is closed and
+//! its last mapping is gone (each mapping holds the object). Unmapping releases nothing of the
+//! object's. An object made against a quota (`vmo_create_charged`) is charged to the quota's
+//! job instead, and holds its pages of the quota until it is destroyed (see `quota`).
 //!
 //! # Fill-on-touch objects
 //!
@@ -87,26 +87,56 @@
 //! mapped with two memory types. When it dies (its last handle and its last mapping gone), the
 //! kernel takes the screen back (`framebuffer::Claim`).
 //!
+//! # Boot modules, and frozen objects
+//!
+//! The ramdisk's and the system image's objects ([`MemoryObject::over_module`], invariant
+//! B2; phase 7.8) are the boot modules' own frames, in place, not copies: RAM that is there
+//! for the kernel's whole life and that the frame allocator never had (executable-and-modules
+//! memory). No job is charged for them (nobody pays for boot memory: J13), only the record,
+//! as kernel bytes, to the root job; dropping one frees no frame, and several objects may be
+//! made over the same module (the tests do). Everything that asks for pages of its own, all
+//! there (`has_all_frames`, `frame`, the kernel's reads, the loader's sharing, a slice's
+//! parent) treats one as an object with frames of its own.
+//!
+//! Such an object is *frozen* from birth ([`MemoryObject::is_frozen`]): it refuses a write
+//! from the kernel side ([`MemoryObject::writer`], and so `vmo_write`), a writable mapping and
+//! a DMA pin, `Invalid` whatever rights a handle to it has, so the modules' bytes never change
+//! and no frame of theirs is ever writable in any address space or by a device. The flag is
+//! in [`Uses`], checked in the same step as the counts under the object's lock, and never
+//! cleared. Reading it, mapping it read-only or executable, and slicing it work as on any
+//! object; a slice answers for its parent.
+//!
+//! An object with frames of its own reaches the same state at run time
+//! ([`MemoryObject::freeze`], `vmo_freeze`, invariant M15): only while nothing can write it,
+//! no writable mapping in any address space, no write under way and no pin, checked and
+//! frozen in one step under the same lock, so a writable mapping, a write or a pin is either
+//! counted before the freeze (which is then `Busy`) or refused after it. A writable mapping
+//! leaves the counts only once its pages are out of every TLB, so when a freeze succeeds no
+//! core still holds a writable translation of its pages. From then on nothing writes it, and
+//! the handle `vmo_freeze` returns, with `EXECUTE`, may map it executable: the frozen flag is
+//! what lets an object that was once writable become code (M6, M14).
+//!
 //! # Slices
 //!
 //! A *slice* ([`MemoryObject::slice`], `vmo_slice`, invariant M12) is a range of whole pages
 //! of another object, its *parent*: it has no frames of its own, its pages are the parent's
 //! frames, and it holds the parent, so the parent lives, with every one of its frames, for
 //! as long as the slice does (its handles and its mappings). The parent has frames of its
-//! own, all there (never fill-on-touch, device memory or the framebuffer: those are not
-//! sliced), and is never itself a slice: a slice of a slice is made as a slice of the first
-//! object (*flat*), so nothing ever walks a chain of slices, and a slice holds one object
-//! and no other slice. Only the slice's record is charged, as kernel bytes, to the job that
-//! asks for it; the frames stay charged to whoever made the parent.
+//! own or a boot module's, all there (never fill-on-touch, device memory or the framebuffer:
+//! those are not sliced), and is never itself a slice: a slice of a slice is made as a slice
+//! of the first object (*flat*), so nothing ever walks a chain of slices, and a slice holds
+//! one object and no other slice. Only the slice's record is charged, as kernel bytes, to the
+//! job that asks for it; the frames stay charged to whoever made the parent.
 //!
 //! A slice is never written: [`MemoryObject::writer`] (and so `vmo_write`), a writable
 //! mapping and a DMA pin are `Invalid`, whatever rights a handle to it has, and `vmo_slice`
 //! gives its handle no `WRITE`. What its holder reads is what the parent holds, and a holder
-//! of the parent with `WRITE` still writes it. For W^X across mappings a slice and its
-//! parent are one object: a slice's mappings are counted in the parent's [`Uses`], never in
-//! its own, so an executable mapping of a slice refuses a writable mapping, a write and a
-//! pin of the parent, and the other way round. This is how a program's text is mapped
-//! executable from the system image (the one object whose handle has `EXECUTE`: M6).
+//! of the parent with `WRITE` still writes it, unless the parent is frozen (the system
+//! image is). For W^X across mappings a slice and its parent are one object: a slice's
+//! mappings are counted in the parent's [`Uses`], never in its own, so an executable mapping
+//! of a slice refuses a writable mapping, a write and a pin of the parent, and the other way
+//! round. This is how a program's text is mapped executable from the system image or a
+//! frozen object (the only objects whose handles have `EXECUTE`: M6).
 //!
 //! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock`, so it may be taken
 //! from under another spinning lock: a DMA object takes it under its own list of pins (`dma`).
@@ -207,6 +237,11 @@ enum Kind {
     OnTouch(OnTouch),
     /// `pages` pages of device memory from `base`, claimed in [`CLAIMED`] while it lives.
     Physical { base: PhysAddr, pages: u64 },
+    /// A boot module's `pages` frames from `base`, in place (see the module docs): RAM, all
+    /// there for the kernel's whole life, that the object does not own. Everything that asks
+    /// for pages of its own, all there, treats it as [`Kind::Paged`]; it frees nothing when it
+    /// is dropped, and it is frozen from birth.
+    Module { base: PhysAddr, pages: u64 },
     /// The framebuffer's `pages` pages from `base`, mapped with `cache`, the memory type of the
     /// kernel's own mapping of them; the screen is claimed while it lives (see the module docs).
     Framebuffer {
@@ -217,8 +252,8 @@ enum Kind {
         _claim: framebuffer::Claim,
     },
     /// The pages `first_page..first_page + pages` of `parent`, which is always
-    /// [`Kind::Paged`] (never a slice: see the module docs) and lives while this does. It
-    /// frees nothing when it is dropped but its hold of `parent`.
+    /// [`Kind::Paged`] or [`Kind::Module`] (never a slice: see the module docs) and lives
+    /// while this does. It frees nothing when it is dropped but its hold of `parent`.
     Slice {
         parent: Arc<MemoryObject>,
         first_page: usize,
@@ -262,6 +297,9 @@ struct Uses {
     executable: usize,
     /// Its DMA pins ([`Pinned`]).
     pinned: usize,
+    /// Whether it is frozen (see the module docs): it refuses every write, writable mapping
+    /// and pin from then on. Never cleared.
+    frozen: bool,
 }
 
 impl MemoryObject {
@@ -448,6 +486,49 @@ impl MemoryObject {
         }))
     }
 
+    /// The object of a boot module (see the module docs): its pages are the frames `bytes`
+    /// lies in, `bytes.len()` rounded up to whole pages, in place, and it is frozen from
+    /// birth. If the length is not a multiple of 4096 the rest of the last page is zeroed
+    /// first. No job is charged a frame and dropping it frees none; its record is charged to
+    /// the root job as kernel bytes. Panics if `bytes` is empty, does not start on a page
+    /// boundary, or the root job has no room for the record: a boot failure, as a missing
+    /// module is.
+    ///
+    /// `bytes` lies in memory the HHDM maps that the frame allocator never hands out (a
+    /// module's: executable-and-modules), whose pages hold nothing else and which nothing
+    /// writes, but for the zeroed tail (`boot::Module`); a ktest passes frames it took from
+    /// the allocator and keeps until the object is gone.
+    pub fn over_module(bytes: &'static [u8]) -> Arc<MemoryObject> {
+        let address = bytes.as_ptr() as u64;
+        assert!(
+            address.is_multiple_of(PAGE_SIZE),
+            "module memory does not start on a page boundary"
+        );
+        let pages = pages(bytes.len() as u64).expect("module memory is empty");
+        let tail = pages * PAGE_SIZE - bytes.len() as u64;
+        if tail > 0 {
+            // SAFETY: the tail lies in the module's last page, after its bytes and outside
+            // `bytes`: memory the HHDM maps that no one else uses (see above), so writing it
+            // aliases nothing.
+            unsafe {
+                core::ptr::write_bytes((address + bytes.len() as u64) as *mut u8, 0, tail as usize)
+            };
+        }
+        let base = PhysAddr::new(address - boot::hhdm_offset());
+        heap::charging(&Job::root(), VMO_HEADROOM, || {
+            Arc::new(MemoryObject {
+                kind: Kind::Module { base, pages },
+                uses: IrqSpinLock::new(Uses {
+                    frozen: true,
+                    ..Uses::default()
+                }),
+                _frames_charge: None,
+                _quota: None,
+            })
+        })
+        .unwrap_or_else(|e| panic!("memory: no room for a boot module's object: {e:?}"))
+    }
+
     /// A slice of the object (see the module docs): a new object that is its pages
     /// `offset..offset + len`, shares their frames and holds the object. Of a slice, it is a
     /// slice of that slice's parent (flat). Only its record is charged, to `job`. `Invalid`
@@ -470,7 +551,7 @@ impl MemoryObject {
         }
         // The object with the frames, and where this one's first page is in it.
         let (parent, base) = match &self.kind {
-            Kind::Paged(_) => (self, 0),
+            Kind::Paged(_) | Kind::Module { .. } => (self, 0),
             Kind::Slice {
                 parent, first_page, ..
             } => (parent, *first_page),
@@ -478,7 +559,7 @@ impl MemoryObject {
                 return Err(Error::Invalid);
             }
         };
-        // Inside an object whose frames are in a `Vec`: both fit a `usize`.
+        // Inside an object of RAM (in a `Vec`, or a module's): both fit a `usize`.
         let first_page = base + (offset / PAGE_SIZE) as usize;
         let pages = (len / PAGE_SIZE) as usize;
         heap::charging(job, VMO_HEADROOM, || {
@@ -496,12 +577,62 @@ impl MemoryObject {
     }
 
     /// Whether every page of it is a frame of RAM that is there for the object's whole
-    /// life: an object with frames of its own, or a slice of one. Not a fill-on-touch
-    /// object (its pages come and go), not device memory. Only such an object's pages does
-    /// the loader map into a program in place of a copy of them (`user::loader`).
+    /// life: an object with frames of its own, a boot module's, or a slice of one. Not a
+    /// fill-on-touch object (its pages come and go), not device memory. Only such an object's
+    /// pages does the loader map into a program in place of a copy of them (`user::loader`).
     pub fn has_all_frames(&self) -> bool {
-        // A slice's parent is always an object with frames of its own ([`slice`](Self::slice)).
-        matches!(self.kind, Kind::Paged(_) | Kind::Slice { .. })
+        // A slice's parent is always one of the first two ([`slice`](Self::slice)).
+        matches!(
+            self.kind,
+            Kind::Paged(_) | Kind::Module { .. } | Kind::Slice { .. }
+        )
+    }
+
+    /// Whether it is frozen (see the module docs): it refuses every write, writable mapping
+    /// and pin, whatever a handle to it says. A slice answers for its parent.
+    pub fn is_frozen(&self) -> bool {
+        self.root().uses.lock().frozen
+    }
+
+    /// Whether it can be frozen at all ([`freeze`](Self::freeze)): `Invalid` for a slice, a
+    /// fill-on-touch object, device memory, the framebuffer's and an object that is frozen
+    /// already; otherwise nothing (it has frames of its own, all there). A first look, for
+    /// `vmo_freeze`'s order of checks: [`freeze`](Self::freeze) decides again, in its one step
+    /// under the lock.
+    pub fn can_freeze(&self) -> Result<(), Error> {
+        match self.kind {
+            Kind::Paged(_) if !self.uses.lock().frozen => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Freezes it for good (see the module docs, and invariant M15): from now on it refuses
+    /// every write from the kernel side, writable mapping and DMA pin, whatever a handle to it
+    /// says, exactly as a boot module's object does. `Invalid` (and nothing changed) unless it
+    /// has frames of its own, all there, and is not frozen yet
+    /// ([`can_freeze`](Self::can_freeze)); `Busy` (and nothing changed) while it has a
+    /// writable mapping anywhere, a write under way ([`Writer`]) or a DMA pin ([`Pinned`]).
+    /// The check of the counts and the setting of the flag are one step under the object's
+    /// lock, the lock [`mapped`](Self::mapped), [`writer`](Self::writer) and
+    /// [`pin`](Self::pin) count under, so a writable mapping, a write or a pin either is
+    /// counted first (and the freeze is `Busy`) or is refused after it. A writable mapping
+    /// leaves the counts only once its pages are out of every TLB ([`MappedObject`]), so once
+    /// this succeeds no core can write the pages. The frames stay charged to whoever made it.
+    pub fn freeze(&self) -> Result<(), Error> {
+        // Its kind never changes: a slice, a fill-on-touch object or device memory is never
+        // frozen, nor counted here (a slice's mappings are its parent's).
+        if !matches!(self.kind, Kind::Paged(_)) {
+            return Err(Error::Invalid);
+        }
+        let mut uses = self.uses.lock();
+        if uses.frozen {
+            return Err(Error::Invalid);
+        }
+        if uses.writable > 0 || uses.pinned > 0 {
+            return Err(Error::Busy);
+        }
+        uses.frozen = true;
+        Ok(())
     }
 
     /// Whether it is a slice of another object (see the module docs).
@@ -537,7 +668,9 @@ impl MemoryObject {
         match &self.kind {
             Kind::Paged(frames) => frames.len() as u64,
             Kind::OnTouch(on_touch) => on_touch.pages,
-            Kind::Physical { pages, .. } | Kind::Framebuffer { pages, .. } => *pages,
+            Kind::Physical { pages, .. }
+            | Kind::Framebuffer { pages, .. }
+            | Kind::Module { pages, .. } => *pages,
             Kind::Slice { pages, .. } => *pages as u64,
         }
     }
@@ -558,9 +691,9 @@ impl MemoryObject {
         match &self.kind {
             Kind::Paged(frames) => frames[page as usize],
             Kind::OnTouch(_) => panic!("memory: frame() of a fill-on-touch object"),
-            Kind::Physical { base, .. } | Kind::Framebuffer { base, .. } => {
-                *base + page * PAGE_SIZE
-            }
+            Kind::Physical { base, .. }
+            | Kind::Framebuffer { base, .. }
+            | Kind::Module { base, .. } => *base + page * PAGE_SIZE,
             Kind::Slice {
                 parent, first_page, ..
             } => parent.frame(*first_page as u64 + page),
@@ -717,7 +850,9 @@ impl MemoryObject {
     /// for the framebuffer.
     pub fn cache_type(&self) -> CacheType {
         match self.kind {
-            Kind::Paged(_) | Kind::OnTouch(_) | Kind::Slice { .. } => CacheType::WRITE_BACK,
+            Kind::Paged(_) | Kind::Module { .. } | Kind::OnTouch(_) | Kind::Slice { .. } => {
+                CacheType::WRITE_BACK
+            }
             Kind::Physical { .. } => CacheType::UNCACHED,
             Kind::Framebuffer { cache, .. } => cache,
         }
@@ -748,9 +883,9 @@ impl MemoryObject {
     /// `Invalid` for `ReadExecute` while the object has a writable mapping anywhere, a write
     /// is under way or a DMA pin holds it, or if it is physical or fill-on-touch (never
     /// executable), and for `ReadWrite` while it has an executable mapping anywhere, or if
-    /// it is a slice (never writable). The check and the count are one step under the
-    /// object's lock; a slice's mapping is checked and counted under its parent's, with the
-    /// parent's own mappings and those of its other slices.
+    /// it is a slice or frozen (never writable). The check and the count are one step under
+    /// the object's lock; a slice's mapping is checked and counted under its parent's, with
+    /// the parent's own mappings and those of its other slices.
     pub fn mapped(self: &Arc<Self>, access: Access) -> Result<MappedObject, Error> {
         let never_executable = self.is_physical() || self.is_on_touch();
         if access == Access::ReadWrite && self.is_slice() {
@@ -759,7 +894,7 @@ impl MemoryObject {
         let mut uses = self.root().uses.lock();
         match access {
             Access::Read => {}
-            Access::ReadWrite if uses.executable > 0 => return Err(Error::Invalid),
+            Access::ReadWrite if uses.executable > 0 || uses.frozen => return Err(Error::Invalid),
             Access::ReadWrite => uses.writable += 1,
             Access::ReadExecute if uses.writable > 0 || uses.pinned > 0 || never_executable => {
                 return Err(Error::Invalid);
@@ -777,15 +912,16 @@ impl MemoryObject {
 
     /// Pins the object for a device's DMA (`dma`): `Invalid` if it is physical, if it is
     /// fill-on-touch (a device is never given pages that may not be there), if it is a slice
-    /// (a device may write what it is given) or has an executable mapping anywhere. Until the returned [`Pinned`] is dropped the object lives,
-    /// with its frames, and cannot be mapped executable (see the module docs). The check and
-    /// the count are one step under the object's lock.
+    /// or frozen (a device may write what it is given) or has an executable mapping anywhere.
+    /// Until the returned [`Pinned`] is dropped the object lives, with its frames, and cannot
+    /// be mapped executable (see the module docs). The check and the count are one step under
+    /// the object's lock.
     pub fn pin(self: &Arc<Self>) -> Result<Pinned, Error> {
         if self.is_physical() || self.is_on_touch() || self.is_slice() {
             return Err(Error::Invalid);
         }
         let mut uses = self.uses.lock();
-        if uses.executable > 0 {
+        if uses.executable > 0 || uses.frozen {
             return Err(Error::Invalid);
         }
         uses.pinned += 1;
@@ -794,15 +930,15 @@ impl MemoryObject {
     }
 
     /// Starts writing to the object from the kernel side: `Invalid` while it has an
-    /// executable mapping anywhere, or if it is physical or a slice (never written). Until the returned [`Writer`] is
-    /// dropped the object counts as writable, so it cannot be mapped executable meanwhile (see
-    /// the module docs).
+    /// executable mapping anywhere, or if it is physical, a slice or frozen (never written).
+    /// Until the returned [`Writer`] is dropped the object counts as writable, so it cannot be
+    /// mapped executable meanwhile (see the module docs).
     pub fn writer(&self) -> Result<Writer<'_>, Error> {
         if self.is_physical() || self.is_slice() {
             return Err(Error::Invalid);
         }
         let mut uses = self.uses.lock();
-        if uses.executable > 0 {
+        if uses.executable > 0 || uses.frozen {
             return Err(Error::Invalid);
         }
         uses.writable += 1;
@@ -823,10 +959,10 @@ impl MemoryObject {
     }
 
     /// Copies `src` into the object at `offset`: `Invalid` if that passes its size, while
-    /// the object has an executable mapping or if it is a slice (see
-    /// [`writer`](Self::writer)); for a
-    /// fill-on-touch object `NoMemory`, with nothing written, if a page the bytes reach
-    /// cannot be filled (see [`Writer::write`]).
+    /// the object has an executable mapping or if it is a slice or frozen (see
+    /// [`writer`](Self::writer)); for a fill-on-touch object `NoMemory`, with nothing
+    /// written, if a page the bytes reach cannot be filled (see [`Writer::write`]).
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
     pub fn write(&self, offset: u64, src: &[u8]) -> Result<(), Error> {
         self.check_range(offset, src.len() as u64)?;
         self.writer()?.write(offset, src)
@@ -882,6 +1018,9 @@ impl MemoryObject {
             let piece = |frame: PhysAddr| unsafe { hhdm(frame).add(within as usize) };
             match &self.kind {
                 Kind::Paged(frames) => f(Some(piece(frames[page as usize])), done..done + n),
+                Kind::Module { base, .. } => {
+                    f(Some(piece(*base + page * PAGE_SIZE)), done..done + n)
+                }
                 Kind::OnTouch(on_touch) => {
                     let (chunk, slot) = chunk_slot(page);
                     let table = on_touch.table.lock();
@@ -1057,9 +1196,10 @@ fn kernel_owns(range: &Range<u64>) -> bool {
 }
 
 impl Drop for MemoryObject {
-    /// Frees the frames or gives a physical object's range back; a framebuffer object's claim
-    /// of the screen ends as its field drops, right after (`framebuffer::Claim`). No mapping is
-    /// left: each one holds the object; nor a pin, which holds it too.
+    /// Frees the frames of its own (never a boot module's) or gives a physical object's range
+    /// back; a framebuffer object's claim of the screen ends as its field drops, right after
+    /// (`framebuffer::Claim`). No mapping is left: each one holds the object; nor a pin, which
+    /// holds it too.
     fn drop(&mut self) {
         debug_assert_eq!(
             self.uses.get_mut().mappings,
@@ -1088,8 +1228,9 @@ impl Drop for MemoryObject {
                     .expect("memory: a physical object's range is claimed");
                 claimed.swap_remove(i);
             }
-            // Nothing of its own: its hold of the parent goes with the field, right after.
-            Kind::Framebuffer { .. } | Kind::Slice { .. } => {}
+            // Nothing of its own (a module's frames are boot memory, never the allocator's):
+            // a slice's hold of the parent goes with the field, right after.
+            Kind::Framebuffer { .. } | Kind::Module { .. } | Kind::Slice { .. } => {}
         }
     }
 }

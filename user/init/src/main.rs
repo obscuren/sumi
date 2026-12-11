@@ -17,6 +17,13 @@
 //!    `system image: unusable (<why>)` and goes on: what needs the image then fails visibly.
 //!    It keeps the handle and gives a duplicate (`SYSIMAGE_RIGHTS`, never write) to each
 //!    direct child granted `system_image` (`sysfsd`, which serves the image at `/sys`).
+//!    It keeps the code authority (`code_authority`, phase 7.8: `CODE`, with which a holder
+//!    freezes a memory object into code) the same way, for the direct children granted
+//!    `code_authority`, each of which gets a duplicate (`CODE_AUTHORITY_RIGHTS`) at every
+//!    start. `init` uses it itself for one thing (Task 4: `spawn` runs only code): it freezes
+//!    every copy of a ramdisk file it makes, those it starts its children from (handed to
+//!    `spawn` without `MAP`, so the loader copies them as before) and those `/boot`'s
+//!    `GetVmo` hands out.
 //!    A `Stat` of a `/boot` node names it: the node's index and 1, and this server's id.
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
@@ -27,6 +34,12 @@
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
 //!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
 //!    restart timer.
+//! 7. Watches the whole machine's use (phase 7.8 Task 1, pre-flight A7): every
+//!    [`USAGE_LOOK_NS`] it reads the root job's usage and cap, and logs
+//!    `root job uses <u> of its <l> frames, <f> free` the first time and whenever the usage
+//!    moved by [`USAGE_STEP_FRAMES`] or more since the last line. The root job counts every
+//!    job, so this is what the boot and the sessions take; the boot modules are not in it (no
+//!    job pays for them: their size lowers `<l>`, the cap the kernel sets at boot).
 //!
 //! Exit codes (it returns only if it cannot go on): 1 a bootstrap handle is missing; 2 the
 //! ramdisk cannot be mapped; 3 no port, job, timer or `/boot` server; 4 the port failed.
@@ -47,9 +60,9 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap,
-    channel_create, debug_format, debug_write, file, handle_close, handle_duplicate, job_create,
-    job_info, job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm,
-    vmo_create, vmo_read, vmo_write, wait_async,
+    channel_create, clock_get, debug_format, debug_write, file, handle_close, handle_duplicate,
+    job_create, job_info, job_kill, job_usage, port_create, port_wait, process_status, rights,
+    spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write, wait_async,
 };
 
 const PAGE: u64 = 4096;
@@ -161,6 +174,9 @@ struct Boot<'a> {
     tree: &'a Tree<'static>,
     /// Each accepted connection's node, and whether it is a node connection (`NODE`).
     conns: BTreeMap<u64, (NodeId, bool)>,
+    /// The code authority: every `GetVmo` copy is frozen before it goes (phase 7.8 Task 4),
+    /// so `spawn` takes a `/boot` program as code.
+    code: Option<Handle>,
 }
 
 impl Handler for Boot<'_> {
@@ -192,7 +208,7 @@ impl Handler for Boot<'_> {
                 bytes
             }
             Response::GetVmo { header, data } => {
-                return Some(file::answer_get_vmo(&header, data, handles));
+                return Some(file::answer_get_vmo(&header, data, handles, self.code));
             }
             // Never from this tree (made from the archive, it does not share its files).
             Response::Slice { header, .. } => {
@@ -211,8 +227,11 @@ impl Handler for Boot<'_> {
     }
 }
 
-/// A fresh memory object holding the ramdisk file at `path` (a `/boot` path), to spawn from.
-fn program(tree: &Tree, path: &str) -> Result<Handle, Error> {
+/// A fresh memory object holding the ramdisk file at `path` (a `/boot` path), to spawn from:
+/// frozen through the code authority `code` (phase 7.8 Task 4: `spawn` runs only code), and
+/// handed over without `MAP` (`file::run_copied`), so the loader copies it into the child's
+/// job as before. Without the authority the object goes as it is, and `spawn` refuses it.
+fn program(tree: &Tree, path: &str, code: Option<Handle>) -> Result<Handle, Error> {
     let rest = path
         .strip_prefix(BOOT)
         .and_then(|r| r.strip_prefix('/'))
@@ -227,7 +246,12 @@ fn program(tree: &Tree, path: &str) -> Result<Handle, Error> {
         close(&[vmo]);
         return Err(e);
     }
-    Ok(vmo)
+    let Some(code) = code else {
+        return Ok(vmo);
+    };
+    let frozen = vmo_freeze(code, vmo);
+    close(&[vmo]);
+    file::run_copied(frozen?)
 }
 
 /// The most private files a node gets (each a bootstrap handle).
@@ -263,6 +287,57 @@ fn private(archive: &Archive, node: &str) -> Result<Vec<(String, Handle)>, Error
     Ok(out)
 }
 
+/// How often `init` looks at the root job's usage (see the module docs, 7).
+const USAGE_LOOK_NS: u64 = 2_000_000_000;
+/// The least move of the root job's usage, in frames (1 MiB), that `init` logs again.
+const USAGE_STEP_FRAMES: u64 = 256;
+
+/// The root job's usage as `init` last logged it, and when it looks next (see the module
+/// docs, 7).
+struct UsageWatch {
+    root: Handle,
+    logged: Option<u64>,
+    next: u64,
+}
+
+impl UsageWatch {
+    fn new(root: Handle) -> Self {
+        UsageWatch {
+            root,
+            logged: None,
+            next: clock_get(),
+        }
+    }
+
+    /// Looks if it is time: logs the usage the first time and whenever it moved by
+    /// [`USAGE_STEP_FRAMES`] or more. A refused read logs nothing (the handle has `MANAGE`).
+    fn look(&mut self, log: Handle) {
+        let now = clock_get();
+        if now < self.next {
+            return;
+        }
+        self.next = now.saturating_add(USAGE_LOOK_NS);
+        let (Ok(caps), Ok(used)) = (job_info(self.root), job_usage(self.root)) else {
+            return;
+        };
+        let moved = self
+            .logged
+            .is_none_or(|last| last.abs_diff(used.frames) >= USAGE_STEP_FRAMES);
+        if moved {
+            self.logged = Some(used.frames);
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "root job uses {} of its {} frames, {} free",
+                    used.frames,
+                    caps.frames,
+                    caps.frames.saturating_sub(used.frames)
+                ),
+            );
+        }
+    }
+}
+
 /// The `system` job's limits (hardening spec §4.3): frames and kernel bytes capped at what the
 /// root job has left now less `init`'s reserve, so `init`, which runs in the root job itself,
 /// always has that much; the rest unlimited.
@@ -281,17 +356,19 @@ fn system_limits(root: Handle) -> Result<JobLimits, Error> {
 }
 
 /// Starts the namespace service (spec §11.5): in a job of its own below `system`, with
-/// `debug_log`, `boot` and `admin`. Returns its process (`WAIT | MANAGE`), watched for its
-/// exit on `port`.
+/// `debug_log`, `boot` and `admin`, from a frozen copy of its program (the code authority
+/// `code`, [`program`]). Returns its process (`WAIT | MANAGE`), watched for its exit on
+/// `port`.
 fn start_nsd(
     tree: &Tree,
+    code: Option<Handle>,
     log: Handle,
     system: Handle,
     port: Handle,
     boot: Handle,
     admin: Handle,
 ) -> Result<Handle, Error> {
-    let elf = program(tree, "/boot/bin/nsd");
+    let elf = program(tree, "/boot/bin/nsd", code);
     // An app of its own (hardening §4.6): `nsd` counts nothing against anyone else's.
     let job = job_create(system, &NSD_LIMITS, JOB_NEW_APP);
     let child_log = handle_duplicate(log, LOG_RIGHTS);
@@ -418,6 +495,10 @@ fn main() -> i64 {
     // each gets a duplicate, and nothing else of init's reaches it.
     let system_image = boot.take("sysimage");
     log_system_image(log, system_image);
+    // The code authority (phase 7.8): init keeps it and gives a duplicate to each direct
+    // child granted `code_authority` (the file service that makes snapshots), and to
+    // nothing else; init itself freezes its copies of the ramdisk's files with it.
+    let code_authority = boot.take("code_authority");
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
         // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
@@ -438,9 +519,18 @@ fn main() -> i64 {
     let mut handler = Boot {
         tree: &tree,
         conns: BTreeMap::new(),
+        code: code_authority,
     };
 
-    let nsd = match start_nsd(&tree, log, system, port, boot_client, admin_server) {
+    let nsd = match start_nsd(
+        &tree,
+        code_authority,
+        log,
+        system,
+        port,
+        boot_client,
+        admin_server,
+    ) {
         Ok(nsd) => nsd,
         Err(e) => {
             let _ = debug_format(log, format_args!("cannot start nsd: {e:?}; system stopped"));
@@ -452,7 +542,7 @@ fn main() -> i64 {
     };
 
     let nodes = config(&tree, log);
-    let elf = |path: &str| program(&tree, path);
+    let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
     let ctx = Ctx {
         log,
@@ -467,6 +557,7 @@ fn main() -> i64 {
         log_source,
         framebuffer,
         system_image,
+        code_authority,
         elf: Some(&elf),
         private: Some(&private),
     };
@@ -481,9 +572,13 @@ fn main() -> i64 {
     // `init` never escalates.
     let _ = children.start(&ctx);
 
+    let mut usage = UsageWatch::new(root);
     loop {
-        let packet: Packet = match port_wait(port, WAIT_FOREVER) {
+        usage.look(log);
+        let packet: Packet = match port_wait(port, usage.next) {
             Ok(p) => p,
+            // Time to look at the root job's usage again (at the loop's top).
+            Err(Error::TimedOut) => continue,
             // A port that fails once fails every time: nothing can be supervised any more.
             Err(e) => {
                 let _ = debug_format(log, format_args!("port_wait failed: {e:?}; system stopped"));

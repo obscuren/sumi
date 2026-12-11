@@ -729,6 +729,83 @@ fn system_image_only_for_inits_children() {
     }
 }
 
+/// `code_authority` (phase 7.8 Task 3): the code authority, with which a holder freezes a
+/// memory object into code (`vmo_freeze`), goes only to `init`'s direct children, as the
+/// other authorities and `system_image` do. In the shipped and the login configuration it goes
+/// to exactly one service, `ramfsd`, which freezes snapshots of files with their execute bit
+/// (Task 5, ruling 78-D2); the other test configurations have no `ramfsd` and grant it to none.
+#[test]
+fn code_authority_only_for_inits_children() {
+    let config =
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority\n")
+            .unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::CodeAuthority]);
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = code_authority\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant code_authority is only for init's direct children",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job code_authority\n";
+    fails(load(&under_supervisor("", child)), 8, "code_authority");
+    fails(
+        load(
+            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority code_authority\n",
+        ),
+        4,
+        "duplicate grant code_authority",
+    );
+    for (name, text, holders) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+            &["ramfsd"][..],
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+            &[],
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+            &[],
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+            &["ramfsd"],
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let got: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.grants.contains(&Grant::CodeAuthority))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got, holders, "{name}");
+    }
+}
+
+/// A configuration that grants the code authority parses, and the grant's word is
+/// `code_authority`, beside the other grants of the same node and in any order.
+#[test]
+fn code_authority_grant_round_trips() {
+    let config = load(
+        "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job code_authority system_image\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config.nodes[0].grants,
+        [Grant::Job, Grant::CodeAuthority, Grant::SystemImage]
+    );
+    assert_eq!(Grant::CodeAuthority.word(), "code_authority");
+    let words: Vec<&str> = config.nodes[0].grants.iter().map(|g| g.word()).collect();
+    assert_eq!(words, ["job", "code_authority", "system_image"]);
+    assert_eq!(grants(&words.join(" ")), Ok(config.nodes[0].grants.clone()));
+}
+
 /// The system image's file service (phase 7.7 Task 3), the same in the normal and the login
 /// boots: the image (`system_image`) and nothing else (an empty view, pre-flight amendment
 /// A15: its job holds the image handle, its log and its two nodes); `/sys` and `/bin`, which
@@ -1389,7 +1466,7 @@ fn accountd_is_configured() {
 /// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
 /// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
 /// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
-/// it publishes `/tmp` and `/home`.
+/// it publishes `/tmp` and `/home`. Its one grant is the code authority (phase 7.8 Task 5).
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1399,7 +1476,8 @@ fn ramfsd_is_configured() {
         assert_eq!(r.parent.as_deref(), Some(ROOT));
         assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
         assert_eq!(r.restart, Restart::Always);
-        assert!(r.grants.is_empty());
+        // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
+        assert_eq!(r.grants, [Grant::CodeAuthority]);
         assert_eq!(r.ns, ["/boot", "/dev"]);
         assert_eq!(
             r.publish,
@@ -1448,11 +1526,17 @@ fn ramfsd_is_configured() {
 /// pages so far, phase 7.7 Task 1; 94681 normal, 95456 services, 95625 consoles, 93985 login
 /// with the C library and its start files in the image, 10 732 KiB in the login boot, phase
 /// 7.7 Task 6; with the library's headers too it was 93655, and they are left out until
-/// phase 7.8), rounded down. The image costs its size twice (the module
-/// and the kernel's copy of it), so N falls as files move into it: each task that grows the
+/// phase 7.8; 94672 normal, 95454 services, 95621 consoles, 93997 login at phase 7.7's
+/// close; 93518 login with the compiler and the headers, phase 7.8 Task 10; 93565 normal,
+/// 95401 services, 95569 consoles, 92820 login with the static set, `libc.a` and Sumi's static
+/// start file, phase 7.8 Task 11), rounded down. Since phase 7.8 Task 1 the image costs its size once (the
+/// modules are used in place), so N still falls as files move into it: each task that grows the
 /// image reads the login boot's line again (pre-flight amendment A4), and the login boot
-/// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal).
-const ROOT_FRAMES: u64 = 93_000;
+/// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal:
+/// xtask's test `the_root_frames_floor_is_the_configs_number` reads the line below). The
+/// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
+/// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
+const ROOT_FRAMES: u64 = 92_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is

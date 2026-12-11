@@ -16,7 +16,9 @@ use sumi_abi::{FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, LOG_SOURCE_RIGHTS,
 use sumi_initrd::Archive;
 
 use crate::boot;
-use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
+use crate::object::authority::{
+    self, CODE_AUTHORITY_RIGHTS, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS,
+};
 use crate::object::framebuffer;
 use crate::object::job::{Job, LiveJob};
 use crate::object::log;
@@ -100,6 +102,24 @@ pub static TEST_TOUCH_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_RU
 /// first check that failed.
 #[cfg(feature = "ktest")]
 pub static TEST_SLICE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SLICE_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): the system image's object refuses every write, writable
+/// mapping and DMA pin through the system calls, whatever its handle's rights (phase 7.8
+/// Task 1); exits with 0 if every rule held, else with the number of the first check that
+/// failed.
+#[cfg(feature = "ktest")]
+pub static TEST_FROZEN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FROZEN_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): `vmo_freeze` and the code authority (phase 7.8 Task 3;
+/// invariant M15) through the system calls; its bootstrap names its part; exits with 0 if
+/// every rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_FREEZE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FREEZE_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): `vmo_freeze` against a writable `vmo_map` of one object,
+/// on two cores; exactly one wins each round.
+#[cfg(feature = "ktest")]
+pub static TEST_FREEZE_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FREEZE_RACE_ELF"));
 
 /// Test fixture (`user/testprogs`): mappings by page range (`vmo_map_range`, `vm_unmap`,
 /// `vm_protect`; invariants M13 and M14). Its bootstrap names its part; exits with 0 if every
@@ -347,18 +367,14 @@ pub fn initrd_module() -> Option<&'static [u8]> {
         .map(|m| m.bytes)
 }
 
-/// The initial ramdisk (spec §8.1): a copy of the module in a memory object charged to the
-/// root job (for init's `initrd` handle), and the archive over the module's bytes. Panics if
-/// the bootloader loaded no ramdisk or the root job has no room for the copy: a boot failure,
-/// not a user-reachable path.
+/// The initial ramdisk (spec §8.1): a memory object over the module's own frames, in place
+/// and frozen (`MemoryObject::over_module`: nothing is copied and no job pays a frame for
+/// it; phase 7.8), for init's `initrd` handle, and the archive over the module's bytes, which
+/// the kernel reads in place. Panics if the bootloader loaded no ramdisk, or its memory does
+/// not start on a page boundary: a boot failure, not a user-reachable path.
 pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
     let bytes = initrd_module().unwrap_or_else(|| panic!("no initrd module"));
-    let object = MemoryObject::create(&Job::root(), bytes.len() as u64)
-        .unwrap_or_else(|e| panic!("initrd: cannot copy the ramdisk into memory: {e:?}"));
-    object
-        .write(0, bytes)
-        .expect("the object holds the ramdisk");
-    (object, Archive::new(bytes))
+    (MemoryObject::over_module(bytes), Archive::new(bytes))
 }
 
 /// The rights of init's `sysimage` handle (phase 7.7, invariants M6 and B3): it can read and
@@ -377,24 +393,22 @@ pub fn sysimage_module() -> Option<&'static [u8]> {
         .map(|m| m.bytes)
 }
 
-/// The system image (phase 7.7; the format is `sumi-sysimg`'s): a copy of the module in a
-/// memory object charged to the root job, for init's `sysimage` handle. The kernel does not
-/// read what is in it. Panics if the bootloader loaded no system image or the root job has
-/// no room for the copy, as for the ramdisk ([`initrd`]): a boot failure, not a
-/// user-reachable path. The module's own memory stays too, so the image costs its size twice.
+/// The system image (phase 7.7; the format is `sumi-sysimg`'s): a memory object over the
+/// module's own frames, in place and frozen (`MemoryObject::over_module`; phase 7.8), for
+/// init's `sysimage` handle. The image is held once, in boot memory no job pays for. The
+/// kernel does not read what is in it. Panics if the bootloader loaded no system image, or
+/// its memory does not start on a page boundary, as for the ramdisk ([`initrd`]): a boot
+/// failure, not a user-reachable path.
 pub fn sysimage() -> Arc<MemoryObject> {
     let bytes = sysimage_module().unwrap_or_else(|| panic!("no system image module"));
-    let object = MemoryObject::create(&Job::root(), bytes.len() as u64)
-        .unwrap_or_else(|e| panic!("sysimage: cannot copy the system image into memory: {e:?}"));
-    object
-        .write(0, bytes)
-        .expect("the object holds the system image");
-    object
+    MemoryObject::over_module(bytes)
 }
 
 /// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
 /// (each followed by a NUL). They are `debug_log`, `root_job` (with [`APP_JOB_RIGHTS`]),
-/// `identity_authority`, `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
+/// `identity_authority`, `hardware_authority`, `code_authority` (with
+/// [`CODE_AUTHORITY_RIGHTS`], phase 7.8: init passes it only to direct children granted
+/// `code_authority`), `initrd` (the ramdisk's memory object `initrd`, with
 /// [`INITRD_RIGHTS`]), `sysimage` (the system image's memory object `sysimage`, with
 /// [`SYSIMAGE_RIGHTS`]: the only handle here with `EXECUTE`), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
 /// passes it only to direct children granted `log_source`), `framebuffer` (with
@@ -417,12 +431,16 @@ pub fn init_bootstrap(
             Object::HardwareAuthority(authority::hardware_authority()),
             HARDWARE_AUTHORITY_RIGHTS,
         ),
+        (
+            Object::CodeAuthority(authority::code_authority()),
+            CODE_AUTHORITY_RIGHTS,
+        ),
         (Object::Memory(initrd), INITRD_RIGHTS),
         (Object::Memory(sysimage), SYSIMAGE_RIGHTS),
         (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
     ];
-    let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0initrd\0\
-        sysimage\0log_source\0"
+    let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0\
+        code_authority\0initrd\0sysimage\0log_source\0"
         .to_vec();
     if let Some(fb) = framebuffer::framebuffer() {
         handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
@@ -441,12 +459,30 @@ pub mod test_hooks {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
-    use sumi_abi::{Error, HARDWARE_AUTHORITY_RIGHTS, Handle, rights};
+    use sumi_abi::{
+        CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, VMO_FROZEN_RIGHTS, rights,
+    };
 
     use crate::object::job::Job;
     use crate::object::memory::MemoryObject;
     use crate::object::{Object, authority};
     use crate::user::process::Process;
+
+    /// The rights of a [`code_file`] handed to a test program as `init` hands out its
+    /// programs (phase 7.8 Task 4): [`VMO_FROZEN_RIGHTS`] without `MAP`, so `spawn` takes it
+    /// (it has `EXECUTE`) and the loader copies every page, as before.
+    pub const COPIED_CODE_RIGHTS: u32 = VMO_FROZEN_RIGHTS & !rights::MAP;
+
+    /// `elf` in a memory object charged to `job` and frozen, as `vmo_freeze` freezes one:
+    /// what a test gives a program that starts `elf` through the system call, which runs
+    /// only objects handed over as code (phase 7.8 Task 4, invariant M6). Hand it with
+    /// [`COPIED_CODE_RIGHTS`] (copied) or `VMO_FROZEN_RIGHTS` (shared).
+    pub fn code_file(job: &Arc<Job>, elf: &[u8]) -> Arc<MemoryObject> {
+        let vmo = MemoryObject::create(job, elf.len() as u64).expect("room for the image");
+        vmo.write(0, elf).expect("in range");
+        vmo.freeze().expect("a new object freezes");
+        vmo
+    }
 
     /// `elf` as a file that names a run-time linker: its first program header that is no
     /// segment (`PT_PHDR` in what Sumi's linker scripts make, which nothing at run time
@@ -500,6 +536,14 @@ pub mod test_hooks {
         )
     }
 
+    /// The code authority, with the rights init gets, for a test program's bootstrap.
+    pub fn code_authority() -> (Object, u32) {
+        (
+            Object::CodeAuthority(authority::code_authority()),
+            CODE_AUTHORITY_RIGHTS,
+        )
+    }
+
     /// Adds `EXECUTE` to the memory-object handle `handle` of `process`, which nothing in this
     /// phase hands out (spec §8.3): so the tests can reach W^X across mappings. `BadHandle` if
     /// `handle` names nothing there, `WrongType` if it names no memory object.
@@ -549,6 +593,8 @@ pub(crate) mod tests {
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
+    mod freeze;
+    mod modules;
     mod ranges;
     mod slices;
 
@@ -1968,9 +2014,8 @@ pub(crate) mod tests {
         // The rules: with its own job (for `job_usage`), its own image (to spawn from) and
         // the log source (for `log_read`).
         let images = child_job();
-        let elf = MemoryObject::create(&images, TEST_TOUCH_RULES_ELF.len() as u64)
-            .expect("room for the image");
-        elf.write(0, TEST_TOUCH_RULES_ELF).expect("in range");
+        // Frozen, as `init` hands out its programs: `spawn` runs only code (phase 7.8).
+        let elf = test_hooks::code_file(&images, TEST_TOUCH_RULES_ELF);
         let job = child_job();
         let mut result = None;
         let log = crate::klog::capture(|| {
@@ -1981,7 +2026,7 @@ pub(crate) mod tests {
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
                     (Object::Job(job.clone()), JOB_RIGHTS),
-                    (Object::Memory(elf.clone()), memory::VMO_RIGHTS),
+                    (Object::Memory(elf.clone()), test_hooks::COPIED_CODE_RIGHTS),
                     (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
                 ],
                 b"debug_log\0job\0self_elf\0log_source\0",
@@ -2719,7 +2764,7 @@ pub(crate) mod tests {
         ] {
             assert!(archive.find(path).is_some(), "{path} in the ramdisk");
         }
-        // The memory object holds a copy of the whole module.
+        // The memory object holds the whole module (its own frames, phase 7.8).
         assert!(object.size() >= module.len() as u64);
         let mut copy = alloc::vec![0u8; module.len()];
         object.read(0, &mut copy).expect("in range");
@@ -2781,9 +2826,7 @@ pub(crate) mod tests {
         // job of 64 frames there (pre-flight ruling F32), which runs out of memory: the child
         // logs `out of memory` and ends with 101.
         let job = child_job();
-        let elf = MemoryObject::create(&job, TEST_HEAP_RULES_ELF.len() as u64)
-            .expect("room for the image");
-        elf.write(0, TEST_HEAP_RULES_ELF).expect("in range");
+        let elf = test_hooks::code_file(&job, TEST_HEAP_RULES_ELF);
         let mut status = None;
         let log = crate::klog::capture(|| {
             let (_, program) = process::spawn(
@@ -2794,7 +2837,7 @@ pub(crate) mod tests {
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
                     (Object::Job(job.clone()), rights::MANAGE | rights::SPAWN),
-                    (Object::Memory(elf), memory::VMO_RIGHTS),
+                    (Object::Memory(elf), test_hooks::COPIED_CODE_RIGHTS),
                 ],
                 b"debug_log\0job\0elf\0",
             )
@@ -3135,9 +3178,7 @@ pub(crate) mod tests {
         // counter and closing it resumes it, two tokens, a duplicate, the handle's errors, a
         // child job made while suspended, a killed job.
         let job = child_job();
-        let elf =
-            MemoryObject::create(&job, TEST_COUNTER_ELF.len() as u64).expect("room for the image");
-        elf.write(0, TEST_COUNTER_ELF).expect("in range");
+        let elf = test_hooks::code_file(&job, TEST_COUNTER_ELF);
         let mut status = None;
         let log = crate::klog::capture(|| {
             let (_, program) = process::spawn(
@@ -3151,7 +3192,7 @@ pub(crate) mod tests {
                         Object::Job(job.clone()),
                         rights::MANAGE | rights::SPAWN | rights::DUPLICATE
                     ),
-                    (Object::Memory(elf), memory::VMO_RIGHTS),
+                    (Object::Memory(elf), test_hooks::COPIED_CODE_RIGHTS),
                 ],
                 b"debug_log\0job\0elf\0",
             )

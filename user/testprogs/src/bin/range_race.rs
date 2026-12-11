@@ -25,17 +25,24 @@
 //! its packet, `job_usage` writes its answer): they go through the translation the thread's
 //! core holds, as the thread's own access would, and report a missing page as `Fault`.
 //!
-//! Exits with the number of the first check that failed; 98 if the last access went
-//! through.
+//! A round is a race only if the two threads are on different cores, so each mode counts
+//! the rounds in which they were, by `cpu_current`: this thread just before its range call
+//! and just after it has returned, the other thread once its core holds the translation and
+//! once it has seen the call return; the round is *crossed* if each thread read one core
+//! both times and the two cores differ. The count is logged with the others (`N through, M
+//! early, K crossed`), and a run with no crossed round fails (97): it raced nothing.
+//!
+//! Exits with the number of the first check that failed; 97 if no round was crossed; 98 if
+//! the last access went through.
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_rt::{
-    Error, Handle, MAP_REPLACE, MAP_WRITE, bootstrap, clock_get, debug_write, job_usage_raw,
-    port_create, port_queue_raw, port_wait, spawn_thread, thread_exit, touch_stack, vm_protect,
-    vm_unmap, vmo_create, vmo_map_range, vmo_write,
+    Error, Handle, MAP_REPLACE, MAP_WRITE, bootstrap, clock_get, cpu_current, debug_write,
+    job_usage_raw, port_create, port_queue_raw, port_wait, spawn_thread, thread_exit, touch_stack,
+    vm_protect, vm_unmap, vmo_create, vmo_map_range, vmo_write,
 };
 
 macro_rules! check {
@@ -79,6 +86,13 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 /// before the call had returned: that the threads do race (reported, not checked).
 static THROUGH: AtomicU64 = AtomicU64::new(0);
 static EARLY: AtomicU64 = AtomicU64::new(0);
+/// The core the other thread was on when it had used the round's page ([`SEEN`]), and when
+/// it had seen the round's call return ([`ACKED`]): each stored before its counter.
+static USED_ON: AtomicU64 = AtomicU64::new(0);
+static ENDED_ON: AtomicU64 = AtomicU64::new(0);
+/// The rounds in which the two threads were on different cores from before the range call
+/// until after it had returned ([`crossed`]).
+static CROSSED: AtomicU64 = AtomicU64::new(0);
 /// The job's handle and a port's, for the other thread's copies.
 static JOB: AtomicU64 = AtomicU64::new(0);
 static PORT: AtomicU64 = AtomicU64::new(0);
@@ -174,6 +188,40 @@ fn copies_until_returned(round: u64, copy: fn(u64) -> i64, n: u64) {
     }
 }
 
+/// The other thread notes its core and then says the round's page is used: this core
+/// holds the translation.
+fn seen(round: u64) {
+    USED_ON.store(u64::from(cpu_current()), Ordering::SeqCst);
+    SEEN.store(round + 1, Ordering::SeqCst);
+}
+
+/// The other thread notes its core and then says the round is finished.
+fn acked(round: u64) {
+    ENDED_ON.store(u64::from(cpu_current()), Ordering::SeqCst);
+    ACKED.store(round + 1, Ordering::SeqCst);
+}
+
+/// This thread's range call of a round, `call`, between two readings of its core: what the
+/// call returned and the core, if it was one core both times.
+fn on_one_core<T>(call: impl FnOnce() -> T) -> (T, Option<u32>) {
+    let before = cpu_current();
+    let result = call();
+    (result, (cpu_current() == before).then_some(before))
+}
+
+/// Counts the round as crossed if this thread made its call on `core` and the other thread
+/// was on one other core throughout (it has acknowledged the round, so both its notes are
+/// this round's).
+fn crossed(core: Option<u32>) {
+    let (used, ended) = (
+        USED_ON.load(Ordering::SeqCst),
+        ENDED_ON.load(Ordering::SeqCst),
+    );
+    if core.is_some_and(|core| used == ended && used != u64::from(core)) {
+        CROSSED.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// The other thread's start: settles its stack and says so.
 fn settle() {
     touch_stack(REACH);
@@ -202,9 +250,9 @@ extern "C" fn unmap_reader(_: usize) -> ! {
         if peek(A + MARK_AT) != mark(round) {
             fail(61);
         }
-        SEEN.store(round + 1, Ordering::SeqCst);
+        seen(round);
         copies_until_returned(round, copy_from, 62);
-        ACKED.store(round + 1, Ordering::SeqCst);
+        acked(round);
     }
     last_access(|| {
         let _ = core::hint::black_box(peek(A));
@@ -226,12 +274,15 @@ fn unmap(log: Option<Handle>) -> i64 {
         poke(A + MARK_AT, mark(round));
         STEP.store(2 * round + 1, Ordering::SeqCst);
         check!(14, wait_for(&SEEN, round + 1));
-        check!(15, vm_unmap(A, PAGE) == Ok(()));
+        let (unmapped, core) = on_one_core(|| vm_unmap(A, PAGE));
+        check!(15, unmapped == Ok(()));
         STEP.store(2 * round + 2, Ordering::SeqCst);
         check!(16, wait_for(&ACKED, round + 1));
+        crossed(core);
         let failed = FAILED.load(Ordering::SeqCst);
         check!(failed as i64, failed == 0);
     }
+    check!(97, raced(log));
     held(log, "range_race: unmap held\n");
     LAST.store(true, Ordering::SeqCst);
     // The other thread's read of the unmapped page kills the process.
@@ -252,7 +303,7 @@ extern "C" fn replace_reader(_: usize) -> ! {
         if peek(A + MARK_AT) != old {
             fail(71);
         }
-        SEEN.store(round + 1, Ordering::SeqCst);
+        seen(round);
         let mut replaced = false;
         while STEP.load(Ordering::SeqCst) != 2 * round + 2 {
             let now = peek(A + MARK_AT);
@@ -271,7 +322,7 @@ extern "C" fn replace_reader(_: usize) -> ! {
         if peek(A + MARK_AT) != new || copy_from(A) != 0 {
             fail(73);
         }
-        ACKED.store(round + 1, Ordering::SeqCst);
+        acked(round);
     }
     thread_exit(0)
 }
@@ -294,13 +345,16 @@ fn replace(log: Option<Handle>) -> i64 {
         check!(25, vmo_write(new, MARK_AT, &[!mark(round)]) == Ok(()));
         STEP.store(2 * round + 1, Ordering::SeqCst);
         check!(26, wait_for(&SEEN, round + 1));
-        check!(27, vmo_map_range(new, A, 0, PAGE, MAP_REPLACE) == Ok(()));
+        let (replaced, core) = on_one_core(|| vmo_map_range(new, A, 0, PAGE, MAP_REPLACE));
+        check!(27, replaced == Ok(()));
         STEP.store(2 * round + 2, Ordering::SeqCst);
         check!(28, wait_for(&ACKED, round + 1));
+        crossed(core);
         let failed = FAILED.load(Ordering::SeqCst);
         check!(failed as i64, failed == 0);
     }
     check!(29, helper.join().is_ok_and(|s| s.code == 0));
+    check!(97, raced(log));
     held(log, "range_race: replace held\n");
     0
 }
@@ -317,7 +371,7 @@ extern "C" fn protect_writer(_: usize) -> ! {
         if peek(A + MARK_AT) != mark(round) {
             fail(81);
         }
-        SEEN.store(round + 1, Ordering::SeqCst);
+        seen(round);
         copies_until_returned(round, copy_to, 82);
         // It still reads, and holds what was written before the call.
         if peek(A + MARK_AT) != mark(round) || peek(A + MARK_AT + 1) != mark(round) {
@@ -326,7 +380,7 @@ extern "C" fn protect_writer(_: usize) -> ! {
         if copy_from(A) != 0 {
             fail(85);
         }
-        ACKED.store(round + 1, Ordering::SeqCst);
+        acked(round);
     }
     last_access(|| poke(A, 1))
 }
@@ -350,12 +404,15 @@ fn protect(log: Option<Handle>) -> i64 {
         poke(A + MARK_AT, mark(round));
         STEP.store(2 * round + 1, Ordering::SeqCst);
         check!(34, wait_for(&SEEN, round + 1));
-        check!(35, vm_protect(A, PAGE) == Ok(()));
+        let (protected, core) = on_one_core(|| vm_protect(A, PAGE));
+        check!(35, protected == Ok(()));
         STEP.store(2 * round + 2, Ordering::SeqCst);
         check!(36, wait_for(&ACKED, round + 1));
+        crossed(core);
         let failed = FAILED.load(Ordering::SeqCst);
         check!(failed as i64, failed == 0);
     }
+    check!(97, raced(log));
     held(log, "range_race: protect held\n");
     LAST.store(true, Ordering::SeqCst);
     // The other thread's write to the protected page kills the process.
@@ -363,12 +420,21 @@ fn protect(log: Option<Handle>) -> i64 {
     98
 }
 
-/// Logs that every round held, with how the threads raced: the copies (or reads) that went
-/// through while a call was under way, and the rounds in which the other thread saw the
-/// change before the call had returned.
+/// Logs that every round held.
 fn held(log: Option<Handle>, line: &str) {
+    if let Some(log) = log {
+        let _ = debug_write(log, line);
+    }
+}
+
+/// Logs how the threads raced: the copies (or reads) that went through while a call was
+/// under way, the rounds in which the other thread saw the change before the call had
+/// returned, and the rounds in which the two threads were on different cores. Whether any
+/// round was: if none, the run raced nothing, and says so.
+fn raced(log: Option<Handle>) -> bool {
+    let crossed = CROSSED.load(Ordering::SeqCst) > 0;
     let Some(log) = log else {
-        return;
+        return crossed;
     };
     let mut text = [0u8; 96];
     let mut at = 0;
@@ -381,7 +447,11 @@ fn held(log: Option<Handle>, line: &str) {
         }
     };
     put(b"range_race: ");
-    for (count, what) in [(&THROUGH, &b" through, "[..]), (&EARLY, &b" early\n"[..])] {
+    for (count, what) in [
+        (&THROUGH, &b" through, "[..]),
+        (&EARLY, &b" early, "[..]),
+        (&CROSSED, &b" crossed\n"[..]),
+    ] {
         let mut digits = [0u8; 20];
         let mut n = count.load(Ordering::SeqCst);
         let mut i = digits.len();
@@ -399,7 +469,13 @@ fn held(log: Option<Handle>, line: &str) {
     if let Ok(text) = core::str::from_utf8(&text[..at]) {
         let _ = debug_write(log, text);
     }
-    let _ = debug_write(log, line);
+    if !crossed {
+        let _ = debug_write(
+            log,
+            "range_race: the two threads were never on different cores: nothing raced\n",
+        );
+    }
+    crossed
 }
 
 #[unsafe(no_mangle)]

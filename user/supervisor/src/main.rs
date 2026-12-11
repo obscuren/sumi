@@ -101,6 +101,7 @@ fn main() -> i64 {
         log_source: None,
         framebuffer: None,
         system_image: None,
+        code_authority: None,
         elf: None,
         private: None,
     };

@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use sumi_abi::{
-    APP_JOB_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS,
-    JobLimits, LOG_SOURCE_RIGHTS, SYSIMAGE_RIGHTS,
+    APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS,
+    JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS, SYSIMAGE_RIGHTS,
 };
 use sumi_config::{
     DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
@@ -101,8 +101,14 @@ pub struct Ctx<'a> {
     /// files' slices from. Each such child gets a duplicate named `sysimage`, with
     /// `SYSIMAGE_RIGHTS` (never write), at every start.
     pub system_image: Option<Handle>,
+    /// The code authority it may pass to its direct children (`init` only, phase 7.8): the
+    /// grant `code_authority`, with which a child freezes memory objects into code
+    /// (`vmo_freeze`). Each such child gets a duplicate named `code_authority`, with
+    /// `CODE_AUTHORITY_RIGHTS`, at every start.
+    pub code_authority: Option<Handle>,
     /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
-    /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
+    /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path,
+    /// handed over as code (`spawn` runs nothing else) and as the source wants it loaded.
     pub elf: Option<&'a ProgramSource<'a>>,
     /// Where the grant `private` comes from (`init` only, plan 7d Task 2): the private files of
     /// a node, by its name.
@@ -238,6 +244,8 @@ fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
 
 /// The ELF of `path` (below `/boot`) as a memory object: through `ctx.elf`, or with `GetVmo`
 /// from `ctx.view`'s `/boot`, paid for from a quota of the supervisor's sized to the file.
+/// `/boot`'s copy is frozen (phase 7.8 Task 4); it goes to `spawn` without `MAP`
+/// ([`file::run_copied`]), so the loader copies it into the child's job as before.
 fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     if let Some(elf) = ctx.elf {
         return elf(path).map_err(kernel("program"));
@@ -247,9 +255,9 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     let result = (|| {
         let size = file::stat(conn, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
         let quota = quota_create(size.div_ceil(PAGE).max(1)).map_err(kernel("program"))?;
-        file::get_vmo(conn, quota, deadline_after(REQUEST_NS))
-            .map(|(vmo, _)| vmo)
-            .map_err(protocol("program"))
+        let (vmo, _) =
+            file::get_vmo(conn, quota, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+        file::run_copied(vmo).map_err(kernel("program"))
     })();
     close(&[conn]);
     result
@@ -521,6 +529,12 @@ fn start_steps(
             SYSIMAGE_RIGHTS,
             "sysimage",
         ),
+        (
+            Grant::CodeAuthority,
+            ctx.code_authority,
+            CODE_AUTHORITY_RIGHTS,
+            "code_authority",
+        ),
     ] {
         if node.grants.contains(&grant) {
             let held = held.ok_or(StartError {
@@ -571,6 +585,9 @@ fn startup(program: &str, args: &[alloc::string::String]) -> Result<Vec<u8>, Sta
         cwd: b"/",
         // A supervised service's streams are never a console's.
         terminal: 0,
+        // A supervisor starts a service with what its node was granted, on nobody's behalf:
+        // nothing to mark (invariant A8).
+        flags: 0,
     };
     let mut bytes = alloc::vec![0u8; message.encoded_len()];
     let n = message.encode(&mut bytes).map_err(protocol("args"))?;

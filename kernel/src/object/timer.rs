@@ -329,7 +329,6 @@ mod tests {
     use crate::arch::x86_64::{percpu, smp};
     use crate::klog::kinfo;
     use crate::ktest::ktest;
-    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
     use crate::object::port::Port;
     use crate::object::wait::tests::{job, process};
     use crate::object::wait::{self, Waitable, deadline_after, observe};
@@ -444,8 +443,8 @@ mod tests {
     ktest!(timer_rules_hold, {
         let job = job();
         let spawn_into = Job::new_child(&job, JobLimits::UNLIMITED, false).expect("room for a job");
-        let image = MemoryObject::create(&job, TEST_BLOCKER_ELF.len() as u64).expect("room");
-        image.write(0, TEST_BLOCKER_ELF).expect("in range");
+        // Frozen, as `init` hands out its programs: `spawn` runs only code (phase 7.8).
+        let image = crate::user::test_hooks::code_file(&job, TEST_BLOCKER_ELF);
         let (_, program) = user_process::spawn(
             &job,
             TEST_TIMER_RULES_ELF,
@@ -454,7 +453,10 @@ mod tests {
             alloc::vec![
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Job(spawn_into.clone()), JOB_RIGHTS),
-                (Object::Memory(image), VMO_RIGHTS),
+                (
+                    Object::Memory(image),
+                    crate::user::test_hooks::COPIED_CODE_RIGHTS
+                ),
             ],
             b"debug_log\0job\0blocker\0",
         )

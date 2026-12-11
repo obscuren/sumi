@@ -17,6 +17,7 @@ use sumi_accounts::Zeroizing;
 use sumi_policy::Rule;
 use sumi_proto::accounts::{GetGroup, GroupKey, GroupReply, LookupName, LookupUid, UserReply};
 use sumi_proto::accounts::{Verify, VerifyReply};
+use sumi_proto::dir::DIRECTORY;
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::privilege::{REQUEST, RUN_AS_ROOT, Request, RunAsRoot, RunAsRootReply};
 use sumi_proto::screen::{ANSWER_PASSWORD, Prompt, PromptReply};
@@ -56,6 +57,8 @@ const KEY_WITHDRAWN: u64 = 2;
 const REPLY_MAX: usize = 4096;
 
 const POLICY_PATH: &str = "/boot/etc/policy.conf";
+/// The system image in `privd`'s own view: what a program it starts as root gets as `sys`.
+const SYS_PATH: &str = "/sys";
 const ACCOUNTS_PATH: &str = "/svc/accounts";
 const VERIFY_PATH: &str = "/admin/accounts/verify";
 const ADMIN_ACCOUNTS_PATH: &str = "/admin/accounts/admin";
@@ -409,6 +412,21 @@ impl Shared {
     /// Starts `run`'s program as root in the caller's job: the reply's handles (the process
     /// and the child's `ctl`) and its pid. The caller's handles go to the child; if nothing
     /// was started, `run` comes back with the error (its handles are the caller's again).
+    ///
+    /// **The three locks** (phase 7.7 Task 8, invariant A8). The program gets more authority
+    /// than the caller, who chose its environment, its directory and its view, so it must
+    /// not load code by any of them: its environment has no `LD_*` variable (`startup_parts`
+    /// strips them), its start is marked (`secure`; the caller's own flags are never passed
+    /// on), and it gets a connection to `/sys` opened here, in `privd`'s own view, as the
+    /// handle `sys`, through which a marked C program takes the system image. All three or
+    /// no start: without `/sys` the run is refused with the handles back, never started
+    /// marked and without `sys` (it could load nothing), nor unmarked.
+    ///
+    /// The locks hold for the program started here and no further. What that program starts
+    /// in turn is fetched through its `ns`, which is the caller's, as a whole program,
+    /// unmarked and without `sys`: a caller who made that view chooses the code that runs as
+    /// root one step down (`sudo env X`). Phase 7.6 decides how that is closed (owner's
+    /// ruling R4; invariant A8, "What it does not cover").
     fn run_as_root(&self, run: Run) -> Result<(u64, [Handle; 2]), (Status, String, Option<Run>)> {
         let [job, ns, tty, fd0, fd1, fd2] = run.handles;
         // Both were read before the box (task 5 review M3, M4); read again here, as the
@@ -424,12 +442,26 @@ impl Shared {
             cwd,
             terminal,
         } = parts;
+        // The system image as `privd` sees it, for the child's `sys`. Opened first: if it
+        // cannot be, nothing was started.
+        let sys = match ns::open(self.view, SYS_PATH, DIRECTORY, deadline_after(CALL_NS)) {
+            Ok((sys, kind::DIR)) => sys,
+            Ok((other, _)) => {
+                close(&[other]);
+                return Err((UNAVAILABLE, format!("{SYS_PATH}: not a folder"), Some(run)));
+            }
+            Err(status) => {
+                let why = format!("{SYS_PATH}: {}", StatusName(status));
+                return Err((UNAVAILABLE, why, Some(run)));
+            }
+        };
         // A shell gets a `job` to start its programs in: the requester's, which has no `APP`
-        // (invariant A5). Made first: if it cannot be, nothing was started.
+        // (invariant A5). Made before the spawn: if it cannot be, nothing was started.
         let own_job = if privd::gives_job(&path) {
             match handle_duplicate(job, JOB_RIGHTS) {
                 Ok(dup) => Some(dup),
                 Err(e) => {
+                    close(&[sys]);
                     return Err((UNAVAILABLE, format!("its job: {e:?}"), Some(run)));
                 }
             }
@@ -456,6 +488,12 @@ impl Shared {
             .handle("fd:0", owned(fd0))
             .handle("fd:1", owned(fd1))
             .handle("fd:2", owned(fd2))
+            // `privd`'s own `/sys`: a marked program loads its libraries through it and not
+            // through `ns`, which is the requester's.
+            .handle("sys", owned(sys))
+            // The requester chose the environment, the directory and the view, and has less
+            // authority than the child gets.
+            .secure()
             // The requester's marks (`sudo`'s own): its terminal's streams stay terminals.
             .terminal(terminal)
             .identity(self.authority.0, 0, 0, &[0])

@@ -9,6 +9,10 @@
 //! linker's own rule, wherever that is; a compiler update that adds one could land it in the
 //! wrong segment unseen. So the build looks at what the linker made, not at the script.
 //!
+//! The rules themselves live in `sumi_elf::layout` (phase 7.8 Task 8), one code for this
+//! build and for `elfcheck`, which runs them on Sumi; this module is the build's names for
+//! them, and its checks of whole images.
+//!
 //! Three kinds of file (phase 7.7 Task 6): a **static** one ([`check_layout`]: every Rust
 //! program and the static C programs, laid out by a script), a **dynamic** C program
 //! ([`check_layout_dynamic`]: it names the one run-time linker Sumi has, and is laid out by
@@ -20,92 +24,7 @@
 /// kernel's ABI constant, which `std`'s `Command` compares a program's with.
 pub const INTERP_PATH: &str = sumi_abi::INTERP_PATH;
 
-/// A program header: the fields the checks read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Phdr {
-    kind: u32,
-    flags: u32,
-    offset: u64,
-    vaddr: u64,
-    filesz: u64,
-    memsz: u64,
-}
-
-/// What [`headers`] reads of a file.
-struct Elf {
-    /// `e_type`.
-    kind: u16,
-    phdrs: Vec<Phdr>,
-    /// Where the program-header table ends in the file.
-    table_end: u64,
-}
-
-const ET_DYN: u16 = 3;
-const PT_LOAD: u32 = 1;
-const PT_DYNAMIC: u32 = 2;
-const PT_INTERP: u32 = 3;
-const PT_PHDR: u32 = 6;
-const PT_GNU_STACK: u32 = 0x6474_e551;
-const PT_GNU_RELRO: u32 = 0x6474_e552;
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const PAGE: u64 = 4096;
-
-/// `N` bytes at `at`, wherever a hostile header points.
-fn bytes<const N: usize>(elf: &[u8], at: usize) -> Option<[u8; N]> {
-    elf.get(at..)?.get(..N)?.try_into().ok()
-}
-
-/// The file's type (`e_type`) and its program headers; an error if `elf` is no 64-bit
-/// little-endian x86_64 ELF file or its header table lies outside it.
-fn headers(elf: &[u8]) -> Result<Elf, String> {
-    let u16_at = |at: usize| bytes(elf, at).map(u16::from_le_bytes);
-    let u32_at = |at: usize| bytes(elf, at).map(u32::from_le_bytes);
-    let u64_at = |at: usize| bytes(elf, at).map(u64::from_le_bytes);
-    let short = || "is cut short".to_string();
-    if elf.get(..4) != Some(b"\x7fELF") || elf.get(4..6) != Some(&[2, 1]) {
-        return Err("is no 64-bit little-endian ELF file".into());
-    }
-    if u16_at(18) != Some(62) {
-        return Err("is not built for x86_64".into());
-    }
-    let e_type = u16_at(16).ok_or_else(short)?;
-    let phoff = usize::try_from(u64_at(32).ok_or_else(short)?).map_err(|_| short())?;
-    let phentsize = usize::from(u16_at(54).ok_or_else(short)?);
-    let phnum = usize::from(u16_at(56).ok_or_else(short)?);
-    if phentsize < 56 {
-        return Err(format!("has program headers of {phentsize} bytes"));
-    }
-    let mut phdrs = Vec::with_capacity(phnum);
-    for i in 0..phnum {
-        // Past the file's end for any offset that would overflow: cut short.
-        let at = phoff.saturating_add(i * phentsize).min(usize::MAX - 64);
-        phdrs.push(Phdr {
-            kind: u32_at(at).ok_or_else(short)?,
-            flags: u32_at(at + 4).ok_or_else(short)?,
-            offset: u64_at(at + 8).ok_or_else(short)?,
-            vaddr: u64_at(at + 16).ok_or_else(short)?,
-            filesz: u64_at(at + 32).ok_or_else(short)?,
-            memsz: u64_at(at + 40).ok_or_else(short)?,
-        });
-    }
-    Ok(Elf {
-        kind: e_type,
-        phdrs,
-        table_end: (phoff as u64).saturating_add((phnum * phentsize) as u64),
-    })
-}
-
-/// Which kind of file a layout check is for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A static-pie, laid out by one of the linker scripts ([`check_layout`]).
-    Static,
-    /// A dynamic C program ([`check_layout_dynamic`]).
-    Dynamic,
-    /// The run-time linker, `libc.so` ([`check_layout_linker`]).
-    Linker,
-}
+use sumi_elf::layout::{self, ET_DYN, Elf, Kind, PT_DYNAMIC, PT_LOAD, bytes, headers, interpreter};
 
 /// Checks that `elf` is a position-independent program laid out as Sumi's loader and
 /// relocator need; the error says what is wrong (the caller names the file):
@@ -126,7 +45,7 @@ enum Kind {
 ///   scripts do;
 /// - it has a `PT_GNU_STACK` header (where a file's own main-stack size goes).
 pub fn check_layout(elf: &[u8]) -> Result<(), String> {
-    layout(elf, Kind::Static)
+    layout::check(elf, Kind::Static, INTERP_PATH)
 }
 
 /// Checks that `elf` is a dynamic C program as Sumi's loader and musl's run-time linker need
@@ -144,7 +63,14 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
 ///   own layout; no two segments share a page, so the page's start is the segment's own):
 ///   musl's linker rounds the start down. It still ends on a page boundary.
 pub fn check_layout_dynamic(elf: &[u8]) -> Result<(), String> {
-    layout(elf, Kind::Dynamic)
+    layout::check(elf, Kind::Dynamic, INTERP_PATH)
+}
+
+/// [`check_layout_dynamic`] for a file that names `interp` as its run-time linker instead of
+/// [`INTERP_PATH`] (phase 7.7 Task 9: `cother`, the test program that does, to see what
+/// `std`'s `Command` says of a linker Sumi does not have). Every other rule is the same.
+pub fn check_layout_dynamic_naming(elf: &[u8], interp: &str) -> Result<(), String> {
+    layout::check(elf, Kind::Dynamic, interp)
 }
 
 /// Checks that `elf` is a run-time linker the kernel's loader accepts beside a program
@@ -153,171 +79,29 @@ pub fn check_layout_dynamic(elf: &[u8]) -> Result<(), String> {
 /// `PT_LOAD` is at address 0: its start code takes the address of the ELF header
 /// (`__ehdr_start`) for the base its addresses count from.
 pub fn check_layout_linker(elf: &[u8]) -> Result<(), String> {
-    layout(elf, Kind::Linker)
+    layout::check(elf, Kind::Linker, INTERP_PATH)
 }
 
-/// The name of the run-time linker `elf` asks for (its first `PT_INTERP`, without the NUL),
-/// if it names one; an error if the header points outside the file or at no string.
-fn interpreter(elf: &[u8], phdrs: &[Phdr]) -> Result<Option<String>, String> {
-    let Some(p) = phdrs.iter().find(|p| p.kind == PT_INTERP) else {
-        return Ok(None);
-    };
-    let bad = || "has a PT_INTERP header that names no string inside the file".to_string();
-    let start = usize::try_from(p.offset).map_err(|_| bad())?;
-    let len = usize::try_from(p.filesz).map_err(|_| bad())?;
-    let name = elf
-        .get(start..)
-        .and_then(|rest| rest.get(..len))
-        .ok_or_else(bad)?;
-    match name.split_last() {
-        Some((0, path)) if !path.contains(&0) => {
-            Ok(Some(String::from_utf8_lossy(path).into_owned()))
-        }
-        _ => Err(bad()),
-    }
+/// Checks that `elf` is a shared library as musl's run-time linker and Sumi's memory rules
+/// need it (phase 7.7 Task 7). A library has the shape of the run-time linker's own file
+/// ([`check_layout_linker`]): position-independent from address 0, naming no run-time
+/// linker, a dynamic section and a RELRO run in a writable segment, the run ending on a
+/// page boundary (musl's linker makes its whole pages read-only: `mprotect`, which is the
+/// kernel's `vm_protect`), no two segments on one page (each is mapped by whole pages:
+/// the code from the image's own pages, the data as a copy), and a `PT_GNU_STACK` header.
+pub fn check_layout_library(elf: &[u8]) -> Result<(), String> {
+    layout::check(elf, Kind::Linker, INTERP_PATH)
 }
 
-/// [`check_layout`], [`check_layout_dynamic`] or [`check_layout_linker`], by `kind`.
-fn layout(elf: &[u8], kind: Kind) -> Result<(), String> {
-    let Elf {
-        kind: e_type,
-        phdrs,
-        table_end,
-    } = headers(elf)?;
-    if e_type != ET_DYN {
-        return Err(format!(
-            "is not position-independent (e_type {e_type}, not ET_DYN)"
-        ));
-    }
-    match (kind, interpreter(elf, &phdrs)?) {
-        (Kind::Static, Some(_)) => {
-            return Err("names an interpreter (PT_INTERP): it is not a static-pie".into());
-        }
-        (Kind::Linker, Some(_)) => {
-            return Err("names an interpreter (PT_INTERP): a run-time linker has none".into());
-        }
-        (Kind::Dynamic, None) => {
-            return Err("names no interpreter (PT_INTERP): it is not a dynamic program".into());
-        }
-        (Kind::Dynamic, Some(path)) if path != INTERP_PATH => {
-            return Err(format!(
-                "names the interpreter {path:?} (PT_INTERP): Sumi has only {INTERP_PATH}"
-            ));
-        }
-        _ => {}
-    }
-    if kind != Kind::Static {
-        // The headers in memory: the first segment begins at the file's first byte and
-        // holds them all.
-        let first = phdrs.iter().find(|p| p.kind == PT_LOAD);
-        if !first.is_some_and(|p| p.offset == 0 && table_end <= p.filesz) {
-            return Err(
-                "has no first segment that begins at the file's first byte and holds its program headers: the run-time linker could not read them in memory"
-                    .into(),
-            );
-        }
-        if kind == Kind::Dynamic && !phdrs.iter().any(|p| p.kind == PT_PHDR) {
-            return Err(
-                "has no PT_PHDR header: musl's linker could not tell where the program is loaded"
-                    .into(),
-            );
-        }
-        if kind == Kind::Linker && first.is_some_and(|p| p.vaddr != 0) {
-            return Err(
-                "has its first segment at an address other than 0: its start code takes the ELF header's address for its base"
-                    .into(),
-            );
-        }
-    }
-    let end = |p: &Phdr| {
-        p.vaddr
-            .checked_add(p.memsz)
-            .ok_or_else(|| format!("has a header at {:#x} that overflows", p.vaddr))
-    };
-    let loads: Vec<&Phdr> = phdrs
-        .iter()
-        .filter(|p| p.kind == PT_LOAD && p.memsz > 0)
-        .collect();
-    for (i, a) in loads.iter().enumerate() {
-        if a.flags & PF_W != 0 && a.flags & PF_X != 0 {
-            return Err(format!(
-                "has a writable and executable segment at {:#x}",
-                a.vaddr
-            ));
-        }
-        let pages = |p: &Phdr| Ok::<_, String>((p.vaddr / PAGE, (end(p)? - 1) / PAGE));
-        let (a0, a1) = pages(a)?;
-        for b in &loads[i + 1..] {
-            let (b0, b1) = pages(b)?;
-            if a0 <= b1 && b0 <= a1 {
-                return Err(format!(
-                    "has two segments that share a page (at {:#x} and {:#x}): a section landed \
-                     outside the linker script's order",
-                    a.vaddr, b.vaddr
-                ));
-            }
-        }
-    }
-    // The writable segment that holds all of `p`, if one does.
-    let writable_load = |p: &Phdr| -> Result<Option<&Phdr>, String> {
-        let p_end = end(p)?;
-        for l in &loads {
-            if l.flags & PF_W != 0 && l.vaddr <= p.vaddr && p_end <= end(l)? {
-                return Ok(Some(l));
-            }
-        }
-        Ok(None)
-    };
-    let (mut dynamic, mut relro) = (false, false);
-    for p in &phdrs {
-        let name = match p.kind {
-            PT_DYNAMIC => {
-                dynamic = true;
-                "its dynamic section (PT_DYNAMIC)"
-            }
-            PT_GNU_RELRO => {
-                relro = true;
-                "its RELRO run (PT_GNU_RELRO)"
-            }
-            _ => continue,
-        };
-        let Some(load) = writable_load(p)? else {
-            return Err(format!(
-                "has {name}, at {:#x}, outside every writable segment: the relocator could not \
-                 write there",
-                p.vaddr
-            ));
-        };
-        if p.kind != PT_GNU_RELRO {
-            continue;
-        }
-        let what = if load.vaddr != p.vaddr {
-            "does not start its writable segment"
-        } else if kind == Kind::Static && p.vaddr % PAGE != 0 {
-            "does not start on a page boundary"
-        } else if end(p)? % PAGE != 0 || p.memsz == 0 {
-            "does not end on a page boundary"
-        } else {
-            continue;
-        };
-        return Err(format!(
-            "has {name}, at {:#x} with {:#x} bytes, that {what}: the start code could not \
-             make all of it, and nothing else, read-only",
-            p.vaddr, p.memsz
-        ));
-    }
-    if !dynamic {
-        return Err("has no dynamic section (PT_DYNAMIC)".into());
-    }
-    if !relro {
-        return Err(
-            "has no RELRO run (PT_GNU_RELRO): nothing of it would be read-only after start".into(),
-        );
-    }
-    if !phdrs.iter().any(|p| p.kind == PT_GNU_STACK) {
-        return Err("has no PT_GNU_STACK header".into());
-    }
-    Ok(())
+/// Checks that `elf` is a fixed-address program as `tcc -static` writes one and Sumi's loader
+/// runs it (phase 7.8 Task 8; [`Kind::Fixed`]): `ET_EXEC` that `sumi_elf::parse` accepts, no
+/// interpreter, no dynamic section, every segment between `EXEC_START` and `EXEC_END` (what
+/// the kernel's loader takes), its first `PT_LOAD` from the file's first byte holding the
+/// program headers, no two segments on a page and none writable and executable, a RELRO run
+/// that starts its writable segment and ends on a page boundary, and a `PT_GNU_STACK` header.
+/// `tcc::check` runs it on what the Mac's TCC writes with `-static` (phase 7.8 Task 11).
+pub fn check_layout_fixed(elf: &[u8]) -> Result<(), String> {
+    layout::check(elf, Kind::Fixed, INTERP_PATH)
 }
 
 /// Checks every program of a ramdisk or of a system image (`programs`: `(path in it, built
@@ -331,14 +115,117 @@ fn layout(elf: &[u8], kind: Kind) -> Result<(), String> {
 /// the ktest kernel and in no ramdisk, so no image holds an `ET_EXEC` file. A file that cannot
 /// be read fails the check; a file outside `bin/` (a WAD, a configuration file) is not looked at.
 pub fn every_image_program_is_pie(programs: &[(&str, std::path::PathBuf)]) -> Result<(), String> {
-    for (path, src) in programs.iter().filter(|(path, _)| path.starts_with("bin/")) {
+    check_image(programs).map(|_| ())
+}
+
+/// The four checks `cargo xtask` runs over every image (phase 7.7 Task 9, invariant B16),
+/// by name; each is named in its own error. The first, second and fourth are made here over
+/// the files of the image's `bin/` ([`check_image_bin`]); the third is the C library's own,
+/// run when the sysroot is built ([`crate::musl::check`]), which prints its name.
+pub const IMAGE_CHECKS: [&str; 4] = [
+    "every_sys_bin_file_is_pie",
+    "interpreters_are_the_one_path",
+    "libc_so_has_no_raw_syscall",
+    "first_load_holds_the_headers",
+];
+
+/// What [`check_image_bin`] looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageChecked {
+    /// The files of `bin/`.
+    pub files: usize,
+    /// Of them, the ones that name a run-time linker.
+    pub dynamic: usize,
+}
+
+/// [`check_image_bin`] over the built files `programs` (read from disk). An error too if
+/// `programs` is not empty and none of them is in `bin/`: the checks would pass having
+/// looked at nothing.
+pub fn check_image(programs: &[(&str, std::path::PathBuf)]) -> Result<ImageChecked, String> {
+    let mut files = Vec::new();
+    for (path, src) in programs.iter().filter(|(path, _)| is_in_bin(path)) {
         let elf = std::fs::read(src)
             .map_err(|e| format!("{path}: cannot read {}: {e}", src.display()))?;
-        let dynamic = headers(&elf).is_ok_and(|e| e.phdrs.iter().any(|p| p.kind == PT_INTERP));
-        let kind = if dynamic { Kind::Dynamic } else { Kind::Static };
-        layout(&elf, kind).map_err(|e| format!("{path} {e}"))?;
+        files.push((*path, elf));
     }
-    Ok(())
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    let checked = check_image_bin(&refs)?;
+    // Every image a build makes holds programs in `bin/` (the tools, at least); one that
+    // was given files and none of them there was not looked at (the 7.7 fix wave).
+    if checked.files == 0 && !programs.is_empty() {
+        return Err(format!(
+            "image checks: none of the image's {} files is in bin/, so nothing was checked",
+            programs.len()
+        ));
+    }
+    Ok(checked)
+}
+
+fn is_in_bin(path: &str) -> bool {
+    path.starts_with("bin/")
+}
+
+/// The image checks of [`IMAGE_CHECKS`] over `files` (`(path in the image, bytes)`); only
+/// those in `bin/` are looked at (a WAD, a configuration file and the test program that names
+/// another linker are not). For each file, in this order:
+///
+/// 1. `every_sys_bin_file_is_pie`: it is `ET_DYN` (an `ET_EXEC` file would be loaded at a
+///    fixed address);
+/// 2. `interpreters_are_the_one_path`: if it has a `PT_INTERP`, that names exactly
+///    [`INTERP_PATH`] (a file of the image that names another linker would not start: `std`'s
+///    `Command` refuses it and the kernel is given that one file or none);
+/// 3. `first_load_holds_the_headers`: if it is dynamic, its first `PT_LOAD` begins at the
+///    file's first byte and holds the ELF header and the whole program-header table (the
+///    run-time linker reads them in memory);
+///
+/// then the layout of its kind ([`check_layout_dynamic`], else [`check_layout`], pre-flight
+/// A7). The first file to fail is the error, with the check's name and the file's.
+pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> {
+    let mut checked = ImageChecked {
+        files: 0,
+        dynamic: 0,
+    };
+    for &(path, elf) in files.iter().filter(|(path, _)| is_in_bin(path)) {
+        let fail = |check: &str, what: String| format!("{check}: {path} {what}");
+        let Elf {
+            kind: e_type,
+            phdrs,
+            table_end,
+        } = headers(elf).map_err(|e| format!("{path} {e}"))?;
+        if e_type != ET_DYN {
+            return Err(fail(
+                IMAGE_CHECKS[0],
+                format!("is not position-independent (e_type {e_type}, not ET_DYN)"),
+            ));
+        }
+        let interp = interpreter(elf, &phdrs).map_err(|e| fail(IMAGE_CHECKS[1], e))?;
+        if let Some(name) = &interp {
+            if name != INTERP_PATH {
+                return Err(fail(
+                    IMAGE_CHECKS[1],
+                    format!(
+                        "names the interpreter {name:?} (PT_INTERP): Sumi has only {INTERP_PATH}"
+                    ),
+                ));
+            }
+            let first = phdrs.iter().find(|p| p.kind == PT_LOAD);
+            if !first.is_some_and(|p| p.offset == 0 && table_end <= p.filesz) {
+                return Err(fail(
+                    IMAGE_CHECKS[3],
+                    "has no first segment that begins at the file's first byte and holds its program headers: the run-time linker could not read them in memory".into(),
+                ));
+            }
+        }
+        let kind = if interp.is_some() {
+            Kind::Dynamic
+        } else {
+            Kind::Static
+        };
+        layout::check(elf, kind, INTERP_PATH).map_err(|e| format!("{path} {e}"))?;
+        checked.files += 1;
+        checked.dynamic += usize::from(interp.is_some());
+    }
+    Ok(checked)
 }
 
 /// Whether `elf` is a fixed-address file (`ET_EXEC`): the one test program built that way.
@@ -503,9 +390,16 @@ pub fn dynamic_table(elf: &[u8]) -> Result<DynamicTable, String> {
     Ok(table)
 }
 
-/// Made-up files for the tests of this module and of `musl::libc_so_binds_inside`.
+/// Made-up files for the tests of this module, of `musl::libc_so_binds_inside` and of the
+/// image's.
 #[cfg(test)]
 pub mod testing {
+    /// A program as the linker scripts lay one out (static, position-independent): what an
+    /// image's `bin/` may hold.
+    pub fn static_pie() -> Vec<u8> {
+        super::tests::build(3, &super::tests::good())
+    }
+
     /// A shared object of one segment (the whole file, at address 0) with a dynamic section:
     /// the relocations `rela` (`DT_RELA`) and `plt` (`DT_JMPREL`), each `(type, symbol name)`
     /// (an empty name: no symbol), the needed libraries `needed`, text relocations if
@@ -611,12 +505,13 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sumi_elf::layout::{PT_GNU_RELRO, PT_GNU_STACK, PT_INTERP, PT_PHDR};
 
     const R: u32 = 4;
     const W: u32 = 2;
     const X: u32 = 1;
 
-    fn build(e_type: u16, phdrs: &[(u32, u32, u64, u64)]) -> Vec<u8> {
+    pub(super) fn build(e_type: u16, phdrs: &[(u32, u32, u64, u64)]) -> Vec<u8> {
         let mut b = vec![0u8; 64 + 56 * phdrs.len()];
         b[0..4].copy_from_slice(b"\x7fELF");
         (b[4], b[5], b[6]) = (2, 1, 1);
@@ -637,7 +532,7 @@ mod tests {
 
     /// The layout the linker scripts give: headers and read-only data, text, then the
     /// writable segment holding the RELRO run (with the dynamic section) and the data.
-    fn good() -> Vec<(u32, u32, u64, u64)> {
+    pub(super) fn good() -> Vec<(u32, u32, u64, u64)> {
         vec![
             (6, R, 0x40, 0x1c0),
             (PT_LOAD, R, 0, 0x800),
@@ -649,134 +544,44 @@ mod tests {
         ]
     }
 
-    fn check(phdrs: &[(u32, u32, u64, u64)]) -> Result<(), String> {
-        check_layout(&build(3, phdrs))
+    /// Phase 7.8 Task 8: the build's name for the fixed-address rules takes what `tcc -static`
+    /// writes. The tree's one fixed-address test program (`exit_zero_exec`, `exec.ld`) has no
+    /// RELRO run and no `PT_GNU_STACK` header, being laid out by a script of its own that
+    /// predates both, so it is a hand-built file of the shape `tcc -static` gives (and `exit_zero_exec`'s own
+    /// layout is refused).
+    #[test]
+    fn check_layout_fixed_takes_exit_zero() {
+        let phdrs = [
+            (PT_LOAD, R, 0x40_0000, 0x800),
+            (PT_LOAD, R | X, 0x40_1000, 0x345),
+            (PT_LOAD, R | W, 0x40_3000, 0x1800),
+            (PT_GNU_RELRO, R, 0x40_3000, 0x1000),
+            (PT_GNU_STACK, R | W, 0, 0),
+        ];
+        let mut file = build(2, &phdrs);
+        file[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+        file[64 + 32..64 + 40].copy_from_slice(&0x800u64.to_le_bytes());
+        file.resize(0x800, 0);
+        assert_eq!(check_layout_fixed(&file), Ok(()));
+        // A position-independent file is not one; and a fixed-address one is no static-pie.
+        assert!(check_layout_fixed(&build(3, &phdrs)).is_err());
+        assert!(check_layout(&file).is_err());
+        // What `exec.ld` lays out (three segments from 0x400000, no headers in the first, no
+        // RELRO run, no stack header) is refused.
+        let mut exec = build(2, &phdrs[..3]);
+        exec[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+        let err = check_layout_fixed(&exec).unwrap_err();
+        assert!(err.contains("begins at the file's first byte"), "{err}");
     }
 
+    /// The build's own question of a file: is it a fixed-address one (the rules themselves are
+    /// `sumi_elf::layout`'s, with their tests).
     #[test]
-    fn the_scripts_layout_passes() {
-        assert_eq!(check(&good()), Ok(()));
-        // With a stack size of its own.
-        let mut phdrs = good();
-        phdrs[6].3 = 16 << 10;
-        assert_eq!(check(&phdrs), Ok(()));
-    }
-
-    #[test]
-    fn a_fixed_address_file_is_refused() {
-        let err = check_layout(&build(2, &good())).unwrap_err();
-        assert!(err.contains("not position-independent"), "{err}");
+    fn a_fixed_address_file_is_known() {
         assert_eq!(is_fixed_address(&build(2, &good())), Ok(true));
         assert_eq!(is_fixed_address(&build(3, &good())), Ok(false));
-    }
-
-    #[test]
-    fn an_interpreter_is_refused() {
-        let mut phdrs = good();
-        phdrs.push((PT_INTERP, R, 0x200, 0x1c));
-        assert!(check(&phdrs).unwrap_err().contains("PT_INTERP"));
-    }
-
-    #[test]
-    fn segments_sharing_a_page_are_refused() {
-        // Text first, as the old script had it: the headers' segment and the text share
-        // page 0.
-        let mut phdrs = good();
-        phdrs[2] = (PT_LOAD, R | X, 0x800, 0x700);
-        assert!(check(&phdrs).unwrap_err().contains("share a page"));
-        // Touching pages do not share one.
-        let mut phdrs = good();
-        phdrs[1] = (PT_LOAD, R, 0, 0x1000);
-        assert_eq!(check(&phdrs), Ok(()));
-        phdrs[1] = (PT_LOAD, R, 0, 0x1001);
-        assert!(check(&phdrs).unwrap_err().contains("share a page"));
-    }
-
-    #[test]
-    fn writable_and_executable_is_refused() {
-        let mut phdrs = good();
-        phdrs[2].1 = R | W | X;
-        assert!(
-            check(&phdrs)
-                .unwrap_err()
-                .contains("writable and executable")
-        );
-    }
-
-    #[test]
-    fn relocated_sections_must_be_writable() {
-        // The dynamic section in the read-only segment.
-        let mut phdrs = good();
-        phdrs[4] = (PT_DYNAMIC, R | W, 0x100, 0xb0);
-        assert!(check(&phdrs).unwrap_err().contains("PT_DYNAMIC"));
-        // Reaching past the writable segment's end.
-        let mut phdrs = good();
-        phdrs[4] = (PT_DYNAMIC, R | W, 0x5700, 0x200);
-        assert!(check(&phdrs).unwrap_err().contains("PT_DYNAMIC"));
-        // The RELRO run in the text.
-        let mut phdrs = good();
-        phdrs[5] = (PT_GNU_RELRO, R, 0x1000, 0x1000);
-        assert!(check(&phdrs).unwrap_err().contains("PT_GNU_RELRO"));
-        // No dynamic section at all: nothing to relocate by.
-        let mut phdrs = good();
-        phdrs.remove(4);
-        assert!(check(&phdrs).unwrap_err().contains("no dynamic section"));
-    }
-
-    /// Phase 7.7 Task 2 (pre-flight A9; invariant M6): every runtime's start takes write away
-    /// from the whole pages of the file's RELRO run, so the run of a file a linker script
-    /// laid out must be whole pages and nothing else's: it starts its writable segment, on a
-    /// page boundary, and ends on one. A file without a run has nothing protected.
-    #[test]
-    fn check_layout_wants_page_aligned_relro() {
-        assert_eq!(check(&good()), Ok(()));
-        // A run of several pages, in a segment of its own (what the scripts give).
-        let mut phdrs = good();
-        phdrs[3] = (PT_LOAD, R | W, 0x4000, 0x2000);
-        phdrs[5] = (PT_GNU_RELRO, R, 0x4000, 0x2000);
-        phdrs.insert(4, (PT_LOAD, R | W, 0x6000, 0x90));
-        assert_eq!(check(&phdrs), Ok(()));
-        // Ending inside a page (what the scripts gave before: the linker pads no run under
-        // a script): the start would leave the run's last page writable.
-        for memsz in [0x128, 0x800, 0xfff, 0x1001, 0x1288] {
-            let mut phdrs = good();
-            phdrs[5].3 = memsz;
-            let err = check(&phdrs).unwrap_err();
-            assert!(
-                err.contains("PT_GNU_RELRO") && err.contains("does not end on a page boundary"),
-                "{memsz:#x}: {err}"
-            );
-        }
-        // Not at its segment's start: writable data would lie before it on its first page.
-        let mut phdrs = good();
-        phdrs[5] = (PT_GNU_RELRO, R, 0x4800, 0x800);
-        let err = check(&phdrs).unwrap_err();
-        assert!(err.contains("does not start its writable segment"), "{err}");
-        let mut phdrs = good();
-        phdrs[3] = (PT_LOAD, R | W, 0x4000, 0x2800);
-        phdrs[5] = (PT_GNU_RELRO, R, 0x5000, 0x1000);
-        let err = check(&phdrs).unwrap_err();
-        assert!(err.contains("does not start its writable segment"), "{err}");
-        // At its segment's start, but the segment starts inside a page (the linker's layout
-        // without a script): a static file is laid out by a script, and is refused.
-        let mut phdrs = good();
-        phdrs[3] = (PT_LOAD, R | W, 0x4010, 0x17f0);
-        phdrs[4] = (PT_DYNAMIC, R | W, 0x4020, 0xb0);
-        phdrs[5] = (PT_GNU_RELRO, R, 0x4010, 0xff0);
-        let err = check(&phdrs).unwrap_err();
-        assert!(err.contains("does not start on a page boundary"), "{err}");
-        // No run at all.
-        let mut phdrs = good();
-        phdrs.remove(5);
-        let err = check(&phdrs).unwrap_err();
-        assert!(err.contains("has no RELRO run (PT_GNU_RELRO)"), "{err}");
-    }
-
-    #[test]
-    fn a_stack_header_is_required() {
-        let mut phdrs = good();
-        phdrs.pop();
-        assert!(check(&phdrs).unwrap_err().contains("PT_GNU_STACK"));
+        let err = check_layout(&build(2, &good())).unwrap_err();
+        assert!(err.contains("not position-independent"), "{err}");
     }
 
     /// The test's scratch folder, under the build's own `target/` (as `image.rs`'s tests): the
@@ -832,6 +637,25 @@ mod tests {
             std::path::PathBuf::from("/nonexistent/sumi-pie"),
         )];
         assert!(every_image_program_is_pie(&gone).is_err());
+        // The 7.7 fix wave (Task 9's review, m4): an image that was given files and has none
+        // in `bin/` fails, where it passed with "0 files" looked at (a wrong prefix in
+        // `is_in_bin` would have passed every image so). An image given no file at all, as
+        // the tests of the image's other parts make, has nothing to look at.
+        let no_bin = [with_conf.last().expect("the config file").clone()];
+        let e = check_image(&no_bin).unwrap_err();
+        assert!(
+            e.contains("none of the image's 1 files is in bin/")
+                && e.contains("nothing was checked"),
+            "{e}"
+        );
+        assert_eq!(
+            check_image(&[]),
+            Ok(ImageChecked {
+                files: 0,
+                dynamic: 0
+            })
+        );
+        assert_eq!(check_image(&with_conf).map(|c| c.files), Ok(2));
         std::fs::remove_dir_all(scratch()).unwrap();
     }
 
@@ -881,112 +705,6 @@ mod tests {
 
     fn path() -> Vec<u8> {
         format!("{INTERP_PATH}\0").into_bytes()
-    }
-
-    /// Phase 7.7 Task 6: a dynamic C program names the one run-time linker Sumi has, holds
-    /// its own headers in its first segment (with a `PT_PHDR`), and is laid out by the
-    /// linker's own rules.
-    #[test]
-    fn check_layout_dynamic_wants_the_one_interpreter() {
-        assert_eq!(INTERP_PATH, "/sys/lib/ld-musl-x86_64.so.1");
-        let good = build_file(3, &dynamic_good(), Some(&path()));
-        assert_eq!(check_layout_dynamic(&good), Ok(()));
-        // The same file is no static-pie, and no run-time linker.
-        let err = check_layout(&good).unwrap_err();
-        assert!(
-            err.contains("PT_INTERP") && err.contains("not a static-pie"),
-            "{err}"
-        );
-        let err = check_layout_linker(&good).unwrap_err();
-        assert!(err.contains("a run-time linker has none"), "{err}");
-        // No interpreter; another one (Linux's own path); a name that is cut off.
-        let err = check_layout_dynamic(&build_file(3, &dynamic_good(), None)).unwrap_err();
-        assert!(err.contains("names no interpreter"), "{err}");
-        for other in [
-            "/lib/ld-musl-x86_64.so.1\0",
-            "/sys/lib/ld-musl-x86_64.so.1x\0",
-            "\0",
-        ] {
-            let file = build_file(3, &dynamic_good(), Some(other.as_bytes()));
-            let err = check_layout_dynamic(&file).unwrap_err();
-            assert!(err.contains("names the interpreter"), "{other:?}: {err}");
-        }
-        for broken in [&b"/sys/lib/ld-musl-x86_64.so.1"[..], b"/sys\0/lib\0", b""] {
-            let file = build_file(3, &dynamic_good(), Some(broken));
-            let err = check_layout_dynamic(&file).unwrap_err();
-            assert!(
-                err.contains("names no string inside the file"),
-                "{broken:?}: {err}"
-            );
-        }
-        let mut outside = good.clone();
-        outside[64 + 56 + 8..64 + 56 + 16].copy_from_slice(&(1u64 << 40).to_le_bytes());
-        assert!(check_layout_dynamic(&outside).is_err());
-        // The first segment does not begin the file, or ends before the header table does
-        // (the table of 9 headers ends at 0x238).
-        let first = 64 + 56 * 2;
-        let mut moved = good.clone();
-        moved[first + 8..first + 16].copy_from_slice(&0x1000u64.to_le_bytes());
-        let err = check_layout_dynamic(&moved).unwrap_err();
-        assert!(err.contains("begins at the file's first byte"), "{err}");
-        let mut short = good.clone();
-        short[first + 32..first + 40].copy_from_slice(&0x237u64.to_le_bytes());
-        assert!(check_layout_dynamic(&short).is_err());
-        short[first + 32..first + 40].copy_from_slice(&0x238u64.to_le_bytes());
-        assert_eq!(check_layout_dynamic(&short), Ok(()));
-        // No `PT_PHDR`: musl could not find the program.
-        let mut phdrs = dynamic_good();
-        phdrs[0].0 = 4;
-        let err = check_layout_dynamic(&build_file(3, &phdrs, Some(&path()))).unwrap_err();
-        assert!(err.contains("PT_PHDR"), "{err}");
-        // The RELRO run may start inside a page, but must start its segment and end on a
-        // page boundary; a static file's must start on one too.
-        let err = check_layout(&build_file(3, &dynamic_good(), None)).unwrap_err();
-        assert!(err.contains("does not start on a page boundary"), "{err}");
-        let mut phdrs = dynamic_good();
-        phdrs[6].3 = 0x4b0;
-        let err = check_layout_dynamic(&build_file(3, &phdrs, Some(&path()))).unwrap_err();
-        assert!(err.contains("does not end on a page boundary"), "{err}");
-        let mut phdrs = dynamic_good();
-        phdrs[6] = (PT_GNU_RELRO, R, 0x2c00, 0x400);
-        let err = check_layout_dynamic(&build_file(3, &phdrs, Some(&path()))).unwrap_err();
-        assert!(err.contains("does not start its writable segment"), "{err}");
-        // What holds for every file holds here: the type, the pages, the stack header.
-        let err = check_layout_dynamic(&build_file(2, &dynamic_good(), Some(&path()))).unwrap_err();
-        assert!(err.contains("not position-independent"), "{err}");
-        let mut phdrs = dynamic_good();
-        phdrs[3] = (PT_LOAD, R | W, 0x1b48, 0x4b8);
-        phdrs[5].2 = 0x1b58;
-        phdrs[6].2 = 0x1b48;
-        let err = check_layout_dynamic(&build_file(3, &phdrs, Some(&path()))).unwrap_err();
-        assert!(err.contains("share a page"), "{err}");
-        let mut phdrs = dynamic_good();
-        phdrs.pop();
-        let err = check_layout_dynamic(&build_file(3, &phdrs, Some(&path()))).unwrap_err();
-        assert!(err.contains("PT_GNU_STACK"), "{err}");
-    }
-
-    /// Phase 7.7 Task 6: `libc.so`, the run-time linker, is a plain position-independent
-    /// file at address 0 that holds its own headers and names no linker.
-    #[test]
-    fn check_layout_linker_wants_a_plain_file_at_zero() {
-        // `libc.so` has a `PT_PHDR` too, and needs none.
-        assert_eq!(
-            check_layout_linker(&build_file(3, &dynamic_good(), None)),
-            Ok(())
-        );
-        let mut phdrs = dynamic_good();
-        phdrs.remove(0);
-        assert_eq!(check_layout_linker(&build_file(3, &phdrs, None)), Ok(()));
-        // A fixed-address file; one whose first segment is not at 0.
-        let err = check_layout_linker(&build_file(2, &phdrs, None)).unwrap_err();
-        assert!(err.contains("not position-independent"), "{err}");
-        let mut file = build_file(3, &phdrs, None);
-        file[64 + 16..64 + 24].copy_from_slice(&0x10000u64.to_le_bytes());
-        let err = check_layout_linker(&file).unwrap_err();
-        assert!(err.contains("an address other than 0"), "{err}");
-        // A file laid out by a script (the static programs') passes too: it is stricter.
-        assert_eq!(check_layout_linker(&build_file(3, &good(), None)), Ok(()));
     }
 
     /// Pre-flight A7 of phase 7.7: an image's `bin/` holds both kinds, each checked by its
@@ -1044,6 +762,121 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The files `(path, bytes)` through [`check_image_bin`].
+    fn image_of(files: &[(&str, Vec<u8>)]) -> Result<ImageChecked, String> {
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+        check_image_bin(&refs)
+    }
+
+    const OTHER: &[u8] = b"/sys/lib/ld-other.so.1\0";
+
+    /// Phase 7.7 Task 9: an image of static and dynamic programs passes the three checks over
+    /// its `bin/`, which count what they looked at; a file outside `bin/` is not looked at
+    /// (`share/test/cother` names another linker on purpose).
+    #[test]
+    fn a_good_image_passes_the_bin_checks() {
+        let files = [
+            ("bin/fude", build(3, &good())),
+            ("bin/chello", build_file(3, &dynamic_good(), Some(&path()))),
+            ("bin/cterm", build_file(3, &dynamic_good(), Some(&path()))),
+            (
+                "share/test/cother",
+                build_file(3, &dynamic_good(), Some(OTHER)),
+            ),
+            ("etc/image", b"not an elf".to_vec()),
+        ];
+        assert_eq!(
+            image_of(&files),
+            Ok(ImageChecked {
+                files: 3,
+                dynamic: 2
+            })
+        );
+        assert_eq!(
+            IMAGE_CHECKS,
+            [
+                "every_sys_bin_file_is_pie",
+                "interpreters_are_the_one_path",
+                "libc_so_has_no_raw_syscall",
+                "first_load_holds_the_headers"
+            ]
+        );
+    }
+
+    /// Phase 7.7 Task 9: a file of `bin/` with a `PT_INTERP` that is not the one path (here
+    /// `chello`, patched to name `ld-other`) fails `interpreters_are_the_one_path`, and the
+    /// error names the check, the file and the path it names.
+    #[test]
+    fn another_interpreter_fails_the_check() {
+        let patched = build_file(3, &dynamic_good(), Some(OTHER));
+        let err = image_of(&[("bin/chello", patched.clone())]).unwrap_err();
+        assert!(
+            err.contains("interpreters_are_the_one_path")
+                && err.contains("bin/chello")
+                && err.contains("/sys/lib/ld-other.so.1"),
+            "{err}"
+        );
+        // A linker with a name that only starts like the one: also refused.
+        let near = build_file(3, &dynamic_good(), Some(b"/sys/lib/ld-musl-x86_64.so.1x\0"));
+        assert!(image_of(&[("bin/x", near)]).is_err());
+        // The same bytes outside `bin/` are not looked at; `cother` is built so.
+        assert_eq!(
+            image_of(&[("share/test/cother", patched.clone())]),
+            Ok(ImageChecked {
+                files: 0,
+                dynamic: 0
+            })
+        );
+        // And the file's own build check takes that name, and no other.
+        assert_eq!(
+            check_layout_dynamic_naming(&patched, "/sys/lib/ld-other.so.1"),
+            Ok(())
+        );
+        assert!(check_layout_dynamic(&patched).is_err());
+        let musl = build_file(3, &dynamic_good(), Some(&path()));
+        assert!(check_layout_dynamic_naming(&musl, "/sys/lib/ld-other.so.1").is_err());
+    }
+
+    /// Phase 7.7 Task 9: an `ET_EXEC` file in `bin/` fails `every_sys_bin_file_is_pie`, named.
+    #[test]
+    fn an_et_exec_in_sys_bin_fails_the_check() {
+        let files = [
+            ("bin/fude", build(3, &good())),
+            ("bin/fixed", build(2, &good())),
+        ];
+        let err = image_of(&files).unwrap_err();
+        assert!(
+            err.contains("every_sys_bin_file_is_pie")
+                && err.contains("bin/fixed")
+                && err.contains("ET_DYN"),
+            "{err}"
+        );
+        // A dynamic file at a fixed address is no better.
+        let exec = build_file(2, &dynamic_good(), Some(&path()));
+        let err = image_of(&[("bin/dyn", exec)]).unwrap_err();
+        assert!(err.contains("every_sys_bin_file_is_pie"), "{err}");
+    }
+
+    /// Phase 7.7 Task 9: every dynamic file's first load holds the ELF header and the whole
+    /// program-header table (`first_load_holds_the_headers`); a static file's need not.
+    #[test]
+    fn first_load_holds_the_headers_of_every_dynamic_file() {
+        let mut moved = build_file(3, &dynamic_good(), Some(&path()));
+        let first = 64 + 56 * 2;
+        moved[first + 8..first + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let err = image_of(&[("bin/a", moved)]).unwrap_err();
+        assert!(
+            err.contains("first_load_holds_the_headers") && err.contains("bin/a"),
+            "{err}"
+        );
+        let mut short = build_file(3, &dynamic_good(), Some(&path()));
+        short[first + 32..first + 40].copy_from_slice(&0x237u64.to_le_bytes());
+        let err = image_of(&[("bin/b", short)]).unwrap_err();
+        assert!(err.contains("first_load_holds_the_headers"), "{err}");
+        // A file that names no linker, or is cut short, is an error and not a pass.
+        assert!(image_of(&[("bin/c", b"\x7fELF".to_vec())]).is_err());
+    }
+
     /// Pre-flight A8 of phase 7.7: the dynamic section, read from the file's own bytes.
     #[test]
     fn dynamic_table_reads_what_is_left_to_bind() {
@@ -1089,25 +922,5 @@ mod tests {
         }
         assert!(dynamic_table(&file[..200]).is_err());
         assert!(dynamic_table(&build(3, &[(PT_LOAD, R, 0, 0x800)])).is_err());
-    }
-
-    #[test]
-    fn broken_files_are_errors_not_panics() {
-        let whole = build(3, &good());
-        // Cut anywhere before the last field the check reads (the last header's size in
-        // memory; only its alignment, 8 bytes, comes after).
-        for n in 0..whole.len() - 8 {
-            assert!(check_layout(&whole[..n]).is_err(), "{n} bytes");
-        }
-        assert_eq!(check_layout(&whole[..whole.len() - 8]), Ok(()));
-        // A header table far outside the file.
-        for phoff in [1u64 << 40, u64::MAX - 8, u64::MAX] {
-            let mut b = whole.clone();
-            b[32..40].copy_from_slice(&phoff.to_le_bytes());
-            assert!(check_layout(&b).is_err(), "{phoff:#x}");
-        }
-        let mut phdrs = good();
-        phdrs[3] = (PT_LOAD, R | W, u64::MAX - 10, 0x1000);
-        assert!(check(&phdrs).is_err());
     }
 }

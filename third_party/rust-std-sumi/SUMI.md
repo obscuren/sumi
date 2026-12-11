@@ -123,8 +123,10 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     end of the child's `ctl`, borrowed; ruling G14), `ChildExt::process` (the child's
     process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4) and
     `ChildExt::into_handles` (both, owned, to hand on: a channel end cannot be duplicated;
-    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`) and `CommandExt::terminal` (phase 7.5b: the
-    child's terminal marks, instead of those of the streams it inherits).
+    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`), `CommandExt::terminal` (phase 7.5b: the
+    child's terminal marks, instead of those of the streams it inherits) and
+    `CommandExt::secure` (phase 7.7 Task 8: marks the child's start, `FLAG_SECURE` in its
+    start-up message; for a broker, `privd`, invariant A8).
   - `thread.rs` (phase 7.5b Task 9): `stack_bounds()`, the calling thread's stack (its
     lowest address and its top) for the main thread and every `std::thread`; what
     `sumi_rt::stack::give_back_below` needs to hand a stack's pages back (`vm_give_back`).
@@ -338,17 +340,35 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   duplicate, can go the other way (`std-rules`' `pipe_directions`). `AsRawHandle` gives a
   pipe end's or a `ChildStd*`'s handle.
 - **Processes** (`process.rs`). `Command::spawn` resolves the program (a name with `/` as a
-  path, else each `PATH` entry of the child's environment in order), fetches its file, and
+  path, else each `PATH` entry of the child's environment in order; since phase 7.8 Task 5 a
+  relative one, name or entry, from the child's working directory when `current_dir` sets
+  one, as on Unix, where the lookup comes after the child's `chdir`: Fude's `cd /tmp; ./c`
+  keeps `/tmp` on the command only; before, it was looked up from this process's own
+  directory), fetches its file, and
   spawns it into `CommandExt::job`'s job or the process's own `job`
   (`Unsupported` without one). **The file** (phase 7.7 Task 5; `ns::get_slice`): it is asked
   for as it is with `GetSlice`, which a server that shares its files answers (`sysfsd`: a
   slice of the system image, with `EXECUTE` and `MAP`, so the kernel maps the program's
   code and read-only data into the child in place, shared with every other program started
-  from that file, invariant M6); any other server answers `UNSUPPORTED`, and the file is
-  fetched as a copy with `GetVmo` as before, paid for from a quota (`/boot`; `ramfsd`
-  refuses that too, as before: no program starts from `/tmp` or a home). An
-  empty file, which has no object, is refused as the kernel refuses a file without a
-  header (`<program>: is too short to be a program`). **Its run-time linker** (invariant
+  from that file, invariant M6); any other server answers `UNSUPPORTED`, and then (phase
+  7.8 Task 5, `ns::get_snapshot`) a **snapshot** is asked for with `GetSnapshot`, paid for
+  from a quota of the file's size in pages made from this process's own job: `ramfsd`
+  answers it for a file of `/tmp` or a home whose execute bit this process has, with a
+  frozen copy of the file (`EXECUTE` and `MAP`, never `WRITE`) that the kernel shares into
+  the child as it shares the image's pages, so the snapshot stays charged to this process's
+  job while the child runs; this process closes its handle once the child is started.
+  `ACCESS_DENIED` there (no execute bit) ends the start with `PermissionDenied`,
+  `<program>: permission denied`, and nothing else is tried. A server that makes no
+  snapshots answers `UNSUPPORTED` again, and the file is fetched as a copy with `GetVmo` as
+  before, paid for from a quota (`/boot`; `ramfsd` refuses `GetVmo`). Since phase 7.8
+  Task 4 `spawn` runs only code (a handle with `EXECUTE`), and `/boot`'s copies are frozen,
+  so they carry it; the copy goes to `spawn` as a duplicate without `MAP` (`run_copied`),
+  so the kernel copies the program into the child's job as before rather than share the
+  copy's pages, which stay charged to this process's quota (a copy without those rights,
+  one never frozen, goes as it is, and the kernel refuses it: `PermissionDenied`; since
+  Task 5 any other failure to narrow it, a full handle table, is an error, never the copy
+  with `MAP`). An empty file, which has no object, is refused as the kernel refuses a file
+  without a header (`<program>: is too short to be a program`). **Its run-time linker** (invariant
   B15): a file with a `PT_INTERP` header (`sumi_elf::interp_range`) is started with
   `sumi_abi::INTERP_PATH`, `/sys/lib/ld-musl-x86_64.so.1`, the one linker Sumi has, opened
   through this process's own view and asked for with `GetSlice` alone (no copy: it must be
@@ -372,7 +392,18 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   it is one of this process's own streams that is a terminal here, `child_terminal`, unless
   `CommandExt::terminal` says otherwise). A child with a mark and no `tty`/`tty:job` given
   gets `tty`, another connection to the job of `terminal::current()` (`ConnectAgain`); if
-  the console refuses one (`BUSY`), the child starts with no `tty` and no marks. With `CommandExt::identity` the spawn carries a
+  the console refuses one (`BUSY`), the child starts with no `tty` and no marks. **The mark**
+  (phase 7.7 Task 8, invariant A8): the start-up message is version 3 and ends in one byte
+  of flags, 0 unless `CommandExt::secure` was called on the command, then `FLAG_SECURE`: the
+  child's environment, directory and view come from someone with less authority than the
+  child. `std` keeps no flags of its own start (`startup.rs` reads the arguments, the
+  environment, the directory and the terminal marks and nothing else), so the mark is never
+  inherited: a marked program's children start unmarked unless it calls `secure` itself, and
+  their files are fetched through the marked program's own view, which under `sudo` is the
+  asker's (what that leaves open: invariant A8, "What it does not cover"). A
+  `std` program does nothing on the mark (it loads no code at run time), and a handle it
+  was given under a name it does not use (`sys`, from `privd`) stays in its table until it
+  ends. With `CommandExt::identity` the spawn carries a
   `SpawnIdentity` with the given user, primary group and groups (more than 16 groups fail with
   `InvalidInput` before the spawn); else the child runs as this process does. Its process
   name, and so its log tag, is the program's file name. `wait` waits for `SIG_EXITED` and

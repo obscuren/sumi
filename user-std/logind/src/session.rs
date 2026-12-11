@@ -89,7 +89,9 @@ fn owned(h: Handle) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(h.0) }
 }
 
-/// The program at `path` of `view` as a memory object to spawn.
+/// The program at `path` of `view` as a memory object to spawn: `/boot`'s frozen copy, paid
+/// for from a quota of `logind`'s, handed over without `MAP` (`run_copied`, phase 7.8 Task
+/// 4), so the loader copies it into the session's job and none of it stays charged here.
 fn elf_of(view: Handle, path: &str) -> Result<Handle, String> {
     let (conn, _) = ns::open(view, path, 0, deadline_after(NS_NS))
         .map_err(|s| format!("{path}: {}", StatusName(s)))?;
@@ -98,9 +100,9 @@ fn elf_of(view: Handle, path: &str) -> Result<Handle, String> {
         .and_then(|size| {
             let quota =
                 quota_create(size.div_ceil(PAGE).max(1)).map_err(|e| format!("quota: {e:?}"))?;
-            sumi_rt::file::get_vmo(conn, quota, deadline_after(NS_NS))
-                .map(|(vmo, _)| vmo)
-                .map_err(|s| format!("{path}: {}", StatusName(s)))
+            let (vmo, _) = sumi_rt::file::get_vmo(conn, quota, deadline_after(NS_NS))
+                .map_err(|s| format!("{path}: {}", StatusName(s)))?;
+            sumi_rt::file::run_copied(vmo).map_err(|e| format!("{path}: {e:?}"))
         });
     close(&[conn]);
     got

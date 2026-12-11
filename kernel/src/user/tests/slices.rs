@@ -414,6 +414,139 @@ ktest!(slice_outlives_parent_handle, {
     assert_eq!(pmm::free_frames(), frames);
 });
 
+ktest!(slice_outlives_its_servers_job, {
+    // A server, in a job S, makes an object and two slices of it and hands one to a client
+    // in a job C, which maps it read-only. S's job is killed and its process reaped (as when
+    // `sysfsd` ends while its clients hold its files). The client still reads the right bytes
+    // through its handle and its mapping; the object's frames stay, charged to S, with its
+    // record and the client's slice's, until the client's last handle and mapping are gone
+    // (invariant M12: the parent is charged to whoever made it, a slice's record to the job
+    // that asked for it); then everything is back.
+    const PAGES: u64 = 4;
+    // What a job pays for when all it holds is an object of four pages, with no handle, and
+    // one slice of it: the parent's frames, and the two records as kernel bytes.
+    let parent_and_slice = {
+        let x = child_job();
+        let parent = MemoryObject::create(&x, PAGES * PAGE).expect("room for an object");
+        let slice = parent.slice(&x, PAGE, 2 * PAGE).expect("room for a slice");
+        drop(parent);
+        let usage = x.usage();
+        drop(slice);
+        heap::settle_releases();
+        assert_eq!(x.usage(), JobLimits::default());
+        usage
+    };
+    assert_eq!(parent_and_slice.frames, PAGES);
+    assert!(parent_and_slice.kernel_bytes >= heap::PAGE_BYTES);
+
+    // The channels are a third job's, so S and C pay only for what they make.
+    let channels = child_job();
+    let (server_job, client_job) = (child_job(), child_job());
+    let (to_server, server_ctl) = channel::create(&channels).expect("room for a channel");
+    let (to_client, client_ctl) = channel::create(&channels).expect("room for a channel");
+    let (served, taken) = channel::create(&channels).expect("room for a channel");
+    let server = start(
+        &server_job,
+        "server",
+        alloc::vec![
+            (Object::Channel(server_ctl), channel::END_RIGHTS),
+            (Object::Channel(served), channel::END_RIGHTS),
+        ],
+        b"ctl\0serve\0",
+    );
+    let client = start(
+        &client_job,
+        "client",
+        alloc::vec![
+            (Object::Channel(client_ctl), channel::END_RIGHTS),
+            (Object::Channel(taken), channel::END_RIGHTS),
+        ],
+        b"ctl\0client\0",
+    );
+    // The next message on `end` from `process`, which must be `expected`.
+    let said = |end: &Arc<End>, process: &Arc<Process>, expected: &[u8]| {
+        let got = receive(end);
+        assert_eq!(
+            got.as_deref(),
+            Some(expected),
+            "{} ended with {:?} (the number of its first failed check)",
+            process.name,
+            process.status()
+        );
+    };
+    said(&to_server, &server, b"served");
+    said(&to_client, &client, b"mapped");
+
+    // Before: S holds the object (four frames) and both slices' records; C holds a handle and
+    // a mapping, and pays for neither the object nor the slice: not a frame of them, and
+    // nothing of their records.
+    let (server_before, client_before) = (server_job.usage(), client_job.usage());
+    let free_before = pmm::free_frames();
+    assert!(
+        server_before.frames > PAGES,
+        "the object's frames and the server's own: {server_before:?}"
+    );
+    assert!(server_before.kernel_bytes >= parent_and_slice.kernel_bytes);
+
+    // S's job is killed, and its process reaped.
+    server_job.kill();
+    assert_eq!(
+        ended(&server),
+        Some(ExitStatus::Killed {
+            vector: sumi_abi::KILL_BY_MANAGE
+        })
+    );
+    assert!(server_job.pids().is_empty());
+    drop(server);
+    heap::settle_releases();
+
+    // Between: of S, the object and the client's slice are left, charged to S exactly as a
+    // job that holds nothing but those two; its process and its own frames are gone, the
+    // object's four frames are not (the free count rose by S's own frames alone). C pays what
+    // it paid.
+    assert_eq!(server_job.usage(), parent_and_slice);
+    assert_eq!(server_job.usage().kernel_bytes, heap::held(&server_job));
+    assert_eq!(
+        pmm::free_frames(),
+        free_before + (server_before.frames - PAGES) as usize,
+        "the object's frames were freed with its maker's process"
+    );
+    assert_eq!(client_job.usage(), client_before);
+    // The client reads the same bytes, through its handle and its mapping.
+    send(&to_client, b"read");
+    said(&to_client, &client, b"read");
+    assert_eq!(client_job.usage(), client_before);
+    let free_between = pmm::free_frames();
+
+    // C closes its handle: the mapping holds the slice, and the slice the object.
+    send(&to_client, b"close");
+    said(&to_client, &client, b"closed");
+    assert_eq!(server_job.usage(), parent_and_slice);
+    assert_eq!(pmm::free_frames(), free_between);
+    assert_eq!(client_job.usage().frames, client_before.frames);
+    // C unmaps it: the slice goes, with it the object and its frames, and S pays nothing.
+    send(&to_client, b"unmap");
+    said(&to_client, &client, b"unmapped");
+    heap::settle_releases();
+    assert_eq!(server_job.usage(), JobLimits::default());
+    assert_eq!(pmm::free_frames(), free_between + PAGES as usize);
+    // C's page tables stay until its address space goes (M11); the object's frames were
+    // never its.
+    assert_eq!(client_job.usage().frames, client_before.frames);
+    assert!(client_job.usage().kernel_bytes <= client_before.kernel_bytes);
+
+    send(&to_client, b"end");
+    assert_eq!(
+        ended(&client),
+        Some(Exited(0)),
+        "the client's first failed check"
+    );
+    drop((client, to_client, to_server));
+    heap::settle_releases();
+    assert_eq!(client_job.usage(), JobLimits::default());
+    assert_eq!(server_job.usage(), JobLimits::default());
+});
+
 ktest!(slice_bad_ranges, {
     // `Invalid`, and nothing made or charged: a range that is not whole pages, is empty or
     // does not lie inside the object; and any range of an object that has no frames of its
@@ -527,7 +660,7 @@ ktest!(slice_charges_its_record, {
 
 ktest!(sysimage_handle_rights, {
     // The system image (invariants B2, B3, M6): the bootloader loaded its module, the
-    // kernel's object holds a copy of it, and `init` gets it as `sysimage` with exactly
+    // kernel's object holds its bytes (its own frames, phase 7.8), and `init` gets it as `sysimage` with exactly
     // `SYSIMAGE_RIGHTS`: the one handle the kernel makes with EXECUTE, and never WRITE.
     let module = sysimage_module().expect("the system image module is loaded");
     let image = sysimage();

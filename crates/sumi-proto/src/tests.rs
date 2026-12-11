@@ -17,14 +17,14 @@ use crate::dir::{
 };
 use crate::echo::Echo;
 use crate::file::{
-    GetSlice, GetSliceReply, GetVmo, GetVmoReply, Read, ReadReply, SetSize, Stat, StatReply, Sync,
-    Write, WriteReply,
+    GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, GetVmo, GetVmoReply, Read, ReadReply,
+    SetSize, Stat, StatReply, Sync, Write, WriteReply,
 };
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
 use crate::rtc::{GetTime, Time};
-use crate::startup::{STARTUP_COUNT_MAX, Startup, child_terminal, split_bootstrap};
+use crate::startup::{FLAG_SECURE, STARTUP_COUNT_MAX, Startup, child_terminal, split_bootstrap};
 use crate::{BAD_MESSAGE, BAD_PATH, NAME_MAX, OK, PATH_MAX, Status, from_error, kind, path};
 
 /// xorshift64*: deterministic, so a failure reproduces.
@@ -944,6 +944,44 @@ fn get_slice_reply_round_trips() {
     assert_eq!(n, HEADER_LEN + 8);
 }
 
+/// Phase 7.8 Task 5: `GetSnapshot` asks for a frozen copy of a file, with a quota as
+/// `GetVmo` (the asker pays); its reply is the file's size and, unless the file is empty, one
+/// handle. It is neither of the other two requests, and no reply is another's.
+#[test]
+fn get_snapshot_round_trips() {
+    check_message!(436, GetSnapshot, GetSnapshot);
+    check_message!(437, GetSnapshotReply, GetSnapshotReply { size: 0 });
+    check_message!(438, GetSnapshotReply, GetSnapshotReply { size: 20 });
+    check_message!(439, GetSnapshotReply, GetSnapshotReply { size: u64::MAX });
+    assert_eq!(crate::file::GET_SNAPSHOT, 0x17);
+    assert_eq!((GetSnapshot::HANDLES, GetSnapshotReply::HANDLES), (1, 1));
+    let mut buf = [0u8; 64];
+    let n = GetSnapshot.encode(&mut buf).expect("encodes");
+    assert_eq!(
+        Header::decode(&buf[..n]).expect("a header").ordinal,
+        crate::file::GET_SNAPSHOT
+    );
+    assert_eq!(GetVmo::decode(&buf[..n]), Err(BAD_MESSAGE));
+    assert_eq!(GetSlice::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetVmo.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSnapshot::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetSlice.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSnapshot::decode(&buf[..n]), Err(BAD_MESSAGE));
+    // The replies, each way.
+    let n = GetSnapshotReply { size: 20 }
+        .encode(&mut buf)
+        .expect("encodes");
+    assert_eq!(n, HEADER_LEN + 8);
+    assert_eq!(GetVmoReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    assert_eq!(GetSliceReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetVmoReply { size: 20 }.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSnapshotReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetSliceReply { size: 20 }
+        .encode(&mut buf)
+        .expect("encodes");
+    assert_eq!(GetSnapshotReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
 /// The write side (plan 7d Task 3): the open flags, the file protocol's `Write`, `SetSize` and
 /// `Sync`, the directory changes, and the `Stat` reply's owner, mode and time.
 #[test]
@@ -1497,6 +1535,7 @@ fn startup_example() -> Startup<'static> {
         ],
         cwd: b"/home/jeff",
         terminal: 0,
+        flags: 0,
     }
 }
 
@@ -1513,9 +1552,9 @@ fn startup_round_trips() {
     let s = startup_example();
     let bytes = startup_bytes(&s).expect("it encodes");
     // The layout, pinned: magic, version, counts, then length-prefixed fields, then the
-    // terminal marks.
+    // terminal marks and the flags.
     let mut want: Vec<u8> = Vec::new();
-    want.extend_from_slice(b"SU\x02");
+    want.extend_from_slice(b"SU\x03");
     want.extend_from_slice(&3u16.to_le_bytes());
     want.extend_from_slice(&2u16.to_le_bytes());
     for arg in [b"ls".as_slice(), b"-l", b"/tmp"] {
@@ -1534,6 +1573,7 @@ fn startup_round_trips() {
     want.extend_from_slice(&10u16.to_le_bytes());
     want.extend_from_slice(b"/home/jeff");
     want.push(0);
+    want.push(0);
     assert_eq!(bytes, want);
     assert_eq!(s.encoded_len(), bytes.len());
     assert_eq!(Startup::decode(&bytes), Ok(s));
@@ -1543,6 +1583,7 @@ fn startup_round_trips() {
         env: vec![(b"EMPTY".as_slice(), b"".as_slice()), (b"EQ", b"x=y")],
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     let bytes = startup_bytes(&odd).expect("it encodes");
     assert_eq!(odd.encoded_len(), bytes.len());
@@ -1559,8 +1600,8 @@ fn startup_absent_is_empty() {
     assert_eq!(empty, Startup::empty());
     // The empty start-up encodes to a real message, which decodes to it too.
     let bytes = startup_bytes(&Startup::empty()).expect("it encodes");
-    assert_eq!(bytes, b"SU\x02\0\0\0\0\x01\0/\0");
-    assert_eq!(empty.terminal, 0);
+    assert_eq!(bytes, b"SU\x03\0\0\0\0\x01\0/\0\0");
+    assert_eq!((empty.terminal, empty.flags), (0, 0));
     assert_eq!(Startup::decode(&bytes), Ok(Startup::empty()));
 }
 
@@ -1572,6 +1613,7 @@ fn refuses_key(key: &[u8]) {
         env: vec![(key, b"v".as_slice())],
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {key:?}");
     let mut bytes: Vec<u8> = b"SU\x01\0\0\x01\0".to_vec();
@@ -1615,6 +1657,7 @@ fn startup_refuses_relative_cwd() {
             env: vec![],
             cwd,
             terminal: 0,
+            flags: 0,
         };
         assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {cwd:?}");
         let mut bytes: Vec<u8> = b"SU\x01\0\0\0\0".to_vec();
@@ -1628,6 +1671,7 @@ fn startup_refuses_relative_cwd() {
         env: vec![],
         cwd: long.as_bytes(),
         terminal: 0,
+        flags: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "a cwd past PATH_MAX");
     for cwd in [b"/".as_slice(), b"/boot", b"/home/jeff"] {
@@ -1636,6 +1680,7 @@ fn startup_refuses_relative_cwd() {
             env: vec![],
             cwd,
             terminal: 0,
+            flags: 0,
         };
         let bytes = startup_bytes(&s).expect("an absolute cwd encodes");
         assert_eq!(Startup::decode(&bytes).map(|s| s.cwd), Ok(cwd));
@@ -1709,8 +1754,9 @@ fn startup_random_bytes_never_panic() {
         );
         assert!(small[len..].iter().all(|&b| b == 0xAA));
     }
-    // Another version (version 1 has no last byte: this one is left over), or another magic.
-    for (at, value) in [(0, b'X'), (1, b'X'), (2, 0), (2, 1), (2, 3)] {
+    // Another version (versions 1 and 2 have no last byte: this one is left over), or another
+    // magic.
+    for (at, value) in [(0, b'X'), (1, b'X'), (2, 0), (2, 1), (2, 2), (2, 4)] {
         let mut bad = encoding.clone();
         bad[at] = value;
         assert_eq!(
@@ -1729,7 +1775,7 @@ fn startup_random_bytes_never_panic() {
             }
             1 => {
                 let mut input = b"SU".to_vec();
-                input.push(1 + rng.below(2) as u8);
+                input.push(1 + rng.below(3) as u8);
                 let len = rng.below(300);
                 input.extend(rng.bytes(len));
                 input
@@ -1758,11 +1804,16 @@ fn startup_random_bytes_never_panic() {
         if let Ok(got) = Startup::decode(&input) {
             decoded += 1;
             if !input.is_empty() {
-                // Version 1 comes back as version 2 says the same: no terminal marks.
+                // Versions 1 and 2 come back as version 3 says the same: no terminal marks
+                // (version 1), no flags (both).
                 let mut want = input.clone();
                 if input[2] == 1 {
                     assert_eq!(got.terminal, 0);
-                    want[2] = 2;
+                    want.push(0);
+                }
+                if input[2] != 3 {
+                    assert_eq!(got.flags, 0);
+                    want[2] = 3;
                     want.push(0);
                 }
                 assert_eq!(startup_bytes(&got).as_deref(), Ok(want.as_slice()));
@@ -1789,6 +1840,7 @@ fn startup_limits_refused() {
         env: env.clone(),
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     let bytes = startup_bytes(&full).expect("4096 of each fit in a message");
     assert_eq!(Startup::decode(&bytes), Ok(full));
@@ -1800,6 +1852,7 @@ fn startup_limits_refused() {
         env: vec![],
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE));
     let mut bytes = b"SU\x01".to_vec();
@@ -1822,6 +1875,7 @@ fn startup_limits_refused() {
         env: over,
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE));
     let mut bytes = b"SU\x01".to_vec();
@@ -1845,21 +1899,28 @@ fn startup_limits_refused() {
         env: vec![],
         cwd: b"/",
         terminal: 0,
+        flags: 0,
     };
     let mut buf = vec![0u8; 2 * MSG_MAX_BYTES];
     assert_eq!(s.encode(&mut buf), Err(BAD_MESSAGE));
 }
 
 /// Phase 7.5b: a version 1 start-up message (no terminal byte) still decodes, with no stream
-/// marked a terminal; `encode` writes version 2; each version is refused in the other's shape,
+/// marked a terminal; version 2 added the byte (and `encode` now writes version 3, with the
+/// flags after it: `startup_v2_still_decodes`); each version is refused in the other's shape,
 /// and so is any other version.
 #[test]
 fn startup_v1_has_no_terminal() {
     let s = startup_example();
     assert_eq!(s.terminal, 0);
-    let v2 = startup_bytes(&s).expect("it encodes");
-    assert_eq!(v2[2], 2, "encode writes version 2");
-    // The same message as version 1 had it: its version byte, and no last byte.
+    let v3 = startup_bytes(&s).expect("it encodes");
+    assert_eq!(v3[2], 3, "encode writes version 3");
+    // The same message as version 2 had it: its version byte, and no flags byte.
+    let mut v2 = v3.clone();
+    assert_eq!(v2.pop(), Some(0));
+    v2[2] = 2;
+    assert_eq!(Startup::decode(&v2), Ok(s.clone()));
+    // And as version 1 had it: its version byte, and no terminal byte.
     let mut v1 = v2.clone();
     assert_eq!(v1.pop(), Some(0));
     v1[2] = 1;
@@ -1872,8 +1933,8 @@ fn startup_v1_has_no_terminal() {
     let mut v2_short = v2.clone();
     v2_short.pop();
     assert_eq!(Startup::decode(&v2_short), Err(BAD_MESSAGE));
-    for version in [0u8, 3, 255] {
-        for mut bytes in [v1.clone(), v2.clone()] {
+    for version in [0u8, 4, 255] {
+        for mut bytes in [v1.clone(), v2.clone(), v3.clone()] {
             bytes[2] = version;
             assert_eq!(
                 Startup::decode(&bytes),
@@ -1887,8 +1948,8 @@ fn startup_v1_has_no_terminal() {
     assert_eq!(Startup::empty().terminal, 0);
 }
 
-/// Phase 7.5b spec §5.1: the terminal marks (bit i: `fd:i` is the console) are the message's
-/// last byte, and every value of the three bits round-trips.
+/// Phase 7.5b spec §5.1: the terminal marks (bit i: `fd:i` is the console) are the byte
+/// before the flags, the message's last, and every value of the three bits round-trips.
 #[test]
 fn terminal_marks_round_trip() {
     for terminal in 0..=0b111u8 {
@@ -1897,7 +1958,7 @@ fn terminal_marks_round_trip() {
             ..startup_example()
         };
         let bytes = startup_bytes(&s).expect("it encodes");
-        assert_eq!(bytes.last(), Some(&terminal));
+        assert_eq!(bytes[bytes.len() - 2..], [terminal, 0]);
         assert_eq!(s.encoded_len(), bytes.len());
         assert_eq!(Startup::decode(&bytes), Ok(s));
     }
@@ -1907,7 +1968,7 @@ fn terminal_marks_round_trip() {
     };
     assert_eq!(
         startup_bytes(&marked).as_deref(),
-        Ok(b"SU\x02\0\0\0\0\x01\0/\x05".as_slice())
+        Ok(b"SU\x03\0\0\0\0\x01\0/\x05\0".as_slice())
     );
 }
 
@@ -1930,11 +1991,120 @@ fn terminal_high_bits_refused() {
         };
         assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {terminal:#b}");
         let mut bytes = good.clone();
-        *bytes.last_mut().expect("not empty") = terminal;
+        let at = bytes.len() - 2;
+        bytes[at] = terminal;
         assert_eq!(
             Startup::decode(&bytes),
             Err(BAD_MESSAGE),
             "decode {terminal:#b}"
+        );
+    }
+}
+
+/// Phase 7.7 Task 8: version 3 ends in one byte of flags after the terminal marks; bit 0 is
+/// [`FLAG_SECURE`] ("the environment comes from someone with less authority"). Both values
+/// round-trip, beside every value of the terminal marks, and `encode` writes version 3.
+#[test]
+fn startup_v3_round_trips_flags() {
+    assert_eq!(FLAG_SECURE, 1);
+    for flags in [0, FLAG_SECURE] {
+        for terminal in [0, 0b101, 0b111] {
+            let s = Startup {
+                terminal,
+                flags,
+                ..startup_example()
+            };
+            let bytes = startup_bytes(&s).expect("it encodes");
+            assert_eq!(bytes[2], 3, "encode writes version 3");
+            assert_eq!(bytes[bytes.len() - 2..], [terminal, flags]);
+            assert_eq!(s.encoded_len(), bytes.len());
+            assert_eq!(Startup::decode(&bytes), Ok(s));
+        }
+    }
+    // The layout, pinned: the mark is the message's last byte.
+    let marked = Startup {
+        terminal: 0b101,
+        flags: FLAG_SECURE,
+        ..Startup::empty()
+    };
+    assert_eq!(
+        startup_bytes(&marked).as_deref(),
+        Ok(b"SU\x03\0\0\0\0\x01\0/\x05\x01".as_slice())
+    );
+    // No bytes at all, and the empty start-up: unmarked.
+    assert_eq!(Startup::decode(&[]).map(|s| s.flags), Ok(0));
+    assert_eq!(Startup::empty().flags, 0);
+    // Version 3 without its flags byte, or with a byte after it, is no message.
+    let mut bytes = startup_bytes(&marked).expect("it encodes");
+    bytes.pop();
+    assert_eq!(Startup::decode(&bytes), Err(BAD_MESSAGE));
+    bytes.extend_from_slice(&[FLAG_SECURE, 0]);
+    assert_eq!(Startup::decode(&bytes), Err(BAD_MESSAGE));
+}
+
+/// Phase 7.7 Task 8: a version 2 start-up message (terminal marks, no flags byte) still
+/// decodes, unmarked, and so does version 1 (neither byte). Neither version can carry the
+/// mark: a byte more is left over, whatever it holds.
+#[test]
+fn startup_v2_still_decodes() {
+    let s = Startup {
+        terminal: 0b011,
+        ..startup_example()
+    };
+    let v3 = startup_bytes(&s).expect("it encodes");
+    // The same message as version 2 had it: its version byte, and no flags byte.
+    let mut v2 = v3.clone();
+    assert_eq!(v2.pop(), Some(0));
+    v2[2] = 2;
+    assert_eq!(Startup::decode(&v2), Ok(s.clone()));
+    assert_eq!(Startup::decode(&v2).map(|s| s.flags), Ok(0));
+    // And as version 1 had it: no terminal byte either.
+    let mut v1 = v2.clone();
+    assert_eq!(v1.pop(), Some(0b011));
+    v1[2] = 1;
+    assert_eq!(
+        Startup::decode(&v1).map(|s| (s.terminal, s.flags)),
+        Ok((0, 0))
+    );
+    // A flags byte on version 2, set or not, is a byte left over.
+    for flags in [0, FLAG_SECURE] {
+        let mut v2_flagged = v2.clone();
+        v2_flagged.push(flags);
+        assert_eq!(Startup::decode(&v2_flagged), Err(BAD_MESSAGE), "{flags}");
+    }
+    // Decoded and written again, each says the same as version 3: unmarked.
+    for old in [&v1, &v2] {
+        let back = Startup::decode(old).expect("it decodes");
+        let again = startup_bytes(&back).expect("it encodes");
+        assert_eq!(again[2], 3);
+        assert_eq!(again.last(), Some(&0));
+    }
+}
+
+/// Phase 7.7 Task 8: bits 1 to 7 of the flags mean nothing yet: `BAD_MESSAGE` from `encode`
+/// and from `decode`, with bit 0 set or not.
+#[test]
+fn unknown_flag_bits_refused() {
+    let good = startup_bytes(&Startup {
+        flags: FLAG_SECURE,
+        ..startup_example()
+    })
+    .expect("it encodes");
+    let bad = (1..8)
+        .flat_map(|bit| [1u8 << bit, 1 << bit | FLAG_SECURE])
+        .chain([0xFF, 0xFE]);
+    for flags in bad {
+        let s = Startup {
+            flags,
+            ..startup_example()
+        };
+        assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {flags:#b}");
+        let mut bytes = good.clone();
+        *bytes.last_mut().expect("not empty") = flags;
+        assert_eq!(
+            Startup::decode(&bytes),
+            Err(BAD_MESSAGE),
+            "decode {flags:#b}"
         );
     }
 }

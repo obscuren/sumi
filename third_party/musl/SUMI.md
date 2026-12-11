@@ -156,18 +156,28 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
 
 ## Checks
 
-- `no_raw_syscalls` (`musl::check`, in `cargo xtask musl` and every `cargo xtask test`):
+- `no_raw_syscalls` (`musl::check`). When it runs: in `cargo xtask musl`, in every
+  `cargo xtask test` before the kernel's tests, and, since the phase 7.7 fix wave, whenever
+  an image that holds the C library is made (`image::c_library`: `cargo xtask build` and
+  `run`, the boots of `test` and `test --boots`, the Doom boot); it takes about a second.
   `llvm-objdump -d` over `libc.a` finds no `syscall`, `sysenter` or `int $0x80` in any of
   its members (it must disassemble as many objects as `llvm-ar t` lists); `llvm-nm`
   finds `__sumi_syscall` called (263 objects) and `malloc` and `__libc_start_main` defined;
   the installed headers compile a probe (`size_t` is `unsigned long`, Linux numbers).
   Invariant T5 in `docs/invariants.md`.
-  Since phase 7.7 Task 6 the same check runs over the 1 350 objects of `obj-pic/`, before
-  they are linked (`sumi-posix`, inside `libc.so`, is where the `syscall` instructions are).
+  Since phase 7.7 Task 6 the same check runs over the 1 350 objects of `obj-pic/`: the
+  objects as they are before the link (`sumi-posix`, inside `libc.so`, is where the
+  `syscall` instructions are). The check itself runs after `libc.so` is linked (the build
+  links, then the check reads the objects, which stay on disk); an earlier wording here
+  said "before they are linked", which was true of the objects and not of the order.
+  Since the phase 7.7 fix wave it also runs over the four start files (`Scrt1.o`, `crt1.o`,
+  `crti.o`, `crtn.o`), which are linked into every C program and are in neither build.
 - `libc_so_binds_inside` (`musl::check`, the same runs; phase 7.7 Task 6): xtask reads
   `libc.so`'s dynamic section itself (`pie::dynamic_table`): every relocation that is not
   relative names a symbol of `dynamic.list`, and the file has no `DT_NEEDED` and no
-  `DT_TEXTREL`. With it: the file's layout (`pie::check_layout_linker`), an entry point,
+  `DT_TEXTREL`; and it must have found at least one relocation against a symbol and one
+  relative one, plain or packed (the fix wave's lower bound: a file whose tables were not
+  read would otherwise pass with nothing looked at). With it: the file's layout (`pie::check_layout_linker`), an entry point,
   and that it exports `__dls2b`, `__dls3`, `__libc_start_main` and `malloc`.
 - Host tests in `xtask/src/c.rs`: `c_flags_probe_the_stack`, `link_is_static_pie`,
   `dynamic_link_names_the_interpreter`, `c_linker_script_is_position_independent`,
@@ -177,7 +187,8 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
   `raw_syscalls_are_found_in_a_disassembly`, `no_raw_syscalls_scans_every_member`,
   `raw_syscalls_checked_for_both_builds`, `libc_so_link_command`,
   `start_files_are_musls_own`, `dynamic_list_is_parsed`,
-  `non_relative_relocations_need_the_list`.
+  `non_relative_relocations_need_the_list`, `a_table_that_was_not_found_fails_the_check`,
+  `the_start_files_are_scanned_too`.
 
 To see that the vendoring commit (`03c197f`) holds the release unchanged, compare git tree
 ids: the tag's tree is `327fcb21f2dab7b27c3c8b11f74c04fe13883526`, and
