@@ -3783,6 +3783,89 @@ fn privilege_messages() {
     assert_eq!(n, HEADER_LEN + 8);
 }
 
+/// `processes.list`'s answer (phase 7.6 Task 4c, spec §5.4): `ProcessesPart` round-trips with
+/// no entries and with two (`ProcessInfo` images back to back, ordinal `PROCESSES`, 0xC02);
+/// a part whose bytes are not a whole number of entries, or more than one message holds, is
+/// `BAD_MESSAGE` both ways; the entries read back as the values written.
+#[test]
+fn processes_part_round_trips() {
+    use crate::privilege::{PROCESSES, PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart};
+    use sumi_abi::ProcessInfo;
+    assert_eq!(PROCESSES, 0xC02);
+    assert_eq!(PROCESSES_LIST, "processes.list");
+    const SIZE: usize = size_of::<ProcessInfo>();
+    let mut a = ProcessInfo::EMPTY;
+    a.pid = 2;
+    a.cpu_ns = 110_000_000;
+    a.resident_pages = 256;
+    a.name_len = 4;
+    a.name[..4].copy_from_slice(b"init");
+    let mut b = ProcessInfo::EMPTY;
+    b.pid = 41;
+    b.uid = 1000;
+    b.gid = 1000;
+    b.threads = 3;
+    b.name_len = 4;
+    b.name[..4].copy_from_slice(b"fude");
+    b.cmdline_len = 4;
+    b.cmdline[..4].copy_from_slice(b"fude");
+    let two: Vec<u8> = [a, b].iter().flat_map(ProcessInfo::to_bytes).collect();
+    check_message!(
+        1100,
+        ProcessesPart,
+        ProcessesPart {
+            last: true,
+            entries: &[],
+        }
+    );
+    check_message!(
+        1101,
+        ProcessesPart,
+        ProcessesPart {
+            last: false,
+            entries: &two,
+        }
+    );
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = ProcessesPart {
+        last: true,
+        entries: &two,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(PROCESSES)));
+    let part = ProcessesPart::decode(&buf[..n]).unwrap();
+    assert_eq!(part.infos().collect::<Vec<_>>(), [a, b]);
+    // As many entries as one message holds, and not one more.
+    let full = vec![0u8; PROCESSES_PER_PART * SIZE];
+    let n = ProcessesPart {
+        last: true,
+        entries: &full,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert!(n <= MSG_MAX_BYTES);
+    let over = vec![0u8; (PROCESSES_PER_PART + 1) * SIZE];
+    let mut big = vec![0u8; 2 * MSG_MAX_BYTES];
+    for entries in [&two[..SIZE + 1], &two[..SIZE - 1], &over[..]] {
+        let bad = ProcessesPart {
+            last: true,
+            entries,
+        };
+        assert_eq!(bad.encode(&mut big), Err(BAD_MESSAGE), "{}", entries.len());
+    }
+    // A part one byte short of whole entries, written over the length, is refused read.
+    let n = ProcessesPart {
+        last: true,
+        entries: &two,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let short = u32::try_from(two.len() - 1).unwrap();
+    buf[HEADER_LEN + 1..HEADER_LEN + 5].copy_from_slice(&short.to_le_bytes());
+    assert_eq!(ProcessesPart::decode(&buf[..n - 1]), Err(BAD_MESSAGE));
+}
+
 /// The admin box's prompt (plan 7d Task 5, ruling K6: `PROMPT` at 0x838, inside the screen
 /// protocol's range, past the borrow control channel's 0x830–0x834): the request and its
 /// answer round-trip with [`check`]; what the box draws has no control characters; a

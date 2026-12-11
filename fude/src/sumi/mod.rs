@@ -22,7 +22,10 @@
 //!   branch reads (ruling L6). Other accounts (`~bob`) and the user's groups are asked of
 //!   `/svc/accounts` too, through brush's accounts seam ([`install_accounts`]; brush patch
 //!   16), so accounts made while the system runs are seen. The session's job (`job`) is where
-//!   the pipelines' jobs are made, with half its caps (ruling L28).
+//!   the pipelines' jobs are made, with half its caps (ruling L28). Every program it starts
+//!   unnarrowed gets `session` (phase 7.6 spec §5.4): the shell's own if it was given one
+//!   (a shell inside a shell), else a `SESSION_RIGHTS` duplicate of its `job`; a narrowed one
+//!   gets none (ruling 76-C8 m3). `ps` lists the session through it.
 //! - **The editors' terminals.** Fude's own editor ([`editor`], reedline on a thread of its
 //!   own; phase 7.5b Task 7) edits on `std`'s terminal, which is the shell's own job
 //!   ([`Session::editor`]); brush's `vt` editor, the fallback, on
@@ -64,10 +67,10 @@ use sumi_proto::term::{
 use sumi_proto::{NOT_FOUND, OK, Status};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, call,
-    channel_read, channel_write, deadline_after, handle_close, handle_duplicate, job_create,
-    job_info, job_kill, job_suspend, job_usage, ns, quota_create, stream_create, stream_read,
-    stream_write, wait_one,
+    Handle, MsgInfo, SESSION_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE,
+    WAIT_FOREVER, call, channel_read, channel_write, deadline_after, handle_close,
+    handle_duplicate, job_create, job_info, job_kill, job_suspend, job_usage, ns, quota_create,
+    stream_create, stream_read, stream_write, wait_one,
 };
 
 use terminal::SessionTerminal;
@@ -238,6 +241,18 @@ impl Session {
             // Said once, here, and not only by each command that then fails (review of
             // Task 7, m-9): the shell still reads its lines and runs its builtins.
             eprintln!("fude: no job to start programs in: only builtins will run");
+        }
+        // The session its programs get (phase 7.6 spec §5.4, invariant P2): the one it was
+        // given (a shell inside a shell), else a `READ`-only duplicate of its job, the
+        // session's job a login shell is given.
+        let session = startup::take("session").or_else(|| {
+            let job = SYSTEM.get()?;
+            handle_duplicate(Handle(job.job.as_raw_handle()), SESSION_RIGHTS)
+                .ok()
+                .map(owned)
+        });
+        if let Some(session) = session {
+            let _ = SESSION.set(session);
         }
         let reactor = reactor::start()?;
         // Without `tty:job` the shell is a program of another shell: its `tty` is a job
@@ -498,6 +513,21 @@ struct System {
 }
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
+
+/// What the shell gives every program it starts unnarrowed as `session` (phase 7.6 spec §5.4,
+/// invariant P2), set by [`Session::start`]: a handle on the login session's job with
+/// `SESSION_RIGHTS` (list, describe, hand on). `ps` lists the session through it.
+static SESSION: OnceLock<OwnedHandle> = OnceLock::new();
+
+/// A duplicate of [`SESSION`] for one start, if the shell has one.
+fn session_for_a_launch() -> io::Result<Option<OwnedHandle>> {
+    let Some(session) = SESSION.get() else {
+        return Ok(None);
+    };
+    handle_duplicate(Handle(session.as_raw_handle()), SESSION_RIGHTS)
+        .map(|h| Some(owned(h)))
+        .map_err(io_error)
+}
 
 /// What the session has left (its caps in force less its use), if the shell has its job.
 pub fn room() -> Option<crate::tasks::Room> {
@@ -885,6 +915,13 @@ impl launcher::Spawner for SumiSpawner {
         if let Some(view) = launch.ns {
             command.handle("ns", view.0);
         }
+        // The session (phase 7.6 spec §5.4): the shell's, unless narrowed (ruling 76-C8 m3);
+        // always named, so `std` never passes one on by its own default.
+        command.session(if launch.session {
+            session_for_a_launch()?
+        } else {
+            None
+        });
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;

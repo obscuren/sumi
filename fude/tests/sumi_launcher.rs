@@ -379,6 +379,9 @@ struct World {
     failing_pair: Mutex<Option<usize>>,
     /// Each program started, with the terminal marks it was given (phase 7.5b Task 6).
     marks: Mutex<Vec<(String, u8)>>,
+    /// Each program started, and whether it was given the shell's `session` (phase 7.6 Task
+    /// 4c).
+    sessions: Mutex<Vec<(String, bool)>>,
     /// `OPEN_JOB` fails (the console is out of jobs): no run console (Task 6 fix round 1).
     failing_open: Mutex<bool>,
 }
@@ -500,6 +503,7 @@ impl Spawner for Fake {
             tty,
             ns,
             terminal,
+            session,
             ..
         } = launch;
         let name = program
@@ -531,6 +535,7 @@ impl Spawner for Fake {
             tty,
         });
         lock(&self.0.marks).push((program.display().to_string(), terminal));
+        lock(&self.0.sessions).push((program.display().to_string(), session));
         if let Some(view) = ns {
             self.0.call(Call::Narrowed {
                 program: program.display().to_string(),
@@ -1402,6 +1407,41 @@ fn only_gives_the_program_a_narrowed_view() {
     assert!(
         !calls.iter().any(|c| matches!(c, Call::Leaked(_))),
         "{calls:?}"
+    );
+}
+
+/// Every program a launch starts unnarrowed gets the session (phase 7.6 Task 4c, spec §5.4):
+/// each stage of a pipeline and a plain command alike, so `ps` lists the session's processes.
+#[test]
+fn launches_get_the_session() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("./emit hi | ./upper; ./emit plain", none), 0);
+    assert_eq!(h.read("stdout"), "HI\nplain\n");
+    assert_eq!(
+        lock(&h.world.sessions).clone(),
+        [
+            ("./emit".to_string(), true),
+            ("./upper".to_string(), true),
+            ("./emit".to_string(), true),
+        ]
+    );
+}
+
+/// A launch narrowed by `only` (or an `always` rule, the same variable) gets no session
+/// (ruling 76-C8 m3): a narrowed program lists its own job's subtree, never the session's
+/// command lines. The next unnarrowed command gets it again.
+#[test]
+fn narrowed_launches_get_no_session() {
+    let mut h = Harness::new(true);
+    let n = Narrowing {
+        folders: vec!["/tmp/a".into()],
+        net: false,
+    };
+    let script = format!("{ONLY_VAR}={} ./emit hi; ./emit plain", quote(&n.encode()));
+    assert_eq!(h.run(&script, none), 0);
+    assert_eq!(
+        lock(&h.world.sessions).clone(),
+        [("./emit".to_string(), false), ("./emit".to_string(), true)]
     );
 }
 

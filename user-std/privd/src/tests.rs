@@ -1381,3 +1381,132 @@ fn box_shows_needs_rows_and_bytes() {
         "add user bob"
     ));
 }
+
+/// `processes.list` (phase 7.6 Task 4c, spec §5.4: `ps -a`): an action with an empty target
+/// (any other target is `BAD_MESSAGE`), no account change, whose box reads `list every
+/// process`. The shipped policy asks an admin for a password and remembers it 5 minutes; the
+/// test policy remembers nothing; a guest is refused before any box, and the log line has
+/// two spaces where the empty target is (pre-flight A4, A17).
+#[test]
+fn processes_list_is_an_action() {
+    let w = Wanted::from_request("processes.list", "").unwrap();
+    assert_eq!(w, Wanted::ListProcesses);
+    assert_eq!((w.action(), &*w.target()), ("processes.list", ""));
+    assert_eq!(w.words(), "list every process");
+    assert!(!w.is_account_change());
+    for target in ["x", " ", "all", "-a"] {
+        assert_eq!(
+            Wanted::from_request("processes.list", target),
+            Err(BAD_MESSAGE),
+            "{target:?}"
+        );
+    }
+    let admin = who(1000, &[ADMIN], 7);
+    for (text, remember) in [(SHIPPED, 5 * 60 * SECOND), (TESTCONF, 0)] {
+        let mut p = privilege(text);
+        let rule = match p.decide(&admin, NOW, Some(&session(2, 4)), &w, 0) {
+            Decision::Ask(ask) => {
+                assert!(ask.rule.password);
+                assert_eq!(ask.action, "list every process");
+                ask.rule
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rule.remember_ns, remember);
+        p.granted(&admin, Some(&session(2, 4)), &w, &rule, 0);
+        let again = p.decide(&admin, NOW, Some(&session(2, 4)), &w, SECOND);
+        assert_eq!(
+            matches!(again, Decision::Remembered(_)),
+            remember > 0,
+            "{again:?}"
+        );
+    }
+    let guest = who(1001, &[], 8);
+    assert_eq!(
+        privilege(TESTCONF).decide(&guest, Some(&[1001]), Some(&session(3, 5)), &w, 0),
+        Decision::Refused
+    );
+    assert_eq!(
+        outcome_line(&w, "guest", &Outcome::RefusedPolicy),
+        "processes.list  for guest: refused (policy)"
+    );
+}
+
+/// A snapshot of [`PROCESS_LIST_MAX`] processes, each with the longest name and command line,
+/// goes out in parts that each fit one channel message, the last marked, the entries in order;
+/// none gives one empty last part. The parts fit the channel's queue, which `privd` fills
+/// before `ps` reads.
+#[test]
+fn process_list_parts_fit() {
+    use sumi_abi::{CHANNEL_QUEUE_MAX, MSG_MAX_BYTES, ProcessInfo};
+    use sumi_proto::privilege::ProcessesPart;
+    assert_eq!(PROCESS_LIST_MAX, 4096);
+    let infos: Vec<ProcessInfo> = (0..PROCESS_LIST_MAX as u64)
+        .map(|pid| {
+            let mut info = ProcessInfo::EMPTY;
+            info.pid = pid + 1;
+            info.name = [b'n'; sumi_abi::SPAWN_NAME_MAX];
+            info.name_len = sumi_abi::SPAWN_NAME_MAX as u32;
+            info.cmdline = [b'c'; sumi_abi::SPAWN_CMDLINE_MAX];
+            info.cmdline_len = sumi_abi::SPAWN_CMDLINE_MAX as u32;
+            info
+        })
+        .collect();
+    let parts = process_list_parts(&infos).unwrap();
+    assert!(
+        parts.len() > 1 && parts.len() <= CHANNEL_QUEUE_MAX,
+        "{}",
+        parts.len()
+    );
+    let mut got = Vec::new();
+    for (i, bytes) in parts.iter().enumerate() {
+        assert!(bytes.len() <= MSG_MAX_BYTES, "part {i}: {}", bytes.len());
+        let part = ProcessesPart::decode(bytes).unwrap();
+        assert_eq!(part.last, i + 1 == parts.len(), "part {i}");
+        got.extend(part.infos());
+    }
+    assert_eq!(got, infos);
+    let none = process_list_parts(&[]).unwrap();
+    assert_eq!(none.len(), 1);
+    let part = ProcessesPart::decode(&none[0]).unwrap();
+    assert!(part.last && part.entries.is_empty());
+}
+
+/// Phase 7.6 Task 4c fix round 1 (review I1, ruling 76-T4c-snap): each unread process list is
+/// a channel charged to `privd`, so one requesting app may hold at most
+/// [`SNAPSHOTS_PER_APP`] (2) at once: a third is `BUSY` (refused before any box, logged), any
+/// other app is not held up by it, and a list whose reader closed it frees a place; an end
+/// for an app with none changes nothing. The refusal's line names the action.
+#[test]
+fn third_unread_process_list_is_busy() {
+    assert_eq!(SNAPSHOTS_PER_APP, 2);
+    let mut lists = Snapshots::default();
+    assert!(!lists.full(7));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert!(!lists.full(7));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert!(lists.full(7));
+    assert_eq!(lists.admit(7), Err(sumi_proto::BUSY));
+    assert!(!lists.full(8));
+    assert_eq!(lists.admit(8), Ok(()));
+    // The reader closed one of app 7's: a place again, and only one.
+    lists.ended(7);
+    assert!(!lists.full(7));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert_eq!(lists.admit(7), Err(sumi_proto::BUSY));
+    // Both closed (the app ended): two places.
+    lists.ended(7);
+    lists.ended(7);
+    assert_eq!(lists.admit(7), Ok(()));
+    assert_eq!(lists.admit(7), Ok(()));
+    lists.ended(9);
+    assert!(!lists.full(9));
+    assert_eq!(
+        outcome_line(
+            &Wanted::ListProcesses,
+            "shelltest",
+            &Outcome::Busy(snapshots_busy()),
+        ),
+        "processes.list  for shelltest: refused (2 unread process lists of this session)"
+    );
+}

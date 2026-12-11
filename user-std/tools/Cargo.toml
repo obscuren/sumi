@@ -7,8 +7,8 @@ publish = false
 
 # Sumi's tools (consoles spec §14.1): the file and text tools (plan 7e Task 5) and the system
 # tools (Task 6: `env`, `sleep`, `id`, `whoami`, `uptime`, `date`, `clear`, `reset`, `bootlog`, and 7d's
-# `devctl`, `passwd`, `sudo`, moved here): one `std` binary a tool, and a small library they
-# share (`src/lib.rs`). They build for the Mac too, where the host tests run each binary against
+# `devctl`, `passwd`, `sudo`, moved here; phase 7.6's account tools and `ps`): one `std` binary
+# a tool, and a small library they share (`src/lib.rs`). They build for the Mac too, where the host tests run each binary against
 # a temporary folder; the Sumi-only parts (Sumi's services: `/svc/accounts`, `/svc/log`,
 # `privd`, the job connection) are behind `cfg(target_os = "sumi")`, and on the Mac `devctl`,
 # `passwd` and `sudo` only parse their command lines.
@@ -205,6 +205,12 @@ bench = false
 [[bin]]
 name = "usermod"
 path = "src/bin/usermod.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
 test = false
 bench = false
 

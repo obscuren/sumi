@@ -38,6 +38,8 @@ pub mod session_view;
 
 /// The root supervisor's node name: the `parent` of the top of the tree.
 pub const ROOT: &str = "init";
+/// The one node that may hold [`Grant::ProcessList`] (spec §5.4).
+pub const PROCESS_LIST_HOLDER: &str = "privd";
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
 pub const NAMESPACE: &str = "nsd";
 /// Where programs come from: a node's `program` lies below it.
@@ -168,6 +170,13 @@ pub enum Grant {
     /// goes to the file service that makes snapshots and to nothing else (`init`'s direct
     /// children only).
     CodeAuthority,
+    /// The process list (phase 7.6, spec §5.4): a `READ`-only duplicate of the root job
+    /// (`PROCESS_LIST_RIGHTS`: list and describe, transfer; never `MANAGE`, `SPAWN` or
+    /// `DUPLICATE`), named `process_list` in its bootstrap, with which its holder sees every
+    /// process on the system. It goes to `privd` alone, which answers `processes.list` with a
+    /// snapshot after the admin box and never hands the handle on (a node of any other name
+    /// is refused; `init`'s direct children only).
+    ProcessList,
 }
 
 impl Grant {
@@ -182,6 +191,7 @@ impl Grant {
             Grant::Private => "private",
             Grant::SystemImage => "system_image",
             Grant::CodeAuthority => "code_authority",
+            Grant::ProcessList => "process_list",
         }
     }
 }
@@ -492,6 +502,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::Private,
             Grant::SystemImage,
             Grant::CodeAuthority,
+            Grant::ProcessList,
         ]
         .into_iter()
         .find(|g| g.word() == word)
@@ -864,6 +875,17 @@ impl Config {
             }
             check_program(node)?;
             check_reserves(node)?;
+            // The process list sees every process on the system: `privd` alone, which shows
+            // it only as a snapshot after the admin box (spec §5.4).
+            if node.grants.contains(&Grant::ProcessList) && node.name != PROCESS_LIST_HOLDER {
+                return error(
+                    node.at(node.key_lines.grants),
+                    format!(
+                        "grant {} is only for {PROCESS_LIST_HOLDER}",
+                        Grant::ProcessList.word()
+                    ),
+                );
+            }
             if let Parent::Supervisor(_) = parent
                 && let Some(g) = node
                     .grants

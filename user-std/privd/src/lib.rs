@@ -24,6 +24,9 @@
 //! - [`AccountChanges`]: one account change (add, remove, groups) at a time, from its
 //!   request to its grant's end; a second is `BUSY` before any box (pre-flight A6).
 //! - [`outcome_line`]: the line logged for each decision (`LOG_INFO`).
+//! - `processes.list` (phase 7.6 spec §5.4, `ps -a`): at most [`PROCESS_LIST_MAX`] processes,
+//!   in [`process_list_parts`], written on a fresh channel whose other end is the grant;
+//!   [`Snapshots`]: at most [`SNAPSHOTS_PER_APP`] unread per requesting app.
 //! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
 //!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
 //!   the box shows), [`RootPrograms`] (at most [`ROOT_PROGRAMS_PER_APP`] live per requesting
@@ -32,7 +35,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use sumi_abi::Error;
+use sumi_abi::{Error, ProcessInfo};
 use sumi_policy::{Policy, Remember, Rule};
 use sumi_proto::accounts::{
     ADD_USER, AddUser, REMOVE_USER, RemoveUser, SET_GROUPS, SET_PASSWORD, SetGroups, SetPassword,
@@ -42,7 +45,7 @@ use sumi_proto::devices::{ACTION_RESTART, Grant};
 use sumi_proto::header::Header;
 use sumi_proto::privilege::{
     ACCOUNTS_ADD, ACCOUNTS_CHANGE, ACCOUNTS_GROUPS, ACCOUNTS_REMOVE, DEVICES_RESTART,
-    RUN_AS_ROOT_ACTION,
+    PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart, RUN_AS_ROOT_ACTION,
 };
 use sumi_proto::screen::Ticket;
 use sumi_proto::sessions::SessionReply;
@@ -92,6 +95,10 @@ pub enum Wanted {
     /// it (the log's target), and its command line as the box shows it ([`box_command`];
     /// phase 7.6 Task 1, ruling 76-C8 I2, pre-flight A7).
     RunAsRoot { program: String, command: String },
+    /// `processes.list` (phase 7.6 spec §5.4, `ps -a`; no target): one snapshot of every
+    /// process on the system, through the `process_list` handle only `privd` holds; never the
+    /// handle itself.
+    ListProcesses,
 }
 
 impl Wanted {
@@ -150,6 +157,8 @@ impl Wanted {
                     })
                     .ok_or(BAD_MESSAGE)
             }
+            PROCESSES_LIST if target.is_empty() => Ok(Wanted::ListProcesses),
+            PROCESSES_LIST => Err(BAD_MESSAGE),
             _ => Err(UNSUPPORTED),
         }
     }
@@ -182,6 +191,7 @@ impl Wanted {
             Wanted::RemoveUser { .. } => ACCOUNTS_REMOVE,
             Wanted::SetGroups { .. } => ACCOUNTS_GROUPS,
             Wanted::RunAsRoot { .. } => RUN_AS_ROOT_ACTION,
+            Wanted::ListProcesses => PROCESSES_LIST,
         }
     }
 
@@ -200,6 +210,7 @@ impl Wanted {
                 Cow::Owned(format!("{name} {}", groups.join(",")))
             }
             Wanted::RunAsRoot { program, .. } => Cow::Borrowed(program),
+            Wanted::ListProcesses => Cow::Borrowed(""),
         }
     }
 
@@ -220,6 +231,7 @@ impl Wanted {
                 format!("set the groups of {name} to {}", groups.join(", "))
             }
             Wanted::RunAsRoot { command, .. } => format!("run {command} as root"),
+            Wanted::ListProcesses => "list every process".to_string(),
         }
     }
 }
@@ -453,6 +465,9 @@ pub enum Outcome {
     Withdrawn,
     /// An account change the box could not show whole ([`Decision::TooLong`]).
     TooLong,
+    /// The requesting app holds as many as it may of what this would make (phase 7.6 Task 4c
+    /// fix round 1: [`SNAPSHOTS_PER_APP`] unread process lists); refused before any box.
+    Busy(String),
     /// Something it needed failed (never a password or what the box was told).
     Failed(String),
 }
@@ -468,6 +483,7 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
         Outcome::Cancelled => "cancelled".to_string(),
         Outcome::Withdrawn => "withdrawn (the requester left)".to_string(),
         Outcome::TooLong => "refused (too long to show in the box)".to_string(),
+        Outcome::Busy(why) => format!("refused ({why})"),
         Outcome::Failed(why) => format!("failed ({why})"),
     };
     format!("{} {} for {user}: {what}", wanted.action(), wanted.target())
@@ -520,27 +536,51 @@ pub fn gives_job(path: &str) -> bool {
 /// them all.
 pub const ROOT_PROGRAMS_PER_APP: usize = 8;
 
-/// The live root programs per requesting app ([`ROOT_PROGRAMS_PER_APP`] at most each).
-/// `privd` admits one before it starts it, and calls [`RootPrograms::ended`] when the
-/// program's process ends (it watches a `WAIT` duplicate of the process handle on its port)
-/// or when the start failed.
+/// The most unread process lists (`processes.list`'s snapshots) one requesting app may hold
+/// at once (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap): each is a channel `privd`
+/// made, charged to `privd`'s job with its parts (up to about 1.4 MiB) until the requester
+/// closes its end, so without a bound one session could use up `privd`'s kernel bytes and
+/// every user's `sudo` and admin actions with them.
+pub const SNAPSHOTS_PER_APP: usize = 2;
+
+/// Why a `processes.list` past [`SNAPSHOTS_PER_APP`] is refused (its outcome line's words).
+pub fn snapshots_busy() -> String {
+    format!("{SNAPSHOTS_PER_APP} unread process lists of this session")
+}
+
+/// What `privd` holds for each requesting app, at most `MAX` at once: admitted before it is
+/// made, given back ([`PerApp::ended`]) when it ends (the serving loop watches each on its
+/// port) or was never made.
 #[derive(Debug, Default)]
-pub struct RootPrograms {
+pub struct PerApp<const MAX: usize> {
     live: BTreeMap<u64, usize>,
 }
 
-impl RootPrograms {
-    /// One more live root program for `app`: `BUSY` if it has [`ROOT_PROGRAMS_PER_APP`].
+/// The live root programs per requesting app ([`ROOT_PROGRAMS_PER_APP`] at most each).
+/// `privd` admits one before it starts it, and calls [`PerApp::ended`] when the program's
+/// process ends (it watches a `WAIT` duplicate of the process handle on its port) or when the
+/// start failed.
+pub type RootPrograms = PerApp<ROOT_PROGRAMS_PER_APP>;
+
+/// The unread process lists per requesting app ([`SNAPSHOTS_PER_APP`] at most each).
+/// `privd` admits one before it takes the snapshot, keeps its own end of the list's channel
+/// and calls [`PerApp::ended`] when the requester's end closes (`PEER_CLOSED` on `privd`'s,
+/// watched on its port: the reader closed it, or every process holding it ended) or when the
+/// snapshot failed.
+pub type Snapshots = PerApp<SNAPSHOTS_PER_APP>;
+
+impl<const MAX: usize> PerApp<MAX> {
+    /// One more for `app`: `BUSY` if it has `MAX`.
     pub fn admit(&mut self, app: u64) -> Result<(), Status> {
         let n = self.live.entry(app).or_insert(0);
-        if *n >= ROOT_PROGRAMS_PER_APP {
+        if *n >= MAX {
             return Err(BUSY);
         }
         *n += 1;
         Ok(())
     }
 
-    /// One of `app`'s root programs ended (or was never started).
+    /// One of `app`'s ended (or was never made).
     pub fn ended(&mut self, app: u64) {
         if let Some(n) = self.live.get_mut(&app) {
             *n = n.saturating_sub(1);
@@ -550,11 +590,9 @@ impl RootPrograms {
         }
     }
 
-    /// Whether `app` has as many live as it may (a request is refused before any box then).
+    /// Whether `app` has as many as it may (a request is refused before any box then).
     pub fn full(&self, app: u64) -> bool {
-        self.live
-            .get(&app)
-            .is_some_and(|&n| n >= ROOT_PROGRAMS_PER_APP)
+        self.live.get(&app).is_some_and(|&n| n >= MAX)
     }
 }
 
@@ -1013,4 +1051,40 @@ impl AccountChanges {
     pub fn busy(&self) -> bool {
         self.holder.is_some()
     }
+}
+
+/// The most processes one `processes.list` snapshot holds (phase 7.6 spec §5.4): what one
+/// `job_list` of the root job is asked for. Its parts fit a channel's queue
+/// (`process_list_parts_fit`), so `privd` writes them all before the requester reads.
+pub const PROCESS_LIST_MAX: usize = 4096;
+
+/// The messages of a `processes.list` snapshot of `infos`: [`ProcessesPart`]s of at most
+/// [`PROCESSES_PER_PART`] entries each, in order, the last marked; one empty last part for
+/// none.
+///
+/// # Errors
+///
+/// What encoding refuses (never, for at most [`PROCESS_LIST_MAX`] entries).
+pub fn process_list_parts(infos: &[ProcessInfo]) -> Result<Vec<Vec<u8>>, Status> {
+    let chunks: Vec<&[ProcessInfo]> = if infos.is_empty() {
+        vec![&[]]
+    } else {
+        infos.chunks(PROCESSES_PER_PART).collect()
+    };
+    let count = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let entries: Vec<u8> = chunk.iter().flat_map(ProcessInfo::to_bytes).collect();
+            let mut bytes = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+            let n = ProcessesPart {
+                last: i + 1 == count,
+                entries: &entries,
+            }
+            .encode(&mut bytes)?;
+            bytes.truncate(n);
+            Ok(bytes)
+        })
+        .collect()
 }

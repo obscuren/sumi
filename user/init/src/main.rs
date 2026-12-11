@@ -24,6 +24,9 @@
 //!    every copy of a ramdisk file it makes, those it starts its children from (handed to
 //!    `spawn` without `MAP`, so the loader copies them as before) and those `/boot`'s
 //!    `GetVmo` hands out.
+//!    It keeps a duplicate of the root job that can only list and describe (`READ`, phase
+//!    7.6) for the direct children granted `process_list` (`privd` alone, `sumi-config`
+//!    checks), each of which gets a `PROCESS_LIST_RIGHTS` duplicate at every start.
 //!    A `Stat` of a `/boot` node names it: the node's index and 1, and this server's id.
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
@@ -59,10 +62,11 @@ use sumi_proto::{Status, UNAVAILABLE, UNSUPPORTED, dir};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
-    Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap,
-    channel_create, clock_get, debug_format, debug_write, file, handle_close, handle_duplicate,
-    job_create, job_info, job_kill, job_usage, port_create, port_wait, process_status, rights,
-    spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write, wait_async,
+    Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, PROCESS_LIST_RIGHTS, Packet, SIG_EXITED,
+    WAIT_FOREVER, bootstrap, channel_create, clock_get, debug_format, debug_write, file,
+    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, port_create,
+    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
+    wait_async,
 };
 
 const PAGE: u64 = 4096;
@@ -499,6 +503,12 @@ fn main() -> i64 {
     // child granted `code_authority` (the file service that makes snapshots), and to
     // nothing else; init itself freezes its copies of the ramdisk's files with it.
     let code_authority = boot.take("code_authority");
+    // The process list (phase 7.6, spec §5.4): a duplicate of the root job that can list and
+    // describe (`READ`) and be duplicated for a child, nothing else (no `MANAGE`, `SPAWN` or
+    // `APP`). Each direct child granted `process_list` (`privd` alone, which `sumi-config`
+    // checks) gets a `PROCESS_LIST_RIGHTS` duplicate of it at every start. None if the
+    // duplicate fails: `privd` then answers `processes.list` as unavailable.
+    let process_list = handle_duplicate(root, PROCESS_LIST_RIGHTS | rights::DUPLICATE).ok();
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
         // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
@@ -558,6 +568,7 @@ fn main() -> i64 {
         framebuffer,
         system_image,
         code_authority,
+        process_list,
         elf: Some(&elf),
         private: Some(&private),
     };
