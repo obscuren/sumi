@@ -250,6 +250,26 @@ pub fn groups_after(current: &[&str], given: &[&str], append: bool) -> Vec<Strin
     out
 }
 
+/// The names of a user's primary group and of the groups besides it, from `GROUPS_OF`'s answer
+/// (`gids`, the primary first and included, A6) and a look-up of a group's name: `None` if
+/// `GROUPS_OF` or any look-up got no answer. A list short by a group nobody could name would
+/// make `usermod -aG` take the user out of it, so the tool says so and asks nothing
+/// (review of Task 2c, I1).
+#[must_use]
+pub fn current_groups(
+    primary_gid: u32,
+    gids: Option<&[u32]>,
+    mut name_of: impl FnMut(u32) -> Option<String>,
+) -> Option<(String, Vec<String>)> {
+    let gids = gids?;
+    let primary = name_of(primary_gid)?;
+    let mut others = Vec::new();
+    for &gid in gids.iter().filter(|&&g| g != primary_gid) {
+        others.push(name_of(gid)?);
+    }
+    Some((primary, others))
+}
+
 /// `usermod`'s refusal of a 17th group: `supplementary` groups besides the primary one would
 /// make `supplementary + 1`, and at most `MAX_GROUPS` (16) are held.
 #[must_use]

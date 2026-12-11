@@ -116,7 +116,9 @@ mod sumi {
         };
         let (status, reply) = account::send(grant, &mut request[..n]);
         if status == EXISTS {
-            eprintln!("useradd: {name} exists");
+            // After the box the status does not say which: a user or group made meanwhile, a home
+            // or files left by an earlier user (`MAKE_HOME`).
+            eprintln!("useradd: {name} exists, or /home/{name} is left from an earlier user");
             return ExitCode::from(1);
         }
         if status != OK {

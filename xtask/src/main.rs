@@ -3565,7 +3565,7 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 ///   forbidden in every line, as the fixture's password is), **`u3` `usermod -aG admin,test,guest
 ///   bob`**: a list the box wraps over two rows; `privd` still grants it.
 /// - **`u4`**: `bob` logs in on console 5; his `pwd` is `/home/bob`, his `id` holds `admin`.
-/// - **`i1`** (Task 1's I10, ruling 76-T1-cv): `usermod -G '' bob` (target `bob -`: Review
+/// - **`g1`** (Task 1's I10, ruling 76-T1-cv): `usermod -G '' bob` (target `bob -`: Review
 ///   Focus 3) takes him out of `admin` while his session is open; his `sudo` is then refused
 ///   by the policy (`privd` reads the accounts' groups now, not the session's) with no box.
 /// - **`u5`**: `userdel bob` while he is logged in: the box and the password come first, then
@@ -3672,7 +3672,7 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
         tag: "dispd",
         text: "screen 5 user bob",
     },
-    qemu::Step::Type("pwd > /tmp/b1.out; id > /tmp/b2.out\n"),
+    qemu::Step::Type("pwd > /tmp/b1.out; id > /tmp/b2.out; echo ~bob $GROUPS > /tmp/b3.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "b1.out: /home/bob",
@@ -3681,7 +3681,13 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
         tag: "checker",
         text: "b2.out: uid=1003(bob) gid=1003(bob) groups=1003(bob),10(admin),1000(test),1001(guest)",
     },
-    // i1 (I10, ruling 76-T1-cv): `bob` is taken out of `admin` while his session is open; his next
+    // Brush patch 16 (A15): `~bob` and `$GROUPS` come from `/svc/accounts` through Fude's seam;
+    // bob is in no file of `/boot/etc`, so without it `~bob` stays as typed and `$GROUPS` is empty.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b3.out: /home/bob 1003",
+    },
+    // g1 (I10, ruling 76-T1-cv): `bob` is taken out of `admin` while his session is open; his next
     // `sudo` is refused by the policy at once, with no box, though his session still holds `admin`.
     // The target is `bob -` (Review Focus 3: no groups).
     qemu::Step::Monitor("sendkey ctrl-alt-f2"),
@@ -3689,7 +3695,7 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
         tag: "dispd",
         text: "front 2 matches its buffer",
     },
-    qemu::Step::Type("usermod -G '' bob > /tmp/i1.out\n"),
+    qemu::Step::Type("usermod -G '' bob > /tmp/g1.out\n"),
     qemu::Step::Expect {
         tag: "dispd",
         text: "prompt on 2",
@@ -3701,7 +3707,7 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "checker",
-        text: "i1.out: usermod: groups of bob set to none",
+        text: "g1.out: usermod: groups of bob set to none",
     },
     qemu::Step::Monitor("sendkey ctrl-alt-f5"),
     qemu::Step::Expect {
@@ -3712,14 +3718,14 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
         tag: "dispd",
         text: "prompt on 5",
     },
-    qemu::Step::Type("sudo id 2> /tmp/i2e.out; echo $? > /tmp/i2.out\n"),
+    qemu::Step::Type("sudo id 2> /tmp/g2e.out; echo $? > /tmp/g2.out\n"),
     qemu::Step::Expect {
         tag: "privd",
         text: "run-as-root id for bob: refused (policy)",
     },
     qemu::Step::Expect {
         tag: "checker",
-        text: "i2.out: 2",
+        text: "g2.out: 2",
     },
     qemu::Step::Allow {
         tag: "dispd",

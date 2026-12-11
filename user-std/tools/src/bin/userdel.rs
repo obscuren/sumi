@@ -107,7 +107,10 @@ mod sumi {
                 ExitCode::SUCCESS
             }
             // The session check follows the password (spec §5.2 step 3).
-            BUSY => refused(format!("userdel: {name} is logged in")),
+            // `BUSY` is also `privd` with no worker to spare: the line says both.
+            BUSY => refused(format!(
+                "userdel: {name} is logged in (or the system is busy); nothing removed"
+            )),
             NOT_EMPTY => refused(format!(
                 "userdel: /home/{name} holds files; nothing removed (userdel -r removes them)"
             )),

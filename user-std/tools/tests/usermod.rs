@@ -3,7 +3,7 @@
 
 mod common;
 use common::{Dir, run};
-use tools::system::{PERSISTENCE, groups_after, too_many_groups};
+use tools::system::{PERSISTENCE, current_groups, groups_after, too_many_groups};
 
 const USERMOD: &str = env!("CARGO_BIN_EXE_usermod");
 
@@ -84,4 +84,26 @@ fn usermod_refuses_before_the_box() {
             "{args:?}: {r:?}"
         );
     }
+}
+
+/// Review I1: a look-up that gets no answer (`GROUPS_OF`, the primary group's name, or the
+/// name of any other group) leaves no list at all, never a short one.
+#[test]
+fn usermod_current_groups_need_every_answer() {
+    let name = |gid: u32| match gid {
+        1003 => Some("bob".to_owned()),
+        10 => Some("admin".to_owned()),
+        1000 => Some("test".to_owned()),
+        _ => None,
+    };
+    assert_eq!(
+        current_groups(1003, Some(&[1003, 10, 1000]), name),
+        Some((
+            "bob".to_owned(),
+            vec!["admin".to_owned(), "test".to_owned()]
+        ))
+    );
+    assert_eq!(current_groups(1003, None, name), None);
+    assert_eq!(current_groups(1003, Some(&[1003, 10, 77]), name), None);
+    assert_eq!(current_groups(55, Some(&[55, 10]), name), None);
 }

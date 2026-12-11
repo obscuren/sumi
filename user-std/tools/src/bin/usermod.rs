@@ -64,7 +64,9 @@ mod sumi {
     use sumi_rt::{Error, handle_close};
     use tools::account;
     use tools::platform::{Lookup, Names};
-    use tools::system::{PERSISTENCE, groups_after, system_refusal, too_many_groups};
+    use tools::system::{
+        PERSISTENCE, current_groups, groups_after, system_refusal, too_many_groups,
+    };
 
     pub fn run(name: &str, given: &[&str], append: bool) -> ExitCode {
         let mut names = Names::new();
@@ -85,13 +87,14 @@ mod sumi {
         }
         // The groups the user is in besides its primary one (`GROUPS_OF` lists the primary
         // first and includes it: pre-flight A6).
-        let primary = names.group_name(user.gid);
-        let gids = names.groups_of(user.uid).unwrap_or_default();
-        let current: Vec<String> = gids
-            .into_iter()
-            .filter(|&gid| gid != user.gid)
-            .filter_map(|gid| names.group_name(gid))
-            .collect();
+        let gids = names.groups_of(user.uid);
+        let Some((primary, current)) =
+            current_groups(user.gid, gids.as_deref(), |gid| names.group_name(gid))
+        else {
+            eprintln!("usermod: /svc/accounts: no answer");
+            return ExitCode::from(3);
+        };
+        let primary = Some(primary);
         for group in given {
             if primary.as_deref() == Some(group) || current.iter().any(|c| c == group) {
                 continue;

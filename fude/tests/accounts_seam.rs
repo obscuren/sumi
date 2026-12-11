@@ -1,7 +1,7 @@
 //! Brush patch 16 (phase 7.6 Task 2c, pre-flight A15): Fude installs the accounts seam when
 //! it starts, so `~bob` and `$GROUPS` see accounts made while the system runs. The seam and
 //! Fude's lookup exist on Sumi only, so on the host this pins that `Session::start` installs
-//! it, before it reads anything of the user's (the boot's step `u4` shows it work).
+//! it, before it reads anything of the user's (the login-admin boot's step `u4` shows it work: bob's `~bob` and `$GROUPS`).
 
 #[test]
 fn the_accounts_seam_is_installed_at_start() {
