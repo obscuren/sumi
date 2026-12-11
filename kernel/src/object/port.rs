@@ -625,7 +625,6 @@ mod tests {
     use crate::ktest::ktest;
     use crate::object::channel;
     use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
-    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
     use crate::object::timer::Timer;
     use crate::object::wait::tests::{code, exited_within, hold, job, process, write};
     use crate::object::wait::{self, Waitable, deadline_after, observe, observers_of};
@@ -723,8 +722,8 @@ mod tests {
     ktest!(port_rules_hold, {
         let job = job();
         let spawn_into = job_child(&job);
-        let image = MemoryObject::create(&job, TEST_EXIT_ZERO_ELF.len() as u64).expect("room");
-        image.write(0, TEST_EXIT_ZERO_ELF).expect("in range");
+        // Frozen, as `init` hands out its programs: `spawn` runs only code (phase 7.8).
+        let image = crate::user::test_hooks::code_file(&job, TEST_EXIT_ZERO_ELF);
         let (_, program) = process::spawn(
             &job,
             TEST_PORT_RULES_ELF,
@@ -733,7 +732,10 @@ mod tests {
             alloc::vec![
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Job(spawn_into.clone()), JOB_RIGHTS),
-                (Object::Memory(image), VMO_RIGHTS),
+                (
+                    Object::Memory(image),
+                    crate::user::test_hooks::COPIED_CODE_RIGHTS
+                ),
             ],
             b"debug_log\0job\0exit_zero\0",
         )

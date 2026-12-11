@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use sumi_abi::{JobLimits, SYSIMAGE_RIGHTS, VMO_SLICE_RIGHTS, rights};
+use sumi_abi::{Error, JobLimits, SYSIMAGE_RIGHTS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, rights};
 use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
 
@@ -21,7 +21,7 @@ use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched::ExitStatus;
 use crate::user::loader::Image;
 use crate::user::process::{self, Process};
-use crate::user::test_hooks::{image_file, naming_a_linker};
+use crate::user::test_hooks::{self, image_file, naming_a_linker};
 use crate::user::{
     TEST_INTERP_STUB_ELF, TEST_RANGE_RACE_ELF, TEST_RANGE_RULES_ELF, TEST_SPIN_ELF, sysimage,
 };
@@ -586,12 +586,201 @@ ktest!(shared_text_never_writable, {
     assert_eq!(job.usage(), JobLimits::default());
 });
 
-ktest!(copied_without_execute, {
-    // Whether `spawn` shares a file's pages is the handle's to say: only one with
-    // `EXECUTE` and `MAP` (a file of the system image) is mapped in place; without either
-    // right every byte is copied, as before. For a program with a run-time linker each of
-    // the two handles decides for its own file. `range_rules` starts the child through
-    // the system call (checks from 1300) and holds it while the counts are read here.
+/// How a start through the system call went (`range_rules`' part `spawns`).
+#[derive(Debug, PartialEq)]
+enum Spawned {
+    /// The child ran: the records on the program's file and on the linker's while it ran,
+    /// and the frames of the job (`range_rules` and the child) then.
+    Ran((usize, usize), u64),
+    /// `spawn` refused it with this error (`range_rules` ended with 1390 plus its number).
+    Refused(Error),
+}
+
+/// Starts `elf`, with `interp` as its run-time linker, through the system call (`range_rules`'
+/// part `spawns`, which first sees a bad name refused), each handle with its rights, in a job
+/// of its own; how it went, and what was logged meanwhile. Nothing is left in the job.
+fn spawn_through(
+    elf: (&Arc<MemoryObject>, u32),
+    interp: Option<(&Arc<MemoryObject>, u32)>,
+) -> (Spawned, String) {
+    let job = child_job();
+    let mut objects = alloc::vec![(elf.0, elf.1, "elf")];
+    if let Some((object, rights)) = interp {
+        objects.push((object, rights, "interp"));
+    }
+    let (ctl, mut handles, mut names) = part_bootstrap(&job, "spawns", &objects);
+    handles.push((Object::Job(job.clone()), JOB_RIGHTS));
+    names.extend_from_slice(b"job\0");
+    let mut spawned = None;
+    let log = crate::klog::capture(|| {
+        let process = start_with(&job, TEST_RANGE_RULES_ELF, "range_rules", handles, &names);
+        spawned = Some(match receive(&ctl) {
+            Some(step) => {
+                assert_eq!(step, b"spawned", "range_rules' step");
+                assert_eq!(job.pids().len(), 2, "range_rules and its child");
+                let interp = interp.map(|(object, _)| object);
+                let counts = (elf.0.mappings(), interp.map_or(0, |o| o.mappings()));
+                assert_eq!(
+                    (elf.0.writable(), interp.map_or(0, |o| o.writable())),
+                    (0, 0)
+                );
+                let frames = job.usage().frames;
+                send(&ctl, b"end");
+                assert_held(&process);
+                Spawned::Ran(counts, frames)
+            }
+            None => {
+                let ended = ended(&process);
+                let refused = match ended {
+                    Some(Exited(code)) => Error::from_code(1390 - code),
+                    _ => None,
+                };
+                refused.map(Spawned::Refused).unwrap_or_else(|| {
+                    panic!(
+                        "range_rules ended with {ended:?} (the number of its first failed check)"
+                    )
+                })
+            }
+        });
+    });
+    drop(ctl);
+    assert!(job.pids().is_empty());
+    assert_eq!(job.usage(), JobLimits::default());
+    (spawned.expect("it ran"), log)
+}
+
+/// The kernel's line for a program whose file (`what` is `"file"`) or run-time linker's
+/// (`"run-time linker"`) was handed in without `EXECUTE`, for the child `shared_child`.
+fn not_code_line(what: &str) -> String {
+    alloc::format!(
+        "user shared_child: its {what} was not handed over as code (the handle has no EXECUTE)\n"
+    )
+}
+
+ktest!(spawn_needs_execute_on_the_program, {
+    // Phase 7.8 Task 4 (invariant M6): `spawn` runs only an object handed over as code. A
+    // plain object of `vmo_create`'s rights holding a valid program (`spin`), and the same
+    // through a duplicate with READ and MAP alone, are `AccessDenied`, the kernel's line
+    // names the child, no process starts and nothing is left charged; a bad name still
+    // wins (`range_rules` sees `Invalid` for one first, check 1300). The same file frozen
+    // starts.
+    let holder = child_job();
+    let plain = MemoryObject::create(&holder, TEST_SPIN_ELF.len() as u64).expect("room");
+    plain.write(0, TEST_SPIN_ELF).expect("in range");
+    for have in [memory::VMO_RIGHTS, rights::READ | rights::MAP] {
+        let (spawned, log) = spawn_through((&plain, have), None);
+        assert_eq!(
+            spawned,
+            Spawned::Refused(Error::AccessDenied),
+            "log:\n{log}"
+        );
+        assert!(log.contains(&not_code_line("file")), "log:\n{log}");
+        assert!(!log.contains("run-time linker"), "log:\n{log}");
+    }
+    assert_eq!(plain.mappings(), 0);
+    let frozen = test_hooks::code_file(&holder, TEST_SPIN_ELF);
+    let (spawned, log) = spawn_through((&frozen, test_hooks::COPIED_CODE_RIGHTS), None);
+    assert!(
+        matches!(spawned, Spawned::Ran(..)),
+        "{spawned:?}; log:\n{log}"
+    );
+    assert!(!log.contains("handed over as code"), "log:\n{log}");
+    drop((plain, frozen));
+    assert_eq!(holder.usage(), JobLimits::default());
+});
+
+ktest!(spawn_needs_execute_on_the_linker, {
+    // The same for the run-time linker's object (invariants M6, B15): a program file of an
+    // image that names a linker, with the linker (`interp_stub`) in a plain object, is
+    // `AccessDenied` with the second line; the program's own refusal comes first when both
+    // lack EXECUTE; and a linker handed to a program that names none is checked all the
+    // same. With the linker a slice of an image both start.
+    let holder = child_job();
+    let linked = naming_a_linker(TEST_SPIN_ELF);
+    let (_linked_image, linked) = image_file(&holder, &linked, 1);
+    let (_spin_image, spin) = image_file(&holder, TEST_SPIN_ELF, 2);
+    let (_stub_image, stub) = image_file(&holder, TEST_INTERP_STUB_ELF, 3);
+    let plain = MemoryObject::create(&holder, TEST_INTERP_STUB_ELF.len() as u64).expect("room");
+    plain.write(0, TEST_INTERP_STUB_ELF).expect("in range");
+    let code = VMO_SLICE_RIGHTS;
+    for program in [&linked, &spin] {
+        let (spawned, log) = spawn_through((program, code), Some((&plain, memory::VMO_RIGHTS)));
+        assert_eq!(
+            spawned,
+            Spawned::Refused(Error::AccessDenied),
+            "log:\n{log}"
+        );
+        assert!(
+            log.contains(&not_code_line("run-time linker")),
+            "log:\n{log}"
+        );
+        assert!(!log.contains(&not_code_line("file")), "log:\n{log}");
+    }
+    let (spawned, log) = spawn_through(
+        (&linked, code & !rights::EXECUTE),
+        Some((&plain, memory::VMO_RIGHTS)),
+    );
+    assert_eq!(
+        spawned,
+        Spawned::Refused(Error::AccessDenied),
+        "log:\n{log}"
+    );
+    assert!(log.contains(&not_code_line("file")), "log:\n{log}");
+    assert!(
+        !log.contains(&not_code_line("run-time linker")),
+        "log:\n{log}"
+    );
+    let (spawned, log) = spawn_through((&linked, code), Some((&stub, code)));
+    assert!(
+        matches!(spawned, Spawned::Ran(..)),
+        "{spawned:?}; log:\n{log}"
+    );
+    assert_eq!((plain.mappings(), linked.mappings()), (0, 0));
+    drop((plain, linked, spin, stub));
+    drop((_linked_image, _spin_image, _stub_image));
+    assert_eq!(holder.usage(), JobLimits::default());
+});
+
+ktest!(spawn_from_a_frozen_copy_runs, {
+    // What `init` and every starter of a `/boot` copy hand `spawn` (phase 7.8 Task 4): a
+    // frozen copy through a duplicate without MAP. It runs, and nothing of it is shared: no
+    // record on the copy while the child runs (a shared page is one), and the job pays for
+    // every page, as for a copy before 7.8. Through the frozen handle itself (with MAP) the
+    // same file is shared, and the job pays its shareable pages fewer. The copy's owner pays
+    // nothing more either way.
+    let holder = child_job();
+    let copy = test_hooks::code_file(&holder, TEST_SPIN_ELF);
+    let held = holder.usage();
+    let (records, pages) = shareable(TEST_SPIN_ELF);
+    assert!(records >= 2);
+    let (copied, log) = spawn_through((&copy, test_hooks::COPIED_CODE_RIGHTS), None);
+    let Spawned::Ran((on_copy, _), frames_copied) = copied else {
+        panic!("{copied:?}; log:\n{log}");
+    };
+    assert_eq!(on_copy, 0, "no frame of the copy is mapped in the child");
+    let (shared, log) = spawn_through((&copy, VMO_FROZEN_RIGHTS), None);
+    let Spawned::Ran((on_copy, _), frames_shared) = shared else {
+        panic!("{shared:?}; log:\n{log}");
+    };
+    assert_eq!(on_copy, records, "EXECUTE and MAP: shared");
+    // Up to three page tables apart: the two children lie at different random places.
+    assert!(
+        frames_shared + pages <= frames_copied + 3,
+        "{frames_shared} frames shared, {frames_copied} copied, {pages} pages"
+    );
+    assert!(copy.is_frozen());
+    assert_eq!((holder.usage(), copy.mappings()), (held, 0));
+    drop(copy);
+    assert_eq!(holder.usage(), JobLimits::default());
+});
+
+ktest!(copied_without_map, {
+    // Whether `spawn` shares a file's pages is the handle's to say: one with `EXECUTE` and
+    // `MAP` (a file of the system image) is mapped in place; without `MAP` every byte is
+    // copied, as before (without `EXECUTE` nothing starts at all since phase 7.8 Task 4:
+    // `spawn_needs_execute_*`). For a program with a run-time linker each of the two
+    // handles decides for its own file. `range_rules` starts the child through the system
+    // call (checks from 1300) and holds it while the counts are read here.
     let holder = child_job();
     let (_spin_image, spin) = image_file(&holder, TEST_SPIN_ELF, 2);
     let linked = naming_a_linker(TEST_SPIN_ELF);
@@ -601,43 +790,26 @@ ktest!(copied_without_execute, {
     let (stub_records, _) = shareable(TEST_INTERP_STUB_ELF);
     assert!(spin_records >= 2 && stub_records >= 2);
     let shared = VMO_SLICE_RIGHTS;
-    let no_execute = shared & !rights::EXECUTE;
     let no_map = shared & !rights::MAP;
-    // Starts `elf` (with `interp`) through `range_rules`, each handle with its rights;
-    // the records on each file while the child runs, and the frames of the child's job.
+    // The records on each file while the child runs, and the frames of the child's job.
     let run = |elf: (&Arc<MemoryObject>, u32), interp: Option<(&Arc<MemoryObject>, u32)>| {
-        let job = child_job();
-        let mut objects = alloc::vec![(elf.0, elf.1, "elf")];
-        if let Some((object, rights)) = interp {
-            objects.push((object, rights, "interp"));
+        match spawn_through(elf, interp) {
+            (Spawned::Ran(counts, frames), _) => (counts, frames),
+            (refused, log) => panic!("{refused:?}; log:\n{log}"),
         }
-        let (ctl, mut handles, mut names) = part_bootstrap(&job, "spawns", &objects);
-        handles.push((Object::Job(job.clone()), JOB_RIGHTS));
-        names.extend_from_slice(b"job\0");
-        let process = start_with(&job, TEST_RANGE_RULES_ELF, "range_rules", handles, &names);
-        said(&ctl, b"spawned", &process);
-        assert_eq!(job.pids().len(), 2, "range_rules and its child");
-        let counts = (
-            elf.0.mappings(),
-            interp.map_or(0, |(object, _)| object.mappings()),
-        );
-        assert_eq!((elf.0.writable(), stub.writable()), (0, 0));
-        let frames = job.usage().frames;
-        send(&ctl, b"end");
-        assert_held(&process);
-        drop((process, ctl));
-        assert_eq!(job.usage(), JobLimits::default());
-        (counts, frames)
     };
     let ((with, _), frames_shared) = run((&spin, shared), None);
     assert_eq!(with, spin_records, "EXECUTE and MAP: shared");
-    let ((without, _), frames_copied) = run((&spin, no_execute), None);
-    assert_eq!(without, 0, "no EXECUTE: copied");
-    assert_eq!(run((&spin, no_map), None).0, (0, 0), "no MAP: copied");
+    let ((without, _), frames_copied) = run((&spin, no_map), None);
+    assert_eq!(without, 0, "no MAP: copied");
     assert_eq!(
-        run((&spin, rights::READ | rights::DUPLICATE), None).0,
+        run(
+            (&spin, rights::READ | rights::EXECUTE | rights::DUPLICATE),
+            None
+        )
+        .0,
         (0, 0),
-        "READ alone: copied"
+        "READ and EXECUTE without MAP: copied"
     );
     // Fewer frames for the job when the pages are shared (up to three page tables apart:
     // the two children lie at different random places).
@@ -652,17 +824,14 @@ ktest!(copied_without_execute, {
         (spin_records, stub_records)
     );
     assert_eq!(
-        run((&linked, no_execute), Some((&stub, shared))).0,
+        run((&linked, no_map), Some((&stub, shared))).0,
         (0, stub_records)
     );
     assert_eq!(
         run((&linked, shared), Some((&stub, no_map))).0,
         (spin_records, 0)
     );
-    assert_eq!(
-        run((&linked, no_execute), Some((&stub, no_execute))).0,
-        (0, 0)
-    );
+    assert_eq!(run((&linked, no_map), Some((&stub, no_map))).0, (0, 0));
     // A linker handed to a program that names none is not loaded at all.
     assert_eq!(
         run((&spin, shared), Some((&stub, shared))).0,

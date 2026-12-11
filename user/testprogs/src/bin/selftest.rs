@@ -5,6 +5,12 @@
 //! 1. `boot_listing`: `/boot` lists `bin` and `etc`; `etc/services.conf` read with `Read`
 //!    equals its `GetVmo` copy; `GetVmo` of `bin/selftest` with a one-page quota is
 //!    `NoMemory`.
+//!
+//!    1a. `boot_copies_are_frozen` (phase 7.8 Task 4: `spawn` runs only code): a `GetVmo`
+//!    copy of `/boot/bin/nschild` is frozen by `init`: its handle has `EXECUTE` (a duplicate
+//!    asking for it is granted) and no `WRITE` (a duplicate asking for it, and a `vmo_write`,
+//!    are `AccessDenied`), and it reads the file's first bytes. Every program this program
+//!    starts from `/boot` goes to `spawn` without `MAP` (`file::run_copied`), copied as before.
 //! 2. `narrowing`: a view derived keeping only `/svc/echo`, given to `nschild` (spawned from
 //!    `/boot/bin/nschild` into a job below this one's): it sees `NOT_FOUND` for `/boot` and
 //!    `/dev`, `BAD_PATH` for `/svc/../boot`, and an `Echo` through `/svc/echo` comes back.
@@ -363,6 +369,13 @@ fn get_vmo(env: &Env, path: &str, pages: Option<u64>) -> Result<(Handle, u64), S
     result
 }
 
+/// The `/boot` program `path` as a memory object to spawn: its `GetVmo` copy (frozen, phase
+/// 7.8 Task 4) without `MAP` (`file::run_copied`), so the loader copies it into the child's
+/// job, as every starter of a `/boot` program hands it over.
+fn program(env: &Env, path: &str) -> Result<(Handle, u64), Status> {
+    get_vmo(env, path, None).map(|(vmo, size)| (file::run_copied(vmo), size))
+}
+
 fn boot_listing(env: &Env) -> Result<(), String> {
     let (dir, k) =
         ns::open(env.view, "/boot", 0, deadline()).map_err(|s| format!("open /boot: {}", st(s)))?;
@@ -403,11 +416,37 @@ fn boot_listing(env: &Env) -> Result<(), String> {
     })
 }
 
+fn boot_copies_are_frozen(env: &Env) -> Result<(), String> {
+    let (vmo, _) = get_vmo(env, "/boot/bin/nschild", None)
+        .map_err(|s| format!("GetVmo nschild: {}", st(s)))?;
+    let execute = handle_duplicate(vmo, rights::EXECUTE);
+    let write = handle_duplicate(vmo, rights::WRITE);
+    let written = vmo_write(vmo, 0, b"x");
+    let mut magic = [0u8; 4];
+    let read = vmo_read(vmo, 0, &mut magic);
+    close(&[vmo]);
+    for h in [&execute, &write].into_iter().flatten() {
+        close(&[*h]);
+    }
+    ensure(execute.is_ok(), || {
+        format!("the copy's handle has no EXECUTE: {execute:?}")
+    })?;
+    ensure(write == Err(Error::AccessDenied), || {
+        format!("a duplicate with WRITE: {write:?}")
+    })?;
+    ensure(written == Err(Error::AccessDenied), || {
+        format!("vmo_write to the copy: {written:?}")
+    })?;
+    ensure(read.is_ok() && magic == *b"\x7fELF", || {
+        format!("the copy reads {read:?}, {magic:?}")
+    })
+}
+
 fn narrowing(env: &Env) -> Result<(), String> {
     let quota = quota_create(16).map_err(|e| format!("quota: {e:?}"))?;
     let narrowed = ns::derive(env.view, &["/svc/echo"], &[], quota, deadline())
         .map_err(|s| format!("derive: {}", st(s)))?;
-    let (elf, _) = match get_vmo(env, "/boot/bin/nschild", None) {
+    let (elf, _) = match program(env, "/boot/bin/nschild") {
         Ok(e) => e,
         Err(s) => {
             close(&[narrowed]);
@@ -595,7 +634,7 @@ fn startup_message(env: &Env) -> Result<(), String> {
     let pad = vec![b'p'; MSG_MAX_BYTES];
     let over = padded(&sent, &pad, MSG_MAX_BYTES + 1)?;
     let full = padded(&sent, &pad, MSG_MAX_BYTES)?;
-    let (elf, _) = get_vmo(env, "/boot/bin/startup_child", None)
+    let (elf, _) = program(env, "/boot/bin/startup_child")
         .map_err(|s| format!("GetVmo startup_child: {}", st(s)))?;
     let rounds = startup_round(env, elf, &bytes, Some(&over))
         .and_then(|first| Ok((first, startup_round(env, elf, &full, None)?)));
@@ -618,8 +657,8 @@ fn std_without_startup(env: &Env) -> Result<(), String> {
 /// Spawns `hello-std` as `name` with only a `debug_log` and the start-up bytes `startup`; it
 /// must exit 0.
 fn std_hello(env: &Env, name: &str, startup: &[u8]) -> Result<(), String> {
-    let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
-        .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
+    let (elf, _) =
+        program(env, "/boot/bin/hello-std").map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
     let limits = JobLimits {
         processes: 1,
         ..JobLimits::UNLIMITED
@@ -678,7 +717,7 @@ fn garbled_startup() -> Result<Vec<u8>, String> {
 /// carry the process names).
 fn startup_garbled(env: &Env) -> Result<(), String> {
     let bad = garbled_startup()?;
-    let (elf, _) = get_vmo(env, "/boot/bin/startup_child", None)
+    let (elf, _) = program(env, "/boot/bin/startup_child")
         .map_err(|s| format!("GetVmo startup_child: {}", st(s)))?;
     let round = startup_round_named(env, elf, "startup_bad", &bad, None);
     close(&[elf]);
@@ -707,8 +746,8 @@ fn std_start_out_of_memory(env: &Env) -> Result<(), String> {
         terminal: 0,
         flags: 0,
     })?;
-    let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
-        .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
+    let (elf, _) =
+        program(env, "/boot/bin/hello-std").map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
     let ramp = || {
         // Caps under which it exited with 102, and with 101.
         let (mut no_memory, mut aborted) = (0, 0);
@@ -921,7 +960,7 @@ fn app_allowance(env: &Env) -> Result<(), String> {
         format!("job_create with JOB_NEW_APP and no APP: {minted:?}")
     })?;
     let (elf, _) =
-        get_vmo(env, "/boot/bin/opener", None).map_err(|s| format!("GetVmo opener: {}", st(s)))?;
+        program(env, "/boot/bin/opener").map_err(|s| format!("GetVmo opener: {}", st(s)))?;
     let result = (|| {
         let first = Opener::start(env, elf)?;
         let one = first.count();
@@ -2440,8 +2479,9 @@ fn main() -> i64 {
         app,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 28] = [
+    let checks: [(&str, Check); 29] = [
         ("boot_listing", boot_listing),
+        ("boot_copies_are_frozen", boot_copies_are_frozen),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
         ("random", random),

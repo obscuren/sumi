@@ -107,7 +107,8 @@ pub struct Ctx<'a> {
     /// `CODE_AUTHORITY_RIGHTS`, at every start.
     pub code_authority: Option<Handle>,
     /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
-    /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
+    /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path,
+    /// handed over as code (`spawn` runs nothing else) and as the source wants it loaded.
     pub elf: Option<&'a ProgramSource<'a>>,
     /// Where the grant `private` comes from (`init` only, plan 7d Task 2): the private files of
     /// a node, by its name.
@@ -243,6 +244,8 @@ fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
 
 /// The ELF of `path` (below `/boot`) as a memory object: through `ctx.elf`, or with `GetVmo`
 /// from `ctx.view`'s `/boot`, paid for from a quota of the supervisor's sized to the file.
+/// `/boot`'s copy is frozen (phase 7.8 Task 4); it goes to `spawn` without `MAP`
+/// ([`file::run_copied`]), so the loader copies it into the child's job as before.
 fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     if let Some(elf) = ctx.elf {
         return elf(path).map_err(kernel("program"));
@@ -253,7 +256,7 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
         let size = file::stat(conn, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
         let quota = quota_create(size.div_ceil(PAGE).max(1)).map_err(kernel("program"))?;
         file::get_vmo(conn, quota, deadline_after(REQUEST_NS))
-            .map(|(vmo, _)| vmo)
+            .map(|(vmo, _)| file::run_copied(vmo))
             .map_err(protocol("program"))
     })();
     close(&[conn]);

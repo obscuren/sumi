@@ -14,6 +14,7 @@ use sumi_abi::{
 use sumi_elf::USER_TOP;
 
 use super::{handle_arg, job, lookup};
+use crate::klog::kwarn;
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::memory::MemoryObject;
@@ -50,11 +51,11 @@ fn check_listed(table: &HandleTable, list: &[Handle]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The memory object `h` names as a file to load a program from, which needs `READ`, and
-/// whether the loader may map its pages into the program in place of a copy: only if the
-/// handle also holds `EXECUTE` and `MAP` (a file of the system image; `loader`, invariant
-/// M6). The errors are [`lookup`]'s.
-fn image_object(table: &HandleTable, h: Handle) -> Result<(Arc<MemoryObject>, bool), Error> {
+/// The memory object `h` names as a file to load a program from, which needs `READ`, and the
+/// handle's rights: [`handed_over_as_code`] reads `EXECUTE` in them, once the child's name is
+/// known, and the loader may map the file's pages into the program in place of a copy only
+/// if they also hold `MAP` (`loader`, invariant M6). The errors are [`lookup`]'s.
+fn image_object(table: &HandleTable, h: Handle) -> Result<(Arc<MemoryObject>, u32), Error> {
     // A clone; if it is dropped here (wrong type), the table still holds the object.
     let (object, have) = table.get(h, 0)?;
     let Object::Memory(vmo) = object else {
@@ -63,8 +64,39 @@ fn image_object(table: &HandleTable, h: Handle) -> Result<(Arc<MemoryObject>, bo
     if have & rights::READ == 0 {
         return Err(Error::AccessDenied);
     }
+    Ok((vmo, have))
+}
+
+/// What `spawn` says when a program's file (`what` is `"file"`) or its run-time linker's
+/// (`"run-time linker"`) was handed in through a handle without `EXECUTE`.
+fn not_code(name: &str, what: &str) -> Error {
+    kwarn!(
+        tag: "user",
+        "{name}: its {what} was not handed over as code (the handle has no EXECUTE)"
+    );
+    Error::AccessDenied
+}
+
+/// Whether the handles of the program's file (`elf`) and of its run-time linker's
+/// (`interp`, if one was handed in) both hold `EXECUTE`, which only a handle to an object
+/// nobody can write again has: the system image, a slice, an object frozen through the code
+/// authority (invariants M6, M15). Else `AccessDenied`, the program's file first, logged with
+/// the child's `name` (one line per refused call, as `spawn`'s other logged refusals).
+fn handed_over_as_code(name: &str, elf: u32, interp: Option<u32>) -> Result<(), Error> {
+    if elf & rights::EXECUTE == 0 {
+        return Err(not_code(name, "file"));
+    }
+    if interp.is_some_and(|have| have & rights::EXECUTE == 0) {
+        return Err(not_code(name, "run-time linker"));
+    }
+    Ok(())
+}
+
+/// Whether the loader may map a file's pages into the program in place of a copy, by the
+/// rights of the handle it was handed in through: only with `EXECUTE` and `MAP`.
+fn may_share(have: u32) -> bool {
     let share = rights::EXECUTE | rights::MAP;
-    Ok((vmo, have & share == share))
+    have & share == share
 }
 
 /// `spawn(args)`: starts a process from an ELF image in a memory object, moving the listed
@@ -91,7 +123,7 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let mut image = [0u8; size_of::<SpawnArgs>()];
     copy_from_user(&mut image, args)?;
     let args = SpawnArgs::from_bytes(&image);
-    let (job, (elf_vmo, share), interp) = {
+    let (job, (elf_vmo, elf_rights), interp) = {
         let table = caller.handles.lock();
         let job = job::job(&table, Handle(args.job), rights::SPAWN)?;
         let elf = image_object(&table, Handle(args.elf_vmo))?;
@@ -155,15 +187,18 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     if elf_vmo.is_physical() || interp.as_ref().is_some_and(|(vmo, _)| vmo.is_physical()) {
         return Err(Error::Invalid);
     }
+    // Only code runs (invariant M6): checked last of the arguments, before anything is
+    // charged, so that the refusal is logged with a name that passed its checks.
+    handed_over_as_code(name, elf_rights, interp.as_ref().map(|&(_, have)| have))?;
 
     let prepared = {
         let elf = Image {
             object: &elf_vmo,
-            share,
+            share: may_share(elf_rights),
         };
-        let interp = interp.as_ref().map(|(object, share)| Image {
+        let interp = interp.as_ref().map(|(object, have)| Image {
             object,
-            share: *share,
+            share: may_share(*have),
         });
         process::prepare_linked(
             &job,

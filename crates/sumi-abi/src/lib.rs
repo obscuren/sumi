@@ -180,21 +180,31 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// file from its first byte; the program-header table is read from there) and `rdx` the
 /// program's entry point; without one both are 0. The kernel builds no auxiliary vector.
 ///
+/// **Only code runs** (phase 7.8). The handle of each object, the program's and the
+/// linker's, must hold [`rights::EXECUTE`] as well as [`rights::READ`]: only a handle to an
+/// object nobody can write again has it (the system image, a slice of an object with it, or
+/// what [`SYS_VMO_FREEZE`] returns). Any other object is refused with `AccessDenied`, and the
+/// kernel log says why with the child's name: `<name>: its file was not handed over as code
+/// (the handle has no EXECUTE)`, or `its run-time linker` for the second object (one line
+/// per refused call, as for the other refusals logged below).
+///
 /// **Shared pages.** When the handle of an object (the program's or the linker's) holds
-/// [`rights::EXECUTE`] and [`rights::MAP`] (a file of the system image), every segment of
+/// [`rights::MAP`] too (a file of the system image, or a frozen object), every segment of
 /// that file that is not writable, takes as many bytes in memory as in the file and lies at
 /// the same offset within a page in both is mapped straight from the object's pages:
 /// nothing is copied, the pages are charged to nobody but the object's owner, and they are
 /// pages the child was loaded with, which no call of the child unmaps, replaces or makes
 /// writable. The first and last page of such a segment show the file's neighbouring bytes.
-/// Every other segment, and every segment of an object whose handle lacks either right, is
-/// copied into new pages charged to `args.job`.
+/// Every other segment, and every segment of an object whose handle lacks `MAP` (a starter
+/// that wants the pages copied passes a duplicate without it), is copied into new pages
+/// charged to `args.job`.
 ///
 /// Errors, in this order: `Fault` if `args` is not readable; for `args.job` `BadHandle`,
 /// `WrongType` or `AccessDenied` (it needs [`rights::SPAWN`]); for `args.elf_vmo` the same
-/// (it needs [`rights::READ`]); for `args.interp_vmo`, unless it is 0, the same (it needs
-/// [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
-/// `names_len` passes [`SPAWN_NAMES_MAX`], `name_len` passes [`SPAWN_NAME_MAX`] or
+/// (it needs [`rights::READ`] here, and [`rights::EXECUTE`] further on); for
+/// `args.interp_vmo`, unless it is 0, the same (it needs [`rights::READ`]); `Invalid` if
+/// `nhandles` passes [`SPAWN_MAX_HANDLES`], `names_len` passes [`SPAWN_NAMES_MAX`], `name_len`
+/// passes [`SPAWN_NAME_MAX`] or
 /// `names_len + startup_len` passes [`MSG_MAX_BYTES`]; `Fault` if
 /// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
@@ -207,7 +217,9 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); `Invalid` if `args.elf_vmo` or
 /// `args.interp_vmo` is a physical object (device memory, which the kernel never reads);
-/// then, as they are met,
+/// `AccessDenied` (logged, above) if the handle `args.elf_vmo` lacks [`rights::EXECUTE`], then
+/// if `args.interp_vmo`'s does, unless it is 0: so a bad name, or any refusal before it, wins
+/// over a missing `EXECUTE`; then, as they are met,
 /// `NoMemory` if the job has no room for another process, `Invalid` if the image's ELF header
 /// is not a valid executable's, `NoMemory` if the job has no room for a buffer for the image's
 /// headers (the ELF header and program-header table, at most 64 KiB, charged to `args.job`

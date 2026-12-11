@@ -193,7 +193,6 @@ mod tests {
     use crate::object::channel::{self, END_RIGHTS, Message};
     use crate::object::handle::HandleTable;
     use crate::object::job::Job;
-    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
     use crate::object::{DEBUG_LOG_RIGHTS, Object};
     use crate::sched::ExitStatus;
     use crate::user::identity::Identity;
@@ -211,11 +210,14 @@ mod tests {
         Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
-    /// A memory object charged to `job` holding `elf`.
-    fn elf_object(job: &alloc::sync::Arc<Job>, elf: &[u8]) -> Object {
-        let vmo = MemoryObject::create(job, elf.len() as u64).expect("room for the image");
-        vmo.write(0, elf).expect("in range");
-        Object::Memory(vmo)
+    /// A memory object charged to `job` holding `elf`, frozen (`test_hooks::code_file`), and
+    /// the rights a program that starts it through `spawn` is given: it runs only code, and
+    /// without `MAP` the loader copies it, as before (phase 7.8 Task 4).
+    fn elf_object(job: &alloc::sync::Arc<Job>, elf: &[u8]) -> (Object, u32) {
+        (
+            Object::Memory(crate::user::test_hooks::code_file(job, elf)),
+            crate::user::test_hooks::COPIED_CODE_RIGHTS,
+        )
     }
 
     /// The names in init's bootstrap.
@@ -258,7 +260,7 @@ mod tests {
         let mut handles = vec![
             (Object::DebugLog, DEBUG_LOG_RIGHTS),
             (Object::Job(job.clone()), JOB_RIGHTS),
-            (elf_object(&job, TEST_AUTHORITY_RULES_ELF), VMO_RIGHTS),
+            elf_object(&job, TEST_AUTHORITY_RULES_ELF),
             (
                 Object::IdentityAuthority(identity_authority()),
                 IDENTITY_AUTHORITY_RIGHTS & !rights::SPAWN_AS,
@@ -386,7 +388,7 @@ mod tests {
             let handles = vec![
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Job(job.clone()), JOB_RIGHTS),
-                (elf_object(&job, TEST_SPAWN_AS_ELF), VMO_RIGHTS),
+                elf_object(&job, TEST_SPAWN_AS_ELF),
                 (
                     Object::IdentityAuthority(identity_authority()),
                     IDENTITY_AUTHORITY_RIGHTS,

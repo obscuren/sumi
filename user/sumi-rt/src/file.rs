@@ -7,13 +7,14 @@
 //! As for `call`, **one thread at a time** may make requests on a connection.
 //!
 //! And two things every file server needs (phase 7.7 Task 3): [`answer_get_vmo`], the reply
-//! to a `GetVmo` (a copy charged to the client's quota), and [`service_id`], the number its
-//! `Stat` replies name it by.
+//! to a `GetVmo` (a copy charged to the client's quota, frozen by a server with the code
+//! authority), and [`service_id`], the number its `Stat` replies name it by. And one thing
+//! every starter of a program copy needs (phase 7.8 Task 4): [`run_copied`].
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sumi_abi::{MSG_MAX_HANDLES, rights};
+use sumi_abi::{MSG_MAX_HANDLES, VMO_FROZEN_RIGHTS, rights};
 use sumi_proto::file::{
     GetSlice, GetSliceReply, GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, Stat, StatReply,
 };
@@ -23,7 +24,8 @@ use sumi_proto::{BAD_MESSAGE, OK, Status, from_error};
 use crate::call::{send, wait_reply};
 use crate::serve::Reply;
 use crate::{
-    Error, Handle, handle_close, handle_duplicate, random_u64, vmo_create_charged, vmo_write,
+    Error, Handle, handle_close, handle_duplicate, random_u64, vmo_create_charged, vmo_freeze,
+    vmo_write,
 };
 
 fn close(handles: &[Handle]) {
@@ -194,15 +196,26 @@ pub fn get_slice(conn: Handle, deadline_ns: u64) -> Result<(Option<Handle>, u64)
     }
 }
 
-/// The rights of the copy [`answer_get_vmo`] hands out: read and map it, pass it on; no
-/// write (the client that wants to write maps it copy-on-write), no execute.
+/// The rights of the copy [`answer_get_vmo`] hands out without the code authority: read and
+/// map it, pass it on; no write, no execute.
 const COPY_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
 
 /// A server's answer to the `GetVmo` with `header` for a file holding `data`: a copy in a new
 /// memory object charged to the quota that came with the request (`handles`, which must be
 /// exactly it; closed either way), and the file's size. Too small a quota is `NoMemory`'s
 /// status.
-pub fn answer_get_vmo(header: &Header, data: &[u8], handles: &[Handle]) -> Reply {
+///
+/// With `code`, the code authority (phase 7.8 Task 4: `init`'s `/boot`), the copy is frozen
+/// before it is sent (`vmo_freeze`): its handle has `VMO_FROZEN_RIGHTS`, `EXECUTE` among
+/// them, so `spawn` takes it as code; nobody writes it again. Without (`None`) it has
+/// [`COPY_RIGHTS`], never `EXECUTE`. Either way it has no `WRITE`, and it stays charged to
+/// the asker's quota.
+pub fn answer_get_vmo(
+    header: &Header,
+    data: &[u8],
+    handles: &[Handle],
+    code: Option<Handle>,
+) -> Reply {
     let &[quota] = handles else {
         close(handles);
         return Reply::status(header, BAD_MESSAGE);
@@ -210,7 +223,10 @@ pub fn answer_get_vmo(header: &Header, data: &[u8], handles: &[Handle]) -> Reply
     let vmo = vmo_create_charged(quota, (data.len() as u64).max(1));
     close(&[quota]);
     let copy = vmo.and_then(|vmo| {
-        let made = vmo_write(vmo, 0, data).and_then(|()| handle_duplicate(vmo, COPY_RIGHTS));
+        let made = vmo_write(vmo, 0, data).and_then(|()| match code {
+            Some(code) => vmo_freeze(code, vmo),
+            None => handle_duplicate(vmo, COPY_RIGHTS),
+        });
         close(&[vmo]);
         made
     });
@@ -234,6 +250,27 @@ pub fn answer_get_vmo(header: &Header, data: &[u8], handles: &[Handle]) -> Reply
             close(&[copy]);
             Reply::status(header, status)
         }
+    }
+}
+
+/// The rights of a program's copy handed to `spawn` (phase 7.8 Task 4): a frozen copy's
+/// ([`VMO_FROZEN_RIGHTS`]) but `MAP`. `spawn` takes it as code (it has `EXECUTE`), and the
+/// loader copies every page into the child's job, as before 7.8, rather than map the copy's
+/// own pages: so a start costs the starter's job what it always did, and none of the program
+/// stays charged to whoever paid for the copy.
+pub const RUN_COPIED_RIGHTS: u32 = VMO_FROZEN_RIGHTS & !rights::MAP;
+
+/// The program copy `vmo` (a `/boot` file from `GetVmo`, or a copy its maker froze) as a
+/// starter hands it to `spawn`: a duplicate with [`RUN_COPIED_RIGHTS`]; `vmo` is closed. A
+/// copy that has not all of them (one never frozen: no `EXECUTE`) comes back as it is, for
+/// `spawn` to refuse and say why in the kernel log.
+pub fn run_copied(vmo: Handle) -> Handle {
+    match handle_duplicate(vmo, RUN_COPIED_RIGHTS) {
+        Ok(narrowed) => {
+            close(&[vmo]);
+            narrowed
+        }
+        Err(_) => vmo,
     }
 }
 

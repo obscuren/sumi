@@ -41,7 +41,8 @@
 //!   `elf` in `job` as a child, with `interp` as its run-time linker, says `spawned` and
 //!   waits for `end`, so that the test sees what the child was loaded with; then kills it
 //!   ([`spawns`], from 1300). A spawn that fails ends the part with 1390 plus the error's
-//!   number.
+//!   number; a spawn under a bad name must fail first, with `Invalid`, whatever the handles
+//!   (check 1300: the name is checked before `EXECUTE`).
 #![no_std]
 #![no_main]
 
@@ -1330,6 +1331,11 @@ fn own_text(ctl: Handle, code: Handle) -> i64 {
 /// and holds the child while the test looks at what it was loaded with: whether the kernel
 /// shared the file's pages is decided by the rights of the handles this program was given.
 fn spawns(ctl: Handle, job: Handle, elf: Handle, interp: Option<Handle>) -> i64 {
+    // A bad name is refused before the handles are asked for `EXECUTE` (phase 7.8 Task 4).
+    check!(
+        1300,
+        spawn(job, elf, interp, &[], &[], "bad\nname", None, &[]) == Err(Error::Invalid)
+    );
     let child = match spawn(job, elf, interp, &[], &[], "shared_child", None, &[]) {
         Ok((_, child)) => child,
         // The error's own number (negative), from 1390 up.

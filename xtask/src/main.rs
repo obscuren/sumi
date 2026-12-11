@@ -807,6 +807,11 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "stdrules",
         text: "all passed",
     },
+    // Phase 7.8 Task 4: `/boot`'s copies are frozen code (EXECUTE, no WRITE).
+    qemu::Step::Seen {
+        tag: "selftest",
+        text: "boot_copies_are_frozen passed",
+    },
     // Review Focus 3: the disk driver restarted in mid-I/O serves again.
     qemu::Step::Seen {
         tag: "selftest",
