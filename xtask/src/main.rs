@@ -4338,6 +4338,11 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   stdin, unread, when its command ends; `consoled` takes it back into the type-ahead and
 ///   Fude's prompt runs it (before 7.6 it was lost with the job). Typing the line takes
 ///   about 1.5 s, so it is all typed before the sleep ends.
+/// - **j3** (ruling 76-T5a-flush): `echo late > j3.out` typed while `sleep 5` runs, then
+///   Ctrl+C: the interrupt drops what was typed ahead, as Unix's tty does, so the line never
+///   runs (`j3.out` is forbidden to the end), and the next line typed at the prompt does
+///   (`j3b.out: after`). The run's end (`terminal restored`) is the answer the next line
+///   waits for.
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4365,6 +4370,26 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j2.out: typed",
+    },
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "j3.out",
+    },
+    qemu::Step::Type("echo go > j3a.out; sleep 5\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j3a.out: go",
+    },
+    qemu::Step::Type("echo late > j3.out\n"),
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: "terminal restored (job",
+    },
+    qemu::Step::Type("echo after > j3b.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j3b.out: after",
     },
 ];
 
@@ -7289,6 +7314,11 @@ mod tests {
                     tag: "console2",
                     text: " echo off",
                 } => answered = true,
+                // A command line's run ended (a Ctrl+C's, fude-jobs' j3): the prompt is next.
+                qemu::Step::Expect {
+                    tag: "console2",
+                    text: "terminal restored (job",
+                } => answered = true,
                 qemu::Step::Expect { tag: "dispd", text } if text.starts_with("prompt on 2") => {
                     boxed = true;
                 }
@@ -8440,7 +8470,9 @@ mod tests {
                 "j1.out: one",
                 "j1b.out: two",
                 "j2a.out: go",
-                "j2.out: typed"
+                "j2.out: typed",
+                "j3a.out: go",
+                "j3b.out: after"
             ]
         );
         let steps = text(FUDE_JOBS);
@@ -8449,6 +8481,23 @@ mod tests {
             steps.iter().position(|s| *s == want).unwrap()
         };
         assert!(at(qemu::Step::Type("two\n")) > at(qemu::Step::Monitor("sendkey ctrl-d")));
+        // j3: `j3.out` is forbidden from before its line is typed, to the end; the line is
+        // typed while the sleep runs and Ctrl+C comes right after it.
+        let forbid = at(qemu::Step::Forbid {
+            tag: "checker",
+            text: "j3.out",
+        });
+        let late = at(qemu::Step::Type("echo late > j3.out\n"));
+        assert!(forbid < late);
+        assert_eq!(
+            steps[late + 1],
+            format!("{:?}", qemu::Step::Monitor("sendkey ctrl-c"))
+        );
+        assert!(
+            !steps[forbid..]
+                .iter()
+                .any(|s| s.starts_with("Allow") && s.contains("j3.out"))
+        );
         assert!(typed[3].ends_with("; sleep 5\n"), "{:?}", typed[3]);
         let count = pipeline_count();
         fude_boot_types_what_it_can(name, &fude_boot_script(lines, &count));

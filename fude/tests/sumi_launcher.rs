@@ -385,9 +385,12 @@ struct World {
     /// `OPEN_JOB` fails (the console is out of jobs): no run console (Task 6 fix round 1).
     failing_open: Mutex<bool>,
     /// Each console job's stdin as the console holds it (a read end of its own, phase 7.6
-    /// Task 5a): what `TAKE_INPUT` hands a duplicate of. Ctrl+D ([`World::end_of_input`])
-    /// puts a new stream there.
+    /// Task 5a): what `TAKE_INPUT` hands a duplicate of when no new stream waits. Ctrl+D
+    /// ([`World::end_of_input`]) puts a new stream there.
     inputs: Mutex<BTreeMap<u32, FakeStream>>,
+    /// The new streams Ctrl+D made and no `TAKE_INPUT` took yet, oldest first (ruling
+    /// 76-T5a-eof).
+    pending: Mutex<BTreeMap<u32, VecDeque<FakeStream>>>,
     /// The console jobs `TAKE_INPUT` was asked on, in order.
     takes: Mutex<Vec<u32>>,
 }
@@ -431,12 +434,16 @@ impl World {
 
     /// Ctrl+D on console job `number` (phase 7.6 spec §5.5.1): its stdin's write end closes
     /// (what was typed stays for its readers) and the console makes a new stream, into which
-    /// `typed` goes; the next `TAKE_INPUT` hands it out.
+    /// `typed` goes; it joins the queue `TAKE_INPUT` hands out oldest first.
     fn end_of_input(&self, number: u32, typed: &[u8]) {
         let (typing, input) = FakeStream::pair();
         typing.write_all(typed).unwrap();
         lock(&self.typing).insert(number, typing);
-        lock(&self.inputs).insert(number, input);
+        lock(&self.inputs).insert(number, input.duplicate().unwrap());
+        lock(&self.pending)
+            .entry(number)
+            .or_default()
+            .push_back(input);
     }
 }
 
@@ -496,6 +503,12 @@ impl Spawner for Fake {
 
     fn take_input(&self, conn: &u32) -> io::Result<FakeStream> {
         lock(&self.0.takes).push(*conn);
+        if let Some(oldest) = lock(&self.0.pending)
+            .get_mut(conn)
+            .and_then(VecDeque::pop_front)
+        {
+            return Ok(oldest);
+        }
         lock(&self.0.inputs)
             .get(conn)
             .ok_or_else(|| io::Error::other("no such console job"))?
@@ -1129,9 +1142,10 @@ fn builtin_read_reads_the_runs_console() {
 }
 
 /// Phase 7.6 spec §5.5.1 (ruling 76-D28): Ctrl+D ends one program's input, not the command
-/// line's. Each launch that gives a program the terminal's input asks the console for the
-/// job's stdin as it is then (`TAKE_INPUT`), so in `cat; cat` the second gets the stream the
-/// console made at the first's Ctrl+D, and reads what was typed after it.
+/// line's. The run's first reader reads the run's own stream; each later launch that gives a
+/// program the terminal's input asks the console for the job's next input (`TAKE_INPUT`,
+/// ruling 76-T5a-eof), so in `cat; cat` the second gets the stream the console made at the
+/// first's Ctrl+D, and reads what was typed after it.
 #[test]
 fn each_terminal_launch_takes_input() {
     let mut h = Harness::new(true);
@@ -1156,10 +1170,50 @@ fn each_terminal_launch_takes_input() {
     });
     assert_eq!(status, 0);
     assert_eq!(h.read("stdout"), "ONE\nTWO\n");
-    assert_eq!(*lock(&h.world.takes), [2, 2]);
+    assert_eq!(*lock(&h.world.takes), [2], "the second launch alone");
     // A stage whose stdin is a pipe takes nothing: only the first of these.
     h.run("./emit x | ./upper", none);
-    assert_eq!(*lock(&h.world.takes), [2, 2, 2]);
+    assert_eq!(*lock(&h.world.takes), [2, 2]);
+}
+
+/// Ruling 76-T5a-eof: Ctrl+Ds typed ahead of the programs that read them queue, each ending
+/// its own stream: `one⏎ ^D two⏎ ^D` typed before `cat; cat` starts gives the first `one`
+/// and its end, the second `two` and its end.
+#[test]
+fn typed_ahead_ends_of_input_reach_their_programs() {
+    let mut h = Harness::new(true);
+    h.launcher.begin_run();
+    lock(&h.world.typing)
+        .get(&2)
+        .unwrap()
+        .write_all(b"one\n")
+        .unwrap();
+    h.world.end_of_input(2, b"two\n");
+    h.world.end_of_input(2, b"");
+    lock(&h.world.typing).remove(&2);
+    let status = h.run("./upper; ./upper", none);
+    assert_eq!(status, 0);
+    assert_eq!(h.read("stdout"), "ONE\nTWO\n");
+    assert_eq!(*lock(&h.world.takes), [2]);
+}
+
+/// Ruling 76-T5a-eof: the run's first program reads the run's own stream, so `abc` and a
+/// Ctrl+D typed before it starts are its input and its end; the stream that Ctrl+D made waits
+/// for the next.
+#[test]
+fn the_first_launch_reads_the_runs_own_input() {
+    let mut h = Harness::new(true);
+    h.launcher.begin_run();
+    lock(&h.world.typing)
+        .get(&2)
+        .unwrap()
+        .write_all(b"abc")
+        .unwrap();
+    h.world.end_of_input(2, b"zzz\n");
+    lock(&h.world.typing).remove(&2);
+    assert_eq!(h.run("./upper", none), 0);
+    assert_eq!(h.read("stdout"), "ABC");
+    assert!(lock(&h.world.takes).is_empty());
 }
 
 /// A builtin `read` after one that read to the end takes the job's input again, so Ctrl+D
@@ -1180,6 +1234,24 @@ fn builtin_read_after_end_of_input_takes_input() {
     // The first stream: `a`, then its end (status 1); the next `read` takes the new one.
     h.run("read z; echo \"$z $?\"", none);
     assert_eq!(h.read("stdout"), "a 0\n 1\nb 0\n");
+    assert_eq!(*lock(&h.world.takes), [2]);
+}
+
+/// A builtin `read` after a launched program takes the job's input as a launch does (review
+/// of Task 5a, M3): in `./upper; read x` with `one⏎ ^D two⏎` typed, `read` gets `two`, not the
+/// end the program read.
+#[test]
+fn builtin_read_after_a_program_takes_input() {
+    let mut h = Harness::new(true);
+    h.launcher.begin_run();
+    lock(&h.world.typing)
+        .get(&2)
+        .unwrap()
+        .write_all(b"one\n")
+        .unwrap();
+    h.world.end_of_input(2, b"two\n");
+    h.run("./upper; read x; echo \"$x $?\"", none);
+    assert_eq!(h.read("stdout"), "ONE\ntwo 0\n");
     assert_eq!(*lock(&h.world.takes), [2]);
 }
 

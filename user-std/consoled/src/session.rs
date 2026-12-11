@@ -14,9 +14,10 @@
 //! cannot be duplicated: plan 7e Task 3, phase 7.5b spec §5.1; the last of them closing ends
 //! it, and each one's closing puts back the modes it set), its stdin (a stream:
 //! `consoled` keeps the write end and a read end of its own, the job gets a read end with
-//! `READ` only; Ctrl+D closes the write end and makes a new stream, whose read end
-//! `TAKE_INPUT` hands out, and when the job ends what no program read is taken back into the
-//! type-ahead: phase 7.6 spec §5.5.1, §5.5.2), its stdout and
+//! `READ` only; Ctrl+D closes the write end and makes a new stream, queued after any not yet
+//! taken, whose read ends `TAKE_INPUT` hands out oldest first, and when the job ends, if it
+//! holds the keys, what no program read is taken back into the type-ahead: phase 7.6 spec
+//! §5.5.1, §5.5.2, rulings 76-T5a-eof and 76-T5a-flush), its stdout and
 //! stderr (`consoled` keeps the read ends, the job gets write ends with `WRITE` only), and,
 //! while one is open, its `OpenInput` stream. Output from every job, in front or not, is shown;
 //! input goes where [`Jobs`](consoled::jobs::Jobs) says. Untrusted bytes from the session's
@@ -29,7 +30,7 @@
 //! comes ([`Console::borrow_reply`]), which `consoled` hands on with its handles. The
 //! console's own buffer is never given to anyone, so the console comes back as it was.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use consoled::jobs::{CONN_SLOTS, Refused, Target, map_newlines};
 use sumi_proto::header::{Header, set_txid};
@@ -77,10 +78,15 @@ struct JobIo {
     conns: BTreeMap<u64, Handle>,
     /// Its stdin's write end (none once closed and no new one could be made).
     stdin: Option<Handle>,
-    /// A read end of its stdin, `consoled`'s own: what `TAKE_INPUT` hands a duplicate of, and
-    /// what is read back into the type-ahead when the job ends (phase 7.6 spec §5.5). After
-    /// Ctrl+D it is the new stream's; if none could be made, the closed one's.
+    /// A read end of its stdin, `consoled`'s own: what `TAKE_INPUT` hands a duplicate of when
+    /// no new stream waits, and what is read back into the type-ahead when the job ends
+    /// (phase 7.6 spec §5.5). After Ctrl+D it is the new stream's; if none could be made, the
+    /// closed one's.
     kept: Option<Handle>,
+    /// The read ends (`READ` only) of the new stdins Ctrl+D made and no `TAKE_INPUT` took yet,
+    /// oldest first, at most `PENDING_MAX` (ruling 76-T5a-eof): each but the newest holds
+    /// what was typed into it and then its end.
+    pending: VecDeque<Handle>,
     stdout: Option<Handle>,
     stderr: Option<Handle>,
     input: Option<Handle>,
@@ -90,6 +96,9 @@ impl JobIo {
     fn close_all(&mut self) {
         for (_, conn) in std::mem::take(&mut self.conns) {
             close(&[conn]);
+        }
+        for h in std::mem::take(&mut self.pending) {
+            close(&[h]);
         }
         for h in [
             self.stdin.take(),
@@ -209,6 +218,7 @@ fn job_handles() -> Result<(JobIo, [Handle; 4]), Error> {
             conns: BTreeMap::from([(0, conn)]),
             stdin: Some(stdin),
             kept: Some(kept),
+            pending: VecDeque::new(),
             stdout: Some(stdout),
             stderr: Some(stderr),
             input: None,
@@ -819,22 +829,29 @@ impl Console {
         let _ = self.jobs.taken_back();
     }
 
-    /// `TakeInput` (phase 7.6 spec §5.5.1): a read end (`READ`) of job `job`'s stdin as it is
-    /// now, the new one Ctrl+D made if one waits (from any of its connections, in front or
-    /// not: it is the job's own input).
+    /// `TakeInput` (phase 7.6 spec §5.5.1, ruling 76-T5a-eof): a read end (`READ`) of job
+    /// `job`'s stdin: the oldest new stream Ctrl+D made that none took yet, else the one input
+    /// goes into now (from any of its connections, in front or not: it is the job's own
+    /// input).
     fn take_input(&mut self, job: u32, header: &Header) -> Reply {
-        let Some(kept) = self.session.jobs.get(&job).and_then(|io| io.kept) else {
+        let Some(io) = self.session.jobs.get_mut(&job) else {
             return status_reply(header, NOT_FOUND);
         };
-        match handle_duplicate(kept, READ_END) {
-            Ok(theirs) => {
-                self.jobs.taken(job);
-                let mut bytes = vec![0u8; sumi_proto::HEADER_LEN];
-                let _ = header.reply(OK).encode(&mut bytes);
-                (bytes, vec![theirs])
+        let theirs = if let Some(oldest) = io.pending.pop_front() {
+            self.jobs.taken(job);
+            oldest
+        } else {
+            let Some(kept) = io.kept else {
+                return status_reply(header, NOT_FOUND);
+            };
+            match handle_duplicate(kept, READ_END) {
+                Ok(theirs) => theirs,
+                Err(e) => return status_reply(header, from_error(e)),
             }
-            Err(e) => status_reply(header, from_error(e)),
-        }
+        };
+        let mut bytes = vec![0u8; sumi_proto::HEADER_LEN];
+        let _ = header.reply(OK).encode(&mut bytes);
+        (bytes, vec![theirs])
     }
 
     /// `OpenInput`: a new key-input stream for job `job` (only in front), replacing any.
@@ -1048,20 +1065,30 @@ impl Console {
         }
     }
 
-    /// After Ctrl+D (phase 7.6 spec §5.5.1): job `job` gets a new stdin, which key input goes
-    /// to and `TAKE_INPUT` hands out. `consoled`'s read end of the one before closes: one
-    /// never taken is gone whole (a second Ctrl+D replaces it, ruling 76-C8), one taken lives
-    /// on with its readers. If no stream can be made, the stdin stays closed as before 7.6
-    /// ([`Jobs::new_stdin_failed`]), and the log says so once (until one is made again).
+    /// After Ctrl+D (phase 7.6 spec §5.5.1, ruling 76-T5a-eof): job `job` gets a new stdin,
+    /// which key input goes to, and its read end joins the end of the queue `TAKE_INPUT`
+    /// hands out. `consoled`'s own read end of the one before closes (one that waits in the
+    /// queue, or that a program took, lives on with its readers). If no stream can be made,
+    /// the stdin stays closed as before 7.6 ([`Jobs::new_stdin_failed`]), and the log says so
+    /// once (until one is made again).
     ///
     /// [`Jobs::new_stdin_failed`]: consoled::jobs::Jobs::new_stdin_failed
     pub fn new_stdin(&mut self, job: u32) {
         if !self.session.jobs.contains_key(&job) {
             return;
         }
-        match stream_create() {
-            Ok((stdin, kept)) => {
+        let made =
+            stream_create().and_then(|(stdin, kept)| match handle_duplicate(kept, READ_END) {
+                Ok(theirs) => Ok((stdin, kept, theirs)),
+                Err(e) => {
+                    close(&[stdin, kept]);
+                    Err(e)
+                }
+            });
+        match made {
+            Ok((stdin, kept, theirs)) => {
                 if let Some(io) = self.session.jobs.get_mut(&job) {
+                    io.pending.push_back(theirs);
                     for h in [io.stdin.replace(stdin), io.kept.replace(kept)]
                         .into_iter()
                         .flatten()
@@ -1073,13 +1100,20 @@ impl Console {
             }
             Err(e) => {
                 self.jobs.new_stdin_failed(job);
-                if !self.session.new_stdin_said {
-                    self.session.new_stdin_said = true;
-                    self.say(format_args!(
-                        "Ctrl+D: no new input for job {job} ({e:?}); its input stays ended"
-                    ));
-                }
+                self.no_new_stdin(job, format_args!("{e:?}"));
             }
+        }
+    }
+
+    /// Ctrl+D made job `job` no new stdin (`why`: a kernel error, or `PENDING_MAX` waiting
+    /// already): its input stays ended, as before 7.6. Said in the log once, until one is
+    /// made again.
+    pub fn no_new_stdin(&mut self, job: u32, why: std::fmt::Arguments) {
+        if !self.session.new_stdin_said {
+            self.session.new_stdin_said = true;
+            self.say(format_args!(
+                "Ctrl+D: no new input for job {job} ({why}); its input stays ended"
+            ));
         }
     }
 

@@ -283,6 +283,9 @@ impl Console {
                 } => self.session_input(job, target, &bytes, unseen, raw),
                 Out::CloseStdin { job } => self.close_stdin(job),
                 Out::NewStdin { job } => self.new_stdin(job),
+                Out::NoNewStdin { job } => {
+                    self.no_new_stdin(job, format_args!("{} waiting", consoled::jobs::PENDING_MAX))
+                }
                 Out::Event { session, event } => self.session_event(session, event),
                 Out::EndBorrow => self.end_borrow(),
                 Out::CloseJob { job, map_newline } => self.close_job(job, map_newline),

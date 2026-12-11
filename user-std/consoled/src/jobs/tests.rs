@@ -473,45 +473,57 @@ fn end_of_input_closes_only_the_front_stdin() {
     let (a, b) = (jobs.open().unwrap(), jobs.open().unwrap());
     assert!(jobs.key(b"\x04").is_empty());
     jobs.set_front(a).unwrap();
-    assert!(!jobs.pending(a));
+    assert_eq!(jobs.pending(a), 0);
     assert_eq!(
         jobs.key(b"\x04"),
         vec![Out::CloseStdin { job: a }, Out::NewStdin { job: a }]
     );
-    assert!(jobs.pending(a), "the new stream waits for a TakeInput");
+    assert_eq!(jobs.pending(a), 1, "the new stream waits for a TakeInput");
     assert_eq!(got(&type_text(&mut jobs, "z\r"), a, Target::Stdin), b"z\n");
     jobs.taken(a);
-    assert!(!jobs.pending(a));
+    assert_eq!(jobs.pending(a), 0);
     jobs.stdin_closed(a);
     assert_eq!(inputs(&type_text(&mut jobs, "y\r")), 0);
     jobs.set_front(b).unwrap();
     assert_eq!(got(&type_text(&mut jobs, "w\r"), b, Target::Stdin), b"w\n");
-    assert!(!jobs.pending(b));
+    assert_eq!(jobs.pending(b), 0);
 }
 
-/// Ruling 76-C8 (I8): a job has at most one new stream not yet taken. A second Ctrl+D before a
-/// `TakeInput` closes that one and makes another in its place (the program closes the stream
-/// it replaces whole: nothing took it), so there is still one; after the take a Ctrl+D makes
-/// the next.
+/// Ruling 76-T5a-eof: each Ctrl+D ends the stream input is going into, so Ctrl+Ds typed
+/// ahead of the programs that read them queue new streams in order (`TakeInput` hands them
+/// out oldest first: the program's part), at most [`PENDING_MAX`] waiting; past that a
+/// Ctrl+D closes the stdin and makes none (as before 7.6), and keys go nowhere. Each Ctrl+D
+/// starts the records anew: what was typed into an earlier stream never comes back.
 #[test]
-fn end_of_input_makes_one_pending_stream() {
+fn end_of_input_queues_pending_streams() {
     let mut jobs = Jobs::new();
     let a = jobs.open().unwrap();
     jobs.set_front(a).unwrap();
     let both = vec![Out::CloseStdin { job: a }, Out::NewStdin { job: a }];
     assert_eq!(jobs.key(b"\x04"), both);
     assert_eq!(jobs.key(b"\x04"), both);
-    assert!(jobs.pending(a));
+    assert_eq!(jobs.pending(a), 2);
     jobs.taken(a);
-    assert!(!jobs.pending(a));
-    assert_eq!(jobs.key(b"\x04"), both);
-    assert!(jobs.pending(a));
-    // Typed into a stream that was replaced: nothing of it comes back.
+    assert_eq!(jobs.pending(a), 1);
+    // Typed into a stream a Ctrl+D then ended: nothing of it comes back.
     let typed = type_text(&mut jobs, "old\r");
     jobs.delivered(a, got(&typed, a, Target::Stdin).len(), false, false);
     assert_eq!(jobs.key(b"\x04"), both);
+    assert_eq!(jobs.key(b"\x04"), both);
+    assert_eq!(jobs.key(b"\x04"), both);
+    assert_eq!(jobs.pending(a), PENDING_MAX);
     assert!(jobs.leftover(a, b"old\n").is_empty());
     assert!(jobs.typeahead().is_empty());
+    // One more: the stdin is closed and stays so.
+    assert_eq!(
+        jobs.key(b"\x04"),
+        vec![Out::CloseStdin { job: a }, Out::NoNewStdin { job: a }]
+    );
+    assert_eq!(jobs.pending(a), PENDING_MAX);
+    assert!(jobs.key(b"\x04").is_empty());
+    assert_eq!(inputs(&type_text(&mut jobs, "lost\r")), 0);
+    jobs.taken(a);
+    assert_eq!(jobs.pending(a), PENDING_MAX - 1);
 }
 
 /// Ruling 76-C8: when the new stream cannot be made (`NoMemory`), Ctrl+D is what it was before:
@@ -526,7 +538,7 @@ fn no_memory_at_end_of_input_is_todays() {
         vec![Out::CloseStdin { job: a }, Out::NewStdin { job: a }]
     );
     jobs.new_stdin_failed(a);
-    assert!(!jobs.pending(a));
+    assert_eq!(jobs.pending(a), 0);
     assert!(jobs.key(b"\x04").is_empty());
     assert_eq!(inputs(&type_text(&mut jobs, "lost\r")), 0);
 }
@@ -553,9 +565,8 @@ fn typed_and_recorded(jobs: &mut Jobs, text: &str) -> Vec<u8> {
 
 /// Phase 7.6 spec §5.5.2 (ruling 76-D29): a line delivered to a command's job and left unread
 /// when the job ends goes in front of the type-ahead, and the next job in front (the shell's
-/// own) gets it first; only the unread part comes back, and with another job in front it goes
-/// to that one at once. Bytes the console never delivered (before what it recorded) are
-/// dropped.
+/// own) gets it first; only the unread part comes back. Bytes the console never delivered
+/// (before what it recorded) are dropped.
 #[test]
 fn leftover_returns_cooked_lines() {
     let mut jobs = Jobs::new();
@@ -579,16 +590,89 @@ fn leftover_returns_cooked_lines() {
     jobs.ended(run);
     assert_eq!(jobs.typeahead(), b"two\n");
     jobs.set_front(shell).unwrap();
-    // The shell is in front when the job ends: it gets the line at once; a prefix the console
-    // has no record of is dropped.
+    // A prefix the console has no record of is dropped.
     let run = jobs.open().unwrap();
     jobs.set_front(run).unwrap();
     typed_and_recorded(&mut jobs, "ls\r");
+    assert!(jobs.leftover(run, b"??ls\n").is_empty());
+    jobs.ended(run);
+    assert_eq!(jobs.typeahead(), b"ls\n");
+}
+
+/// Ruling 76-T5a-flush: a job that ends out of front gives back nothing, so what it left
+/// unread never reaches a program it was not typed for (the job in front now, or the next).
+/// A job whose sub-session holds the keys is not out of front.
+#[test]
+fn out_of_front_end_gives_back_nothing() {
+    let mut jobs = Jobs::new();
+    let shell = jobs.open().unwrap();
+    let run = jobs.open().unwrap();
+    jobs.set_front(run).unwrap();
+    let all = typed_and_recorded(&mut jobs, "rm -i x\r");
+    // Another job in front: it gets nothing, now or later.
     jobs.set_front(shell).unwrap();
-    let outs = jobs.leftover(run, b"??ls\n");
-    assert_eq!(got(&outs, shell, Target::Stdin), b"ls\n");
+    assert!(jobs.leftover(run, &all).is_empty());
     assert!(jobs.ended(run).is_empty());
     assert!(jobs.typeahead().is_empty());
+    // Nothing in front: nothing waits for the next.
+    let run = jobs.open().unwrap();
+    jobs.set_front(run).unwrap();
+    let all = typed_and_recorded(&mut jobs, "y\r");
+    jobs.set_front(0).unwrap();
+    assert!(jobs.leftover(run, &all).is_empty());
+    jobs.ended(run);
+    assert!(jobs.typeahead().is_empty());
+    let outs = jobs.set_front(shell).unwrap();
+    assert_eq!(inputs(&outs), 0);
+    // A sub-session of the job holds the front, with nothing in front: the job holds the keys,
+    // and what it left goes in front of what waits.
+    let run = jobs.open().unwrap();
+    jobs.set_front(run).unwrap();
+    let all = typed_and_recorded(&mut jobs, "a\r");
+    let sub = jobs.open_subsession(run).unwrap();
+    let inner = jobs.open_in(sub).unwrap();
+    jobs.set_front_in(sub, inner).unwrap();
+    jobs.set_front_in(sub, 0).unwrap();
+    assert!(jobs.holds_the_keys(run));
+    type_text(&mut jobs, "b\r");
+    assert_eq!(jobs.typeahead(), b"b\n");
+    assert!(jobs.leftover(run, &all).is_empty());
+    assert_eq!(jobs.typeahead(), b"a\nb\n");
+}
+
+/// Ruling 76-T5a-flush, as Unix's tty without `NOFLSH`: Ctrl+C, Ctrl+\ and Ctrl+Z drop what
+/// was typed ahead at the moment they fire: the type-ahead, and the front job's records, so
+/// what it left unread does not come back when it ends; what is typed after them does.
+#[test]
+fn interrupt_drops_what_was_typed_ahead() {
+    for key in [b"\x03", b"\x1c", b"\x1a"] {
+        let mut jobs = Jobs::new();
+        let shell = jobs.open().unwrap();
+        // With nothing in front: the type-ahead goes.
+        type_text(&mut jobs, "make install\r");
+        assert_eq!(jobs.typeahead(), b"make install\n");
+        assert!(jobs.key(key).iter().any(|o| matches!(o, Out::Event { .. })));
+        assert!(jobs.typeahead().is_empty());
+        // A job in front: its records go, and its leftover with them.
+        let run = jobs.open().unwrap();
+        jobs.set_front(run).unwrap();
+        let mut all = typed_and_recorded(&mut jobs, "rm -rf build\r");
+        assert!(jobs.key(key).iter().any(|o| matches!(o, Out::Event { .. })));
+        assert!(jobs.leftover(run, &all).is_empty());
+        jobs.ended(run);
+        assert!(jobs.typeahead().is_empty());
+        // Typed after it: that comes back.
+        let run = jobs.open().unwrap();
+        jobs.set_front(run).unwrap();
+        all = typed_and_recorded(&mut jobs, "no\r");
+        jobs.key(key);
+        all.extend(typed_and_recorded(&mut jobs, "ls\r"));
+        jobs.leftover(run, &all);
+        jobs.ended(run);
+        assert_eq!(jobs.typeahead(), b"ls\n");
+        let outs = jobs.set_front(shell).unwrap();
+        assert_eq!(got(&outs, shell, Target::Stdin), b"ls\n");
+    }
 }
 
 /// D9's rule (ruling 76-D29): a line typed with echo off (a password) never comes back, nor a
@@ -673,9 +757,14 @@ fn leftover_past_the_cap_rings_once() {
     let mut all = typed_and_recorded(&mut jobs, &long);
     all.extend(typed_and_recorded(&mut jobs, "b\r"));
     assert_eq!(all.len(), TYPEAHEAD_MAX + 2);
-    jobs.set_front(0).unwrap();
-    // Waiting already: it comes after what returns.
+    // Waiting already (a sub-session of the job holds the keys with nothing in front): it
+    // comes after what returns.
+    let sub = jobs.open_subsession(run).unwrap();
+    let inner = jobs.open_in(sub).unwrap();
+    jobs.set_front_in(sub, inner).unwrap();
+    jobs.set_front_in(sub, 0).unwrap();
     type_text(&mut jobs, "c\r");
+    assert_eq!(jobs.typeahead(), b"c\n");
     let outs = jobs.leftover(run, &all);
     let bells = outs.iter().filter(|o| **o == Out::Echo(vec![0x07])).count();
     assert_eq!((outs.len(), bells), (1, 1), "{outs:?}");
@@ -714,6 +803,8 @@ struct ModelJob {
     /// What went into its current stdin, byte by byte with the marks it went with (unseen,
     /// raw), at most the stream's ring of it.
     log: Vec<(u8, bool, bool)>,
+    /// New stdins made at Ctrl+D and not yet taken (ruling 76-T5a-eof).
+    pending: usize,
 }
 
 impl ModelJob {
@@ -726,6 +817,7 @@ impl ModelJob {
             stdin_open: true,
             input_open: false,
             log: Vec::new(),
+            pending: 0,
         }
     }
 }
@@ -863,7 +955,11 @@ struct Seen {
     taken: usize,
     returned: usize,
     dropped: usize,
-    handed_to_front: usize,
+    /// Ruling 76-T5a-eof: Ctrl+Ds past [`PENDING_MAX`] waiting. Ruling 76-T5a-flush: bytes
+    /// whose records an interrupt dropped, and leftovers of jobs that ended out of front.
+    queue_full: usize,
+    flushed: usize,
+    out_of_front: usize,
 }
 
 /// Arbitrary key bytes and requests in any order never panic, and keep the rules, with
@@ -910,12 +1006,14 @@ fn random_sequences_hold_the_rules() {
         "{}",
         seen.typeahead_handed_on
     );
-    assert!(seen.new_stdins > 100, "{}", seen.new_stdins);
+    assert!(seen.new_stdins > 200, "{}", seen.new_stdins);
     assert!(seen.new_stdin_failed > 30, "{}", seen.new_stdin_failed);
-    assert!(seen.taken > 400, "{}", seen.taken);
-    assert!(seen.returned > 5000, "{}", seen.returned);
-    assert!(seen.dropped > 5000, "{}", seen.dropped);
-    assert!(seen.handed_to_front > 100, "{}", seen.handed_to_front);
+    assert!(seen.taken > 15, "{}", seen.taken);
+    assert!(seen.returned > 1000, "{}", seen.returned);
+    assert!(seen.dropped > 1000, "{}", seen.dropped);
+    assert!(seen.queue_full > 0, "{}", seen.queue_full);
+    assert!(seen.flushed > 2000, "{}", seen.flushed);
+    assert!(seen.out_of_front > 500, "{}", seen.out_of_front);
 }
 
 /// Whether `job` is `ancestor` or a job of a sub-session below it, in the model.
@@ -938,8 +1036,9 @@ fn model_below(model: &Model, mut job: u32, ancestor: u32) -> bool {
 /// `job` ends with what is left of its stdin, the last `pick` bytes (mod a little more than
 /// the model's log: the console may read bytes it never delivered, which are dropped):
 /// [`Jobs::leftover`]'s outs, checked against the model (phase 7.6 spec §5.5.2). What comes
-/// back is exactly the cooked, seen bytes of what is left, in order, capped with one bell; it
-/// goes in front of the type-ahead, or to the job in front if that is not `job` nor below it.
+/// back is exactly the cooked, seen bytes of what is left, in order, capped with one bell, in
+/// front of the type-ahead, and only if the job holds the keys: the effective front is it or
+/// below it, or a sub-session below it holds the front (ruling 76-T5a-flush).
 fn leftover(
     jobs: &mut Jobs,
     model: &Model,
@@ -961,8 +1060,6 @@ fn leftover(
         .filter(|&&(_, unseen, raw)| !unseen && !raw)
         .map(|&(b, _, _)| b)
         .collect();
-    seen.returned += back.len();
-    seen.dropped += take - back.len();
     // Records, as the console keeps them: one for each run of alike marks.
     let runs = j
         .log
@@ -971,52 +1068,47 @@ fn leftover(
         .count()
         + 1;
     let typeahead_before = jobs.typeahead().to_vec();
+    let (session, front) = model.effective();
+    let holder = front.or_else(|| (session != 0).then(|| model.subs[&session].parent));
+    let holds = holder.is_some_and(|h| model_below(model, h, job));
+    assert_eq!(jobs.holds_the_keys(job), holds, "step {step}");
     let outs = jobs.leftover(job, &bytes);
-    let (_, front) = model.effective();
+    assert_eq!(inputs(&outs), 0, "step {step}");
+    if !holds {
+        seen.out_of_front += back.len();
+        assert!(outs.is_empty(), "step {step}");
+        assert_eq!(jobs.typeahead(), typeahead_before, "step {step}");
+        return outs;
+    }
+    seen.returned += back.len();
+    seen.dropped += take - back.len();
     let bell = Out::Echo(vec![0x07]);
     let rang = outs.iter().filter(|o| **o == bell).count();
-    let got: Vec<u8> = match front {
-        Some(f) if !model_below(model, f, job) => {
-            let target = if model.jobs[&f].input_open {
-                Some(Target::OpenInput)
-            } else {
-                model.jobs[&f].stdin_open.then_some(Target::Stdin)
-            };
-            if back.len() > TYPEAHEAD_MAX {
-                back.truncate(TYPEAHEAD_MAX);
-                assert_eq!(rang, 1, "step {step}");
-            }
-            if !back.is_empty() && target.is_some() {
-                seen.handed_to_front += 1;
-            }
-            assert!(jobs.typeahead().is_empty(), "step {step}");
-            let given = target.map(|t| got(&outs, f, t)).unwrap_or_default();
-            assert_eq!(inputs(&outs) <= 1, true, "step {step}");
-            if target.is_none() {
-                back.clear();
-            }
-            given
-        }
-        _ => {
-            back.extend(&typeahead_before);
-            if back.len() > TYPEAHEAD_MAX {
-                back.truncate(TYPEAHEAD_MAX);
-                assert_eq!(rang, 1, "step {step}");
-            }
-            assert_eq!(inputs(&outs), 0, "step {step}");
-            jobs.typeahead().to_vec()
-        }
+    let got = jobs.typeahead().to_vec();
+    // What comes back, in front of what waited, cut at the cap (with one bell).
+    let joined = |back: &[u8]| {
+        let mut all = back.to_vec();
+        all.extend(&typeahead_before);
+        let cut = all.len() > TYPEAHEAD_MAX;
+        all.truncate(TYPEAHEAD_MAX);
+        (all, cut)
     };
-    if rang == 0 {
-        assert!(
-            outs.iter().all(|o| matches!(o, Out::Input { .. })),
-            "step {step}"
-        );
-    }
-    if runs <= RECORDS_MAX {
-        assert_eq!(got, back, "step {step}");
+    if back.is_empty() {
+        assert!(outs.is_empty(), "step {step}");
+        assert_eq!(got, typeahead_before, "step {step}");
+    } else if runs <= RECORDS_MAX {
+        let (all, cut) = joined(&back);
+        assert_eq!(got, all, "step {step}");
+        assert_eq!(rang, usize::from(cut), "step {step}");
     } else {
-        assert!(back.ends_with(&got), "step {step}");
+        // Past `RECORDS_MAX` the oldest records went: a suffix comes back.
+        back.reverse();
+        let fits = (0..=back.len()).any(|n| {
+            let mut tail = back[..n].to_vec();
+            tail.reverse();
+            joined(&tail).0 == got
+        });
+        assert!(fits, "step {step}");
     }
     outs
 }
@@ -1289,10 +1381,15 @@ fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
                         }
                     }
                     // `TakeInput` (phase 7.6 spec §5.5.1): any job's, in front or not.
+                    // (The program calls it only when one waits.)
                     4 => {
-                        jobs.taken(job);
-                        assert!(!jobs.pending(job), "step {step}");
-                        seen.taken += 1;
+                        if let Some(j) = model.jobs.get_mut(&job)
+                            && j.pending > 0
+                        {
+                            jobs.taken(job);
+                            j.pending -= 1;
+                            seen.taken += 1;
+                        }
                     }
                     2 => {
                         if jobs.borrow(job).is_ok() {
@@ -1308,7 +1405,9 @@ fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
             // A key: often one with a meaning of its own.
             _ => match next() % 3 {
                 0 => {
-                    let named = [b"\x03", b"\x1a", b"\x1c", b"\x04", b"\r", b"a"];
+                    let named = [
+                        b"\x03", b"\x1a", b"\x1c", b"\x04", b"\x04", b"\x04", b"\r", b"a",
+                    ];
                     jobs.key(named[next() as usize % named.len()])
                 }
                 _ => {
@@ -1350,16 +1449,32 @@ fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
                     }
                 }
                 Out::NewStdin { job } => {
-                    assert!(jobs.pending(*job), "step {step}");
                     let j = model.jobs.get_mut(job).unwrap();
+                    assert!(j.pending < PENDING_MAX, "step {step}");
+                    j.pending += 1;
                     j.log.clear();
-                    if next() % 4 == 0 {
+                    if next() % 8 == 0 {
                         jobs.new_stdin_failed(*job);
-                        assert!(!jobs.pending(*job), "step {step}");
+                        j.pending -= 1;
                         j.stdin_open = false;
                         seen.new_stdin_failed += 1;
                     } else {
                         seen.new_stdins += 1;
+                    }
+                }
+                Out::NoNewStdin { job } => {
+                    let j = model.jobs.get_mut(job).unwrap();
+                    assert_eq!(j.pending, PENDING_MAX, "step {step}");
+                    j.log.clear();
+                    j.stdin_open = false;
+                    seen.queue_full += 1;
+                }
+                // Ctrl+C, Ctrl+\, Ctrl+Z (a key's, not a take-back's): the front's records
+                // go (ruling 76-T5a-flush).
+                Out::Event { .. } if op >= 15 => {
+                    if let Some(j) = front_before.and_then(|f| model.jobs.get_mut(&f)) {
+                        seen.flushed += j.log.len();
+                        j.log.clear();
                     }
                 }
                 _ => {}
@@ -1382,7 +1497,7 @@ fn random_sequence(mut seed: u64, calm: u64, seen: &mut Seen) {
                         seen.inner_inputs += 1;
                     }
                 }
-                Out::CloseStdin { job } | Out::NewStdin { job } => {
+                Out::CloseStdin { job } | Out::NewStdin { job } | Out::NoNewStdin { job } => {
                     assert_eq!(Some(*job), front, "step {step}");
                 }
                 Out::Event { session, .. } => {
@@ -2222,11 +2337,14 @@ fn typeahead_in_a_subsession_gap_reaches_its_next_front() {
     // The command ends; the inner shell has not put its own job in front yet.
     assert_eq!(jobs.ended(command), [Out::Restore { job: command }]);
     assert_eq!(jobs.effective_front(), None);
-    let mut outs = type_text(&mut jobs, "ls\rec");
-    assert_eq!(jobs.typeahead(), b"ls\n");
-    // Ctrl+C in the gap is the inner shell's (and drops the line being typed, as ever).
+    let mut outs = type_text(&mut jobs, "pwd\rec");
+    assert_eq!(jobs.typeahead(), b"pwd\n");
+    // Ctrl+C in the gap is the inner shell's, and drops the line being typed, as ever, and
+    // the type-ahead (ruling 76-T5a-flush).
     assert_eq!(jobs.key(b"\x03"), [interrupt(sub)]);
-    outs.extend(type_text(&mut jobs, "ho"));
+    assert!(jobs.typeahead().is_empty());
+    outs.extend(type_text(&mut jobs, "ls\rho"));
+    assert_eq!(jobs.typeahead(), b"ls\n");
     assert_eq!(inputs(&outs), 0, "nothing for the parent job");
     // The inner shell's own job comes in front: the type-ahead first, then, as its editor
     // turns raw, the line being typed.

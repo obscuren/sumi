@@ -677,10 +677,18 @@ Fude's launcher asks for it before each launch that gives a program the console'
 place of handing on the stream it took at the run's start. The program that saw end of input
 has the closed one; the next one gets the new one. One round trip per launch that reads the
 terminal. A program started in the background gets no console stdin today and still gets none.
-**One pending stream per job.** [ruling C, 76-C8, I8] `consoled` holds at most one new stream
-per job not yet taken; a second Ctrl+D before a `TakeInput` replaces it. If the new stream
-cannot be made (`NoMemory`), Ctrl+D behaves as today (the stdin closed, no new stream) and
-`consoled` logs it once.
+**Pending streams queue.** [ruling C, 76-C8, I8; replaced by ruling 76-T5a-eof, at build:
+a second Ctrl+D that replaced the waiting stream lost what was typed into it] Each Ctrl+D
+ends the stream input is going into: a Ctrl+D while a stream is pending closes that pending
+stream with what it holds and makes the next one, so pending streams queue in order, at
+most 4 a job (`PENDING_MAX`), and `TakeInput` hands them out oldest first (then, with none
+waiting, the current one). Past 4, or if the new stream cannot be made (`NoMemory`), Ctrl+D
+behaves as today (the stdin closed, no new stream) and `consoled` logs it once. Fude's first
+launch of a run uses the run's own stream: it asks `TakeInput` only before the second and
+later launches, and a builtin `read` takes input as a launch does (its first read after a
+launch, or after a read that found the end), so `abc ^D` typed before the first launch is
+its input and its end. The consoles' caps hold one pending stream a job; the others come
+from the cap's room, or are refused as above.
 
 #### 5.5.2 Type-ahead survives a command's end
 
@@ -696,6 +704,13 @@ are marked in the same record and dropped too, so a program's leftover escape se
 reach the prompt. Fude's editor then reads the queue first: complete lines run one by one as
 typed, a partial line appears in the editor, as bash does. Host tests in `consoled`'s `Jobs`
 tests; a boot step types `sleep 2` then `echo typed` before `sleep` ends and sees `typed`.
+**Interrupts flush; only the job in front gives back.** [ruling 76-T5a-flush, at build, as
+Unix's default without `NOFLSH`] Ctrl+C, Ctrl+\ and Ctrl+Z drop the front job's delivery
+records and the console's type-ahead at the moment they fire, so nothing typed before them is
+taken back (a line typed ahead of an interrupted command never runs). A job that ends while
+not in front gives back nothing: its leftover is dropped, never handed to whoever is in front
+(a job holds the keys when the effective front is it or a job below it, or a sub-session
+below it holds the front with nothing in front).
 
 #### 5.5.3 `&` gives pids for every list
 
