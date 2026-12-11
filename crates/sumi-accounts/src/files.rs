@@ -116,6 +116,12 @@ fn records(text: &str, max: usize) -> Result<Vec<(u32, &str)>, Line> {
     Ok(out)
 }
 
+/// The line number of each record of `text` (lines that are not blank or a comment), in order:
+/// the i-th entry is the line of the i-th thing a parser returned.
+pub(crate) fn record_lines(text: &str) -> Vec<u32> {
+    records(text, usize::MAX).map_or_else(|_| Vec::new(), |r| r.iter().map(|(n, _)| *n).collect())
+}
+
 /// The `n` fields of `line`, split at `:`; the last takes the rest.
 fn fields<const N: usize>(line: &str) -> Option<[&str; N]> {
     let mut split = line.splitn(N, ':');

@@ -11,7 +11,8 @@
 //!   as a wrong password: a fixed dummy hash ([`dummy_hash`]) is verified and the answer is
 //!   no.
 //! - [`Accounts`]: the users, groups and hashes `accountd` keeps in memory (changes last until
-//!   reboot, spec §16.3), with the queries and the admin changes.
+//!   reboot, spec §16.3), with the queries and the admin changes, and its [`Record`]: the three
+//!   files' texts, the form Kura will store (phase 7.6 spec §5.2, ruling 76-D13).
 //! - [`limit`]: the rate limit of verifications, per user name.
 #![no_std]
 
@@ -25,6 +26,7 @@ pub mod limit;
 #[cfg(test)]
 mod tests;
 
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -68,6 +70,18 @@ pub const PASSWORD_MAX: usize = 256;
 /// refuses a person below it, and `ramfsd` makes a home for `root` and for every account from
 /// it up.
 pub const FIRST_PERSON: u32 = 1000;
+/// `nobody`'s uid: a system account, though above [`FIRST_PERSON`].
+pub const NOBODY: u32 = 65534;
+/// The uid or gid of a user to add that asks `accountd` to pick one ([`Accounts::add_user`]):
+/// no account is ever added with it (it is root's, a system account's).
+pub const PICK: u32 = 0;
+
+/// Whether the account of `uid` is a system account (below [`FIRST_PERSON`], or [`NOBODY`]):
+/// never removed, never given other groups, never given to a new user (phase 7.6, ruling 76-C8
+/// I4 and K1). A property of the target account, never a test of who asks.
+pub const fn system_account(uid: u32) -> bool {
+    uid < FIRST_PERSON || uid == NOBODY
+}
 /// The key `accountd`'s rate limit shares among every name with no account ([`limit_key`]).
 pub const UNKNOWN_KEY: &str = "?";
 
@@ -367,13 +381,52 @@ pub struct Accounts {
     groups: Vec<Group>,
     /// `(name, PHC string)`; empty for an account that cannot log in.
     hashes: Vec<(String, String)>,
+    /// The uids given or removed in this boot, and the gids of the groups made or removed
+    /// with them: never given again ([`Accounts::add_user`]). Never in the [`Record`]: after a
+    /// reboot the pick starts again from the files, which is right while removed users' files
+    /// do not survive a reboot (until Kura, spec §5.2).
+    retired: BTreeSet<u32>,
 }
 
-/// A file that would not load: which, and its first bad line.
+/// The accounts as the three files' texts (`etc/passwd`, `etc/group`, the hash file), in
+/// exactly the formats xtask writes ([`files::write_passwd`], [`files::write_group`],
+/// [`files::write_hashes`]): the form a later phase hands to Kura unchanged (phase 7.6 spec
+/// §5.2, ruling 76-D13). [`Accounts::load`] of it gives the same accounts back. Its `Debug`
+/// leaves the hashes out.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Record {
+    pub passwd: String,
+    pub group: String,
+    pub hashes: String,
+}
+
+impl core::fmt::Debug for Record {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Record")
+            .field("passwd", &self.passwd)
+            .field("group", &self.group)
+            .field("hashes", &self.hashes.len())
+            .finish()
+    }
+}
+
+/// Why a file would not load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadReason {
+    /// A line that breaks the file's rules (or a hash for no user).
+    BadLine,
+    /// The user `uid` is in more than [`MAX_GROUPS`] groups, its primary group included (the
+    /// refusal `set_groups` answers [`Refused::Full`]; spec §5.2, ruling 76-D14). The error's
+    /// line is the `etc/group` line that adds the 17th.
+    TooManyGroups { uid: u32 },
+}
+
+/// A file that would not load: which, its first bad line, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadError {
     pub file: &'static str,
     pub line: files::Line,
+    pub reason: LoadReason,
 }
 
 impl core::fmt::Debug for Accounts {
@@ -388,19 +441,24 @@ impl core::fmt::Debug for Accounts {
 
 impl Accounts {
     /// The accounts of the three files' text. A hash for a name with no user is refused (on
-    /// its line); a user without a hash cannot log in.
+    /// its line), and so is a user in more than [`MAX_GROUPS`] groups (on the `etc/group` line
+    /// that adds the 17th); a user without a hash cannot log in. Nothing is retired yet.
     pub fn load(passwd: &str, group: &str, hashes_text: &str) -> Result<Accounts, LoadError> {
         let users = files::parse_passwd(passwd).map_err(|line| LoadError {
             file: "passwd",
             line,
+            reason: LoadReason::BadLine,
         })?;
         let groups = files::parse_group(group).map_err(|line| LoadError {
             file: "group",
             line,
+            reason: LoadReason::BadLine,
         })?;
+        too_many_groups(&users, &groups, group)?;
         let hashes = files::parse_hashes(hashes_text).map_err(|line| LoadError {
             file: "hashes",
             line,
+            reason: LoadReason::BadLine,
         })?;
         if let Some((name, _)) = hashes
             .iter()
@@ -417,13 +475,30 @@ impl Accounts {
                     line,
                     why: "a hash for no user",
                 },
+                reason: LoadReason::BadLine,
             });
         }
         Ok(Accounts {
             users,
             groups,
             hashes,
+            retired: BTreeSet::new(),
         })
+    }
+
+    /// The numbers never given again in this boot (see [`Accounts::add_user`]).
+    pub fn retired(&self) -> &BTreeSet<u32> {
+        &self.retired
+    }
+
+    /// The accounts as the three files' texts (see [`Record`]); the retired numbers are not in
+    /// it.
+    pub fn record(&self) -> Record {
+        Record {
+            passwd: files::write_passwd(&self.users),
+            group: files::write_group(&self.groups),
+            hashes: files::write_hashes(&self.hashes),
+        }
     }
 
     pub fn users(&self) -> &[User] {
@@ -451,20 +526,33 @@ impl Accounts {
     }
 
     /// The groups of the user `uid`: its primary group first, then every group that lists it,
-    /// in file order, at most [`MAX_GROUPS`] (what an identity holds). `None` if no user has
-    /// that uid.
+    /// in file order. Never more than [`MAX_GROUPS`] (what an identity holds): `load`,
+    /// `add_user` and `set_groups` refuse every way past it, so nothing is cut here (spec
+    /// §5.2). `None` if no user has that uid.
     pub fn groups_of(&self, uid: u32) -> Option<Vec<u32>> {
         let user = self.user_by_uid(uid)?;
         let mut gids = alloc::vec![user.gid];
         for g in &self.groups {
-            if gids.len() == MAX_GROUPS {
-                break;
-            }
             if g.gid != user.gid && g.members.contains(&user.name) {
                 gids.push(g.gid);
             }
         }
+        debug_assert!(
+            gids.len() <= MAX_GROUPS,
+            "uid {uid} in {} groups",
+            gids.len()
+        );
         Some(gids)
+    }
+
+    /// Whether `n` may be a new user's uid or gid (phase 7.6, ruling 76-C8 K1): a person's
+    /// number ([`FIRST_PERSON`] up to, not including, [`NOBODY`]), no user's uid, no group's
+    /// gid, and not retired in this boot.
+    fn free(&self, n: u32) -> bool {
+        (FIRST_PERSON..NOBODY).contains(&n)
+            && self.user_by_uid(n).is_none()
+            && self.group_by_gid(n).is_none()
+            && !self.retired.contains(&n)
     }
 
     /// The PHC string of `name`'s password: `None` if there is no such user or it cannot log
@@ -492,56 +580,105 @@ impl Accounts {
         Ok(())
     }
 
-    /// Adds `user` (with no password: it cannot log in until one is set), and a group of its
-    /// own name and gid if no group has that gid.
-    pub fn add_user(&mut self, user: User) -> Result<(), Refused> {
+    /// Adds `user` (with no password: it cannot log in until one is set) and a new group of
+    /// its own name, and answers the user as stored (phase 7.6, ruling 76-C8 K1):
+    ///
+    /// - uid [`PICK`] (0) picks the smallest free n: from [`FIRST_PERSON`],
+    ///   below [`NOBODY`], no user's uid, no group's gid, not retired in this boot;
+    /// - gid [`PICK`] makes the new group's gid the uid;
+    /// - an explicit uid or gid that is not free in the same sense is [`Refused::Invalid`]
+    ///   (a system number, a taken one such as `admin`'s 10, or one retired in this boot);
+    /// - a name a user or a group has is [`Refused::Exists`].
+    ///
+    /// The uid and the gid are retired: never given again in this boot. A refused add changes
+    /// nothing and retires nothing.
+    pub fn add_user(&mut self, mut user: User) -> Result<User, Refused> {
         let passwd = files::write_passwd(core::slice::from_ref(&user));
         if files::parse_passwd(&passwd).is_err() {
             return Err(Refused::Invalid);
         }
-        if self.user_by_name(&user.name).is_some() || self.user_by_uid(user.uid).is_some() {
+        if self.user_by_name(&user.name).is_some() || self.group_by_name(&user.name).is_some() {
             return Err(Refused::Exists);
         }
-        if self.users.len() >= files::USERS_MAX {
+        if self.users.len() >= files::USERS_MAX || self.groups.len() >= files::GROUPS_MAX {
             return Err(Refused::Full);
         }
-        let own_group = self.group_by_gid(user.gid).is_none();
-        if own_group {
-            if self.group_by_name(&user.name).is_some() {
-                return Err(Refused::Exists);
-            }
-            if self.groups.len() >= files::GROUPS_MAX {
-                return Err(Refused::Full);
-            }
-            self.groups.push(Group {
-                name: user.name.clone(),
-                gid: user.gid,
-                members: Vec::new(),
-            });
+        if user.gid != PICK && !self.free(user.gid) {
+            return Err(Refused::Invalid);
         }
-        self.users.push(user);
-        Ok(())
+        if user.uid == PICK {
+            user.uid = (FIRST_PERSON..NOBODY)
+                .find(|&n| self.free(n))
+                .ok_or(Refused::Full)?;
+        } else if !self.free(user.uid) {
+            return Err(Refused::Invalid);
+        }
+        if user.gid == PICK {
+            user.gid = user.uid;
+        }
+        // Names left listed in groups (only a hand-made `etc/group` lists a name no user has)
+        // would come with the name: never past what an identity holds.
+        let listed = self
+            .groups
+            .iter()
+            .filter(|g| g.members.contains(&user.name))
+            .count();
+        if listed + 1 > MAX_GROUPS {
+            return Err(Refused::Full);
+        }
+        self.groups.push(Group {
+            name: user.name.clone(),
+            gid: user.gid,
+            members: Vec::new(),
+        });
+        self.retired.insert(user.uid);
+        self.retired.insert(user.gid);
+        self.users.push(user.clone());
+        Ok(user)
     }
 
-    /// Removes the user `name`, its hash, and its name from every group's members.
+    /// Removes the user `name`, its hash, its name from every group's members, and its own
+    /// group (its name and its primary gid) if no other user has that as primary group and it
+    /// lists no members (ruling 76-D9). A system account ([`system_account`]) is
+    /// [`Refused::Invalid`] and nothing changes (ruling 76-C8 I4). The uid, and the gid of a
+    /// group removed with it, are retired.
     pub fn remove_user(&mut self, name: &str) -> Result<(), Refused> {
         let at = self
             .users
             .iter()
             .position(|u| u.name == name)
             .ok_or(Refused::NotFound)?;
-        self.users.remove(at);
+        if system_account(self.users[at].uid) {
+            return Err(Refused::Invalid);
+        }
+        let user = self.users.remove(at);
         self.hashes.retain(|(n, _)| n != name);
         for g in &mut self.groups {
             g.members.retain(|m| m != name);
+        }
+        self.retired.insert(user.uid);
+        let shared = self.users.iter().any(|u| u.gid == user.gid);
+        if !shared {
+            let own = self
+                .groups
+                .iter()
+                .position(|g| g.gid == user.gid && g.name == user.name && g.members.is_empty());
+            if let Some(own) = own {
+                self.groups.remove(own);
+                self.retired.insert(user.gid);
+            }
         }
         Ok(())
     }
 
     /// Makes `name` a member of exactly the groups named `groups` (besides its primary group,
-    /// which needs no listing): listed in those, removed from every other.
+    /// which needs no listing): listed in those, removed from every other. A system account
+    /// ([`system_account`]) is [`Refused::Invalid`] and nothing changes (ruling 76-C8 I4).
     pub fn set_groups(&mut self, name: &str, groups: &[&str]) -> Result<(), Refused> {
         let user = self.user_by_name(name).ok_or(Refused::NotFound)?;
+        if system_account(user.uid) {
+            return Err(Refused::Invalid);
+        }
         let primary = user.gid;
         let mut extra = 0;
         for (i, g) in groups.iter().enumerate() {
@@ -574,4 +711,41 @@ impl Accounts {
         }
         Ok(())
     }
+}
+
+// The line's words say 16.
+const _: () = assert!(MAX_GROUPS == 16);
+
+/// Refuses a user in more than [`MAX_GROUPS`] groups, its primary group included (counted as
+/// [`Accounts::groups_of`] counts): the error names the uid and the line of `group_text` that
+/// adds the 17th group.
+fn too_many_groups(users: &[User], groups: &[Group], group_text: &str) -> Result<(), LoadError> {
+    let mut counts: alloc::collections::BTreeMap<&str, (u32, u32, usize)> = users
+        .iter()
+        .map(|u| (u.name.as_str(), (u.uid, u.gid, 1)))
+        .collect();
+    // The parser kept every record, in order: the i-th group is the i-th record.
+    let lines = files::record_lines(group_text);
+    for (i, g) in groups.iter().enumerate() {
+        for member in &g.members {
+            let Some((uid, gid, count)) = counts.get_mut(member.as_str()) else {
+                continue;
+            };
+            if *gid == g.gid {
+                continue;
+            }
+            *count += 1;
+            if *count > MAX_GROUPS {
+                return Err(LoadError {
+                    file: "group",
+                    line: files::Line {
+                        line: lines.get(i).copied().unwrap_or(u32::MAX),
+                        why: "a user in more than 16 groups",
+                    },
+                    reason: LoadReason::TooManyGroups { uid: *uid },
+                });
+            }
+        }
+    }
+    Ok(())
 }

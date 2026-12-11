@@ -8,8 +8,9 @@
 //! - **verify** (`/admin/accounts/verify`, `logind` and `privd`): [`Verify`] → [`VerifyReply`]
 //!   (the user and its groups) or `AccessDenied`, after the rate limit's delay.
 //! - **admin** (`/admin/accounts/admin`, `privd`, which hands out one-use connections):
-//!   [`AddUser`], [`RemoveUser`], [`SetGroups`], [`SetPassword`], each answered by a bare
-//!   status; `accountd` answers `OK` at most once per admin connection.
+//!   [`AddUser`] → [`UserReply`] (the user as stored, with the uid and gid `accountd` picked;
+//!   phase 7.6, ruling 76-C8 K1), [`RemoveUser`], [`SetGroups`], [`SetPassword`], each
+//!   answered by a bare status; `accountd` accepts at most one change per admin connection.
 //!
 //! No message carries a hash (invariant A1). Passwords are any bytes, at most
 //! [`PASSWORD_MAX`]. Refusals are `NOT_FOUND`, `AccessDenied` and `BUSY` (too many checks
@@ -36,7 +37,7 @@ pub const ME: u32 = 0xB04;
 pub const VERIFY: u32 = 0xB10;
 /// [`ChangeOwn`] (a bare status).
 pub const CHANGE_OWN: u32 = 0xB11;
-/// [`AddUser`] (a bare status).
+/// [`AddUser`], answered by [`UserReply`].
 pub const ADD_USER: u32 = 0xB20;
 /// [`RemoveUser`] (a bare status).
 pub const REMOVE_USER: u32 = 0xB21;
@@ -139,8 +140,8 @@ empty_message!(
     Me = ME
 );
 
-/// The reply to [`LookupName`], [`LookupUid`] or [`Me`]: the user. Its ordinal is its
-/// request's.
+/// The reply to [`LookupName`], [`LookupUid`], [`Me`] or [`AddUser`]: the user (for
+/// [`AddUser`], as stored). Its ordinal is its request's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserReply<'a> {
     pub user: User<'a>,
@@ -148,13 +149,13 @@ pub struct UserReply<'a> {
 
 /// Whether `ordinal` is answered by a [`UserReply`].
 const fn user_reply(ordinal: u32) -> bool {
-    matches!(ordinal, LOOKUP_NAME | LOOKUP_UID | ME)
+    matches!(ordinal, LOOKUP_NAME | LOOKUP_UID | ME | ADD_USER)
 }
 
 impl<'a> UserReply<'a> {
     /// Writes the whole message, the reply to a request of `ordinal` ([`LOOKUP_NAME`],
-    /// [`LOOKUP_UID`] or [`ME`]; anything else is [`BAD_MESSAGE`]), header `txid` 0, to the
-    /// start of `buf`; returns its length.
+    /// [`LOOKUP_UID`], [`ME`] or [`ADD_USER`]; anything else is [`BAD_MESSAGE`]), header
+    /// `txid` 0, to the start of `buf`; returns its length.
     pub fn encode(&self, ordinal: u32, buf: &mut [u8]) -> Result<usize, Status> {
         if !user_reply(ordinal) {
             return Err(BAD_MESSAGE);
@@ -434,8 +435,11 @@ impl core::fmt::Debug for ChangeOwn<'_> {
     }
 }
 
-/// Adds a user (with no password: it cannot log in until one is set), and a group of its own
-/// name and gid if no group has that gid (on the admin connection).
+/// Adds a user (with no password: it cannot log in until one is set) and a new group of its
+/// own name (on the admin connection). uid 0 asks `accountd` to pick the uid, gid 0 makes the
+/// gid the uid; an explicit uid or gid must be a free person's number (from 1000, below 65534,
+/// unused and not retired in this boot), else `Invalid` (phase 7.6, ruling 76-C8 K1).
+/// Answered by the [`UserReply`] of the user as stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddUser<'a> {
     pub user: User<'a>,

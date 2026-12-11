@@ -3225,6 +3225,37 @@ fn accounts_debug_hides_passwords() {
     }
 }
 
+/// Phase 7.6 (ruling 76-C8, K1): `ADD_USER` is answered by the `UserReply` of the user as
+/// `accountd` stored it (the uid and gid it picked), so the tool can print the uid. No other
+/// admin request is answered by a user.
+#[test]
+fn add_user_answers_a_user_reply() {
+    use crate::accounts::*;
+    let user = User {
+        name: "bob",
+        uid: 1003,
+        gid: 1003,
+        full_name: "Bob",
+        home: "/home/bob",
+        shell: "/bin/fude",
+    };
+    check(
+        320,
+        |b| UserReply { user }.encode(ADD_USER, b),
+        |b| UserReply::decode(b).map(|r| r.user == user),
+    );
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = UserReply { user }.encode(ADD_USER, &mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]).unwrap().ordinal, ADD_USER);
+    for ordinal in [REMOVE_USER, SET_GROUPS, SET_PASSWORD, VERIFY, CHANGE_OWN] {
+        assert_eq!(
+            UserReply { user }.encode(ordinal, &mut buf),
+            Err(BAD_MESSAGE),
+            "{ordinal:#x}"
+        );
+    }
+}
+
 /// The accounts protocol (plan 7d Task 2): every message round-trips, refuses every
 /// truncation and a trailing byte, and survives 10 000 random inputs; the ordinals are the
 /// plan's.

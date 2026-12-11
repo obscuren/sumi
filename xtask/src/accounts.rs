@@ -18,7 +18,8 @@
 //! Root is always there, `root:0:0:root:/home/root:/bin/fude`, with an empty hash: it
 //! cannot log in (spec §16.3). Groups: `root` (0), `admin` (10) with the users that list it,
 //! a group of each user's own name and gid, and any other group a user lists, numbered from
-//! [`EXTRA_GID_BASE`]. Salts are 16 bytes from the Mac's random source (`OsRng`).
+//! [`EXTRA_GID_BASE`]. A user in more than 16 groups, its own included, is refused
+//! ([`check_groups`]). Salts are 16 bytes from the Mac's random source (`OsRng`).
 //!
 //! Nothing here prints, logs or puts in an error a password or a hash: errors name the file,
 //! the line and the rule.
@@ -27,6 +28,7 @@ use std::fs;
 use std::path::Path;
 
 use password_hash::rand_core::{OsRng, RngCore};
+use sumi_abi::MAX_GROUPS;
 use sumi_accounts::files::{self, Group, User};
 use sumi_accounts::{Accounts, SALT_LEN, Zeroizing};
 
@@ -209,7 +211,6 @@ pub fn files(
             members: Vec::new(),
         },
     ];
-    let mut hashes = vec![("root".to_string(), String::new())];
     for a in accounts {
         users.push(User {
             name: a.name.clone(),
@@ -226,9 +227,6 @@ pub fn files(
                 members: Vec::new(),
             });
         }
-        let phc = sumi_accounts::hash(a.password.as_bytes(), &salt())
-            .map_err(|e| format!("{}: cannot hash a password: {e:?}", a.name))?;
-        hashes.push((a.name.clone(), phc));
     }
     // The groups each user lists: its own needs no listing; any other is made if new.
     for a in accounts {
@@ -254,6 +252,13 @@ pub fn files(
             groups[at].members.push(a.name.clone());
         }
     }
+    check_groups(&users, &groups)?;
+    let mut hashes = vec![("root".to_string(), String::new())];
+    for a in accounts {
+        let phc = sumi_accounts::hash(a.password.as_bytes(), &salt())
+            .map_err(|e| format!("{}: cannot hash a password: {e:?}", a.name))?;
+        hashes.push((a.name.clone(), phc));
+    }
     let out = Files {
         passwd: files::write_passwd(&users),
         group: files::write_group(&groups),
@@ -266,6 +271,26 @@ pub fn files(
         ));
     }
     Ok(out)
+}
+
+/// Refuses an image with a user in more than [`MAX_GROUPS`] groups, its primary group included
+/// (counted as `Accounts::groups_of` counts; phase 7.6 spec §5.2, ruling 76-D14): `std` and
+/// `logind` hold 16, so that user could never start a session, and `accountd` would not load
+/// the files. The error names the user and the count.
+pub fn check_groups(users: &[User], groups: &[Group]) -> Result<(), String> {
+    for u in users {
+        let n = 1 + groups
+            .iter()
+            .filter(|g| g.gid != u.gid && g.members.contains(&u.name))
+            .count();
+        if n > MAX_GROUPS {
+            return Err(format!(
+                "user {} is in {n} groups; at most {MAX_GROUPS}, the primary group included",
+                u.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// 16 bytes from the Mac's random source.
@@ -471,6 +496,46 @@ mod tests {
                 "/boot/bin/fudex",
                 "/boot/bin/sh"
             ]
+        );
+    }
+
+    /// Spec §5.2 (ruling 76-D14): an image with a user in more than 16 groups (the primary
+    /// group included) is not built: `std` and `logind` hold 16, so that user could never
+    /// start a session. The error names the user and the count; 16 build.
+    #[test]
+    fn seventeen_groups_refuse_the_build() {
+        let extra = |n: usize| {
+            (0..n)
+                .map(|i| format!("g{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Its own group and 15 others: 16.
+        let accounts = parse(
+            "t",
+            &format!("jeff:1000:1000::/bin/fude:{}:pw\n", extra(15)),
+        )
+        .unwrap();
+        let f = files(&accounts, || [0; SALT_LEN]).unwrap();
+        let loaded = Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap();
+        assert_eq!(loaded.groups_of(1000).unwrap().len(), 16);
+        // The record of what xtask wrote is what it wrote (spec §5.2, ruling 76-D13).
+        let record = loaded.record();
+        assert_eq!(
+            (record.passwd, record.group, record.hashes),
+            (f.passwd, f.group, f.hashes)
+        );
+        // Listing its own group does not count twice.
+        let text = format!("jeff:1000:1000::/bin/fude:jeff,{}:pw\n", extra(15));
+        assert!(files(&parse("t", &text).unwrap(), || [0; SALT_LEN]).is_ok());
+        // One more: 17.
+        let text = format!("jeff:1000:1000::/bin/fude:admin,{}:pw\n", extra(15));
+        let err = files(&parse("t", &text).unwrap(), || [0; SALT_LEN])
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "user jeff is in 17 groups; at most 16, the primary group included"
         );
     }
 
