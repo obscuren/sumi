@@ -55,6 +55,9 @@
 //!   the object is whole pages, which hold the file's bytes and **zeros from its end to the
 //!   page's end**; the quota it came with is charged the file's pages while the handle lives
 //!   and nothing once it is closed. A quota one page too small: `NO_SPACE`, nothing charged.
+//!   `GetSnapshot` with no handle, or with two quotas, is `BAD_MESSAGE` and charges neither;
+//!   on a connection that may not read (the file `0o300`, opened to write) it is
+//!   `ACCESS_DENIED` though the bit is there (Task 5's review, m4).
 //!   A file of 5 bytes with the bit: a one-page snapshot holding them, then zeros; `Command`
 //!   fails with `InvalidInput` (too short to be a program) and the job's settled frames are
 //!   what they were. An empty file with the bit: size 0 and no handle; `Command` fails the
@@ -105,12 +108,14 @@ use std::os::sumi::process::CommandExt;
 use std::os::sumi::startup;
 use std::process::{Command, ExitCode, Stdio};
 
-use sumi_abi::{Error, MAP_EXEC, MAP_WRITE, VMO_FROZEN_RIGHTS, rights};
-use sumi_proto::file::StatReply;
-use sumi_proto::{NO_SPACE, Status, UNSUPPORTED, from_error, kind};
+use sumi_abi::{Error, MAP_EXEC, MAP_WRITE, MSG_MAX_HANDLES, VMO_FROZEN_RIGHTS, rights};
+use sumi_proto::dir;
+use sumi_proto::file::{GetSnapshot, StatReply};
+use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, UNSUPPORTED, from_error, kind};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Handle, deadline_after, file, handle_close, handle_duplicate, job_create, job_usage, ns,
+    Handle, call, deadline_after, file, handle_close, handle_duplicate, job_create, job_usage, ns,
     quota_create, quota_used, vm, vmo_read, vmo_write,
 };
 
@@ -906,6 +911,7 @@ fn snapshot_rules(
             ));
         }
     }
+    snapshot_refusals(copy, pages)?;
     // Review Focus 3: a file with the bit that is no program. Five bytes: one page of them,
     // then zeros; refused at the start, and nothing it took is kept.
     mode(five, 0o755)?;
@@ -946,6 +952,115 @@ fn snapshot_rules(
         (Err(s), _) => return Err(format!("GetSnapshot of an empty file: {}", StatusName(s))),
     }
     start_fails(empty, ErrorKind::InvalidInput)
+}
+
+/// Two refusals of `GetSnapshot` that `file::get_snapshot` never asks for (Task 5's review,
+/// m4), on `copy` (a program with its execute bit, `pages` long): the request with no handle
+/// and with two quotas is `BAD_MESSAGE`, neither quota charged; and on a connection that may
+/// not read (the file `0o300`, opened to write: execute and write, no read) it is
+/// `ACCESS_DENIED` though the asker has the bit, nothing charged. The mode is `0o755` again
+/// after.
+fn snapshot_refusals(copy: &str, pages: u64) -> Result<(), String> {
+    let (conn, _) = open_raw(copy)?;
+    let counts = (|| {
+        match raw_snapshot(conn, &[])? {
+            (BAD_MESSAGE, 0) => {}
+            (s, n) => {
+                return Err(format!(
+                    "GetSnapshot with no quota: {} and {n} handles",
+                    StatusName(s)
+                ));
+            }
+        }
+        let (a, watch_a) = watched_quota(pages)?;
+        let (b, watch_b) = match watched_quota(pages) {
+            Ok(q) => q,
+            Err(e) => {
+                close(&[a, watch_a]);
+                return Err(e);
+            }
+        };
+        // Both quotas go with the request (closed by the server, or here if it never left).
+        let sent = raw_snapshot(conn, &[a, b]);
+        let used = (quota_used(watch_a), quota_used(watch_b));
+        close(&[watch_a, watch_b]);
+        match (sent?, used) {
+            ((BAD_MESSAGE, 0), (Ok(0), Ok(0))) => Ok(()),
+            ((s, n), used) => Err(format!(
+                "GetSnapshot with two quotas: {} and {n} handles, {used:?} pages charged",
+                StatusName(s)
+            )),
+        }
+    })();
+    close(&[conn]);
+    counts?;
+    let set = |mode: u32| {
+        ok(
+            fs::set_permissions(copy, fs::Permissions::from_mode(mode)),
+            &format!("chmod {mode:o} {copy}"),
+        )
+    };
+    set(0o300)?;
+    let refused = (|| {
+        let view = ns::root().ok_or("no namespace")?;
+        let opened = ns::open(view, copy, dir::WRITE, deadline_after(ANSWER_NS));
+        close(&[view]);
+        let (conn, _) = opened.map_err(named(copy))?;
+        let (quota, watch) = match watched_quota(pages) {
+            Ok(q) => q,
+            Err(e) => {
+                close(&[conn]);
+                return Err(e);
+            }
+        };
+        let got = file::get_snapshot(conn, quota, deadline_after(ANSWER_NS));
+        close(&[conn]);
+        let used = quota_used(watch);
+        close(&[watch]);
+        match (got, used) {
+            (Err(s), Ok(0)) if s == from_error(Error::AccessDenied) => Ok(()),
+            (Ok((object, _)), _) => {
+                close(object.as_slice());
+                Err("GetSnapshot on a connection that may not read gave a snapshot".into())
+            }
+            (Err(s), used) => Err(format!(
+                "GetSnapshot on a connection that may not read: {} ({used:?} pages charged)",
+                StatusName(s)
+            )),
+        }
+    })();
+    set(0o755)?;
+    refused
+}
+
+/// `GetSnapshot` on `conn` with `handles` as they are, which go with the request: the reply's
+/// status and how many handles it carried (closed).
+fn raw_snapshot(conn: Handle, handles: &[Handle]) -> Result<(Status, u32), String> {
+    let mut request = [0u8; HEADER_LEN + 16];
+    let n = GetSnapshot
+        .encode(&mut request)
+        .map_err(|s| format!("GetSnapshot: {}", StatusName(s)))?;
+    let mut reply = [0u8; HEADER_LEN + 8];
+    let mut got = [Handle(0); MSG_MAX_HANDLES];
+    let info = match call(
+        conn,
+        &mut request[..n],
+        handles,
+        &mut reply,
+        &mut got,
+        deadline_after(ANSWER_NS),
+    ) {
+        Ok(info) => info,
+        Err(e) => {
+            // Not sent: the handles are still this process's.
+            close(handles);
+            return Err(format!("GetSnapshot: {e:?}"));
+        }
+    };
+    let count = info.handles.min(MSG_MAX_HANDLES as u32);
+    close(&got[..count as usize]);
+    let header = Header::decode(&reply).map_err(|s| format!("reply: {}", StatusName(s)))?;
+    Ok((header.status, count))
 }
 
 /// After `filler`: `test`'s own quarter is untouched by `guest`'s.
