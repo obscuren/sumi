@@ -401,6 +401,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "tools",
+        bin: "date",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/date", In::All)),
+    },
+    Program {
+        package: "tools",
         bin: "clear",
         toolchain: Toolchain::Std,
         embed: None,
@@ -1655,7 +1662,7 @@ mod tests {
             names,
             [
                 "a.c", "ab.c", "b.c", "bad.c", "dl.c", "env.c", "forty.c", "hello.c", "m.c",
-                "relro.c", "t.c", "uset.c", "wait.c"
+                "relro.c", "t.c", "tz.c", "uset.c", "wait.c"
             ]
         );
         for (path, bytes) in &login {

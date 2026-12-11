@@ -23,3 +23,8 @@ sumi-accounts = { path = "../crates/sumi-accounts" }
 # L16: `completions.rs` includes `user-std/tools/src/specs.rs`).
 sumi-args = { path = "../user-std/sumi-args" }
 password-hash = { version = "0.5", features = ["getrandom"] }
+# The time zone of an image (phase 7.6 Task 3): the rule xtask writes into `console.conf` is
+# checked with the parser the system uses, and `timezone = host` is resolved with the function
+# the tests use.
+sumi-tz = { path = "../crates/sumi-tz" }
+sumi-config = { path = "../crates/sumi-config" }

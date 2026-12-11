@@ -115,7 +115,7 @@ from more of this folder than `libc.a` uses, and still with no file of musl's ch
 musl makes every system call through one header; Sumi's copy calls a function there
 instead, and replaces the six assembly files that make a system call themselves. Nothing
 else of musl's is changed; Sumi adds one file of its own, the C programs' linker script
-(8). Each replacement says at its top what it replaces and why.
+(8), and one small edit of `src/time/__tz.c` (9). Each replacement says at its top what it replaces and why.
 
 1. **`arch/x86_64/syscall_arch.h`**: each `__syscall0` … `__syscall6` calls
    `long __sumi_syscall(long n, long a, long b, long c, long d, long e, long f)` (unused
@@ -140,6 +140,15 @@ else of musl's is changed; Sumi adds one file of its own, the C programs' linker
 
 8. **`sumi/c.ld`**, new: the C programs' linker script, a static-pie one (above). Not part of
    `libc.a`.
+
+9. **`src/time/__tz.c`**, `do_tzset` (phase 7.6 Task 3, fix round 1, ruling 76-T3-dst): a `TZ`
+   with a summer name and no `,start,end` (`CET-1CEST`, `EST5EDT`) gets POSIX's default rules
+   `M3.2.0,M11.1.0`, as glibc and tzcode do and as `sumi-tz` (the tools' `date`, `ls -l`,
+   `dispd`) does. Upstream leaves both rules zero, so summer time lasted the whole year but
+   one hour and a C program's `localtime` disagreed with `date` by an hour. Marked `Sumi` in
+   the source. Checked by the boot `fude-tools` (step z7: a C program and `date` under
+   `TZ=CET-1CEST` at a winter and a summer instant). The "release plus the changes" diff below
+   also shows this file.
 
 A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both that `.c` and
 `src/<dir>/x86_64/<name>.*`. Only `.c` files under `sumi/` are compiled into `libc.a`.
@@ -201,7 +210,7 @@ folder is the release plus the changes above:
     git -C <musl clone> archive v1.2.6 | tar -x -C /tmp/musl-v1.2.6
     diff -r /tmp/musl-v1.2.6 third_party/musl
 
-shows only `arch/x86_64/syscall_arch.h`, `sumi/` and this file. Both are by hand.
+shows only `arch/x86_64/syscall_arch.h`, `src/time/__tz.c`, `sumi/` and this file. All are by hand.
 
 ## Updating
 

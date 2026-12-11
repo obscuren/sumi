@@ -84,7 +84,11 @@ impl Account {
     /// `tty_job`: who and where it is, its terminal, and that job's number as `SUMI_TTY_JOB`
     /// (plan 7e ruling L12: the shell edits on that job, and puts it in front again after a
     /// pipeline; Fude takes it out of what its children get).
-    pub fn shell_environment(&self, tty_job: u32) -> Vec<(&'static str, String)> {
+    pub fn shell_environment(
+        &self,
+        tty_job: u32,
+        zone: &sumi_tz::Rule,
+    ) -> Vec<(&'static str, String)> {
         vec![
             ("HOME", self.home.clone()),
             ("USER", self.name.clone()),
@@ -95,8 +99,19 @@ impl Account {
             ("COLORTERM", "truecolor".into()),
             ("EDITOR", "kibi".into()),
             ("SUMI_TTY_JOB", tty_job.to_string()),
+            // The system's time zone (phase 7.6 Task 3, spec §5.3): a rule C programs' `localtime`
+            // and the tools read; a user may export another.
+            ("TZ", zone.to_string()),
         ]
     }
+}
+
+/// The zone every session's `TZ` carries: the `timezone` of `/boot/etc/console.conf` if the
+/// file reads and the value is a rule, else UTC (`UTC0`). `read` is the file's bytes, or why
+/// they could not be read (`dispd` and `consoled` log the file's problems; `logind` takes the
+/// zone alone).
+pub fn session_zone(read: Result<Vec<u8>, String>) -> sumi_tz::Rule {
+    sumi_config::console::load(read).0.timezone
 }
 
 /// A password as typed: cleared when dropped, and never shown by `Debug`.
@@ -369,7 +384,7 @@ mod tests {
     /// `/boot/bin` held until then), and nothing of `/boot`: the services are not commands.
     #[test]
     fn path_is_bin() {
-        let env = account().shell_environment(7);
+        let env = account().shell_environment(7, &zone());
         let paths: Vec<&str> = env
             .iter()
             .filter(|(name, _)| *name == "PATH")
@@ -382,7 +397,7 @@ mod tests {
     /// (`/sys/bin/kibi`, a command on `PATH`).
     #[test]
     fn session_environment_names_the_editor() {
-        let env = account().shell_environment(7);
+        let env = account().shell_environment(7, &zone());
         let editors: Vec<&str> = env
             .iter()
             .filter(|(name, _)| *name == "EDITOR")
@@ -395,7 +410,7 @@ mod tests {
     /// which the shell is in front as (plan 7e ruling L12): Fude edits on that job.
     #[test]
     fn the_shell_learns_its_job() {
-        let env = account().shell_environment(7);
+        let env = account().shell_environment(7, &zone());
         let get = |k: &str| {
             env.iter()
                 .find(|(name, _)| *name == k)
@@ -409,7 +424,46 @@ mod tests {
         assert_eq!(get("TERM"), Some("xterm-256color"));
         assert_eq!(get("COLORTERM"), Some("truecolor"));
         assert_eq!(get("EDITOR"), Some("kibi"));
-        assert_eq!(env.len(), 9, "{env:?}");
+        assert_eq!(env.len(), 10, "{env:?}");
+    }
+
+    fn zone() -> sumi_tz::Rule {
+        sumi_tz::Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
+    }
+
+    /// Phase 7.6 Task 3: every session's `TZ` is the system's rule, in the form the file
+    /// has it (a rule `Rule::parse` reads back), and `UTC0` when there is none.
+    #[test]
+    fn session_environment_sets_tz() {
+        let env = account().shell_environment(7, &zone());
+        let tz: Vec<&str> = env
+            .iter()
+            .filter(|(name, _)| *name == "TZ")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(tz, ["CET-1CEST,M3.5.0,M10.5.0/3"]);
+        let env = account().shell_environment(7, &sumi_tz::Rule::UTC);
+        assert!(env.contains(&("TZ", "UTC0".to_string())), "{env:?}");
+    }
+
+    /// The zone of a session is the file's `timezone` if it parses; else UTC. (A file that is
+    /// missing, too long, not UTF-8, or with a bad or old-form value gives `UTC0`.)
+    #[test]
+    fn the_zone_is_the_files_or_utc() {
+        let text = |t: &str| session_zone(Ok(t.as_bytes().to_vec()));
+        assert_eq!(
+            text("hostname = a\ntimezone = AEST-10AEDT,M10.1.0,M4.1.0/3\n"),
+            sumi_tz::Rule::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap()
+        );
+        for bad in [
+            "timezone = host",
+            "timezone = UTC+05:30",
+            "timezone = junk",
+            "",
+        ] {
+            assert_eq!(text(bad), sumi_tz::Rule::UTC, "{bad}");
+        }
+        assert_eq!(session_zone(Err("not found".into())), sumi_tz::Rule::UTC);
     }
 
     /// A dialogue on console 2 asking for `test`'s password.

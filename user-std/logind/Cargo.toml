@@ -27,6 +27,8 @@ sumi-accounts = { path = "../../crates/sumi-accounts" }
 # 76-D1); `tests/budget.rs` also reads `logind`'s limits from the shipped configurations.
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-proto = { path = "../../crates/sumi-proto" }
+# Every session's `TZ` (phase 7.6 Task 3): `console.conf`'s rule, written as `Rule` shows it.
+sumi-tz = { path = "../../crates/sumi-tz" }
 
 # The system calls and the namespace client: only on Sumi (the library is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]

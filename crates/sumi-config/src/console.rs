@@ -5,12 +5,16 @@
 //! # A comment: a line whose first non-blank character is `#`.
 //! hostname = sumi
 //! keyboard = us
-//! timezone = UTC
+//! timezone = CET-1CEST,M3.5.0,M10.5.0/3
 //! ```
 //!
 //! Keys: `hostname` (1–32 bytes of `[A-Za-z0-9-]`), `keyboard` (a layout's name, 1–16 bytes
-//! of `[a-z0-9-]`; the consoles look it up), `timezone` (`UTC`, `UTC+HH:MM` or `UTC-HH:MM`
-//! from −12:00 to +14:00: there is no time-zone database), `scrollback` (the bytes a console's
+//! of `[a-z0-9-]`; the consoles look it up), `timezone` (a POSIX `TZ` rule such as
+//! `CET-1CEST,M3.5.0,M10.5.0/3`, or `UTC`: [`sumi_tz::Rule::parse`]; there is no time-zone
+//! database. The shipped file says `timezone = host`, which xtask replaces with the build
+//! machine's rule ([`resolve_host`]) before the file goes into an image: **`host` is read at
+//! build time only**, and is refused here like any bad rule. The old `UTC+HH:MM` and
+//! `UTC-HH:MM` are refused with a message naming the POSIX rule, whose sign is the opposite), `scrollback` (the bytes a console's
 //! history may take: a number with `K` or `M`, or plain bytes, from 1 MiB to 256 MiB; default
 //! 8 MiB, which `consoled` checks fits its memory at start), and in test images only
 //! `test_log_frames` (`yes` or `no`) and `test_crash_key` (`f11` or `none`). Spaces around
@@ -24,7 +28,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
+use sumi_tz::Rule;
 
 use crate::ConfigError;
 
@@ -41,33 +45,11 @@ pub const KEYBOARD_MAX: usize = 16;
 pub const SCROLLBACK_DEFAULT: usize = 8 << 20;
 pub const SCROLLBACK_MIN: usize = 1 << 20;
 pub const SCROLLBACK_MAX: usize = 256 << 20;
-/// The furthest offsets from UTC there are: −12:00 and +14:00.
-pub const OFFSET_MIN: i16 = -12 * 60;
-pub const OFFSET_MAX: i16 = 14 * 60;
 
 /// The key that crashes `dispd` on purpose with Ctrl+Alt (test images only; ruling H7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrashKey {
     F11,
-}
-
-/// A fixed offset from UTC. Shown as `UTC` or `UTC±HH:MM`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Timezone {
-    /// Minutes east of UTC, from [`OFFSET_MIN`] to [`OFFSET_MAX`].
-    pub offset_minutes: i16,
-}
-
-impl fmt::Display for Timezone {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let m = self.offset_minutes;
-        if m == 0 {
-            return write!(f, "UTC");
-        }
-        let sign = if m < 0 { '-' } else { '+' };
-        let m = m.unsigned_abs();
-        write!(f, "UTC{sign}{:02}:{:02}", m / 60, m % 60)
-    }
 }
 
 /// The settings, each its default unless the file gave a good value.
@@ -77,8 +59,8 @@ pub struct Settings {
     pub hostname: String,
     /// Default `us`.
     pub keyboard: String,
-    /// Default UTC.
-    pub timezone: Timezone,
+    /// Default UTC (`UTC0`).
+    pub timezone: Rule,
     /// Default off.
     pub test_log_frames: bool,
     /// Default none.
@@ -92,7 +74,7 @@ impl Default for Settings {
         Settings {
             hostname: "sumi".to_string(),
             keyboard: "us".to_string(),
-            timezone: Timezone::default(),
+            timezone: Rule::UTC,
             test_log_frames: false,
             test_crash_key: None,
             scrollback: SCROLLBACK_DEFAULT,
@@ -169,10 +151,16 @@ pub fn parse(text: &str) -> (Settings, Vec<ConfigError>) {
             fail(format!("`{key}` has no value"));
             continue;
         }
+        if key == "timezone" {
+            match timezone(value) {
+                Ok(rule) => settings.timezone = rule,
+                Err(reason) => fail(format!("{reason}; the default stands")),
+            }
+            continue;
+        }
         let result = match key {
             "hostname" => hostname(value).map(|v| settings.hostname = v),
             "keyboard" => keyboard(value).map(|v| settings.keyboard = v),
-            "timezone" => timezone(value).map(|v| settings.timezone = v),
             "scrollback" => scrollback(value).map(|v| settings.scrollback = v),
             "test_log_frames" => match value {
                 "yes" => Ok(true),
@@ -240,35 +228,125 @@ fn scrollback(value: &str) -> Result<usize, &'static str> {
     Ok(bytes)
 }
 
-/// `UTC`, or `UTC+HH:MM` / `UTC-HH:MM` within [`OFFSET_MIN`] … [`OFFSET_MAX`].
-fn timezone(value: &str) -> Result<Timezone, &'static str> {
-    const BAD: &str = "a timezone is `UTC`, `UTC+HH:MM` or `UTC-HH:MM` (−12:00 to +14:00)";
-    let rest = value.strip_prefix("UTC").ok_or(BAD)?;
-    if rest.is_empty() {
-        return Ok(Timezone::default());
+/// A POSIX rule ([`Rule::parse`]). `host` is the build's word (see [`resolve_host`]) and the
+/// old `UTC+HH:MM` and `UTC-HH:MM` are refused with the rule that means the same, since POSIX
+/// reads `UTC+05:30` as five and a half hours *west*. The error is the whole reason.
+pub fn timezone(value: &str) -> Result<Rule, String> {
+    if value == "host" {
+        return Err(
+            "timezone: `host` is replaced when the image is built, never read on the system \
+             (write a POSIX rule such as CET-1CEST,M3.5.0,M10.5.0/3)"
+                .to_string(),
+        );
     }
-    let b = rest.as_bytes();
-    let digit = |i: usize| match b.get(i) {
-        Some(d) if d.is_ascii_digit() => Ok(i16::from(d - b'0')),
-        _ => Err(BAD),
+    if let Some(new) = old_form(value) {
+        return Err(format!(
+            "timezone: {value} is no longer read; write a POSIX rule such as {new}"
+        ));
+    }
+    let rule = Rule::parse(value).map_err(|e| {
+        format!(
+            "a timezone is a POSIX rule such as `CET-1CEST,M3.5.0,M10.5.0/3` or `UTC` ({e}), not `{value}`"
+        )
+    })?;
+    // `UTC+5` is a good POSIX rule: five hours *behind* UTC, under the name UTC. Nobody writes
+    // that on purpose, and the clock would show a time that is not UTC labelled `UTC`: refused
+    // in this file (a `TZ` stays POSIX). `UTC0` and `GMT0` are the only offsets of these names.
+    let name = rule.standard_name();
+    if (name == "UTC" || name == "GMT") && rule.standard_offset() != 0 {
+        return Err(format!(
+            "timezone: {value} is {} UTC under the name {name} (POSIX's sign: `UTC+5` is five \
+             hours behind); write a POSIX rule such as {}",
+            if rule.standard_offset() < 0 {
+                "behind"
+            } else {
+                "ahead of"
+            },
+            east_rule(-rule.standard_offset()),
+        ));
+    }
+    Ok(rule)
+}
+
+/// The POSIX rule for `east` seconds east of UTC under a name that says the offset
+/// (`<+0530>-5:30`; `UTC0` for none).
+fn east_rule(east: i32) -> String {
+    if east == 0 {
+        return "UTC0".to_string();
+    }
+    let (sign, posix) = if east > 0 { ('+', "-") } else { ('-', "") };
+    let s = east.unsigned_abs();
+    let (h, m) = (s / 3600, s % 3600 / 60);
+    let minutes = if m == 0 {
+        String::new()
+    } else {
+        format!(":{m:02}")
     };
-    if b.len() != 6 || b[3] != b':' {
-        return Err(BAD);
-    }
-    let sign = match b[0] {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return Err(BAD),
+    let name = if m == 0 {
+        format!("{sign}{h:02}")
+    } else {
+        format!("{sign}{h:02}{m:02}")
     };
-    let (hours, minutes) = (digit(1)? * 10 + digit(2)?, digit(4)? * 10 + digit(5)?);
-    if minutes > 59 {
-        return Err(BAD);
+    format!("<{name}>{posix}{h}{minutes}")
+}
+
+/// The POSIX rule that means what `UTC+HH:MM` or `UTC-HH:MM` meant (`UTC0` for no offset):
+/// the sign is flipped, and the name is the offset in angle brackets (`UTC+05:30` is
+/// `<+0530>-5:30`). `None` for any other text.
+fn old_form(value: &str) -> Option<String> {
+    let rest = value.strip_prefix("UTC")?.as_bytes();
+    let digit = |i: usize| rest.get(i).filter(|d| d.is_ascii_digit()).map(|d| d - b'0');
+    if rest.len() != 6 || rest[3] != b':' {
+        return None;
     }
-    let offset = sign * (hours * 60 + minutes);
-    if !(OFFSET_MIN..=OFFSET_MAX).contains(&offset) {
-        return Err(BAD);
+    let sign = match rest[0] {
+        b'+' => '+',
+        b'-' => '-',
+        _ => return None,
+    };
+    let hours = digit(1)? * 10 + digit(2)?;
+    let minutes = digit(4)? * 10 + digit(5)?;
+    if hours == 0 && minutes == 0 {
+        return Some("UTC0".to_string());
     }
-    Ok(Timezone {
-        offset_minutes: offset,
-    })
+    // East is POSIX's minus.
+    let posix = if sign == '+' { '-' } else { '+' };
+    let posix = if posix == '+' { "" } else { "-" };
+    let minutes_text = if minutes == 0 {
+        String::new()
+    } else {
+        format!(":{minutes:02}")
+    };
+    Some(format!(
+        "<{sign}{hours:02}{minutes:02}>{posix}{hours}{minutes_text}"
+    ))
+}
+
+/// `text` (a `console.conf`) with the value of its `timezone = host` line replaced by `rule`:
+/// the one place `host` is turned into a rule, at build time (xtask, and the tests that parse
+/// the shipped file). Every other line, and a `timezone` line that does not say `host`, is
+/// kept as it is.
+#[must_use]
+pub fn resolve_host(text: &str, rule: &str) -> String {
+    let mut out = String::with_capacity(text.len() + rule.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        let is_host = body
+            .trim_start()
+            .strip_prefix("timezone")
+            .is_some_and(|rest| {
+                rest.trim_start()
+                    .strip_prefix('=')
+                    .is_some_and(|value| value.trim() == "host")
+            });
+        if is_host {
+            out.push_str("timezone = ");
+            out.push_str(rule);
+            out.push_str(ending);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }

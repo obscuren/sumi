@@ -260,7 +260,7 @@ impl Display {
         if self.state.row_hidden() {
             return;
         }
-        let clock = status::clock(self.now_s(), self.settings.timezone.offset_minutes);
+        let clock = status::clock(self.now_s(), &self.settings.timezone);
         let row = status::row(&self.state, &self.settings.hostname, &clock);
         let stride = self.info.stride as usize;
         status::draw(
@@ -805,10 +805,13 @@ fn run() -> u8 {
     let (wall_s, mono_ns) = wall_clock(log, view);
     d.wall_s = wall_s;
     d.mono_ns = mono_ns;
-    let clock = status::clock(wall_s, d.settings.timezone.offset_minutes);
+    let clock = status::clock(wall_s, &d.settings.timezone);
     let _ = debug_format(
         log,
-        format_args!("the time is {clock} {}", d.settings.timezone),
+        format_args!(
+            "the time is {clock} {}",
+            d.settings.timezone.local(wall_s).abbreviation
+        ),
     );
     d.row();
     d.arm_minute();

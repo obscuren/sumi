@@ -13,6 +13,7 @@ mod qemu;
 mod runner;
 mod std_toolchain;
 mod tcc;
+mod timezone;
 mod user;
 
 use std::fs::{self, File, TryLockError};
@@ -2102,8 +2103,9 @@ fn monitored_login_boot(
 /// Phase 7.8 Task 11 adds `fude-tcc-static` ([`FUDE_TCC_STATIC`]): `tcc -static` on Sumi,
 /// with one crash.
 ///
-/// Phase 7.6 adds `fude-kibi` ([`FUDE_KIBI`]): kibi, the default text editor.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 11] = [
+/// Phase 7.6 adds `fude-kibi` ([`FUDE_KIBI`]): kibi, the default text editor; Task 3 adds
+/// `fude-tools` ([`FUDE_TOOLS`]): the time zone in `date`, `ls -l` and a C program.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 12] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2115,6 +2117,7 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 11] = [
     ("fude-tcc-libs", FUDE_TCC_LIBS),
     ("fude-tcc-static", FUDE_TCC_STATIC),
     ("fude-kibi", FUDE_KIBI),
+    ("fude-tools", FUDE_TOOLS),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -2387,11 +2390,12 @@ const FUDE_SHELL: &[qemu::Step] = &[
         text: "ll.out: drwx------ shelltest shelltest ",
     },
     // Ruling L21: in a view without `/dev/rtc0` `std`'s `SystemTime` falls back to 1970 plus
-    // the time since boot, without an error (the first `std` program that reads the time).
+    // the time since boot, without an error (the first `std` program that reads the time). The
+    // session's `TZ` is the test rule (phase 7.6 Task 3), CET at the epoch: 01:0x.
     qemu::Step::Type("only /tmp -- uptime > /tmp/up.out\n"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "up.out: Thu 1 Jan 1970 00:0",
+        text: "up.out: Thu 1 Jan 1970 01:0",
     },
     // `env` runs its command (with its own flags: ruling T5-C7) in its job, with the change.
     qemu::Step::Type("env FUDE_T6=set env | grep FUDE_T6 > /tmp/env.out\n"),
@@ -4095,6 +4099,109 @@ const FUDE_KIBI: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "hi.out: written in kibi",
+    },
+];
+
+/// The `fude-tools` boot's command lines (phase 7.6 Task 3, spec §5.3): the time zone. The
+/// session's `TZ` is `console.conf`'s `timezone` (`logind` sets it); the test configuration's is
+/// `CET-1CEST,M3.5.0,M10.5.0/3`, so the zone is CET or CEST by the date the boot runs on, not
+/// by the machine. Each step writes a file and then a second file holding the answer of a
+/// `grep -c` (`1`: the line was right), because the date and the hour differ from run to run
+/// and a step matches fixed text. The first line is `cd /tmp` (pre-flight A19: a relative file
+/// of `shelltest`'s home is one `checker` cannot read).
+///
+/// - **z1**: `date` ends in ` CET` or ` CEST`.
+/// - **z2**: `date -u` ends in ` UTC`.
+/// - **z3**: `TZ=UTC0 date` ends in ` UTC`.
+/// - **z4**: `touch t; ls -l t`: the hour of its time is `date`'s, taken before and after
+///   (one of the two: the minute may turn between them).
+/// - **z5** (Review Focus 2): `TZ=Europe/Amsterdam date` ends in ` UTC`, as musl gives a C
+///   program for a `TZ` that is no rule.
+/// - **z6**: `tcc` compiles `tz.c` (`/sys/share/test/tcc/tz.c`), whose `localtime` through musl
+///   prints `HH ZONE`: the hour is `date`'s (before or after) and the zone is the name `date`
+///   prints for that moment, so the tool and the C library agree on summer time.
+/// - **z7** (phase 7.6 Task 3 fix round 1, review I1, ruling 76-T3-dst): under
+///   `TZ=CET-1CEST`, a summer name with no change rules, `./tz N` and `date -d @N` at a winter
+///   (1 Dec 2026) and a summer (1 Aug 2026) instant print the same hour and zone, and the
+///   C program's are the hand-computed `13 CET` and `14 CEST`. It needs musl's patch
+///   (`third_party/musl/SUMI.md`, change 9): without it musl is on summer time all year but
+///   one hour (z7: `14 CEST` in December).
+///
+/// Each step was seen failing with its fix taken out: `logind` setting no `TZ` (z6: `16 UTC`),
+/// `date` always UTC (z1), `date -u` local (z2), the tools ignoring `TZ` (z3), `ls -l` in UTC
+/// (z4), and a `TZ` that is no rule read as the system's zone instead of UTC (z5).
+const FUDE_TOOLS: &[qemu::Step] = &[
+    qemu::Step::Type("cd /tmp; date > z1.out; grep -c -E ' (CET|CEST)$' z1.out > z1c.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z1c.out: 1",
+    },
+    qemu::Step::Type("date -u > z2.out; grep -c ' UTC$' z2.out > z2c.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z2c.out: 1",
+    },
+    qemu::Step::Type("TZ=UTC0 date > z3.out; grep -c ' UTC$' z3.out > z3c.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z3c.out: 1",
+    },
+    // The hour of `ls -l`'s time is `date`'s (before and after, for the minute that turns).
+    qemu::Step::Type("h1=$(date | cut -d' ' -f5 | cut -d: -f1); touch t; ls -l t > z4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z4.out: -rw",
+    },
+    qemu::Step::Type(
+        "h2=$(date | cut -d' ' -f5 | cut -d: -f1); grep -c -E \" ($h1|$h2):[0-9][0-9] t$\" z4.out > z4c.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z4c.out: 1",
+    },
+    qemu::Step::Type("TZ=Europe/Amsterdam date > z5.out; grep -c ' UTC$' z5.out > z5c.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z5c.out: 1",
+    },
+    // A C program's `localtime` agrees with `date`.
+    qemu::Step::Type(
+        "h1=$(date | cut -d' ' -f5 | cut -d: -f1); tcc -o tz /sys/share/test/tcc/tz.c; ./tz > z6.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z6.out: ",
+    },
+    qemu::Step::Type(
+        "h2=$(date | cut -d' ' -f5 | cut -d: -f1); z=$(date | cut -d' ' -f6); grep -c -E \"^($h1|$h2) $z$\" z6.out > z6c.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z6c.out: 1",
+    },
+    // A summer name with no change rules: POSIX's default, in the C library and the tool.
+    qemu::Step::Type(
+        "TZ=CET-1CEST ./tz 1796126400 > z7w.out; TZ=CET-1CEST ./tz 1785585600 > z7s.out\n",
+    ),
+    // (`checker` logs the files in name order: `z7s` before `z7w`.)
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7s.out: 14 CEST",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7w.out: 13 CET",
+    },
+    qemu::Step::Type(
+        "for w in 1796126400 1785585600; do h=$(TZ=CET-1CEST date -d @$w | cut -d' ' -f5 | cut -d: -f1); z=$(TZ=CET-1CEST date -d @$w | cut -d' ' -f6); echo $h $z; done > z7d.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7d.out: 13 CET",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7d.out: 14 CEST",
     },
 ];
 
@@ -7317,7 +7424,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 11);
+        assert_eq!(FUDE_BOOTS.len(), 12);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -7402,7 +7509,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 11);
+        assert_eq!(FUDE_BOOTS.len(), 12);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -7513,7 +7620,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 11);
+        assert_eq!(FUDE_BOOTS.len(), 12);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -7548,7 +7655,7 @@ mod tests {
     /// before that line is typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 11);
+        assert_eq!(FUDE_BOOTS.len(), 12);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -7641,7 +7748,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 11);
+        assert_eq!(FUDE_BOOTS.len(), 12);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -7663,7 +7770,8 @@ mod tests {
                 "fude-tcc",
                 "fude-tcc-libs",
                 "fude-tcc-static",
-                "fude-kibi"
+                "fude-kibi",
+                "fude-tools"
             ]
         );
         let count = pipeline_count();
@@ -7998,6 +8106,59 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Phase 7.6 Task 3: `fude-tools` is the last fude boot ([`FUDE_TOOLS`]); its first typed
+    /// line is `cd /tmp` (pre-flight A19: `shelltest` starts in a home `checker` cannot read),
+    /// every `.out` file it writes is a relative one that then lands in `/tmp`, and each of
+    /// its steps (z1 to z7) has the line it waits for.
+    #[test]
+    fn fude_tools_is_a_fude_boot() {
+        let (name, lines) = FUDE_BOOTS[11];
+        assert_eq!(name, "fude-tools");
+        let text = |steps: &[qemu::Step]| -> Vec<String> {
+            steps.iter().map(|step| format!("{step:?}")).collect()
+        };
+        assert_eq!(text(lines), text(FUDE_TOOLS));
+        let typed: Vec<&str> = FUDE_TOOLS
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::Type(line) => Some(*line),
+                _ => None,
+            })
+            .collect();
+        assert!(typed[0].starts_with("cd /tmp; "), "{:?}", typed[0]);
+        assert!(typed.iter().all(|l| !l.contains("/tmp/")), "{typed:?}");
+        for text in [
+            "z1c.out: 1",
+            "z2c.out: 1",
+            "z3c.out: 1",
+            "z4c.out: 1",
+            "z5c.out: 1",
+            "z6c.out: 1",
+            // z7: the summer-name-only rule, in the C library and in `date -d`.
+            "z7w.out: 13 CET",
+            "z7s.out: 14 CEST",
+            "z7d.out: 13 CET",
+            "z7d.out: 14 CEST",
+        ] {
+            assert!(
+                FUDE_TOOLS.iter().any(|s| matches!(
+                    s,
+                    qemu::Step::Expect { tag: "checker", text: t } if *t == text
+                )),
+                "{text}"
+            );
+        }
+        // z6 compiles the C source the system image holds, and it is there.
+        assert!(typed.iter().any(|l| l.contains("/sys/share/test/tcc/tz.c")));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert!(root.join(user::TEST_SOURCES).join("tz.c").is_file());
+        // The boot is a fude boot in every way (types only after the dialogue, one line a
+        // box, nothing before the last line's answer) and gains no kill window.
+        let count = pipeline_count();
+        fude_boot_types_what_it_can(name, &fude_boot_script(lines, &count));
+        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
     }
 
     /// Plan 7e Task 5: the fude boots' pipeline count is filled in, once, with the number of

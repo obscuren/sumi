@@ -2405,15 +2405,17 @@ fn random_texts_never_panic() {
 /// defaults, and the files the ramdisks carry.
 #[test]
 fn console_settings_parse() {
-    use crate::console::{CrashKey, Settings, Timezone, parse};
+    use crate::console::{CrashKey, Settings, parse};
+    use sumi_tz::Rule;
     let defaults = Settings::default();
     assert_eq!(defaults.hostname, "sumi");
     assert_eq!(defaults.keyboard, "us");
-    assert_eq!(defaults.timezone, Timezone { offset_minutes: 0 });
+    assert_eq!(defaults.timezone, Rule::UTC);
     assert!(!defaults.test_log_frames);
     assert_eq!(defaults.test_crash_key, None);
     assert_eq!(parse(""), (Settings::default(), vec![]));
-    let text = "# The consoles.\nhostname = nostromo\n\n  keyboard=us  \ntimezone = UTC+05:30\n\
+    let text = "# The consoles.\nhostname = nostromo\n\n  keyboard=us  \n\
+                timezone = CET-1CEST,M3.5.0,M10.5.0/3\n\
                 test_log_frames = yes\ntest_crash_key = f11\n";
     let (s, errors) = parse(text);
     assert_eq!(errors, vec![]);
@@ -2421,28 +2423,110 @@ fn console_settings_parse() {
     assert_eq!(s.keyboard, "us");
     assert_eq!(
         s.timezone,
-        Timezone {
-            offset_minutes: 330
-        }
+        Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
     );
     assert!(s.test_log_frames);
     assert_eq!(s.test_crash_key, Some(CrashKey::F11));
-    for (zone, minutes, shown) in [
-        ("UTC", 0, "UTC"),
-        ("UTC+00:00", 0, "UTC"),
-        ("UTC-08:00", -480, "UTC-08:00"),
-        ("UTC+14:00", 840, "UTC+14:00"),
-        ("UTC-12:00", -720, "UTC-12:00"),
-        ("UTC+09:45", 585, "UTC+09:45"),
+    // Phase 7.6 Task 3: `timezone` is a POSIX rule; `UTC` alone is `UTC0`.
+    for zone in [
+        "UTC",
+        "UTC0",
+        "<+0530>-5:30",
+        "<-0800>8",
+        "EST5EDT,M3.2.0,M11.1.0",
+        "AEST-10AEDT,M10.1.0,M4.1.0/3",
+        "<+05>-5",
+        "GMT0BST,M3.5.0/1,M10.5.0",
     ] {
         let (s, errors) = parse(&format!("timezone = {zone}\n"));
         assert_eq!(errors, vec![], "{zone}");
-        assert_eq!(s.timezone.offset_minutes, minutes, "{zone}");
-        assert_eq!(s.timezone.to_string(), shown);
+        assert_eq!(s.timezone, Rule::parse(zone).unwrap(), "{zone}");
     }
     let (s, _) = parse("test_log_frames = no\ntest_crash_key = none\n");
     assert!(!s.test_log_frames);
     assert_eq!(s.test_crash_key, None);
+}
+
+/// Phase 7.6 Task 3 (spec §5.3, 76-D16, 76-C8 m8): `host` exists at build time only (xtask
+/// replaces it with `resolve_host`); the run-time parser refuses it like any bad rule. The old
+/// `UTC+HH:MM` and `UTC-HH:MM` are refused with a message naming the POSIX form, since their
+/// sign is the opposite of POSIX's (`UTC+05:30` as POSIX is five and a half hours *west*).
+#[test]
+fn timezone_host_and_old_forms_are_refused() {
+    use crate::console::{Settings, parse, resolve_host};
+    use sumi_tz::Rule;
+    let (s, errors) = parse("timezone = host\n");
+    assert_eq!(s, Settings::default());
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].reason.contains("host"), "{:?}", errors[0]);
+    for (old, new) in [
+        ("UTC+05:30", "<+0530>-5:30"),
+        ("UTC-08:00", "<-0800>8"),
+        ("UTC+09:45", "<+0945>-9:45"),
+        ("UTC+14:00", "<+1400>-14"),
+        ("UTC+00:00", "UTC0"),
+    ] {
+        let (s, errors) = parse(&format!("timezone = {old}\n"));
+        assert_eq!(s.timezone, Rule::UTC, "{old}");
+        assert_eq!(errors.len(), 1, "{old}: {errors:?}");
+        let want = format!("timezone: {old} is no longer read; write a POSIX rule such as {new}");
+        assert!(
+            errors[0].reason.contains(&want),
+            "{old}: {:?} lacks {want:?}",
+            errors[0].reason
+        );
+        // What the message suggests is itself good, and means what the old form did: the
+        // offset east of UTC is the old form's.
+        let rule = Rule::parse(new).unwrap();
+        let minutes = {
+            let sign = if old.as_bytes()[3] == b'-' { -1 } else { 1 };
+            let digits = |a: usize| i32::from(old.as_bytes()[a] - b'0');
+            sign * ((digits(4) * 10 + digits(5)) * 60 + digits(7) * 10 + digits(8))
+        };
+        assert_eq!(rule.local(0).offset_seconds, minutes * 60, "{old} -> {new}");
+    }
+    // Review m4: `UTC` or `GMT` as the standard name with an offset is POSIX's opposite sign
+    // (`UTC+5` is five hours *behind* UTC) and prints a time labelled UTC that is not: refused
+    // in the file, with the rule for the same offset *ahead* of UTC (`TZ` itself stays POSIX).
+    for (bad, new) in [
+        ("UTC+5", "<+05>-5"),
+        ("UTC+5:30", "<+0530>-5:30"),
+        ("UTC-8", "<-08>8"),
+        ("GMT-1", "<-01>1"),
+        ("UTC+05", "<+05>-5"),
+        ("UTC-3CEST,M3.5.0,M10.5.0/3", "<-03>3"),
+    ] {
+        let (s, errors) = parse(&format!("timezone = {bad}\n"));
+        assert_eq!(s.timezone, Rule::UTC, "{bad}");
+        assert_eq!(errors.len(), 1, "{bad}: {errors:?}");
+        let r = &errors[0].reason;
+        assert!(
+            r.contains(&format!("timezone: {bad} ")) && r.contains(&format!("such as {new}")),
+            "{bad}: {r}"
+        );
+    }
+    // The same offsets under another name, and UTC or GMT with none, are fine.
+    for good in ["UTC0", "GMT0", "<+05>-5", "CET-1", "UTC"] {
+        assert_eq!(parse(&format!("timezone = {good}\n")).1, vec![], "{good}");
+    }
+    // `resolve_host` replaces the value of `timezone = host`, and nothing else.
+    let text = "# c\nhostname = sumi\ntimezone = host\nkeyboard = us\n";
+    assert_eq!(
+        resolve_host(text, "CET-1CEST,M3.5.0,M10.5.0/3"),
+        "# c\nhostname = sumi\ntimezone = CET-1CEST,M3.5.0,M10.5.0/3\nkeyboard = us\n"
+    );
+    assert_eq!(resolve_host("  timezone=host  ", "UTC0"), "timezone = UTC0");
+    let other = "# timezone = host\ntimezone = UTC\nhostname = host\n";
+    assert_eq!(resolve_host(other, "UTC0"), other);
+    // The shipped file says `host`, and is good once resolved.
+    let shipped = include_str!("../../../user/conf/console.conf");
+    assert!(parse(shipped).1.iter().any(|e| e.reason.contains("host")));
+    let (s, errors) = parse(&resolve_host(shipped, "CET-1CEST,M3.5.0,M10.5.0/3"));
+    assert_eq!(errors, vec![]);
+    assert_eq!(
+        s.timezone,
+        Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
+    );
 }
 
 /// `scrollback` (the final fix wave, ruled (b)): the bytes of a console's history, with `K` or
@@ -2505,11 +2589,13 @@ fn console_settings_errors_keep_defaults() {
         ("hostname = abcdefghijklmnopqrstuvwxyz0123456", "hostname"),
         ("keyboard = US!", "keyboard"),
         ("timezone = Europe/Amsterdam", "timezone"),
-        ("timezone = UTC+5", "timezone"),
-        ("timezone = UTC+15:00", "timezone"),
-        ("timezone = UTC-12:01", "timezone"),
-        ("timezone = UTC+05:60", "timezone"),
+        ("timezone = CET", "timezone"),
+        ("timezone = CET-1CEST,M13.1.0", "timezone"),
+        ("timezone = UTC+05:30", "no longer read"),
+        ("timezone = UTC-12:00", "no longer read"),
+        ("timezone = UTC+5", "timezone: UTC+5"),
         ("timezone = UTC+0a:00", "timezone"),
+        ("timezone = host", "timezone"),
         ("test_log_frames = maybe", "test_log_frames"),
         ("test_crash_key = f12", "test_crash_key"),
         ("just words", "`key = value`"),
@@ -2573,20 +2659,28 @@ fn console_settings_errors_keep_defaults() {
 /// boot's turns the test settings on (desktop spec §8.1; plan 7c Global Constraints).
 #[test]
 fn shipped_console_conf_loads() {
-    use crate::console::{CrashKey, parse};
-    let (normal, errors) = parse(include_str!("../../../user/conf/console.conf"));
+    use crate::console::{CrashKey, parse, resolve_host};
+    // The shipped file says `timezone = host`, which xtask resolves when it builds an image.
+    let shipped = include_str!("../../../user/conf/console.conf");
+    let (normal, errors) = parse(&resolve_host(shipped, "UTC0"));
     assert_eq!(errors, vec![]);
     assert_eq!(
         (normal.hostname.as_str(), normal.keyboard.as_str()),
         ("sumi", "us")
     );
-    assert_eq!(normal.timezone.offset_minutes, 0);
+    assert_eq!(normal.timezone, sumi_tz::Rule::UTC);
     assert!(!normal.test_log_frames);
     assert_eq!(normal.test_crash_key, None);
     assert_eq!(normal.scrollback, 8 << 20);
     let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
     assert_eq!(errors, vec![]);
     assert_eq!(test.scrollback, 8 << 20);
+    // The test configuration names its own rule, so a test image does not depend on the
+    // machine that builds it.
+    assert_eq!(
+        test.timezone,
+        sumi_tz::Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
+    );
     assert!(test.test_log_frames);
     assert_eq!(test.test_crash_key, Some(CrashKey::F11));
 }

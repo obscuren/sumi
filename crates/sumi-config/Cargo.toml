@@ -10,6 +10,8 @@ license.workspace = true
 [dependencies]
 sumi-abi = { path = "../sumi-abi" }
 sumi-proto = { path = "../sumi-proto" }
+# `console.conf`'s `timezone` is a POSIX rule (phase 7.6 Task 3).
+sumi-tz = { path = "../sumi-tz" }
 
 [dev-dependencies]
 # `reserves_fit` sums `nsd`'s reserve, which `sumi-ns` computes from its budgets.

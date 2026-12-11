@@ -448,7 +448,13 @@ fn ramdisk(
             .map_err(|e| format!("ramdisk: directory {dir}: {e:?}"))?;
     }
     for (path, src) in files {
-        let data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        let mut data =
+            fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        if path == "etc/console.conf" {
+            data = resolve_console_conf(&data, || image_zone(root))
+                .map_err(|e| format!("{}: {e}", src.display()))?
+                .into_bytes();
+        }
         w.add_file(path, &data)
             .map_err(|e| format!("ramdisk: {path}: {e:?}"))?;
     }
@@ -461,6 +467,33 @@ fn ramdisk(
     let mut bytes = w.finish();
     bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
     Ok(bytes)
+}
+
+/// `console.conf` as it goes into an image (phase 7.6 Task 3, spec §5.3): its `timezone = host`
+/// replaced by the rule `zone` gives (`host` is for the build only: the system's parser refuses
+/// it). `zone` is called only if the file says `host`, so a test image, whose rule is fixed,
+/// never looks at the machine.
+fn resolve_console_conf(
+    text: &[u8],
+    zone: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let text = String::from_utf8(text.to_vec()).map_err(|_| "not UTF-8".to_string())?;
+    // A marker no file holds: if resolving changes nothing there is no `host` to resolve.
+    if sumi_config::console::resolve_host(&text, "\u{1}") == text {
+        return Ok(text);
+    }
+    Ok(sumi_config::console::resolve_host(&text, &zone()?))
+}
+
+/// The rule of the image being built at `root` ([`crate::timezone::image_rule`]), looked up once
+/// per run: every image of the run gets the same zone, and the warning is printed once.
+fn image_zone(root: &Path) -> Result<String, String> {
+    static ZONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(rule) = ZONE.get() {
+        return Ok(rule.clone());
+    }
+    let rule = crate::timezone::image_rule(root)?;
+    Ok(ZONE.get_or_init(|| rule).clone())
 }
 
 /// The page size: both boot modules are a whole number of pages (invariant B2).
@@ -1305,6 +1338,34 @@ mod tests {
             parts[2].len() == 4 && parts[2].parse::<u16>().is_ok(),
             "{date}"
         );
+    }
+
+    /// Phase 7.6 Task 3: the images' `etc/console.conf` has no `host`: the shipped file's is
+    /// replaced by the rule given (asked for once, and only for a file that says `host`), and a
+    /// test image's fixed rule is left as it is without asking.
+    #[test]
+    fn the_images_console_conf_is_resolved() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let shipped = fs::read(root.join("user/conf/console.conf")).unwrap();
+        let rule = "CET-1CEST,M3.5.0,M10.5.0/3";
+        let mut asked = 0;
+        let text = resolve_console_conf(&shipped, || {
+            asked += 1;
+            Ok(rule.to_string())
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+        assert!(!text.contains("= host"), "{text}");
+        let (settings, errors) = sumi_config::console::parse(&text);
+        assert_eq!(errors, vec![]);
+        assert_eq!(settings.timezone, sumi_tz::Rule::parse(rule).unwrap());
+        // The test configuration: a fixed rule, the machine never asked.
+        let fixed = fs::read(root.join("user/testconf/console.conf")).unwrap();
+        let same = resolve_console_conf(&fixed, || panic!("asked the machine")).unwrap();
+        assert_eq!(same.as_bytes(), fixed.as_slice());
+        // A zone that cannot be had fails the build, naming itself.
+        let err = resolve_console_conf(&shipped, || Err("conf/timezone.local: bad".into()));
+        assert_eq!(err, Err("conf/timezone.local: bad".to_string()));
     }
 
     #[test]

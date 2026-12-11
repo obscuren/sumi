@@ -2,7 +2,7 @@
 //! folder if none), in byte order of their names: the files given first, then each folder,
 //! under a `folder:` header when there are several. `-a` shows names that start with `.`;
 //! `-d` lists folders themselves; `-l` shows each one's mode, owner and group (names from
-//! `/svc/accounts` on Sumi, numbers on the Mac), size and time of the last change (UTC; `-` if
+//! `/svc/accounts` on Sumi, numbers on the Mac), size and time of the last change (in the zone of `TZ`, else the system's: UTC if neither says; `-` if
 //! its server keeps none, as `/boot` does). On a terminal the names go in columns, unless
 //! `-1`; anywhere else one a line.
 
@@ -19,6 +19,8 @@ struct Listing {
     long: bool,
     columns: Option<usize>,
     names: Names,
+    /// The zone the times are shown in (read only for a long listing).
+    zone: sumi_tz::Rule,
 }
 
 fn main() -> ExitCode {
@@ -49,6 +51,11 @@ fn main() -> ExitCode {
         long: args.has("l"),
         columns,
         names: Names::new(),
+        zone: if args.has("l") {
+            tools::system::local_zone()
+        } else {
+            sumi_tz::Rule::UTC
+        },
     };
     let mut out = Out::new("ls");
     let mut printed = !files.is_empty();
@@ -124,7 +131,7 @@ impl Listing {
                     self.names.user(platform::uid(m)).to_owned(),
                     self.names.group(platform::gid(m)).to_owned(),
                     m.len().to_string(),
-                    time_text(platform::mtime_ns(m)),
+                    tools::system::ls_time(platform::mtime_ns(m), &self.zone),
                     name.clone(),
                 ],
                 None => [
@@ -164,19 +171,4 @@ fn mode_text(m: &Metadata) -> String {
         s.push(if run { 't' } else { 'T' });
     }
     s
-}
-
-/// `2026-12-09 14:03` (UTC) for `ns` nanoseconds since 1970; `-` for 0 (none kept).
-fn time_text(ns: u64) -> String {
-    if ns == 0 {
-        return "-".into();
-    }
-    let secs = ns / 1_000_000_000;
-    let (days, rest) = (secs / 86_400, secs % 86_400);
-    let (y, m, d) = tools::system::civil(days);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
-        rest / 3600,
-        rest % 3600 / 60
-    )
 }
