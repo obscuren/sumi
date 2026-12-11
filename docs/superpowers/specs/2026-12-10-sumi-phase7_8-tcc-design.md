@@ -866,8 +866,12 @@ its own test.
 - 78-D13. `third_party/tcc` leaves out `tests/`, `win32/`, `examples/`. *Cost:* upstream's own
   test suite is not at hand; it is fetched again if wanted.
 - 78-D14. `sumi-posix`: `open` honours the mode with a `umask` of 022, by create-then-set;
-  `chmod`, `umask`, `readlink` are answered, `fchmod` is not. *Cost:* a moment in which a new
-  executable is still 0644; a program that needs `fchmod` gets `ENOSYS`.
+  `chmod`, `umask`, `readlink` are answered, `fchmod` is not. *Cost* (restated by the final
+  review, 2026-12-11): confidentiality. A file created `0600` (`mkstemp` in `/tmp`) is `0644`
+  between the exclusive create and the `SetMode`, and `ramfsd` checks read at `open`, so
+  another user who opens it in that moment keeps read access after the mode narrows (still
+  narrower than 7.7, where every new file stayed 0644). A create that carries its mode would
+  close it (a follow-up). And a program that needs `fchmod` gets `ENOSYS`.
 - 78-D15. The layout rules move into `sumi-elf` and run on Sumi through `elfcheck`. *Cost:* a
   refactor of tested code with no change in behaviour.
 - 78-D16. TCC, the headers and the static set are in the shipped image, not only the test one.

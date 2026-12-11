@@ -37,7 +37,11 @@
 //!   own job: `ramfsd`, for a file of `/tmp` or a home whose execute bit the process has).
 //!   Either is frozen: nobody writes it again. The answer, whichever it is, is kept with the
 //!   descriptor and closed with it, and every later mapping of the descriptor comes from
-//!   that one object, so a library is loaded from one moment of its file.
+//!   that one object, so every page mapped from the descriptor is of one moment of its file.
+//!   Not all musl reads of a library is: its linker reads the ELF header and the program
+//!   headers with `read`/`pread`, from the file, and maps a library whose lowest segment is
+//!   writable as a copy read from the file before any object is asked for (Task 6's review,
+//!   m4).
 //! - **A file, to read or to run** (`PROT_READ`, with or without `PROT_EXEC`; `PROT_NONE`
 //!   is read as `PROT_READ`), `MAP_PRIVATE` or `MAP_SHARED`: pages of the descriptor's
 //!   object, mapped in place. Nothing is copied, and every process that maps the object has

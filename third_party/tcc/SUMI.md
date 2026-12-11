@@ -110,7 +110,10 @@ in `tcc.h`, `libtcc.c` and `tccelf.c` against this list.
    would compile into its own memory and run the code there (`-run`), memory that is written
    and then executed, which Sumi never allows (invariant T8; the spec's anti-goals). Without
    `TCC_IS_NATIVE`, `-run` gives TCC's own error (`-run is not available in a cross
-   compiler`), and `tccrun.c` and the `dlopen`/`dlsym` paths compile to nothing.
+   compiler`), and `tccrun.c` and the `dlopen`/`dlsym` paths compile to nothing. The words
+   are upstream's and misleading here: TCC on Sumi is a native compiler that only lacks
+   `-run`. They are left as they are (the spec chose TCC's own message; new words would be a
+   seventh patch for a message; the 7.8 final review, Minor 7).
 2. **RELRO ends on a page** (`tccelf.c`, `layout_sections`; phase 7.8 Task 9, ruling 78-B3).
    After the last RELRO section, real padding (zeros in the file) up to the next page
    boundary, so the RELRO `PT_LOAD`'s size in the file and in memory reaches the page's end,
@@ -223,7 +226,9 @@ own folder `sumi/` (`Only in third_party/tcc: sumi`), and nothing else.
   `GPL-3.0-or-later WITH GCC-exception-3.1`). It is kept in `libtcc1.a` (owner: "Sure keep it").
   The exception lets programs that are linked against it be licensed as their authors choose.
 - `include/stdatomic.h`: Apache-2.0 with the LLVM exception (derived from clang's header).
-- The rest of `include/` and `lib/` is under TCC's own licence unless a file's header says
-  otherwise.
+- `lib/bcheck.c` (the bounds checker, not built for Sumi): LGPL 2 or later (its header).
+- `lib/armeabi.c` (ARM's run-time helpers, not built for Sumi): MIT (its header).
+- The rest of `include/` and `lib/` is under TCC's own licence (LGPL 2.1) unless a file's
+  header says otherwise.
 
 TCC ships in the image with its licence files; Sumi's own repository stays MIT.
