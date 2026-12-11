@@ -2431,6 +2431,11 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         d->ehfr = phnum++;
     if (d->relro)
         d->relro = phnum++;
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 3: PT_GNU_STACK always, never executable (SUMI.md) */
+    /* Whatever the inputs carry (a .note.GNU-stack, an executable one, or none): the
+       header is written, PF_R | PF_W, with no size (the default main stack). */
+    s1->seen_execstack = SHF_ALLOC | SHF_WRITE;
+#endif
     if (s1->seen_execstack)
         execstack = phnum++;
     d->phnum = phnum;
@@ -2540,6 +2545,20 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         if (s->sh_type == SHT_NOTE) {
             update_phdr(&d->phdr[d->notes], PT_NOTE, s, addr, file_offset);
         }
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 2: the RELRO run ends on a page (SUMI.md) */
+        /* After the last RELRO section, real padding (zeros in the file) up to the next
+           page: the RELRO PT_LOAD and PT_GNU_RELRO reach the page's end in the file and in
+           memory, so all of the run's pages, and nothing else, can be made read-only. */
+        if ((f & SHFX_RELRO) && (i + 1 == s1->nb_sections
+                || !(sec_order[i + 1 + s1->nb_sections] & SHFX_RELRO))) {
+            tmp = addr;
+            addr = (addr + ELF_PAGE_SIZE - 1) & ~(addr_t)(ELF_PAGE_SIZE - 1);
+            file_offset += (int)(addr - tmp);
+            if (ph)
+                update_phdr(ph, 0, 0, addr, file_offset);
+            update_phdr(&d->phdr[d->relro], PT_GNU_RELRO, s, addr, file_offset);
+        }
+#endif
     }
 
     /* Fill other headers */

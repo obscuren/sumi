@@ -186,6 +186,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #endif
 
 /* only native compiler supports -run */
+#ifndef CONFIG_TCC_SUMI /* Sumi patch 1: no -run, TCC_IS_NATIVE never defined (SUMI.md) */
 #if defined _WIN32 == defined TCC_TARGET_PE \
     && defined __APPLE__ == defined TCC_TARGET_MACHO
 # if defined __i386__ && defined TCC_TARGET_I386
@@ -200,6 +201,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #  define TCC_IS_NATIVE
 # endif
 #endif
+#endif /* CONFIG_TCC_SUMI */
 
 #if defined CONFIG_TCC_BACKTRACE && CONFIG_TCC_BACKTRACE==0
 # undef CONFIG_TCC_BACKTRACE

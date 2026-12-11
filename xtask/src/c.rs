@@ -205,7 +205,6 @@ pub fn link_command(
 /// run that ends on a page boundary, where the static programs' script would leave the
 /// dynamic sections wherever they fell. `libs` are the program's own libraries
 /// ([`build_so`]), which it then names before `libc.so`.
-#[cfg(test)]
 pub fn dynamic_link_command(
     rust_lld: &Path,
     crt: &Path,
