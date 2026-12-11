@@ -7,12 +7,17 @@
 //! - **TIME** is the CPU time its threads used, live and ended.
 //! - **COMMAND** is the command line its starter declared (`std`'s `Command` passes its
 //!   arguments joined by spaces, cut at 256 bytes with `…` last), else its name in brackets
-//!   (the services, which `init` starts with none, and a shell `logind` starts).
+//!   (the services, which `init` starts with none; a shell `logind` starts shows its path,
+//!   `/bin/fude`).
 //!
 //! Every column but the last is as wide as its widest value, its header included; the columns
 //! are two spaces apart; the rows go in pid order.
 
 use sumi_abi::ProcessInfo;
+
+/// What `ps` says, and exits 1 with, when it has neither a `session` nor a `job` handle: a
+/// root program `sudo` starts (`sudo ps`) gets neither (ruling 76-T4c-sudo).
+pub const NO_SESSION: &str = "no session here; use ps -a to list every process";
 
 /// The space between two columns.
 const GAP: &str = "  ";

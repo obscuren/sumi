@@ -1411,7 +1411,7 @@ fn only_gives_the_program_a_narrowed_view() {
 }
 
 /// Every program a launch starts unnarrowed gets the session (phase 7.6 Task 4c, spec §5.4):
-/// a pipeline's stages and a background one alike, so `ps` lists the session's processes.
+/// each stage of a pipeline and a plain command alike, so `ps` lists the session's processes.
 #[test]
 fn launches_get_the_session() {
     let mut h = Harness::new(true);

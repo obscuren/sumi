@@ -399,11 +399,11 @@ mod sumi {
     ///
     /// # Errors
     ///
-    /// Neither handle, or the kernel's refusal.
+    /// Neither handle ([`crate::ps::NO_SESSION`]), or the kernel's refusal.
     pub fn own_processes() -> io::Result<Vec<ProcessInfo>> {
         let held = startup::take("session")
             .or_else(|| startup::take("job"))
-            .ok_or_else(|| io::Error::other("no session or job to list"))?;
+            .ok_or_else(|| io::Error::other(crate::ps::NO_SESSION))?;
         snapshot(Handle(held.as_raw_handle()))
     }
 

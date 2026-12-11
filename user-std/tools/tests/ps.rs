@@ -6,7 +6,7 @@
 mod common;
 use common::{Dir, ok};
 use sumi_abi::ProcessInfo;
-use tools::ps::{mem, table, time};
+use tools::ps::{NO_SESSION, mem, table, time};
 
 const PS: &str = env!("CARGO_BIN_EXE_ps");
 const MIB_PAGES: u64 = 256;
@@ -100,4 +100,18 @@ fn ps_help_says_what_it_leaves_out() {
     assert!(help.contains("device memory"), "{help}");
     assert!(help.contains("sudo fude"), "{help}");
     assert!(help.contains("-a"), "{help}");
+}
+
+/// Ruling 76-T4c-sudo: `sudo ps` (a root program has neither `session` nor `job`) says where
+/// to look instead; `reason` keeps the line as it is.
+#[test]
+fn ps_without_a_session_points_to_dash_a() {
+    assert_eq!(
+        NO_SESSION,
+        "no session here; use ps -a to list every process"
+    );
+    assert_eq!(
+        tools::reason(&std::io::Error::other(NO_SESSION)),
+        NO_SESSION
+    );
 }

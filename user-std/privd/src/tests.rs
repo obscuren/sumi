@@ -1471,3 +1471,42 @@ fn process_list_parts_fit() {
     let part = ProcessesPart::decode(&none[0]).unwrap();
     assert!(part.last && part.entries.is_empty());
 }
+
+/// Phase 7.6 Task 4c fix round 1 (review I1, ruling 76-T4c-snap): each unread process list is
+/// a channel charged to `privd`, so one requesting app may hold at most
+/// [`SNAPSHOTS_PER_APP`] (2) at once: a third is `BUSY` (refused before any box, logged), any
+/// other app is not held up by it, and a list whose reader closed it frees a place; an end
+/// for an app with none changes nothing. The refusal's line names the action.
+#[test]
+fn third_unread_process_list_is_busy() {
+    assert_eq!(SNAPSHOTS_PER_APP, 2);
+    let mut lists = Snapshots::default();
+    assert!(!lists.full(7));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert!(!lists.full(7));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert!(lists.full(7));
+    assert_eq!(lists.admit(7), Err(sumi_proto::BUSY));
+    assert!(!lists.full(8));
+    assert_eq!(lists.admit(8), Ok(()));
+    // The reader closed one of app 7's: a place again, and only one.
+    lists.ended(7);
+    assert!(!lists.full(7));
+    assert_eq!(lists.admit(7), Ok(()));
+    assert_eq!(lists.admit(7), Err(sumi_proto::BUSY));
+    // Both closed (the app ended): two places.
+    lists.ended(7);
+    lists.ended(7);
+    assert_eq!(lists.admit(7), Ok(()));
+    assert_eq!(lists.admit(7), Ok(()));
+    lists.ended(9);
+    assert!(!lists.full(9));
+    assert_eq!(
+        outcome_line(
+            &Wanted::ListProcesses,
+            "shelltest",
+            &Outcome::Busy(snapshots_busy()),
+        ),
+        "processes.list  for shelltest: refused (2 unread process lists of this session)"
+    );
+}

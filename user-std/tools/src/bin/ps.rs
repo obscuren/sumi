@@ -6,7 +6,8 @@
 //! its user (`/svc/accounts`' names, a number for a uid with none), as `privd` answers
 //! `processes.list` after the admin box: a snapshot, never a handle.
 //!
-//! Exit status: 0 listed, 1 nothing to list from (no handle, or the kernel refused), 2 `-a`
+//! Exit status: 0 listed, 1 nothing to list from (no handle: `sudo ps`, which says to use
+//! `-a`; or the kernel refused), 2 `-a`
 //! refused (the policy, a wrong password, the box cancelled), 3 anything else.
 
 use std::process::ExitCode;

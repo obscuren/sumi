@@ -25,7 +25,8 @@
 //!   request to its grant's end; a second is `BUSY` before any box (pre-flight A6).
 //! - [`outcome_line`]: the line logged for each decision (`LOG_INFO`).
 //! - `processes.list` (phase 7.6 spec §5.4, `ps -a`): at most [`PROCESS_LIST_MAX`] processes,
-//!   in [`process_list_parts`], written on a fresh channel whose other end is the grant.
+//!   in [`process_list_parts`], written on a fresh channel whose other end is the grant;
+//!   [`Snapshots`]: at most [`SNAPSHOTS_PER_APP`] unread per requesting app.
 //! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
 //!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
 //!   the box shows), [`RootPrograms`] (at most [`ROOT_PROGRAMS_PER_APP`] live per requesting
@@ -464,6 +465,9 @@ pub enum Outcome {
     Withdrawn,
     /// An account change the box could not show whole ([`Decision::TooLong`]).
     TooLong,
+    /// The requesting app holds as many as it may of what this would make (phase 7.6 Task 4c
+    /// fix round 1: [`SNAPSHOTS_PER_APP`] unread process lists); refused before any box.
+    Busy(String),
     /// Something it needed failed (never a password or what the box was told).
     Failed(String),
 }
@@ -479,6 +483,7 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
         Outcome::Cancelled => "cancelled".to_string(),
         Outcome::Withdrawn => "withdrawn (the requester left)".to_string(),
         Outcome::TooLong => "refused (too long to show in the box)".to_string(),
+        Outcome::Busy(why) => format!("refused ({why})"),
         Outcome::Failed(why) => format!("failed ({why})"),
     };
     format!("{} {} for {user}: {what}", wanted.action(), wanted.target())
@@ -531,27 +536,51 @@ pub fn gives_job(path: &str) -> bool {
 /// them all.
 pub const ROOT_PROGRAMS_PER_APP: usize = 8;
 
-/// The live root programs per requesting app ([`ROOT_PROGRAMS_PER_APP`] at most each).
-/// `privd` admits one before it starts it, and calls [`RootPrograms::ended`] when the
-/// program's process ends (it watches a `WAIT` duplicate of the process handle on its port)
-/// or when the start failed.
+/// The most unread process lists (`processes.list`'s snapshots) one requesting app may hold
+/// at once (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap): each is a channel `privd`
+/// made, charged to `privd`'s job with its parts (up to about 1.4 MiB) until the requester
+/// closes its end, so without a bound one session could use up `privd`'s kernel bytes and
+/// every user's `sudo` and admin actions with them.
+pub const SNAPSHOTS_PER_APP: usize = 2;
+
+/// Why a `processes.list` past [`SNAPSHOTS_PER_APP`] is refused (its outcome line's words).
+pub fn snapshots_busy() -> String {
+    format!("{SNAPSHOTS_PER_APP} unread process lists of this session")
+}
+
+/// What `privd` holds for each requesting app, at most `MAX` at once: admitted before it is
+/// made, given back ([`PerApp::ended`]) when it ends (the serving loop watches each on its
+/// port) or was never made.
 #[derive(Debug, Default)]
-pub struct RootPrograms {
+pub struct PerApp<const MAX: usize> {
     live: BTreeMap<u64, usize>,
 }
 
-impl RootPrograms {
-    /// One more live root program for `app`: `BUSY` if it has [`ROOT_PROGRAMS_PER_APP`].
+/// The live root programs per requesting app ([`ROOT_PROGRAMS_PER_APP`] at most each).
+/// `privd` admits one before it starts it, and calls [`PerApp::ended`] when the program's
+/// process ends (it watches a `WAIT` duplicate of the process handle on its port) or when the
+/// start failed.
+pub type RootPrograms = PerApp<ROOT_PROGRAMS_PER_APP>;
+
+/// The unread process lists per requesting app ([`SNAPSHOTS_PER_APP`] at most each).
+/// `privd` admits one before it takes the snapshot, keeps its own end of the list's channel
+/// and calls [`PerApp::ended`] when the requester's end closes (`PEER_CLOSED` on `privd`'s,
+/// watched on its port: the reader closed it, or every process holding it ended) or when the
+/// snapshot failed.
+pub type Snapshots = PerApp<SNAPSHOTS_PER_APP>;
+
+impl<const MAX: usize> PerApp<MAX> {
+    /// One more for `app`: `BUSY` if it has `MAX`.
     pub fn admit(&mut self, app: u64) -> Result<(), Status> {
         let n = self.live.entry(app).or_insert(0);
-        if *n >= ROOT_PROGRAMS_PER_APP {
+        if *n >= MAX {
             return Err(BUSY);
         }
         *n += 1;
         Ok(())
     }
 
-    /// One of `app`'s root programs ended (or was never started).
+    /// One of `app`'s ended (or was never made).
     pub fn ended(&mut self, app: u64) {
         if let Some(n) = self.live.get_mut(&app) {
             *n = n.saturating_sub(1);
@@ -561,11 +590,9 @@ impl RootPrograms {
         }
     }
 
-    /// Whether `app` has as many live as it may (a request is refused before any box then).
+    /// Whether `app` has as many as it may (a request is refused before any box then).
     pub fn full(&self, app: u64) -> bool {
-        self.live
-            .get(&app)
-            .is_some_and(|&n| n >= ROOT_PROGRAMS_PER_APP)
+        self.live.get(&app).is_some_and(|&n| n >= MAX)
     }
 }
 

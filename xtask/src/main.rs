@@ -4276,15 +4276,12 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     // p1 (Task 4c): the session's processes: the shell, `/bin/fude` (`logind` starts it with
     // its path as its command line; pre-flight A17 expected `[fude]`, a shell started with
     // none), and itself, by the path Fude started it by (`std` passes its program as
-    // argument 0).
-    qemu::Step::Type("ps > p1.out\n"),
+    // argument 0). A `grep -c` of the two rows in `p1.out` itself (fix round 1, review
+    // minor 8: no other file's line can stand in for them).
+    qemu::Step::Type("ps > p1.out; grep -c -E '  /bin/(fude|ps)$' p1.out > p1c.out\n"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "/bin/fude",
-    },
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "/bin/ps",
+        text: "p1c.out: 2",
     },
     // p2: a background pipeline of the session is listed too.
     qemu::Step::Type("sleep 5 & ps > p2.out; kill %1\n"),
@@ -7167,13 +7164,7 @@ mod tests {
         for (steps, texts) in [
             (
                 FUDE_TOOLS,
-                &[
-                    "/bin/fude",
-                    "/bin/ps",
-                    "/bin/sleep 5",
-                    "p3.out:   PID",
-                    "p4c.out: 1",
-                ][..],
+                &["p1c.out: 2", "/bin/sleep 5", "p3.out:   PID", "p4c.out: 1"][..],
             ),
             (
                 LOGIN_ADMIN,
@@ -8339,8 +8330,7 @@ mod tests {
             "z7d.out: 13 CET",
             "z7d.out: 14 CEST",
             // p1 to p4: `ps`.
-            "/bin/fude",
-            "/bin/ps",
+            "p1c.out: 2",
             "/bin/sleep 5",
             "p3.out:   PID",
             "p4c.out: 1",

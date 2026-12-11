@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use privd::{
     AccountChanges, AccountGrant, Decision, How, Names, Outcome, Pending, Privilege, RootAccount,
-    RootPrograms, Wanted, Who, add_user_request, device_grant, home_of, outcome_line,
+    RootPrograms, Snapshots, Wanted, Who, add_user_request, device_grant, home_of, outcome_line,
     root_environment, startup_parts,
 };
 use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS, rights};
@@ -173,7 +173,13 @@ struct Shared {
     /// The root programs watched, by port key: the requesting app, and the `WAIT` duplicate of
     /// the process handle (closed at its end).
     watched: Mutex<BTreeMap<u64, (u64, Handle)>>,
-    /// The next key of a root program's end.
+    /// The unread process lists per requesting app (phase 7.6 Task 4c fix round 1, ruling
+    /// 76-T4c-snap).
+    snapshots: Mutex<Snapshots>,
+    /// The lists watched, by port key: the requesting app, and `privd`'s end of the list's
+    /// channel (closed when the requester's end closes, `PEER_CLOSED`).
+    lists: Mutex<BTreeMap<u64, (u64, Handle)>>,
+    /// The next key of a root program's end or of a list's channel.
     next_key: AtomicU64,
     /// The one account change under way (phase 7.6, ruling 76-D9): taken by a worker once the
     /// policy allows the change, handed to its grant or freed by the serving loop.
@@ -1016,11 +1022,35 @@ impl Shared {
     /// through the process list (`job_list` of the root job, at most
     /// [`privd::PROCESS_LIST_MAX`], then `process_info` of each; one that ended in between,
     /// `Invalid` by ruling 76-T4a-err, is left out), written as [`privd::process_list_parts`]
-    /// on a fresh channel whose other end is returned; `privd`'s end is closed after the last
-    /// part, so the reader sees the end. The parts fit the channel's queue (the test
-    /// `process_list_parts_fit`), so nothing waits for the reader. The channel is charged to
-    /// `privd`'s job until the requester reads it or closes it.
-    fn list_processes(&self) -> Result<Handle, String> {
+    /// on a fresh channel whose other end is returned. The parts fit the channel's queue (the
+    /// test `process_list_parts_fit`), so nothing waits for the reader, who stops at the part
+    /// marked last.
+    ///
+    /// **At most [`privd::SNAPSHOTS_PER_APP`] unread per requesting app** (phase 7.6 Task 4c
+    /// fix round 1, ruling 76-T4c-snap): the channel and its parts are charged to `privd`'s
+    /// job until the requester's end closes, so `privd` keeps its own end and watches it for
+    /// `PEER_CLOSED` on the serving loop's port ([`list_closed`] frees the place then: the
+    /// reader closed it, or every process that held it ended). Admitted before anything is
+    /// made (`BUSY` past that; `decide` refuses before the box when the app is full).
+    fn list_processes(&self, app: u64) -> Result<Handle, (Status, String)> {
+        let admitted = match self.snapshots.lock() {
+            Ok(mut s) => s.admit(app),
+            Err(_) => Err(UNAVAILABLE),
+        };
+        admitted.map_err(|status| (status, privd::snapshots_busy()))?;
+        let made = self.snapshot().and_then(|(ours, theirs)| {
+            self.watch_list(app, ours)
+                .map(|()| theirs)
+                .inspect_err(|_| close(&[theirs]))
+        });
+        if made.is_err() {
+            self.list_closed_for(app);
+        }
+        made.map_err(|why| (UNAVAILABLE, why))
+    }
+
+    /// The snapshot itself, on a fresh channel: both its ends, `privd`'s first.
+    fn snapshot(&self) -> Result<(Handle, Handle), String> {
         let job = self.process_list.ok_or("no process list")?;
         let mut pids = vec![0u64; privd::PROCESS_LIST_MAX];
         let count = job_list(job, &mut pids).map_err(|e| format!("job_list: {e:?}"))?;
@@ -1043,8 +1073,42 @@ impl Shared {
                 return Err(format!("its parts: {e:?}"));
             }
         }
+        Ok((ours, theirs))
+    }
+
+    /// Watches `privd`'s end `ours` of a list made for `app` for `PEER_CLOSED` on the serving
+    /// loop's port ([`list_closed`]). If it cannot be watched, `ours` is closed and an error
+    /// returned (the caller frees the place and closes the other end).
+    fn watch_list(&self, app: u64, ours: Handle) -> Result<(), String> {
+        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut l) = self.lists.lock() {
+            l.insert(key, (app, ours));
+        }
+        wait_async(ours, SIG_PEER_CLOSED, self.port, key).map_err(|e| {
+            if let Ok(mut l) = self.lists.lock() {
+                l.remove(&key);
+            }
+            close(&[ours]);
+            format!("its end cannot be watched: {e:?}")
+        })
+    }
+
+    /// One of `app`'s lists was closed by its reader (or never made).
+    fn list_closed_for(&self, app: u64) {
+        if let Ok(mut s) = self.snapshots.lock() {
+            s.ended(app);
+        }
+    }
+}
+
+/// The serving loop's part of a list's reader closing it (`key`, from [`Shared::watch_list`]):
+/// `privd`'s end closed (the channel and what it still queued are freed), its app's place
+/// freed. A key not watched (a root program's, or already done) is nothing.
+fn list_closed(shared: &Shared, key: u64) {
+    let entry = shared.lists.lock().ok().and_then(|mut l| l.remove(&key));
+    if let Some((app, ours)) = entry {
         close(&[ours]);
-        Ok(theirs)
+        shared.list_closed_for(app);
     }
 }
 
@@ -1236,6 +1300,19 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     if let Err(status) = lock {
         return (Reply::status(&header, status), None);
     }
+    // An app holding as many unread process lists as it may is refused before any box
+    // (phase 7.6 Task 4c fix round 1, ruling 76-T4c-snap); the grant admits it for good.
+    if wanted == Wanted::ListProcesses
+        && decision != Decision::Refused
+        && shared.snapshots.lock().map_or(true, |s| s.full(who.app))
+    {
+        return ended(
+            &mut run,
+            &user,
+            Outcome::Busy(privd::snapshots_busy()),
+            BUSY,
+        );
+    }
     let (rule, how): (Rule, How) = match decision {
         Decision::Refused => {
             return ended(
@@ -1303,9 +1380,9 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
             Err(e) => Err((UNAVAILABLE, format!("channel: {e:?}"), None)),
         },
         Wanted::ListProcesses => shared
-            .list_processes()
+            .list_processes(who.app)
             .map(|h| (0, vec![h]))
-            .map_err(|why| (UNAVAILABLE, why, None)),
+            .map_err(|(status, why)| (status, why, None)),
         Wanted::RunAsRoot { .. } => match run.take() {
             Some(r) => shared
                 .run_as_root(r, &who, &user)
@@ -1762,6 +1839,8 @@ pub fn main() -> ExitCode {
             port,
             root_programs: Mutex::new(RootPrograms::default()),
             watched: Mutex::new(BTreeMap::new()),
+            snapshots: Mutex::new(Snapshots::default()),
+            lists: Mutex::new(BTreeMap::new()),
             next_key: AtomicU64::new(KEY_ROOT_FIRST),
             changes: Mutex::new(AccountChanges::default()),
             process_list: boot.take("process_list"),
@@ -1787,6 +1866,7 @@ pub fn main() -> ExitCode {
             server.dispatch(&packet, &mut privd);
         } else if packet.key >= KEY_ROOT_FIRST {
             root_ended(&privd.shared, packet.key);
+            list_closed(&privd.shared, packet.key);
         }
         // Finished workers (their packets may be fewer than their answers).
         while let Ok(d) = finished.try_recv() {
