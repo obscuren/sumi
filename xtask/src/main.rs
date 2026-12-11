@@ -3580,7 +3580,8 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 ///   program greets as `second`.
 /// - **`dlopen` by its path** (`y3`, `y4`; `cgreet dlopen-path`), beside the image's
 ///   library the program was linked with: with the bit it loads and says `second`; after
-///   `chmod -x` it fails.
+///   `chmod -x` it fails, and musl's reason is the execute bit's `Permission denied`
+///   ([`DLOPEN_NOT_EXECUTABLE`]; Task 6's review, m8: any other failure would differ).
 const FUDE_CODE: &[qemu::Step] = &[
     // `checker` reports the two files in one pass, in its own order: the line on standard
     // error is met whenever it comes after the command is typed.
@@ -3660,9 +3661,14 @@ const FUDE_CODE: &[qemu::Step] = &[
     qemu::Step::Type("chmod -x libgreet.so; cgreet dlopen-path /tmp/libgreet.so > y4.out\n"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "y4.out: cgreet: dlopen-path failed",
+        text: DLOPEN_NOT_EXECUTABLE,
     },
 ];
+
+/// What `cgreet dlopen-path` says of the copy of `libgreet.so` in `/tmp` once its execute bit
+/// is gone ([`FUDE_CODE`], `y4.out`): musl's `dlerror()`, `EACCES` from `sumi-posix`'s `mmap`
+/// as for `y1` (not a missing file, nor a missing symbol).
+const DLOPEN_NOT_EXECUTABLE: &str = "y4.out: cgreet: dlopen-path failed: Error loading shared library /tmp/libgreet.so: Permission denied";
 
 /// What musl's linker says of a library in `/tmp` without its execute bit ([`FUDE_CODE`],
 /// `y1e.out`): `EACCES`, `sumi-posix`'s answer to `mmap` with `PROT_EXEC` on a file whose
@@ -3701,7 +3707,8 @@ const CODE_NOT_FOR_ROOT: &str = "x6e.out: sudo: /tmp/c: BAD_MESSAGE";
 ///   the compile is written down (`t13`, a measurement).
 /// - **Forty headers** (`t5`) compile, through the name `cc`.
 /// - **A compile that fails** (`t6`, Review Focus 1): TCC's own line with the file and the
-///   line, status 1, no output file.
+///   line, status 1, no output file. Status lines of 1 are written `1.` and pinned whole, so
+///   126, 127 or 137 cannot meet them (Task 10's review, m3).
 /// - **The execute bit** (`t7`, `t8`): `chmod -x` refuses the start (126), `chmod +x` runs it.
 /// - **Overwritten while it runs** (`t9`, pre-flight A3): `wait.c` (`cwait`'s source)
 ///   compiled by TCC prints its first line; only then is its file overwritten in place by the
@@ -3710,7 +3717,9 @@ const CODE_NOT_FOR_ROOT: &str = "x6e.out: sudo: /tmp/c: BAD_MESSAGE";
 /// - **RELRO** (`t10`): a store into a constant table of function pointers, which TCC put in
 ///   the RELRO run (it needs a relative relocation), kills the program at a page fault (the
 ///   kernel's kill line, allowed only around this step; 137) and `relro: stored` is never
-///   written.
+///   written. The program writes and flushes `relro: storing` just before the store, and the
+///   step waits for it, so the fault is the store's and not one of the start's (with `const`
+///   dropped from the table the store went through and the boot failed on `relro: stored`).
 /// - **`elfcheck`** (`t11`) passes the program TCC wrote, by the build's own rules.
 /// - **`-run`** (`t12`) is refused with TCC's message (patch 1), status 1.
 const FUDE_TCC: &[qemu::Step] = &[
@@ -3767,7 +3776,7 @@ const FUDE_TCC: &[qemu::Step] = &[
         text: "t5.out: 0",
     },
     qemu::Step::Type(
-        "tcc -o b /sys/share/test/tcc/bad.c 2> t6e.out; echo $? > t6.out; ls b; echo $? > t6l.out\n",
+        "tcc -o b /sys/share/test/tcc/bad.c 2> t6e.out; echo $?. > t6.out; ls b; echo $? > t6l.out\n",
     ),
     qemu::Step::SeenAfter {
         tag: "checker",
@@ -3775,7 +3784,7 @@ const FUDE_TCC: &[qemu::Step] = &[
     },
     qemu::Step::SeenAfter {
         tag: "checker",
-        text: "t6.out: 1",
+        text: "t6.out: 1.",
     },
     qemu::Step::ExpectAtLeast {
         tag: "checker",
@@ -3823,6 +3832,12 @@ const FUDE_TCC: &[qemu::Step] = &[
         text: KILLED,
     },
     qemu::Step::Type("tcc -o k /sys/share/test/tcc/relro.c; ./k > t10.out; echo $? > t10s.out\n"),
+    // Written and flushed just before the store: the fault below is the store's, not one of
+    // the start's (Task 10's review, m1). `checker` may log it before or after the kill line.
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "t10.out: relro: storing",
+    },
     qemu::Step::Expect {
         tag: "user",
         text: TCC_RELRO_KILLED,
@@ -3841,14 +3856,14 @@ const FUDE_TCC: &[qemu::Step] = &[
         text: "t11.out: elfcheck: /tmp/h: ok",
     },
     // `checker` reports the two files in one pass, in its own order.
-    qemu::Step::Type("tcc -run /tmp/r.c 2> t12e.out; echo $? > t12.out\n"),
+    qemu::Step::Type("tcc -run /tmp/r.c 2> t12e.out; echo $?. > t12.out\n"),
     qemu::Step::SeenAfter {
         tag: "checker",
         text: TCC_RUN_REFUSED,
     },
     qemu::Step::Expect {
         tag: "checker",
-        text: "t12.out: 1",
+        text: "t12.out: 1.",
     },
 ];
 
@@ -3966,7 +3981,8 @@ const FUDE_TCC_LIBS: &[qemu::Step] = &[
 ///   this step; 137), and `relro: stored` is never written. In a static link the table
 ///   needs no run-time relocation, so TCC puts it in read-only data, not in the RELRO run:
 ///   this step shows read-only data, **not** RELRO (ruling 78-B4; the dynamic `t10` of
-///   `fude-tcc` shows RELRO).
+///   `fude-tcc` shows RELRO). As in `t10`, `relro: storing`, written just before the store,
+///   is waited for, so the fault is the store's.
 /// - **`elfcheck static`** (`s6`) passes the static hello, by the build's own rules.
 const FUDE_TCC_STATIC: &[qemu::Step] = &[
     // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
@@ -4026,6 +4042,11 @@ const FUDE_TCC_STATIC: &[qemu::Step] = &[
     qemu::Step::Type(
         "tcc -static -o ks /sys/share/test/tcc/relro.c; ./ks > s5.out; echo $? > s5s.out\n",
     ),
+    // As `t10`: the line written just before the store brackets the fault to it.
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s5.out: relro: storing",
+    },
     qemu::Step::Expect {
         tag: "user",
         text: TCC_STATIC_STORE_KILLED,
@@ -6464,6 +6485,7 @@ mod tests {
             CODE_TOO_SHORT,
             CODE_NOT_FOR_ROOT,
             LIBRARY_NOT_EXECUTABLE,
+            DLOPEN_NOT_EXECUTABLE,
         ] {
             assert!(
                 line.len() <= 128,
@@ -6532,6 +6554,10 @@ mod tests {
                 qemu::Step::Type(
                     "tcc -o k /sys/share/test/tcc/relro.c; ./k > t10.out; echo $? > t10s.out\n",
                 ),
+                qemu::Step::SeenAfter {
+                    tag: "checker",
+                    text: "t10.out: relro: storing",
+                },
                 qemu::Step::Expect {
                     tag: "user",
                     text: TCC_RELRO_KILLED,
@@ -6581,6 +6607,26 @@ mod tests {
         }
         assert!(TCC_RUN_REFUSED.ends_with(tcc::RUN_REFUSED));
         assert!(TCC_BAD_LINE.contains("bad.c:3: error:"));
+        // The status pins of 1 are whole: `checker`'s line for 126, 127 or 137 does not meet
+        // them (Task 10's review, m3).
+        for (file, pin) in [("t6", "t6.out: 1."), ("t12", "t12.out: 1.")] {
+            assert!(
+                lines.iter().any(|step| matches!(
+                    *step,
+                    qemu::Step::Expect { tag: "checker", text } | qemu::Step::SeenAfter { tag: "checker", text }
+                        if text == pin
+                )),
+                "{pin}"
+            );
+            assert!(
+                lines.iter().any(|step| matches!(*step, qemu::Step::Type(t)
+                    if t.contains(&format!("echo $?. > {file}.out")))),
+                "{file}"
+            );
+            for status in [126, 127, 137] {
+                assert!(!format!("{file}.out: {status}.").contains(pin), "{pin}");
+            }
+        }
     }
 
     /// Phase 7.8 Task 10 (ruling 78-B7, 78-B8): `fude-tcc-libs`, the ninth fude boot, is a
@@ -6658,6 +6704,10 @@ mod tests {
                 qemu::Step::Type(
                     "tcc -static -o ks /sys/share/test/tcc/relro.c; ./ks > s5.out; echo $? > s5s.out\n",
                 ),
+                qemu::Step::SeenAfter {
+                    tag: "checker",
+                    text: "s5.out: relro: storing",
+                },
                 qemu::Step::Expect {
                     tag: "user",
                     text: TCC_STATIC_STORE_KILLED,
