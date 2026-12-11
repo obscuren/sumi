@@ -15,7 +15,7 @@ use super::{Exited, Killed, child_job, ended, ended_within, receive, send, start
 use crate::ktest::ktest;
 use crate::mm::vmm::Access;
 use crate::object::channel::{self, End};
-use crate::object::job::{Job, LiveJob};
+use crate::object::job::{Job, LiveJob, SuspendToken};
 use crate::object::memory::{self, MemoryObject};
 use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched::ExitStatus;
@@ -511,6 +511,41 @@ fn shareable(elf: &[u8]) -> (usize, u64) {
     (shared.clone().count(), shared.map(pages).sum())
 }
 
+/// How many more page tables one child's image can need than another's. An image lies at a
+/// random page of its zone, so one of fewer than 512 pages needs one or two tables at each
+/// level under the PML4 (a page table, a page directory, a page-directory-pointer table):
+/// two where it crosses a 2 MiB, a 1 GiB or a 512 GiB boundary, and a 512 GiB boundary is
+/// the other two as well. So one child can need three more than another, and no more.
+const IMAGE_TABLES_APART: u64 = 3;
+
+/// That a child of `elf` started with its file's shareable pages shared costs its job
+/// `pages` frames fewer than one started with every page copied (`frames_shared` and
+/// `frames_copied`, from [`spawn_through`]), give or take the page tables of the image
+/// ([`IMAGE_TABLES_APART`]). Nothing else of the two children differs: each is counted in a
+/// job of its own before it ran any user code, so its main stack has no page yet and so no
+/// page table, and nothing else of it is placed at random (`elf` names no run-time linker,
+/// and the heap and the other zones are its runtime's, which has not run). The image spans
+/// fewer than 512 pages, as that bound needs.
+fn assert_shared_saves(elf: &[u8], frames_shared: u64, frames_copied: u64) {
+    let image = sumi_elf::parse(elf).expect("a program file");
+    let low = image.segments.iter().map(|s| s.vaddr / PAGE).min();
+    let high = image
+        .segments
+        .iter()
+        .map(|s| (s.vaddr + s.memsz).div_ceil(PAGE))
+        .max();
+    let span = high.zip(low).map(|(high, low)| high - low);
+    assert!(
+        span.is_some_and(|span| span < 512),
+        "the image spans {span:?} pages"
+    );
+    let (_, pages) = shareable(elf);
+    assert!(
+        frames_copied.abs_diff(frames_shared + pages) <= IMAGE_TABLES_APART,
+        "{frames_shared} frames shared, {frames_copied} copied, {pages} pages"
+    );
+}
+
 /// Whether `frame` is a page of `object`.
 fn page_of(object: &MemoryObject, frame: x86_64::PhysAddr) -> bool {
     (0..object.page_count()).any(|page| object.frame(page) == frame)
@@ -589,8 +624,9 @@ ktest!(shared_text_never_writable, {
 /// How a start through the system call went (`range_rules`' part `spawns`).
 #[derive(Debug, PartialEq)]
 enum Spawned {
-    /// The child ran: the records on the program's file and on the linker's while it ran,
-    /// and the frames of the job (`range_rules` and the child) then.
+    /// The child was loaded: the records on the program's file and on the linker's while it
+    /// was held, and the frames of its job then: the child's alone, before it ran any user
+    /// code (see [`spawn_through`]).
     Ran((usize, usize), u64),
     /// `spawn` refused it with this error (`range_rules` ended with 1390 plus its number).
     Refused(Error),
@@ -599,6 +635,12 @@ enum Spawned {
 /// Starts `elf`, with `interp` as its run-time linker, through the system call (`range_rules`'
 /// part `spawns`, which first sees a bad name refused), each handle with its rights, in a job
 /// of its own; how it went, and what was logged meanwhile. Nothing is left in the job.
+///
+/// The child goes into a job of its own under `range_rules`' (the handle `job`), suspended
+/// until its frames are counted: the count is what the loader made for the child alone, not
+/// how far its start had got (a main stack's first page, and the three page tables above it,
+/// come with the first touch) nor where `range_rules`' own zones fell. It is resumed before
+/// `range_rules` kills it, so it does run.
 fn spawn_through(
     elf: (&Arc<MemoryObject>, u32),
     interp: Option<(&Arc<MemoryObject>, u32)>,
@@ -609,7 +651,9 @@ fn spawn_through(
         objects.push((object, rights, "interp"));
     }
     let (ctl, mut handles, mut names) = part_bootstrap(&job, "spawns", &objects);
-    handles.push((Object::Job(job.clone()), JOB_RIGHTS));
+    let kid = Job::new_child(&job, JobLimits::UNLIMITED, false).expect("room for a job");
+    let mut held = Some(SuspendToken::new(&kid, &job).expect("room for a token"));
+    handles.push((Object::Job(kid.clone()), JOB_RIGHTS));
     names.extend_from_slice(b"job\0");
     let mut spawned = None;
     let log = crate::klog::capture(|| {
@@ -617,14 +661,19 @@ fn spawn_through(
         spawned = Some(match receive(&ctl) {
             Some(step) => {
                 assert_eq!(step, b"spawned", "range_rules' step");
-                assert_eq!(job.pids().len(), 2, "range_rules and its child");
+                assert_eq!(
+                    (job.pids().len(), kid.pids().len()),
+                    (1, 1),
+                    "range_rules, and its child in a job of its own"
+                );
                 let interp = interp.map(|(object, _)| object);
                 let counts = (elf.0.mappings(), interp.map_or(0, |o| o.mappings()));
                 assert_eq!(
                     (elf.0.writable(), interp.map_or(0, |o| o.writable())),
                     (0, 0)
                 );
-                let frames = job.usage().frames;
+                let frames = kid.usage().frames;
+                drop(held.take());
                 send(&ctl, b"end");
                 assert_held(&process);
                 Spawned::Ran(counts, frames)
@@ -643,8 +692,10 @@ fn spawn_through(
             }
         });
     });
-    drop(ctl);
-    assert!(job.pids().is_empty());
+    drop((ctl, held));
+    assert!(job.pids().is_empty() && kid.pids().is_empty());
+    assert_eq!(kid.usage(), JobLimits::default());
+    drop(kid);
     assert_eq!(job.usage(), JobLimits::default());
     (spawned.expect("it ran"), log)
 }
@@ -751,7 +802,7 @@ ktest!(spawn_from_a_frozen_copy_runs, {
     let holder = child_job();
     let copy = test_hooks::code_file(&holder, TEST_SPIN_ELF);
     let held = holder.usage();
-    let (records, pages) = shareable(TEST_SPIN_ELF);
+    let (records, _) = shareable(TEST_SPIN_ELF);
     assert!(records >= 2);
     let (copied, log) = spawn_through((&copy, test_hooks::COPIED_CODE_RIGHTS), None);
     let Spawned::Ran((on_copy, _), frames_copied) = copied else {
@@ -763,11 +814,7 @@ ktest!(spawn_from_a_frozen_copy_runs, {
         panic!("{shared:?}; log:\n{log}");
     };
     assert_eq!(on_copy, records, "EXECUTE and MAP: shared");
-    // Up to three page tables apart: the two children lie at different random places.
-    assert!(
-        frames_shared + pages <= frames_copied + 3,
-        "{frames_shared} frames shared, {frames_copied} copied, {pages} pages"
-    );
+    assert_shared_saves(TEST_SPIN_ELF, frames_shared, frames_copied);
     assert!(copy.is_frozen());
     assert_eq!((holder.usage(), copy.mappings()), (held, 0));
     drop(copy);
@@ -811,13 +858,9 @@ ktest!(copied_without_map, {
         (0, 0),
         "READ and EXECUTE without MAP: copied"
     );
-    // Fewer frames for the job when the pages are shared (up to three page tables apart:
-    // the two children lie at different random places).
-    let (_, pages) = shareable(TEST_SPIN_ELF);
-    assert!(
-        frames_shared + pages <= frames_copied + 3,
-        "{frames_shared} frames shared, {frames_copied} copied, {pages} pages"
-    );
+    // Fewer frames for the child's job when the pages are shared: as many fewer as there are
+    // shareable pages, give or take the image's page tables.
+    assert_shared_saves(TEST_SPIN_ELF, frames_shared, frames_copied);
     // A program and its run-time linker: each handle for its own file.
     assert_eq!(
         run((&linked, shared), Some((&stub, shared))).0,
