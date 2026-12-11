@@ -796,6 +796,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "procinfo_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_PROCINFO_RULES_ELF"),
+        place: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "wx_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_WX_RULES_ELF"),

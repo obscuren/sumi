@@ -1,10 +1,16 @@
 //! Job system calls: `job_create`, `job_list`, `job_kill`, `job_suspend`, `job_open_process`,
-//! `job_usage` and `job_info`, and the job lookup `spawn` uses.
+//! `job_usage`, `job_info` and `process_info`, and the job lookup `spawn` uses.
+//!
+//! `READ` on a job lists and describes its subtree (`job_list`, `job_usage`, `job_info`,
+//! `process_info`); `MANAGE` acts on it (`job_kill`, `job_suspend`, `job_open_process`).
+//! Neither implies the other (phase 7.6, invariants J5, J10).
 
 use alloc::sync::Arc;
 
 use sumi_abi::{
-    Error, Handle, JOB_NEW_APP, JobLimits, OPENED_PROCESS_RIGHTS, SUSPEND_TOKEN_RIGHTS, rights,
+    Error, Handle, JOB_NEW_APP, JobLimits, OPENED_PROCESS_RIGHTS, PROCESS_ENDED, PROCESS_RUNNING,
+    PROCESS_SUSPENDED, ProcessInfo, SPAWN_CMDLINE_MAX, SPAWN_NAME_MAX, SUSPEND_TOKEN_RIGHTS,
+    rights,
 };
 
 use super::{handle_arg, lookup};
@@ -12,6 +18,7 @@ use crate::object::handle::HandleTable;
 use crate::object::job::{Job, LiveJob, SuspendToken};
 use crate::object::{APP_JOB_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched;
+use crate::user::process::Process;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
 /// The job `h` names, if `h` holds `required`: a holder, so the job cannot die while the call
@@ -76,10 +83,10 @@ pub(super) fn job_create(parent: u64, limits: u64, flags: u64) -> Result<u64, Er
 }
 
 /// `job_list(h, pids_out, cap)`: writes the pids of the live processes in the subtree of the
-/// job `h` (with `MANAGE`) to `pids_out`, at most `cap` of them; returns how many there are.
+/// job `h` (with `READ`) to `pids_out`, at most `cap` of them; returns how many there are.
 /// `Fault` unless `cap` pids fit in writable user memory at `pids_out`, checked first.
 pub(super) fn job_list(h: u64, pids_out: u64, cap: u64) -> Result<u64, Error> {
-    let job = caller_job(h, rights::MANAGE)?;
+    let job = caller_job(h, rights::READ)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;
     let len = cap.checked_mul(8).ok_or(Error::Fault)?;
     check_user_writable(&caller.space(), pids_out, len)?;
@@ -140,22 +147,71 @@ pub(super) fn job_suspend(h: u64) -> Result<u64, Error> {
     Ok(h?.0)
 }
 
-/// `job_usage(h, out)`: writes the usage of the subtree of the job `h` (with `MANAGE`) to
+/// `job_usage(h, out)`: writes the usage of the subtree of the job `h` (with `READ`) to
 /// `out`, as the image of a [`JobLimits`] (`max_priority` and the reserves 0: neither a
 /// ceiling nor a reserve is a usage). Returns 0; `Fault` if `out` is not writable.
 pub(super) fn job_usage(h: u64, out: u64) -> Result<u64, Error> {
-    let job = caller_job(h, rights::MANAGE)?;
+    let job = caller_job(h, rights::READ)?;
     copy_to_user(out, &job.usage().to_bytes())?;
     Ok(0)
 }
 
-/// `job_info(h, out)`: writes the caps in force for the job `h` (with `MANAGE`) and its own
+/// `job_info(h, out)`: writes the caps in force for the job `h` (with `READ`) and its own
 /// reserves to `out`, as the image of a [`JobLimits`] ([`Job::caps_in_force`]). Returns 0;
 /// `Fault` if `out` is not writable.
 pub(super) fn job_info(h: u64, out: u64) -> Result<u64, Error> {
-    let job = caller_job(h, rights::MANAGE)?;
+    let job = caller_job(h, rights::READ)?;
     copy_to_user(out, &job.caps_in_force().to_bytes())?;
     Ok(0)
+}
+
+/// `process_info(h, pid, out)`: writes what the kernel keeps of the live process `pid` in the
+/// subtree of the job `h` (with `READ`) to `out`, as the image of a [`ProcessInfo`]
+/// ([`describe`]). Returns 0. `Invalid` if no such process is in that subtree (one that has
+/// ended and released what it held is in none), then `Fault` if `out` is not writable. It
+/// reads none of the process's memory, and takes no lock of its address space (invariants
+/// H7, J14).
+pub(super) fn process_info(h: u64, pid: u64, out: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::READ)?;
+    let process = job.find_process(pid).ok_or(Error::Invalid)?;
+    let info = describe(&process);
+    // A last reference to the process may go here, with no lock held.
+    drop(process);
+    copy_to_user(out, &info.to_bytes())?;
+    Ok(0)
+}
+
+/// What `process_info` tells of `process`: its own counts and what its starter declared.
+/// One hold of its list of threads (constant: the list keeps its length), the rest atomics.
+fn describe(process: &Process) -> ProcessInfo {
+    let (threads, ending) = process.thread_state();
+    let state = if ending {
+        PROCESS_ENDED
+    } else if process.job.is_suspended() {
+        PROCESS_SUSPENDED
+    } else {
+        PROCESS_RUNNING
+    };
+    let mut info = ProcessInfo {
+        pid: process.pid,
+        app: process.job.app(),
+        cpu_ns: process.cpu_ns(),
+        resident_pages: process.resident_pages(),
+        uid: process.identity.uid,
+        gid: process.identity.gid,
+        state,
+        threads: u32::try_from(threads).unwrap_or(u32::MAX),
+        ..ProcessInfo::EMPTY
+    };
+    let name = process.name.as_bytes();
+    let name = &name[..name.len().min(SPAWN_NAME_MAX)];
+    info.name[..name.len()].copy_from_slice(name);
+    info.name_len = name.len() as u32;
+    let cmdline = process.cmdline.as_bytes();
+    let cmdline = &cmdline[..cmdline.len().min(SPAWN_CMDLINE_MAX)];
+    info.cmdline[..cmdline.len()].copy_from_slice(cmdline);
+    info.cmdline_len = cmdline.len() as u32;
+    info
 }
 
 /// `job_open_process(h, pid)`: returns a handle with [`OPENED_PROCESS_RIGHTS`] (never

@@ -297,10 +297,15 @@ fn main() -> i64 {
         28,
         all.contains(&a_pid) && all.contains(&sibling) && all.contains(&child_pid)
     );
+    // Listing needs READ (phase 7.6), killing MANAGE.
+    let Ok(no_read) = handle_duplicate(job, JOB_RIGHTS & !rights::READ) else {
+        return 29;
+    };
     check!(
         29,
-        job_list(no_manage, &mut listed) == Err(Error::AccessDenied)
+        job_list(no_read, &mut listed) == Err(Error::AccessDenied)
     );
+    let _ = handle_close(no_read);
     check!(29, job_kill(no_manage) == Err(Error::AccessDenied));
     check!(30, job_list_raw(sub, KERNEL_PTR, 1) == Error::Fault as i64);
     check!(30, job_list_raw(sub, KERNEL_PTR, 0) == 2);

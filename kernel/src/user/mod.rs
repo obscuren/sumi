@@ -269,6 +269,11 @@ pub static TEST_QUOTA_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_QUOTA_RU
 #[cfg(feature = "ktest")]
 pub static TEST_JOB_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_JOB_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): `READ` on jobs and `process_info` (phase 7.6), one part
+/// per run, named by its bootstrap (`kernel/src/user/tests/procinfo.rs`).
+#[cfg(feature = "ktest")]
+pub static TEST_PROCINFO_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PROCINFO_RULES_ELF"));
+
 /// Test fixture (`user/testprogs`): one side of the W^X-across-mappings test, stepped by the
 /// test through `ctl`: the `writer`, which maps the object writable, or the `executor`, which
 /// is given `EXECUTE` and maps it executable once it may.
@@ -595,6 +600,7 @@ pub(crate) mod tests {
 
     mod freeze;
     mod modules;
+    mod procinfo;
     mod ranges;
     mod slices;
 
@@ -1916,8 +1922,9 @@ pub(crate) mod tests {
                 Identity::ROOT,
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
-                    // READ only so that it can make a READ-only duplicate.
-                    (Object::Job(job.clone()), JOB_RIGHTS | rights::READ),
+                    // `READ` among them (phase 7.6): it describes, and a `READ`-only
+                    // duplicate does too.
+                    (Object::Job(job.clone()), JOB_RIGHTS),
                 ],
                 b"debug_log\0job\0",
             )
@@ -2836,7 +2843,11 @@ pub(crate) mod tests {
                 Identity::ROOT,
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
-                    (Object::Job(job.clone()), rights::MANAGE | rights::SPAWN),
+                    // `READ` for `job_usage` (phase 7.6: `MANAGE` no longer describes).
+                    (
+                        Object::Job(job.clone()),
+                        rights::MANAGE | rights::SPAWN | rights::READ
+                    ),
                     (Object::Memory(elf), test_hooks::COPIED_CODE_RIGHTS),
                 ],
                 b"debug_log\0job\0elf\0",

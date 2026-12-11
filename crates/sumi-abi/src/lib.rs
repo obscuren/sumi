@@ -204,15 +204,15 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// (it needs [`rights::READ`] here, and [`rights::EXECUTE`] further on); for
 /// `args.interp_vmo`, unless it is 0, the same (it needs [`rights::READ`]); `Invalid` if
 /// `nhandles` passes [`SPAWN_MAX_HANDLES`], `names_len` passes [`SPAWN_NAMES_MAX`], `name_len`
-/// passes [`SPAWN_NAME_MAX`] or
+/// passes [`SPAWN_NAME_MAX`], `cmdline_len` passes [`SPAWN_CMDLINE_MAX`] or
 /// `names_len + startup_len` passes [`MSG_MAX_BYTES`]; `Fault` if
 /// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
 /// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
-/// the handle list, the names or the name are not readable, `out_process` is not writable, or
-/// the start-up bytes are not readable; `Invalid` if the name is not UTF-8 or holds a
-/// character [`process_name_ok`]
-/// refuses, the names do not match the handles, or two
+/// the handle list, the names, the name or the command line are not readable, `out_process`
+/// is not writable, or the start-up bytes are not readable; `Invalid` if the name is not
+/// UTF-8 or holds a character [`process_name_ok`] refuses, the command line the same, the
+/// names do not match the handles, or two
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); `Invalid` if `args.elf_vmo` or
@@ -282,7 +282,8 @@ pub const SYS_PROCESS_KILL: u64 = 21;
 pub const SYS_JOB_CREATE: u64 = 22;
 /// `job_list(h, pids_out: *mut u64, cap)`: writes the pids of the live processes in the job
 /// `h` and every job below it to `pids_out`, at most `cap` of them, and returns how many there
-/// are, which may be more than `cap`. `h` needs [`rights::MANAGE`]. A process is listed from
+/// are, which may be more than `cap`. `h` needs [`rights::READ`] (phase 7.6: `MANAGE` alone no
+/// longer lists). A process is listed from
 /// the moment it is made until it has ended and released what it held. Processes that start or
 /// end meanwhile may or may not be listed.
 ///
@@ -664,7 +665,7 @@ pub const SYS_VMO_CREATE_CHARGED: u64 = 58;
 /// small object costs it a page, and the next ones in that page nothing more; a job with no
 /// objects at all reads 0. While a call is building objects for the job, its usage briefly
 /// includes the most that call may take. `max_priority` is a ceiling, not a usage, and the reserves are not usages either:
-/// all three read 0. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to check
+/// all three read 0. `job` needs [`rights::READ`]. Returns 0. A supervisor uses it to check
 /// that a child's job is empty once the child has ended.
 ///
 /// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
@@ -675,7 +676,7 @@ pub const SYS_JOB_USAGE: u64 = 59;
 /// of the job's own cap and every ancestor's (so the root job's pools at most; kernel bytes are
 /// charged in whole heap pages, see [`SYS_JOB_USAGE`]), and
 /// `max_priority` the ceiling in force; and the job's own two reserves, as `job_create` was
-/// given them. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to size a
+/// given them. `job` needs [`rights::READ`]. Returns 0. A supervisor uses it to size a
 /// child's caps against its own.
 ///
 /// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
@@ -1001,6 +1002,34 @@ pub const SYS_VM_PROTECT: u64 = 76;
 /// [`SYS_HANDLE_DUPLICATE`]); `NoMemory` if the caller's handle table has no room for the new
 /// handle; `Busy` if the object is mapped writable anywhere, being written or pinned.
 pub const SYS_VMO_FREEZE: u64 = 77;
+/// `process_info(job, pid, out: *mut ProcessInfo)`: writes what the kernel keeps of the live
+/// process `pid` in the job `job` or a job below it to `out`, as an image of [`ProcessInfo`]
+/// (phase 7.6): its pid, app, user and group, how it stands ([`PROCESS_RUNNING`],
+/// [`PROCESS_SUSPENDED`] or [`PROCESS_ENDED`]), how many live threads it has, the CPU time
+/// its threads have used, its resident pages, its name and its command line. `job` needs
+/// [`rights::READ`]. Returns 0. It reads none of the process's memory: every field is the
+/// kernel's own count or what the process's starter declared.
+///
+/// - **CPU time** is counted at each switch and at each timer tick from the clock the
+///   scheduler reads (nanoseconds since boot): every live thread's, plus every ended
+///   thread's, kept by the process once the thread has ended. It never goes down; the
+///   running stretch of a thread on a core is counted at the next tick or switch there.
+/// - **Resident pages** are the user pages mapped present in its address space, counted as
+///   each page-table entry is set or cleared: a page shared with other processes (a
+///   program's code, a library) counts in each. Device memory (a physical memory object, the
+///   framebuffer) is not counted.
+/// - **The command line** is what the starter passed ([`SpawnArgs::cmdline`]), unchecked but
+///   for its length and characters: the starter's word, not a fact. Empty if it passed none.
+///
+/// A process is found from the moment it is made until it has ended and released what it
+/// held, as [`SYS_JOB_LIST`] lists it; a process that has begun to end reads
+/// [`PROCESS_ENDED`] meanwhile.
+///
+/// Errors, in order: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no
+/// live process `pid` is in that subtree (so a handle tells nothing of a process outside its
+/// subtree, nor of one that has ended: as [`SYS_JOB_OPEN_PROCESS`] answers); `Fault` if `out`
+/// is not writable user memory.
+pub const SYS_PROCESS_INFO: u64 = 78;
 
 /// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
 /// never [`rights::EXECUTE`].
@@ -1236,6 +1265,8 @@ pub const PORT_USER_PACKETS_MAX: usize = 4096;
 pub const TIMERS_PER_PROCESS: usize = 1024;
 /// Longest process name, and longest name of a bootstrap handle, in bytes.
 pub const SPAWN_NAME_MAX: usize = 32;
+/// Longest command line a process is started with ([`SpawnArgs::cmdline`]), in bytes.
+pub const SPAWN_CMDLINE_MAX: usize = 256;
 /// The one run-time linker Sumi has (musl's `libc.so` under the name C programs carry in
 /// their `PT_INTERP` header), as a path in the system image. Whoever starts a program whose
 /// file names an interpreter (`std`'s `Command`) accepts this path and no other, opens it
@@ -1258,6 +1289,42 @@ pub fn process_name_ok(name: &str) -> bool {
     })
 }
 
+/// The command line a starter declares for `args` ([`SpawnArgs::cmdline`]), written to the
+/// start of `out`; returns its length. The arguments are joined by one space; a character
+/// [`process_name_ok`] refuses (a control, a bidi override) becomes `?`, so the kernel takes
+/// whatever comes out (Review Focus 5: a start is never refused for its arguments). When the
+/// line does not fit in [`SPAWN_CMDLINE_MAX`] bytes it is cut on a character boundary, with
+/// `…` last, at most [`SPAWN_CMDLINE_MAX`] bytes in all. No arguments: 0.
+pub fn cmdline_of(args: &[&str], out: &mut [u8; SPAWN_CMDLINE_MAX]) -> usize {
+    const ELLIPSIS: &str = "…";
+    let mut len = 0;
+    // Where the line would end if it were cut now: the last character boundary that leaves
+    // room for the ellipsis.
+    let mut cut = 0;
+    let chars = args
+        .iter()
+        .enumerate()
+        .flat_map(|(i, arg)| (i > 0).then_some(' ').into_iter().chain(arg.chars()));
+    for c in chars {
+        let c = if process_name_ok(c.encode_utf8(&mut [0; 4])) {
+            c
+        } else {
+            '?'
+        };
+        let width = c.len_utf8();
+        if len + width > SPAWN_CMDLINE_MAX {
+            out[cut..cut + ELLIPSIS.len()].copy_from_slice(ELLIPSIS.as_bytes());
+            return cut + ELLIPSIS.len();
+        }
+        c.encode_utf8(&mut out[len..len + width]);
+        len += width;
+        if len + ELLIPSIS.len() <= SPAWN_CMDLINE_MAX {
+            cut = len;
+        }
+    }
+    len
+}
+
 /// Longest [`SpawnArgs::names`]: a name of at most [`SPAWN_NAME_MAX`] bytes and its NUL for
 /// each of [`SPAWN_MAX_HANDLES`] handles.
 pub const SPAWN_NAMES_MAX: usize = SPAWN_MAX_HANDLES * (SPAWN_NAME_MAX + 1);
@@ -1267,10 +1334,20 @@ pub const PROCESS_RIGHTS: u32 =
     rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
 /// The rights of a job handle `job_create` returns: never `INSPECT`, and no `WAIT` (a job has
-/// no signals).
-pub const JOB_RIGHTS: u32 = rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// no signals). `READ` lists and describes the job ([`SYS_JOB_LIST`], [`SYS_JOB_USAGE`],
+/// [`SYS_JOB_INFO`], [`SYS_PROCESS_INFO`]; phase 7.6), `MANAGE` acts on it.
+pub const JOB_RIGHTS: u32 =
+    rights::READ | rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a login session's `session` handle (phase 7.6): its job, to list and
+/// describe ([`rights::READ`]: [`SYS_JOB_LIST`], [`SYS_PROCESS_INFO`]), and to hand on. Never
+/// `MANAGE`, `SPAWN` or `INSPECT`: whoever holds it reads, and acts on nothing.
+pub const SESSION_RIGHTS: u32 = rights::READ | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of `privd`'s `process_list` handle (phase 7.6): the root job, to list and
+/// describe for a granted `ps -a`, and nothing else; it can be handed to `privd` once and not
+/// duplicated.
+pub const PROCESS_LIST_RIGHTS: u32 = rights::READ | rights::TRANSFER;
 /// The rights of a job handle `job_create` returns when the parent's handle holds
-/// [`rights::APP`], and of init's `root_job`: [`JOB_RIGHTS`] and `APP`.
+/// [`rights::APP`], and of init's `root_job`: [`JOB_RIGHTS`] (so `READ` too) and `APP`.
 pub const APP_JOB_RIGHTS: u32 = JOB_RIGHTS | rights::APP;
 /// `job_create` flag: the new job starts a new app (see [`SYS_JOB_CREATE`]). Needs
 /// [`rights::APP`] on the parent's handle.
@@ -1472,6 +1549,118 @@ impl ProcessStatus {
     }
 }
 
+/// [`ProcessInfo::state`]: the process runs (its threads may be blocked, but no suspend
+/// token holds its job).
+pub const PROCESS_RUNNING: u32 = 0;
+/// [`ProcessInfo::state`]: a suspend token holds its job ([`SYS_JOB_SUSPEND`]), its own or
+/// an ancestor's.
+pub const PROCESS_SUSPENDED: u32 = 1;
+/// [`ProcessInfo::state`]: it has begun to end, and has not released everything yet.
+pub const PROCESS_ENDED: u32 = 2;
+
+/// What [`SYS_PROCESS_INFO`] tells of a process (phase 7.6). The eight-byte fields come
+/// first, then the four-byte ones, then the texts: it has no padding, so its image is its
+/// bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct ProcessInfo {
+    pub pid: u64,
+    /// Its app ([`Stamp::app`]).
+    pub app: u64,
+    /// CPU time its threads have used, live and ended, in nanoseconds.
+    pub cpu_ns: u64,
+    /// User pages mapped present in its address space, device memory not counted.
+    pub resident_pages: u64,
+    pub uid: u32,
+    pub gid: u32,
+    /// [`PROCESS_RUNNING`], [`PROCESS_SUSPENDED`] or [`PROCESS_ENDED`].
+    pub state: u32,
+    /// How many of its threads are live (started, and not ending).
+    pub threads: u32,
+    /// How many bytes of `name` are its name.
+    pub name_len: u32,
+    /// How many bytes of `cmdline` are its command line (0: its starter declared none).
+    pub cmdline_len: u32,
+    /// Its name ([`SpawnArgs::name`]), zero-padded.
+    pub name: [u8; SPAWN_NAME_MAX],
+    /// Its command line ([`SpawnArgs::cmdline`]), zero-padded.
+    pub cmdline: [u8; SPAWN_CMDLINE_MAX],
+}
+
+impl ProcessInfo {
+    /// Every field 0.
+    pub const EMPTY: ProcessInfo = ProcessInfo {
+        pid: 0,
+        app: 0,
+        cpu_ns: 0,
+        resident_pages: 0,
+        uid: 0,
+        gid: 0,
+        state: 0,
+        threads: 0,
+        name_len: 0,
+        cmdline_len: 0,
+        name: [0; SPAWN_NAME_MAX],
+        cmdline: [0; SPAWN_CMDLINE_MAX],
+    };
+
+    /// The bytes of its name (at most the whole array, whatever `name_len` says).
+    pub fn name(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(SPAWN_NAME_MAX)]
+    }
+
+    /// The bytes of its command line (at most the whole array, whatever `cmdline_len` says).
+    pub fn cmdline(&self) -> &[u8] {
+        &self.cmdline[..(self.cmdline_len as usize).min(SPAWN_CMDLINE_MAX)]
+    }
+
+    /// The image of the value: its fields in order, with no padding (ruling R12).
+    pub fn to_bytes(&self) -> [u8; size_of::<ProcessInfo>()] {
+        let mut out = [0u8; size_of::<ProcessInfo>()];
+        let words = [self.pid, self.app, self.cpu_ns, self.resident_pages];
+        for (chunk, word) in out[..32].as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *chunk = word.to_ne_bytes();
+        }
+        let halves = [
+            self.uid,
+            self.gid,
+            self.state,
+            self.threads,
+            self.name_len,
+            self.cmdline_len,
+        ];
+        for (chunk, half) in out[32..56].as_chunks_mut::<4>().0.iter_mut().zip(halves) {
+            *chunk = half.to_ne_bytes();
+        }
+        out[56..56 + SPAWN_NAME_MAX].copy_from_slice(&self.name);
+        out[56 + SPAWN_NAME_MAX..].copy_from_slice(&self.cmdline);
+        out
+    }
+
+    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]).
+    pub fn from_bytes(bytes: &[u8; size_of::<ProcessInfo>()]) -> ProcessInfo {
+        let words = bytes[..32].as_chunks::<8>().0;
+        let halves = bytes[32..56].as_chunks::<4>().0;
+        let half = |i: usize| u32::from_ne_bytes(halves[i]);
+        let mut info = ProcessInfo {
+            pid: u64::from_ne_bytes(words[0]),
+            app: u64::from_ne_bytes(words[1]),
+            cpu_ns: u64::from_ne_bytes(words[2]),
+            resident_pages: u64::from_ne_bytes(words[3]),
+            uid: half(0),
+            gid: half(1),
+            state: half(2),
+            threads: half(3),
+            name_len: half(4),
+            cmdline_len: half(5),
+            ..ProcessInfo::EMPTY
+        };
+        info.name.copy_from_slice(&bytes[56..56 + SPAWN_NAME_MAX]);
+        info.cmdline.copy_from_slice(&bytes[56 + SPAWN_NAME_MAX..]);
+        info
+    }
+}
+
 /// The arguments of [`SYS_SPAWN`].
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -1506,6 +1695,13 @@ pub struct SpawnArgs {
     /// file names one (a `PT_INTERP` header), its ELF image from offset 0; needs
     /// [`rights::READ`]. Ignored for a program whose file names none.
     pub interp_vmo: u64,
+    /// The child's command line (phase 7.6): at most [`SPAWN_CMDLINE_MAX`] bytes of UTF-8,
+    /// as [`process_name_ok`] allows (no controls, no bidi overrides); none: no bytes. Copied
+    /// into the process and charged to `job`'s kernel bytes; [`SYS_PROCESS_INFO`] shows it.
+    /// The starter's word, which the kernel does not check against anything: `std` passes
+    /// the arguments ([`cmdline_of`]), a service starter usually none.
+    pub cmdline: *const u8,
+    pub cmdline_len: u32,
 }
 
 impl SpawnArgs {
@@ -1537,6 +1733,8 @@ impl SpawnArgs {
             startup: u64_at(offset_of!(SpawnArgs, startup)) as usize as *const u8,
             startup_len: u32_at(offset_of!(SpawnArgs, startup_len)),
             interp_vmo: u64_at(offset_of!(SpawnArgs, interp_vmo)),
+            cmdline: u64_at(offset_of!(SpawnArgs, cmdline)) as usize as *const u8,
+            cmdline_len: u32_at(offset_of!(SpawnArgs, cmdline_len)),
         }
     }
 }
@@ -2297,10 +2495,10 @@ mod tests {
             PROCESS_RIGHTS,
             rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER
         );
-        // No WAIT: a job has no signals (ruling R26).
+        // No WAIT: a job has no signals (ruling R26). `READ` lists and describes (phase 7.6).
         assert_eq!(
             JOB_RIGHTS,
-            rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
+            rights::READ | rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
         );
         // Starting a new app takes `APP`, which only `APP_JOB_RIGHTS` carry (hardening §4.6).
         assert_eq!(APP_JOB_RIGHTS, JOB_RIGHTS | rights::APP);
@@ -2965,7 +3163,7 @@ mod tests {
     #[test]
     fn spawn_args_layout_is_stable() {
         use core::mem::{align_of, offset_of, size_of};
-        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (104, 8));
+        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (120, 8));
         assert_eq!(
             [
                 offset_of!(SpawnArgs, job),
@@ -2981,9 +3179,12 @@ mod tests {
                 offset_of!(SpawnArgs, startup),
                 offset_of!(SpawnArgs, startup_len),
                 offset_of!(SpawnArgs, interp_vmo),
+                offset_of!(SpawnArgs, cmdline),
+                offset_of!(SpawnArgs, cmdline_len),
             ],
-            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96]
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112]
         );
+        assert_eq!(SPAWN_CMDLINE_MAX, 256);
         assert_eq!(
             (size_of::<SpawnIdentity>(), align_of::<SpawnIdentity>()),
             (88, 8)
@@ -3016,10 +3217,12 @@ mod tests {
             startup: 0xbbbb_bbbb_bbbb_bbbb as *const u8,
             startup_len: 0xcccc_cccc,
             interp_vmo: 0xdddd_dddd_dddd_dddd,
+            cmdline: 0xeeee_eeee_eeee_eeee as *const u8,
+            cmdline_len: 0xffff_fff0,
         };
         // The image user space would pass: each field stored where the compiler places it,
         // the padding left zero.
-        let mut bytes = [0u8; 104];
+        let mut bytes = [0u8; 120];
         let p = bytes.as_mut_ptr().cast::<SpawnArgs>();
         // SAFETY: `bytes` has room for a `SpawnArgs`; each write stores one field at its offset
         // inside it, unaligned.
@@ -3037,8 +3240,14 @@ mod tests {
             (&raw mut (*p).startup).write_unaligned(args.startup);
             (&raw mut (*p).startup_len).write_unaligned(args.startup_len);
             (&raw mut (*p).interp_vmo).write_unaligned(args.interp_vmo);
+            (&raw mut (*p).cmdline).write_unaligned(args.cmdline);
+            (&raw mut (*p).cmdline_len).write_unaligned(args.cmdline_len);
         }
         let back = SpawnArgs::from_bytes(&bytes);
+        assert_eq!(
+            (back.cmdline, back.cmdline_len),
+            (args.cmdline, args.cmdline_len)
+        );
         assert_eq!(
             (
                 back.job,
@@ -3124,6 +3333,128 @@ mod tests {
         assert_eq!(SYS_JOB_SUSPEND, 69);
         assert_eq!(SUSPEND_TOKEN_RIGHTS, rights::DUPLICATE | rights::TRANSFER);
         assert_eq!((rights::DUPLICATE, rights::TRANSFER), (1 << 4, 1 << 5));
+    }
+
+    /// Phase 7.6 (ruling 76-D21): `process_info`'s number and its image, which the kernel
+    /// writes whole: eight-byte fields first, then the four-byte ones, then the two texts, so
+    /// that it has no padding at all.
+    #[test]
+    fn process_info_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert_eq!(SYS_PROCESS_INFO, 78);
+        assert_eq!(
+            (size_of::<ProcessInfo>(), align_of::<ProcessInfo>()),
+            (344, 8)
+        );
+        assert_eq!(
+            [
+                offset_of!(ProcessInfo, pid),
+                offset_of!(ProcessInfo, app),
+                offset_of!(ProcessInfo, cpu_ns),
+                offset_of!(ProcessInfo, resident_pages),
+                offset_of!(ProcessInfo, uid),
+                offset_of!(ProcessInfo, gid),
+                offset_of!(ProcessInfo, state),
+                offset_of!(ProcessInfo, threads),
+                offset_of!(ProcessInfo, name_len),
+                offset_of!(ProcessInfo, cmdline_len),
+                offset_of!(ProcessInfo, name),
+                offset_of!(ProcessInfo, cmdline),
+            ],
+            [0, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 88]
+        );
+        assert_eq!(
+            (PROCESS_RUNNING, PROCESS_SUSPENDED, PROCESS_ENDED),
+            (0, 1, 2)
+        );
+        let mut info = ProcessInfo::EMPTY;
+        info.pid = 0x1111_2222_3333_4444;
+        info.app = 7;
+        info.cpu_ns = 1_500_000_000;
+        info.resident_pages = 42;
+        info.uid = 1000;
+        info.gid = 100;
+        info.state = PROCESS_SUSPENDED;
+        info.threads = 3;
+        info.name_len = 4;
+        info.name[..4].copy_from_slice(b"fude");
+        info.cmdline_len = 9;
+        info.cmdline[..9].copy_from_slice(b"fude -c x");
+        // The image reads back as the value, and is the value's bytes: no padding to fill.
+        let bytes = info.to_bytes();
+        assert_eq!(ProcessInfo::from_bytes(&bytes), info);
+        // SAFETY: `ProcessInfo` is plain data without padding; `bytes` is a full image.
+        let back: ProcessInfo = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, info);
+        assert_eq!(
+            (info.name(), info.cmdline()),
+            (&b"fude"[..], &b"fude -c x"[..])
+        );
+        // Lengths past the arrays read as the whole array, never past it.
+        info.name_len = 99;
+        info.cmdline_len = u32::MAX;
+        assert_eq!((info.name().len(), info.cmdline().len()), (32, 256));
+        assert_eq!(ProcessInfo::EMPTY.to_bytes(), [0; 344]);
+    }
+
+    /// Phase 7.6 (ruling 76-D20, m1): `READ` on a job lists and describes it, and every job
+    /// handle the kernel makes holds it; `MANAGE` is no longer what lists. The `session` and
+    /// `process_list` handles hold `READ` and the rights to hand them on, nothing that acts.
+    #[test]
+    fn job_rights_hold_read() {
+        assert_eq!(JOB_RIGHTS & rights::READ, rights::READ);
+        assert_eq!(APP_JOB_RIGHTS & rights::READ, rights::READ);
+        assert_eq!(
+            SESSION_RIGHTS,
+            rights::READ | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(PROCESS_LIST_RIGHTS, rights::READ | rights::TRANSFER);
+        let acting = rights::MANAGE | rights::SPAWN | rights::INSPECT | rights::APP;
+        assert_eq!((SESSION_RIGHTS | PROCESS_LIST_RIGHTS) & acting, 0);
+        // Both are narrower than what they are duplicated from (H2: rights only shrink).
+        assert_eq!(SESSION_RIGHTS & !JOB_RIGHTS, 0);
+        assert_eq!(PROCESS_LIST_RIGHTS & !APP_JOB_RIGHTS, 0);
+    }
+
+    /// Review Focus 5: a command line is the arguments joined by one space, cut on a character
+    /// boundary with `…` last when they do not fit in 256 bytes; what `process_name_ok`
+    /// refuses never reaches the kernel (it would refuse the start).
+    #[test]
+    fn cmdline_cut_on_a_char_boundary() {
+        let mut out = [0u8; SPAWN_CMDLINE_MAX];
+        // 200 `é`s (two bytes each), built without an allocator.
+        let mut bytes = [0u8; 400];
+        for pair in bytes.as_chunks_mut::<2>().0 {
+            pair.copy_from_slice("é".as_bytes());
+        }
+        let accents = core::str::from_utf8(&bytes).expect("valid UTF-8");
+        for long in [["echo", accents], ["e", accents], ["ab", accents]] {
+            out.fill(0xa5);
+            let n = cmdline_of(&long, &mut out);
+            assert!(n <= SPAWN_CMDLINE_MAX, "{n}");
+            let text = core::str::from_utf8(&out[..n]).expect("valid UTF-8");
+            assert!(text.ends_with('…'), "{text}");
+            assert!(text.starts_with(long[0]) && process_name_ok(text));
+            // As much as fits: one more `é` before the ellipsis would not.
+            assert!(n - '…'.len_utf8() + 'é'.len_utf8() > SPAWN_CMDLINE_MAX - '…'.len_utf8());
+        }
+        // A short line is the arguments as they are.
+        let n = cmdline_of(&["ls", "-l", "/tmp/a b"], &mut out);
+        assert_eq!(&out[..n], b"ls -l /tmp/a b");
+        // Exactly 256 bytes is not cut; 257 is.
+        let xs = [b'x'; SPAWN_CMDLINE_MAX];
+        let fits = core::str::from_utf8(&xs[..SPAWN_CMDLINE_MAX - 3]).expect("ASCII");
+        let n = cmdline_of(&["ab", fits], &mut out);
+        assert_eq!((n, out[n - 1]), (SPAWN_CMDLINE_MAX, b'x'));
+        let over = core::str::from_utf8(&xs[..SPAWN_CMDLINE_MAX - 2]).expect("ASCII");
+        let n = cmdline_of(&["ab", over], &mut out);
+        let text = core::str::from_utf8(&out[..n]).expect("valid UTF-8");
+        assert!(n <= SPAWN_CMDLINE_MAX && text.ends_with('…'), "{n}");
+        // Controls and bidi overrides become `?`: the kernel takes what comes out.
+        let n = cmdline_of(&["printf", "a\nb\x1b[31m\u{202e}"], &mut out);
+        assert_eq!(&out[..n], "printf a?b?[31m?".as_bytes());
+        // No arguments: nothing.
+        assert_eq!(cmdline_of(&[], &mut out), 0);
     }
 
     #[test]

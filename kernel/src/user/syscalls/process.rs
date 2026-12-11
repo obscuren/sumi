@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_abi::{
     DEBUG_PROCESS_RIGHTS, Error, Handle, MSG_MAX_BYTES, PROCESS_RIGHTS, ProcessStatus,
-    SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED,
-    STATUS_RUNNING, SpawnArgs, SpawnIdentity, rights,
+    SPAWN_CMDLINE_MAX, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SPAWN_NAMES_MAX, STATUS_EXITED,
+    STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, rights,
 };
 use sumi_elf::USER_TOP;
 
@@ -133,16 +133,18 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         };
         (job, elf, interp)
     };
-    let (nhandles, names_len, name_len, startup_len) = (
+    let (nhandles, names_len, name_len, startup_len, cmdline_len) = (
         args.nhandles as usize,
         args.names_len as usize,
         args.name_len as usize,
         args.startup_len as usize,
+        args.cmdline_len as usize,
     );
     // The names and the start-up bytes share one message.
     if nhandles > SPAWN_MAX_HANDLES
         || names_len > SPAWN_NAMES_MAX
         || name_len > SPAWN_NAME_MAX
+        || cmdline_len > SPAWN_CMDLINE_MAX
         || names_len + startup_len > MSG_MAX_BYTES
     {
         return Err(Error::Invalid);
@@ -165,6 +167,9 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let mut name = [0u8; SPAWN_NAME_MAX];
     let name = &mut name[..name_len];
     copy_from_user(name, args.name as u64)?;
+    let mut cmdline = [0u8; SPAWN_CMDLINE_MAX];
+    let cmdline = &mut cmdline[..cmdline_len];
+    copy_from_user(cmdline, args.cmdline as u64)?;
     let out = args.out_process as u64;
     let startup = args.startup as u64;
     // Early, so a bad pointer costs no child; the write at the commit point, and the copy of
@@ -176,6 +181,12 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
     // It tags the child's log lines: no control or bidi character (invariant B10).
     if !sumi_abi::process_name_ok(name) {
+        return Err(Error::Invalid);
+    }
+    // The starter's word, shown to whoever lists the child (`process_info`): the same rule,
+    // so it can be printed as it is (invariant J14).
+    let cmdline = core::str::from_utf8(cmdline).map_err(|_| Error::Invalid)?;
+    if !sumi_abi::process_name_ok(cmdline) {
         return Err(Error::Invalid);
     }
     if !names_match(names, nhandles) {
@@ -205,6 +216,7 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
             &elf,
             interp.as_ref().map(|image| image as &dyn ElfSource),
             name,
+            cmdline,
             identity,
             nhandles,
             names,
