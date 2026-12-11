@@ -3570,6 +3570,7 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 ///   Ctrl+Q with 0, and `/sys` holds no such file.
 /// - **Not a terminal** (Review Focus 3): `kibi` with its input from a file refuses at once
 ///   (not 0), and the next line runs.
+/// - **C** (Task 4, phase 7.8's TCC): a program typed in kibi, compiled with `tcc` and run.
 const FUDE_KIBI: &[qemu::Step] = &[
     qemu::Step::Type("echo editor $EDITOR > /tmp/ed.out\n"),
     qemu::Step::Expect {
@@ -3646,6 +3647,22 @@ const FUDE_KIBI: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "af.out: after",
+    },
+    // C written in kibi, compiled by TCC on Sumi and run (Task 4).
+    qemu::Step::Type("kibi /tmp/hi.c; echo kibi $? > /tmp/hk.out\n"),
+    qemu::Step::Pause(KIBI_UP),
+    qemu::Step::Type("#include <stdio.h>\nint main(void) { puts(\"written in kibi\"); return 0; }\n"),
+    qemu::Step::Monitor("sendkey ctrl-s"),
+    qemu::Step::Monitor("sendkey ctrl-q"),
+    qemu::Step::Pause(KIBI_DOWN),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hk.out: kibi 0",
+    },
+    qemu::Step::Type("tcc -o /tmp/hi /tmp/hi.c; /tmp/hi > /tmp/hi.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hi.out: written in kibi",
     },
 ];
 

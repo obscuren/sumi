@@ -37,6 +37,8 @@ Why B: the owner found kibi "perfect really", and chose kibi's own keys over rew
 ## When [decided]
 Phase 7.6, together with TCC (os-design §7, item 7.6). kibi itself needs only phase 7 (consoles, `std`, spawn), not musl or TCC. Done for 7.6 when a C file can be written in kibi, compiled with TCC and run, all on Sumi.
 
+**Done 2026-12-11:** the fude-kibi boot's last step writes a C file in kibi, compiles it with `tcc` and runs it (`hi.out: written in kibi`).
+
 ## Left to the builder
 - The exact upstream commit to pin (latest master was "Add Ctrl-O to open a file", 2026-10-27, newer than release v0.3.3).
 - Whether the platform file can stay within kibi's 1024-line budget (only matters if we upstream it).

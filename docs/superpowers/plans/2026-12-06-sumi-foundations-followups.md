@@ -810,7 +810,7 @@ Built on `phase7_8` (2026-12-10 and 11; spec `../specs/2026-12-10-sumi-phase7_8-
 
 ## Phase 7.6: kibi (the default text editor)
 
-- **Blocked on 7.8: the plan's Task 4** (write a C file in kibi, compile it with TCC on Sumi, run it). TCC is not on Sumi yet; the step is written in the 7.6 kibi plan.
+- **Done 2026-12-11: the milestone** (the plan's Task 4): a C file written in kibi, compiled with `tcc` and run, all on Sumi, is the last step of the fude-kibi boot (`hi.out: written in kibi`).
 - **Open: a user's kibi config is lost at reboot.** `~/.config/kibi/config.ini` works (owner checked by hand, 2026-12-11), but homes live in `ramfsd`. A system-wide `/sys/etc/kibi/config.ini` is not installed; kibi's defaults apply.
 - **Open (review minors, 2026-12-11):** no boot shows kibi gone after a hang-up (the shell kills its pipeline first; T9); if the console closed but its key stream stayed open, kibi would wait for keys instead of exiting; a failing terminal restore can hide kibi's first error (upstream); the L13 exemption in `the_fude_boots_type_what_they_can` keys on the two `Pause` values `KIBI_UP`/`KIBI_DOWN`, so another script pausing for 3000 ms would turn it off by accident; the boot's lone-Esc step has about 100 ms of margin under a busy guest (it would fail, never pass falsely); a paste costs one wait and read per byte (the 1-byte reader).
 - **Noted: kibi writes no newline after a file's last line** (upstream). `checker` logs only whole lines, so the fude-kibi boot presses Enter before each Ctrl+S.
