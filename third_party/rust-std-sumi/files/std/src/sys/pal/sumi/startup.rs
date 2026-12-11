@@ -13,6 +13,11 @@
 //! (`ConnectAgain` through `std`'s terminal, `sys::terminal::kept`), so `std` goes on with its
 //! own.
 //!
+//! **The session** (phase 7.6, invariant P2): `std` keeps the `session` handle the process
+//! was started with (a login session's job, `SESSION_RIGHTS`: list and describe), so that
+//! `Command` can hand a duplicate of it on to every child; [`take`] of it gives a duplicate
+//! too, as for the other names `std` keeps.
+//!
 //! A program started without start-up bytes (by `init`, a `no_std` spawner, a test) has no
 //! arguments, no environment and working directory `/` (plan 7b Review Focus 1). Malformed
 //! bytes from a hostile spawner are that too, with one warning on `debug_log` if the process
@@ -40,18 +45,28 @@ static CWD: RwLock<Vec<u8>> = RwLock::new(Vec::new());
 
 /// The handles `std` itself uses, by name, kept where a write finds them without a lock:
 /// stdin, stdout and stderr (`fd:N`, a stream, or `fd:N:file`, a file connection: consoles
-/// spec §11.4, plan 7b Task 6), the log, the namespace and the job children are started in.
+/// spec §11.4, plan 7b Task 6), the log, the namespace, the job children are started in, and
+/// the session handed on to them (phase 7.6).
 pub const STDIN: usize = 0;
 pub const STDOUT: usize = 1;
 pub const STDERR: usize = 2;
 pub const DEBUG_LOG: usize = 3;
 pub const NS: usize = 4;
 pub const JOB: usize = 5;
-const STD_NAMES: [&[u8]; 6] = [b"fd:0", b"fd:1", b"fd:2", b"debug_log", b"ns", b"job"];
+pub const SESSION: usize = 6;
+const STD_NAMES: [&[u8]; 7] = [
+    b"fd:0",
+    b"fd:1",
+    b"fd:2",
+    b"debug_log",
+    b"ns",
+    b"job",
+    b"session",
+];
 /// What a standard descriptor's name ends in when it is a file connection, not a stream.
 const FILE_SUFFIX: &[u8] = b":file";
 /// The values of the handles [`STD_NAMES`] names; 0: none.
-static STD_HANDLES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STD_HANDLES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// Whether `fd:0`, `fd:1`, `fd:2` are file connections (`fd:N:file`).
 static STD_FILES: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 /// The names `std` may keep the job connection under, in the order it looks for them.
@@ -65,7 +80,7 @@ static KEPT_NAME: AtomicU8 = AtomicU8::new(0);
 static MARKS: AtomicU8 = AtomicU8::new(0);
 
 /// The handle the process was started with under the `which`th of [`STD_NAMES`] (`STDIN`,
-/// `STDOUT`, `STDERR`, `DEBUG_LOG`, `NS`, `JOB`), if any. It stays `std`'s.
+/// `STDOUT`, `STDERR`, `DEBUG_LOG`, `NS`, `JOB`, `SESSION`), if any. It stays `std`'s.
 pub(crate) fn std_handle(which: usize) -> Option<Handle> {
     // Relaxed: set by `init`, before `main` and before any other thread.
     match STD_HANDLES[which].load(Ordering::Relaxed) {
@@ -133,7 +148,7 @@ fn std_name(name: &[u8]) -> Option<(usize, bool)> {
 
 /// The handle the process was started with under `name`, for the program
 /// (`std::os::sumi::startup::take`). A name `std` keeps for itself (`fd:0`–`fd:2` in either
-/// form, `debug_log`, `job`) gives a duplicate with the same rights, so `std`'s own use goes
+/// form, `debug_log`, `job`, `session`) gives a duplicate with the same rights, so `std`'s own use goes
 /// on; `ns` gives a fresh connection to the root of the view (never the start-up one, whose
 /// opens `std` makes: ruling G13). Any other name is taken once: `None` after that. `None` is
 /// also what a kept name gives when the duplicate or the fresh connection could not be made

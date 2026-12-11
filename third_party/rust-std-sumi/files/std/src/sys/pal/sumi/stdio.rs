@@ -7,8 +7,10 @@
 //!   ends the process at once, quietly, with [`EXIT_PIPE_CLOSED`] (141, Unix's exit on
 //!   `SIGPIPE`; Review Focus 3), so `yes | head -1` ends as on Unix rather than panicking with
 //!   "failed printing to stdout". On `fd:2` it is `BrokenPipe`.
-//! - A file connection is read with the file protocol's `Read` at an offset kept here; writing
-//!   to one is `Unsupported` until plan 7d's writable files.
+//! - A file connection is read with the file protocol's `Read` at an offset kept here. Writing
+//!   to one is `Unsupported`: plan 7d Task 3 gave `std::fs` its writes, not stdio (still open
+//!   in the follow-ups). No starter in the tree gives an `fd:1:file` or `fd:2:file` (Fude
+//!   pumps a redirection's file into a stream: `fude/src/sumi/launcher.rs`).
 //! - Without `fd:1` or `fd:2`, whole lines of output go to the system log through `debug_log`
 //!   at `LOG_INFO` (a service's output), and nowhere without that either; without `fd:0`,
 //!   input is empty.

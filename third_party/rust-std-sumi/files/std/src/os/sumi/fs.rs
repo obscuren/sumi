@@ -1,9 +1,10 @@
 //! Sumi's additions to `std::fs` (plan 7d Task 3): a node's mode, owner, group and time, and
-//! the mode of new directories. Modes are Unix's `rwx` bits for the owner, the group and
+//! the mode of new directories; setting a file's time to the server's now (phase 7.6). Modes are Unix's `rwx` bits for the owner, the group and
 //! others, and the sticky bit (`0o1000`); the servers keep nothing else (`sumi_proto::MODE_BITS`
 //! is what the protocol carries), and other bits are dropped.
 
 use crate::fs::{self, Permissions};
+use crate::io;
 use crate::sys::{AsInner, AsInnerMut, FromInner};
 
 /// Sumi's additions to [`fs::Permissions`].
@@ -76,5 +77,21 @@ impl DirBuilderExt for fs::DirBuilder {
     fn mode(&mut self, mode: u32) -> &mut fs::DirBuilder {
         self.as_inner_mut().set_mode(mode);
         self
+    }
+}
+
+/// Sumi's additions to [`fs::File`] (phase 7.6).
+pub impl(self) trait FileExt {
+    /// Sets the file's time of the last change to the time now, as its server tells it
+    /// (`sumi_proto::file::SET_TIMES_NOW`, Linux's `UTIME_NOW`): what `touch` does to a file
+    /// that exists. Unlike any other time ([`fs::File::set_times`]), a writer that does not
+    /// own the file may set this one, on a file opened for writing; the server decides. A
+    /// server that keeps no times answers `Unsupported`.
+    fn set_modified_now(&self) -> io::Result<()>;
+}
+
+impl FileExt for fs::File {
+    fn set_modified_now(&self) -> io::Result<()> {
+        self.as_inner().set_modified_now()
     }
 }

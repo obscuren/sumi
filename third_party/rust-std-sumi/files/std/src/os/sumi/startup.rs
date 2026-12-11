@@ -1,5 +1,6 @@
 //! The handles the process was started with, by name (consoles spec §11.2: `fd:N`,
-//! `fd:N:file`, `tty`, `ctl`, `job`, `ns`, `debug_log`, and any other its starter chose).
+//! `fd:N:file`, `tty`, `ctl`, `job`, `ns`, `debug_log`, `session` (phase 7.6), and any other
+//! its starter chose).
 //! Invariant P2: a process's handles reach `std` by name from its start-up message.
 
 use crate::os::sumi::handle::OwnedHandle;
@@ -8,7 +9,8 @@ use crate::sys::startup as imp;
 /// The handle the process was started with under `name`. Most are taken once (`None` after
 /// that, or if there is none). The names `std` keeps for itself give a new handle each time
 /// instead, so that `std` goes on using its own: `fd:0`, `fd:1`, `fd:2` (or their `:file`
-/// forms), `debug_log` and `job` give a duplicate with the same rights, `ns` a fresh
+/// forms), `debug_log`, `job` and `session` (which `std` hands on to the children it starts)
+/// give a duplicate with the same rights, `ns` a fresh
 /// connection to the root of the process's view, and the job connection `std` keeps
 /// (`tty:job` if the process has one, else `tty`) another connection to the same console job
 /// (`None` if the console refuses one).

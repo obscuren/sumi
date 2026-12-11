@@ -27,9 +27,17 @@
 //!   per `ReadDir`).
 //! - `canonicalize` is the lexical resolution (`sumi_proto::path::join_normalised`): Sumi has no
 //!   links, so it names the same node.
+//! - **Times** (phase 7.6). `File::set_times` sends the modification time it is given
+//!   (`SetTimes`, nanoseconds since 1970); access times are not kept, so they are dropped, and
+//!   `FileTimes` without a modification time sends nothing. `std::os::sumi::fs::FileExt::
+//!   set_modified_now` asks for the server's time now (`SET_TIMES_NOW`, Linux's `UTIME_NOW`).
+//!   The server decides who may (a file's owner any time; a writer that is not the owner only
+//!   "now"), so neither is refused here for a connection opened without `WRITE`. A server
+//!   that keeps no times answers `Unsupported` (`/tmp` until phase 7.6 Task 6). The path forms
+//!   (`std::fs::set_times`) are still `Unsupported`.
 
 use sumi_proto::dir::{CREATE, EXCLUSIVE, Mkdir, Rename, SetMode, TRUNCATE, Unlink, WRITE};
-use sumi_proto::file::StatReply;
+use sumi_proto::file::{SET_TIMES_NOW, StatReply};
 use sumi_proto::{MODE_BITS, kind};
 
 use crate::ffi::OsString;
@@ -104,8 +112,12 @@ pub struct OpenOptions {
     create_new: bool,
 }
 
+/// What `File::set_times` sets: the modification time, if one was given. Sumi keeps no access
+/// times, so `set_accessed` keeps nothing.
 #[derive(Copy, Clone, Debug, Default)]
-pub struct FileTimes {}
+pub struct FileTimes {
+    modified: Option<SystemTime>,
+}
 
 /// A node's mode: `rwx` for the owner, the group and others, and the sticky bit
 /// (`sumi_proto::MODE_BITS`).
@@ -222,7 +234,10 @@ impl FromInner<u32> for FilePermissions {
 
 impl FileTimes {
     pub fn set_accessed(&mut self, _t: SystemTime) {}
-    pub fn set_modified(&mut self, _t: SystemTime) {}
+
+    pub fn set_modified(&mut self, t: SystemTime) {
+        self.modified = Some(t);
+    }
 }
 
 impl FileType {
@@ -569,8 +584,31 @@ impl File {
         }
     }
 
-    pub fn set_times(&self, _times: FileTimes) -> io::Result<()> {
-        unsupported()
+    /// Sets the file's modification time (`SetTimes`; see the module docs). Nothing is sent
+    /// for `times` without one.
+    pub fn set_times(&self, times: FileTimes) -> io::Result<()> {
+        let Some(modified) = times.modified else {
+            return Ok(());
+        };
+        // A `SystemTime` is never before 1970 here (`sub_time` cannot fail).
+        let since = modified.sub_time(&UNIX_EPOCH).unwrap_or_default();
+        // `SET_TIMES_NOW` (`u64::MAX`) is not a time: the last one a file can keep is just before.
+        let mtime_ns = u64::try_from(since.as_nanos())
+            .ok()
+            .filter(|&ns| ns != SET_TIMES_NOW)
+            .ok_or(io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "a time past the last a file can keep (in 2554)",
+            ))?;
+        let _one_at_a_time = self.state();
+        ns::set_times(self.conn.sys(), mtime_ns)
+    }
+
+    /// Sets the file's modification time to the server's time now
+    /// (`std::os::sumi::fs::FileExt::set_modified_now`; `SET_TIMES_NOW`).
+    pub fn set_modified_now(&self) -> io::Result<()> {
+        let _one_at_a_time = self.state();
+        ns::set_times(self.conn.sys(), SET_TIMES_NOW)
     }
 }
 

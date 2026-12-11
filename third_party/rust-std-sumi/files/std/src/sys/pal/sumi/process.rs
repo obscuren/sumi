@@ -34,9 +34,16 @@
 //!    (`Open("", 0)`, never a duplicate of its own: invariant P2), if this process has a
 //!    namespace and `CommandExt::handle` gave no `ns` of its own; `fd:0`–`fd:2` as each `Stdio`
 //!    says (below); `ctl`, a new channel whose other end the `Child` keeps
-//!    (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); and the extra handles
-//!    `CommandExt::handle` gave (they leave with the first spawn).
-//! 4. **Its start-up message**: the arguments (the program as given first), the environment
+//!    (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); the extra handles
+//!    `CommandExt::handle` gave (they leave with the first spawn); and `session` (phase 7.6,
+//!    invariant P2): the one `CommandExt::session` gave (or none, if it said `None`), else a
+//!    duplicate of this process's own `session` narrowed to `SESSION_RIGHTS` (none if it has
+//!    none, or one it may not hand on), unless `CommandExt::handle` gave one.
+//! 4. **Its command line** (phase 7.6, invariant J14): `sumi_abi::cmdline_of` of the arguments,
+//!    the program as given first (as the child sees them; bytes that are not UTF-8 shown as
+//!    U+FFFD), passed to `spawn_with_cmdline` for `process_info` to show. `cmdline_of` cuts it
+//!    to 256 bytes and replaces what the kernel would refuse, so no start fails for it.
+//! 5. **Its start-up message**: the arguments (the program as given first), the environment
 //!    (the command's changes over this process's), the working directory (the command's,
 //!    resolved, else this process's), the terminal marks (below), and the flags: none,
 //!    or `FLAG_SECURE` for a command `CommandExt::secure` marked (phase 7.7 spec §4.5,
@@ -65,7 +72,8 @@
 //! `process_kill`.
 
 use sumi_abi::{
-    INTERP_PATH, KILL_BY_MANAGE, SPAWN_NAME_MAX, VMO_FROZEN_RIGHTS, process_name_ok, rights,
+    INTERP_PATH, KILL_BY_MANAGE, SESSION_RIGHTS, SPAWN_CMDLINE_MAX, SPAWN_NAME_MAX,
+    VMO_FROZEN_RIGHTS, cmdline_of, process_name_ok, rights,
 };
 use sumi_proto::kind;
 use sumi_proto::startup::{FLAG_SECURE, Startup, child_terminal};
@@ -113,6 +121,10 @@ pub struct Command {
     /// Whether the child's start is marked (`CommandExt::secure`): `FLAG_SECURE` in its
     /// start-up message.
     secure: bool,
+    /// The child's `session` as the starter chose it (`CommandExt::session`): `Some(Some(h))`
+    /// that one (it leaves with the next spawn, which leaves `Some(None)`), `Some(None)` none;
+    /// `None`: this process's own, narrowed to `SESSION_RIGHTS`.
+    session: Option<Option<OwnedHandle>>,
 }
 
 #[derive(Debug)]
@@ -143,7 +155,14 @@ impl Command {
             identity: None,
             terminal: None,
             secure: false,
+            session: None,
         }
+    }
+
+    /// The child's `session` (`std::os::sumi::process::CommandExt::session`): `Some` that
+    /// handle, `None` none.
+    pub fn set_session(&mut self, session: Option<OwnedHandle>) {
+        self.session = Some(session);
     }
 
     /// Marks the child's start (`std::os::sumi::process::CommandExt::secure`).
@@ -323,6 +342,14 @@ impl Command {
         let ctl = OwnedHandle::from_raw(ctl.0);
         given.push((b"ctl".to_vec(), OwnedHandle::from_raw(theirs.0)));
         given.append(&mut self.handles);
+        // `session` (invariant P2): the starter's choice, else this process's own narrowed;
+        // one given through `CommandExt::handle` replaces the default, as `ns` does.
+        let session = match &mut self.session {
+            Some(chosen) => chosen.take(),
+            None if given.iter().any(|(name, _)| name == b"session") => None,
+            None => own_session()?,
+        };
+        given.extend(session.map(|h| (b"session".to_vec(), h)));
         let mut marks = self.terminal.unwrap_or_else(|| inherited_marks(sources));
         let has_tty = given
             .iter()
@@ -365,7 +392,17 @@ impl Command {
             names.push(0);
         }
         let handles: Vec<Handle> = given.iter().map(|(_, h)| h.sys()).collect();
-        let (pid, process) = sumi_sys::spawn(
+        let mut cmdline = [0u8; SPAWN_CMDLINE_MAX];
+        let cmdline_len = {
+            let args: Vec<crate::borrow::Cow<'_, str>> = self
+                .args
+                .iter()
+                .map(|a| String::from_utf8_lossy(a.as_bytes()))
+                .collect();
+            let args: Vec<&str> = args.iter().map(|a| &**a).collect();
+            cmdline_of(&args, &mut cmdline)
+        };
+        let (pid, process) = sumi_sys::spawn_with_cmdline(
             job,
             elf.sys(),
             interp.as_ref().map(|interp| interp.sys()),
@@ -374,6 +411,7 @@ impl Command {
             name,
             identity,
             &bytes[..n],
+            &cmdline[..cmdline_len],
         )
         .map_err(|e| match (e, refusal) {
             // The kernel decides, and logs why (`<name>: asks for …`); the caller is told the
@@ -464,6 +502,22 @@ impl Command {
             io::ErrorKind::NotFound,
             "no such program in any directory of `PATH`",
         ))
+    }
+}
+
+/// A duplicate of this process's own `session` for a child (invariant P2), with exactly
+/// `SESSION_RIGHTS`: never more than a session handle has, whatever this process was given.
+/// `None` if it has none, or one that cannot be handed on so (without `DUPLICATE`, or without
+/// one of `SESSION_RIGHTS`: `AccessDenied`). Any other failure (a full handle table, no kernel
+/// memory) fails the start, as a fresh `ns` that cannot be made does.
+fn own_session() -> io::Result<Option<OwnedHandle>> {
+    let Some(own) = startup::std_handle(startup::SESSION) else {
+        return Ok(None);
+    };
+    match sumi_sys::handle_duplicate(own, SESSION_RIGHTS) {
+        Ok(h) => Ok(Some(OwnedHandle::from_raw(h.0))),
+        Err(Error::AccessDenied) => Ok(None),
+        Err(e) => Err(error(e)),
     }
 }
 

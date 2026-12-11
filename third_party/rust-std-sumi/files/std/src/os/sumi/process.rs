@@ -1,8 +1,9 @@
 //! Sumi's additions to `std::process`: passing a child extra handles by name, starting it in
 //! another job or as another user, and reaching its `ctl` channel and its process handle
 //! (consoles spec §11.2, §12.4, §16.4), saying which of its streams are the console's
-//! (phase 7.5b spec §5.1), and marking a start that gives the child more authority than
-//! whoever chose its environment (phase 7.7 spec §4.5).
+//! (phase 7.5b spec §5.1), marking a start that gives the child more authority than whoever
+//! chose its environment (phase 7.7 spec §4.5), and choosing the child's `session` (phase
+//! 7.6).
 
 use crate::os::sumi::handle::{OwnedHandle, RawHandle};
 use crate::process;
@@ -52,6 +53,16 @@ pub impl(self) trait CommandExt {
     /// load a library at all. Only this command's children are marked: what a marked child
     /// starts is unmarked unless that child says so again. A Rust program ignores the mark.
     fn secure(&mut self) -> &mut process::Command;
+
+    /// Chooses the child's `session` (phase 7.6, invariant P2): the handle of a login
+    /// session's job that `ps` lists and describes it from. `Some(handle)`: that one, as it
+    /// is; `None`: none (a broker's root program gets none). Without this call the child gets
+    /// a duplicate of this process's own `session` with exactly `SESSION_RIGHTS` (list,
+    /// describe, hand on; nothing that acts), or none if this process has none. The handle
+    /// leaves with the next spawn: a later spawn of the same command gives none. A `session`
+    /// given through [`CommandExt::handle`] replaces the default too; both at once fail the
+    /// spawn (`InvalidInput`: two handles of one name).
+    fn session(&mut self, session: Option<OwnedHandle>) -> &mut process::Command;
 }
 
 impl CommandExt for process::Command {
@@ -84,6 +95,12 @@ impl CommandExt for process::Command {
 
     fn secure(&mut self) -> &mut process::Command {
         self.as_inner_mut().set_secure();
+        self
+    }
+
+    fn session(&mut self, session: Option<OwnedHandle>) -> &mut process::Command {
+        self.as_inner_mut()
+            .set_session(session.map(OwnedHandle::into_inner));
         self
     }
 }

@@ -12,5 +12,5 @@ test = false
 bench = false
 
 [dependencies]
-# Only for the log level `LOG_INFO`.
+# The log level `LOG_INFO`; `own_pid`, `process_info` and `handle_duplicate` (phase 7.6).
 sumi-sys = { path = "../../user/sumi-sys" }

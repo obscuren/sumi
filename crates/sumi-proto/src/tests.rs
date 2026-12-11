@@ -18,7 +18,7 @@ use crate::dir::{
 use crate::echo::Echo;
 use crate::file::{
     GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, GetVmo, GetVmoReply, Read, ReadReply,
-    SetSize, Stat, StatReply, Sync, Write, WriteReply,
+    SET_TIMES_NOW, SetSize, SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
@@ -980,6 +980,40 @@ fn get_snapshot_round_trips() {
         .encode(&mut buf)
         .expect("encodes");
     assert_eq!(GetSnapshotReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
+/// Phase 7.6 Task 4b: `SetTimes` sets a file's time of the last change, or asks for the
+/// server's own time now (`SET_TIMES_NOW`, Linux's `UTIME_NOW`). It is a bare-status request
+/// of its own ordinal, and never taken for `SetSize`, whose body is the same `u64`.
+#[test]
+fn set_times_round_trips() {
+    check_message!(1100, SetTimes, SetTimes { mtime_ns: 0 });
+    check_message!(
+        1101,
+        SetTimes,
+        SetTimes {
+            mtime_ns: 1_765_000_000_000_000_000
+        }
+    );
+    check_message!(
+        1102,
+        SetTimes,
+        SetTimes {
+            mtime_ns: SET_TIMES_NOW
+        }
+    );
+    assert_eq!(crate::file::SET_TIMES, 0x18);
+    assert_eq!(SET_TIMES_NOW, u64::MAX);
+    let mut buf = [0u8; 64];
+    let n = SetTimes { mtime_ns: 7 }.encode(&mut buf).expect("encodes");
+    assert_eq!(n, HEADER_LEN + 8);
+    assert_eq!(
+        Header::decode(&buf[..n]).expect("a header").ordinal,
+        crate::file::SET_TIMES
+    );
+    assert_eq!(SetSize::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = SetSize { size: 7 }.encode(&mut buf).expect("encodes");
+    assert_eq!(SetTimes::decode(&buf[..n]), Err(BAD_MESSAGE));
 }
 
 /// The write side (plan 7d Task 3): the open flags, the file protocol's `Write`, `SetSize` and
