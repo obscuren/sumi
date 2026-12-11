@@ -34,7 +34,11 @@
 //!   in it is bound outside it but the symbols of musl's `dynamic.list` (`environ`, `malloc`
 //!   and the like, which a program may define itself): the linker treats the list as
 //!   `-Bsymbolic` for everything else. It is linked anew on every build (the Rust library
-//!   is cargo's to keep fresh, and the link takes a twentieth of a second).
+//!   is cargo's to keep fresh, and the link takes a twentieth of a second). The Rust
+//!   library's own copies of names musl defines (`compiler_builtins`' weak, hidden math
+//!   functions: `sqrt`, `sin` and 82 more) are made local in a copy of it first
+//!   ([`shadowed`], [`SHADOWED`]): a hidden definition anywhere in the link hides the name,
+//!   and so took musl's own exported `sqrt` out of the dynamic symbols (phase 7.8 Task 11).
 //! - **`lib/{Scrt1.o,crt1.o,crti.o,crtn.o}`** ([`START_FILES`]): musl's own `crt/`, as its
 //!   `Makefile` builds them. A dynamic program is linked between them.
 //! - **Checked** ([`check`], after the link, for every image that holds the library):
@@ -643,10 +647,38 @@ pub fn build(out: &Path) -> Result<Sysroot, String> {
     let root = crate::workspace_root();
     let sysroot = build_c_parts(out)?;
     let toolchain = std_toolchain::ensure(&root)?;
-    let rust_lib =
+    let built_lib =
         crate::c::build_rust_lib(&root, &toolchain, crate::c::POSIX, crate::c::Link::Dynamic)?;
     let objects = libc_so_objects(&pic_sources(&root.join(SOURCE))?);
-    let rust_lld = LlvmTools::find()?.ar.with_file_name("rust-lld");
+    let tools = LlvmTools::find()?;
+    let rust_lld = tools.ar.with_file_name("rust-lld");
+    // The Rust library, without its own copies of musl's names (see the module's docs).
+    let names = shadowed(
+        &output(
+            Command::new(&tools.nm)
+                .args(["--defined-only", "-g"])
+                .arg(&built_lib),
+        )?,
+        &output(
+            Command::new(&tools.nm)
+                .current_dir(out.join(OBJ_PIC))
+                .args(["--defined-only", "-g"])
+                .args(&objects),
+        )?,
+    );
+    let list = out.join(SHADOWED);
+    write(
+        &list,
+        &names.iter().map(|n| format!("{n}\n")).collect::<String>(),
+    )?;
+    let rust_lib = out.join(POSIX_SO_LIB);
+    output(
+        Command::new(tools.ar.with_file_name("llvm-objcopy"))
+            .arg(format!("--localize-symbols={}", list.display()))
+            .arg(&built_lib)
+            .arg(&rust_lib),
+    )
+    .map_err(|e| format!("libc.so: {e}"))?;
     let linked = output(
         libc_so_link_command(
             &rust_lld,
@@ -663,6 +695,38 @@ pub fn build(out: &Path) -> Result<Sysroot, String> {
         return Err(format!("libc.so: {e}"));
     }
     Ok(sysroot)
+}
+
+/// The file, in the sysroot's folder, that names the Rust library's copies of musl's names
+/// ([`shadowed`]), one a line: [`build`] makes them local in [`POSIX_SO_LIB`], and [`check`]
+/// asks that `libc.so` exports each.
+pub const SHADOWED: &str = "posix-shadowed.txt";
+/// The copy of `sumi-posix`'s library for `libc.so` that [`build`] links, in the sysroot's
+/// folder: the built one with the names of [`SHADOWED`] local.
+const POSIX_SO_LIB: &str = "libsumi_posix_so.a";
+
+/// The names the Rust library defines that musl's objects define too, sorted, from two
+/// listings of `llvm-nm --defined-only -g` (`rust`: the library's, `musl`: the objects').
+/// They are `compiler_builtins`' weak copies of musl's math functions: musl's definition
+/// wins the link, but the copy is hidden, and a hidden definition anywhere hides the name, so
+/// `libc.so` would not export musl's `sqrt` (phase 7.8 Task 11). Made local in the library,
+/// they take no part in the link: musl's are bound, and exported.
+pub fn shadowed(rust: &str, musl: &str) -> Vec<String> {
+    let names = |listing: &str| -> BTreeSet<String> {
+        listing
+            .lines()
+            .filter_map(|l| {
+                let mut words = l.split_whitespace();
+                let (_, _, name) = (words.next()?, words.next()?, words.next()?);
+                Some(name.to_owned())
+            })
+            .collect()
+    };
+    let musl = names(musl);
+    names(rust)
+        .into_iter()
+        .filter(|n| musl.contains(n))
+        .collect()
 }
 
 /// The parts of the sysroot clang makes (see [`build`]).
@@ -870,12 +934,15 @@ pub const INTERRUPT_EXPORT: (&str, &str) = ("sumi_interrupt_fd", "__sumi_interru
 /// The dynamic symbols of `libc.so` that must be there by name: musl's second linker stage
 /// looks up the two it goes on to (`__dls2b`, `__dls3`) in `libc.so`'s own symbol table,
 /// a program's start file calls `__libc_start_main`, and `cterm` calls `sumi_interrupt_fd`
-/// ([`INTERRUPT_EXPORT`]).
-const LIBC_SO_EXPORTS: [&str; 5] = [
+/// ([`INTERRUPT_EXPORT`]); and `sqrt`, one of musl's math functions, which `sumi-posix`'s
+/// weak hidden copies of the same names once kept out of the dynamic symbols (phase 7.8
+/// Task 11: a dynamic `-lm` program did not link).
+const LIBC_SO_EXPORTS: [&str; 6] = [
     "__dls2b",
     "__dls3",
     "__libc_start_main",
     "malloc",
+    "sqrt",
     "sumi_interrupt_fd",
 ];
 
@@ -928,7 +995,13 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .args(["-D", "--defined-only"])
             .arg(&sysroot.libc_so),
     )?;
-    for name in LIBC_SO_EXPORTS {
+    // The pinned names, and every name the Rust library also defines (`SHADOWED`, written
+    // by `build`: musl's math functions), which must be musl's, exported.
+    let shadowed = read(&sysroot.dir.join(SHADOWED))?;
+    for name in LIBC_SO_EXPORTS
+        .into_iter()
+        .chain(shadowed.lines().filter(|l| !l.is_empty()))
+    {
         if !exported
             .lines()
             .any(|l| l.split_whitespace().nth(2) == Some(name))
@@ -1184,6 +1257,20 @@ mod tests {
             "{check}"
         );
         assert_eq!(OBJ_PIC, "obj-pic");
+    }
+
+    /// Phase 7.8 Task 11: the Rust library's copies of musl's names are found by name, weak
+    /// or not, whatever the listing's addresses and kinds; names only one side defines are not.
+    #[test]
+    fn shadowed_names_are_both_sides() {
+        let rust = "\nlibsumi_posix.a(cb.o):\n0000000000000000 W sqrt\n0000000000000000 W sin\n\
+                    0000000000000000 T __sumi_syscall\n0000000000000000 W fminf\n";
+        let musl = "\nsrc_math_x86_64_sqrt.o:\n0000000000000000 T sqrt\n\
+                    src_math_sin.o:\n0000000000000000 T sin\n0000000000000000 T printf\n";
+        assert_eq!(shadowed(rust, musl), ["sin", "sqrt"]);
+        assert!(shadowed(rust, "").is_empty());
+        assert!(shadowed("", musl).is_empty());
+        assert_eq!(SHADOWED, "posix-shadowed.txt");
     }
 
     /// The 7.7 fix wave (Task 6's review, m7): the start files, which are linked into every

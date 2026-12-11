@@ -57,8 +57,19 @@ for Sumi imports none of `dlopen`, `dlsym`, `mprotect`, `sigaction`: patch 1),
 dynamic program's layout check: patches 2 and 3), `tcc_library_is_a_library` (`t.c` with
 `-shared`, and with `-shared -nostdlib`, pass the library's: patches 2 and 3),
 `tcc_program_has_no_copy_relocation` (`env.c` is `ET_DYN` with no `R_X86_64_COPY`),
-`tcc_compiles_forty_headers` (`forty.c`, forty of musl's headers, compiles with `-c`) and
-`tcc_refuses_run` (`-run` fails with `-run is not available in a cross compiler`).
+`tcc_compiles_forty_headers` (`forty.c`, forty of musl's headers, compiles with `-c`),
+`tcc_refuses_run` (`-run` fails with `-run is not available in a cross compiler`), and from
+Task 11 the static ones: `tcc_static_is_fixed` (`hello.c -static` is `ET_EXEC` and passes the
+fixed-address layout check; `__ehdr_start` is absolute, at the first `PT_LOAD`: patches 4 to
+6), `tcc_static_start_defines_no_library_name`, `tcc_static_links_an_archive` (`a.c` and
+`b.c` with `-c`, `tcc -ar`, `ab.c -static -lab`), `tcc_links_libm` (`m.c` with `-lm`, static
+and dynamic) and `tcc_empty_relro_run_stays_empty` (patch 2).
+
+The Mac build's root also holds the static set: `lib/libc.a`, `lib/crt1-static.o` (below) and
+musl's eight empty archives (`libm.a`, `libpthread.a`, `librt.a`, `libdl.a`, `libutil.a`,
+`libcrypt.a`, `libresolv.a`, `libxnet.a`: each an archive with no member, made by `llvm-ar
+--format=gnu rcs`; musl's functions are all in the C library, and these exist so that `-lm`
+finds something).
 
 ## Configuration
 
@@ -107,7 +118,11 @@ in `tcc.h`, `libtcc.c` and `tccelf.c` against this list.
    linker and Sumi's start code round the run's end down: upstream's run, ending inside a
    page, would leave that last page writable, and Sumi's layout rule wants the whole run
    inside one writable `PT_LOAD` (the segment, not only the header). Costs up to a page of
-   padding per file.
+   padding per file. Only a run that holds a byte is padded (phase 7.8 Task 11; Task 9's
+   review, m1): an empty RELRO section starts no `PT_LOAD`, so padding after a run of only
+   empty ones would stretch the segment before it (code or read-only data) to the page's end
+   and make the header cover that segment's tail. `tcc_empty_relro_run_stays_empty` checks
+   it.
 3. **`PT_GNU_STACK` always** (`tccelf.c`, `layout_sections`; phase 7.8 Task 9). Upstream
    writes the header only when an input carries `.note.GNU-stack`, and makes the stack
    executable when one asks for it. Sumi's layout rule wants the header in every program and
@@ -116,6 +131,77 @@ in `tcc.h`, `libtcc.c` and `tccelf.c` against this list.
    the inputs carry, with no size (`p_memsz` 0: the default 8 MiB main stack). With musl's
    start files (which carry the note) upstream writes the header anyway; a link without
    them (`-nostdlib`) showed the need.
+4. **`-static` writes a fixed-address file** (`libtcc.c`, `tcc_set_output_type`; phase 7.8
+   Task 11, ruling 78-D7). With `CONFIG_TCC_PIE` upstream marks every program `ET_DYN`, a
+   static one too: it lays such a file out from address 0 with no dynamic section, a file
+   nothing could relocate (seen on the Mac's build before the patch: `ET_DYN`, its first
+   `PT_LOAD` at 0, no `PT_DYNAMIC`, its `.rela.*` sections in the first segment). With
+   `static_link` set (`tcc.c` parses the arguments before it calls `tcc_set_output_type`)
+   the `TCC_OUTPUT_DYN` mark is not added: the program is `ET_EXEC` at `ELF_START_ADDR`
+   (0x400000, or `-Ttext`'s value), every relocation applied at the link. The kernel loads
+   it where it says (invariant M9); its code and data have no random base.
+5. **`-static` links Sumi's start file** (`tccelf.c`, `tccelf_add_crtbegin`; phase 7.8
+   Task 11). musl's `crt1.o` enters musl's own start, which reads a stack a Linux kernel
+   built; a static program on Sumi starts in `sumi-posix`'s `_start`, as clang's static C
+   programs do. With `static_link` set, `crt1-static.o` (from the start-file folder,
+   `/sys/lib`) is linked in place of `crt1.o`; the dynamic programs keep `crt1.o`. How the
+   file is made: below.
+6. **`__ehdr_start`** (`tccelf.c`, `tcc_add_linker_symbols`, beside `_etext`, `_edata`,
+   `_end`; phase 7.8 Task 11, pre-flight A12). The linker defines it, as GNU ld and lld do:
+   the address of the file's first byte in memory, where the first `PT_LOAD` begins and
+   holds the ELF header and the program headers (`layout_sections`). `sumi-posix`'s static
+   start reads its headers there (`AT_PHDR`, the RELRO run, `PT_TLS`). It is an **absolute**
+   symbol whose value is the file's base, `ELF_START_ADDR` or `-Ttext`'s value
+   (`set_global_sym(s1, "__ehdr_start", NULL, base)`: `set_linker_sym` would take a section,
+   and no section starts at the ELF header), and it is defined only under `static_link` for
+   a program (`TCC_OUTPUT_EXE`, which patch 4 leaves without the `ET_DYN` mark): only a
+   fixed-address file knows its base at link time. `tcc_static_is_fixed` checks its value.
+
+## The static start file
+
+`tcc -static` links `crt1-static.o`, `crti.o`, the objects, `libc.a`, `libtcc1.a` and
+`crtn.o` (patch 5). `crt1-static.o` is Sumi's, not musl's: `sumi-posix` built for a static
+program (`libsumi_posix.a`, the library clang's static C programs link), linked on the Mac
+into one relocatable object by xtask (`xtask/src/tcc.rs`, `static_start`):
+
+    rust-lld -flavor gnu -r --gc-sections -e _start -u __sumi_syscall \
+        --strip-debug --discard-all -T third_party/musl/sumi/crt1-static.ld \
+        -o target/tcc/crt1-static.o libsumi_posix.a
+
+It keeps what `_start` and musl's system-call hook reach (about 96 KiB of code); the script
+merges `.text.*` into `.text`, `.rodata.*`, `.data.rel.ro.*`, `.data.*`, `.bss.*` likewise,
+`.init_array.*` into `.init_array` (TCC sets `__init_array_start` and `_end` around that
+section alone), and drops `.eh_frame`; `--discard-all` drops the local symbols but the
+section symbols the relocations use. Why one object: the Rust library and `libc.a` need each
+other, and TCC searches one archive at a time; and TCC makes one output section per input
+section name.
+
+What was seen at the first link (phase 7.8 Task 11; the snags of ruling 78-B6, and one more):
+
+- **Two definitions of one name** (`compiler_builtins` against `libtcc1.a`): none. The whole
+  `libsumi_posix.a` defines six of `libtcc1.a`'s names (`__fixdfdi`, `__fixsfdi`,
+  `__fixunsdfdi`, `__fixunssfdi`, `__floatundidf`, `__floatundisf`) and, weak, 84 of musl's
+  (its math functions), but `--gc-sections` keeps none of them: `crt1-static.o` defines `_start`, `__sumi_syscall` and
+  Rust's own mangled names, and nothing `libtcc1.a` or `libc.a` defines.
+  `tcc_static_start_defines_no_library_name` keeps it so.
+- **`.init_array.NNNNN`**: `sumi-posix` has none; the script merges them if it ever does.
+- **Section symbols under the strip**: kept by `--discard-all`; the link with TCC resolves
+  every relocation of the object.
+- **A section per function from `libc.a`**: as expected, each pulled function of musl is an
+  output section of its own, all in the one executable segment. Left as it is.
+- **An undefined weak reference** (not in 78-B6's list): `_start` and musl's
+  `static_init_tls` take `_DYNAMIC` weak, and in a static link TCC gives an undefined
+  reference a PLT entry (`build_got_entries`, the `AUTO_GOTPLT_ENTRY` case), so `_start`
+  handed the relocator the address of a PLT slot, code, as the program's dynamic table. The
+  script defines `_DYNAMIC = 0` (absolute): a fixed-address file has no dynamic table, and a
+  null one relocates nothing. No patch.
+
+What a static TCC program holds and lacks: W^X; its RELRO run (the address table `.got`,
+the thread-local template, the constructor tables and TCC's own constant data that needs
+relocations) protected by its own start; a random stack, heap and mappings; **no random base
+for its code and data**; and the `.data.rel.ro` of `libc.a` and of the start file **stays
+writable**: TCC files those sections as plain data (spec §5.8, ruling 78-B4). A static hello
+is about 142 KiB.
 
 ## Check against upstream
 
@@ -124,8 +210,8 @@ In a scratch folder outside the repository, extract the same archive, then compa
     git -C <tinycc clone> archive 79ba990 | tar -x -C <scratch>
     diff -r -x tests -x win32 -x examples -x .gitignore -x .github -x SUMI.md <scratch> third_party/tcc
 
-It prints exactly the patches listed above (`tcc.h`, `tccelf.c`; from Task 11 `libtcc.c`
-too), `SUMI.md`'s own folder `sumi/` (`Only in third_party/tcc: sumi`), and nothing else.
+It prints exactly the patches listed above (`tcc.h`, `libtcc.c`, `tccelf.c`), `SUMI.md`'s
+own folder `sumi/` (`Only in third_party/tcc: sumi`), and nothing else.
 
 ## Licences
 

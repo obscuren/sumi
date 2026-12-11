@@ -155,8 +155,9 @@ pub fn interpreter(elf: &[u8], phdrs: &[Phdr]) -> Result<Option<String>, String>
 /// - **Linker:** as Dynamic, but it names no run-time linker itself, needs no `PT_PHDR`, and
 ///   its first `PT_LOAD` is at address 0 (its start code takes the address of the ELF header
 ///   for its base).
-/// - **Fixed:** `ET_EXEC` that [`crate::parse`] accepts as a fixed-address file; no
-///   interpreter and no `PT_DYNAMIC`; its first `PT_LOAD` begins at the file's first byte and
+/// - **Fixed:** `ET_EXEC` that [`crate::parse`] accepts as a fixed-address file, every
+///   segment between `sumi_abi::layout::EXEC_START` and `EXEC_END` (what the kernel's loader
+///   takes); no interpreter and no `PT_DYNAMIC`; its first `PT_LOAD` begins at the file's first byte and
 ///   holds the program headers (the static start reads them at `__ehdr_start`); it has a
 ///   RELRO run, which may start inside a page as a dynamic file's does.
 pub fn check(elf: &[u8], kind: Kind, interp: &str) -> Result<(), String> {
@@ -234,6 +235,21 @@ pub fn check(elf: &[u8], kind: Kind, interp: &str) -> Result<(), String> {
         .iter()
         .filter(|p| p.kind == PT_LOAD && p.memsz > 0)
         .collect();
+    if kind == Kind::Fixed {
+        // The kernel's loader places a fixed-address file where it says, but only there:
+        // nothing in the first page (a null pointer faults) and nothing in the random zones.
+        use sumi_abi::layout::{EXEC_END, EXEC_START};
+        for p in &loads {
+            if p.vaddr < EXEC_START || end(p)? > EXEC_END {
+                return Err(format!(
+                    "has a segment at {:#x} with {:#x} bytes, outside the addresses a \
+                     fixed-address file may have ({EXEC_START:#x} to {EXEC_END:#x}): the \
+                     loader refuses it",
+                    p.vaddr, p.memsz
+                ));
+            }
+        }
+    }
     for (i, a) in loads.iter().enumerate() {
         if a.flags & PF_W != 0 && a.flags & PF_X != 0 {
             return Err(format!(
@@ -817,6 +833,52 @@ mod tests {
         phdrs.remove(3);
         let err = check_fixed(&phdrs).unwrap_err();
         assert!(err.contains("has no RELRO run (PT_GNU_RELRO)"), "{err}");
+    }
+
+    /// What the kernel's loader takes of a fixed-address file's addresses (`load_linked`,
+    /// invariant M9): nothing below `EXEC_START` (address 0 is mapped in no program) and
+    /// nothing above `EXEC_END` (the random zones begin there). `elfcheck static` says the
+    /// same (Task 8's review, m4).
+    #[test]
+    fn fixed_stays_where_the_loader_takes_it() {
+        use sumi_abi::layout::{EXEC_END, EXEC_START};
+        let at = |base: u64| -> Vec<(u32, u32, u64, u64)> {
+            fixed_good()
+                .into_iter()
+                .map(|(kind, flags, vaddr, memsz)| {
+                    (
+                        kind,
+                        flags,
+                        if vaddr == 0 {
+                            0
+                        } else {
+                            vaddr - 0x40_0000 + base
+                        },
+                        memsz,
+                    )
+                })
+                .collect()
+        };
+        let file_at = |base: u64| {
+            let mut file = fixed_file(2, &at(base), None);
+            file[24..32].copy_from_slice(&(base + 0x1000).to_le_bytes());
+            file
+        };
+        assert_eq!(
+            check(&file_at(EXEC_START), Kind::Fixed, INTERP_PATH),
+            Ok(())
+        );
+        // The last segment ends 0x4800 past the base: from this base it ends below
+        // `EXEC_END`; a page higher, past it.
+        let last = EXEC_END - 0x5000;
+        assert_eq!(check(&file_at(last), Kind::Fixed, INTERP_PATH), Ok(()));
+        for base in [0, last + 0x1000] {
+            let err = check(&file_at(base), Kind::Fixed, INTERP_PATH).unwrap_err();
+            assert!(
+                err.contains("outside the addresses a fixed-address file may have"),
+                "{base:#x}: {err}"
+            );
+        }
     }
 
     #[test]

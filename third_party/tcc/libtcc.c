@@ -965,7 +965,13 @@ LIBTCCAPI void tcc_delete(TCCState *s1)
 LIBTCCAPI int tcc_set_output_type(TCCState *s, int output_type)
 {
 #ifdef CONFIG_TCC_PIE
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 4: -static writes a fixed-address file (SUMI.md) */
+    /* A static link has no run-time linker to relocate a position-independent file:
+       it is laid out at its own address (ET_EXEC) and relocated here, at link time. */
+    if (output_type == TCC_OUTPUT_EXE && !s->static_link)
+#else
     if (output_type == TCC_OUTPUT_EXE)
+#endif
         output_type |= TCC_OUTPUT_DYN;
 #endif
     s->output_type = output_type;
