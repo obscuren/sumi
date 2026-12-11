@@ -199,6 +199,11 @@ pub struct Launch<S: Spawner> {
     pub terminal: u8,
     /// Its view, if it is narrowed ([`Spawner::derive_view`]); else the spawner's own.
     pub ns: Option<S::View>,
+    /// Whether it gets the shell's `session` (phase 7.6 spec §5.4, invariant P2): a `READ`
+    /// handle on the session's job, through which `ps` lists the session. Every launch that
+    /// is not narrowed; a narrowed one never (ruling 76-C8 m3: it should not read the
+    /// session's command lines, and lists its own job's subtree).
+    pub session: bool,
 }
 
 /// The marks a stage gets (phase 7.5b, invariants P7 and D13): [`terminal_mask`] when it has a
@@ -1076,6 +1081,8 @@ impl<S: Spawner> Launcher<S> {
                 fds,
                 tty,
                 terminal,
+                // Narrowed: no session (ruling 76-C8 m3).
+                session: ns.is_none(),
                 ns,
             };
             (id, job, launch)

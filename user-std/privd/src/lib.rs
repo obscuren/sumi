@@ -24,6 +24,8 @@
 //! - [`AccountChanges`]: one account change (add, remove, groups) at a time, from its
 //!   request to its grant's end; a second is `BUSY` before any box (pre-flight A6).
 //! - [`outcome_line`]: the line logged for each decision (`LOG_INFO`).
+//! - `processes.list` (phase 7.6 spec §5.4, `ps -a`): at most [`PROCESS_LIST_MAX`] processes,
+//!   in [`process_list_parts`], written on a fresh channel whose other end is the grant.
 //! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
 //!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
 //!   the box shows), [`RootPrograms`] (at most [`ROOT_PROGRAMS_PER_APP`] live per requesting
@@ -32,7 +34,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use sumi_abi::Error;
+use sumi_abi::{Error, ProcessInfo};
 use sumi_policy::{Policy, Remember, Rule};
 use sumi_proto::accounts::{
     ADD_USER, AddUser, REMOVE_USER, RemoveUser, SET_GROUPS, SET_PASSWORD, SetGroups, SetPassword,
@@ -42,7 +44,7 @@ use sumi_proto::devices::{ACTION_RESTART, Grant};
 use sumi_proto::header::Header;
 use sumi_proto::privilege::{
     ACCOUNTS_ADD, ACCOUNTS_CHANGE, ACCOUNTS_GROUPS, ACCOUNTS_REMOVE, DEVICES_RESTART,
-    RUN_AS_ROOT_ACTION,
+    PROCESSES_LIST, PROCESSES_PER_PART, ProcessesPart, RUN_AS_ROOT_ACTION,
 };
 use sumi_proto::screen::Ticket;
 use sumi_proto::sessions::SessionReply;
@@ -92,6 +94,10 @@ pub enum Wanted {
     /// it (the log's target), and its command line as the box shows it ([`box_command`];
     /// phase 7.6 Task 1, ruling 76-C8 I2, pre-flight A7).
     RunAsRoot { program: String, command: String },
+    /// `processes.list` (phase 7.6 spec §5.4, `ps -a`; no target): one snapshot of every
+    /// process on the system, through the `process_list` handle only `privd` holds; never the
+    /// handle itself.
+    ListProcesses,
 }
 
 impl Wanted {
@@ -150,6 +156,8 @@ impl Wanted {
                     })
                     .ok_or(BAD_MESSAGE)
             }
+            PROCESSES_LIST if target.is_empty() => Ok(Wanted::ListProcesses),
+            PROCESSES_LIST => Err(BAD_MESSAGE),
             _ => Err(UNSUPPORTED),
         }
     }
@@ -182,6 +190,7 @@ impl Wanted {
             Wanted::RemoveUser { .. } => ACCOUNTS_REMOVE,
             Wanted::SetGroups { .. } => ACCOUNTS_GROUPS,
             Wanted::RunAsRoot { .. } => RUN_AS_ROOT_ACTION,
+            Wanted::ListProcesses => PROCESSES_LIST,
         }
     }
 
@@ -200,6 +209,7 @@ impl Wanted {
                 Cow::Owned(format!("{name} {}", groups.join(",")))
             }
             Wanted::RunAsRoot { program, .. } => Cow::Borrowed(program),
+            Wanted::ListProcesses => Cow::Borrowed(""),
         }
     }
 
@@ -220,6 +230,7 @@ impl Wanted {
                 format!("set the groups of {name} to {}", groups.join(", "))
             }
             Wanted::RunAsRoot { command, .. } => format!("run {command} as root"),
+            Wanted::ListProcesses => "list every process".to_string(),
         }
     }
 }
@@ -1013,4 +1024,40 @@ impl AccountChanges {
     pub fn busy(&self) -> bool {
         self.holder.is_some()
     }
+}
+
+/// The most processes one `processes.list` snapshot holds (phase 7.6 spec §5.4): what one
+/// `job_list` of the root job is asked for. Its parts fit a channel's queue
+/// (`process_list_parts_fit`), so `privd` writes them all before the requester reads.
+pub const PROCESS_LIST_MAX: usize = 4096;
+
+/// The messages of a `processes.list` snapshot of `infos`: [`ProcessesPart`]s of at most
+/// [`PROCESSES_PER_PART`] entries each, in order, the last marked; one empty last part for
+/// none.
+///
+/// # Errors
+///
+/// What encoding refuses (never, for at most [`PROCESS_LIST_MAX`] entries).
+pub fn process_list_parts(infos: &[ProcessInfo]) -> Result<Vec<Vec<u8>>, Status> {
+    let chunks: Vec<&[ProcessInfo]> = if infos.is_empty() {
+        vec![&[]]
+    } else {
+        infos.chunks(PROCESSES_PER_PART).collect()
+    };
+    let count = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let entries: Vec<u8> = chunk.iter().flat_map(ProcessInfo::to_bytes).collect();
+            let mut bytes = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+            let n = ProcessesPart {
+                last: i + 1 == count,
+                entries: &entries,
+            }
+            .encode(&mut bytes)?;
+            bytes.truncate(n);
+            Ok(bytes)
+        })
+        .collect()
 }

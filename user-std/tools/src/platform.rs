@@ -2,7 +2,7 @@
 //! the mode of new folders, setting a node's mode (phase 7.8: the server's `SetMode`, which
 //! only the node's owner may ask), setting a file's time, the names of owners and groups; and for the
 //! system tools (plan 7e Task 6) who the process runs as, the time since boot, the system log,
-//! the job connection's modes and running a command.
+//! the job connection's modes and running a command; and `ps`'s processes (phase 7.6 Task 4c).
 //!
 //! On Sumi they come from `std::os::sumi::fs` (what the node's server keeps: `/boot` keeps no
 //! owners or times, and gives zeros), the names and the user from `/svc/accounts` (`LOOKUP_UID`,
@@ -176,11 +176,19 @@ pub struct Me {
 }
 
 #[cfg(not(target_os = "sumi"))]
-pub use host::{Log, reset_modes, run, since_boot};
+pub use host::{Log, every_process, own_processes, reset_modes, run, since_boot};
 #[cfg(target_os = "sumi")]
 use sumi::Accounts;
 #[cfg(target_os = "sumi")]
-pub use sumi::{Log, reset_modes, run, since_boot, wait_forwarding};
+pub use sumi::{Log, every_process, own_processes, reset_modes, run, since_boot, wait_forwarding};
+
+/// Why `ps -a` lists nothing: the line to say after `ps: `, and the exit status (2 refused:
+/// the policy, a wrong password, the box cancelled; 3 anything else).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotListed {
+    pub why: String,
+    pub code: u8,
+}
 
 /// On the Mac the names are the numbers (ruling L17).
 #[cfg(not(target_os = "sumi"))]
@@ -220,6 +228,31 @@ mod host {
     use std::io;
     use std::process::Command;
     use std::time::Duration;
+
+    use sumi_abi::ProcessInfo;
+
+    use super::NotListed;
+
+    /// `ps`'s processes: none on the Mac, which has no session handle.
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn own_processes() -> io::Result<Vec<ProcessInfo>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "only on Sumi"))
+    }
+
+    /// `ps -a`'s processes: none on the Mac, which has no `privd`.
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn every_process() -> Result<Vec<ProcessInfo>, NotListed> {
+        Err(NotListed {
+            why: "only on Sumi".into(),
+            code: 3,
+        })
+    }
 
     /// The time since boot: not read on the Mac.
     #[must_use]
@@ -293,7 +326,9 @@ mod sumi {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES, SIG_EXITED, STATUS_EXITED, WAIT_FOREVER};
+    use sumi_abi::{
+        MSG_MAX_BYTES, MSG_MAX_HANDLES, ProcessInfo, SIG_EXITED, STATUS_EXITED, WAIT_FOREVER,
+    };
     use sumi_proto::accounts::{
         GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupName, LookupUid, Me as AskMe,
         UserReply,
@@ -301,15 +336,139 @@ mod sumi {
     use sumi_proto::ctl::Message;
     use sumi_proto::header::{HEADER_LEN, Header};
     use sumi_proto::log::{PanicReport, PanicReportReply, RECORDS_MAX, Read, ReadReply};
+    use sumi_proto::privilege::{PROCESSES_LIST, ProcessesPart};
     use sumi_proto::term::{Modes, SetModes};
-    use sumi_proto::{NOT_FOUND, OK, Status, from_error};
+    use sumi_proto::{CANCELLED, NOT_FOUND, OK, Status, from_error};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
         Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, call, channel_read, channel_write,
-        deadline_after, handle_close, ns, process_kill, process_status, wait_one,
+        deadline_after, handle_close, job_list, ns, privilege, process_info, process_kill,
+        process_status, wait_one,
     };
 
-    use super::{Lookup, Me};
+    use super::{Lookup, Me, NotListed};
+
+    /// The most processes `ps` lists of its session (as `privd`'s `PROCESS_LIST_MAX` for
+    /// `ps -a`).
+    const LIST_MAX: usize = 4096;
+    /// How long `ps -a`'s grant may take: the user answers the admin box meanwhile.
+    const GRANT_NS: u64 = 300 * SECOND;
+
+    /// `e` in words ([`crate::reason`]): `permission denied` for a handle without `READ`.
+    fn kernel_error(e: Error) -> io::Error {
+        if matches!(e, Error::AccessDenied) {
+            io::Error::from(io::ErrorKind::PermissionDenied)
+        } else {
+            io::Error::other(format!("{e:?}"))
+        }
+    }
+
+    /// What `process_info` tells of each live process of the job `job` and the jobs below it
+    /// (`job_list`, then `process_info` of each pid; at most [`LIST_MAX`]). A process that
+    /// ended in between (`Invalid`, ruling 76-T4a-err) is left out.
+    fn snapshot(job: Handle) -> io::Result<Vec<ProcessInfo>> {
+        let mut pids = vec![0u64; 64];
+        loop {
+            let count = job_list(job, &mut pids).map_err(kernel_error)?;
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            if count <= pids.len() {
+                pids.truncate(count);
+                break;
+            }
+            if pids.len() >= LIST_MAX {
+                break;
+            }
+            // More came than room: again, with room for them (and a few more).
+            pids.resize(count.saturating_add(16).min(LIST_MAX), 0);
+        }
+        let mut infos = Vec::with_capacity(pids.len());
+        for pid in pids {
+            match process_info(job, pid) {
+                Ok(info) => infos.push(info),
+                Err(Error::Invalid) => {}
+                Err(e) => return Err(kernel_error(e)),
+            }
+        }
+        Ok(infos)
+    }
+
+    /// `ps`'s processes (phase 7.6 spec §5.4): those of its session, through the `session`
+    /// handle its shell gave it (a `READ` handle on the session's job); without one (started
+    /// by a service, narrowed by `only`, or a root program's: under `sudo fude` the `sudo`
+    /// pipeline's job), those of its own `job`'s subtree.
+    ///
+    /// # Errors
+    ///
+    /// Neither handle, or the kernel's refusal.
+    pub fn own_processes() -> io::Result<Vec<ProcessInfo>> {
+        let held = startup::take("session")
+            .or_else(|| startup::take("job"))
+            .ok_or_else(|| io::Error::other("no session or job to list"))?;
+        snapshot(Handle(held.as_raw_handle()))
+    }
+
+    /// `ps -a`'s processes: every process on the system, as `privd` answers `processes.list`
+    /// (the policy and the admin box first): a snapshot it took through the process list,
+    /// read as `ProcessesPart`s from the grant until the last.
+    ///
+    /// # Errors
+    ///
+    /// The line to say and the exit status ([`NotListed`]).
+    pub fn every_process() -> Result<Vec<ProcessInfo>, NotListed> {
+        let failed = |why: String| NotListed { why, code: 3 };
+        let view = ns::root().ok_or_else(|| failed("no namespace".into()))?;
+        let grant = privilege::request(view, PROCESSES_LIST, "", deadline_after(GRANT_NS))
+            .map_err(|status| {
+                if status == from_error(Error::AccessDenied) {
+                    NotListed {
+                        why: "not allowed".into(),
+                        code: 2,
+                    }
+                } else if status == CANCELLED {
+                    NotListed {
+                        why: "cancelled".into(),
+                        code: 2,
+                    }
+                } else {
+                    failed(StatusName(status).to_string())
+                }
+            })?;
+        let read = read_parts(grant);
+        let _ = handle_close(grant);
+        read.map_err(failed)
+    }
+
+    /// The snapshot on `grant`: its parts until the last (`privd` wrote them all before it
+    /// answered, so none is waited for long).
+    fn read_parts(grant: Handle) -> Result<Vec<ProcessInfo>, String> {
+        let deadline = deadline_after(WAIT_NS);
+        let mut buf = vec![0u8; MSG_MAX_BYTES];
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut infos = Vec::new();
+        loop {
+            let mut info = MsgInfo::default();
+            match channel_read(grant, &mut buf, &mut handles, &mut info) {
+                Ok(()) => {
+                    for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
+                        let _ = handle_close(h);
+                    }
+                    let len = (info.bytes as usize).min(buf.len());
+                    let part = ProcessesPart::decode(&buf[..len])
+                        .map_err(|s| format!("privd: {}", StatusName(s)))?;
+                    infos.extend(part.infos());
+                    if part.last {
+                        return Ok(infos);
+                    }
+                }
+                Err(Error::ShouldWait) => {
+                    wait_one(grant, SIG_READABLE | SIG_PEER_CLOSED, deadline)
+                        .map_err(|e| format!("privd: {e:?}"))?;
+                }
+                Err(Error::PeerClosed) => return Err("privd: the list ended early".into()),
+                Err(e) => return Err(format!("privd: {e:?}")),
+            }
+        }
+    }
 
     const SECOND: u64 = 1_000_000_000;
     /// How long the open and each question may take.

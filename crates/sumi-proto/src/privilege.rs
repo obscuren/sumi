@@ -24,14 +24,22 @@
 //!   [`RunAsRootReply`] with the process handle and the child's `ctl`; else a refusal, as for
 //!   `Request`, that gives the six handles back (a console job's connection cannot be
 //!   duplicated, and the job would end with it).
+//! - [`PROCESSES_LIST`] (phase 7.6 spec §5.4, `ps -a`; no target): the grant is the reading
+//!   end of a fresh channel on which `privd` has written a snapshot of every process, as
+//!   [`ProcessesPart`]s (the last one says so), and closed its end. Never the root job's
+//!   handle: one look, which is what the box asked about.
 
-use crate::header::{Body, Header, Reader, Writer, codec};
+use sumi_abi::ProcessInfo;
+
+use crate::header::{Body, HEADER_LEN, Header, Reader, Writer, codec};
 use crate::{BAD_MESSAGE, PATH_MAX, Status};
 
 /// [`Request`] (answered by a bare status header, with one handle on `OK`).
 pub const REQUEST: u32 = 0xC00;
 /// [`RunAsRoot`] and its reply [`RunAsRootReply`].
 pub const RUN_AS_ROOT: u32 = 0xC01;
+/// [`ProcessesPart`]: a part of a [`PROCESSES_LIST`] grant's snapshot.
+pub const PROCESSES: u32 = 0xC02;
 
 /// The longest action name (as the policy file's).
 pub const ACTION_MAX: usize = 64;
@@ -53,6 +61,9 @@ pub const ACCOUNTS_REMOVE: &str = "accounts.remove";
 pub const ACCOUNTS_GROUPS: &str = "accounts.groups";
 /// The action [`RunAsRoot`] asks for.
 pub const RUN_AS_ROOT_ACTION: &str = "run-as-root";
+/// The action listing every process on the system (phase 7.6 spec §5.4, `ps -a`; target:
+/// empty). The grant carries the list ([`ProcessesPart`]).
+pub const PROCESSES_LIST: &str = "processes.list";
 
 /// Whether `a` is an action's name: 1 to [`ACTION_MAX`] bytes of `a-z`, `0-9`, `.` and `-`.
 pub fn valid_action(a: &str) -> bool {
@@ -168,3 +179,61 @@ impl<'a> Body<'a> for RunAsRootReply {
 }
 
 codec!(RunAsRootReply);
+
+/// The bytes of one entry of a [`ProcessesPart`]: a [`ProcessInfo`]'s image.
+pub const PROCESS_ENTRY_LEN: usize = size_of::<ProcessInfo>();
+
+/// The most entries one [`ProcessesPart`] carries: as many as fit in a channel message after
+/// the header, `last` and the entries' length.
+pub const PROCESSES_PER_PART: usize =
+    (sumi_abi::MSG_MAX_BYTES - HEADER_LEN - 1 - 4) / PROCESS_ENTRY_LEN;
+
+/// A part of a [`PROCESSES_LIST`] grant's snapshot: `entries` are [`ProcessInfo`] images
+/// ([`ProcessInfo::to_bytes`]) back to back, at most [`PROCESSES_PER_PART`]; the snapshot is
+/// the parts in order, up to the one whose `last` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessesPart<'a> {
+    pub last: bool,
+    pub entries: &'a [u8],
+}
+
+impl ProcessesPart<'_> {
+    /// The entries, as values.
+    pub fn infos(&self) -> impl Iterator<Item = ProcessInfo> + '_ {
+        self.entries
+            .as_chunks::<PROCESS_ENTRY_LEN>()
+            .0
+            .iter()
+            .map(ProcessInfo::from_bytes)
+    }
+}
+
+/// [`BAD_MESSAGE`] for entries that are not a whole number of images, or too many.
+fn whole_entries(entries: &[u8]) -> Result<(), Status> {
+    if entries.len() % PROCESS_ENTRY_LEN == 0
+        && entries.len() <= PROCESSES_PER_PART * PROCESS_ENTRY_LEN
+    {
+        Ok(())
+    } else {
+        Err(BAD_MESSAGE)
+    }
+}
+
+impl<'a> Body<'a> for ProcessesPart<'a> {
+    const ORDINAL: u32 = PROCESSES;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        whole_entries(self.entries)?;
+        w.bool(self.last)?;
+        w.blob(self.entries, PROCESSES_PER_PART * PROCESS_ENTRY_LEN)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let last = r.bool()?;
+        let entries = r.blob(PROCESSES_PER_PART * PROCESS_ENTRY_LEN)?;
+        whole_entries(entries)?;
+        Ok(ProcessesPart { last, entries })
+    }
+}
+
+codec!(ProcessesPart<'a>);

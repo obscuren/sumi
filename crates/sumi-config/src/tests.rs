@@ -788,6 +788,66 @@ fn code_authority_only_for_inits_children() {
     }
 }
 
+/// `process_list` (phase 7.6 Task 4c, spec §5.4): a `READ`-only duplicate of the root job,
+/// with which its holder lists every process on the system. It goes to `privd` alone, which
+/// answers `processes.list` with a snapshot and never hands the handle on: a node of any other
+/// name is refused, and in the shipped and the login configuration exactly `privd` holds it
+/// (the other test configurations have no `privd`).
+#[test]
+fn process_list_only_for_privd() {
+    let config = load(
+        "[service privd]\nparent = init\nprogram = /boot/bin/privd\ngrants = identity_authority process_list\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config.nodes[0].grants,
+        [Grant::IdentityAuthority, Grant::ProcessList]
+    );
+    assert_eq!(Grant::ProcessList.word(), "process_list");
+    fails(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = process_list\n"),
+        4,
+        "grant process_list is only for privd",
+    );
+    let child = "[service privd]\nparent = s\nprogram = /boot/bin/privd\ngrants = process_list\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant process_list is only for init's direct children",
+    );
+    for (name, text, holders) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+            &["privd"][..],
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+            &[],
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+            &[],
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+            &["privd"],
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let got: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.grants.contains(&Grant::ProcessList))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got, holders, "{name}");
+    }
+}
+
 /// A configuration that grants the code authority parses, and the grant's word is
 /// `code_authority`, beside the other grants of the same node and in any order.
 #[test]
@@ -1952,7 +2012,7 @@ fn logind_is_configured() {
 }
 
 /// The privilege service (plan 7d Task 5), the same in the normal and the login boots: the
-/// identity authority (A3), a view of `/boot`, the paths it decides with, and since phase 7.6
+/// identity authority (A3) and the process list (phase 7.6 Task 4c, spec §5.4), a view of `/boot`, the paths it decides with, and since phase 7.6
 /// Task 1 what a session's view keeps (`/svc` and `/dev` whole, `/tmp`, `/home`: it derives
 /// each root program's view from its own; it still hands out nothing it opened, carried note
 /// O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it keeps) and
@@ -1968,7 +2028,7 @@ fn privd_is_configured() {
         assert_eq!(p.parent.as_deref(), Some(ROOT));
         assert_eq!(p.program.as_deref(), Some("/boot/bin/privd"));
         assert_eq!(p.restart, Restart::Always);
-        assert_eq!(p.grants, [Grant::IdentityAuthority]);
+        assert_eq!(p.grants, [Grant::IdentityAuthority, Grant::ProcessList]);
         assert_eq!(
             p.ns,
             [

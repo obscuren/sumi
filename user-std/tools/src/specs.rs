@@ -559,9 +559,22 @@ pub const USERMOD: sumi_args::Spec = sumi_args::Spec {
     operands: "NAME",
 };
 
+/// `ps` (phase 7.6 spec §5.4).
+pub const PS: sumi_args::Spec = sumi_args::Spec {
+    name: "ps",
+    about: "List the processes of your session: its pid, its memory (MEM: its own resident memory; device memory such as the screen's is left out), its CPU time and its command line ([name] for one that declared none). Under sudo fude it lists only the sudo job's processes, not the session's.",
+    flags: &[sumi_args::Flag {
+        short: Some('a'),
+        long: "all",
+        value: None,
+        about: "every process on the system, with its user (asks privd: the admin box)",
+    }],
+    operands: "",
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
-    &PASSWD, &SUDO, &USERADD, &USERDEL, &USERMOD,
+    &PASSWD, &SUDO, &USERADD, &USERDEL, &USERMOD, &PS,
 ];

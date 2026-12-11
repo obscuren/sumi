@@ -39,8 +39,8 @@ use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
     WAIT_FOREVER, bootstrap, call, channel_create, channel_read, channel_write, clock_get,
-    deadline_after, handle_close, handle_duplicate, log_write, ns, port_create, port_queue,
-    port_wait, quota_create, wait_async,
+    deadline_after, handle_close, handle_duplicate, job_list, log_write, ns, port_create,
+    port_queue, port_wait, process_info, quota_create, wait_async,
 };
 
 const MS: u64 = 1_000_000;
@@ -178,6 +178,10 @@ struct Shared {
     /// The one account change under way (phase 7.6, ruling 76-D9): taken by a worker once the
     /// policy allows the change, handed to its grant or freed by the serving loop.
     changes: Mutex<AccountChanges>,
+    /// The process list (`init`'s grant `process_list`, phase 7.6 spec §5.4): the root job,
+    /// list and describe only. `processes.list` answers with a snapshot taken through it;
+    /// the handle itself never leaves `privd`. `None` if `init` gave none: the action fails.
+    process_list: Option<Handle>,
 }
 
 impl Shared {
@@ -965,6 +969,10 @@ impl Shared {
             // The requester's marks (`sudo`'s own): its terminal's streams stay terminals.
             .terminal(terminal)
             .identity(self.authority.0, 0, 0, &[0])
+            // No `session` (ruling 76-C8 m2): under `sudo fude` a `ps` lists the requester's
+            // job (the `sudo` pipeline's), not the session. Named, so it never depends on
+            // `privd` holding none.
+            .session(None)
             .job(owned(job))
             .spawn();
         let child = match spawned {
@@ -1000,6 +1008,43 @@ impl Shared {
                 Err((UNAVAILABLE, format!("its process handle: {e:?}"), None))
             }
         }
+    }
+}
+
+impl Shared {
+    /// `processes.list`'s grant (phase 7.6 spec §5.4): a snapshot of every process, taken now
+    /// through the process list (`job_list` of the root job, at most
+    /// [`privd::PROCESS_LIST_MAX`], then `process_info` of each; one that ended in between,
+    /// `Invalid` by ruling 76-T4a-err, is left out), written as [`privd::process_list_parts`]
+    /// on a fresh channel whose other end is returned; `privd`'s end is closed after the last
+    /// part, so the reader sees the end. The parts fit the channel's queue (the test
+    /// `process_list_parts_fit`), so nothing waits for the reader. The channel is charged to
+    /// `privd`'s job until the requester reads it or closes it.
+    fn list_processes(&self) -> Result<Handle, String> {
+        let job = self.process_list.ok_or("no process list")?;
+        let mut pids = vec![0u64; privd::PROCESS_LIST_MAX];
+        let count = job_list(job, &mut pids).map_err(|e| format!("job_list: {e:?}"))?;
+        pids.truncate(usize::try_from(count).map_or(pids.len(), |n| n.min(pids.len())));
+        let mut infos = Vec::with_capacity(pids.len());
+        for pid in pids {
+            match process_info(job, pid) {
+                Ok(info) => infos.push(info),
+                // Ended since the list was taken.
+                Err(Error::Invalid) => {}
+                Err(e) => return Err(format!("process_info: {e:?}")),
+            }
+        }
+        let parts = privd::process_list_parts(&infos)
+            .map_err(|s| format!("its parts: {}", StatusName(s)))?;
+        let (ours, theirs) = channel_create().map_err(|e| format!("channel: {e:?}"))?;
+        for part in &parts {
+            if let Err(e) = channel_write(ours, part, &[]) {
+                close(&[ours, theirs]);
+                return Err(format!("its parts: {e:?}"));
+            }
+        }
+        close(&[ours]);
+        Ok(theirs)
     }
 }
 
@@ -1257,6 +1302,10 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
             }
             Err(e) => Err((UNAVAILABLE, format!("channel: {e:?}"), None)),
         },
+        Wanted::ListProcesses => shared
+            .list_processes()
+            .map(|h| (0, vec![h]))
+            .map_err(|why| (UNAVAILABLE, why, None)),
         Wanted::RunAsRoot { .. } => match run.take() {
             Some(r) => shared
                 .run_as_root(r, &who, &user)
@@ -1715,6 +1764,7 @@ pub fn main() -> ExitCode {
             watched: Mutex::new(BTreeMap::new()),
             next_key: AtomicU64::new(KEY_ROOT_FIRST),
             changes: Mutex::new(AccountChanges::default()),
+            process_list: boot.take("process_list"),
         }),
         port,
         done,

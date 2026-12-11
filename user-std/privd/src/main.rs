@@ -1,5 +1,6 @@
 //! `privd`, the privilege service (consoles spec §16.5; plan 7d Task 5). It holds the identity
-//! authority (invariant A3: only it and `logind`) and a view of `/boot`, `/sys`, `/bin`, `/svc`,
+//! authority (invariant A3: only it and `logind`), the process list (phase 7.6: it alone) and
+//! a view of `/boot`, `/sys`, `/bin`, `/svc`,
 //! `/tmp`, `/home`, `/dev` (what a session's view keeps, since phase 7.6 Task 1: it derives each
 //! root program's view from its own), `/admin/devices`, `/admin/accounts`, `/admin/homes`
 //! (phase 7.6: `ramfsd`'s homes node, in its view alone), `/admin/sessions` and
@@ -57,7 +58,14 @@
 //!      (`BUSY` past that): `privd` watches each one's end on its port (phase 7.6 Task 1,
 //!      invariant A8). Nothing `privd` opened goes with it but `/sys` (A8's `sys`): a view is
 //!      not an open directory, and an open through it carries the program's stamp (carried
-//!      note O1).
+//!      note O1). A root program gets no `session` (ruling 76-C8 m2): under `sudo fude` a `ps`
+//!      lists the requester's job, not the session;
+//!    - `processes.list` (phase 7.6 spec §5.4, `ps -a`; no target, "list every process"): a
+//!      snapshot of every process through the process list (`init`'s grant `process_list`, a
+//!      `READ`-only handle on the root job that only `privd` holds): `job_list`, then
+//!      `process_info` of each pid (one that ended meanwhile is left out), written as
+//!      `ProcessesPart`s on a fresh channel whose other end is the grant, `privd`'s end
+//!      closed after the last. Never the handle: one look, which is what the box asked about.
 //! 3. Every decision is logged at `LOG_INFO` (`devices.restart i8042 for test: granted
 //!    (password)`, `… refused (policy)`, `… cancelled`), each password set through a grant
 //!    (`the password of guest: OK`) and each account change (`add user bob: OK`, `remove user

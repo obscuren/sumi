@@ -198,7 +198,7 @@ fn help_lists_flags() {
 /// flag of the spec is in the file under each of its names.
 #[test]
 fn completion_matches_parser() {
-    assert_eq!(specs::ALL.len(), 32);
+    assert_eq!(specs::ALL.len(), 33);
     for spec in specs::ALL {
         let file = spec.completion();
         let mut named = Vec::new();

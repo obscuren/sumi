@@ -3582,6 +3582,10 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 ///   system account, pre-flight A6).
 /// - **`n9`** (Task 1, ruling 76-T1-cv): nine `sudo id` in one session, one after the other,
 ///   are all granted: the eight a requester may have at a time are released as each ends.
+/// - **`p5`** (Task 4c, spec §5.4): `ps -a`, after the box, lists `[init]`, `[dispd]` and
+///   `shelltest`'s `/bin/fude` (one `grep -c` of the three rows). **`p6`**: `guest` logs in on
+///   console 3 and types `ps -a` at its `sessiontest` prompt: `privd` refuses it by the policy,
+///   with no box (`prompt on 3` forbidden).
 ///
 /// A `userdel` that ends the removed user's open session is not a step: `privd` refuses the
 /// removal while a session is open (`u5`), so only a login racing the removal is ended
@@ -3985,6 +3989,63 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
         tag: "checker",
         text: "n9d.out: 9",
     },
+    // p5 (Task 4c, spec §5.4): `ps -a`, after the box ("list every process", host-tested:
+    // `processes_list_is_an_action`), lists every process with its user: the services by name
+    // in brackets (`init` starts them with no command line), and `shelltest`'s login shell,
+    // `/bin/fude`. One `grep` counts the three rows: `[init]`, `[dispd]`, and `shelltest`'s
+    // `/bin/fude` (`checker` cuts a line at 128 bytes, and the rows are matched whole).
+    qemu::Step::Type(
+        "ps -a > p5.out; grep -c -E ' \\[(init|dispd)\\]$|^shelltest .* /bin/fude$' p5.out > p5c.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "processes.list  for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p5c.out: 3",
+    },
+    // p6 (pre-flight A17): `guest`, in no group the policy names, is refused `ps -a` by the
+    // policy with no box. It types at its `sessiontest` prompt on console 3, which runs a
+    // typed program as it is (no redirections).
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 3 mark login",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Type("guest\n"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "guest logged in on 3",
+    },
+    qemu::Step::Forbid {
+        tag: "dispd",
+        text: "prompt on 3",
+    },
+    qemu::Step::Type("ps -a\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "processes.list  for guest: refused (policy)",
+    },
+    qemu::Step::Allow {
+        tag: "dispd",
+        text: "prompt on 3",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
 ];
 
 /// The `fude-kibi` boot's command lines (phase 7.6; `third_party/kibi/SUMI.md`): kibi, the
@@ -4130,6 +4191,15 @@ const FUDE_KIBI: &[qemu::Step] = &[
 /// Each step was seen failing with its fix taken out: `logind` setting no `TZ` (z6: `16 UTC`),
 /// `date` always UTC (z1), `date -u` local (z2), the tools ignoring `TZ` (z3), `ls -l` in UTC
 /// (z4), and a `TZ` that is no rule read as the system's zone instead of UTC (z5).
+///
+/// Then `ps` (phase 7.6 Task 4c, spec §5.4):
+///
+/// - **p1**: `ps` lists the session: the shell (`/bin/fude`) and itself (`/bin/ps`).
+/// - **p2**: `sleep 5 &`, then `ps`: the background pipeline is listed too.
+/// - **p3** (ruling 76-C8 m3): `only /tmp -- ps`: narrowed, it gets no `session` and lists
+///   only its own pipeline (no `/bin/fude` line while it runs).
+/// - **p4** (Review Focus 5): `env A=<150 é> ps`: the start is not refused, and `env`'s line,
+///   past 256 bytes, ends in `…` (a `grep -c` of the line's end).
 const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; date > z1.out; grep -c -E ' (CET|CEST)$' z1.out > z1c.out\n"),
     qemu::Step::Expect {
@@ -4202,6 +4272,55 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "z7d.out: 14 CEST",
+    },
+    // p1 (Task 4c): the session's processes: the shell, `/bin/fude` (`logind` starts it with
+    // its path as its command line; pre-flight A17 expected `[fude]`, a shell started with
+    // none), and itself, by the path Fude started it by (`std` passes its program as
+    // argument 0).
+    qemu::Step::Type("ps > p1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "/bin/fude",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "/bin/ps",
+    },
+    // p2: a background pipeline of the session is listed too.
+    qemu::Step::Type("sleep 5 & ps > p2.out; kill %1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "/bin/sleep 5",
+    },
+    // p3 (ruling 76-C8 m3): narrowed by `only`, `ps` gets no `session` and lists its own
+    // pipeline's job: itself, and not the shell (whose row would come first, by its pid).
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "/bin/fude",
+    },
+    qemu::Step::Type("only /tmp -- ps > p3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p3.out:   PID",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "/bin/ps",
+    },
+    qemu::Step::Allow {
+        tag: "checker",
+        text: "/bin/fude",
+    },
+    // p4 (Review Focus 5): a command line past 256 bytes, cut inside `é` (two bytes): the
+    // start is not refused and `ps` shows `env`'s line ending in `…`. The line is longer than
+    // `checker` shows (128 bytes), so `grep` looks at its end. `env ps`: `std` passes the
+    // `session` `env` holds on to `ps` (spec §5.4).
+    qemu::Step::Type(
+        "e=$'\\u00e9'; a=; for i in {1..150}; do a=$a$e; done; t=$'\\u2026'; env A=$a ps > p4.out; grep -c \"/bin/env A=$e.*$t\\$\" p4.out > p4c.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p4c.out: 1",
     },
 ];
 
@@ -7010,6 +7129,84 @@ mod tests {
         }
     }
 
+    /// Phase 7.6 Task 4c: the `ps` steps tell a working `ps` from a broken one. Over the
+    /// good log of each boot (what each `Expect` and `Await` wants, in order) the script
+    /// passes; a narrowed `ps` that lists the shell (`/bin/fude` in `p3.out`: it was given the
+    /// session, ruling 76-C8 m3) fails `fude-tools` at that line; a box on `guest`'s screen
+    /// for `ps -a` fails `login-admin` there (p6, pre-flight A17); and without the count of
+    /// p5's three rows, or of p4's cut line, the script waits.
+    #[test]
+    fn the_ps_steps_tell_the_cases_apart() {
+        let good = |steps: &[qemu::Step]| -> Vec<String> {
+            steps
+                .iter()
+                .filter_map(|step| match step {
+                    // A text may end in a space (`z6.out: `), which a log line's message
+                    // never does (it is trimmed): the line goes on past it.
+                    qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
+                        Some(format!(" 10.000  {tag:<8} {text}."))
+                    }
+                    qemu::Step::ExpectAtMost { tag, text, .. } => {
+                        Some(format!(" 10.000  {tag:<8} {text} 120 ms"))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let walk = |steps: &[qemu::Step], lines: &[String]| {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            qemu::replay(steps, &fude_fail_on(steps), &refs)
+        };
+        // The last line with `text` (p3's `/bin/ps`, not p1's).
+        let at = |lines: &[String], text: &str| {
+            lines
+                .iter()
+                .rposition(|l| l.contains(text))
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        for (steps, texts) in [
+            (
+                FUDE_TOOLS,
+                &[
+                    "/bin/fude",
+                    "/bin/ps",
+                    "/bin/sleep 5",
+                    "p3.out:   PID",
+                    "p4c.out: 1",
+                ][..],
+            ),
+            (
+                LOGIN_ADMIN,
+                &[
+                    "processes.list  for shelltest: granted (password)",
+                    "p5c.out: 3",
+                    "guest logged in on 3",
+                    "processes.list  for guest: refused (policy)",
+                ][..],
+            ),
+        ] {
+            let log = good(steps);
+            assert_eq!(walk(steps, &log), Ok(true));
+            for text in texts {
+                let mut missing = log.clone();
+                missing.remove(at(&log, text));
+                assert_eq!(walk(steps, &missing), Ok(false), "{text}");
+            }
+        }
+        let mut shell = good(FUDE_TOOLS);
+        shell.insert(
+            at(&shell, "p3.out:   PID") + 1,
+            " 10.000  checker  p3.out:    23   5.1M  0:03.84  /bin/fude".into(),
+        );
+        assert!(walk(FUDE_TOOLS, &shell).unwrap_err().contains("forbidden"));
+        let mut boxed = good(LOGIN_ADMIN);
+        boxed.insert(
+            at(&boxed, "processes.list  for guest: refused (policy)"),
+            " 10.000  dispd    prompt on 3".into(),
+        );
+        assert!(walk(LOGIN_ADMIN, &boxed).unwrap_err().contains("forbidden"));
+    }
+
     fn fude_boot_types_what_it_can(name: &str, script: &[qemu::Step]) {
         let mut marked = false;
         let mut logged_in = false;
@@ -8111,7 +8308,7 @@ mod tests {
     /// Phase 7.6 Task 3: `fude-tools` is the last fude boot ([`FUDE_TOOLS`]); its first typed
     /// line is `cd /tmp` (pre-flight A19: `shelltest` starts in a home `checker` cannot read),
     /// every `.out` file it writes is a relative one that then lands in `/tmp`, and each of
-    /// its steps (z1 to z7) has the line it waits for.
+    /// its steps (z1 to z7; Task 4c's p1 to p4) has the line it waits for.
     #[test]
     fn fude_tools_is_a_fude_boot() {
         let (name, lines) = FUDE_BOOTS[11];
@@ -8141,6 +8338,12 @@ mod tests {
             "z7s.out: 14 CEST",
             "z7d.out: 13 CET",
             "z7d.out: 14 CEST",
+            // p1 to p4: `ps`.
+            "/bin/fude",
+            "/bin/ps",
+            "/bin/sleep 5",
+            "p3.out:   PID",
+            "p4c.out: 1",
         ] {
             assert!(
                 FUDE_TOOLS.iter().any(|s| matches!(

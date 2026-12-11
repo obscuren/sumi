@@ -33,6 +33,9 @@ pub mod platform;
 pub mod bootlog;
 pub mod system;
 
+/// `ps`'s rows (phase 7.6 Task 4c): host-tested; `ps` itself asks Sumi ([`platform`]).
+pub mod ps;
+
 /// What `useradd`, `userdel` and `usermod` share on Sumi: the grant from `privd` and the one
 /// request sent on it.
 #[cfg(target_os = "sumi")]
