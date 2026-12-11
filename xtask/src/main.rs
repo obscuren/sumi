@@ -1314,10 +1314,11 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// phase 7.7's close; 93 565 against 92 820 at phase 7.8 Task 11, when the static set went
 /// into the image and both numbers went from 93 000 to 92 000). It is not the largest image a test boots: the Doom boot's is the
 /// login image with Doom and the owner's WAD added, its root job has fewer frames than this
-/// number (92 846 at phase 7.7's close), and that boot checks no floor. The owner's local
-/// build with Doom is the shipped image with the same files added (about 93 500 frames by
-/// arithmetic, above the number), but no test boots it: nothing says so if it falls under
-/// (the follow-ups, phase 7.7's measurements).
+/// number (91 668 at phase 7.8's close, 332 under 92 000; 92 846 at phase 7.7's close), and
+/// that boot checks no floor. The owner's local build with Doom is the shipped image with
+/// the same files added (about 92 400 frames by arithmetic, above the number by about 400),
+/// but no test boots it: nothing says so if it falls under (the follow-ups, phase 7.8's
+/// measurements).
 const ROOT_FRAMES_FLOOR: u64 = 92_000;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
