@@ -56,6 +56,9 @@ pub enum Object {
     IdentityAuthority(&'static authority::IdentityAuthority),
     /// The hardware authority; `HARDWARE` lets the holder create hardware objects.
     HardwareAuthority(&'static authority::HardwareAuthority),
+    /// The code authority; `CODE` lets the holder freeze a memory object into code
+    /// (`vmo_freeze`).
+    CodeAuthority(&'static authority::CodeAuthority),
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
     /// with `INSPECT`.
     DebugAuthority(&'static authority::DebugAuthority),

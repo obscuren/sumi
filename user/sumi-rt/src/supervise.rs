@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use sumi_abi::{
-    APP_JOB_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS,
-    JobLimits, LOG_SOURCE_RIGHTS, SYSIMAGE_RIGHTS,
+    APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS,
+    JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS, SYSIMAGE_RIGHTS,
 };
 use sumi_config::{
     DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
@@ -101,6 +101,11 @@ pub struct Ctx<'a> {
     /// files' slices from. Each such child gets a duplicate named `sysimage`, with
     /// `SYSIMAGE_RIGHTS` (never write), at every start.
     pub system_image: Option<Handle>,
+    /// The code authority it may pass to its direct children (`init` only, phase 7.8): the
+    /// grant `code_authority`, with which a child freezes memory objects into code
+    /// (`vmo_freeze`). Each such child gets a duplicate named `code_authority`, with
+    /// `CODE_AUTHORITY_RIGHTS`, at every start.
+    pub code_authority: Option<Handle>,
     /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
     /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
     pub elf: Option<&'a ProgramSource<'a>>,
@@ -520,6 +525,12 @@ fn start_steps(
             ctx.system_image,
             SYSIMAGE_RIGHTS,
             "sysimage",
+        ),
+        (
+            Grant::CodeAuthority,
+            ctx.code_authority,
+            CODE_AUTHORITY_RIGHTS,
+            "code_authority",
         ),
     ] {
         if node.grants.contains(&grant) {

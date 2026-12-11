@@ -6,6 +6,12 @@
 //!   configuration space (spec §6.1).
 //! - The **identity authority** ([`IdentityAuthority`]): one, made at boot ([`init`]) and given
 //!   to init. With `SPAWN_AS`, its holder spawns processes acting as any identity.
+//! - The **code authority** ([`CodeAuthority`], phase 7.8): one, made at boot ([`init`]) and
+//!   given to init, which passes it only to direct children granted `code_authority`. With
+//!   `CODE`, its holder freezes a memory object into code (`vmo_freeze`,
+//!   [`CodeAuthority::freeze`]): nobody writes the object again, and the holder gets a handle
+//!   that maps it executable. It is how bytes someone wrote become a program, and the only
+//!   way (invariants M6, M15).
 //! - The **debug authority** ([`DebugAuthority`]): turns any pid into a process handle with
 //!   `INSPECT` (`debug_open_process`). It exists only when the kernel was booted with
 //!   `sumi.sip=off`, system integrity protection off: [`init`] makes it then and only then,
@@ -88,6 +94,20 @@ impl HardwareAuthority {
     }
 }
 
+/// Holding it with `CODE` allows freezing a memory object into code.
+#[derive(Debug)]
+pub struct CodeAuthority {
+    _private: (),
+}
+
+impl CodeAuthority {
+    /// Freezes `vmo` for good ([`MemoryObject::freeze`]: `Invalid` or `Busy`, and nothing
+    /// changed, if it cannot be).
+    pub fn freeze(&self, vmo: &MemoryObject) -> Result<(), Error> {
+        vmo.freeze()
+    }
+}
+
 /// Holding it with `INSPECT` allows opening any process with `INSPECT`. Exists only with SIP
 /// off.
 #[derive(Debug)]
@@ -113,18 +133,24 @@ impl DebugAuthority {
 /// The rights of init's identity-authority handle.
 pub const IDENTITY_AUTHORITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE | rights::TRANSFER;
 
+/// The rights of init's code-authority handle (phase 7.8).
+pub const CODE_AUTHORITY_RIGHTS: u32 = sumi_abi::CODE_AUTHORITY_RIGHTS;
+
 /// The rights of init's debug-authority handle (with SIP off).
 pub const DEBUG_AUTHORITY_RIGHTS: u32 = rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
 static IDENTITY: spin::Once<IdentityAuthority> = spin::Once::new();
 static HARDWARE: spin::Once<HardwareAuthority> = spin::Once::new();
+static CODE: spin::Once<CodeAuthority> = spin::Once::new();
 static DEBUG: spin::Once<Option<DebugAuthority>> = spin::Once::new();
 
-/// Makes the identity and hardware authorities, and the debug authority if the kernel command line
-/// turns SIP off (logging a warning then). Call once, at boot, before any process starts.
+/// Makes the identity, hardware and code authorities, and the debug authority if the kernel
+/// command line turns SIP off (logging a warning then). Call once, at boot, before any process
+/// starts.
 pub fn init() {
     IDENTITY.call_once(|| IdentityAuthority { _private: () });
     HARDWARE.call_once(|| HardwareAuthority { _private: () });
+    CODE.call_once(|| CodeAuthority { _private: () });
     DEBUG.call_once(|| {
         boot::sip_off(boot::cmdline()).then(|| {
             kwarn!(tag: "sip", "system integrity protection is off");
@@ -141,6 +167,11 @@ pub fn identity_authority() -> &'static IdentityAuthority {
 /// The hardware authority.
 pub fn hardware_authority() -> &'static HardwareAuthority {
     HARDWARE.get().expect("authority: used before init")
+}
+
+/// The code authority.
+pub fn code_authority() -> &'static CodeAuthority {
+    CODE.get().expect("authority: used before init")
 }
 
 /// The debug authority, if SIP is off.
@@ -287,6 +318,7 @@ mod tests {
                 "root_job",
                 "identity_authority",
                 "hardware_authority",
+                "code_authority",
                 "initrd",
                 "sysimage",
                 "log_source",
@@ -307,6 +339,15 @@ mod tests {
             matches!(object, Object::HardwareAuthority(_))
                 && rights == sumi_abi::HARDWARE_AUTHORITY_RIGHTS
         }));
+        // The code authority (invariant M15): init holds it, with CODE, and passes it only
+        // to direct children granted `code_authority`.
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::CodeAuthority(_)) && rights == CODE_AUTHORITY_RIGHTS
+        }));
+        assert_eq!(
+            CODE_AUTHORITY_RIGHTS & sumi_abi::rights::CODE,
+            sumi_abi::rights::CODE
+        );
         // The root job, with `APP`: init starts apps (hardening §4.6).
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::Job(j) if j.is_root()) && rights == sumi_abi::APP_JOB_RIGHTS
@@ -390,6 +431,7 @@ mod tests {
                 "root_job",
                 "identity_authority",
                 "hardware_authority",
+                "code_authority",
                 "initrd",
                 "sysimage",
                 "log_source",
