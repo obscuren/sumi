@@ -1,8 +1,9 @@
 //! `privd`, the privilege service (consoles spec §16.5; plan 7d Task 5). It holds the identity
 //! authority (invariant A3: only it and `logind`) and a view of `/boot`, `/sys`, `/bin`, `/svc`,
 //! `/tmp`, `/home`, `/dev` (what a session's view keeps, since phase 7.6 Task 1: it derives each
-//! root program's view from its own), `/admin/devices`, `/admin/accounts`, `/admin/sessions`
-//! and `/admin/display/prompt`; it serves `/svc/privilege` ([`sumi_proto::privilege`]).
+//! root program's view from its own), `/admin/devices`, `/admin/accounts`, `/admin/homes`
+//! (phase 7.6: `ramfsd`'s homes node, in its view alone), `/admin/sessions` and
+//! `/admin/display/prompt`; it serves `/svc/privilege` ([`sumi_proto::privilege`]).
 //!
 //! 1. At start it reads `/boot/etc/policy.conf` ([`sumi_policy`]) and finds its users' and
 //!    groups' ids on `/svc/accounts`; a file it cannot read or parse refuses everything (its
@@ -24,11 +25,27 @@
 //!    `VERIFY` of the **requester's** name on `/admin/accounts/verify`; then the grant:
 //!    - `devices.restart <driver>`: `devd`'s `GRANT { driver, ACTION_RESTART, app }` on
 //!      `/admin/devices`, counted for the requester's app (ruling K4), handed over;
-//!    - `accounts.change <user>` ("set the password of <user>", ruling T5-I2): a connection
-//!      `privd` serves itself ([`privd::PasswordGrant`]), counted for the requester's app,
-//!      that passes one `SET_PASSWORD` of that user on to `/admin/accounts/admin` and refuses
-//!      anything else (`AccessDenied`); adding or removing users and setting groups are not
-//!      reachable through `privd` in 7d;
+//!    - `accounts.change <user>` ("set the password of <user>", ruling T5-I2), and since
+//!      phase 7.6 `accounts.add <user>`, `accounts.remove <user>` (or `<user> -r`) and
+//!      `accounts.groups <user> <list>` (spec §5.2): a connection `privd` serves itself
+//!      ([`privd::AccountGrant`]), counted for the requester's app, that takes one request of
+//!      the kind, the user and the fields the box named and refuses anything else
+//!      (`AccessDenied`; rulings 76-C8 K1, I3). `SET_PASSWORD` and `SET_GROUPS` are passed on
+//!      to `/admin/accounts/admin`. For an add, `privd` builds its own `ADD_USER` from the
+//!      name and the full name, checks `/home/<user>` is not there, adds, and makes the home
+//!      (`MAKE_HOME` on `/admin/homes`), removing the user again if that fails. For a removal
+//!      it looks the user up (a system account is `Invalid`), refuses one with a session
+//!      (`SESSIONS_OF_UID` on `/admin/sessions`: `BUSY`), removes the home (`REMOVE_HOME`:
+//!      `NOT_EMPTY` without `-r` unless it is the skeleton alone), then the user, making the
+//!      home again if that fails, and then has `logind` look each of the uid's sessions up
+//!      again (`END_SESSIONS_OF_UID`), so a login that raced the removal ends. One account
+//!      change at a time ([`privd::AccountChanges`]): once the policy allows one, a second is
+//!      `BUSY` before any box, until the first's grant is spent or closed (a refused request
+//!      holds nothing). An account change whose box line (`session N wants to …`) would not
+//!      fit `dispd`'s three rows is refused before any box (`NO_SPACE`, `… refused (too long
+//!      to show in the box)`),
+//!      and an `ADD_USER` whose full name holds `:` or a control character is refused on the
+//!      grant;
 //!    - `run-as-root <program>` (the box shows the command line, cut to
 //!      [`privd::BOX_COMMAND_MAX`] characters): the program started as uid 0, gid 0, groups
 //!      `[0]` in the caller's job with the caller's `tty` and `fd:0`–`fd:2`, the caller's
@@ -42,8 +59,9 @@
 //!      not an open directory, and an open through it carries the program's stamp (carried
 //!      note O1).
 //! 3. Every decision is logged at `LOG_INFO` (`devices.restart i8042 for test: granted
-//!    (password)`, `… refused (policy)`, `… cancelled`), and each password set through a
-//!    grant (`the password of guest: OK`); never a password.
+//!    (password)`, `… refused (policy)`, `… cancelled`), each password set through a grant
+//!    (`the password of guest: OK`) and each account change (`add user bob: OK`, `remove user
+//!    bob: NOT_EMPTY`); never a password.
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 2 no port, view or server; 3 the port failed.
 

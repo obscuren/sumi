@@ -28,6 +28,9 @@ sumi-accounts = { path = "../../crates/sumi-accounts" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-policy = { path = "../../crates/sumi-policy" }
 sumi-proto = { path = "../../crates/sumi-proto" }
+# The admin box's action line, wrapped as `dispd` wraps it: an account change it would cut is
+# refused (phase 7.6 Task 2b, ruling 76-T2b-wrap).
+sumi-style = { path = "../../crates/sumi-style" }
 
 # The system calls and the namespace client: only on Sumi (the library is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]

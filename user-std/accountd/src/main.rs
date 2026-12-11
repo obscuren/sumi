@@ -34,7 +34,10 @@
 //! allocates it, so a system short of memory cannot abort `accountd` through a login or a
 //! `CHANGE_OWN` (review I1); if it cannot be made, `accountd` exits at start. The worker
 //! wakes the loop with a user packet ([`KEY_DONE`]), and a timer ([`KEY_TIMER`]) wakes it when
-//! a delay ends. Each check logs `verify took N ms` (the time of Argon2 alone; ruling K12
+//! a delay ends. A new hash is stored only if the user it was computed for still exists with
+//! the same uid (`Accounts::set_hash_for`, phase 7.6 Task 2b): a user removed, and perhaps
+//! added again under the name, while Argon2 ran keeps no password meant for the old one. Each
+//! check logs `verify took N ms` (the time of Argon2 alone; ruling K12
 //! bounds it). No reply carries a hash, and no line logs a password or a hash. Passwords are
 //! cleared from memory once checked (`Zeroizing`).
 //!
@@ -117,10 +120,11 @@ enum Access {
 enum Work {
     /// `VERIFY` of `name`.
     Verify { name: String },
-    /// `CHANGE_OWN` of `name` (the stamp's uid's user).
-    ChangeOwn { name: String },
-    /// `SET_PASSWORD` of `name`: no check, only a new hash.
-    SetPassword { name: String },
+    /// `CHANGE_OWN` of `name` (the stamp's uid's user, `uid`).
+    ChangeOwn { name: String, uid: u32 },
+    /// `SET_PASSWORD` of `name`, the user of `uid` when it was asked: no check, only a new
+    /// hash, stored only if `name` is still `uid`'s ([`Accounts::set_hash_for`]).
+    SetPassword { name: String, uid: u32 },
 }
 
 /// A request that needs the worker, until it runs.
@@ -318,6 +322,7 @@ impl Accountd {
                         header: *header,
                         work: Work::ChangeOwn {
                             name: user.name.clone(),
+                            uid: user.uid,
                         },
                         password: Zeroizing::new(m.old.to_vec()),
                         new: Some(Zeroizing::new(m.new.to_vec())),
@@ -403,6 +408,8 @@ impl Accountd {
                 Ok(m) if self.accounts.user_by_name(m.name).is_none() => Err(NOT_FOUND),
                 Ok(m) if !new_password_ok(m.new) => Err(from_error(Error::Invalid)),
                 Ok(m) => {
+                    // The user it is for: the hash is stored only if the name is still its.
+                    let uid = self.accounts.user_by_name(m.name).map_or(0, |u| u.uid);
                     // Spent now: a second request on this connection is refused while the
                     // hash is made.
                     self.access.insert(conn, Access::Admin { spent: true });
@@ -411,6 +418,7 @@ impl Accountd {
                         header: *header,
                         work: Work::SetPassword {
                             name: m.name.to_string(),
+                            uid,
                         },
                         password: Zeroizing::new(Vec::new()),
                         new: Some(Zeroizing::new(m.new.to_vec())),
@@ -442,9 +450,9 @@ impl Accountd {
                 return;
             };
             let name = match &p.work {
-                Work::Verify { name } | Work::ChangeOwn { name } | Work::SetPassword { name } => {
-                    name.clone()
-                }
+                Work::Verify { name }
+                | Work::ChangeOwn { name, .. }
+                | Work::SetPassword { name, .. } => name.clone(),
             };
             let checks = !matches!(p.work, Work::SetPassword { .. });
             let check = checks.then(|| {
@@ -514,11 +522,13 @@ impl Accountd {
                     None => Reply::status(&header, denied()),
                 }
             }
-            Work::ChangeOwn { name } | Work::SetPassword { name } => {
+            Work::ChangeOwn { name, uid } | Work::SetPassword { name, uid } => {
                 let status = match (done.ok, done.phc) {
                     (false, _) => denied(),
                     (true, None) => from_error(Error::NoMemory),
-                    (true, Some(phc)) => match self.accounts.set_hash(&name, phc) {
+                    // Only if `name` is still the user it was made for (ruling 76-T2a-cv):
+                    // removed and added again meanwhile, it is someone else.
+                    (true, Some(phc)) => match self.accounts.set_hash_for(&name, uid, phc) {
                         Ok(()) => {
                             self.changed();
                             OK

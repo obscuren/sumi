@@ -1,11 +1,14 @@
 //! Users on Sumi, from `std` alone (Sumi patch 2; ruling L6): who the shell runs as is its
 //! environment's (`USER`, `HOME`, `SHELL` from the login service; `UID` and `EUID`, which the
-//! embedder sets from the accounts service), and other accounts and groups are
-//! `/boot/etc/passwd`'s and `/boot/etc/group`'s ([`etc`]). Nothing here compares a uid with
-//! root's: on Sumi no rule is a root check, and the prompt's `#` is not shown.
+//! embedder sets from the accounts service), and other accounts and groups are the embedder's
+//! accounts service's if it installed one (Sumi patch 16: [`accounts`], so accounts made while
+//! the system runs are seen), else `/boot/etc/passwd`'s and `/boot/etc/group`'s ([`etc`]).
+//! Nothing here compares a uid with root's: on Sumi no rule is a root check, and the prompt's
+//! `#` is not shown.
 
 use std::path::PathBuf;
 
+use super::accounts::{self, Answer, Query, User};
 use super::etc;
 use crate::error;
 
@@ -14,16 +17,46 @@ fn env_number(name: &str) -> Option<u32> {
     std::env::var(name).ok()?.parse().ok()
 }
 
-/// `f` of the shell's own account in the accounts file: `UID`'s, else `USER`'s.
-fn own_account<T>(f: impl FnOnce(etc::Account<'_>) -> T) -> Option<T> {
-    let passwd = etc::read(etc::PASSWD);
+impl From<etc::Account<'_>> for User {
+    fn from(a: etc::Account<'_>) -> User {
+        User {
+            name: a.name.to_owned(),
+            uid: a.uid,
+            gid: a.gid,
+            home: a.home.to_owned(),
+            shell: a.shell.to_owned(),
+        }
+    }
+}
+
+/// The user `query` (`UserByName` or `UserByUid`) names: the embedder's accounts service
+/// first, then `passwd` (the accounts file's text) if it is not installed or cannot say. If it
+/// says there is no such user, there is none: a removed account is not read from the files.
+fn find_user(query: Query<'_>, passwd: &str) -> Option<User> {
+    match accounts::ask(query) {
+        Some(Answer::User(user)) => return Some(user),
+        Some(Answer::Missing) => return None,
+        Some(Answer::Groups(_)) | None => {}
+    }
+    etc::accounts(passwd)
+        .find(|a| match query {
+            Query::UserByName(name) => a.name == name,
+            Query::UserByUid(uid) => a.uid == uid,
+            Query::GroupsOf(_) => false,
+        })
+        .map(User::from)
+}
+
+/// `f` of the shell's own account: `UID`'s, else `USER`'s.
+fn own_account<T>(f: impl FnOnce(User) -> T) -> Option<T> {
     let uid = env_number("UID");
     let user = std::env::var("USER").ok();
-    let account = etc::accounts(&passwd).find(|a| match uid {
-        Some(uid) => a.uid == uid,
-        None => user.as_deref() == Some(a.name),
-    })?;
-    Some(f(account))
+    let query = match (uid, user.as_deref()) {
+        (Some(uid), _) => Query::UserByUid(uid),
+        (None, Some(name)) => Query::UserByName(name),
+        (None, None) => return None,
+    };
+    find_user(query, &etc::read(etc::PASSWD)).map(f)
 }
 
 fn not_known(what: &'static str) -> error::Error {
@@ -31,10 +64,7 @@ fn not_known(what: &'static str) -> error::Error {
 }
 
 pub(crate) fn get_user_home_dir(username: &str) -> Option<PathBuf> {
-    let passwd = etc::read(etc::PASSWD);
-    etc::accounts(&passwd)
-        .find(|a| a.name == username)
-        .map(|a| PathBuf::from(a.home))
+    find_user(Query::UserByName(username), &etc::read(etc::PASSWD)).map(|a| PathBuf::from(a.home))
 }
 
 pub(crate) fn get_current_user_home_dir() -> Option<PathBuf> {
@@ -70,11 +100,17 @@ pub(crate) fn get_effective_gid() -> Result<u32, error::Error> {
 pub(crate) fn get_current_username() -> Result<String, error::Error> {
     std::env::var("USER")
         .ok()
-        .or_else(|| own_account(|a| a.name.to_owned()))
+        .or_else(|| own_account(|a| a.name))
         .ok_or_else(|| not_known("getting current username"))
 }
 
 pub(crate) fn get_user_group_ids() -> Result<Vec<u32>, error::Error> {
+    if let Some(Answer::Groups(ids)) = get_current_uid()
+        .ok()
+        .and_then(|uid| accounts::ask(Query::GroupsOf(uid)))
+    {
+        return Ok(ids);
+    }
     let name = get_current_username()?;
     let mut ids: Vec<u32> = own_account(|a| a.gid).into_iter().collect();
     let group = etc::read(etc::GROUP);
@@ -102,4 +138,72 @@ pub(crate) fn get_all_users() -> Result<Vec<String>, error::Error> {
 pub(crate) fn get_all_groups() -> Result<Vec<String>, error::Error> {
     let group = etc::read(etc::GROUP);
     Ok(etc::groups(&group).map(|g| g.name.to_owned()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASSWD: &str = "root:0:0:root:/home/root:/bin/fude\n\
+                          shelltest:1002:1002:Shell Test:/home/shelltest:/bin/fude\n";
+
+    fn bob() -> User {
+        User {
+            name: "bob".into(),
+            uid: 1003,
+            gid: 1003,
+            home: "/home/bob".into(),
+            shell: "/bin/fude".into(),
+        }
+    }
+
+    /// Patch 16: an account made while the system runs, which the files lack, comes from the
+    /// embedder's service; with none installed, or when it cannot say, the files answer; when it
+    /// says there is no such account, none does. (One test: the lookup is the process's.)
+    #[test]
+    fn other_accounts_come_from_the_service() {
+        // None installed: the files.
+        clear_for_test();
+        assert_eq!(
+            find_user(Query::UserByName("shelltest"), PASSWD).map(|u| u.uid),
+            Some(1002)
+        );
+        assert_eq!(find_user(Query::UserByName("bob"), PASSWD), None);
+        assert_eq!(find_user(Query::UserByUid(1003), PASSWD), None);
+
+        // Installed, answering for bob only; it cannot say about anyone else.
+        accounts::set_accounts(|q| match q {
+            Query::UserByName("bob") | Query::UserByUid(1003) => Some(Answer::User(bob())),
+            Query::UserByName("ghost") => Some(Answer::Missing),
+            Query::GroupsOf(1003) => Some(Answer::Groups(vec![1003, 10])),
+            _ => None,
+        });
+        assert_eq!(find_user(Query::UserByName("bob"), PASSWD), Some(bob()));
+        assert_eq!(find_user(Query::UserByUid(1003), PASSWD), Some(bob()));
+        // It answers nothing: the files still do.
+        assert_eq!(
+            find_user(Query::UserByName("shelltest"), PASSWD).map(|u| u.home),
+            Some("/home/shelltest".to_owned())
+        );
+        // It says there is none: a user the files still hold is gone.
+        let with_ghost = format!("{PASSWD}ghost:1500:1500::/home/ghost:/bin/fude\n");
+        assert_eq!(find_user(Query::UserByName("ghost"), &with_ghost), None);
+        assert_eq!(
+            get_user_home_dir("bob").as_deref(),
+            Some(std::path::Path::new("/home/bob"))
+        );
+        assert_eq!(
+            accounts::ask(Query::GroupsOf(1003)),
+            Some(Answer::Groups(vec![1003, 10]))
+        );
+
+        // Removed again: the files alone.
+        clear_for_test();
+        assert_eq!(find_user(Query::UserByName("bob"), PASSWD), None);
+        assert!(accounts::ask(Query::UserByUid(1)).is_none());
+    }
+
+    fn clear_for_test() {
+        accounts::clear_accounts();
+    }
 }

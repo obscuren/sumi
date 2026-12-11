@@ -193,3 +193,92 @@ pub fn chmod_mode(spec: &str, old: u16) -> Result<u16, String> {
     }
     Ok(mode)
 }
+
+/// The last line of every account tool and a sentence of its `--help` (phase 7.6 spec §5.2):
+/// the accounts are in memory only until Kura keeps them.
+pub const PERSISTENCE: &str = "(until the next start: accounts are kept in memory until Kura)";
+
+/// The home `privd` gives every user it adds (`privd::home_of`; the grant checks it).
+#[must_use]
+pub fn home_of(name: &str) -> String {
+    format!("/home/{name}")
+}
+
+/// The shell `privd` gives every user it adds (`privd::NEW_USER_SHELL`; the grant checks it).
+pub const NEW_USER_SHELL: &str = "/bin/fude";
+
+/// `tool`'s refusal of a name that is no user or group name (`[a-z_][a-z0-9_-]{0,31}`), before
+/// anything is asked of `privd`.
+#[must_use]
+pub fn bad_name(tool: &str, name: &str, what: &str) -> Option<String> {
+    (!sumi_accounts::files::valid_name(name))
+        .then(|| format!("{tool}: invalid {what} name '{name}'"))
+}
+
+/// `useradd`'s refusals after the look-up on `/svc/accounts`: a user of the name, then a group
+/// of it (a user gets a group of its own name).
+#[must_use]
+pub fn add_refusal(name: &str, user_exists: bool, group_exists: bool) -> Option<String> {
+    if user_exists {
+        Some(format!("useradd: {name} exists"))
+    } else if group_exists {
+        Some(format!("useradd: a group named {name} exists"))
+    } else {
+        None
+    }
+}
+
+/// The refusal of an account that is not a person's (uid under 1000, or 65534): a property of
+/// the target, never of who asks. `privd` and `accountd` refuse it too.
+#[must_use]
+pub fn system_refusal(tool: &str, name: &str, uid: u32) -> Option<String> {
+    sumi_accounts::system_account(uid).then(|| format!("{tool}: {name} is a system account"))
+}
+
+/// The supplementary groups `usermod` sets: `current` (the user's supplementary groups, the
+/// primary one left out) with `given` added (`-aG`), or `given` alone (`-G`); each group once,
+/// in the order met.
+#[must_use]
+pub fn groups_after(current: &[&str], given: &[&str], append: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let from = if append { current } else { &[] };
+    for g in from.iter().chain(given) {
+        if !out.iter().any(|o| o == g) {
+            out.push((*g).to_owned());
+        }
+    }
+    out
+}
+
+/// The names of a user's primary group and of the groups besides it, from `GROUPS_OF`'s answer
+/// (`gids`, the primary first and included, A6) and a look-up of a group's name: `None` if
+/// `GROUPS_OF` or any look-up got no answer. A list short by a group nobody could name would
+/// make `usermod -aG` take the user out of it, so the tool says so and asks nothing
+/// (review of Task 2c, I1).
+#[must_use]
+pub fn current_groups(
+    primary_gid: u32,
+    gids: Option<&[u32]>,
+    mut name_of: impl FnMut(u32) -> Option<String>,
+) -> Option<(String, Vec<String>)> {
+    let gids = gids?;
+    let primary = name_of(primary_gid)?;
+    let mut others = Vec::new();
+    for &gid in gids.iter().filter(|&&g| g != primary_gid) {
+        others.push(name_of(gid)?);
+    }
+    Some((primary, others))
+}
+
+/// `usermod`'s refusal of a 17th group: `supplementary` groups besides the primary one would
+/// make `supplementary + 1`, and at most `MAX_GROUPS` (16) are held.
+#[must_use]
+pub fn too_many_groups(name: &str, supplementary: usize) -> Option<String> {
+    let total = supplementary + 1;
+    (total > sumi_abi::MAX_GROUPS).then(|| {
+        format!(
+            "usermod: {name} would be in {total} groups; at most {}, the primary group included",
+            sumi_abi::MAX_GROUPS
+        )
+    })
+}

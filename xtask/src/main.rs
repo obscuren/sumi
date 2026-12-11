@@ -3553,6 +3553,436 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
     },
 ];
 
+/// The `login-admin` boot's command lines (phase 7.6 Task 2c; spec §5.2, pre-flight A2, A3, A4,
+/// A5, A6, A19; ruling 76-A1): the account tools on Sumi, through `privd`'s grants and the admin
+/// box. A boot of its own beside the fude boots (a new entry in the table of boots, not in
+/// [`FUDE_BOOTS`]): `shelltest`, an admin, in Fude on console 2 ([`FUDE_LOGIN`]), then
+/// `cd /tmp`, so that every `.out` is where `checker` reads. Each box is `prompt on 2`, then
+/// `shelltest`'s password typed, and is checked by `privd`'s outcome line (the box's words are
+/// host-tested, `Wanted::words`: nothing logs them). The steps:
+///
+/// - **`u1` `useradd bob`**, **`u2` `passwd bob`** (two new passwords typed; `bob-secret` is
+///   forbidden in every line, as the fixture's password is), **`u3` `usermod -aG admin,test,guest
+///   bob`**: a list the box wraps over two rows; `privd` still grants it.
+/// - **`u4`**: `bob` logs in on console 5; his `pwd` is `/home/bob`, his `id` holds `admin`.
+/// - **`g1`** (Task 1's I10, ruling 76-T1-cv): `usermod -G '' bob` (target `bob -`: Review
+///   Focus 3) takes him out of `admin` while his session is open; his `sudo` is then refused
+///   by the policy (`privd` reads the accounts' groups now, not the session's) with no box.
+/// - **`u5`**: `userdel bob` while he is logged in: the box and the password come first, then
+///   `userdel: bob is logged in` (pre-flight A6). He logs out.
+/// - **`u6`**: `userdel bob` leaves a home that holds files (Fude's history is there:
+///   pre-flight A5, ruling 76-A5); `userdel -r bob` removes it and the user.
+/// - **`u9`**: `dan` never logged in: `usermod -G '' dan`, and a plain `userdel dan` works.
+/// - **`u10`** (Review Focus 4): `useradd admin` is refused by the tool (a group has the
+///   name), status 1, with no box and no `privd` line. **`u11`**: `userdel root` likewise (a
+///   system account, pre-flight A6).
+/// - **`n9`** (Task 1, ruling 76-T1-cv): nine `sudo id` in one session, one after the other,
+///   are all granted: the eight a requester may have at a time are released as each ends.
+///
+/// A `userdel` that ends the removed user's open session is not a step: `privd` refuses the
+/// removal while a session is open (`u5`), so only a login racing the removal is ended
+/// (`END_SESSIONS_OF_UID`), which no script can time.
+const LOGIN_ADMIN: &[qemu::Step] = &[
+    qemu::Step::Forbid {
+        tag: "",
+        text: "bob-secret",
+    },
+    // The first steps are `FUDE_LOGIN`'s, then `cd /tmp` (pre-flight A19): `shelltest`, an admin, in Fude
+    // on console 2. Every `.out` is in `/tmp`, which `checker` reads.
+    qemu::Step::Type("cd /tmp; pwd > /tmp/a0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "a0.out: /tmp",
+    },
+    // u1: `useradd bob`: the box (`prompt on 2`, then `shelltest`'s password), `privd`'s outcome
+    // line, the tool's own lines. The box's words are host-tested (`Wanted::words`; pre-flight A4).
+    qemu::Step::Type("useradd bob > /tmp/u1.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.add bob for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u1.out: useradd: added bob (uid 1003); set a password with passwd bob",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u1.out: (until the next start: accounts are kept in memory until Kura)",
+    },
+    // u2: `passwd bob`: a box, then the new password twice (echo off, no checker line shows it).
+    qemu::Step::Type("passwd bob > /tmp/u2.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.change bob for shelltest: granted (password)",
+    },
+    qemu::Step::Type("bob-secret\nbob-secret\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u2.out: password of bob changed",
+    },
+    // u3: `usermod -aG` with a list the box wraps (two rows: "session 1 wants to set the groups of bob
+    // to admin, test, guest" is 62 characters, the box's row 56): `privd` still grants it.
+    qemu::Step::Type("usermod -aG admin,test,guest bob > /tmp/u3.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.groups bob admin,test,guest for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u3.out: usermod: groups of bob set to admin, test, guest",
+    },
+    // u4: `bob` logs in on console 5 (his home was made by `privd`): `pwd` and `id`.
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 5 mark login",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f5"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 5 matches its buffer",
+    },
+    qemu::Step::Type("bob\n"),
+    qemu::Step::Type("bob-secret\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "bob logged in on 5 (session 2)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 5 user bob",
+    },
+    qemu::Step::Type("pwd > /tmp/b1.out; id > /tmp/b2.out; echo ~bob $GROUPS > /tmp/b3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b1.out: /home/bob",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b2.out: uid=1003(bob) gid=1003(bob) groups=1003(bob),10(admin),1000(test),1001(guest)",
+    },
+    // Brush patch 16 (A15): `~bob` and `$GROUPS` come from `/svc/accounts` through Fude's seam;
+    // bob is in no file of `/boot/etc`, so without it `~bob` stays as typed and `$GROUPS` is empty.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b3.out: /home/bob 1003",
+    },
+    // g1 (I10, ruling 76-T1-cv): `bob` is taken out of `admin` while his session is open; his next
+    // `sudo` is refused by the policy at once, with no box, though his session still holds `admin`.
+    // The target is `bob -` (Review Focus 3: no groups).
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("usermod -G '' bob > /tmp/g1.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.groups bob - for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g1.out: usermod: groups of bob set to none",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f5"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 5 matches its buffer",
+    },
+    qemu::Step::Forbid {
+        tag: "dispd",
+        text: "prompt on 5",
+    },
+    qemu::Step::Type("sudo id 2> /tmp/g2e.out; echo $? > /tmp/g2.out\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for bob: refused (policy)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g2.out: 2",
+    },
+    qemu::Step::Allow {
+        tag: "dispd",
+        text: "prompt on 5",
+    },
+    // u5: `userdel bob` while he is logged in: the box and the password come first (the session
+    // check follows the grant: pre-flight A6), then `bob is logged in`; nothing is removed.
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("userdel bob 2> /tmp/u5e.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.remove bob for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u5e.out: userdel: bob is logged in",
+    },
+    // bob logs out.
+    qemu::Step::Monitor("sendkey ctrl-alt-f5"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 5 matches its buffer",
+    },
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "session 2 ended",
+    },
+    // u6: he logged in to Fude, which keeps its history in his home: not the skeleton alone (pre-flight
+    // A5, ruling 76-A5), so `userdel bob` leaves everything; `userdel -r bob` removes it all.
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("userdel bob 2> /tmp/u6e.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.remove bob for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u6e.out: userdel: /home/bob holds files; nothing removed (userdel -r removes them)",
+    },
+    qemu::Step::Type("userdel -r bob > /tmp/u6.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.remove bob -r for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u6.out: userdel: removed bob and his files",
+    },
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "u6l.out: bob",
+    },
+    qemu::Step::Type("ls /home > /tmp/u6l.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u6l.out: test",
+    },
+    qemu::Step::Allow {
+        tag: "checker",
+        text: "u6l.out: bob",
+    },
+    // u9: `dan` never logged in: his home holds the skeleton alone, so a plain `userdel` works; his
+    // groups can be none (`dan -`).
+    qemu::Step::Type("useradd dan > /tmp/u9a.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.add dan for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u9a.out: useradd: added dan (uid 1004); set a password with passwd dan",
+    },
+    qemu::Step::Type("usermod -G '' dan > /tmp/u9b.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.groups dan - for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u9b.out: usermod: groups of dan set to none",
+    },
+    qemu::Step::Type("userdel dan > /tmp/u9.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.remove dan for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u9.out: userdel: removed dan",
+    },
+    // u10 (Review Focus 4): a name a group has is refused by the tool, status 1, before any box.
+    qemu::Step::Forbid {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Forbid {
+        tag: "privd",
+        text: "accounts.add admin",
+    },
+    qemu::Step::Type("useradd admin 2> /tmp/u10e.out; echo $? > /tmp/u10.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u10.out: 1",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u10e.out: useradd: a group named admin exists",
+    },
+    // u11: a system account is refused by the tool before `privd` is asked, status 1.
+    qemu::Step::Type("userdel root 2> /tmp/u11e.out; echo $? > /tmp/u11.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u11.out: 1",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u11e.out: userdel: root is a system account",
+    },
+    qemu::Step::Allow {
+        tag: "privd",
+        text: "accounts.add admin",
+    },
+    qemu::Step::Allow {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    // n9 (Task 1, ruling 76-T1-cv): a ninth `sudo` in one session, the earlier ones ended, is granted:
+    // the count of root programs is released as each ends.
+    qemu::Step::Type(
+        "n=0; for i in {1..9}; do sudo id >/tmp/n9&&n=$((n+1)); done; echo $n >/tmp/n9d.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root id for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "n9d.out: 9",
+    },
+];
+
 /// The `fude-kibi` boot's command lines (phase 7.6; `third_party/kibi/SUMI.md`): kibi, the
 /// default text editor, on Fude's console. kibi writes its files as `/tmp/*.out`, so `checker`
 /// logs what it saved; kibi writes no newline after the last line and `checker` logs only
@@ -3651,7 +4081,9 @@ const FUDE_KIBI: &[qemu::Step] = &[
     // C written in kibi, compiled by TCC on Sumi and run (Task 4).
     qemu::Step::Type("kibi /tmp/hi.c; echo kibi $? > /tmp/hk.out\n"),
     qemu::Step::Pause(KIBI_UP),
-    qemu::Step::Type("#include <stdio.h>\nint main(void) { puts(\"written in kibi\"); return 0; }\n"),
+    qemu::Step::Type(
+        "#include <stdio.h>\nint main(void) { puts(\"written in kibi\"); return 0; }\n",
+    ),
     qemu::Step::Monitor("sendkey ctrl-s"),
     qemu::Step::Monitor("sendkey ctrl-q"),
     qemu::Step::Pause(KIBI_DOWN),
@@ -5359,6 +5791,19 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
+    // Phase 7.6 Task 2c: the account tools, in a boot of its own beside the fude boots.
+    boots.push(boot(
+        root,
+        live,
+        "login-admin".into(),
+        move |_, place, o| {
+            match fude_boot_check(place, login, LOGIN_ADMIN) {
+                Ok(()) => o.pass("xtask: login-admin boot passed".into()),
+                Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
+            }
+            Ok(())
+        },
+    ));
     if let Some((doom, image)) = doom {
         boots.push(doom_boot(root, live, doom, image));
     }
@@ -6364,6 +6809,100 @@ mod tests {
         }
     }
 
+    /// Phase 7.6 Task 2c: `login-admin` is a fude boot's script in every way the others are
+    /// (types only after the dialogue, one line a box, no line before the last one's answer);
+    /// the lines typed on console 5 are `bob`'s, not the shell's on 2.
+    #[test]
+    fn login_admin_types_what_it_can() {
+        let count = pipeline_count();
+        let script = fude_boot_script(LOGIN_ADMIN, &count);
+        fude_boot_types_what_it_can("login-admin", &script);
+    }
+
+    /// Phase 7.6 Task 2c: the lines `login-admin` waits for, one a step, in order, are its good
+    /// log (`good`: what each `Expect` wants, with a time and its tag); each line a broken
+    /// account tool would give instead fails the script at it: a box (`prompt on 2`) or `privd`'s
+    /// `accounts.add admin` line between `useradd admin` and its status (the tool must refuse
+    /// before it asks), a `bob` still listed after `userdel -r`, a box on bob's screen for the
+    /// `sudo` he is no longer allowed. And a step's missing line leaves the script waiting.
+    #[test]
+    fn login_admin_tells_the_tools_apart() {
+        let fail_on = fude_fail_on(LOGIN_ADMIN);
+        let mut good: Vec<String> = Vec::new();
+        for step in LOGIN_ADMIN {
+            match step {
+                qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
+                    good.push(format!(" 10.000  {tag:<8} {text}"));
+                }
+                qemu::Step::ExpectAtMost { tag, text, .. } => {
+                    good.push(format!(" 10.000  {tag:<8} {text} 120 ms"));
+                }
+                _ => {}
+            }
+        }
+        let lines = |good: &[String]| -> Vec<String> { good.to_vec() };
+        let walk = |lines: &[String]| {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            qemu::replay(LOGIN_ADMIN, &fail_on, &refs)
+        };
+        assert_eq!(walk(&good), Ok(true));
+        // `userdel -r`'s listing still has `bob`, after the `ls` was typed.
+        let at = |text: &str| {
+            good.iter()
+                .position(|l| l.ends_with(text))
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        let mut late = lines(&good);
+        late.insert(
+            at("u6.out: userdel: removed bob and his files") + 1,
+            " 10.000  checker  u6l.out: bob".into(),
+        );
+        assert!(walk(&late).unwrap_err().contains("forbidden"), "{late:?}");
+        // The tool asked `privd` for `useradd admin`: a box, or `privd`'s line.
+        for extra in [
+            " 10.000  dispd    prompt on 2",
+            " 10.000  privd    accounts.add admin for shelltest: granted (password)",
+        ] {
+            let mut asked = lines(&good);
+            asked.insert(
+                at("u10e.out: useradd: a group named admin exists"),
+                extra.into(),
+            );
+            assert!(walk(&asked).unwrap_err().contains("forbidden"), "{extra}");
+            let mut asked = lines(&good);
+            asked.insert(
+                at("u11e.out: userdel: root is a system account"),
+                extra.into(),
+            );
+            if extra.contains("dispd") {
+                assert!(walk(&asked).unwrap_err().contains("forbidden"), "{extra}");
+            }
+        }
+        // A box on bob's screen for the refused `sudo`.
+        let mut boxed = lines(&good);
+        boxed.insert(
+            at("run-as-root id for bob: refused (policy)"),
+            " 10.000  dispd    prompt on 5".into(),
+        );
+        assert!(walk(&boxed).unwrap_err().contains("forbidden"));
+        // Nine `sudo`s: without the ninth's grant, the script waits.
+        let mut eight = lines(&good);
+        let last = eight
+            .iter()
+            .rposition(|l| l.ends_with("run-as-root id for shelltest: granted (password)"))
+            .unwrap();
+        eight.remove(last);
+        assert_eq!(walk(&eight), Ok(false));
+        // The tools' own lines are the ones the script waits for (`checker` reads `/tmp`).
+        for line in &good {
+            if line.contains(" checker ") {
+                let text = line.split(" checker ").nth(1).unwrap().trim();
+                assert!(text.contains(".out: "), "{text}");
+                assert!(text.len() <= 128, "{text}");
+            }
+        }
+    }
+
     fn fude_boot_types_what_it_can(name: &str, script: &[qemu::Step]) {
         let mut marked = false;
         let mut logged_in = false;
@@ -6391,6 +6930,14 @@ mod tests {
                 // the box) is the answer the line before it waits for (phase 7.6 Task 1).
                 qemu::Step::Expect { tag: "privd", text }
                     if text.starts_with("run-as-root fude for ")
+                        && text.ends_with(": granted (password)") =>
+                {
+                    answered = true;
+                }
+                // `passwd bob`'s box is followed by the two new passwords, typed to the tool
+                // (phase 7.6 Task 2c): the grant is its answer.
+                qemu::Step::Expect { tag: "privd", text }
+                    if text.starts_with("accounts.change ")
                         && text.ends_with(": granted (password)") =>
                 {
                     answered = true;
@@ -7438,9 +7985,16 @@ mod tests {
             }
         }
         // Each Review Focus line of the plan has its step.
-        for text in ["e.out: abC", "c.out: xeditor kibi", "ro.out: ro 0", "ed.out: editor kibi"] {
+        for text in [
+            "e.out: abC",
+            "c.out: xeditor kibi",
+            "ro.out: ro 0",
+            "ed.out: editor kibi",
+        ] {
             assert!(
-                FUDE_KIBI.iter().any(|s| matches!(s, qemu::Step::Expect { text: t, .. } if *t == text)),
+                FUDE_KIBI
+                    .iter()
+                    .any(|s| matches!(s, qemu::Step::Expect { text: t, .. } if *t == text)),
                 "{text}"
             );
         }

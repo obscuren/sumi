@@ -64,6 +64,20 @@
 //! 0, never given again), `service_id` a random number drawn at start, so no file here is
 //! taken for one of another server's.
 //!
+//! **Homes made and removed while it runs** (phase 7.6 spec §5.2; rulings 76-D10, 76-C2,
+//! 76-C8 I5 and I6; invariants F1, F2, N10). Its supervisor also publishes the node `admin`
+//! (`admin:/admin/homes`), which only `privd`'s view keeps. An open of `""` on it is a homes
+//! connection, which answers `MAKE_HOME` and `REMOVE_HOME` ([`sumi_proto::homes`]) and nothing
+//! else. Holding the connection is the authority: no request on it is checked against a uid
+//! (N10), and no other road makes or removes a home. `MAKE_HOME` makes `/home/NAME` for the
+//! uid and gid with the skeleton (`sumi_ramfs::Fs::make_home`): `EXISTS` if the name is there,
+//! and, unless `again`, if the uid owns any node (I6). `REMOVE_HOME` checks and removes in one
+//! step (`sumi_ramfs::Fs::remove_home`): `NOT_FOUND`, `ACCESS_DENIED` for another owner,
+//! `NOT_EMPTY` without `recursive` unless the home holds only the skeleton, byte for byte (I5).
+//! The skeleton's bytes are read once, at start, and kept: the skeleton a home is made with is
+//! the one it is compared with. Each logs one line (`made /home/bob for uid 1003`, `removed
+//! /home/bob`, or the refusal).
+//!
 //! Exit codes: 1 a bootstrap handle is missing; 3 no port or server; 4 the port failed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +90,7 @@ use sumi_proto::file::{
     Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
+use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
 use sumi_proto::{
     BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
 };
@@ -83,6 +98,7 @@ use sumi_ramfs::{
     Fs, Ino, Limits, Room, Who, cap_from_args, heap_room, needs_heap_room, probe_room,
 };
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
+use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
     port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write,
@@ -98,9 +114,8 @@ const SKEL: &str = "/boot/share/skel";
 const SKEL_FILES: &[&str] = &[".config/fude/init"];
 /// The most bytes of a start file copied.
 const SKEL_MAX: u64 = 1 << 20;
-/// The mode of a home, and of the directories made in it for the start files.
-const HOME_MODE: u16 = 0o700;
-const SKEL_DIR_MODE: u16 = 0o755;
+/// The node the homes connection is opened on (`admin:/admin/homes`).
+const ADMIN_NODE: &str = "admin";
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -112,8 +127,11 @@ fn close(handles: &[Handle]) {
 struct Conn {
     ino: Ino,
     who: Who,
-    /// A node connection (`tmp`, `home`): only opens.
+    /// A node connection (`tmp`, `home`, `admin`): only opens.
     node: bool,
+    /// The `admin` node's connection, or a homes connection opened on it (phase 7.6): no
+    /// tree behind it.
+    homes: bool,
     kind: u32,
     read: bool,
     write: bool,
@@ -124,6 +142,9 @@ struct Ramfsd {
     fs: Fs,
     /// The roots: `tmp` and `home`.
     roots: [(&'static str, Ino); 2],
+    /// The skeleton's files, read at start (`(path below a home, bytes)`): what `MAKE_HOME`
+    /// puts in a home and `REMOVE_HOME` compares with (phase 7.6, ruling 76-C8 I5).
+    skel: Vec<(&'static str, Vec<u8>)>,
     conns: BTreeMap<u64, Conn>,
     /// The owners whose limit was logged.
     warned: BTreeSet<u32>,
@@ -244,6 +265,53 @@ impl Ramfsd {
             file::STAT => self.stat(ino, header, msg),
             _ => Reply::status(header, UNSUPPORTED),
         }
+    }
+
+    /// A homes connection's request (phase 7.6; see the crate docs): decided by holding the
+    /// connection, never by a uid (N10).
+    fn homes_request(&mut self, header: &Header, msg: &[u8]) -> Reply {
+        let home = self.roots[1].1;
+        // Taken out while `fs` changes, put back below.
+        let owned = std::mem::take(&mut self.skel);
+        let skel: Vec<(&str, &[u8])> = owned.iter().map(|(p, b)| (*p, &b[..])).collect();
+        let t = now();
+        let done = match header.ordinal {
+            MAKE_HOME => MakeHome::decode(msg).map(|m| {
+                let made = self
+                    .fs
+                    .make_home(home, m.name, m.uid, m.gid, &skel, m.again, t)
+                    .map(drop);
+                match made {
+                    Ok(()) => self.say(format_args!("made /home/{} for uid {}", m.name, m.uid)),
+                    Err(s) => self.say(format_args!(
+                        "/home/{} for uid {}: {}",
+                        m.name,
+                        m.uid,
+                        StatusName(s)
+                    )),
+                }
+                if made == Err(NO_SPACE) {
+                    self.out_of_room(m.uid);
+                }
+                made
+            }),
+            REMOVE_HOME => RemoveHome::decode(msg).map(|m| {
+                let removed = self
+                    .fs
+                    .remove_home(home, m.name, m.uid, m.recursive, &skel, t);
+                match removed {
+                    Ok(()) => self.say(format_args!("removed /home/{}", m.name)),
+                    Err(s) => {
+                        self.say(format_args!("removing /home/{}: {}", m.name, StatusName(s)))
+                    }
+                }
+                removed
+            }),
+            _ => Err(UNSUPPORTED),
+        };
+        drop(skel);
+        self.skel = owned;
+        status(header, done.and_then(|r| r))
     }
 
     fn stat(&self, ino: Ino, header: &Header, msg: &[u8]) -> Reply {
@@ -398,17 +466,29 @@ impl Handler for Ramfsd {
         let (ino, who, node) = match open.from {
             // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
             None => {
+                let supervisor = open.flags == NODE && open.on_behalf_of.is_none();
+                if supervisor && open.path == ADMIN_NODE {
+                    self.conns.insert(open.conn, homes_conn(true));
+                    return Ok(kind::SERVICE);
+                }
                 let root = self.roots.iter().find(|(name, _)| *name == open.path);
                 match root {
-                    Some(&(_, ino)) if open.flags == NODE && open.on_behalf_of.is_none() => {
-                        (ino, Who::nobody(), true)
-                    }
+                    Some(&(_, ino)) if supervisor => (ino, Who::nobody(), true),
                     _ => return Err(NOT_FOUND),
                 }
             }
             // `NODE` never gets here (`Admission` refuses it on an accepted connection).
             Some(from) => {
                 let base = self.conns.get(&from).ok_or(NOT_FOUND)?;
+                // The homes node: only an open of `""` on it, a homes connection (phase 7.6).
+                if base.homes {
+                    if !base.node || !open.path.is_empty() {
+                        return Err(NOT_FOUND);
+                    }
+                    heap_room()?;
+                    self.conns.insert(open.conn, homes_conn(false));
+                    return Ok(kind::SERVICE);
+                }
                 if base.kind != kind::DIR {
                     return Err(NOT_DIR);
                 }
@@ -426,6 +506,7 @@ impl Handler for Ramfsd {
                     ino,
                     who,
                     node: true,
+                    homes: false,
                     kind: kind::DIR,
                     read: false,
                     write: false,
@@ -444,6 +525,7 @@ impl Handler for Ramfsd {
                 ino: opened.ino,
                 who,
                 node: false,
+                homes: false,
                 kind: opened.kind,
                 read: opened.read,
                 write: opened.write,
@@ -484,6 +566,18 @@ impl Handler for Ramfsd {
                 close(handles);
             }
             Reply::status(&header, s)
+        } else if c.homes && !c.node {
+            // A home's nodes grow the heap: `MAKE_HOME` is probed first. `REMOVE_HOME` only
+            // gives back, so it is served at the cap too.
+            let room = if header.ordinal == MAKE_HOME {
+                heap_room()
+            } else {
+                Ok(())
+            };
+            match room {
+                Ok(()) => self.homes_request(&header, msg),
+                Err(s) => Reply::status(&header, s),
+            }
         } else if c.node {
             Reply::status(&header, UNSUPPORTED)
         } else if c.kind == kind::DIR {
@@ -552,34 +646,18 @@ fn skel_files() -> Vec<(&'static str, Vec<u8>)> {
     out
 }
 
-/// Makes `/home/<name>` for the user, with the start files; whether it did.
-fn make_home(
-    fs: &mut Fs,
-    home: Ino,
-    (name, uid, gid): &(String, u32, u32),
-    skel: &[(&str, Vec<u8>)],
-) -> Result<(), Status> {
-    let t = now();
-    let dir = fs.make_dir_as(home, name, *uid, *gid, HOME_MODE, t)?;
-    for (rel, bytes) in skel {
-        let mut at = dir;
-        let mut parts = rel.split('/').peekable();
-        while let Some(part) = parts.next() {
-            if parts.peek().is_some() {
-                at = match fs.make_dir_as(at, part, *uid, *gid, SKEL_DIR_MODE, t) {
-                    Ok(ino) => ino,
-                    Err(s) if s == sumi_proto::EXISTS => {
-                        fs.lookup(at, part, &Who::new(*uid, *gid, &[]))?
-                    }
-                    Err(s) => return Err(s),
-                };
-            } else {
-                let file = fs.make_file_as(at, part, *uid, *gid, sumi_ramfs::CREATE_MODE, t)?;
-                fs.write(file, 0, bytes, t)?;
-            }
-        }
+/// A connection to the homes node (`node`), or a homes connection opened on it: no tree, no
+/// identity (phase 7.6: holding it is the authority, N10).
+fn homes_conn(node: bool) -> Conn {
+    Conn {
+        ino: 0,
+        who: Who::nobody(),
+        node,
+        homes: true,
+        kind: kind::SERVICE,
+        read: false,
+        write: false,
     }
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -614,18 +692,18 @@ fn main() -> ExitCode {
     };
     let skel = skel_files();
     let mut homes = 0;
-    for user in accounts(log) {
-        match make_home(&mut fs, home, &user, &skel) {
-            Ok(()) => homes += 1,
-            Err(s) => {
-                let _ = debug_format(
-                    log,
-                    format_args!(
-                        "no home for {}: {}",
-                        user.0,
-                        sumi_rt::supervise::StatusName(s)
-                    ),
-                );
+    {
+        let skel: Vec<(&str, &[u8])> = skel.iter().map(|(p, b)| (*p, &b[..])).collect();
+        for user in accounts(log) {
+            let (name, uid, gid) = &user;
+            // At start every account's home is made, whoever owns nodes already (root owns
+            // the roots): `again`.
+            match fs.make_home(home, name, *uid, *gid, &skel, true, now()) {
+                Ok(_) => homes += 1,
+                Err(s) => {
+                    let _ =
+                        debug_format(log, format_args!("no home for {name}: {}", StatusName(s)));
+                }
             }
         }
     }
@@ -650,6 +728,7 @@ fn main() -> ExitCode {
         log,
         fs,
         roots: [("tmp", tmp), ("home", home)],
+        skel,
         conns: BTreeMap::new(),
         warned: BTreeSet::new(),
         service_id: sumi_rt::file::service_id(),

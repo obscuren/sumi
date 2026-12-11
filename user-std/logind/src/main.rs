@@ -27,7 +27,20 @@
 //!   ends, the session's job is killed (every program in it), the console hangs up and asks
 //!   for a new session: the login prompt comes back (Review Focus 2).
 //! - **`/admin/sessions`** (node `sessions`, kept only by `privd`'s view): `SESSION_OF` names
-//!   the session an app is ([`sumi_proto::sessions`]).
+//!   the session an app is ([`sumi_proto::sessions`]); `SESSIONS_OF_UID` counts a user's
+//!   sessions, starting or running (phase 7.6: `privd` removes no user who has one);
+//!   `END_SESSIONS_OF_UID`, which `privd` sends once it has removed a user, looks each of
+//!   that uid's sessions up again (below).
+//! - **A login that raced a removal** (phase 7.6 spec §5.2 step 8, ruling 76-C8 m7):
+//!   `SESSIONS_OF_UID` and `privd`'s `REMOVE_USER` are not one step against a login whose
+//!   `VERIFY` passed before the removal. So once a session's shell has started, `logind` looks
+//!   its uid up again (`LOOKUP_UID` on `/svc/accounts`, without waiting); if `accountd`
+//!   answers that there is no such account any more, the session ends as a hang-up
+//!   (`session N: its account is gone`). That lookup can still be answered before the removal
+//!   (review I3), so once `privd` has removed the user it sends `END_SESSIONS_OF_UID`, and
+//!   every session of the uid, started or starting, is looked up again then: after the
+//!   removal, so `NOT_FOUND`. A session counted after that request starts its shell later
+//!   and is looked up after it too. No answer (`accountd` gone) ends nothing.
 //!
 //! Logs: `session 1 is app 24`, `test logged in on 2 (session 1)` and `session 1 ended`
 //! (`LOG_INFO`: `LOG_OK` is the kernel's own); `login incorrect for test on 2` and `too many
@@ -53,12 +66,15 @@ mod program {
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::ExitCode;
 
-    use sumi_abi::{LOG_INFO, MSG_MAX_HANDLES};
+    use sumi_abi::{LOG_INFO, LOG_WARN, MSG_MAX_HANDLES};
     use sumi_proto::dir::{self, OnOpen, Open};
     use sumi_proto::header::{Header, set_txid};
-    use sumi_proto::sessions::{SESSION_OF, SessionOf, SessionReply};
+    use sumi_proto::sessions::{
+        END_SESSIONS_OF_UID, EndSessionsOfUid, SESSION_OF, SESSIONS_OF_UID, SessionOf,
+        SessionReply, SessionsCount, SessionsOfUid,
+    };
     use sumi_proto::term::{ATTACH_CONSOLE, AttachConsole, RETICKET, Reticket};
-    use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, kind};
+    use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, kind};
     use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
@@ -69,7 +85,7 @@ mod program {
 
     use logind::dialogue::Verdict;
     use sumi_accounts::Zeroizing;
-    use sumi_proto::accounts::{LookupName, UserReply};
+    use sumi_proto::accounts::{LookupName, LookupUid, UserReply};
 
     use crate::console::Console;
 
@@ -289,6 +305,9 @@ mod program {
         pub checks: BTreeMap<u32, Check>,
         /// The refused checks whose name is being looked up (`LOOKUP_NAME`), by `txid`.
         pub lookups: BTreeMap<u32, (Check, Verdict)>,
+        /// The sessions whose account is looked up again after their shell started
+        /// (`LOOKUP_UID`; ruling 76-C8 m7), by `txid`: the console's id, the session's number.
+        rechecks: BTreeMap<u32, (u64, u32)>,
         /// The consoles handed over, by id (each handover a new one).
         pub consoles: BTreeMap<u64, Console>,
         next_id: u64,
@@ -347,7 +366,52 @@ mod program {
             }
         }
 
-        /// `/svc/accounts` answered lookups (or is gone: the names are taken as no account's).
+        /// Looks the account of console `id`'s session `number` (user `uid`) up again, once its
+        /// shell has started (ruling 76-C8 m7): [`Logind::looked_up`] ends the session if it is
+        /// gone. Nothing is waited for; if it cannot be asked, the session stays.
+        pub fn recheck(&mut self, id: u64, number: u32, uid: u32) -> bool {
+            let mut buf = [0u8; 64];
+            let sent = LookupUid { uid }
+                .encode(&mut buf)
+                .map_err(|s| format!("{}", StatusName(s)))
+                .and_then(|n| self.accounts.send(self.view, self.port, &mut buf[..n]));
+            match sent {
+                Ok(txid) => {
+                    self.rechecks.insert(txid, (id, number));
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        /// `privd` removed the user `uid` (`END_SESSIONS_OF_UID`; phase 7.6 Task 2b, review
+        /// I3): each of its sessions, started or starting, is looked up again, after the
+        /// removal, so one whose login raced it (counted after `privd`'s `SESSIONS_OF_UID`,
+        /// its own re-check answered before the removal) ends too. `OK` once every lookup is
+        /// sent; `UNAVAILABLE` if one could not be.
+        fn end_sessions_of_uid(&mut self, uid: u32) -> Status {
+            let sessions: Vec<(u64, u32)> = self
+                .consoles
+                .iter()
+                .filter_map(|(&id, c)| c.session.as_ref().map(|s| (id, s)))
+                .filter(|(_, s)| s.uid == uid)
+                .map(|(id, s)| (id, s.number))
+                .collect();
+            let mut all = true;
+            for &(id, number) in &sessions {
+                all &= self.recheck(id, number, uid);
+            }
+            if !sessions.is_empty() {
+                self.say(format_args!(
+                    "uid {uid} removed: {} sessions looked up again",
+                    sessions.len()
+                ));
+            }
+            if all { OK } else { UNAVAILABLE }
+        }
+
+        /// `/svc/accounts` answered lookups (or is gone: the names are taken as no account's,
+        /// and the sessions looked up again stay).
         fn looked_up(&mut self) {
             let (replies, gone) = self.accounts.take(self.port, &mut self.buf);
             for (txid, reply) in replies {
@@ -355,12 +419,36 @@ mod program {
                     let known =
                         UserReply::decode(&reply).is_ok_and(|r| r.user.name == check.name.as_str());
                     self.refused(check, verdict, known);
+                } else if let Some((id, number)) = self.rechecks.remove(&txid) {
+                    // Only a plain "no such account" ends it (uids are never given twice in a
+                    // boot, so the uid's account cannot be someone else's).
+                    if status_of(&reply) == NOT_FOUND {
+                        self.account_gone(id, number);
+                    }
                 }
             }
             if gone.is_some() {
                 for (_, (check, verdict)) in std::mem::take(&mut self.lookups) {
                     self.refused(check, verdict, false);
                 }
+                self.rechecks.clear();
+            }
+        }
+
+        /// Console `id`'s session `number` belongs to an account removed while it logged in
+        /// (ruling 76-C8 m7): it ends, as a hang-up.
+        fn account_gone(&mut self, id: u64, number: u32) {
+            let same = self
+                .consoles
+                .get(&id)
+                .and_then(|c| c.session.as_ref())
+                .is_some_and(|s| s.number == number);
+            if same {
+                self.log_at(
+                    LOG_WARN,
+                    format_args!("session {number}: its account is gone"),
+                );
+                self.end(id);
             }
         }
 
@@ -461,6 +549,14 @@ mod program {
                 .ok_or(NOT_FOUND)
         }
 
+        /// How many sessions `uid` has, starting or running (`SESSIONS_OF_UID`).
+        fn sessions_of_uid(&self, q: SessionsOfUid) -> SessionsCount {
+            let count = self.per_user.get(&q.uid).copied().unwrap_or(0);
+            SessionsCount {
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+            }
+        }
+
         fn login_request(&mut self, header: &Header, msg: &[u8], handles: &[Handle]) -> Reply {
             match header.ordinal {
                 ATTACH_CONSOLE => match AttachConsole::decode(msg) {
@@ -525,11 +621,23 @@ mod program {
                 Some(Access::Login) => Some(self.login_request(&header, msg, handles)),
                 Some(Access::Sessions) => {
                     close(handles);
-                    if header.ordinal != SESSION_OF {
-                        return Some(Reply::status(&header, UNSUPPORTED));
+                    if header.ordinal == END_SESSIONS_OF_UID {
+                        let status = match EndSessionsOfUid::decode(msg) {
+                            Ok(q) => self.end_sessions_of_uid(q.uid),
+                            Err(s) => s,
+                        };
+                        return Some(Reply::status(&header, status));
                     }
-                    let answer = SessionOf::decode(msg).and_then(|q| self.session_of(q));
-                    Some(match answer.and_then(|r| encode(|b| r.encode(b))) {
+                    let answer = match header.ordinal {
+                        SESSION_OF => SessionOf::decode(msg)
+                            .and_then(|q| self.session_of(q))
+                            .and_then(|r| encode(|b| r.encode(b))),
+                        SESSIONS_OF_UID => SessionsOfUid::decode(msg)
+                            .map(|q| self.sessions_of_uid(q))
+                            .and_then(|r| encode(|b| r.encode(b))),
+                        _ => Err(UNSUPPORTED),
+                    };
+                    Some(match answer {
                         Ok(mut bytes) => {
                             let _ = set_txid(&mut bytes, header.txid);
                             Reply {
@@ -602,6 +710,7 @@ mod program {
             accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),
             checks: BTreeMap::new(),
             lookups: BTreeMap::new(),
+            rechecks: BTreeMap::new(),
             consoles: BTreeMap::new(),
             next_id: 0,
             sessions: 0,

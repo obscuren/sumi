@@ -63,12 +63,16 @@ fn parse_shipped_policy() {
         [
             ("devices.restart", None, Some("admin"), true, 5 * MINUTE),
             ("accounts.change", None, Some("admin"), true, 0),
+            // Phase 7.6 (spec §5.2): the three account actions, as `accounts.change`.
+            ("accounts.add", None, Some("admin"), true, 0),
+            ("accounts.remove", None, Some("admin"), true, 0),
+            ("accounts.groups", None, Some("admin"), true, 0),
             ("run-as-root", None, Some("admin"), true, 5 * MINUTE),
         ]
     );
     // The test policy: the same lines, remembering nothing (ruling K24).
     let t = parse(TEST).expect("the test policy parses");
-    assert_eq!(t.lines().len(), 3);
+    assert_eq!(t.lines().len(), 6);
     for (shipped, test) in p.lines().iter().zip(t.lines()) {
         assert_eq!(shipped.action, test.action);
         assert_eq!(shipped.group, test.group);

@@ -86,8 +86,11 @@ pub const MAX_INPUTS: usize = 64;
 pub const USER_MAX: usize = 32;
 /// The longest program text a [`Prompt`] carries, in bytes.
 pub const PROGRAM_MAX: usize = 64;
-/// The longest action text a [`Prompt`] carries, in bytes.
-pub const PROMPT_ACTION_MAX: usize = 128;
+/// The longest action text a [`Prompt`] carries, in bytes: any action the box's three rows of
+/// 56 characters can show, each character up to 4 bytes of UTF-8 (4 × 3 × 56; phase 7.6 Task
+/// 2b, ruling 76-T2b-wire; `dispd`'s rows are `sumi_style::admin_box`'s, and `privd` asks for no
+/// box past either bound). Carried with a two-byte length.
+pub const PROMPT_ACTION_MAX: usize = 672;
 /// The longest password a [`PromptReply`] carries (as `accountd`'s).
 pub const PROMPT_PASSWORD_MAX: usize = crate::accounts::PASSWORD_MAX;
 /// [`PromptReply::answer`]: the user pressed Esc.
@@ -739,14 +742,14 @@ impl<'a> Body<'a> for Prompt<'a> {
         w.bytes(&self.ticket)?;
         w.str8(self.program, PROGRAM_MAX)?;
         w.str8(self.user, USER_MAX)?;
-        w.str8(self.action, PROMPT_ACTION_MAX)
+        w.str16(self.action, PROMPT_ACTION_MAX)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         let ticket = read_ticket(r)?;
         let program = r.str8(PROGRAM_MAX)?;
         let user = r.str8(USER_MAX)?;
-        let action = r.str8(PROMPT_ACTION_MAX)?;
+        let action = r.str16(PROMPT_ACTION_MAX)?;
         check_text(program, PROGRAM_MAX)?;
         check_text(user, USER_MAX)?;
         check_text(action, PROMPT_ACTION_MAX)?;

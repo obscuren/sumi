@@ -77,6 +77,12 @@ pub fn valid_name(name: &str) -> bool {
     }
 }
 
+/// A full name as `etc/passwd` holds it: at most [`FULL_NAME_MAX`] bytes, no `:` and no
+/// control character (a line break would end the record; phase 7.6 Task 2b, review I2).
+pub fn valid_full_name(text: &str) -> bool {
+    valid_text(text, FULL_NAME_MAX)
+}
+
 /// A free-text field: at most `max` bytes, no control characters (and so no line break) and no
 /// `:` (the field separator).
 fn valid_text(text: &str, max: usize) -> bool {

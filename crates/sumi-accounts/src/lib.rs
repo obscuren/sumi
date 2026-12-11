@@ -580,6 +580,17 @@ impl Accounts {
         Ok(())
     }
 
+    /// Sets the hash of `name` to `phc` only if `name` is still the user of `uid`
+    /// ([`Refused::NotFound`] otherwise; ruling 76-T2a-cv): `accountd` makes a hash for a user
+    /// on its worker, and in that while the user may be removed and the name given to another
+    /// (a new uid: uids are never given twice in a boot), who must not get the old password.
+    pub fn set_hash_for(&mut self, name: &str, uid: u32, phc: String) -> Result<(), Refused> {
+        if self.user_by_name(name).map(|u| u.uid) != Some(uid) {
+            return Err(Refused::NotFound);
+        }
+        self.set_hash(name, phc)
+    }
+
     /// Adds `user` (with no password: it cannot log in until one is set) and a new group of
     /// its own name, and answers the user as stored (phase 7.6, ruling 76-C8 K1):
     ///
@@ -588,16 +599,27 @@ impl Accounts {
     /// - gid [`PICK`] makes the new group's gid the uid;
     /// - an explicit uid or gid that is not free in the same sense is [`Refused::Invalid`]
     ///   (a system number, a taken one such as `admin`'s 10, or one retired in this boot);
-    /// - a name a user or a group has is [`Refused::Exists`].
+    /// - a name a user or a group has is [`Refused::Exists`], and so is a name a group lists
+    ///   as a member (only a hand-made `etc/group` lists a name no user has; ruling
+    ///   76-T2a-cv: the new user would come with those groups, `admin` among them).
+    ///
+    /// A field the record could not hold as it is (a full name with `:` or a line break,
+    /// which would write other fields or other users into `etc/passwd`) is
+    /// [`Refused::Invalid`]: the record with the new user must load back to exactly the users
+    /// there were and the new one (phase 7.6 Task 2b, review I2).
     ///
     /// The uid and the gid are retired: never given again in this boot. A refused add changes
     /// nothing and retires nothing.
     pub fn add_user(&mut self, mut user: User) -> Result<User, Refused> {
         let passwd = files::write_passwd(core::slice::from_ref(&user));
-        if files::parse_passwd(&passwd).is_err() {
+        if files::parse_passwd(&passwd).as_deref() != Ok(core::slice::from_ref(&user)) {
             return Err(Refused::Invalid);
         }
-        if self.user_by_name(&user.name).is_some() || self.group_by_name(&user.name).is_some() {
+        let listed = self.groups.iter().any(|g| g.members.contains(&user.name));
+        if self.user_by_name(&user.name).is_some()
+            || self.group_by_name(&user.name).is_some()
+            || listed
+        {
             return Err(Refused::Exists);
         }
         if self.users.len() >= files::USERS_MAX || self.groups.len() >= files::GROUPS_MAX {
@@ -616,15 +638,11 @@ impl Accounts {
         if user.gid == PICK {
             user.gid = user.uid;
         }
-        // Names left listed in groups (only a hand-made `etc/group` lists a name no user has)
-        // would come with the name: never past what an identity holds.
-        let listed = self
-            .groups
-            .iter()
-            .filter(|g| g.members.contains(&user.name))
-            .count();
-        if listed + 1 > MAX_GROUPS {
-            return Err(Refused::Full);
+        // The record as it will be: it loads back to these users, no more and no other.
+        let mut all = self.users.clone();
+        all.push(user.clone());
+        if files::parse_passwd(&files::write_passwd(&all)).as_ref() != Ok(&all) {
+            return Err(Refused::Invalid);
         }
         self.groups.push(Group {
             name: user.name.clone(),

@@ -3490,6 +3490,139 @@ fn sessions_messages() {
     assert_eq!(n, HEADER_LEN + 1 + 16 + 4 + 4);
 }
 
+/// `SESSIONS_OF_UID` (phase 7.6 spec §5.2 step 3): `privd` asks how many sessions a user has
+/// before it removes the user; both messages round-trip as `SESSIONS_OF_UID`.
+#[test]
+fn sessions_of_uid_round_trips() {
+    use crate::sessions::{SESSIONS_OF_UID, SessionsCount, SessionsOfUid};
+    assert_eq!(SESSIONS_OF_UID, 0xD01);
+    check_message!(904, SessionsOfUid, SessionsOfUid { uid: 1003 });
+    check_message!(905, SessionsOfUid, SessionsOfUid { uid: u32::MAX });
+    check_message!(906, SessionsCount, SessionsCount { count: 0 });
+    check_message!(907, SessionsCount, SessionsCount { count: 5 });
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = SessionsOfUid { uid: 1003 }.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(SESSIONS_OF_UID)));
+    assert_eq!(n, HEADER_LEN + 4);
+    let n = SessionsCount { count: 2 }.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(SESSIONS_OF_UID)));
+    assert_eq!(
+        SessionsCount::decode(&buf[..n]),
+        Ok(SessionsCount { count: 2 })
+    );
+}
+
+/// Fix round 1 of phase 7.6 Task 2b (review I3): `END_SESSIONS_OF_UID`, which `privd` sends
+/// after removing a user, round-trips and is a message of its own.
+#[test]
+fn end_sessions_of_uid_round_trips() {
+    use crate::sessions::{END_SESSIONS_OF_UID, EndSessionsOfUid, SESSIONS_OF_UID, SessionsOfUid};
+    assert_eq!(END_SESSIONS_OF_UID, 0xD02);
+    check_message!(908, EndSessionsOfUid, EndSessionsOfUid { uid: 1003 });
+    check_message!(909, EndSessionsOfUid, EndSessionsOfUid { uid: u32::MAX });
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = EndSessionsOfUid { uid: 1003 }.encode(&mut buf).unwrap();
+    assert_eq!(
+        Header::decode(&buf[..n]),
+        Ok(Header::new(END_SESSIONS_OF_UID))
+    );
+    assert_eq!(n, HEADER_LEN + 4);
+    // Not the count's: the two are never taken for each other.
+    assert!(SessionsOfUid::decode(&buf[..n]).is_err());
+    let n = SessionsOfUid { uid: 1003 }.encode(&mut buf).unwrap();
+    assert!(EndSessionsOfUid::decode(&buf[..n]).is_err());
+    assert_ne!(END_SESSIONS_OF_UID, SESSIONS_OF_UID);
+}
+
+/// The homes protocol (phase 7.6 spec §5.2, `/admin/homes`): both messages round-trip with
+/// `again` and `recursive` both ways; a name that is no single component (`/` in it, `.`,
+/// `..`, empty, too long, a control character) is refused both ways.
+#[test]
+fn homes_round_trip() {
+    use crate::homes::{self, MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
+    assert_eq!((MAKE_HOME, REMOVE_HOME), (0x1000, 0x1001));
+    let mut seed = 910;
+    for again in [false, true] {
+        let m = MakeHome {
+            name: "bob",
+            uid: 1003,
+            gid: 1003,
+            again,
+        };
+        check_message!(seed, MakeHome, m);
+        seed += 1;
+    }
+    for recursive in [false, true] {
+        let m = RemoveHome {
+            name: "bob",
+            uid: 1003,
+            recursive,
+        };
+        check_message!(seed, RemoveHome, m);
+        seed += 1;
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let longest = "b".repeat(homes::NAME_MAX);
+    let n = MakeHome {
+        name: &longest,
+        uid: 1,
+        gid: 1,
+        again: false,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(MakeHome::decode(&buf[..n]).unwrap().name, longest);
+    let too_long = "b".repeat(homes::NAME_MAX + 1);
+    for bad in [
+        "../root", "a/b", "/bob", "bob/", ".", "..", "", "b\x1bb", &too_long,
+    ] {
+        let make = MakeHome {
+            name: bad,
+            uid: 1003,
+            gid: 1003,
+            again: false,
+        };
+        assert_eq!(make.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        let remove = RemoveHome {
+            name: bad,
+            uid: 1003,
+            recursive: true,
+        };
+        assert_eq!(remove.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+    }
+    // Decoded too: `a/b` put in place of `bob` by hand (same length).
+    let n = RemoveHome {
+        name: "bob",
+        uid: 1003,
+        recursive: false,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    buf[HEADER_LEN + 1..HEADER_LEN + 4].copy_from_slice(b"a/b");
+    assert_eq!(RemoveHome::decode(&buf[..n]), Err(BAD_MESSAGE));
+    // A boolean is 0 or 1.
+    let n = MakeHome {
+        name: "bob",
+        uid: 1003,
+        gid: 1003,
+        again: true,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(buf[n - 1], 1);
+    buf[n - 1] = 2;
+    assert_eq!(MakeHome::decode(&buf[..n]), Err(BAD_MESSAGE));
+    // Both are bare-status requests of their own ordinals.
+    let n = RemoveHome {
+        name: "bob",
+        uid: 1003,
+        recursive: true,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(REMOVE_HOME)));
+}
+
 /// `term::Reticket` (ruling K20): a console attached again tells `/admin/login` its old and new
 /// screen tickets; consoles other than 1–5 are refused both ways.
 #[test]
@@ -3628,7 +3761,7 @@ fn prompt_messages() {
     };
     assert_eq!(PROMPT, 0x838);
     assert_eq!((ANSWER_CANCELLED, ANSWER_PASSWORD), (0, 1));
-    assert_eq!((PROGRAM_MAX, USER_MAX, PROMPT_ACTION_MAX), (64, 32, 128));
+    assert_eq!((PROGRAM_MAX, USER_MAX, PROMPT_ACTION_MAX), (64, 32, 672));
     let program = "p".repeat(PROGRAM_MAX);
     let action = "a".repeat(PROMPT_ACTION_MAX);
     let user = "u".repeat(USER_MAX);
