@@ -37,7 +37,11 @@
 //!   own job: `ramfsd`, for a file of `/tmp` or a home whose execute bit the process has).
 //!   Either is frozen: nobody writes it again. The answer, whichever it is, is kept with the
 //!   descriptor and closed with it, and every later mapping of the descriptor comes from
-//!   that one object, so a library is loaded from one moment of its file.
+//!   that one object, so every page mapped from the descriptor is of one moment of its file.
+//!   Not all musl reads of a library is: its linker reads the ELF header and the program
+//!   headers with `read`/`pread`, from the file, and maps a library whose lowest segment is
+//!   writable as a copy read from the file before any object is asked for (Task 6's review,
+//!   m4).
 //! - **A file, to read or to run** (`PROT_READ`, with or without `PROT_EXEC`; `PROT_NONE`
 //!   is read as `PROT_READ`), `MAP_PRIVATE` or `MAP_SHARED`: pages of the descriptor's
 //!   object, mapped in place. Nothing is copied, and every process that maps the object has
@@ -358,6 +362,10 @@ const COPY_CHUNK: u64 = 32 * 1024;
 const UMASK_AT_START: u32 = 0o022;
 /// The permission bits of a mode (`open` and `umask` keep no others).
 const PERMISSIONS: u32 = 0o777;
+/// How many times `open` with `O_CREAT` tries its exclusive create when the file it found
+/// there is gone at its second open (Task 6's review, m1): a bound, not a number anything
+/// depends on.
+const CREATE_TRIES: u32 = 4;
 /// What [`Fd::Interrupt`] reads for each Ctrl+C: the byte the key makes.
 const CTRL_C: u8 = 0x03;
 
@@ -1271,9 +1279,12 @@ impl<O: Os> Posix<O> {
     /// (phase 7.8 Task 6, ruling 78-D14): with `O_CREAT` the file is first created
     /// exclusively, and if that made it, its mode is set to `mode`'s permission bits less the
     /// `umask` ([`Os::set_mode`]); if it was there already (and `O_EXCL` was not asked) it is
-    /// opened as before, its mode untouched. A server that keeps no modes (`ENOTSUP`) keeps
-    /// its own; any other refusal of the mode removes the new file again and fails the open,
-    /// so a file never stands with a mode wider than was asked for.
+    /// opened without `CREATE`, its mode untouched, and if it was removed in between the
+    /// exclusive create is tried again (at most [`CREATE_TRIES`] times in all, then
+    /// `ENOENT`). A server that keeps no modes (`ENOTSUP`) keeps its own; any other refusal
+    /// of the mode removes the new file again and fails the open. So a file this call makes
+    /// stands with a wider mode than was asked for only between its create and its
+    /// `SetMode` (the server's `0644`: ruling 78-D14's cost).
     fn open(&mut self, path: &str, flags: u64, mode: u32) -> Result<i64, Errno> {
         let path = self.resolve(path)?;
         let access = flags & O_ACCMODE;
@@ -1305,14 +1316,26 @@ impl<O: Os> Posix<O> {
         }
         let (road, to) = self.road(&path)?;
         let (conn, kind) = if creates {
-            match self.os.open(road, to, open | dir::EXCLUSIVE) {
-                Ok((conn, kind)) => {
-                    let mode = mode & PERMISSIONS & !self.umask;
-                    self.created(road, to, conn, mode)?;
-                    (conn, kind)
+            // The second open carries no `CREATE`: a file removed since the exclusive create
+            // found it is not made anew with the server's mode, but created exclusively
+            // again (a bounded number of times), so it gets its mode too.
+            let mut tries = CREATE_TRIES;
+            loop {
+                match self.os.open(road, to, open | dir::EXCLUSIVE) {
+                    Ok((conn, kind)) => {
+                        let mode = mode & PERMISSIONS & !self.umask;
+                        self.created(road, to, conn, mode)?;
+                        break (conn, kind);
+                    }
+                    Err(EEXIST) if flags & O_EXCL == 0 => {
+                        match self.os.open(road, to, open & !dir::CREATE) {
+                            Ok(opened) => break opened,
+                            Err(ENOENT) if tries > 1 => tries -= 1,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(EEXIST) if flags & O_EXCL == 0 => self.os.open(road, to, open)?,
-                Err(e) => return Err(e),
             }
         } else {
             self.os.open(road, to, open)?

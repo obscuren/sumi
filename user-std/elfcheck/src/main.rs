@@ -8,9 +8,11 @@
 //! - `static`: a fixed-address program, what `tcc -static` writes (`Kind::Fixed`).
 //!
 //! Prints `elfcheck: <file>: ok` and exits 0, or `elfcheck: <file>: <what is wrong>` (both on
-//! the standard output: the verdict is the program's answer) and exits 1. A wrong command line
-//! or a file that cannot be read says so on the standard error and exits 2.
+//! the standard output: the verdict is the program's answer) and exits 1. A wrong command line,
+//! a file that cannot be read, or a standard output that takes no verdict (closed: Task 8's
+//! review, m9) exits 2; the first two say so on the standard error.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use sumi_elf::layout::{self, Kind};
@@ -35,6 +37,15 @@ fn verdict(name: &str, kind: Kind, elf: &[u8]) -> (String, u8) {
     }
 }
 
+/// Writes the verdict `line` to `out` and gives its exit code `code`, or 2 if `out` did not
+/// take it (`println!` would panic there).
+fn say(out: &mut impl Write, line: &str, code: u8) -> u8 {
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => code,
+        Err(_) => 2,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
@@ -56,8 +67,7 @@ fn main() -> ExitCode {
         }
     };
     let (line, code) = verdict(file, kind, &elf);
-    println!("{line}");
-    ExitCode::from(code)
+    ExitCode::from(say(&mut std::io::stdout().lock(), &line, code))
 }
 
 #[cfg(test)]
@@ -77,6 +87,31 @@ mod tests {
         b[64..68].copy_from_slice(&1u32.to_le_bytes());
         b[64 + 40..64 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
         b
+    }
+
+    /// A standard output that is closed (`elfcheck … | head` after `head` ended).
+    struct Closed;
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Task 8's review, m9: the verdict goes out with its code; an output that cannot take it
+    /// is exit 2, never a panic.
+    #[test]
+    fn a_closed_output_is_exit_two() {
+        let mut out = Vec::new();
+        assert_eq!(say(&mut out, "elfcheck: x: ok", 0), 0);
+        assert_eq!(out, b"elfcheck: x: ok\n");
+        assert_eq!(say(&mut out, "elfcheck: x: is cut short", 1), 1);
+        assert_eq!(say(&mut Closed, "elfcheck: x: ok", 0), 2);
+        assert_eq!(say(&mut Closed, "elfcheck: x: is cut short", 1), 2);
     }
 
     #[test]

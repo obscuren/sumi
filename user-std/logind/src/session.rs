@@ -100,9 +100,9 @@ fn elf_of(view: Handle, path: &str) -> Result<Handle, String> {
         .and_then(|size| {
             let quota =
                 quota_create(size.div_ceil(PAGE).max(1)).map_err(|e| format!("quota: {e:?}"))?;
-            sumi_rt::file::get_vmo(conn, quota, deadline_after(NS_NS))
-                .map(|(vmo, _)| sumi_rt::file::run_copied(vmo))
-                .map_err(|s| format!("{path}: {}", StatusName(s)))
+            let (vmo, _) = sumi_rt::file::get_vmo(conn, quota, deadline_after(NS_NS))
+                .map_err(|s| format!("{path}: {}", StatusName(s)))?;
+            sumi_rt::file::run_copied(vmo).map_err(|e| format!("{path}: {e:?}"))
         });
     close(&[conn]);
     got

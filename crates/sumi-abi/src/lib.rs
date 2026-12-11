@@ -989,7 +989,10 @@ pub const SYS_VM_PROTECT: u64 = 76;
 /// instant: the check and the freeze are one step, so a writable mapping made at the same
 /// time either comes first (and the freeze is `Busy`) or is refused.
 ///
-/// Errors, in this order; a call that fails has changed nothing: for `code` `BadHandle`,
+/// Errors, in this order; a call that fails has changed nothing, but that a refusal after the
+/// slot is reserved (`Busy`, or `Invalid` when another thread froze the object first) may
+/// leave the caller's handle table grown by one step, as if a handle had been made and closed
+/// (its kernel bytes charged to the caller's job): for `code` `BadHandle`,
 /// `WrongType` (not the code authority) or `AccessDenied` (no `CODE`); for `vmo`
 /// `BadHandle`, `WrongType` or `AccessDenied` (not all of `READ`, `WRITE` and `DUPLICATE`);
 /// `Invalid` if the object is a slice ([`SYS_VMO_SLICE`]), fill-on-touch

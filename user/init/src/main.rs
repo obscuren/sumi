@@ -251,7 +251,7 @@ fn program(tree: &Tree, path: &str, code: Option<Handle>) -> Result<Handle, Erro
     };
     let frozen = vmo_freeze(code, vmo);
     close(&[vmo]);
-    Ok(file::run_copied(frozen?))
+    file::run_copied(frozen?)
 }
 
 /// The most private files a node gets (each a bootstrap handle).
