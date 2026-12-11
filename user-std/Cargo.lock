@@ -371,6 +371,7 @@ dependencies = [
  "sumi-policy",
  "sumi-proto",
  "sumi-rt",
+ "sumi-style",
 ]
 
 [[package]]

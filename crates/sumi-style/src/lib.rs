@@ -5,6 +5,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod admin_box;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 

@@ -1179,85 +1179,86 @@ fn account_changes_are_one_at_a_time() {
     assert!(!c.busy());
 }
 
-/// Fix round 1, review I1 (ruling: the box must show the whole of an account change, I3):
-/// `dispd` shows `<program> wants to <action>` in at most 56 characters and cuts the rest. An
-/// account request whose line would be cut is refused before any box ([`Decision::TooLong`]),
-/// with the longest program `privd` can name (`session 4294967295`): a list that just fits
-/// is asked, one character more is not.
+/// Fix round 1, review I1, and ruling 76-T2b-wrap: `dispd` shows `<program> wants to
+/// <action>` over at most three rows of 56 characters ([`sumi_style::admin_box`]); an account
+/// request whose line would still be cut is refused before any box ([`Decision::TooLong`]).
+/// With the longest program `privd` can name (`session 4294967295`), sixteen groups whose
+/// third row is exactly 56 characters are asked; one character more is not.
 #[test]
 fn account_box_line_fits_or_is_refused() {
+    use sumi_style::admin_box::{TEXT_MAX, wrap};
     let p = privilege(SHIPPED);
     let admin = who(1000, &[ADMIN], 7);
     let longest = session(2, u32::MAX);
     let groups = |target: &str| Wanted::from_request("accounts.groups", target).unwrap();
-    // `session 4294967295 wants to set the groups of b to admin`: 56.
-    let fits = groups("b admin");
+    let list = |last: &str| {
+        let mut names: Vec<String> = (1..16).map(|i| format!("grp{i:02}")).collect();
+        names.push(last.to_string());
+        format!("bob {}", names.join(","))
+    };
+    let fits = groups(&list("grp16xx"));
     match p.decide(&admin, NOW, Some(&longest), &fits, 0) {
         Decision::Ask(ask) => {
             let line = box_line(&ask.program, &ask.action);
-            assert_eq!(line.chars().count(), BOX_LINE_MAX, "{line}");
+            let w = wrap(&line);
+            assert!(!w.cut, "{line}");
+            assert_eq!(w.len, 3);
+            let third = w.rows[2];
+            assert_eq!(line[third.start..third.end].chars().count(), TEXT_MAX);
+            assert!(line.ends_with("grp15, grp16xx"));
         }
         other => panic!("{other:?}"),
     }
     // One more: refused, before any box.
-    let over = groups("bb admin");
+    let over = groups(&list("grp16xxx"));
     assert_eq!(
         p.decide(&admin, NOW, Some(&longest), &over, 0),
         Decision::TooLong
     );
-    // The review's case: a short session, a list whose end the box would cut.
-    let hidden = groups("bob video,audio,admin");
-    assert_eq!(
-        p.decide(&admin, NOW, Some(&session(2, 4)), &hidden, 0),
-        Decision::TooLong
-    );
-    // The same for the other account actions (a long name), and with no session.
+    // The review's case and the Global Constraints' example are shown whole now, from any
+    // session; so are the longest names for the other account actions.
+    for target in ["bob video,audio,admin", "bob admin,video"] {
+        assert!(matches!(
+            p.decide(&admin, NOW, Some(&longest), &groups(target), 0),
+            Decision::Ask(_)
+        ));
+    }
     for (action, target) in [
         ("accounts.add", "abcdefghijklmnopqrstuvwxyz012345"),
-        ("accounts.remove", "abcdefghijklmnopqrst -r"),
+        ("accounts.remove", "abcdefghijklmnopqrstuvwxyz012345 -r"),
         ("accounts.change", "abcdefghijklmnopqrstuvwxyz012345"),
     ] {
         let w = Wanted::from_request(action, target).unwrap();
-        assert_eq!(
-            p.decide(&admin, NOW, None, &w, 0),
-            Decision::TooLong,
-            "{action} {target}"
-        );
+        for s in [None, Some(&longest)] {
+            assert!(
+                matches!(p.decide(&admin, NOW, s, &w, 0), Decision::Ask(_)),
+                "{action} {target}"
+            );
+        }
     }
-    // A short one is asked, from any session.
-    let short = groups("bob admin,video");
-    assert!(matches!(
-        p.decide(&admin, NOW, Some(&session(2, 4)), &short, 0),
-        Decision::Ask(_)
-    ));
     // Refused by the policy first: a guest learns nothing about the box.
     let guest = who(1001, &[], 8);
     assert_eq!(
         p.decide(&guest, Some(&[1001]), Some(&longest), &over, 0),
         Decision::Refused
     );
-    // The log says what to do.
+    // The log says why.
     assert_eq!(
-        outcome_line(&over, "test", &Outcome::TooLong),
-        "accounts.groups bb admin for test: refused (too long for the box: change fewer \
-         groups at a time)"
-    );
-    assert_eq!(
-        outcome_line(&Wanted::AddUser("bob".into()), "test", &Outcome::TooLong),
-        "accounts.add bob for test: refused (too long for the box)"
+        outcome_line(&groups("bob admin"), "test", &Outcome::TooLong),
+        "accounts.groups bob admin for test: refused (too long to show in the box)"
     );
 }
 
-/// [`BOX_LINE_MAX`] is `dispd`'s: its box is 60 cells wide with 2 cells on each side, and a
-/// longer line is cut (user-std/dispd/src/adminbox.rs).
+/// The line `privd` checks is the one `dispd` draws: the same form, wrapped by the same
+/// [`sumi_style::admin_box::wrap`] (user-std/dispd/src/adminbox.rs).
 #[test]
-fn box_line_max_is_dispds() {
+fn box_line_is_dispds() {
     let adminbox = include_str!("../../dispd/src/adminbox.rs");
-    assert!(adminbox.contains("pub const COLS: u32 = 60;"));
-    assert!(adminbox.contains("const INDENT: usize = 2;"));
-    assert!(adminbox.contains("const TEXT_MAX: usize = COLS as usize - 2 * INDENT;"));
-    assert!(adminbox.contains("cut(format!(\"{} wants to {}\", view.program, view.action))"));
-    assert_eq!(BOX_LINE_MAX, 60 - 2 * 2);
+    assert!(
+        adminbox.contains("let line = format!(\"{} wants to {}\", view.program, view.action);")
+    );
+    assert!(adminbox.contains("let wrapped = admin_box::wrap(&line);"));
+    assert!(adminbox.contains("const _: () = assert!(TEXT_MAX == admin_box::TEXT_MAX);"));
     assert_eq!(
         box_line("session 4", "add user bob"),
         "session 4 wants to add user bob"

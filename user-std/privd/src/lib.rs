@@ -252,16 +252,14 @@ pub enum Decision {
     Remembered(Rule),
     /// Ask the user.
     Ask(Ask),
-    /// An account change the box could not show whole (`<program> wants to <action>` longer
-    /// than [`BOX_LINE_MAX`]): refused before any box (phase 7.6 Task 2b, review I1).
+    /// An account change the box could not show whole (`<program> wants to <action>` would
+    /// not fit `dispd`'s three rows, [`sumi_style::admin_box::fits`]): refused before any box
+    /// (phase 7.6 Task 2b, review I1, ruling 76-T2b-wrap).
     TooLong,
 }
 
-/// The most characters of `<program> wants to <action>` the admin box shows: `dispd` cuts a
-/// longer line, ending it in `…` (user-std/dispd/src/adminbox.rs, `TEXT_MAX`).
-pub const BOX_LINE_MAX: usize = 56;
-
-/// The admin box's line naming the action, as `dispd` draws it.
+/// The admin box's line naming the action, as `dispd` draws it (wrapped over at most three
+/// rows, [`sumi_style::admin_box::wrap`]).
 pub fn box_line(program: &str, action: &str) -> String {
     format!("{program} wants to {action}")
 }
@@ -385,9 +383,10 @@ impl Privilege {
             action: wanted.words(),
         };
         // An account change is granted for exactly what the box names (ruling 76-C8 I3, K1):
-        // one whose line `dispd` would cut is refused, never shown in part (review I1).
+        // one whose line `dispd` would cut, even over its three rows, is refused, never shown
+        // in part (review I1, ruling 76-T2b-wrap).
         let account = matches!(wanted, Wanted::SetPassword(_)) || wanted.is_account_change();
-        if account && box_line(&ask.program, &ask.action).chars().count() > BOX_LINE_MAX {
+        if account && !sumi_style::admin_box::fits(&box_line(&ask.program, &ask.action)) {
             return Decision::TooLong;
         }
         Decision::Ask(ask)
@@ -456,12 +455,7 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
         Outcome::RefusedPassword => "refused (password)".to_string(),
         Outcome::Cancelled => "cancelled".to_string(),
         Outcome::Withdrawn => "withdrawn (the requester left)".to_string(),
-        Outcome::TooLong => match wanted {
-            Wanted::SetGroups { .. } => {
-                "refused (too long for the box: change fewer groups at a time)".to_string()
-            }
-            _ => "refused (too long for the box)".to_string(),
-        },
+        Outcome::TooLong => "refused (too long to show in the box)".to_string(),
         Outcome::Failed(why) => format!("failed ({why})"),
     };
     format!("{} {} for {user}: {what}", wanted.action(), wanted.target())
