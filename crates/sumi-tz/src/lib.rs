@@ -5,7 +5,7 @@
 //! std offset [dst [offset] [,start[/time],end[/time]]]
 //! ```
 //!
-//! `std` and `dst` are names of 3 to 16 bytes: letters, or anything of `[A-Za-z0-9+-]` between
+//! `std` and `dst` are names of 3 to 6 bytes (musl's `TZNAME_MAX`): letters, or anything of `[A-Za-z0-9+-]` between
 //! `<` and `>`. An offset is `[+-]hh[:mm[:ss]]` and, as POSIX has it, is what is *added to the
 //! local time to get UTC*: `CET-1` is one hour east of UTC. The summer offset defaults to one
 //! hour past the standard one. A change is `Mm.w.d` (day `d` of week `w` of month `m`, week 5
@@ -27,7 +27,9 @@ extern crate std;
 
 /// The shortest and the longest name of a zone, in bytes.
 pub const NAME_MIN: usize = 3;
-pub const NAME_MAX: usize = 16;
+/// musl's `TZNAME_MAX`: its `getname` cuts a longer name to this, so a longer one would show
+/// whole in the tools and cut in a C program's `%Z`.
+pub const NAME_MAX: usize = 6;
 /// The most hours a change's time may be away from midnight (RFC 8536).
 pub const TIME_HOURS_MAX: u32 = 167;
 /// The most hours an offset may have.
@@ -47,7 +49,7 @@ impl fmt::Display for ParseError {
 
 impl core::error::Error for ParseError {}
 
-/// A zone's name: 3 to 16 bytes of `[A-Za-z0-9+-]`, zero-padded so that equal names are equal.
+/// A zone's name: 3 to 6 bytes of `[A-Za-z0-9+-]`, zero-padded so that equal names are equal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Name {
     len: u8,
@@ -201,6 +203,18 @@ impl Rule {
         })
     }
 
+    /// The standard zone's name (`CET`).
+    #[must_use]
+    pub fn standard_name(&self) -> &str {
+        self.std_name.as_str()
+    }
+
+    /// The standard zone's offset, seconds east of UTC.
+    #[must_use]
+    pub fn standard_offset(&self) -> i32 {
+        self.std_offset
+    }
+
     /// The offset, name and summer flag at `utc_seconds` since 1970.
     #[must_use]
     pub fn local(&self, utc_seconds: i64) -> Local<'_> {
@@ -341,7 +355,7 @@ impl Parser<'_> {
         yes
     }
 
-    /// A name: letters, or `<…>`; 3 to 16 bytes.
+    /// A name: letters, or `<…>`; 3 to 6 bytes.
     fn name(&mut self) -> Result<Name, ParseError> {
         let start;
         let end;
@@ -366,7 +380,7 @@ impl Parser<'_> {
         }
         let len = end - start;
         if !(NAME_MIN..=NAME_MAX).contains(&len) {
-            return Err(ParseError("a zone name is 3 to 16 characters"));
+            return Err(ParseError("a zone name is 3 to 6 characters"));
         }
         let mut bytes = [0; NAME_MAX];
         bytes[..len].copy_from_slice(&self.s[start..end]);
@@ -621,6 +635,10 @@ mod tests {
             "",
             "AB-1",
             "ABCDEFGHIJKLMNOPQ-1",
+            // musl cuts a name at 6 bytes, so 7 would show differently in a C program.
+            "ABCDEFG-1",
+            "CET-1ABCDEFG",
+            "<ABCDEFG>-1",
             "<AB>-1",
             "<ABCDEFGHIJKLMNOPQ>-1",
             "<ABC-1",

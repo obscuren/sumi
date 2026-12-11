@@ -78,6 +78,39 @@ fn date_u_and_bad_tz_print_utc() {
     }
 }
 
+/// `-d @SECONDS` prints that instant (as GNU `date -d @N`): across summer time, in the zone of
+/// `TZ`, and a rule with a summer name and no changes uses `M3.2.0,M11.1.0` (as musl does since
+/// phase 7.6 Task 3 fix round 1).
+#[test]
+fn date_d_prints_a_given_instant() {
+    let d = Dir::new();
+    for (tz, at, want) in [
+        (CET, "@1785585600", "Sat 1 Aug 2026 14:00:00 CEST"),
+        (CET, "@1796126400", "Tue 1 Dec 2026 13:00:00 CET"),
+        ("CET-1CEST", "@1785585600", "Sat 1 Aug 2026 14:00:00 CEST"),
+        ("CET-1CEST", "@1796126400", "Tue 1 Dec 2026 13:00:00 CET"),
+        ("UTC0", "@0", "Thu 1 Jan 1970 00:00:00 UTC"),
+        ("UTC0", "@-86400", "Wed 31 Dec 1969 00:00:00 UTC"),
+    ] {
+        let mut c = Command::new(DATE);
+        let out = c.args(["-d", at]).env("TZ", tz).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{tz} {at}: {out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim_end(),
+            want,
+            "{tz} {at}"
+        );
+    }
+    assert_eq!(
+        ok(DATE, &d, &["-u", "-d", "@1785585600"], "").trim_end(),
+        "Sat 1 Aug 2026 12:00:00 UTC"
+    );
+    for bad in ["x", "@", "@x", "1785585600", "@99999999999999999999"] {
+        let r = run(DATE, &d, &["-d", bad], "");
+        assert_eq!(r.code, 2, "{bad}");
+    }
+}
+
 /// No operands; `--help` and unknown flags as every tool.
 #[test]
 fn date_usage() {

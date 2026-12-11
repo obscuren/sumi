@@ -2435,7 +2435,8 @@ fn console_settings_parse() {
         "<-0800>8",
         "EST5EDT,M3.2.0,M11.1.0",
         "AEST-10AEDT,M10.1.0,M4.1.0/3",
-        "UTC+5",
+        "<+05>-5",
+        "GMT0BST,M3.5.0/1,M10.5.0",
     ] {
         let (s, errors) = parse(&format!("timezone = {zone}\n"));
         assert_eq!(errors, vec![], "{zone}");
@@ -2484,6 +2485,30 @@ fn timezone_host_and_old_forms_are_refused() {
         };
         assert_eq!(rule.local(0).offset_seconds, minutes * 60, "{old} -> {new}");
     }
+    // Review m4: `UTC` or `GMT` as the standard name with an offset is POSIX's opposite sign
+    // (`UTC+5` is five hours *behind* UTC) and prints a time labelled UTC that is not: refused
+    // in the file, with the rule for the same offset *ahead* of UTC (`TZ` itself stays POSIX).
+    for (bad, new) in [
+        ("UTC+5", "<+05>-5"),
+        ("UTC+5:30", "<+0530>-5:30"),
+        ("UTC-8", "<-08>8"),
+        ("GMT-1", "<-01>1"),
+        ("UTC+05", "<+05>-5"),
+        ("UTC-3CEST,M3.5.0,M10.5.0/3", "<-03>3"),
+    ] {
+        let (s, errors) = parse(&format!("timezone = {bad}\n"));
+        assert_eq!(s.timezone, Rule::UTC, "{bad}");
+        assert_eq!(errors.len(), 1, "{bad}: {errors:?}");
+        let r = &errors[0].reason;
+        assert!(
+            r.contains(&format!("timezone: {bad} ")) && r.contains(&format!("such as {new}")),
+            "{bad}: {r}"
+        );
+    }
+    // The same offsets under another name, and UTC or GMT with none, are fine.
+    for good in ["UTC0", "GMT0", "<+05>-5", "CET-1", "UTC"] {
+        assert_eq!(parse(&format!("timezone = {good}\n")).1, vec![], "{good}");
+    }
     // `resolve_host` replaces the value of `timezone = host`, and nothing else.
     let text = "# c\nhostname = sumi\ntimezone = host\nkeyboard = us\n";
     assert_eq!(
@@ -2498,7 +2523,10 @@ fn timezone_host_and_old_forms_are_refused() {
     assert!(parse(shipped).1.iter().any(|e| e.reason.contains("host")));
     let (s, errors) = parse(&resolve_host(shipped, "CET-1CEST,M3.5.0,M10.5.0/3"));
     assert_eq!(errors, vec![]);
-    assert_eq!(s.timezone, Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap());
+    assert_eq!(
+        s.timezone,
+        Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
+    );
 }
 
 /// `scrollback` (the final fix wave, ruled (b)): the bytes of a console's history, with `K` or
@@ -2565,6 +2593,7 @@ fn console_settings_errors_keep_defaults() {
         ("timezone = CET-1CEST,M13.1.0", "timezone"),
         ("timezone = UTC+05:30", "no longer read"),
         ("timezone = UTC-12:00", "no longer read"),
+        ("timezone = UTC+5", "timezone: UTC+5"),
         ("timezone = UTC+0a:00", "timezone"),
         ("timezone = host", "timezone"),
         ("test_log_frames = maybe", "test_log_frames"),

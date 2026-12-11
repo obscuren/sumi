@@ -231,7 +231,7 @@ fn scrollback(value: &str) -> Result<usize, &'static str> {
 /// A POSIX rule ([`Rule::parse`]). `host` is the build's word (see [`resolve_host`]) and the
 /// old `UTC+HH:MM` and `UTC-HH:MM` are refused with the rule that means the same, since POSIX
 /// reads `UTC+05:30` as five and a half hours *west*. The error is the whole reason.
-fn timezone(value: &str) -> Result<Rule, String> {
+pub fn timezone(value: &str) -> Result<Rule, String> {
     if value == "host" {
         return Err(
             "timezone: `host` is replaced when the image is built, never read on the system \
@@ -244,8 +244,50 @@ fn timezone(value: &str) -> Result<Rule, String> {
             "timezone: {value} is no longer read; write a POSIX rule such as {new}"
         ));
     }
-    Rule::parse(value)
-        .map_err(|e| format!("a timezone is a POSIX rule such as `CET-1CEST,M3.5.0,M10.5.0/3` or `UTC` ({e}), not `{value}`"))
+    let rule = Rule::parse(value).map_err(|e| {
+        format!(
+            "a timezone is a POSIX rule such as `CET-1CEST,M3.5.0,M10.5.0/3` or `UTC` ({e}), not `{value}`"
+        )
+    })?;
+    // `UTC+5` is a good POSIX rule: five hours *behind* UTC, under the name UTC. Nobody writes
+    // that on purpose, and the clock would show a time that is not UTC labelled `UTC`: refused
+    // in this file (a `TZ` stays POSIX). `UTC0` and `GMT0` are the only offsets of these names.
+    let name = rule.standard_name();
+    if (name == "UTC" || name == "GMT") && rule.standard_offset() != 0 {
+        return Err(format!(
+            "timezone: {value} is {} UTC under the name {name} (POSIX's sign: `UTC+5` is five \
+             hours behind); write a POSIX rule such as {}",
+            if rule.standard_offset() < 0 {
+                "behind"
+            } else {
+                "ahead of"
+            },
+            east_rule(-rule.standard_offset()),
+        ));
+    }
+    Ok(rule)
+}
+
+/// The POSIX rule for `east` seconds east of UTC under a name that says the offset
+/// (`<+0530>-5:30`; `UTC0` for none).
+fn east_rule(east: i32) -> String {
+    if east == 0 {
+        return "UTC0".to_string();
+    }
+    let (sign, posix) = if east > 0 { ('+', "-") } else { ('-', "") };
+    let s = east.unsigned_abs();
+    let (h, m) = (s / 3600, s % 3600 / 60);
+    let minutes = if m == 0 {
+        String::new()
+    } else {
+        format!(":{m:02}")
+    };
+    let name = if m == 0 {
+        format!("{sign}{h:02}")
+    } else {
+        format!("{sign}{h:02}{m:02}")
+    };
+    format!("<{name}>{posix}{h}{minutes}")
 }
 
 /// The POSIX rule that means what `UTC+HH:MM` or `UTC-HH:MM` meant (`UTC0` for no offset):

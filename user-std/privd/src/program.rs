@@ -361,6 +361,12 @@ impl Shared {
     /// Root's home and shell (`LOOKUP_UID 0`), for a root program's environment; `HOME=/`
     /// and the image's shell if `accountd` has no such account or does not answer.
     fn root_account(&self) -> RootAccount {
+        // The system's zone, for the `TZ` of a root program whose asker's is no rule.
+        let zone = sumi_config::console::load(
+            std::fs::read(sumi_config::console::PATH).map_err(|e| e.to_string()),
+        )
+        .0
+        .timezone;
         let looked_up = encode(|b| LookupUid { uid: 0 }.encode(b)).and_then(|mut req| {
             let mut reply = vec![0u8; REPLY_MAX];
             let (status, len, handles) = self.call(
@@ -375,12 +381,12 @@ impl Shared {
                 return Err(format!("accounts: {}", StatusName(status)));
             }
             UserReply::decode(&reply[..len])
-                .map(|u| RootAccount::new(u.user.home, u.user.shell))
+                .map(|u| RootAccount::new(u.user.home, u.user.shell).with_zone(&zone))
                 .map_err(|s| format!("accounts: {}", StatusName(s)))
         });
         looked_up.unwrap_or_else(|why| {
             self.say(LOG_WARN, format_args!("root's account: {why}; HOME=/"));
-            RootAccount::default()
+            RootAccount::default().with_zone(&zone)
         })
     }
 

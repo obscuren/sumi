@@ -736,7 +736,8 @@ fn root_environment_is_reset() {
         ("LD_PRELOAD", "/tmp/l.so"),
         ("FOO", "1"),
     ]);
-    let root = RootAccount::new("/home/root", "/bin/fude");
+    let root = RootAccount::new("/home/root", "/bin/fude")
+        .with_zone(&sumi_tz::Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap());
     let sorted = |mut env: Vec<(String, String)>| {
         env.sort();
         env
@@ -783,8 +784,25 @@ fn root_environment_is_reset() {
         asker.retain(|(k, _)| k != "TZ");
         asker.push(("TZ".into(), tz.into()));
         let env = root_environment(&asker, &root, ids);
-        assert!(!env.iter().any(|(k, _)| k == "TZ"), "{tz}: {env:?}");
+        // Not the asker's: the system's rule in its place (review m3), so a C child's
+        // `localtime` and the tools agree.
+        let tzs: Vec<&str> = env
+            .iter()
+            .filter(|(k, _)| k == "TZ")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(tzs, ["CET-1CEST,M3.5.0,M10.5.0/3"], "{tz}: {env:?}");
     }
+    // No `TZ` at all: the system's as well.
+    let mut none = asker.clone();
+    none.retain(|(k, _)| k != "TZ");
+    let env = root_environment(&none, &root, ids);
+    assert!(
+        env.contains(&("TZ".into(), "CET-1CEST,M3.5.0,M10.5.0/3".into())),
+        "{env:?}"
+    );
+    // A root account with no zone given says `UTC0`.
+    assert_eq!(RootAccount::new("/", "/bin/fude").zone, "UTC0");
     // The rules stay, with the dots of their `M3.5.0` dates and the slashes of their times.
     for tz in [
         "CET-1",

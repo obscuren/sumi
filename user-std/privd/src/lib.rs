@@ -597,6 +597,9 @@ pub struct RootAccount {
     pub home: String,
     /// The first of [`SHELLS`] if the account has none.
     pub shell: String,
+    /// The system's time zone, a rule (`console.conf`'s `timezone`; `UTC0` if unread): the
+    /// `TZ` of a root program whose asker's `TZ` is no rule (phase 7.6 Task 3, review m3).
+    pub zone: String,
 }
 
 impl RootAccount {
@@ -607,7 +610,15 @@ impl RootAccount {
         RootAccount {
             home: or(home, "/"),
             shell: or(shell, SHELLS[0]),
+            zone: "UTC0".to_string(),
         }
+    }
+
+    /// With the system's time zone `zone` (a rule).
+    #[must_use]
+    pub fn with_zone(mut self, zone: &sumi_tz::Rule) -> RootAccount {
+        self.zone = zone.to_string();
+        self
     }
 }
 
@@ -627,7 +638,8 @@ pub const KEPT_VARIABLES: [&str; 2] = ["TERM", "LANG"];
 /// rulings 76-C5 and 76-C8 I1): built afresh, as Linux's `sudo` does with `env_reset`, never
 /// the asker's passed on. Kept from `asker`: `TERM`, `LANG`, every `LC_*`, and `TZ` only if
 /// it is a POSIX rule ([`tz_is_a_rule`]: a `TZ` naming a file would reach the root program's
-/// unmarked children, whose musl reads it). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`;
+/// unmarked children, whose musl reads it); otherwise `TZ` is the system's rule
+/// ([`RootAccount::zone`]). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`;
 /// `USER` and `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
 /// uid, gid and name, from the stamp). Nothing else: no `PATH`, `HOME`, `FUDE_INIT` or
 /// `XDG_CONFIG_HOME` of the asker's, which would choose code the box never named; the
@@ -642,6 +654,7 @@ pub fn root_environment(
             || name.starts_with("LC_")
             || (name == "TZ" && tz_is_a_rule(value))
     };
+    let tz_kept = asker.iter().any(|(k, v)| k == "TZ" && tz_is_a_rule(v));
     let (uid, gid, user) = asker_ids;
     let mut env: Vec<(String, String)> =
         asker.iter().filter(|(k, v)| kept(k, v)).cloned().collect();
@@ -657,6 +670,12 @@ pub fn root_environment(
     ] {
         env.push((name.to_string(), value));
     }
+    // No `TZ` of the asker's that is a rule: the system's, so a C child's `localtime` and the
+    // tools agree (without one musl would look for `/etc/localtime`, which no view has, and
+    // give UTC).
+    if !tz_kept {
+        env.push(("TZ".to_string(), root.zone.clone()));
+    }
     env
 }
 
@@ -665,8 +684,8 @@ pub fn root_environment(
 /// musl's `do_tzset` (third_party/musl/src/time/__tz.c) reads a value that, after an optional
 /// `:`, starts with `/` or `.` as a file, a relative one in the working directory, which is the
 /// asker's; a rule starts with a name (letters, or `<`) so none can. Everything else (a path, a
-/// zone name of a database Sumi has none of, junk) is dropped, and the root program's children
-/// fall back to the system's zone. (Task 1's first check, no `/` or `.`, dropped the dates of
+/// zone name of a database Sumi has none of, junk) is dropped, and the root program gets the system's rule
+/// ([`RootAccount::zone`]) as `TZ` in its place. (Task 1's first check, no `/` or `.`, dropped the dates of
 /// `M3.5.0` too.)
 pub fn tz_is_a_rule(value: &str) -> bool {
     sumi_tz::Rule::parse(value).is_ok()

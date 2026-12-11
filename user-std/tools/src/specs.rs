@@ -421,12 +421,20 @@ pub const UPTIME: sumi_args::Spec = sumi_args::Spec {
 pub const DATE: sumi_args::Spec = sumi_args::Spec {
     name: "date",
     about: "Print the date and time, in the TZ zone (the system's by default). It cannot set the clock.",
-    flags: &[sumi_args::Flag {
-        short: Some('u'),
-        long: "utc",
-        value: None,
-        about: "print UTC",
-    }],
+    flags: &[
+        sumi_args::Flag {
+            short: Some('u'),
+            long: "utc",
+            value: None,
+            about: "print UTC",
+        },
+        sumi_args::Flag {
+            short: Some('d'),
+            long: "date",
+            value: Some("@SECONDS"),
+            about: "print the instant SECONDS since 1970 instead of now",
+        },
+    ],
     operands: "",
 };
 

@@ -44,8 +44,8 @@ fn rule_of(root: &Path, localtime: &Path) -> Result<(String, Option<String>), St
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
             .ok_or_else(|| format!("{OVERRIDE}: no rule in the file"))?;
-        sumi_tz::Rule::parse(rule)
-            .map_err(|e| format!("{OVERRIDE}: `{rule}` is not a POSIX rule: {e}"))?;
+        // The system's parser, so a rule the image would refuse stops the build here.
+        sumi_config::console::timezone(rule).map_err(|e| format!("{OVERRIDE}: {e}"))?;
         return Ok((rule.to_string(), None));
     }
     let utc = || "UTC0".to_string();
@@ -62,7 +62,7 @@ fn rule_of(root: &Path, localtime: &Path) -> Result<(String, Option<String>), St
         }
     };
     match tzif_footer(&bytes) {
-        Some(rule) if sumi_tz::Rule::parse(rule).is_ok() => Ok((rule.to_string(), None)),
+        Some(rule) if sumi_config::console::timezone(rule).is_ok() => Ok((rule.to_string(), None)),
         found => Ok((
             utc(),
             Some(format!(
@@ -201,6 +201,18 @@ mod tests {
         }
     }
 
+    /// Review m4: an override that is `UTC` with an offset (POSIX's opposite sign) stops the
+    /// build, naming the rule that means the same ahead of UTC.
+    #[test]
+    fn an_override_that_is_utc_with_an_offset_stops_the_build() {
+        let root = scratch("utc5");
+        fs::create_dir_all(root.join("conf")).unwrap();
+        fs::write(root.join(OVERRIDE), "UTC+5\n").unwrap();
+        let e = rule_of(&root, Path::new("/nonexistent")).unwrap_err();
+        assert!(e.contains("UTC+5") && e.contains("<+05>-5"), "{e}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// `conf/timezone.local` wins over the Mac's zone; a bad one fails; with neither, the
     /// footer of the zone file, and `UTC0` with a warning when there is none.
     #[test]
@@ -259,8 +271,16 @@ mod tests {
     fn the_macs_zone_is_a_rule() {
         let root = scratch("mac");
         let (rule, warning) = rule_of(&root, Path::new("/etc/localtime")).unwrap();
-        assert!(sumi_tz::Rule::parse(&rule).is_ok(), "{rule}");
-        println!("this machine's /etc/localtime gives {rule} (warning: {warning:?})");
+        assert!(sumi_config::console::timezone(&rule).is_ok(), "{rule}");
+        // A TZif file that is there and has a footer gives no warning (review m5: this used
+        // to pass on the UTC fallback alone).
+        let footer = std::fs::read("/etc/localtime")
+            .ok()
+            .and_then(|b| tzif_footer(&b).map(str::to_string));
+        if let Some(footer) = footer.filter(|f| sumi_tz::Rule::parse(f).is_ok()) {
+            assert_eq!(warning, None, "{footer}");
+            assert_eq!(rule, footer);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

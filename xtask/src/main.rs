@@ -4120,6 +4120,12 @@ const FUDE_KIBI: &[qemu::Step] = &[
 /// - **z6**: `tcc` compiles `tz.c` (`/sys/share/test/tcc/tz.c`), whose `localtime` through musl
 ///   prints `HH ZONE`: the hour is `date`'s (before or after) and the zone is the name `date`
 ///   prints for that moment, so the tool and the C library agree on summer time.
+/// - **z7** (phase 7.6 Task 3 fix round 1, review I1, ruling 76-T3-dst): under
+///   `TZ=CET-1CEST`, a summer name with no change rules, `./tz N` and `date -d @N` at a winter
+///   (1 Dec 2026) and a summer (1 Aug 2026) instant print the same hour and zone, and the
+///   C program's are the hand-computed `13 CET` and `14 CEST`. It needs musl's patch
+///   (`third_party/musl/SUMI.md`, change 9): without it musl is on summer time all year but
+///   one hour (z7: `14 CEST` in December).
 ///
 /// Each step was seen failing with its fix taken out: `logind` setting no `TZ` (z6: `16 UTC`),
 /// `date` always UTC (z1), `date -u` local (z2), the tools ignoring `TZ` (z3), `ls -l` in UTC
@@ -4172,6 +4178,30 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "z6c.out: 1",
+    },
+    // A summer name with no change rules: POSIX's default, in the C library and the tool.
+    qemu::Step::Type(
+        "TZ=CET-1CEST ./tz 1796126400 > z7w.out; TZ=CET-1CEST ./tz 1785585600 > z7s.out\n",
+    ),
+    // (`checker` logs the files in name order: `z7s` before `z7w`.)
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7s.out: 14 CEST",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7w.out: 13 CET",
+    },
+    qemu::Step::Type(
+        "for w in 1796126400 1785585600; do h=$(TZ=CET-1CEST date -d @$w | cut -d' ' -f5 | cut -d: -f1); z=$(TZ=CET-1CEST date -d @$w | cut -d' ' -f6); echo $h $z; done > z7d.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7d.out: 13 CET",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "z7d.out: 14 CEST",
     },
 ];
 
@@ -8081,7 +8111,7 @@ mod tests {
     /// Phase 7.6 Task 3: `fude-tools` is the last fude boot ([`FUDE_TOOLS`]); its first typed
     /// line is `cd /tmp` (pre-flight A19: `shelltest` starts in a home `checker` cannot read),
     /// every `.out` file it writes is a relative one that then lands in `/tmp`, and each of
-    /// its six steps (z1 to z6) has the line it waits for.
+    /// its steps (z1 to z7) has the line it waits for.
     #[test]
     fn fude_tools_is_a_fude_boot() {
         let (name, lines) = FUDE_BOOTS[11];
@@ -8106,6 +8136,11 @@ mod tests {
             "z4c.out: 1",
             "z5c.out: 1",
             "z6c.out: 1",
+            // z7: the summer-name-only rule, in the C library and in `date -d`.
+            "z7w.out: 13 CET",
+            "z7s.out: 14 CEST",
+            "z7d.out: 13 CET",
+            "z7d.out: 14 CEST",
         ] {
             assert!(
                 FUDE_TOOLS.iter().any(|s| matches!(

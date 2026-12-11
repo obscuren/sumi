@@ -252,6 +252,14 @@ static void do_tzset()
 		dst_off = __timezone;
 	}
 
+	/* Sumi (SUMI.md, change 9): a summer name with no ",start,end" gets
+	 * POSIX's default, M3.2.0,M11.1.0 (as glibc and tzcode do, and as the
+	 * tools' sumi-tz does). Upstream leaves both rules zero, which makes
+	 * summer time last the whole year but its first hour. */
+	if (dst_name[0] && *s != ',') {
+		r0[0] = 'M', r0[1] = 3, r0[2] = 2, r0[3] = 0, r0[4] = 7200;
+		r1[0] = 'M', r1[1] = 11, r1[2] = 1, r1[3] = 0, r1[4] = 7200;
+	}
 	if (*s == ',') s++, getrule(&s, r0);
 	if (*s == ',') s++, getrule(&s, r1);
 }
