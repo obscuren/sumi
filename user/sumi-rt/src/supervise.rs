@@ -255,9 +255,9 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     let result = (|| {
         let size = file::stat(conn, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
         let quota = quota_create(size.div_ceil(PAGE).max(1)).map_err(kernel("program"))?;
-        file::get_vmo(conn, quota, deadline_after(REQUEST_NS))
-            .map(|(vmo, _)| file::run_copied(vmo))
-            .map_err(protocol("program"))
+        let (vmo, _) =
+            file::get_vmo(conn, quota, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+        file::run_copied(vmo).map_err(kernel("program"))
     })();
     close(&[conn]);
     result

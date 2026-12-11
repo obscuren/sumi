@@ -75,7 +75,10 @@ pub fn headers(elf: &[u8]) -> Result<Elf, String> {
     if phentsize < 56 {
         return Err(format!("has program headers of {phentsize} bytes"));
     }
-    let mut phdrs = Vec::with_capacity(phnum);
+    // No more room than the file could hold headers for: the count is the file's word, and a
+    // short file that claims 65 535 headers must not cost their room (`elfcheck` reads users'
+    // files on Sumi; Task 8's review, m2). `phentsize` is at least 56 here.
+    let mut phdrs = Vec::with_capacity(phnum.min(elf.len() / phentsize));
     for i in 0..phnum {
         // Past the file's end for any offset that would overflow: cut short.
         let at = phoff.saturating_add(i * phentsize).min(usize::MAX - 64);

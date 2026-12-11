@@ -133,6 +133,12 @@ struct Fake {
     chmods: Vec<(String, u16)>,
     /// What [`Os::set_mode`] answers instead of working.
     refuse_set_mode: Option<i32>,
+    /// Files another process removes the moment an exclusive create finds them there (the
+    /// race between `open`'s exclusive create and its second open: Task 6's review, m1).
+    vanish_on_exists: Vec<String>,
+    /// A file that is always there for an exclusive create and never there for any other
+    /// open (another process making and removing it without end).
+    flicker: Option<String>,
 }
 
 impl Fake {
@@ -315,10 +321,21 @@ impl Os for Fake {
         self.open_flags.push(flags);
         let path = &self.key(road, path, "")?;
         let path = path.as_str();
+        if self.flicker.as_deref() == Some(path) {
+            return Err(if flags & EXCLUSIVE != 0 {
+                EEXIST
+            } else {
+                ENOENT
+            });
+        }
         let kind = if self.dirs.iter().any(|d| d == path) {
             kind::DIR
         } else if self.files.contains_key(path) {
             if flags & CREATE != 0 && flags & EXCLUSIVE != 0 {
+                if let Some(at) = self.vanish_on_exists.iter().position(|p| p == path) {
+                    self.vanish_on_exists.remove(at);
+                    self.files.remove(path);
+                }
                 return Err(EEXIST);
             }
             if flags & TRUNCATE != 0 {
@@ -3184,7 +3201,10 @@ fn secure_maps_code_only_from_sys() {
 
     // Through `sys`: the image's own library, mapped to run from the file's own object,
     // as an unmarked process maps the view's (`file_map_reserves_the_span_and_maps_what_exists`).
+    // The copy in `/tmp` has its execute bit, so its server would make a snapshot: what
+    // refuses it below is the marked start's rule, not the bit (Task 6's review, m5).
     let mut p = with_alt(MARKED);
+    p.os_mut().executable.push(COPY.into());
     let fd = open(&mut p, LIBRARY, 0);
     assert_eq!(
         p.os().asks.last(),
@@ -3211,9 +3231,9 @@ fn secure_maps_code_only_from_sys() {
     assert_eq!(pages(&p, a), [Shared, Shared, Shared, Hole, Hole]);
     assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
 
-    // Through the view, three ways to the same bytes: a name bound to the image's files
-    // (its server shares them), a copy in `/tmp`, and `/boot`.
-    for path in [ALT, COPY, "/boot/hello"] {
+    // Through the view, three ways to the same bytes: a copy in `/tmp` (with its bit), a
+    // name bound to the image's files (its server shares them), and `/boot`.
+    for path in [COPY, ALT, "/boot/hello"] {
         let fd = open(&mut p, path, 0);
         assert!(fd >= 0, "{path}");
         assert_eq!(p.os().asks.last().unwrap().0, Road::View, "{path}");
@@ -3383,10 +3403,11 @@ fn open_existing_leaves_the_mode() {
     let mut p = posix();
     let flags = p.os().open_flags.len();
     assert!(open_mode(&mut p, COPY, O_WRONLY | O_CREAT, 0o777) >= 0);
-    // The exclusive create found it; then the open as before.
+    // The exclusive create found it; then the open as before, but without `CREATE`: a file
+    // removed in between is not made anew with the server's mode (Task 6's review, m1).
     assert_eq!(
         p.os().open_flags[flags..],
-        [WRITE | CREATE | EXCLUSIVE, WRITE | CREATE]
+        [WRITE | CREATE | EXCLUSIVE, WRITE]
     );
     assert_eq!(p.os().files[COPY], library());
     assert_eq!(
@@ -3398,6 +3419,43 @@ fn open_existing_leaves_the_mode() {
     assert!(open_mode(&mut p, COPY, O_RDWR, 0o777) >= 0);
     assert_eq!(p.os().open_flags[flags..], [WRITE]);
     assert!(p.os().chmods.is_empty());
+}
+
+/// Task 6's review, m1: a file that is there when the exclusive create looks and gone when
+/// `open` opens it (another process removed it in between) is not made anew by that second
+/// open, which carries no `CREATE` and finds nothing: the exclusive create is tried again and
+/// the file it makes gets the mode asked for less the `umask`, never the server's `0644`. The
+/// tries are bounded: a file that keeps coming and going ends the open with `ENOENT`.
+#[test]
+fn open_retries_a_create_raced_by_a_remove() {
+    use sumi_proto::dir::{CREATE, EXCLUSIVE, WRITE};
+    let mut p = posix();
+    let path = "/tmp/raced";
+    p.os_mut().files.insert(path.into(), b"old".to_vec());
+    p.os_mut().vanish_on_exists.push(path.into());
+    let flags = p.os().open_flags.len();
+    assert!(open_mode(&mut p, path, O_WRONLY | O_CREAT, 0o600) >= 0);
+    assert_eq!(
+        p.os().open_flags[flags..],
+        [
+            WRITE | CREATE | EXCLUSIVE,
+            WRITE,
+            WRITE | CREATE | EXCLUSIVE
+        ]
+    );
+    assert_eq!(p.os().chmods, [(path.to_string(), 0o600)]);
+    assert_eq!(p.os().files[path], b"");
+    // There at every exclusive create and gone at every second open: given up after a few
+    // tries, nothing made.
+    p.os_mut().flicker = Some(path.into());
+    let flags = p.os().open_flags.len();
+    assert_eq!(
+        open_mode(&mut p, path, O_WRONLY | O_CREAT, 0o600),
+        err(ENOENT)
+    );
+    let tries = p.os().open_flags.len() - flags;
+    assert!((2..=8).contains(&tries), "{tries} opens");
+    assert_eq!(p.os().chmods.len(), 1);
 }
 
 /// `chmod(path, mode)` is the server's `SetMode` on the directory that holds the path, with

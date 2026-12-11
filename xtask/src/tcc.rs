@@ -61,6 +61,14 @@ pub const LIBTCC1: [&str; 8] = [
 const LIBTCC1_FLAGS: [&str; 2] = ["-fPIC", "-Wa,--noexecstack"];
 /// The names `target/tcc/tcc` must not import: what `-run` needs (patch 1).
 pub const NOT_IMPORTED: [&str; 4] = ["dlopen", "dlsym", "mprotect", "sigaction"];
+/// Names `target/tcc/tcc` surely imports from `libc.so` (it opens its sources and grows its
+/// buffers): a listing that lacks them was not read, and would pass for nothing (Task 9's
+/// review, m5).
+pub const SURELY_IMPORTED: [&str; 2] = ["open", "realloc"];
+/// What `env.c` reads from `libc.so`: each must be bound through the GOT
+/// (`R_X86_64_GLOB_DAT`), the evidence that `tcc_program_has_no_copy_relocation` read the
+/// tables it found no copy in (Task 9's review, m5).
+const ENV_READS: [&str; 2] = ["environ", "stdout"];
 /// What TCC says of `-run` when it is not built in: the text the fude-tcc boot looks for.
 pub const RUN_REFUSED: &str = "-run is not available in a cross compiler";
 /// The checks [`check`] makes, by name; each is named in its own error (invariant T8).
@@ -178,31 +186,28 @@ pub fn host(built: &Built) -> Command {
     cmd
 }
 
+/// The names Sumi's static start file keeps besides `_start` ([`static_start_command`]'s
+/// `-u`): musl's system-call hook, which `libc.a` calls, and `<sumi/interrupt.h>`'s
+/// function, which a static C program may call as a dynamic one does (Task 11's review, m1:
+/// `--gc-sections` dropped it, and such a program did not link).
+pub const STATIC_START_KEEPS: [&str; 2] = ["__sumi_syscall", "sumi_interrupt_fd"];
+
 /// The relocatable link (`rust-lld -flavor gnu -r`) of `sumi-posix`'s static library `lib`
 /// into Sumi's static start file `out`, with the script `script` ([`STATIC_START_SCRIPT`]):
-/// only what `_start` and musl's system-call hook (`__sumi_syscall`, which `libc.a` calls)
-/// reach (`--gc-sections` from those two), with the sections merged by name, no debug
-/// information and no local symbols but the section symbols the relocations use
-/// (`--discard-all` keeps those).
+/// only what `_start` and [`STATIC_START_KEEPS`] reach (`--gc-sections` from those), with
+/// the sections merged by name, no debug information and no local symbols but the section
+/// symbols the relocations use (`--discard-all` keeps those).
 pub fn static_start_command(rust_lld: &Path, script: &Path, lib: &Path, out: &Path) -> Command {
     let mut cmd = Command::new(rust_lld);
-    cmd.args([
-        "-flavor",
-        "gnu",
-        "-r",
-        "--gc-sections",
-        "-e",
-        "_start",
-        "-u",
-        "__sumi_syscall",
-        "--strip-debug",
-        "--discard-all",
-        "-T",
-    ])
-    .arg(script)
-    .arg("-o")
-    .arg(out)
-    .arg(lib);
+    cmd.args(["-flavor", "gnu", "-r", "--gc-sections", "-e", "_start"]);
+    for name in STATIC_START_KEEPS {
+        cmd.args(["-u", name]);
+    }
+    cmd.args(["--strip-debug", "--discard-all", "-T"])
+        .arg(script)
+        .arg("-o")
+        .arg(out)
+        .arg(lib);
     cmd
 }
 
@@ -308,7 +313,8 @@ fn elf_sections(elf: &[u8]) -> Result<Vec<Section>, String> {
 }
 
 /// Checks that `elf` is a start file as [`static_start`] must make it: a relocatable object
-/// (`ET_REL`) that defines `_start` (a global symbol in a section), with one `.text` and no
+/// (`ET_REL`) that defines `_start` and `sumi_interrupt_fd` (global symbols in a section:
+/// [`STATIC_START_KEEPS`]), with one `.text` and no
 /// `.text.<name>` section (the sections are merged: [`STATIC_START_SCRIPT`]), and no debug
 /// section (`.debug_*`); the error says what is wrong.
 pub fn static_start_shape(elf: &[u8]) -> Result<(), String> {
@@ -331,36 +337,42 @@ pub fn static_start_shape(elf: &[u8]) -> Result<(), String> {
         return Err(format!("has the debug section {}", s.0));
     }
     let short = || "has a symbol table cut short".to_string();
-    let defines_start = sections.iter().filter(|s| s.1 == SHT_SYMTAB).try_fold(
-        false,
-        |found, &(_, _, link, offset, size)| {
-            let (_, _, _, str_at, str_len) = sections.get(link as usize).ok_or_else(short)?;
-            let strings = elf
-                .get(*str_at..)
-                .and_then(|rest| rest.get(..*str_len))
-                .ok_or_else(short)?;
-            let table = elf
-                .get(offset..)
-                .and_then(|rest| rest.get(..size))
-                .ok_or_else(short)?;
-            Ok::<_, String>(
-                found
-                    || table.as_chunks::<24>().0.iter().any(|sym| {
-                        let name = u32::from_le_bytes(sym[0..4].try_into().expect("4 bytes"));
-                        let global = sym[4] >> 4 == 1;
-                        let shndx = u16::from_le_bytes(sym[6..8].try_into().expect("2 bytes"));
-                        global
-                            && shndx != 0
-                            && strings
-                                .get(name as usize..)
-                                .and_then(|rest| rest.split(|&b| b == 0).next())
-                                == Some(b"_start")
-                    }),
-            )
-        },
-    )?;
-    if !defines_start {
-        return Err("does not define _start".into());
+    // Whether the object defines the global `wanted`.
+    let defines = |wanted: &str| {
+        sections.iter().filter(|s| s.1 == SHT_SYMTAB).try_fold(
+            false,
+            |found, &(_, _, link, offset, size)| {
+                let (_, _, _, str_at, str_len) = sections.get(link as usize).ok_or_else(short)?;
+                let strings = elf
+                    .get(*str_at..)
+                    .and_then(|rest| rest.get(..*str_len))
+                    .ok_or_else(short)?;
+                let table = elf
+                    .get(offset..)
+                    .and_then(|rest| rest.get(..size))
+                    .ok_or_else(short)?;
+                Ok::<_, String>(
+                    found
+                        || table.as_chunks::<24>().0.iter().any(|sym| {
+                            let name = u32::from_le_bytes(sym[0..4].try_into().expect("4 bytes"));
+                            let global = sym[4] >> 4 == 1;
+                            let shndx = u16::from_le_bytes(sym[6..8].try_into().expect("2 bytes"));
+                            global
+                                && shndx != 0
+                                && strings
+                                    .get(name as usize..)
+                                    .and_then(|rest| rest.split(|&b| b == 0).next())
+                                    == Some(wanted.as_bytes())
+                        }),
+                )
+            },
+        )
+    };
+    // `_start`, and the one name a C program calls that nothing in the start file itself does.
+    for wanted in ["_start", "sumi_interrupt_fd"] {
+        if !defines(wanted)? {
+            return Err(format!("does not define {wanted}"));
+        }
     }
     Ok(())
 }
@@ -566,12 +578,55 @@ pub fn imports_for_run(undefined: &[String]) -> Option<&'static str> {
         .find(|name| undefined.iter().any(|u| u == name))
 }
 
+/// What `tcc_imports_nothing_for_run` says of `undefined`, the names TCC's file imports: an
+/// error if one of [`SURELY_IMPORTED`] is missing (nothing was listed) or one of
+/// [`NOT_IMPORTED`] is there.
+pub fn run_imports_verdict(undefined: &[String]) -> Result<(), String> {
+    if let Some(name) = SURELY_IMPORTED
+        .into_iter()
+        .find(|name| !undefined.iter().any(|u| u == name))
+    {
+        return Err(format!(
+            "imports no {name}: its imports were not listed, nothing was checked"
+        ));
+    }
+    match imports_for_run(undefined) {
+        None => Ok(()),
+        Some(name) => Err(format!(
+            "imports {name}: TCC is built with -run (TCC_IS_NATIVE)"
+        )),
+    }
+}
+
+/// What `tcc_program_has_no_copy_relocation` says of `env.c`'s symbolic relocations
+/// (`symbolic`, [`crate::pie::DynamicTable`]): an error for a copy relocation, or if one of
+/// [`ENV_READS`] is not bound by an `R_X86_64_GLOB_DAT` (the tables were not read, or the
+/// name is reached some other way).
+pub fn copy_relocation_verdict(symbolic: &[(u32, String)]) -> Result<(), String> {
+    if let Some((_, name)) = symbolic.iter().find(|(kind, _)| *kind == R_COPY) {
+        return Err(format!(
+            "has a copy relocation (R_X86_64_COPY) against {name}"
+        ));
+    }
+    for read in ENV_READS {
+        if !symbolic
+            .iter()
+            .any(|(kind, name)| *kind == R_GLOB_DAT && name == read)
+        {
+            return Err(format!(
+                "binds {read} by no R_X86_64_GLOB_DAT: its relocations were not read as expected"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Checks what [`build`] made ([`CHECKS`], every one, in order); a summary if all hold, else
 /// every failure, one line each, by the check's name:
 ///
 /// - `tcc_imports_nothing_for_run`: `target/tcc/tcc` imports none of [`NOT_IMPORTED`] (patch
 ///   1, on the build that runs on Sumi; the Mac build is never native, so its refusal of `-run`
-///   shows nothing of it);
+///   shows nothing of it), and does import [`SURELY_IMPORTED`] ([`run_imports_verdict`]);
 /// - `tcc_program_is_dynamic`: `hello.c`, linked by the Mac's build, passes
 ///   [`crate::pie::check_layout_dynamic`] (patches 2 and 3), and so does `relro.c`, whose
 ///   constant table of a function pointer needs a relocation; neither has a relocation in a
@@ -582,12 +637,14 @@ pub fn imports_for_run(undefined: &[String]) -> Option<&'static str> {
 ///   `-Wa,--noexecstack`), so with them TCC writes `PT_GNU_STACK` unpatched; without any
 ///   input that has the note only patch 3 writes it; neither has `DT_TEXTREL`;
 /// - `tcc_program_has_no_copy_relocation`: `env.c`, which reads `environ` and `stdout` of
-///   `libc.so`, is `ET_DYN` and its dynamic table holds no `R_X86_64_COPY` (ruling 78-D12);
+///   `libc.so`, is `ET_DYN` and its dynamic table holds no `R_X86_64_COPY` (ruling 78-D12)
+///   and binds both names by `R_X86_64_GLOB_DAT` ([`copy_relocation_verdict`]);
 /// - `tcc_compiles_forty_headers`: `forty.c` compiles with `-c` (risk 1);
 /// - `tcc_refuses_run`: the Mac's build with `-run` fails with [`RUN_REFUSED`];
 /// - `tcc_static_is_fixed` (phase 7.8 Task 11, patches 4 to 6): `hello.c` linked `-static`
 ///   is `ET_EXEC` and passes [`crate::pie::check_layout_fixed`] (which also refuses an
-///   interpreter), and, linked with `-g` too (TCC writes a symbol table only then),
+///   interpreter), so does a program that calls `sumi_interrupt_fd` (it links: the start
+///   file keeps the function, [`STATIC_START_KEEPS`]), and, linked with `-g` too (TCC writes a symbol table only then),
 ///   `__ehdr_start` is an absolute symbol at the first `PT_LOAD`'s address and there is no
 ///   PLT slot (nothing is bound at run time);
 /// - `tcc_static_start_defines_no_library_name`: [`STATIC_START`] defines no global name
@@ -634,13 +691,7 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     let checks: [&dyn Fn() -> Result<(), String>; 11] = [
         &|| {
             let undefined = undefined_names(&tools.nm, &built.tcc)?;
-            match imports_for_run(&undefined) {
-                None => Ok(()),
-                Some(name) => Err(format!(
-                    "{} imports {name}: TCC is built with -run (TCC_IS_NATIVE)",
-                    built.tcc.display()
-                )),
-            }
+            run_imports_verdict(&undefined).map_err(|e| format!("{} {e}", built.tcc.display()))
         },
         &|| {
             let hello = tcc(&[], "hello.c", "hello")?;
@@ -674,12 +725,7 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
                 ));
             }
             let table = crate::pie::dynamic_table(&env).map_err(|e| format!("env.c {e}"))?;
-            match table.symbolic.iter().find(|(kind, _)| *kind == R_COPY) {
-                None => Ok(()),
-                Some((_, name)) => Err(format!(
-                    "env.c has a copy relocation (R_X86_64_COPY) against {name}"
-                )),
-            }
+            copy_relocation_verdict(&table.symbolic).map_err(|e| format!("env.c {e}"))
         },
         &|| tcc(&["-c"], "forty.c", "forty.o").map(|_| ()),
         &|| {
@@ -709,6 +755,16 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
                 ));
             }
             fixed(&hello, "hello.c -static")?;
+            // `<sumi/interrupt.h>`'s function links into a static program too (Task 11's
+            // review, m1: the start file keeps it).
+            let int = scratch.join("int.c");
+            fs::write(
+                &int,
+                "#include <sumi/interrupt.h>\nint main(void) { return sumi_interrupt_fd() < 0; }\n",
+            )
+            .map_err(|e| format!("{}: {e}", int.display()))?;
+            let ints = tcc_with(&["-static"], &int, &[], "ints")?;
+            fixed(&ints, "a program calling sumi_interrupt_fd, -static")?;
             // TCC writes a symbol table only with `-g`; the layout is the same.
             let with_symbols = tcc(&["-static", "-g"], "hello.c", "hsg")?;
             let first = sumi_elf::layout::headers(&with_symbols)
@@ -876,6 +932,8 @@ fn relro_run_in_writable_segment(elf: &[u8]) -> Result<(), String> {
 
 /// `R_X86_64_COPY`.
 const R_COPY: u32 = 5;
+/// `R_X86_64_GLOB_DAT`.
+const R_GLOB_DAT: u32 = 6;
 
 /// An error if the dynamic file `elf` (`what`) has a relocation in a read-only segment
 /// (`DT_TEXTREL`, or `DF_TEXTREL` in `DT_FLAGS`): its loader would have to write code or
@@ -1216,7 +1274,11 @@ mod tests {
     /// Phase 7.8 Task 11: Sumi's static start file is one object, its sections merged.
     #[test]
     fn static_start_is_one_object() {
-        let start = [("_start", true, true), ("__sumi_syscall", true, true)];
+        let start = [
+            ("_start", true, true),
+            ("__sumi_syscall", true, true),
+            ("sumi_interrupt_fd", true, true),
+        ];
         let good = [".text", ".rodata", ".data.rel.ro", ".data", ".bss"];
         assert_eq!(static_start_shape(&object(ET_REL, &good, &start)), Ok(()));
         // A section of one function left unmerged.
@@ -1232,13 +1294,20 @@ mod tests {
         assert_eq!(e, "has the debug section .debug_info");
         // No `_start`: missing, only referred to, or local.
         for symbols in [
-            &[("__sumi_syscall", true, true)][..],
-            &[("_start", true, false)],
-            &[("_start", false, true)],
+            &[
+                ("__sumi_syscall", true, true),
+                ("sumi_interrupt_fd", true, true),
+            ][..],
+            &[("_start", true, false), ("sumi_interrupt_fd", true, true)],
+            &[("_start", false, true), ("sumi_interrupt_fd", true, true)],
         ] {
             let e = static_start_shape(&object(ET_REL, &good, symbols)).unwrap_err();
             assert_eq!(e, "does not define _start", "{symbols:?}");
         }
+        // Task 11's review, m1: `<sumi/interrupt.h>`'s one function is kept for a static
+        // program to call, as a dynamic one can.
+        let e = static_start_shape(&object(ET_REL, &good, &start[..2])).unwrap_err();
+        assert_eq!(e, "does not define sumi_interrupt_fd");
         // Not a relocatable object.
         let e = static_start_shape(&object(3, &good, &start)).unwrap_err();
         assert_eq!(e, "is not a relocatable object (ET_REL)");
@@ -1272,6 +1341,8 @@ mod tests {
                 "_start",
                 "-u",
                 "__sumi_syscall",
+                "-u",
+                "sumi_interrupt_fd",
                 "--strip-debug",
                 "--discard-all",
                 "-T",
@@ -1363,5 +1434,37 @@ mod tests {
             Some("mprotect")
         );
         assert_eq!(imports_for_run(&names(&["dlopen"])), Some("dlopen"));
+        // Task 9's review, m5: a listing with nothing to look at is no pass.
+        let usual = names(&["open", "printf", "realloc"]);
+        assert_eq!(run_imports_verdict(&usual), Ok(()));
+        let e = run_imports_verdict(&[]).unwrap_err();
+        assert!(e.starts_with("imports no open:"), "{e}");
+        let e = run_imports_verdict(&names(&["open", "printf"])).unwrap_err();
+        assert!(e.starts_with("imports no realloc:"), "{e}");
+        let e = run_imports_verdict(&names(&["open", "realloc", "dlsym"])).unwrap_err();
+        assert_eq!(e, "imports dlsym: TCC is built with -run (TCC_IS_NATIVE)");
+    }
+
+    /// Task 9's review, m5: `tcc_program_has_no_copy_relocation` passes only a table that
+    /// shows what `env.c` reads from `libc.so`, bound through the GOT, and no copy.
+    #[test]
+    fn copy_relocations_are_found() {
+        let table = |v: &[(u32, &str)]| {
+            v.iter()
+                .map(|&(k, n)| (k, n.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let good = table(&[(6, "environ"), (6, "stdout"), (7, "fprintf")]);
+        assert_eq!(copy_relocation_verdict(&good), Ok(()));
+        let e = copy_relocation_verdict(&table(&[(5, "environ"), (6, "stdout")])).unwrap_err();
+        assert_eq!(e, "has a copy relocation (R_X86_64_COPY) against environ");
+        // Nothing read, or a name reached another way: no evidence, no pass.
+        let e = copy_relocation_verdict(&[]).unwrap_err();
+        assert!(
+            e.starts_with("binds environ by no R_X86_64_GLOB_DAT"),
+            "{e}"
+        );
+        let e = copy_relocation_verdict(&table(&[(6, "environ"), (1, "stdout")])).unwrap_err();
+        assert!(e.starts_with("binds stdout by no R_X86_64_GLOB_DAT"), "{e}");
     }
 }

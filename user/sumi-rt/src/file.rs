@@ -300,15 +300,22 @@ pub const RUN_COPIED_RIGHTS: u32 = VMO_FROZEN_RIGHTS & !rights::MAP;
 
 /// The program copy `vmo` (a `/boot` file from `GetVmo`, or a copy its maker froze) as a
 /// starter hands it to `spawn`: a duplicate with [`RUN_COPIED_RIGHTS`]; `vmo` is closed. A
-/// copy that has not all of them (one never frozen: no `EXECUTE`) comes back as it is, for
-/// `spawn` to refuse and say why in the kernel log.
-pub fn run_copied(vmo: Handle) -> Handle {
+/// copy that has not all of them (`AccessDenied`: one never frozen, no `EXECUTE`) comes back
+/// as it is, for `spawn` to refuse and say why in the kernel log. Any other failure to
+/// narrow it (a full handle table) is that error, `vmo` closed: never the copy with `MAP`,
+/// which `spawn` would share and leave charged to whoever paid for it (as `std`'s
+/// `run_copied`; Task 4's review, m3).
+pub fn run_copied(vmo: Handle) -> Result<Handle, Error> {
     match handle_duplicate(vmo, RUN_COPIED_RIGHTS) {
         Ok(narrowed) => {
             close(&[vmo]);
-            narrowed
+            Ok(narrowed)
         }
-        Err(_) => vmo,
+        Err(Error::AccessDenied) => Ok(vmo),
+        Err(e) => {
+            close(&[vmo]);
+            Err(e)
+        }
     }
 }
 

@@ -373,7 +373,8 @@ fn get_vmo(env: &Env, path: &str, pages: Option<u64>) -> Result<(Handle, u64), S
 /// 7.8 Task 4) without `MAP` (`file::run_copied`), so the loader copies it into the child's
 /// job, as every starter of a `/boot` program hands it over.
 fn program(env: &Env, path: &str) -> Result<(Handle, u64), Status> {
-    get_vmo(env, path, None).map(|(vmo, size)| (file::run_copied(vmo), size))
+    let (vmo, size) = get_vmo(env, path, None)?;
+    Ok((file::run_copied(vmo).map_err(from_error)?, size))
 }
 
 fn boot_listing(env: &Env) -> Result<(), String> {
