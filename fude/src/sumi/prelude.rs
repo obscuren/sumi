@@ -8,7 +8,7 @@
 //! 1. The options that change how text is read (`extglob`, `posix`), so the functions below
 //!    parse as they did.
 //! 2. The working directory (`builtin cd`).
-//! 3. Every variable `declare -p` lists, with its attributes (readonly stays readonly,
+//! 3. Every variable `declare -p` lists whose name is a shell name, with its attributes (readonly stays readonly,
 //!    exported, integer, arrays with their keys, namerefs, case), as `declare -p` writes it
 //!    (an associative array's keys as `$'…'`: brush reads `["]"]` back as another key); one
 //!    declared without a value is unset first, and a variable a new shell sets itself
@@ -21,7 +21,8 @@
 //!    subshell, the list's Fude resets a caught signal (the shell's `EXIT` trap is not run
 //!    again when the list ends).
 //! 6. The functions, as `declare -f` writes them, each one exported again if it was.
-//! 7. The aliases (`alias`), after the functions, so no alias changes a line above.
+//! 7. The aliases (`alias`), after the functions, so no alias changes a line above; each as
+//!    one quoted word, name and value.
 //! 8. Every `set -o` and `shopt` option, on or off, last, so `set -e`, `set -u`, `set -x` or
 //!    `set -n` do not act on the prelude itself; not those only an interactive shell has
 //!    ([`INTERACTIVE_OPTIONS`]).
@@ -35,12 +36,23 @@
 //! `builtin` would). Not carried: the umask (a process's own: on Unix the new process inherits
 //! it, and Sumi has none), the directory stack (`pushd`), `$0`, and the coprocesses.
 //!
+//! **Names are data** (review of Task 5d, I2): brush takes any name from its environment
+//! (`x;cmd`, `$(cmd)`) and its `alias` any alias name, so a variable whose name is not a shell
+//! name is left out (an exported one still reaches the new Fude through the environment), and
+//! an alias is written as one quoted word. Values, keys, positional parameters and the
+//! directory are quoted words (`$'…'` for control characters).
+//!
 //! **What cannot be carried** makes the list run as a task of the shell's own, as before 5d,
-//! with a line saying why ([`Unsupported`]): an open coprocess (its pipes are the shell's), and
-//! a function or a list that brush's parser does not write back as it read it (brush-parser's
-//! `Display` indents a here-document's body and writes its closing word with its quotes, and
-//! puts no space before a compound command's redirections: `fi2>&1`). The check is a round
-//! trip of the text through the parser ([`comes_back`]).
+//! with a line saying why ([`Unsupported`]; a function's line the launcher shows once): an
+//! open coprocess (its pipes are the shell's); a function or a list with a here-document
+//! (brush-parser's `Display` writes its body where the line goes on, and its closing word
+//! with its quotes), or with anything else the parser does not write back as it read it; and a
+//! NUL anywhere in the state (brush reads `$'\0'` back as a string's end, and the units are
+//! split at NULs). The check is a round trip of the text through the parser ([`comes_back`]):
+//! it shows that the text is stable, not that it means what was typed (brush-parser's AST has
+//! no equality outside its tests); the failures known are those that grow the text at each
+//! pass. Brush patch 20 made a compound command's redirections (`{ …; } > log 2>&1`) and
+//! quoted text over several lines come back.
 
 use std::fmt;
 
@@ -134,15 +146,38 @@ const PARSER_OPTIONS: [(ShellOptionKind, &str); 2] = [
 /// Why an `&` list runs inside the shell, as a task without a pid: the end of the line Fude
 /// shows (`fude: the list runs inside this shell: a coprocess is open`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unsupported(pub String);
+pub struct Unsupported {
+    /// Why.
+    pub cause: String,
+    /// The function it is about, if it is about one: the shell shows its line once.
+    pub function: Option<String>,
+}
 
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the list runs inside this shell: {}", self.0)
+        write!(f, "the list runs inside this shell: {}", self.cause)
     }
 }
 
 impl Unsupported {
+    /// For `cause`.
+    #[must_use]
+    pub fn new(cause: impl Into<String>) -> Self {
+        Self {
+            cause: cause.into(),
+            function: None,
+        }
+    }
+
+    /// For the function `name`: `NAME: CAUSE`.
+    #[must_use]
+    pub fn function(name: &str, cause: &str) -> Self {
+        Self {
+            cause: format!("{name}: {cause}"),
+            function: Some(name.to_owned()),
+        }
+    }
+
     /// The line Fude shows, without its newline: `fude: the list runs inside this shell: …`.
     #[must_use]
     pub fn line(&self) -> String {
@@ -189,6 +224,29 @@ fn comes_back<SE: ShellExtensions>(
     write_back(list).is_some_and(|again| again == text)
 }
 
+/// Why brush cannot carry `text` (a function or a list as brush-parser's `Display` wrote it)
+/// as text: a here-document (brush writes its body where the line goes on, and its closing
+/// word with its quotes), or what else its `Display` does not write back.
+fn cause(text: &str) -> &'static str {
+    let here_document = match brush_parser::tokenize_str(text) {
+        Ok(tokens) => tokens.iter().any(|token| {
+            matches!(token, brush_parser::Token::Operator(op, _) if op == "<<" || op == "<<-")
+        }),
+        Err(e) => matches!(
+            e,
+            brush_parser::TokenizerError::UnterminatedHereDocuments(..)
+                | brush_parser::TokenizerError::MissingHereTagForDocumentBody
+                | brush_parser::TokenizerError::MissingHereTag(_)
+                | brush_parser::TokenizerError::MissingHereTagAtEndOfInput
+        ),
+    };
+    if here_document {
+        "a here-document cannot be passed on yet"
+    } else {
+        "brush cannot write it back as shell text"
+    }
+}
+
 /// Whether the `&` list `text` can run in a Fude of its own: brush writes it back as it read it.
 ///
 /// # Errors
@@ -198,23 +256,29 @@ pub fn carries_list<SE: ShellExtensions>(shell: &Shell<SE>, text: &str) -> Resul
     if comes_back(shell, text, |list| Some(list.to_string())) {
         Ok(())
     } else {
-        Err(Unsupported(String::from(
-            "brush cannot write the list as shell text",
-        )))
+        Err(Unsupported::new(cause(text)))
     }
 }
 
-/// A function's text, as `declare -f` writes it, if brush reads it back as the same.
+/// A function's text, as `declare -f` writes it, if brush reads it back as the same; else
+/// why not, for the function `name`.
 fn function_text<SE: ShellExtensions>(
     shell: &Shell<SE>,
+    name: &str,
     definition: &ast::FunctionDefinition,
-) -> Option<String> {
+) -> Result<String, Unsupported> {
     let text = definition.to_string();
-    comes_back(shell, &text, |list| match list.first.seq.as_slice() {
+    if text.contains(UNIT_END) {
+        return Err(Unsupported::function(name, "it holds a NUL"));
+    }
+    if comes_back(shell, &text, |list| match list.first.seq.as_slice() {
         [ast::Command::Function(again)] if list.additional.is_empty() => Some(again.to_string()),
         _ => None,
-    })
-    .then_some(text)
+    }) {
+        Ok(text)
+    } else {
+        Err(Unsupported::function(name, cause(&text)))
+    }
 }
 
 /// The shell's state as shell text (see the module's notes): the units, each ended by
@@ -229,7 +293,7 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
             job.command_line.starts_with("coproc ") && !matches!(job.state, JobState::Done)
         });
     if coprocess_open {
-        return Err(Unsupported(String::from("a coprocess is open")));
+        return Err(Unsupported::new("a coprocess is open"));
     }
     let mut units: Vec<String> = Vec::new();
     let options = shell.options();
@@ -252,13 +316,30 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
         .env()
         .iter_using_policy(EnvironmentLookup::Anywhere)
         .filter(|(name, variable)| {
-            variable.is_enumerable()
+            // A name that is not a shell name is data, never written as code: brush takes any
+            // name from its environment (`x;cmd`, `$(cmd)`), bash none of them. An exported one
+            // still reaches the list's Fude through the environment.
+            brush_core::env::valid_variable_name(name)
+                && variable.is_enumerable()
                 && !OWN_VARIABLES.contains(&name.as_str())
                 && !matches!(variable.value(), ShellValue::Dynamic { .. })
         })
         .collect();
     variables.sort_by(|a, b| a.0.cmp(b.0));
     for (name, variable) in variables {
+        // brush keeps a NUL in a value (`printf -v`), but reads `$'\0'` back as the end of
+        // the string, as bash does.
+        let holds_nul = match variable.value() {
+            ShellValue::String(s) => s.contains(UNIT_END),
+            ShellValue::IndexedArray(values) => values.values().any(|v| v.contains(UNIT_END)),
+            ShellValue::AssociativeArray(pairs) => pairs
+                .iter()
+                .any(|(k, v)| k.contains(UNIT_END) || v.contains(UNIT_END)),
+            _ => false,
+        };
+        if holds_nul {
+            return Err(Unsupported::new(format!("the variable {name} holds a NUL")));
+        }
         let mut flags = variable.attribute_flags(shell);
         if flags.is_empty() {
             flags.push('-');
@@ -280,7 +361,7 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
                 "declare -{flags} {name}={}",
                 value
                     .format(FormatStyle::DeclarePrint, shell)
-                    .map_err(|e| Unsupported(format!("the variable {name}: {e}")))?
+                    .map_err(|e| Unsupported::new(format!("the variable {name}: {e}")))?
             ),
         });
     }
@@ -292,6 +373,13 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
     }
 
     // 4. The positional parameters.
+    if shell
+        .current_shell_args()
+        .iter()
+        .any(|a| a.contains(UNIT_END))
+    {
+        return Err(Unsupported::new("a positional parameter holds a NUL"));
+    }
     let args: Vec<String> = shell
         .current_shell_args()
         .iter()
@@ -320,12 +408,7 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
     let mut functions: Vec<_> = shell.funcs().iter().collect();
     functions.sort_by(|a, b| a.0.cmp(b.0));
     for (name, registration) in functions {
-        let Some(text) = function_text(shell, registration.definition()) else {
-            return Err(Unsupported(format!(
-                "brush cannot write the function {name} as shell text"
-            )));
-        };
-        units.push(text);
+        units.push(function_text(shell, name, registration.definition())?);
         if registration.is_exported() {
             units.push(format!("builtin declare -fx -- {}", quoted(name)));
         }
@@ -335,10 +418,16 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
     let mut aliases: Vec<_> = shell.aliases().iter().collect();
     aliases.sort();
     for (name, value) in aliases {
-        let dashes = if name.starts_with('-') { "-- " } else { "" };
+        if name.contains(UNIT_END) || value.contains(UNIT_END) {
+            return Err(Unsupported::new(format!(
+                "the alias {} holds a NUL",
+                name.replace(UNIT_END, "\\0")
+            )));
+        }
+        // One quoted word, name and value: brush's `alias` takes any name (`a;cmd`, `$(cmd)`).
         units.push(format!(
-            "builtin alias {dashes}{name}={}",
-            escape::single_quote(value)
+            "builtin alias -- {}",
+            quoted(&format!("{name}={value}"))
         ));
     }
 
@@ -358,9 +447,22 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
         }
     }
 
+    joined(&units)
+}
+
+/// `units`, each ended by [`UNIT_END`].
+///
+/// # Errors
+///
+/// [`Unsupported`] if one holds a NUL: it would be cut in two where the units are split, and
+/// what follows the NUL run as a unit of its own.
+fn joined(units: &[String]) -> Result<String, Unsupported> {
     let mut text = String::new();
     for unit in units {
-        text.push_str(&unit);
+        if unit.contains(UNIT_END) {
+            return Err(Unsupported::new("the shell's state holds a NUL"));
+        }
+        text.push_str(unit);
         text.push(UNIT_END);
     }
     Ok(text)
@@ -377,8 +479,11 @@ fn option_line(kind: ShellOptionKind, name: &str, on: bool) -> String {
 /// Fude's `profile`s and `always` rules as units, which Fude's launcher
 /// ([`crate::launcher::FudeLauncher`]) puts before a prelude: they run before any function or
 /// alias of the shell's is defined, and before its options are set.
-#[must_use]
-pub fn policy_text(policy: &crate::narrow::Policy) -> String {
+///
+/// # Errors
+///
+/// [`Unsupported`] if a word holds a NUL.
+pub fn policy_text(policy: &crate::narrow::Policy) -> Result<String, Unsupported> {
     let words = |items: &[String]| {
         items
             .iter()
@@ -386,24 +491,22 @@ pub fn policy_text(policy: &crate::narrow::Policy) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let mut text = String::new();
+    let mut units = Vec::new();
     for (name, items) in policy.profiles() {
-        text.push_str(&format!(
+        units.push(format!(
             "builtin profile {} = {}",
             crate::narrow::quote(name),
             words(items)
         ));
-        text.push(UNIT_END);
     }
     for rule in policy.rules() {
-        text.push_str(&format!(
+        units.push(format!(
             "builtin always {} = {}",
             words(&rule.commands),
             words(&rule.items)
         ));
-        text.push(UNIT_END);
     }
-    text
+    joined(&units)
 }
 
 /// What the launcher of a shell gives brush for an `&` list (`list_prelude`): the prelude, or

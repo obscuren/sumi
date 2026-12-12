@@ -292,6 +292,10 @@ async fn run_sumi(
     if let Some(pid) = shell_pid {
         brush_core::sys::process::set_shell_pid(pid);
     }
+    // Its descriptors from 3 up, before anything runs (review of Task 5d, I1).
+    for (fd, file) in fude::sumi::given_fds() {
+        shell.open_files_mut().set_fd(fd, file);
+    }
 
     if let Some(status) = run_given(&mut shell, command).await? {
         return Ok(status);

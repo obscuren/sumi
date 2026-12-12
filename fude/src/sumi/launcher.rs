@@ -597,6 +597,9 @@ pub(crate) struct Inner<S: Spawner> {
     /// Itself, for the hook, which brush holds as an `Arc<dyn JobControl>` of it and which
     /// starts an `&` list's Fude as the launcher does ([`Launcher::launch_list`]).
     pub(crate) this: std::sync::Weak<Inner<S>>,
+    /// The functions whose line (why an `&` list stays in the shell) was shown: once each
+    /// (review of Task 5d, I3; ruling 76-T5d-fb).
+    pub(crate) functions_said: Mutex<BTreeSet<String>>,
 }
 
 /// Fude's Sumi launcher (see the module docs). Clones share their state.
@@ -883,6 +886,7 @@ impl<S: Spawner> Launcher<S> {
                 own,
                 terminal,
                 take_refused_said: AtomicBool::new(false),
+                functions_said: Mutex::new(BTreeSet::new()),
                 state: Mutex::new(State {
                     run: None,
                     front: own,
@@ -1072,6 +1076,10 @@ impl<S: Spawner> Launcher<S> {
                 pumps.push((Arc::clone(&pump.shared), input));
                 Fd::Stream(end)
             }
+            // A stream the shell was started with (review of Task 5d, I1).
+            Some(OpenFile::Stream(ref stream)) if let Some(given) = given::<S>(&**stream) => {
+                Fd::Stream(given.0.duplicate()?)
+            }
             Some(_) => Fd::Null,
         })
     }
@@ -1127,6 +1135,10 @@ impl<S: Spawner> Launcher<S> {
                 }
                 pumps.push((Arc::clone(&pump.shared), input));
                 Fd::Stream(end)
+            }
+            // A stream the shell was started with (review of Task 5d, I1).
+            OpenFile::Stream(ref stream) if let Some(given) = given::<S>(&**stream) => {
+                Fd::Stream(given.0.duplicate()?)
             }
             // A stream of no kind it knows, or one brush adds later.
             _ => return Ok(None),
@@ -1184,8 +1196,25 @@ impl<S: Spawner> Launcher<S> {
     ///
     /// # Errors
     ///
-    /// When its stream, its thread or the launch fails.
+    /// When its stream, its thread or the launch fails: the error is the line brush shows
+    /// before it runs the list in the shell, as before 5d (`fude: the list runs inside this
+    /// shell: its Fude did not start: …`).
     pub fn launch_list(
+        &self,
+        list: &str,
+        prelude: &str,
+        request: LaunchRequest,
+    ) -> io::Result<ChildProcess> {
+        self.start_list(list, prelude, request).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("fude: the list runs inside this shell: its Fude did not start: {e}"),
+            )
+        })
+    }
+
+    /// [`Self::launch_list`]'s work.
+    fn start_list(
         &self,
         list: &str,
         prelude: &str,
@@ -1508,7 +1537,23 @@ impl<S: Spawner + Default> ProcessLauncher for Launcher<S> {
         shell: &brush_core::Shell<impl brush_core::ShellExtensions>,
         list: &str,
     ) -> Option<Result<String, String>> {
-        Some(super::prelude::for_list(shell, list).map_err(|e| e.line()))
+        Some(super::prelude::for_list(shell, list).map_err(|e| {
+            // A function's line once: it would come again at every `&` (brush shows none for
+            // an empty one).
+            match &e.function {
+                Some(name)
+                    if !self
+                        .inner
+                        .functions_said
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(name.clone()) =>
+                {
+                    String::new()
+                }
+                _ => e.line(),
+            }
+        }))
     }
 }
 
@@ -1582,6 +1627,73 @@ fn drain<E: StreamEnd>(pump: &PumpShared<E>) {
     let mut buf = vec![0u8; PUMP_CHUNK];
     if let Err(e) = copy_ready(pump, &mut buf) {
         eprintln!("fude: writing a file: {e}");
+    }
+}
+
+/// `stream` as a [`Given`] of the launcher's streams, if it is one.
+fn given<S: Spawner>(stream: &dyn brush_core::openfiles::Stream) -> Option<&Given<S::Stream>> {
+    stream.as_any()?.downcast_ref::<Given<S::Stream>>()
+}
+
+/// A stream end the process was started with as a descriptor from 3 up (`fd:N`), as an open
+/// file of the shell's (review of Task 5d, I1; ruling 76-T5d-fds): its builtins read and write
+/// it (`echo >&3`, `read -u 3`), and a program it starts is given it again (a duplicate), as
+/// a pipe end is. Clones share the end.
+pub struct Given<T: StreamEnd>(Arc<T>);
+
+impl<T: StreamEnd> Given<T> {
+    /// `end` as an open file.
+    #[must_use]
+    pub fn open_file(end: T) -> OpenFile {
+        OpenFile::Stream(Box::new(Self(Arc::new(end))))
+    }
+}
+
+impl<T: StreamEnd> Clone for Given<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: StreamEnd> io::Read for Given<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.try_read(buf)? {
+                Some(n) => return Ok(n),
+                None => self.0.wait_readable()?,
+            }
+        }
+    }
+}
+
+impl<T: StreamEnd> io::Write for Given<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<T: StreamEnd> brush_core::openfiles::Stream for Given<T> {
+    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
+        Box::new(self.clone())
+    }
+
+    #[cfg(unix)]
+    fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, brush_core::Error> {
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
+    }
+
+    #[cfg(unix)]
+    fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, brush_core::Error> {
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 

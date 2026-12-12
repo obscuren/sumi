@@ -334,9 +334,10 @@ impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
         list: &str,
     ) -> Option<Result<String, String>> {
         let prelude = self.inner.list_prelude(shell, list)?;
-        Some(prelude.map(|prelude| {
-            let policy = crate::sumi::prelude::policy_text(&narrow::lock(&self.policy));
-            policy + &prelude
+        Some(prelude.and_then(|prelude| {
+            let policy = crate::sumi::prelude::policy_text(&narrow::lock(&self.policy))
+                .map_err(|e| e.line())?;
+            Ok(policy + &prelude)
         }))
     }
 

@@ -1,7 +1,8 @@
 //! The prelude of an `&` list's Fude (phase 7.6 Task 5d, spec §5.5.3, §11 risk 1): the
 //! shell's state written as shell text, applied to a fresh shell, gives the same state, as
 //! brush's own builtins show it (`declare -p`, `declare -f`, `alias -p`, `set +o`,
-//! `shopt -p`, `trap -p`, `pwd`, `umask`, `"$@"`). The states are those of brush's `declare`
+//! `shopt -p`, `trap -p`, `pwd`, `"$@"`; not `umask`, the process's own, which reading
+//! changes for a moment under the other tests). The states are those of brush's `declare`
 //! fixtures (`brush-shell/tests/cases/compat/builtins/declare.yaml`: "Display vars with
 //! interesting chars", "… adjacent single quotes", "… interesting chars 2", "Declare integer",
 //! "Declare readonly variable", "Declare array", "Declare associative array", "Uppercase
@@ -9,11 +10,11 @@
 //! nameref attribute", "Displaying functions", "Displaying a function with case patterns",
 //! "declare -fx exports a function"), and what else a list may use: aliases, options,
 //! positional parameters, ignored signals, the working directory (a caught signal is reset,
-//! as in bash's subshell). What brush cannot write back as text
-//! (a function with a here-document or with a redirected compound command: the fixtures
-//! "Displaying a function whose compound commands have redirections" and "… with a quoted
-//! here-document delimiter", known failures of brush's) and an open coprocess make the list a
-//! task, with a line.
+//! as in bash's subshell); values that look like code, names that are not shell names, and
+//! quoted text over several lines and redirected compound commands in functions (brush patch
+//! 20; the fixture "Displaying a function whose compound commands have redirections"). What
+//! brush cannot write back as text (a here-document: the fixture "… with a quoted
+//! here-document delimiter"), a NUL and an open coprocess make the list a task, with a line.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::missing_panics_doc)]
 
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use brush_core::extensions::{DefaultErrorFormatter, DefaultProcessLauncher, ShellExtensionsImpl};
 use brush_core::openfiles::{OpenFile, OpenFiles};
-use fude::sumi::prelude::{self, Unsupported};
+use fude::sumi::prelude;
 use fude::{ShellOptions, build_shell};
 
 type Host = ShellExtensionsImpl<DefaultErrorFormatter, DefaultProcessLauncher>;
@@ -76,7 +77,7 @@ async fn state(shell: &mut Shell, dir: &std::path::Path, name: &str) -> String {
         shell,
         &format!(
             "{{ builtin declare -p; builtin declare -f; builtin alias -p; builtin set +o; \
-             builtin shopt -p; builtin trap -p; builtin pwd; builtin umask; \
+             builtin shopt -p; builtin trap -p; builtin pwd; \
              builtin printf '<%s>' \"$@\"; builtin echo; }} > '{}' 2>&1",
             out.display()
         ),
@@ -177,6 +178,22 @@ fn setups(dir: &str) -> Vec<(&'static str, String)> {
             String::from(r#"alias ll='ls -l' q="echo 'hi'" multi=$'echo a\necho b'"#),
         ),
         (
+            "values that look like code (review of Task 5d, Minor 1 and I2)",
+            String::from(
+                r#"d='$HOME'; b='`id`'; c='$(echo x)'; dollar='$'; nlv=$'x\n$(y)\n`z`'; ff=$'\xff'; hv=('$(a)' '`b`' '$'); declare -A hm; hm[k]='`v`'; hm[j]='$(v)'; alias v='echo $(x) `y` $z' w=$'a\n$(b)'"#,
+            ),
+        ),
+        (
+            "functions with quoted text over lines and redirected compound commands \
+             (review of Task 5d, I3)",
+            String::from(
+                "u() {\n  echo \"usage: u\n    -a  all\n\" 'x\n  y'\n}; \
+                 r() { { :; } > /dev/null 2>&1; while false; do :; done 2>/dev/null; \
+                 if true; then :; fi 2>&1; }; \
+                 s() { case x in x) echo \"a\n  b\";; esac; } 3>&2",
+            ),
+        ),
+        (
             "set -o and shopt options",
             String::from(
                 "set -o errexit -o nounset -o noglob -o pipefail -o allexport; \
@@ -255,26 +272,27 @@ fn readonly_stays_readonly() {
     });
 }
 
-/// What brush does not write back as it read it (its known failures: a here-document's body
-/// and closing word in a function, a redirected compound command) is not carried: the list
-/// stays a task, with a line.
+/// What brush does not write back as it read it (a here-document: brush-parser's `Display`
+/// writes its body where the line goes on and its closing word with its quotes) is not
+/// carried: the list stays a task, with a line naming the function and the cause (review of
+/// Task 5d, I3; ruling 76-T5d-fb).
 #[test]
 fn what_brush_cannot_write_stays_a_task() {
     runtime().block_on(async {
         for setup in [
             "f() {\n  cat <<EOF\nx $y\nEOF\n}",
             "f() {\n  cat <<'EOF'\nx $y\nEOF\n}",
-            "f() { if true; then :; fi 2>&1; }",
+            "f() {\n  cat <<-EOF\n\tx\n\tEOF\n}",
         ] {
             let mut from = fresh().await;
             run(&mut from, setup).await;
+            let refused = prelude::write(&from).unwrap_err();
             assert_eq!(
-                prelude::write(&from),
-                Err(Unsupported(String::from(
-                    "brush cannot write the function f as shell text"
-                ))),
+                refused.line(),
+                "fude: the list runs inside this shell: f: a here-document cannot be passed on yet",
                 "{setup}"
             );
+            assert_eq!(refused.function.as_deref(), Some("f"), "{setup}");
         }
         // A list's text is as brush writes it (`ao_list.to_string()`).
         let from = fresh().await;
@@ -287,22 +305,131 @@ fn what_brush_cannot_write_stays_a_task() {
             "a && b || c",
             "f",
             "for i in 1 2; do echo $i; done",
+            "{ make; } > log 2>&1",
+            "while false; do :; done 2>/dev/null",
+            "{ echo \"a\n  b\"; }",
         ] {
             assert!(
                 prelude::carries_list(&from, &written(list)).is_ok(),
                 "{list}"
             );
         }
-        for list in [
-            "while false; do :; done 2>/dev/null",
-            "{ cat <<EOF\nx\nEOF\n}",
-        ] {
+        let refused = prelude::carries_list(&from, &written("{ cat <<EOF\nx\nEOF\n}")).unwrap_err();
+        assert_eq!(
+            refused.line(),
+            "fude: the list runs inside this shell: a here-document cannot be passed on yet"
+        );
+        assert_eq!(refused.function, None);
+    });
+}
+
+/// Review of Task 5d, I2 (ruling of fix round 1): names are data. A variable whose name is not
+/// a shell name (brush takes any name from its environment) is left out, and an alias is
+/// written as one quoted word, so no name or value runs as code in the list's Fude: nothing
+/// is touched, nothing is said, and the aliases come back as they were.
+#[test]
+fn hostile_names_run_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display().to_string();
+    runtime().block_on(async {
+        let mut from = fresh().await;
+        let odd = [
+            format!("x;touch {d}/p1"),
+            format!("$(touch {d}/p2)"),
+            format!("`touch {d}/p3`"),
+            String::from("my-var"),
+            String::from("a.b"),
+            String::from("x\ny"),
+            String::from("$"),
+            String::from("1x"),
+        ];
+        for name in &odd {
+            from.env_mut()
+                .set_global(name, brush_core::variables::ShellVariable::new("v"))
+                .unwrap();
+        }
+        run(
+            &mut from,
+            &format!(
+                "alias 'a;touch {d}/p4=ls' '$(touch {d}/p5)=ls' '`touch {d}/p6`=ls' \
+                 \"v=echo \\$(touch {d}/p7) \\`touch {d}/p8\\` \\$x\" $'n\\nl=a\\nb' 'q=it'\\''s'"
+            ),
+        )
+        .await;
+        let text = prelude::write(&from).unwrap();
+        for name in &odd {
+            let written = format!(" {name}=");
+            assert!(!text.contains(&written), "{name:?} is written: {text:?}");
+        }
+        let before = state(&mut from, dir.path(), "before").await;
+        let mut to = fresh().await;
+        let errors = dir.path().join("errors");
+        errors_to(&mut to, &errors);
+        prelude::apply(&mut to, &text).await;
+        let after = state(&mut to, dir.path(), "after").await;
+        for n in 1..=8 {
             assert!(
-                prelude::carries_list(&from, &written(list)).is_err(),
-                "{list}"
+                !dir.path().join(format!("p{n}")).exists(),
+                "p{n} was touched"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&errors).unwrap(), "");
+        let aliases = |s: &str| -> Vec<String> {
+            s.lines()
+                .filter(|l| l.starts_with("alias "))
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(aliases(&before), aliases(&after));
+        assert!(aliases(&after).len() >= 6, "{after}");
+    });
+}
+
+/// Review of Task 5d, I2: a unit that holds a NUL would be cut in two where the units are
+/// split, and what follows the NUL run as a unit of its own; and brush keeps a NUL in a value
+/// (`printf -v`) but reads `$'\0'` back as the string's end. So a state with a NUL is not
+/// written: the list stays a task, with a line naming where it is.
+#[test]
+fn a_nul_is_not_written() {
+    runtime().block_on(async {
+        for (setup, line) in [
+            ("printf -v x 'a\\0b'", "the variable x holds a NUL"),
+            (
+                "printf -v x 'a\\0b'; declare -a arr=(\"$x\"); unset x",
+                "the variable arr holds a NUL",
+            ),
+            (
+                "printf -v x 'a\\0b'; declare -A m=([\"$x\"]=1); unset x",
+                "the variable m holds a NUL",
+            ),
+            (
+                "printf -v x 'a\\0b'; alias \"n=$x\"; unset x",
+                "the alias n holds a NUL",
+            ),
+            (
+                "printf -v x 'a\\0b'; set -- \"$x\"; unset x",
+                "a positional parameter holds a NUL",
+            ),
+            (
+                "printf -v x 'a\\0b'; eval \"f() { echo '$x'; }\"; unset x",
+                "f: it holds a NUL",
+            ),
+        ] {
+            let mut from = fresh().await;
+            run(&mut from, setup).await;
+            assert_eq!(
+                prelude::write(&from).unwrap_err().line(),
+                format!("fude: the list runs inside this shell: {line}"),
+                "{setup}"
             );
         }
     });
+    let mut policy = fude::narrow::Policy::default();
+    policy.set_profile("work", vec![String::from("a\0b")]);
+    assert_eq!(
+        prelude::policy_text(&policy).unwrap_err().line(),
+        "fude: the list runs inside this shell: the shell's state holds a NUL"
+    );
 }
 
 /// Spec §5.5.3 step 4: a coprocess cannot be carried; while one is open the list runs as a
@@ -332,8 +459,8 @@ fn the_policy_is_written_as_lines() {
         items: vec![String::from("@work")],
     });
     assert_eq!(
-        prelude::policy_text(&policy),
-        "builtin profile work = '~/w' 'a b'\0builtin always ls = @work\0"
+        prelude::policy_text(&policy).as_deref(),
+        Ok("builtin profile work = '~/w' 'a b'\0builtin always ls = @work\0")
     );
 }
 

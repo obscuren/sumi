@@ -361,6 +361,93 @@ pub fn read_list() -> io::Result<String> {
     String::from_utf8(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// The descriptors from 3 up the process was started with (`fd:N`, a stream end; `fd:N:file`,
+/// a file connection; review of Task 5d, I1, ruling 76-T5d-fds), as open files for brush:
+/// every Fude takes them at its start, before anything runs, so an `&` list's Fude given the
+/// shell's `exec 3>f` writes there with `>&3`, and a script started with an fd 3 reads it with
+/// `read -u 3`. Before, brush on Sumi held 0 to 2 alone (Task 5b's re-review, m12). A stream
+/// end is the shell's [`launcher::Given`], handed on to the programs it starts; a file
+/// connection is read at an offset of its own, as `std` reads an `fd:0:file`, and not handed
+/// on (no starter gives one but for a descriptor 0 to 2 of its own that is one).
+#[must_use]
+pub fn given_fds() -> Vec<(brush_core::ShellFd, OpenFile)> {
+    let mut fds = Vec::new();
+    for name in startup::names() {
+        let Some(rest) = name.strip_prefix("fd:") else {
+            continue;
+        };
+        let (number, file) = match rest.strip_suffix(":file") {
+            Some(number) => (number, true),
+            None => (rest, false),
+        };
+        let Ok(n) = number.parse::<brush_core::ShellFd>() else {
+            continue;
+        };
+        if n < 3 {
+            continue;
+        }
+        let Some(h) = startup::take(&name) else {
+            continue;
+        };
+        let open = if file {
+            OpenFile::Stream(Box::new(GivenFile(std::sync::Arc::new(
+                std::sync::Mutex::new((h, 0)),
+            ))))
+        } else {
+            // Its rights say which way it goes: a read end may read.
+            let writes = match handle_duplicate(Handle(h.as_raw_handle()), rights::READ) {
+                Ok(probe) => {
+                    let _ = handle_close(probe);
+                    false
+                }
+                Err(_) => true,
+            };
+            launcher::Given::open_file(SumiStream { h, writes })
+        };
+        fds.push((n, open));
+    }
+    fds
+}
+
+/// A file connection the process was started with as a descriptor from 3 up ([`given_fds`]):
+/// read with the file protocol at an offset its clones share; not written (as `std`'s stdio
+/// does not write an `fd:N:file`).
+#[derive(Clone)]
+struct GivenFile(std::sync::Arc<std::sync::Mutex<(OwnedHandle, u64)>>);
+
+impl io::Read for GivenFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut file = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (conn, offset) = &mut *file;
+        let n = sumi_rt::file::read(Handle(conn.as_raw_handle()), *offset, buf, WAIT_FOREVER)
+            .map_err(|s| io::Error::other(format!("{}", StatusName(s))))?;
+        *offset += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Write for GivenFile {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "writing to a file connection is not supported yet",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl brush_core::openfiles::Stream for GivenFile {
+    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
+        Box::new(self.clone())
+    }
+}
+
 /// This process's uid, as the kernel stamps it on the messages it writes: read from a message
 /// it sends itself through a fresh channel, as `sumi-posix`'s `own_identity` does (phase 7.6
 /// spec §5.5.7). No service is asked, so a start never waits for one (before, `/svc/accounts`'

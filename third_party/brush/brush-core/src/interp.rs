@@ -416,7 +416,9 @@ async fn spawn_async_pipeline<SE: extensions::ShellExtensions>(
 /// defines them), working directory and open files, stdin null as for a task; of the
 /// descriptors above 2 the list's own commands name as a source to duplicate (`3<&3`), as
 /// [`processes::LaunchRequest::own_fds`]. Returns the job's pid-style line, or `None` when the
-/// list stays a task: no hook, no prelude, or one the launcher refused (its line is shown).
+/// list stays a task: no hook, no prelude, one the launcher refused (its line is shown, unless
+/// it is empty: the launcher showed it before), or a process that could not start (its error
+/// is shown).
 fn spawn_async_list<SE: extensions::ShellExtensions>(
     ao_list: &ast::AndOrList,
     shell: &mut Shell<SE>,
@@ -429,7 +431,10 @@ fn spawn_async_list<SE: extensions::ShellExtensions>(
     let prelude = match shell.process_launcher().list_prelude(shell, &text) {
         None => return Ok(None),
         Some(Err(line)) => {
-            writeln!(params.stderr(shell), "{line}")?;
+            // An empty one: the launcher has shown it before.
+            if !line.is_empty() {
+                writeln!(params.stderr(shell), "{line}")?;
+            }
             return Ok(None);
         }
         Some(Ok(prelude)) => prelude,
@@ -460,7 +465,15 @@ fn spawn_async_list<SE: extensions::ShellExtensions>(
     let Some(child) = jobcontrol::launch_list(&text, prelude, request) else {
         return Ok(None);
     };
-    let child = child?;
+    // A process that could not start: the list runs as a task, as without a hook, after the
+    // launcher's line (its error), so a loop of `&` lists goes on past the session's limit.
+    let child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            writeln!(params.stderr(shell), "{e}")?;
+            return Ok(None);
+        }
+    };
     shell.set_last_background_pid(child.pid());
     let job = shell.jobs_mut().add_as_current(jobs::Job::new(
         [jobs::JobTask::External(child)],

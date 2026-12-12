@@ -2183,3 +2183,90 @@ fn with_a_coprocess_the_list_stays_a_task() {
     );
     assert!(lock(&h.world.lists).is_empty());
 }
+
+/// Review of Task 5d, I3 (ruling 76-T5d-fb): a function brush cannot write as text keeps every
+/// `&` list in the shell, and the line saying so names the function and the cause, once per
+/// shell, not at every `&`.
+#[test]
+fn a_functions_line_comes_once() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(
+        &format!(
+            "f() {{\n  cat <<EOF\nx\nEOF\n}}\n{{ echo a > {f}; }} & wait; {{ echo b >> {f}; }} & wait"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "a\nb\n");
+    assert_eq!(
+        h.read("stderr"),
+        "fude: the list runs inside this shell: f: a here-document cannot be passed on yet\n"
+    );
+    assert!(lock(&h.world.lists).is_empty());
+}
+
+/// Review of Task 5d, Minor 5: a list whose Fude cannot start (here its stream) runs in the
+/// shell, as before 5d, after a line; the rest of the command line goes on.
+#[test]
+fn a_list_whose_fude_cannot_start_runs_in_the_shell() {
+    let mut h = Harness::new(true);
+    *lock(&h.world.failing_pair) = Some(1);
+    let f = h.path("f");
+    let status = h.run(
+        &format!("{{ echo in > {f}; }} & wait; echo after >> {f}"),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "in\nafter\n");
+    assert_eq!(
+        h.read("stderr"),
+        "fude: the list runs inside this shell: its Fude did not start: no stream\n"
+    );
+    assert!(h.world.spawns().is_empty());
+}
+
+/// Review of Task 5d, I1 (ruling 76-T5d-fds): a stream the shell was started with as a
+/// descriptor from 3 up (an `&` list's Fude given the shell's `exec 3>f`) is one of its open
+/// files: a builtin writes to it, and a program it starts is given it, as fd 3 or as its
+/// stdout.
+#[test]
+fn a_given_stream_is_the_shells_and_its_programs() {
+    let mut h = Harness::new(true);
+    let (writer, reader) = FakeStream::pair();
+    h.shell
+        .open_files_mut()
+        .set_fd(3, fude::sumi::launcher::Given::open_file(writer));
+    let status = h.run("echo three >&3; ./emit3 hi; ./emit x >&3; exec 3>&-", none);
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    let mut all = Vec::new();
+    let mut buf = [0u8; 256];
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match reader.try_read(&mut buf).unwrap() {
+            Some(0) => break,
+            Some(n) => all.extend_from_slice(&buf[..n]),
+            None => {
+                assert!(Instant::now() < deadline, "{all:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    assert_eq!(String::from_utf8(all).unwrap(), "three\nhi\nx\n");
+    assert_eq!(
+        lock(&h.world.more).clone(),
+        [
+            ("./emit3".to_string(), vec![(3, "stream")]),
+            ("./emit".to_string(), vec![(3, "stream")])
+        ]
+    );
+    assert_eq!(
+        h.world.spawns()[1],
+        Call::Spawn {
+            job: 2,
+            program: "./emit".into(),
+            fds: ["console", "stream", "stream"],
+            tty: Some(2),
+        }
+    );
+}

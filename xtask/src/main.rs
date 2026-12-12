@@ -4402,6 +4402,15 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   wait`: the list's Fude has the shell's variables (`x` is 1), its `$$` is the shell's (it
 ///   is told it: `FUDE_SHELL_PID`) and its `$BASHPID` its own; the shell compares them
 ///   itself (`j12s.out: 0 1`; as a task, `$BASHPID` was the shell's: `1 1`).
+/// - **j13** (fix round 1, review I1, ruling 76-T5d-fds): `exec 3>j13.out; { { echo
+///   three>&3; }& wait; } 2>j13e.out`: the list's Fude takes the `fd:3` it is given into its
+///   open files at its start, so `>&3` writes the shell's file (`j13.out: three`; before, brush
+///   on Sumi held fds 0 to 2 alone and the list said `error: bad file descriptor: 3`). The
+///   list's stderr, where its prelude's errors would go too (they reach no log), is
+///   `j13e.out`: no `checker` line of it may say `error` or `fude`, and it holds no line but
+///   the interactive shell's own job line (`[1]+`, a tab and the pid, which goes to the
+///   group's stderr too): `j13s.out: 0`. Seen failing with `given_fds` taken out of
+///   `run_sumi` (`j13e.out: error: bad file descriptor: 3`).
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4548,6 +4557,25 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j12s.out: 0 1",
+    },
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "j13e.out: error",
+    },
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "j13e.out: fude",
+    },
+    qemu::Step::Type(
+        "exec 3>j13.out; { { echo three>&3; }& wait; } 2>j13e.out; exec 3>&-; grep -v -c '^\\[' j13e.out>j13s.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j13.out: three",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j13s.out: 0",
     },
 ];
 
@@ -8598,6 +8626,15 @@ mod tests {
         assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
     }
 
+    /// The steps of `steps` before the first line typed that starts with `start`.
+    fn steps_before<'a>(steps: &'a [qemu::Step<'a>], start: &str) -> &'a [qemu::Step<'a>] {
+        let at = steps
+            .iter()
+            .position(|s| matches!(s, qemu::Step::Type(line) if line.starts_with(start)))
+            .unwrap_or(steps.len());
+        &steps[..at]
+    }
+
     /// Phase 7.6 Task 5a: `fude-jobs`, the thirteenth fude boot, is a fude boot like the
     /// others, allowing nothing of the fail-on list. It starts with `cd /tmp` (pre-flight
     /// A19) and waits for `checker`'s lines of j1 and j2; the second `cat`'s line is typed
@@ -8656,7 +8693,9 @@ mod tests {
                 "j10b.out: 0 p",
                 "j11.out: 143",
                 "j11s.out: 0",
-                "j12s.out: 0 1"
+                "j12s.out: 0 1",
+                "j13.out: three",
+                "j13s.out: 0"
             ]
         );
         // Task 5b: j5's pipelines have 20 stages (`echo` and 19 programs, 18 `cat`s made by
@@ -8688,6 +8727,20 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("x=1; { echo $x $$ $BASHPID") && l.contains("}& wait;"))
         );
+        // Task 5d fix round 1: j13's list writes to the shell's fd 3 (review I1), and its
+        // stderr goes to a file no `checker` line of which may say `error` or `fude`, and
+        // that holds no line but the shell's job line.
+        assert!(typed.iter().any(|l| l.starts_with("exec 3>j13.out; ")
+            && l.contains("{ { echo three>&3; }& wait; } 2>j13e.out;")
+            && l.contains("grep -v -c '^\\[' j13e.out>j13s.out")));
+        for text in ["j13e.out: error", "j13e.out: fude"] {
+            assert!(
+                steps_before(FUDE_JOBS, "exec 3>j13.out; ").iter().any(
+                    |s| matches!(s, qemu::Step::Forbid { tag: "checker", text: t } if *t == text)
+                ),
+                "{text}"
+            );
+        }
         // Fix round 1: j8 reads fd 3 in a loop whose output a program sorts.
         assert!(
             typed
