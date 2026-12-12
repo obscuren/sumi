@@ -78,10 +78,18 @@ fn wanted_from_requests() {
     );
     assert_eq!((w.action(), &*w.target()), ("run-as-root", "env"));
     assert_eq!(w.words(), "run env /tmp/evil as root");
+    // Final fix wave (review I-B, ruling 76-final-B): a control or format character in an
+    // argument is shown as a mark; in the program, which the log names, it is refused.
     assert_eq!(
         Wanted::run_as_root("env", &["\x1b[2J".to_string()]),
-        Err(BAD_MESSAGE)
+        Ok(Wanted::RunAsRoot {
+            program: "env".into(),
+            command: "env \u{fffd}[2J".into()
+        })
     );
+    for bad in ["e\x1bnv", "e\nnv", "/bin/e\u{202e}nv", "\u{200b}env"] {
+        assert_eq!(Wanted::run_as_root(bad, &[]), Err(BAD_MESSAGE), "{bad:?}");
+    }
     assert_eq!(
         Wanted::Restart("i8042".into()).words(),
         "restart the driver i8042"
@@ -839,92 +847,239 @@ fn root_environment_is_reset() {
     assert!(env.contains(&("HOME".into(), "/".into())), "{env:?}");
 }
 
-/// The longest line `dispd`'s admin box shows (`TEXT_MAX` in user-std/dispd/src/adminbox.rs,
-/// private there): a longer one is cut by the box itself, which would hide `as root`.
-const BOX_TEXT_MAX: usize = 56;
+/// The longest `<program>` a box can name (`session` and the largest session number).
+const LONGEST_PROGRAM: &str = "session 4294967295";
 
-/// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I2; pre-flight A8): the box shows the command
-/// line, not only the program, cut to [`BOX_COMMAND_MAX`] characters (`…` last when cut) so
-/// that `"session 99 wants to run … as root"` fits the box whole; a control character in it
-/// is refused as for an action's target.
+/// The box's line for `command` with the longest program: whether `dispd`'s three rows show
+/// it whole (`sumi_style::admin_box::fits`) and it ends with ` as root`.
+fn shown_whole(command: &str) -> bool {
+    let line = box_line(LONGEST_PROGRAM, &format!("run {command} as root"));
+    sumi_style::admin_box::fits(&line) && line.ends_with(" as root")
+}
+
+/// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I2; pre-flight A8), final fix wave (review I-B,
+/// rulings 76-T2b-cmd and 76-final-B): the box shows the command line, not only the program,
+/// over the box's three rows (ruling 76-T2b-wrap): at most [`BOX_COMMAND_MAX`] characters,
+/// fewer if that many would not fit the rows whole with the longest program the box can name,
+/// `…` last when cut; so `as root` is always shown. Every run of whitespace is one space.
 #[test]
 fn box_shows_the_command_line() {
     assert_eq!(
-        box_command("env", &["/tmp/evil".to_string()]).as_deref(),
-        Ok("env /tmp/evil")
+        box_command("env", &["/tmp/evil".to_string()]),
+        "env /tmp/evil"
     );
-    let w = Wanted::run_as_root("env", &["/tmp/evil".to_string()]).unwrap();
-    assert_eq!(w.words(), "run env /tmp/evil as root");
-    assert_eq!(box_command("ls", &[]).as_deref(), Ok("ls"));
-    let long = "a".repeat(100);
-    let cut = box_command("env", std::slice::from_ref(&long)).unwrap();
-    assert_eq!(cut.chars().count(), BOX_COMMAND_MAX);
-    assert_eq!(BOX_COMMAND_MAX, 24);
+    assert_eq!(box_command("ls", &[]), "ls");
+    // What three rows of 56 hold, less `session 4294967295 wants to run ` and ` as root`.
+    assert_eq!(BOX_COMMAND_MAX, 3 * 56 - 32 - 8);
+    // A real `sudo fude -c …` of 120 characters is shown whole (it was cut at 24).
+    let script = "cd /tmp && tar -c -f /tmp/backup-2026-12-12.tar /home/jeff /boot/etc && ls -l \
+                  /tmp/backup-2026-12-12.tar | wc -c";
+    let args = ["-c".to_string(), script.to_string()];
+    let whole = format!("fude -c {script}");
+    assert_eq!(whole.chars().count(), 120);
+    assert_eq!(box_command("fude", &args), whole);
+    let w = Wanted::run_as_root("fude", &args).unwrap();
+    assert_eq!(w.words(), format!("run {whole} as root"));
+    assert!(shown_whole(&box_command("fude", &args)));
+    // Longer: cut with `…`, and still whole in the rows, `as root` last.
+    let long = "a".repeat(300);
+    let cut = box_command("env", std::slice::from_ref(&long));
     assert!(cut.ends_with('…') && cut.starts_with("env aaa"), "{cut}");
-    let w = Wanted::run_as_root("env", &[long]).unwrap();
-    let line = format!("session 99 wants to {}", w.words());
-    assert!(line.chars().count() <= BOX_TEXT_MAX, "{line}");
-    assert!(line.ends_with(" as root"), "{line}");
-    // Exactly the limit is not cut.
-    let exact = "b".repeat(BOX_COMMAND_MAX - 4);
-    assert_eq!(
-        box_command("env", std::slice::from_ref(&exact)),
-        Ok(format!("env {exact}"))
-    );
-    for bad in ["\x1b[2J", "a\nb", "\t", "\u{7f}", "\u{9b}"] {
-        assert_eq!(
-            box_command("env", &[bad.to_string()]),
-            Err(BAD_MESSAGE),
-            "{bad:?}"
-        );
+    assert!(cut.chars().count() <= BOX_COMMAND_MAX, "{cut}");
+    assert!(shown_whole(&cut), "{cut}");
+    // Every shape of command line, words of every length: never past the rows, never cut
+    // when it fits, never shorter than it must be.
+    for word in 1..=60 {
+        for len in (1..=200).step_by(7) {
+            let text: String = (0..len)
+                .map(|i| if i % (word + 1) == word { ' ' } else { 'w' })
+                .collect();
+            let shown = box_command("x", std::slice::from_ref(&text));
+            assert!(shown_whole(&shown), "{word} {len}: {shown}");
+            assert!(
+                shown.chars().count() <= BOX_COMMAND_MAX,
+                "{word} {len}: {shown}"
+            );
+            let full = box_command("x", &[])
+                + " "
+                + &text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if shown_whole(&full) && full.chars().count() <= BOX_COMMAND_MAX {
+                assert_eq!(shown, full, "{word} {len}");
+            }
+        }
     }
-    assert_eq!(box_command("e\x1bnv", &[]), Err(BAD_MESSAGE));
+    // Exactly the limit is not cut, when the rows hold it.
+    let exact = format!("env {}", "b ".repeat((BOX_COMMAND_MAX - 4) / 2).trim_end());
+    let args: Vec<String> = exact.split(' ').skip(1).map(String::from).collect();
+    if shown_whole(&exact) {
+        assert_eq!(box_command("env", &args), exact);
+    }
     // Fix round 1 (review I2): every run of whitespace is one space, so padding cannot push
     // the rest of the command out of the box; and a cut line ends with `…`, visibly.
     let padded = format!("id{}; /tmp/evil", " ".repeat(20));
     assert_eq!(
-        box_command("fude", &["-c".to_string(), padded]).as_deref(),
-        Ok("fude -c id ; /tmp/evil")
+        box_command("fude", &["-c".to_string(), padded]),
+        "fude -c id ; /tmp/evil"
     );
     assert_eq!(
         box_command(
             "fude",
             &["  -c ".to_string(), "\u{a0}\u{3000}id  ".to_string()]
-        )
-        .as_deref(),
-        Ok("fude -c id")
+        ),
+        "fude -c id"
     );
-    assert_eq!(
-        box_command("ls", &[String::new(), "x".into()]).as_deref(),
-        Ok("ls x")
-    );
-    let cut = box_command(
-        "fude",
-        &["-c".to_string(), format!("id;{}", "x".repeat(40))],
-    )
-    .unwrap();
-    assert_eq!(cut, format!("fude -c id;{}…", "x".repeat(12)));
+    assert_eq!(box_command("ls", &[String::new(), "x".into()]), "ls x");
 }
 
-/// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I9): each live root program holds a derived view
-/// that counts for `privd`'s app at `nsd` (64 at most), so one requesting app may hold at
-/// most [`ROOT_PROGRAMS_PER_APP`] live at once; another app is not held up by it, and an end
-/// frees a place.
+/// Final fix wave (review I-B and Task 1's rm1/m3, ruling 76-final-B): a control character
+/// (C0, DEL, C1: a tab and a line break included) or a Unicode format character (category Cf:
+/// the zero-width ones, the bidi embeddings, overrides and isolates, the byte-order mark, the
+/// invisible operators, the tags, …) in the command line is shown as a visible mark
+/// ([`BOX_MARK`], U+FFFD), never passed to the box: a right-to-left override or a zero-width
+/// space could make the box show another command than the one that runs.
 #[test]
-fn ninth_root_program_is_busy() {
-    assert_eq!(ROOT_PROGRAMS_PER_APP, 8);
-    let mut live = RootPrograms::default();
-    for _ in 0..8 {
-        assert_eq!(live.admit(7), Ok(()));
+fn box_marks_controls_and_format_characters() {
+    assert_eq!(BOX_MARK, '\u{fffd}');
+    let m = BOX_MARK;
+    for bad in [
+        '\u{0}',
+        '\t',
+        '\n',
+        '\r',
+        '\x1b',
+        '\u{7f}',
+        '\u{85}',
+        '\u{9b}',
+        '\u{ad}',
+        '\u{600}',
+        '\u{61c}',
+        '\u{6dd}',
+        '\u{70f}',
+        '\u{890}',
+        '\u{8e2}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{200c}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{200f}',
+        '\u{202a}',
+        '\u{202b}',
+        '\u{202c}',
+        '\u{202d}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2061}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2067}',
+        '\u{2068}',
+        '\u{2069}',
+        '\u{206a}',
+        '\u{206f}',
+        '\u{feff}',
+        '\u{fff9}',
+        '\u{fffb}',
+        '\u{110bd}',
+        '\u{110cd}',
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{1bca0}',
+        '\u{1bca3}',
+        '\u{1d173}',
+        '\u{1d17a}',
+        '\u{e0001}',
+        '\u{e0020}',
+        '\u{e007f}',
+    ] {
+        assert!(box_hides(bad), "{bad:?}");
+        assert_eq!(
+            box_command("cat", &[format!("a{bad}b")]),
+            format!("cat a{m}b"),
+            "{bad:?}"
+        );
     }
+    // What the box may show as it is: letters, signs, spaces (collapsed), marks of its own.
+    for fine in [
+        'a', 'é', '€', ' ', '…', '\u{a0}', '\u{2028}', '\u{300}', '\u{fe0f}', '\u{fffd}',
+    ] {
+        assert!(!box_hides(fine), "{fine:?}");
+    }
+    // The spoof the review named: `cat` of an override-reversed name is shown marked.
+    assert_eq!(
+        box_command("cat", &["/tmp/\u{202e}txt.exe".to_string()]),
+        format!("cat /tmp/{m}txt.exe")
+    );
+    assert_eq!(
+        box_command(
+            "fude",
+            &["-c".to_string(), "id\u{200b};rm -r ~".to_string()]
+        ),
+        format!("fude -c id{m};rm -r ~")
+    );
+    // Marks are not whitespace: a tab run is as many marks, never collapsed out of sight.
+    assert_eq!(
+        box_command("echo", &["a\t\tb".to_string()]),
+        format!("echo a{m}{m}b")
+    );
+}
+
+/// Phase 7.6 Task 1 (spec §5.1; ruling 76-C8 I9), final fix wave (review I-A, ruling
+/// 76-final-A): each root program's view counts for `privd`'s app at `nsd` (64 at most) for as
+/// long as the view lives, which is until its last connection closes: a root Fude's background
+/// child holds it after the Fude has ended. So the cap counts live views, not processes: one
+/// requesting app may hold at most [`ROOT_PROGRAMS_PER_APP`] at once, its starts counting from
+/// their admission; another app is not held up by it; a place frees only when its view has
+/// ended ([`RootViews::forget_ended`]: `privd` asks the view's quota), or when no view was made.
+#[test]
+fn ninth_root_view_is_busy() {
+    use std::collections::BTreeSet;
+    assert_eq!(ROOT_PROGRAMS_PER_APP, 8);
+    let mut live = RootViews::<u32>::default();
+    // Views 0 to 7 of app 7: seven made, the eighth still starting.
+    for view in 0..8 {
+        assert_eq!(live.admit(7), Ok(()));
+        if view < 7 {
+            live.made(7, view);
+        }
+    }
+    assert!(live.full(7));
     assert_eq!(live.admit(7), Err(sumi_proto::BUSY));
+    // Another app is not held up.
+    assert!(!live.full(8));
     assert_eq!(live.admit(8), Ok(()));
-    live.ended(7);
+    live.made(8, 100);
+    // The eighth start made no view: its place is free again.
+    live.unmade(7);
+    assert!(!live.full(7));
+    assert_eq!(live.admit(7), Ok(()));
+    live.made(7, 7);
+    assert_eq!(live.admit(7), Err(sumi_proto::BUSY));
+    // The programs ended, but their views live on (a background child holds them): nothing
+    // is freed until a view itself has ended.
+    let ended: BTreeSet<u32> = BTreeSet::new();
+    assert!(live.forget_ended(|v| ended.contains(v)).is_empty());
+    assert_eq!(live.admit(7), Err(sumi_proto::BUSY));
+    // Two of app 7's views end, and app 8's: forgotten, given back to be closed, and two
+    // places of app 7 free.
+    let ended: BTreeSet<u32> = [2, 5, 100].into();
+    let mut gone = live.forget_ended(|v| ended.contains(v));
+    gone.sort_unstable();
+    assert_eq!(gone, [2, 5, 100]);
+    assert_eq!(live.held(7), 6);
+    assert_eq!(live.held(8), 0);
+    assert_eq!(live.admit(7), Ok(()));
     assert_eq!(live.admit(7), Ok(()));
     assert_eq!(live.admit(7), Err(sumi_proto::BUSY));
-    // An end of an app with none live changes nothing.
-    live.ended(9);
-    assert_eq!(live.admit(9), Ok(()));
+    // An app with nothing held is no entry at all (an app that ran `sudo` once and logged out
+    // leaves nothing behind once its views end).
+    assert!(live.forget_ended(|_| true).len() == 6);
+    live.unmade(7);
+    live.unmade(7);
+    assert_eq!(live.apps(), 0);
+    // A place given back that was never taken changes nothing.
+    live.unmade(9);
+    assert_eq!(live.apps(), 0);
 }
 
 /// Phase 7.6 Task 1 (spec §5.2; ruling 76-C8 I10): the policy's group test needs the group in

@@ -47,16 +47,18 @@
 //!      to show in the box)`),
 //!      and an `ADD_USER` whose full name holds `:` or a control character is refused on the
 //!      grant;
-//!    - `run-as-root <program>` (the box shows the command line, cut to
-//!      [`privd::BOX_COMMAND_MAX`] characters): the program started as uid 0, gid 0, groups
+//!    - `run-as-root <program>` (the box shows the command line, cut to at most
+//!      [`privd::BOX_COMMAND_MAX`] characters, so that the box's three rows show it whole): the program started as uid 0, gid 0, groups
 //!      `[0]` in the caller's job with the caller's `tty` and `fd:0`–`fd:2`, the caller's
 //!      arguments and directory, in a view `privd` derives from its own with the session keep
 //!      list (the caller's `ns` is closed unread) and with an environment `privd` builds
 //!      ([`privd::root_environment`]: `PATH=/bin`, root's `HOME`, the caller's `TERM`, `LANG`,
 //!      `LC_*` and a `TZ` naming no file); the reply carries the process and the child's
-//!      `ctl` (ruling K17). At most [`privd::ROOT_PROGRAMS_PER_APP`] live per requesting app
-//!      (`BUSY` past that): `privd` watches each one's end on its port (phase 7.6 Task 1,
-//!      invariant A8). Nothing `privd` opened goes with it but `/sys` (A8's `sys`): a view is
+//!      `ctl` (ruling K17). At most [`privd::ROOT_PROGRAMS_PER_APP`] live views of root programs
+//!      per requesting app (`BUSY` past that): a place is held until the program's view has
+//!      ended, which may be long after the program (its background children hold the view);
+//!      `privd` reads it from the view's quota (phase 7.6 Task 1, final fix wave ruling
+//!      76-final-A, invariants A6 and A8). Nothing `privd` opened goes with it but `/sys` (A8's `sys`): a view is
 //!      not an open directory, and an open through it carries the program's stamp (carried
 //!      note O1). A root program gets no `session` (ruling 76-C8 m2): under `sudo fude` a `ps`
 //!      lists the requester's job, not the session;

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use privd::{
     AccountChanges, AccountGrant, Decision, How, Names, Outcome, Pending, Privilege, RootAccount,
-    RootPrograms, Snapshots, Wanted, Who, add_user_request, device_grant, home_of, outcome_line,
+    RootViews, Snapshots, Wanted, Who, add_user_request, device_grant, home_of, outcome_line,
     root_environment, startup_parts,
 };
 use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS, rights};
@@ -37,10 +37,10 @@ use sumi_proto::{
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
-    WAIT_FOREVER, bootstrap, call, channel_create, channel_read, channel_write, clock_get,
-    deadline_after, handle_close, handle_duplicate, job_list, log_write, ns, port_create,
-    port_queue, port_wait, process_info, quota_create, wait_async,
+    Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER,
+    bootstrap, call, channel_create, channel_read, channel_write, clock_get, deadline_after,
+    handle_close, handle_duplicate, job_list, log_write, ns, port_create, port_queue, port_wait,
+    process_info, quota_create, quota_used, wait_async,
 };
 
 const MS: u64 = 1_000_000;
@@ -63,10 +63,10 @@ pub const WORKERS_MAX: usize = 8;
 const WORKER_STACK: usize = 256 << 10;
 /// The port key of a worker's "done" packet (below the server's keys).
 const KEY_DONE: u64 = 1;
-/// The first port key of a root program's end (phase 7.6 Task 1: `privd` watches each one it
-/// started, [`RootPrograms`]); each gets its own, counting up, below the server's keys
-/// (`serve::KEY_BASE`, 2^62).
-const KEY_ROOT_FIRST: u64 = 1 << 32;
+/// The first port key of a process list's channel (phase 7.6 Task 4c: `privd` watches each
+/// one it made for its reader's end, [`Snapshots`]); each gets its own, counting up, below the
+/// server's keys (`serve::KEY_BASE`, 2^62).
+const KEY_LIST_FIRST: u64 = 1 << 32;
 /// A worker's own port keys while its box is up: the answer, and its request withdrawn.
 const KEY_ANSWER: u64 = 1;
 const KEY_WITHDRAWN: u64 = 2;
@@ -166,20 +166,19 @@ struct Shared {
     view: Handle,
     authority: Handle,
     privilege: Mutex<Privilege>,
-    /// The serving loop's port: a root program's end is watched on it.
+    /// The serving loop's port: a process list's reader end is watched on it.
     port: Handle,
-    /// The live root programs per requesting app (phase 7.6 Task 1, ruling 76-C8 I9).
-    root_programs: Mutex<RootPrograms>,
-    /// The root programs watched, by port key: the requesting app, and the `WAIT` duplicate of
-    /// the process handle (closed at its end).
-    watched: Mutex<BTreeMap<u64, (u64, Handle)>>,
+    /// The views of the live root programs per requesting app (phase 7.6 Task 1, ruling 76-C8
+    /// I9; final fix wave, ruling 76-final-A): each held as a `READ` duplicate of the quota its
+    /// deposit is paid from ([`Shared::root_view`]), closed once the view has ended.
+    root_views: Mutex<RootViews<Handle>>,
     /// The unread process lists per requesting app (phase 7.6 Task 4c fix round 1, ruling
     /// 76-T4c-snap).
     snapshots: Mutex<Snapshots>,
     /// The lists watched, by port key: the requesting app, and `privd`'s end of the list's
     /// channel (closed when the requester's end closes, `PEER_CLOSED`).
     lists: Mutex<BTreeMap<u64, (u64, Handle)>>,
-    /// The next key of a root program's end or of a list's channel.
+    /// The next key of a list's channel.
     next_key: AtomicU64,
     /// The one account change under way (phase 7.6, ruling 76-D9): taken by a worker once the
     /// policy allows the change, handed to its grant or freed by the serving loop.
@@ -414,48 +413,55 @@ impl Shared {
 
     /// A view for a root program (phase 7.6 Task 1; spec §5.1 item 2, ruling 76-D1): derived
     /// from `privd`'s own with the session keep list ([`session_view::KEEP`], those bound
-    /// now), paid by a quota of `privd`'s own job ([`VIEW_QUOTA_PAGES`]). `privd` keeps no
-    /// connection to it: the program holds it, and it lives as long as the program does.
-    fn root_view(&self) -> Result<Handle, String> {
+    /// now), paid by a quota of `privd`'s own job ([`VIEW_QUOTA_PAGES`]); with a `READ`
+    /// duplicate of that quota, the view's token in [`RootViews`] (final fix wave, ruling
+    /// 76-final-A). `privd` keeps no connection to the view: the program holds it, and
+    /// whatever it hands it to (its background children), and it lives until the last of
+    /// those closes; `nsd` then frees its deposit, so `quota_used` of the token is 0 from then
+    /// on ([`views_ended`]), and only then.
+    fn root_view(&self) -> Result<(Handle, Handle), String> {
         let mut tries = 2;
         loop {
             tries -= 1;
             let (keep, _) = session_view::keeps(|dir| self.names_in(dir));
             let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
+            let token = handle_duplicate(quota, rights::READ).map_err(|e| {
+                close(&[quota]);
+                format!("quota: {e:?}")
+            })?;
             match ns::derive(self.view, &keep, &[], quota, deadline_after(CALL_NS)) {
-                Ok(view) => return Ok(view),
+                Ok(view) => return Ok((view, token)),
                 // One was unbound since it was looked up.
-                Err(s) if s == NOT_FOUND && tries > 0 => {}
-                Err(s) => return Err(format!("its view: {}", StatusName(s))),
+                Err(s) if s == NOT_FOUND && tries > 0 => close(&[token]),
+                Err(s) => {
+                    close(&[token]);
+                    return Err(format!("its view: {}", StatusName(s)));
+                }
             }
         }
     }
 
-    /// Watches the root program `process` (a handle of it with `WAIT`, which this takes) of
-    /// the requesting `app` for its end, on the serving loop's port: [`root_ended`] frees its
-    /// place then. If it cannot be watched, its place is freed now (and said).
-    fn watch_root(&self, app: u64, process: Handle) {
-        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut w) = self.watched.lock() {
-            w.insert(key, (app, process));
-        }
-        if let Err(e) = wait_async(process, SIG_EXITED, self.port, key) {
-            if let Ok(mut w) = self.watched.lock() {
-                w.remove(&key);
-            }
-            close(&[process]);
-            self.root_ended_for(app);
-            self.say(
-                LOG_WARN,
-                format_args!("a root program's end cannot be watched: {e:?}"),
-            );
-        }
+    /// Admits a root program of `app` ([`RootViews::admit`]), once every view that has ended
+    /// is forgotten: `BUSY` past [`privd::ROOT_PROGRAMS_PER_APP`] live views.
+    fn admit_root(&self, app: u64) -> Result<(), Status> {
+        let mut views = self.root_views.lock().map_err(|_| UNAVAILABLE)?;
+        views_ended(&mut views);
+        views.admit(app)
     }
 
-    /// One of `app`'s root programs ended, or was never started.
-    fn root_ended_for(&self, app: u64) {
-        if let Ok(mut r) = self.root_programs.lock() {
-            r.ended(app);
+    /// Whether `app` holds as many live views of root programs as it may (refused before any
+    /// box then), once every view that has ended is forgotten.
+    fn roots_full(&self, app: u64) -> bool {
+        self.root_views.lock().map_or(true, |mut views| {
+            views_ended(&mut views);
+            views.full(app)
+        })
+    }
+
+    /// The place [`Shared::admit_root`] took for `app` is given back: no view was made.
+    fn root_unmade(&self, app: u64) {
+        if let Ok(mut views) = self.root_views.lock() {
+            views.unmade(app);
         }
     }
 
@@ -873,9 +879,10 @@ impl Shared {
     /// system image. All three or no start: without `/sys` the run is refused with the
     /// handles back, never started marked and without `sys`, nor unmarked.
     ///
-    /// **At most [`privd::ROOT_PROGRAMS_PER_APP`] live per requesting app** (ruling 76-C8 I9):
-    /// admitted before anything is made (`BUSY` past that, the handles back), and watched on
-    /// the serving loop's port until its end ([`Shared::watch_root`]).
+    /// **At most [`privd::ROOT_PROGRAMS_PER_APP`] live views per requesting app** (ruling 76-C8
+    /// I9; final fix wave, ruling 76-final-A): admitted before anything is made (`BUSY` past
+    /// that, the handles back), its place held by the view's token from the derive on
+    /// ([`Shared::root_view`]) until the view has ended, not the program ([`views_ended`]).
     fn run_as_root(
         &self,
         run: Run,
@@ -896,13 +903,10 @@ impl Shared {
             cwd,
             terminal,
         } = parts;
-        // Its place among the app's live root programs, taken first: every failure below
-        // gives it back.
-        let admitted = match self.root_programs.lock() {
-            Ok(mut r) => r.admit(who.app),
-            Err(_) => Err(UNAVAILABLE),
-        };
-        if let Err(status) = admitted {
+        // Its place among the app's live views, taken first: a failure before the view is
+        // made gives it back; after, the view's token holds it until the view has ended
+        // (closing the view on a failure ends it).
+        if let Err(status) = self.admit_root(who.app) {
             let why = format!(
                 "{} root programs of this session are running",
                 privd::ROOT_PROGRAMS_PER_APP
@@ -911,7 +915,6 @@ impl Shared {
         }
         let unmade = |status: Status, why: String, run: Run, made: &[Handle]| {
             close(made);
-            self.root_ended_for(who.app);
             Err((status, why, Some(run)))
         };
         // The system image as `privd` sees it, for the child's `sys`. Opened first: if it
@@ -919,6 +922,7 @@ impl Shared {
         let sys = match ns::open(self.view, SYS_PATH, DIRECTORY, deadline_after(CALL_NS)) {
             Ok((sys, kind::DIR)) => sys,
             Ok((other, _)) => {
+                self.root_unmade(who.app);
                 return unmade(
                     UNAVAILABLE,
                     format!("{SYS_PATH}: not a folder"),
@@ -927,14 +931,26 @@ impl Shared {
                 );
             }
             Err(status) => {
+                self.root_unmade(who.app);
                 let why = format!("{SYS_PATH}: {}", StatusName(status));
                 return unmade(UNAVAILABLE, why, run, &[]);
             }
         };
-        // The program's view: the system's, never the asker's (R4).
+        // The program's view: the system's, never the asker's (R4). Its token holds the place
+        // from now on.
         let view = match self.root_view() {
-            Ok(view) => view,
-            Err(why) => return unmade(UNAVAILABLE, why, run, &[sys]),
+            Ok((view, token)) => {
+                if let Ok(mut views) = self.root_views.lock() {
+                    views.made(who.app, token);
+                } else {
+                    close(&[token]);
+                }
+                view
+            }
+            Err(why) => {
+                self.root_unmade(who.app);
+                return unmade(UNAVAILABLE, why, run, &[sys]);
+            }
         };
         // A shell gets a `job` to start its programs in: the requester's, which has no `APP`
         // (invariant A5). Made before the spawn: if it cannot be, nothing was started.
@@ -983,28 +999,16 @@ impl Shared {
             .spawn();
         let child = match spawned {
             Ok(child) => child,
-            Err(e) => {
-                self.root_ended_for(who.app);
-                return Err((UNAVAILABLE, format!("{}: {e}", run.path), None));
-            }
+            // The view went with the handles the failed spawn consumed: its place frees when
+            // `nsd` has seen it go.
+            Err(e) => return Err((UNAVAILABLE, format!("{}: {e}", run.path), None)),
         };
         let pid = u64::from(child.id());
         // The child runs on. Its `ctl` end is handed on as it is (a channel end cannot be
         // duplicated); its process handle is narrowed first (no `INSPECT` for the caller:
-        // the spawn's handle has it), `privd` keeps a `WAIT` one to see its end, and the
-        // spawn's own is closed.
+        // the spawn's handle has it), and the spawn's own is closed.
         let (process, ctl) = child.into_handles();
         let raw = Handle(process.as_raw_handle());
-        match handle_duplicate(raw, rights::WAIT) {
-            Ok(watched) => self.watch_root(who.app, watched),
-            Err(e) => {
-                self.root_ended_for(who.app);
-                self.say(
-                    LOG_WARN,
-                    format_args!("a root program's end cannot be watched: {e:?}"),
-                );
-            }
-        }
         let process = handle_duplicate(raw, OPENED_PROCESS_RIGHTS);
         let ctl = Handle(ctl.into_raw_handle());
         match process {
@@ -1103,7 +1107,7 @@ impl Shared {
 
 /// The serving loop's part of a list's reader closing it (`key`, from [`Shared::watch_list`]):
 /// `privd`'s end closed (the channel and what it still queued are freed), its app's place
-/// freed. A key not watched (a root program's, or already done) is nothing.
+/// freed. A key not watched (already done) is nothing.
 fn list_closed(shared: &Shared, key: u64) {
     let entry = shared.lists.lock().ok().and_then(|mut l| l.remove(&key));
     if let Some((app, ours)) = entry {
@@ -1112,14 +1116,14 @@ fn list_closed(shared: &Shared, key: u64) {
     }
 }
 
-/// The serving loop's part of a root program's end (`key`, from [`Shared::watch_root`]): its
-/// handle closed, its app's place freed. A key not watched (already done) is nothing.
-fn root_ended(shared: &Shared, key: u64) {
-    let entry = shared.watched.lock().ok().and_then(|mut w| w.remove(&key));
-    if let Some((app, process)) = entry {
-        close(&[process]);
-        shared.root_ended_for(app);
-    }
+/// Forgets, and closes the tokens of, every root program's view that has ended (final fix
+/// wave, ruling 76-final-A): `nsd` has freed its deposit, so its quota holds no page
+/// (`quota_used` 0; a live view's deposit is at least a page). A token `quota_used` cannot
+/// read is `privd`'s own handle gone wrong: forgotten too, as a place nothing can free again
+/// would lock its app out of `sudo` for good.
+fn views_ended(views: &mut RootViews<Handle>) {
+    let gone = views.forget_ended(|&token| quota_used(token).map_or(true, |pages| pages == 0));
+    close(&gone);
 }
 
 /// Writes the box's request `req` on the prompt connection `conn` and waits on `port` for
@@ -1683,12 +1687,7 @@ impl Handler for Privd {
                 };
                 // An app with as many live root programs as it may is refused before any box
                 // too (phase 7.6 Task 1, ruling 76-C8 I9); the start admits it for good.
-                let full = self
-                    .shared
-                    .root_programs
-                    .lock()
-                    .map_or(true, |r| r.full(who.app));
-                if full {
+                if self.shared.roots_full(who.app) {
                     return refused(BUSY);
                 }
                 self.start(Job {
@@ -1837,11 +1836,10 @@ pub fn main() -> ExitCode {
             authority,
             privilege: Mutex::new(privilege),
             port,
-            root_programs: Mutex::new(RootPrograms::default()),
-            watched: Mutex::new(BTreeMap::new()),
+            root_views: Mutex::new(RootViews::default()),
             snapshots: Mutex::new(Snapshots::default()),
             lists: Mutex::new(BTreeMap::new()),
-            next_key: AtomicU64::new(KEY_ROOT_FIRST),
+            next_key: AtomicU64::new(KEY_LIST_FIRST),
             changes: Mutex::new(AccountChanges::default()),
             process_list: boot.take("process_list"),
         }),
@@ -1864,8 +1862,7 @@ pub fn main() -> ExitCode {
         };
         if server.owns(packet.key) {
             server.dispatch(&packet, &mut privd);
-        } else if packet.key >= KEY_ROOT_FIRST {
-            root_ended(&privd.shared, packet.key);
+        } else if packet.key >= KEY_LIST_FIRST {
             list_closed(&privd.shared, packet.key);
         }
         // Finished workers (their packets may be fewer than their answers).

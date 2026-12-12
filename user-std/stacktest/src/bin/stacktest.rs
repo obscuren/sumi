@@ -56,6 +56,13 @@
 //!   `/tmp/p` (`s11.out`; a shell, since only a shell started as root gets a `job` to start
 //!   programs in): `privd` gives the root shell the system's view, so it finds the image's
 //!   `id` (`uid=0(root) …`), never `fake: id`.
+//! - `stacktest sudo-hold` (final fix wave, ruling 76-final-A; the login-sudo boot's `v9`):
+//!   while it runs (so its job, which it hands each `sudo`, lives), `sudo fude -c 'sleep 600 &'`
+//!   eight times: each root Fude ends at once and leaves its `sleep` holding the view `privd`
+//!   made for it. Then it runs `sudo id`, and writes to `/tmp/v9.out` `held <n>` (how many of
+//!   the eight ended well) and what the ninth said, as above (`sudo: id: BUSY`, `exit 3`:
+//!   eight live views are the most one app holds, refused before any box). Its end ends its
+//!   job, and the eight `sleep`s with it.
 //! - `stacktest sudo-view-file`: writes `real` to `/tmp/x` and `made` to `/tmp/m/x`, then
 //!   `sudo cat /tmp/x` in a view whose `/tmp` is `/tmp/m` (`s12.out`): `real`, never `made`.
 //!   Only the child's view is made: this program writes `s12.out` in the real `/tmp`.
@@ -72,6 +79,7 @@ use std::process::{Command, ExitCode, Stdio};
 use sumi_proto::dir::DIRECTORY;
 use sumi_proto::kind;
 use sumi_rt::supervise::StatusName;
+use sumi_sys::JOB_RIGHTS;
 
 const MIB: usize = 1 << 20;
 
@@ -316,7 +324,13 @@ fn hostile_view() -> Result<OwnedHandle, String> {
 /// to its standard output, then to its standard error, then `exit <code>` if the code is
 /// not 0 (`killed` if it has none), or `not started: <why>`. Whether the file was written.
 fn report(name: &str, command: &mut Command) -> bool {
-    let text = match command.output() {
+    write_out(name, &caught(command))
+}
+
+/// What `command` wrote, its standard output then its standard error, and `exit <code>` if
+/// the code is not 0 (`killed` if it has none, `not started: …` if it did not start).
+fn caught(command: &mut Command) -> String {
+    match command.output() {
         Ok(out) => {
             let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&out.stderr));
@@ -328,7 +342,11 @@ fn report(name: &str, command: &mut Command) -> bool {
             text
         }
         Err(e) => format!("not started: {e}\n"),
-    };
+    }
+}
+
+/// Writes `text` to `/tmp/<name>`; says so on stderr if it cannot.
+fn write_out(name: &str, text: &str) -> bool {
     match std::fs::write(format!("/tmp/{name}"), text) {
         Ok(()) => true,
         Err(e) => {
@@ -512,6 +530,44 @@ fn sudo_in(view: OwnedHandle, args: &[&str], name: &str) -> ExitCode {
     }
 }
 
+/// `sudo` with `args`, given a duplicate of `job` (this program's own) as its `job`.
+fn sudo_with_job(job: &OwnedHandle, args: &[&str]) -> Result<Command, String> {
+    let dup = sumi_sys::handle_duplicate(sumi_sys::Handle(job.as_raw_handle()), JOB_RIGHTS)
+        .map_err(|e| format!("the job: {e:?}"))?;
+    let mut command = Command::new("/bin/sudo");
+    command
+        .args(args)
+        .stdin(Stdio::inherit())
+        .handle("job", owned(dup));
+    Ok(command)
+}
+
+fn sudo_hold() -> ExitCode {
+    // Held until this program ends: the root programs' children live in it till then.
+    let Some(job) = std::os::sumi::startup::take("job") else {
+        return refused("no job to give sudo".into());
+    };
+    let mut ended_well = 0;
+    for _ in 0..8 {
+        match sudo_with_job(&job, &["fude", "-c", "sleep 600 &"]).map(|mut c| c.status()) {
+            Ok(Ok(status)) if status.success() => ended_well += 1,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("stacktest: sudo: {e}"),
+            Err(why) => eprintln!("stacktest: {why}"),
+        }
+    }
+    // One file, so `checker` logs its lines in this order.
+    let ninth = match sudo_with_job(&job, &["id"]) {
+        Ok(mut command) => caught(&mut command),
+        Err(why) => format!("not started: {why}\n"),
+    };
+    if write_out("v9.out", &format!("held {ended_well}\n{ninth}")) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn sudo_view_id() -> ExitCode {
     if let Err(why) = prepare_fakes() {
         return refused(why);
@@ -554,11 +610,12 @@ fn main() -> ExitCode {
         ["secure-sudo"] => secure_sudo(),
         ["sudo-view-id"] => sudo_view_id(),
         ["sudo-view-file"] => sudo_view_file(),
+        ["sudo-hold"] => sudo_hold(),
         _ => {
             eprintln!(
                 "usage: stacktest deep <MiB, at most 7> | thread <MiB> [deep] | usage | \
                  giveback <MiB, 1 to 7> | relro | secure | secure-nosys | secure-sudo | \
-                 sudo-view-id | sudo-view-file"
+                 sudo-view-id | sudo-view-file | sudo-hold"
             );
             ExitCode::from(2)
         }

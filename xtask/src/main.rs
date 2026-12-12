@@ -4153,6 +4153,14 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
 ///   `l3`'s two lists were given back when their reader ended (`PEER_CLOSED`), or it would be
 ///   `BUSY`. **`p6`**: `guest` logs in on console 3 and types `ps -a` at its `sessiontest`
 ///   prompt: `privd` refuses it by the policy, with no box (`prompt on 3` forbidden).
+/// - **`v9`** (final fix wave, review I-A, ruling 76-final-A): `stacktest sudo-hold` runs eight
+///   `sudo fude -c 'sleep 600 &'`, each through the box, in its own job: each root Fude ends
+///   at once, but its background `sleep` holds its view as long as `stacktest` (its job)
+///   lives. (Typed at Fude's prompt the eight would not stay: Fude kills each finished
+///   pipeline's job, its children with it, invariant P3.) A ninth `sudo id` is then refused
+///   `BUSY` before any box (`prompt on 2` forbidden; `v9.out: held 8`, `v9.out: sudo: id:
+///   BUSY`, `v9.out: exit 3`): `privd` counts live views, not processes. The old count of
+///   processes showed the ninth a box.
 const LOGIN_SUDO: &[qemu::Step] = &[
     // Pre-flight A19: `checker` reads `/tmp`, not `shelltest`'s home.
     qemu::Step::Type("cd /tmp; pwd > n0.out\n"),
@@ -4345,6 +4353,102 @@ const LOGIN_SUDO: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "dispd",
         text: "front 2 matches its buffer",
+    },
+    // v9 (final fix wave, ruling 76-final-A): eight root Fudes that end at once, each leaving
+    // a background `sleep` that holds its view; then a ninth `sudo`, refused before any box.
+    qemu::Step::Type("stacktest sudo-hold\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Forbid {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    // `stacktest` writes the one file after the ninth `sudo`: `checker` logs it in order.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "v9.out: held 8",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "v9.out: sudo: id: BUSY",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "v9.out: exit 3",
+    },
+    qemu::Step::Allow {
+        tag: "dispd",
+        text: "prompt on 2",
     },
 ];
 
@@ -7960,7 +8064,9 @@ mod tests {
             let mut good: Vec<String> = Vec::new();
             for step in steps {
                 match step {
-                    qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
+                    qemu::Step::Expect { tag, text }
+                    | qemu::Step::Await { tag, text }
+                    | qemu::Step::SeenAfter { tag, text } => {
                         good.push(format!(" 10.000  {tag:<8} {text}"));
                     }
                     qemu::Step::ExpectAtMost { tag, text, .. } => {
@@ -8050,6 +8156,22 @@ mod tests {
         let mut three = sudo[..answer].to_vec();
         three.push(" 10.000  checker  lists: granted granted granted".into());
         assert_eq!(walk_in(LOGIN_SUDO, &three), Ok(false));
+        // Final fix wave (v9, ruling 76-final-A): a box for the ninth `sudo` while eight views
+        // live fails the script there; without its refusal, the script waits.
+        let refused = sudo
+            .iter()
+            .position(|l| l.ends_with("v9.out: sudo: id: BUSY"))
+            .unwrap();
+        let mut boxed = lines(&sudo);
+        boxed.insert(refused, " 10.000  dispd    prompt on 2".into());
+        assert!(
+            walk_in(LOGIN_SUDO, &boxed)
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        let mut ran = lines(&sudo);
+        ran[refused] = " 10.000  checker  v9.out: uid=0(root) gid=0(root)".into();
+        assert_eq!(walk_in(LOGIN_SUDO, &ran), Ok(false));
         // The tools' own lines are the ones the script waits for (`checker` reads `/tmp`;
         // `sessiontest`'s answer is its own file's line, unnamed).
         for line in good.iter().chain(&sudo) {
