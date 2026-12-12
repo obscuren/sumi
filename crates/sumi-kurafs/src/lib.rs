@@ -1,0 +1,134 @@
+//! The Kura Filesystem's on-disk engine (phase 10). A host-tested library: it reads and writes
+//! through the [`Disk`] trait and never reads a clock.
+//!
+//! - [`disk`]: the [`Disk`] trait, its errors and [`Partition`].
+//! - [`sim`]: [`sim::SimDisk`], a disk that loses power, and its [`sim::Rng`].
+//! - [`gpt`]: finding and writing the GUID partition table.
+//!
+//! This file also holds the types every layer shares.
+#![no_std]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)
+)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+pub mod crc32;
+pub mod disk;
+pub mod gpt;
+pub mod sim;
+
+#[cfg(test)]
+mod tests;
+
+pub use disk::{Disk, DiskError, Partition};
+
+/// The size of a block, the unit the pool is laid out and checksummed in.
+pub const BLOCK: usize = 4096;
+/// The size of a sector, the unit a disk reads and writes in (and tears at in a power cut).
+pub const SECTOR: usize = 512;
+/// The smallest pool: 32 MiB.
+pub const MIN_POOL_BYTES: u64 = 32 << 20;
+
+/// A volume's id (from 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VolId(pub u64);
+
+/// An object's id inside a volume (`ROOT_OBJ` is 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjId(pub u64);
+
+/// How a pool is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// What an object is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjKind {
+    File = 1,
+    Dir = 2,
+    Symlink = 3,
+}
+
+/// What a volume is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeKind {
+    File = 1,
+    Service = 2,
+    Sealed = 3,
+}
+
+/// Who owns an object; `mode` keeps `0o7777`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// What a bad block was found to be, and where.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Damage {
+    pub addr: u64,
+    pub what: DamageKind,
+    pub vol: Option<VolId>,
+    pub obj: Option<ObjId>,
+}
+
+/// How a block is bad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamageKind {
+    /// Its checksum does not match.
+    Checksum,
+    /// Its checksum matches but its contents do not make sense.
+    Decode,
+    /// The tree it belongs to is shaped wrongly (too deep, keys out of order, ...).
+    Tree,
+}
+
+/// Why an operation on an open pool failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    NotFound,
+    Exists,
+    NotDir,
+    IsDir,
+    NotEmpty,
+    InvalidName,
+    Invalid,
+    NoSpace,
+    ReadOnly,
+    TooBig,
+    Damaged(Damage),
+    Disk(DiskError),
+}
+
+/// Why a pool did not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenError {
+    /// No Kura label where one should be.
+    NotKura,
+    /// A feature this build does not know.
+    Unsupported,
+    /// No commit slot names a root that can be read.
+    NoSuchRoot,
+    Damaged(Damage),
+    Disk(DiskError),
+}
+
+/// Something the pool did by itself that its owner may want to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// A bad copy of a block was rewritten from its good twin.
+    Repaired { addr: u64 },
+    /// The ring of kept commits was shortened to `floor` entries to make space.
+    KeepShortened { floor: u32 },
+    /// The space bitmaps were rebuilt from the trees.
+    SpaceRebuilt,
+}
