@@ -906,3 +906,7 @@ Seen in hama-jp/sumi-os-claude-fable-5-2, an unrelated one-prompt OS that also h
 **vmm (left over from phase 4)**: `UnmapError` folds `InvalidFrameAddress` into `NotMapped`, which hides bugs; no test covers `map_mmio` with length 0 (it asserts).
 
 **Test vectors**: ktests permanently register vectors 0x40, 0x42 and 0xc8. Don't reuse them.
+
+## For Kura (phase 7.6 Task 7 review, m7)
+
+- **`virtio-blk` serves `block::WRITE` on a connection opened without `dir::WRITE`.** Since Task 7 an honest `O_RDWR` open of a node whose server declares no write flags is `ACCESS_DENIED` (`Handler::open_flags`); the block driver takes writes on any connection. Kura's block client must open with the flags it needs, and the driver should then declare `WRITE` and check it on `block::WRITE`.

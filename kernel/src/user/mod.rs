@@ -274,6 +274,11 @@ pub static TEST_JOB_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_JOB_RULES_
 #[cfg(feature = "ktest")]
 pub static TEST_PROCINFO_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PROCINFO_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): what `serve::Server` does before and after its handler
+/// (phase 7.6 Task 7: refused write flags, wiped messages).
+#[cfg(feature = "ktest")]
+pub static TEST_SERVE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SERVE_RULES_ELF"));
+
 /// Test fixture (`user/testprogs`): one side of the W^X-across-mappings test, stepped by the
 /// test through `ctl`: the `writer`, which maps the object writable, or the `executor`, which
 /// is given `EXECUTE` and maps it executable once it may.
@@ -1940,6 +1945,38 @@ pub(crate) mod tests {
         crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
         assert_eq!(job.claimed(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(serve_rules, {
+        // `serve::Server` in ring 3 over channels the program holds (see `serve_rules`' exit
+        // codes): an open that asks for a write flag its handler does not honour is
+        // `ACCESS_DENIED` and the handler never sees it; the bytes a handler was given read
+        // zero after the dispatch (phase 7.6 Task 7).
+        let job = child_job();
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let (_, process) = process::spawn(
+                &job,
+                TEST_SERVE_RULES_ELF,
+                "serve_rules",
+                Identity::ROOT,
+                alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
+                b"debug_log\0",
+            )
+            .expect("serve_rules loads");
+            result = Some(ended_within(&process, 60));
+        });
+        assert_eq!(
+            result,
+            Some(Some(Exited(0))),
+            "number of the first serve rule that failed (or it did not end); log:\n{log}"
+        );
+        assert!(
+            log.contains("serve_rules: all checks passed"),
+            "captured log:\n{log}"
+        );
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
     ktest!(vmo_rules_hold, {

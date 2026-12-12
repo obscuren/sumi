@@ -245,3 +245,62 @@ fn a_line_typed_with_echo_off_is_marked_unseen() {
     d.key(&Modes::COOKED, bytes("\u{8}"));
     assert!(d.unseen());
 }
+
+/// Phase 7.6 Task 7: nothing typed is left in the line's buffer once the line is erased
+/// (Backspace, Ctrl+W), killed (Ctrl+U), cut by an interrupt or `clear`, or delivered (Enter,
+/// Ctrl+D). The buffer has its full size from the start, so it never moves to a bigger one
+/// and leaves the old one behind; the typed bytes in `Deliver` are the caller's to zero.
+#[test]
+fn no_typed_byte_left_after_deliver_erase_or_kill() {
+    let password = "hunter2 correct-horse";
+    let echo_off = Modes {
+        echo: false,
+        ..Modes::COOKED
+    };
+    let mut d = Discipline::new();
+    // The buffer is its full size from the start and stays so (no growth to leave a copy).
+    let at_start = d.buffer().as_ptr();
+    assert_eq!(d.buffer().len(), LINE_MAX + 1);
+    assert!(d.buffer().iter().all(|&b| b == 0));
+    let zeros = |d: &Discipline, what: &str| {
+        assert!(
+            d.buffer()[d.line().len()..].iter().all(|&b| b == 0),
+            "{what}: something typed is left past the line"
+        );
+    };
+    // Erase: Backspace one by one, Ctrl+W, Ctrl+U.
+    run_with(&mut d, &echo_off, vec![bytes(password)]);
+    assert_eq!(d.line(), password.as_bytes());
+    run_with(&mut d, &echo_off, vec![bytes("\x7f\x7f")]);
+    zeros(&d, "backspace");
+    run_with(&mut d, &echo_off, vec![bytes("\x17")]);
+    zeros(&d, "ctrl+w");
+    run_with(&mut d, &echo_off, vec![bytes("\x15")]);
+    assert!(d.line().is_empty());
+    assert!(d.buffer().iter().all(|&b| b == 0), "ctrl+u");
+    // A multibyte character erased.
+    run_with(&mut d, &echo_off, vec![bytes("pässwörd\x7f\x7f")]);
+    zeros(&d, "multibyte backspace");
+    d.clear();
+    assert!(d.buffer().iter().all(|&b| b == 0), "clear");
+    // Delivered by Enter and by Ctrl+D: the line starts again, zeroed.
+    for end in [bytes("\r"), KeyInput::EndOfLine] {
+        let (_, delivered, _) = run_with(&mut d, &echo_off, vec![bytes(password), end]);
+        assert!(delivered.starts_with(password.as_bytes()));
+        assert!(d.buffer().iter().all(|&b| b == 0), "deliver");
+    }
+    // A full line, delivered with its newline, leaves nothing either.
+    let full = "x".repeat(LINE_MAX);
+    let (_, delivered, _) = run_with(&mut d, &echo_off, vec![bytes(&full), bytes("\r")]);
+    assert_eq!(delivered.len(), LINE_MAX + 1);
+    assert!(d.buffer().iter().all(|&b| b == 0), "a full line");
+    // An interrupt cuts the line.
+    run_with(
+        &mut d,
+        &echo_off,
+        vec![bytes(password), KeyInput::Interrupt],
+    );
+    assert!(d.buffer().iter().all(|&b| b == 0), "interrupt");
+    // The buffer never moved.
+    assert_eq!(d.buffer().as_ptr(), at_start);
+}

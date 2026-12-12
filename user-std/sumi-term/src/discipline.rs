@@ -86,13 +86,98 @@ pub enum DisciplineOut {
     EndOfInput,
 }
 
+/// The line being typed: a buffer of its full size from the start (so the line never moves to a
+/// bigger one and leaves the old one behind), and every byte it gives up (erased, killed,
+/// delivered, dropped) is zeroed (phase 7.6 Task 7: a password typed at a prompt is not left
+/// in the heap). The newline of a delivered line is the one byte past [`LINE_MAX`].
+struct Line {
+    buf: Box<[u8]>,
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Line {
+        Line {
+            buf: vec![0u8; LINE_MAX + 1].into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Appends `s`, which the caller has checked fits.
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        self.buf[self.len..self.len + s.len()].copy_from_slice(s);
+        self.len += s.len();
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    /// Cuts the line to `len` bytes, zeroing what is cut.
+    fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            wipe(&mut self.buf[len..self.len]);
+            self.len = len;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.truncate(0);
+    }
+
+    /// The line's bytes, in a vector of their own (the caller zeroes it once it has written
+    /// them); the line starts again, zeroed, at the same capacity.
+    fn take(&mut self) -> Vec<u8> {
+        let out = self.bytes().to_vec();
+        self.clear();
+        out
+    }
+}
+
+impl core::fmt::Debug for Line {
+    /// Its length only: what is typed may be a password.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Line({} bytes)", self.len)
+    }
+}
+
+/// Zeroes `bytes` in a way the compiler may not drop as a dead store.
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Cooked mode's state: the line being typed, and whether any of it was typed unseen.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Discipline {
-    line: Vec<u8>,
+    line: Line,
     /// A character of `line` was stored with echo off (plan 7e ruling T3c-I1): the line is
     /// its job's alone, and `consoled` drops it rather than hand it to another job.
     unseen: bool,
+}
+
+impl Default for Discipline {
+    fn default() -> Discipline {
+        Discipline {
+            line: Line::new(),
+            unseen: false,
+        }
+    }
 }
 
 impl Discipline {
@@ -102,7 +187,14 @@ impl Discipline {
 
     /// The line typed so far (cooked mode).
     pub fn line(&self) -> &[u8] {
-        &self.line
+        self.line.bytes()
+    }
+
+    /// The whole of the line's buffer, whatever it holds (for tests: after a line is erased,
+    /// killed or delivered it must hold only zeros past what is typed now).
+    #[doc(hidden)]
+    pub fn buffer(&self) -> &[u8] {
+        &self.line.buf
     }
 
     /// Whether any character of the line was typed with echo off (a password): such a line
@@ -149,8 +241,7 @@ impl Discipline {
             if self.line.is_empty() {
                 out.0.push(DisciplineOut::EndOfInput);
             } else {
-                out.0
-                    .push(DisciplineOut::Deliver(std::mem::take(&mut self.line)));
+                out.0.push(DisciplineOut::Deliver(self.line.take()));
             }
             return out.0;
         }
@@ -160,6 +251,9 @@ impl Discipline {
         };
         if modes.canonical {
             self.cooked(modes, &bytes, &mut out);
+            // A copy of what was typed, a password's perhaps.
+            let mut bytes = bytes;
+            wipe(&mut bytes);
         } else {
             self.line.clear();
             if modes.echo {
@@ -181,14 +275,13 @@ impl Discipline {
                     if echo {
                         out.echo(b"\r\n");
                     }
-                    out.0
-                        .push(DisciplineOut::Deliver(std::mem::take(&mut self.line)));
+                    out.0.push(DisciplineOut::Deliver(self.line.take()));
                 }
                 c if c as u32 == u32::from(BACKSPACE) || c as u32 == u32::from(DEL) => {
-                    if let Some(erased) = self.pop_char()
+                    if let Some(width) = self.pop_char()
                         && echo
                     {
-                        out.erase(&[erased]);
+                        out.erase(&[width]);
                     }
                 }
                 c if c as u32 == u32::from(CTRL_U) => {
@@ -226,31 +319,34 @@ impl Discipline {
         }
     }
 
-    /// Removes the last character of the line, returning it.
-    fn pop_char(&mut self) -> Option<char> {
+    /// Removes the last character of the line, returning its width in cells (never the
+    /// character: no copy of what was typed is made outside the line's buffer).
+    fn pop_char(&mut self) -> Option<usize> {
         let start = self
-            .line
+            .line()
             .iter()
             .rposition(|&b| b & 0xC0 != 0x80)
             .unwrap_or(0);
-        let c = std::str::from_utf8(&self.line[start..])
+        let c = std::str::from_utf8(&self.line()[start..])
             .ok()
-            .and_then(|s| s.chars().next());
+            .and_then(|s| s.chars().next())
+            .map(cells);
         // The line holds only whole characters (bytes come through `from_utf8_lossy`).
         self.line.truncate(start);
         c
     }
 
-    /// Removes trailing characters while `keep_going`; returns them.
-    fn pop_while(&mut self, keep_going: impl Fn(char) -> bool) -> Vec<char> {
+    /// Removes trailing characters while `keep_going`; returns their widths in cells, last
+    /// removed first (never the characters: Ctrl+U on a password must leave no copy of it).
+    fn pop_while(&mut self, keep_going: impl Fn(char) -> bool) -> Vec<usize> {
         let mut gone = Vec::new();
-        while let Some(&last) = self.line.last() {
+        while let Some(&last) = self.line().last() {
             let start = self
-                .line
+                .line()
                 .iter()
                 .rposition(|&b| b & 0xC0 != 0x80)
                 .unwrap_or(0);
-            let c = std::str::from_utf8(&self.line[start..])
+            let c = std::str::from_utf8(&self.line()[start..])
                 .ok()
                 .and_then(|s| s.chars().next())
                 .unwrap_or(last as char);
@@ -258,10 +354,15 @@ impl Discipline {
                 break;
             }
             self.line.truncate(start);
-            gone.push(c);
+            gone.push(cells(c));
         }
         gone
     }
+}
+
+/// The cells `c` takes on the screen.
+fn cells(c: char) -> usize {
+    c.width().unwrap_or(1).max(1)
 }
 
 /// Raw and non-canonical echo: printable text and Enter; never an escape sequence.
@@ -295,15 +396,36 @@ impl Out {
         }
     }
 
-    /// Erases characters from the screen, last typed first: back, blank, back, per cell.
-    fn erase(&mut self, chars: &[char]) {
-        for &c in chars {
-            let w = c.width().unwrap_or(1).max(1);
+    /// Erases characters of these widths from the screen, last typed first: back, blank, back,
+    /// per cell.
+    fn erase(&mut self, widths: &[usize]) {
+        for &w in widths {
             let mut seq = Vec::with_capacity(3 * w);
             seq.extend(std::iter::repeat_n(b'\x08', w));
             seq.extend(std::iter::repeat_n(b' ', w));
             seq.extend(std::iter::repeat_n(b'\x08', w));
             self.echo(&seq);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Phase 7.6 Task 7, fix round 1 (review I1): what the kill and word-erase paths collect
+    /// is widths, not characters, so no copy of what was typed is made outside the line's
+    /// buffer (and none is left unzeroed in the heap).
+    #[test]
+    fn erase_paths_hold_widths_not_characters() {
+        let mut d = Discipline::new();
+        d.line.extend_from_slice("pä汉".as_bytes());
+        let widths: Vec<usize> = d.pop_while(|_| true);
+        assert_eq!(widths, [2, 1, 1]);
+        assert!(d.line().is_empty());
+        assert!(d.buffer().iter().all(|&b| b == 0));
+        d.line.extend_from_slice("é".as_bytes());
+        let one: Option<usize> = d.pop_char();
+        assert_eq!(one, Some(1));
     }
 }

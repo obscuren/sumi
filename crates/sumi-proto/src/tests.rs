@@ -250,6 +250,56 @@ fn status_codes() {
     assert_eq!(crate::MODE_BITS, 0o7777);
 }
 
+/// Phase 7.6 Task 7: a server refuses (`ACCESS_DENIED`) an open that asks for a write flag it
+/// does not honour, each flag alone and together; what it honours passes; `NODE` and
+/// `DIRECTORY` are never refused; a bit outside `OPEN_FLAGS` stays `BAD_MESSAGE` at decode.
+#[test]
+fn open_flags_refused_unless_honoured() {
+    use crate::{Status, from_error};
+    let denied: Status = from_error(sumi_abi::Error::AccessDenied);
+    let default = dir::NODE | dir::DIRECTORY;
+    for flag in [dir::WRITE, dir::CREATE, dir::EXCLUSIVE, dir::TRUNCATE] {
+        assert_eq!(dir::open_refused(flag, default), Some(denied), "{flag}");
+        assert_eq!(dir::open_refused(flag | dir::NODE, default), Some(denied));
+        assert_eq!(dir::open_refused(flag, flag), None, "honoured: {flag}");
+        assert_eq!(dir::open_refused(flag, dir::OPEN_FLAGS), None);
+        // Honouring another flag is not enough.
+        let other = dir::WRITE_FLAGS & !flag;
+        assert_eq!(dir::open_refused(flag, other), Some(denied), "{flag}");
+    }
+    assert_eq!(
+        dir::open_refused(
+            dir::WRITE | dir::CREATE | dir::EXCLUSIVE | dir::TRUNCATE,
+            default
+        ),
+        Some(denied)
+    );
+    // One flag honoured, another not.
+    assert_eq!(
+        dir::open_refused(dir::WRITE | dir::TRUNCATE, dir::WRITE),
+        Some(denied)
+    );
+    assert_eq!(
+        dir::open_refused(dir::WRITE | dir::TRUNCATE, dir::WRITE | dir::TRUNCATE),
+        None
+    );
+    // Nothing asked, or only what changes what is opened: never refused.
+    assert_eq!(dir::open_refused(0, 0), None);
+    assert_eq!(dir::open_refused(dir::NODE | dir::DIRECTORY, 0), None);
+    // An unknown bit is the decoder's: `BAD_MESSAGE`, whatever the server honours.
+    let mut buf = [0u8; 64];
+    let n = dir::Open {
+        flags: dir::NODE,
+        path: "abc",
+        on_behalf_of: None,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let mut unknown = buf[..n].to_vec();
+    unknown[HEADER_LEN] |= 0x80;
+    assert_eq!(dir::Open::decode(&unknown), Err(BAD_MESSAGE));
+}
+
 #[test]
 fn ordinals() {
     assert_eq!(

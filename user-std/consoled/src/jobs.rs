@@ -78,7 +78,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use sumi_term::discipline::{Discipline, DisciplineOut, KeyInput, LINE_MAX, SessionEvent};
+use sumi_term::discipline::{Discipline, DisciplineOut, KeyInput, LINE_MAX, SessionEvent, wipe};
 use sumi_term::modes::Modes;
 
 /// The most jobs a console has open at once, in all its sessions together. The console pays
@@ -673,22 +673,28 @@ impl Jobs {
     /// Input for the effective front (D9): its `OpenInput` stream, else its stdin, else
     /// nothing (both closed); with none, the type-ahead, up to its cap. `unseen` and `raw` mark
     /// it for [`Jobs::delivered`].
-    fn deliver(&mut self, bytes: Vec<u8>, unseen: bool, raw: bool) -> Option<Out> {
+    fn deliver(&mut self, mut bytes: Vec<u8>, unseen: bool, raw: bool) -> Option<Out> {
+        // What is not handed on as an `Out::Input` is zeroed before it drops (phase 7.6 Task 7,
+        // review m3): it may be a password typed ahead.
         let Some(job) = self.effective_front() else {
             let room = TYPEAHEAD_MAX.saturating_sub(self.typeahead.len());
             self.typeahead
                 .extend_from_slice(&bytes[..bytes.len().min(room)]);
+            wipe(&mut bytes);
             return None;
         };
-        let j = self.jobs.get(&job)?;
-        let target = if j.input_open {
-            Target::OpenInput
-        } else if j.stdin_open {
-            Target::Stdin
-        } else {
-            return None;
+        let target = match self.jobs.get(&job) {
+            Some(j) if j.input_open => Target::OpenInput,
+            Some(j) if j.stdin_open => Target::Stdin,
+            _ => {
+                wipe(&mut bytes);
+                return None;
+            }
         };
-        (!bytes.is_empty()).then_some(Out::Input {
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(Out::Input {
             job,
             target,
             bytes,

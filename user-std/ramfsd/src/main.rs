@@ -472,6 +472,12 @@ impl Ramfsd {
 }
 
 impl Handler for Ramfsd {
+    /// Every flag: it writes, makes and cuts files (and `/admin/homes`, the node `privd`
+    /// makes and removes homes on, is a service that ignores them; phase 7.6 Task 7).
+    fn open_flags(&self) -> u32 {
+        dir::OPEN_FLAGS
+    }
+
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
         let (ino, who, node) = match open.from {
             // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
@@ -494,6 +500,11 @@ impl Handler for Ramfsd {
                 if base.homes {
                     if !base.node || !open.path.is_empty() {
                         return Err(NOT_FOUND);
+                    }
+                    // A service that writes no file: the write flags it ignores are refused
+                    // (phase 7.6 Task 7, review m7).
+                    if let Some(status) = dir::open_refused(open.flags, 0) {
+                        return Err(status);
                     }
                     heap_room()?;
                     self.conns.insert(open.conn, homes_conn(false));

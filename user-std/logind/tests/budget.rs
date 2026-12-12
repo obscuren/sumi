@@ -82,6 +82,7 @@ fn sessions_and_logind_fit_its_cap() {
         assert!(s.frames >= SESSION_FRAMES_MIN, "{name}: {}", s.frames);
         assert!(s.kernel_bytes >= SESSION_KERNEL_BYTES_MIN, "{name}");
         assert_eq!(s.max_priority, 16);
+        assert_eq!((s.processes, s.threads), (128, 512), "{name}");
         assert_eq!((s.reserve_frames, s.reserve_kernel_bytes), (0, 0));
         // A console's slot: a session's caps, and its start reserved; the five slots' reserves
         // and `logind`'s own share fit its reserve, which fits its cap.
@@ -96,5 +97,26 @@ fn sessions_and_logind_fit_its_cap() {
             slot.reserve_frames <= slot.frames && slot.reserve_kernel_bytes <= slot.kernel_bytes
         );
         assert!(RESERVE_FRAMES <= cap.frames && RESERVE_KERNEL_BYTES <= cap.kernel_bytes);
+    }
+}
+
+/// Phase 7.6 Task 7: a session's job holds at most 128 processes and 512 threads, whatever
+/// `logind`'s own caps are; a console's slot has the same caps (the session's job is made in it
+/// and cannot hold more), and nothing else about them is limited.
+#[test]
+fn session_caps_processes_and_threads() {
+    for cap in [
+        JobLimits::UNLIMITED,
+        JobLimits {
+            frames: 65536,
+            kernel_bytes: 24 << 20,
+            ..JobLimits::UNLIMITED
+        },
+    ] {
+        let s = session_limits(&cap);
+        assert_eq!((s.processes, s.threads), (128, 512));
+        let slot = slot_limits(&cap);
+        assert_eq!((slot.processes, slot.threads), (128, 512));
+        assert_eq!(s.max_priority, 16);
     }
 }

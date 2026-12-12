@@ -277,10 +277,15 @@ impl Console {
                 Out::Input {
                     job,
                     target,
-                    bytes,
+                    mut bytes,
                     unseen,
                     raw,
-                } => self.session_input(job, target, &bytes, unseen, raw),
+                } => {
+                    self.session_input(job, target, &bytes, unseen, raw);
+                    // What was typed may be a password: no copy stays in the heap once it is
+                    // written (phase 7.6 Task 7; what the job's stream took is the job's).
+                    sumi_term::discipline::wipe(&mut bytes);
+                }
                 Out::CloseStdin { job } => self.close_stdin(job),
                 Out::NewStdin { job } => self.new_stdin(job),
                 Out::NoNewStdin { job } => {
