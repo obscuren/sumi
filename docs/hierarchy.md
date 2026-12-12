@@ -38,7 +38,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
 | `/etc` | settings people may read and change; public copies `/etc/passwd`, `/etc/group` (no hashes) | root, through `sudo`; `accountd` for its copies | Kura volume `etc` | phase 10 §10.2 [decided] |
-| `/var/log` | logs | services | Kura volume `var` | phase 10 [proposal] |
+| `/var/log` | logs, once a log service exists (created empty in phase 10) | the log service | Kura volume `var` | phase 10 §21.10 [proposal] |
 | `/var/state/NAME` | a service's ordinary state, readable by admins like any file | that service | Kura volume `var` | 2026-12-12 [proposal] |
 | `/var/private/NAME` | a service's **own storage**: present only in that service's own view; empty in every other view, root's included | that service alone | Kura volume `service/NAME` | phase 10 §10.1 [decided 2026-12-12] |
 | `/var/lib` | *compatibility*: a view of `/var/state` for ported software | (as `/var/state`) | | phase 13 or later [proposal] |

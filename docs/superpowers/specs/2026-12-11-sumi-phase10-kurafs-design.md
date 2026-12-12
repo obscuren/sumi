@@ -165,7 +165,7 @@ repartitioning. [decided]
 | `usr` | `/usr` (`/usr/local`, `/usr/lib`, …) | root, through `sudo` | shared files added after install, as on Linux [decided] |
 | `applications` | `/applications` | admins, through `sudo` (which is the admin box) | programs for everyone [decided]; root-owned `0755`, as `/usr` [builder check] |
 | `etc` | `/etc` | root, through `sudo` (`accountd` writes the public `passwd` and `group`) | settings people may read and change, as on Unix [decided after the builder check] |
-| `var` | `/var` | services | logs (`/var/log`), ordinary service state (`/var/state/NAME`), Kura's own records (purge log copy, scrub results) [proposal; paths in `docs/hierarchy.md`] |
+| `var` | `/var` | services | ordinary service state (`/var/state/NAME`, Kura's own event record among it), later logs (`/var/log`, with the log service) [proposal; paths in `docs/hierarchy.md`] |
 | `home/NAME` | `/home/NAME` | that user (F1) | **one volume per user** [decided]; holds `~/applications` |
 | `service/NAME` | nowhere | only service NAME | **a service's own storage** (§10.1): in no namespace [decided after the builder check] |
 
@@ -323,7 +323,7 @@ F1 gives uid 0 no exception, so `sudo rm /home/bob/big.iso` is refused, as today
   reads `remove /home/bob/big.iso (4.2 GB, owned by bob)`. On the grant, `kurafsd` removes exactly
   that path (recursively if it is a directory and the box said so) and nothing else.
   `kura clean --snapshots VOLUME [--before DATE]` removes automatic snapshots early the same way.
-- Every clean is logged in `/var` and the owner of what was removed sees one line at their next
+- Every clean is recorded in `kurafsd`'s event record (§21.10) and the owner of what was removed sees one line at their next
   login (`kura: an admin removed /home/bob/big.iso on 2026-12-11`).
 
 ### 6.5 `kura purge` [decided; details proposal]
@@ -415,7 +415,7 @@ stay valid (they are objects the holders keep). Its supervisor's policy is `rest
 ### 8.2 Scrub [proposal]
 Once a week, and when the machine is idle, Kura reads every block of the pool and checks it;
 it also recomputes free space from the trees and compares (§5.2.2). Results go to `kura status`
-and `/var`; a failure also prints one line at each admin's next login. `kura scrub` starts one by
+and `kurafsd`'s event record (§21.10); a failure also prints one line at each admin's next login. `kura scrub` starts one by
 hand.
 
 ### 8.3 Boot and the rescue system [decided]
@@ -545,9 +545,13 @@ protection; v2's direction (§10.3) removes the hash file. [decided]
   copies: `accountd` never reads them back, so editing them changes nothing (`sudo kibi /etc/passwd`
   cannot get round `accountd`). [proposal: writes them root-owned `0644`; a stray edit is replaced at
   the next change]
-- **Removed uids stay retired:** a fourth file in its storage, `uids-retired`, lists every uid ever
-  removed (one per line); `accountd`'s pick (7.6 K1) skips them across reboots. This closes 7.6's
-  open gap.
+- **Retired numbers stay retired:** 7.6 built `Accounts::retired` (read: `crates/sumi-accounts/src/
+  lib.rs`): every uid **and gid** given by an add or freed by a remove is never given again in that
+  boot. A fourth file in its storage, `retired`, holds that set (one number per line, ascending),
+  written with the other three and loaded with them, so the rule holds across reboots. This
+  closes 7.6's open gap (76-D13's cost) with the whole set rather than a high-water mark, because
+  7.6's pick takes the smallest free number and a mark would not say which lower numbers are
+  free. [designer, after reading 7.6 as built]
 - `accountd` reads its storage at start and on restart, so run-time changes survive both. The
   image's `/boot/etc/passwd` is the **first boot's** record only: xtask writes it into `accountd`'s
   storage when it makes the pool. Programs that read `/boot/etc/passwd` today (brush's `users`,
@@ -674,7 +678,7 @@ named, as 7.6's `AccountGrant` does; policy lines in `user/conf/policy.conf` as
 | `kurafsd` replaces `ramfsd` for `/home`; both hold the code authority | designer |
 | Library search order `/sys/lib`, `/usr/local/lib`, `/usr/lib` | designer |
 | Update bundle with version-paired kernel, boot module and `sys`; manual fallback in v1 | designer |
-| `uids-retired` in `accountd`'s storage | designer |
+| `retired` (uids and gids) in `accountd`'s storage | designer |
 | No compression in v1 | designer |
 
 ## 15. Done when [decided]
@@ -745,10 +749,13 @@ disks and pools, `/disks`, adopt, send) and the serial rescue shell.
 1. `sumi-kurafs` on the host: format, chunk map, objects, directories, commits, power-cut tests, fuzz.
 2. xtask writes a pool into the disk image; two-boot tests in the runner.
 3. `kurafsd` serving `/home` (volumes per user) with F1, replacing `ramfsd` there; service storage
-   (§10.1); accounts in `accountd`'s storage with public copies in `/etc`.
+   (§10.1); accounts in `accountd`'s storage with public copies in `/etc`; §21 items 3, 5, 7, 8
+   and 11 (the driver's write flag, create with a mode, open files per session, the reserved
+   parent job, the time zone).
 4. Frozen versions and the cache; `/sys`, `/bin`, `/usr`, `/applications` from Kura; the boot
    module shrinks to the rescue system; two-stage configuration.
-5. Snapshots, `.versions`, schedule, `kura` tool, limits and reserves, clean, purge.
+5. Snapshots, `.versions`, schedule, `kura` tool, limits and reserves, clean, purge; watching a
+   directory (§21.9); the event record (§21.10).
 6. Integrity: repair from the second copy, scrub, `kura status`; the rescue boot.
 7. (Phase 10b.) The update service; second pools, `/disks`, adopt, send; serial rescue.
 
@@ -760,3 +767,61 @@ disks and pools, `/disks`, adopt, send) and the serial rescue shell.
 - Crate choices (BLAKE3, a FAT crate if needed), each license checked.
 - Whether symlinks and hard links reach the protocol in v1.
 - Service and node names, by the naming rule (services get descriptive names).
+
+## 21. From phase 7.6 and the follow-ups (read 2026-12-12)
+
+Read after the rebase onto `main` at 6b0b9ef: the 7.6 spec's rulings (§13), 7.6 as built, and
+`docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md`. Each item says what it changes
+here. [designer, unless marked]
+
+1. **Retired numbers** (7.6 as built, 76-D13): uids and gids, stored whole; §10.2 above.
+2. **Hashes zeroed, also on disk.** 7.6 zeroes old hash text in `accountd`'s memory (final fix
+   wave, abd155b; `Record`'s `Zeroizing`). On a copy-on-write disk an old version of the hashes
+   file stays in freed blocks. So: **a service volume is never snapshotted** (not by the schedule,
+   not before an update, not by hand), and **its freed blocks are overwritten with zeros when they
+   are released** (after the keep wait, §5.2.3), before any reuse. [proposal]
+3. **The block driver's write flag** (follow-ups, "For Kura", 7.6 Task 7 m7): `virtio-blk` takes
+   `block::WRITE` on any connection today. It declares its write flags and refuses `block::WRITE`
+   on a connection opened without `dir::WRITE`; `kurafsd` opens `/dev/blk0` with `dir::WRITE` in a
+   normal boot and **without it in rescue**, so the rescue system's read-only mount is enforced by
+   the driver too, not only by `kurafsd`. Stage 3.
+4. **Setting times** (7.6 built `file::SET_TIMES`, ordinal 0x18, with `SET_TIMES_NOW`): `kurafsd`
+   serves it; the library has `set_mtime` (stage 1 plan, Task 6). No access time, as 7.6 says.
+5. **A create that carries its mode** (follow-ups, 7.8 final review, still open after 7.6):
+   `dir::Open` with `CREATE` gains a `mode`, which `kurafsd` gives the new object in the same
+   commit item, so no file is ever `0644` for a moment; `sumi-posix`'s `open` sends one request and
+   `SetMode` stays `chmod`'s. Touches `sumi-proto`, `nsd`'s forward, `sumi-posix` and the `std`
+   overlay (one overlay task). Stage 3.
+6. **Stat ids that survive a restart** (follow-ups, 78-B5): `sysfsd` draws its service id at each
+   start, so `(st_dev, st_ino)` pairs break across a restart. On Kura the pair is stable: the
+   service id is derived from the pool's uuid and the volume id, the file id is the object id; it
+   survives `kurafsd` restarts and reboots. Since `/sys` moves to Kura, musl's linker stops meeting
+   the problem.
+7. **Open files per session** (follow-ups, 7d final review M7): a session holds at most 64 files
+   and directories open in `/tmp` and `/home` together (`CONNECTIONS_PER_APP`). Git and the
+   desktop will want more. `kurafsd` keeps the per-app allowance rule but sizes it from a
+   measurement in stage 3 (the builder picks the number; at least 256 per app if memory allows),
+   and `ramfsd`'s stays as it is.
+8. **A restart re-claims the reserve** (follow-ups, N1): a job's reserve goes back to the pool when
+   it dies, so a restarting service must claim it again. Every file sits behind `kurafsd`, so its
+   restart must not fail for memory: `kurafsd` runs under a persistent reserved parent job that
+   keeps its reserve across restarts (the fix the follow-up names, as `logind`'s slots do). Stage 3.
+9. **Watching a directory** (follow-ups, phase 6: "with the VFS (phase 10) or the desktop's Devices
+   window, whichever comes first"): Files must see a folder change without polling. `kurafsd` gets
+   a `WATCH` request on a directory connection, answered by events (created, removed, renamed,
+   changed: name and object) on a channel it carries, bounded, with an "overflowed: read the
+   directory again" event when the bound is hit. Stage 5. [proposal; the protocol's shape is the
+   builder's]
+10. **Logs** (follow-ups: "a log service (phase 9/10)", deferred): phase 10 builds no log service.
+    `kurafsd` keeps its own **event record** in `/var/state/kurafsd/events` (repairs, scrub results,
+    cleans, purges, shortened keeps; one line each, the newest 10 000), which `kura status` and the
+    login lines read. `/var/log` is created empty and waits for the log service. [proposal]
+11. **The time zone** (7.6 §5.3, 76-D16 and 76-C6: "changeable by an installer later"; the close
+    lists it as not persisting until Kura): `logind` reads `timezone` from `/etc/console.conf` when
+    the pool is there, else from `/boot/etc/console.conf` (rescue, a blank disk). xtask writes
+    `/etc/console.conf` when it makes the pool; root changes it through `sudo`, and the change
+    holds across reboots. Stage 3.
+12. **Not changed by 7.6:** the account record's form (76-D13, the three texts byte for byte),
+    `MAKE_HOME`/`REMOVE_HOME`'s rules (moved to `kurafsd`, §10.2), the 16-group limit (76-D14),
+    brush patch 16 (`users` from `/svc/accounts`), A1, A6, A8.
+
