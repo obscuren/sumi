@@ -28,12 +28,15 @@
 //!    ([`INTERACTIVE_OPTIONS`]).
 //!
 //! Fude's launcher puts its `profile`s and `always` rules before all of it ([`policy_text`]),
-//! so a program the list starts is narrowed as one the shell starts would be.
+//! so a program the list starts is narrowed as one the shell starts would be; if one of them
+//! fails in the list's Fude, the list does not run (status 126, [`POLICY_FAILED`]: the
+//! narrowing fails closed; final fix wave, T5d m3).
 //!
 //! The new Fude has no function and no alias when the prelude starts (brush leaves the
 //! exported functions out of its environment); after the functions, each line runs its builtin
-//! with `builtin`, so a function named `alias`, `set` or `shopt` changes nothing (one named
-//! `builtin` would). Not carried: the umask (a process's own: on Unix the new process inherits
+//! with `builtin`, so a function named `alias`, `set` or `shopt` changes nothing; while a
+//! function or an alias named `builtin` exists, which would run there instead, the list runs
+//! inside the shell ([`Unsupported`]; final fix wave, T5d re-review). Not carried: the umask (a process's own: on Unix the new process inherits
 //! it, and Sumi has none), the directory stack (`pushd`), `$0`, and the coprocesses.
 //!
 //! **Names are data** (review of Task 5d, I2): brush takes any name from its environment
@@ -55,6 +58,7 @@
 //! quoted text over several lines come back.
 
 use std::fmt;
+use std::io::Write as _;
 
 use brush_core::env::EnvironmentLookup;
 use brush_core::escape::{self, QuoteMode};
@@ -295,6 +299,20 @@ pub fn write<SE: ShellExtensions>(shell: &Shell<SE>) -> Result<String, Unsupport
     if coprocess_open {
         return Err(Unsupported::new("a coprocess is open"));
     }
+    // After the functions each unit runs its builtin as `builtin …`: one named `builtin`
+    // would run there instead, and an alias so named once `expand_aliases` is set (final fix
+    // wave, T5d re-review).
+    if shell.funcs().get("builtin").is_some() {
+        return Err(Unsupported::function(
+            "builtin",
+            "a function named builtin would run in the prelude's place",
+        ));
+    }
+    if shell.aliases().contains_key("builtin") {
+        return Err(Unsupported::new(
+            "an alias named builtin would run in the prelude's place",
+        ));
+    }
     let mut units: Vec<String> = Vec::new();
     let options = shell.options();
 
@@ -520,17 +538,47 @@ pub fn for_list<SE: ShellExtensions>(shell: &Shell<SE>, list: &str) -> Result<St
     write(shell)
 }
 
-/// Applies `text` (a prelude [`write`] wrote) to `shell`: runs each unit in turn, so the
-/// options of the first are set before the functions are read. A unit that fails says so on
-/// the shell's stderr, and the next one runs.
-pub async fn apply<SE: ShellExtensions>(shell: &mut Shell<SE>, text: &str) {
+/// The line `fude --list` shows when a policy unit failed: the list does not run (status
+/// [`POLICY_FAILED_STATUS`]).
+pub const POLICY_FAILED: &str = "fude: --list: the policy could not be set; the list does not run";
+
+/// The status of a list whose policy could not be set (bash's "cannot execute").
+pub const POLICY_FAILED_STATUS: u8 = 126;
+
+/// Whether `unit` is one of the policy's ([`policy_text`]).
+fn is_policy_unit(unit: &str) -> bool {
+    unit.starts_with("builtin profile ") || unit.starts_with("builtin always ")
+}
+
+/// Applies `text` (the policy, then a prelude [`write`] wrote) to `shell`: runs each unit in
+/// turn, so the options of the first are set before the functions are read. A unit that fails
+/// says so on the shell's stderr, and the next one runs; but a policy unit ([`policy_text`])
+/// that fails or ends with a status other than 0 stops it, so that no program of the list
+/// runs un-narrowed (final fix wave, T5d m3; the narrowing fails closed).
+///
+/// # Errors
+///
+/// [`POLICY_FAILED`] when a policy unit failed.
+pub async fn apply<SE: ShellExtensions>(
+    shell: &mut Shell<SE>,
+    text: &str,
+) -> Result<(), &'static str> {
     let source = brush_core::SourceInfo::from("prelude");
     for unit in text.split_terminator(UNIT_END) {
         let params = shell.default_exec_params();
-        if let Err(e) = shell.run_string(unit.to_owned(), &source, &params).await {
-            let _ = shell.display_error(&mut params.stderr(shell), &e);
+        let ran = shell.run_string(unit.to_owned(), &source, &params).await;
+        let failed = match &ran {
+            Ok(result) => u8::from(result.exit_code) != 0,
+            Err(e) => {
+                let _ = shell.display_error(&mut params.stderr(shell), e);
+                true
+            }
+        };
+        if failed && is_policy_unit(unit) {
+            return Err(POLICY_FAILED);
         }
     }
+    Ok(())
 }
 
 /// What `fude --list` reads on its `list` (phase 7.6 Task 5d): `LEN\n`, a prelude of `LEN`
@@ -553,7 +601,11 @@ pub async fn run_list<SE: ShellExtensions>(
         return Err(torn());
     }
     let (prelude, list) = rest.split_at(len);
-    apply(shell, prelude).await;
+    if let Err(line) = apply(shell, prelude).await {
+        let params = shell.default_exec_params();
+        let _ = writeln!(params.stderr(shell), "{line}");
+        return Ok(POLICY_FAILED_STATUS);
+    }
     match shell.run_dash_c_command(list).await {
         Ok(result) => Ok(u8::from(result.exit_code)),
         Err(e) => {

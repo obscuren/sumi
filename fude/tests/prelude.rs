@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use brush_core::extensions::{DefaultErrorFormatter, DefaultProcessLauncher, ShellExtensionsImpl};
 use brush_core::openfiles::{OpenFile, OpenFiles};
+use fude::launcher::{FudeLauncher, LaunchLog};
 use fude::sumi::prelude;
 use fude::{ShellOptions, build_shell};
 
@@ -132,7 +133,7 @@ fn round_trip(setup: &str) -> (String, String, String) {
         let mut to = fresh().await;
         let errors = dir.path().join("errors");
         errors_to(&mut to, &errors);
-        prelude::apply(&mut to, &text).await;
+        prelude::apply(&mut to, &text).await.unwrap();
         let after = state(&mut to, dir.path(), "after").await;
         (before, after, std::fs::read_to_string(&errors).unwrap())
     })
@@ -245,7 +246,7 @@ fn caught_traps_are_not_carried() {
             .collect();
         assert_eq!(traps, ["builtin trap -- '' SIGUSR1"]);
         let mut to = fresh().await;
-        prelude::apply(&mut to, &text).await;
+        prelude::apply(&mut to, &text).await.unwrap();
         let out = dir.path().join("traps");
         run(&mut to, &format!("trap -p > '{}'", out.display())).await;
         assert_eq!(
@@ -265,7 +266,7 @@ fn readonly_stays_readonly() {
         let mut to = fresh().await;
         let dir = tempfile::tempdir().unwrap();
         errors_to(&mut to, &dir.path().join("errors"));
-        prelude::apply(&mut to, &text).await;
+        prelude::apply(&mut to, &text).await.unwrap();
         run(&mut to, "ro=2").await;
         assert_ne!(to.last_exit_status(), 0);
         assert_eq!(to.env_str("ro").as_deref(), Some("1"));
@@ -365,7 +366,7 @@ fn hostile_names_run_nothing() {
         let mut to = fresh().await;
         let errors = dir.path().join("errors");
         errors_to(&mut to, &errors);
-        prelude::apply(&mut to, &text).await;
+        prelude::apply(&mut to, &text).await.unwrap();
         let after = state(&mut to, dir.path(), "after").await;
         for n in 1..=8 {
             assert!(
@@ -497,6 +498,96 @@ fn a_list_runs_after_its_prelude() {
         assert_eq!(
             prelude::run_list(&mut to, "x\ny").await,
             Err(String::from("fude: --list: the list did not come whole"))
+        );
+    });
+}
+
+/// Final fix wave, T5d re-review: after the functions every unit runs its builtin with
+/// `builtin`, so a function named `builtin` would run at each of them (and, once
+/// `expand_aliases` is set, an alias named so): while one exists, the list runs inside the
+/// shell, with a line saying why, and nothing of it runs at the list's start.
+#[test]
+fn a_builtin_named_builtin_keeps_the_list_in_the_shell() {
+    runtime().block_on(async {
+        let mut from = fresh().await;
+        run(&mut from, "builtin() { command builtin \"$@\"; }").await;
+        let refused = prelude::write(&from).unwrap_err();
+        assert_eq!(
+            refused.line(),
+            "fude: the list runs inside this shell: builtin: a function named builtin would run in \
+             the prelude's place"
+        );
+        assert_eq!(refused.function.as_deref(), Some("builtin"));
+        let mut from = fresh().await;
+        run(
+            &mut from,
+            "shopt -s expand_aliases; alias builtin='echo x; builtin'",
+        )
+        .await;
+        let refused = prelude::write(&from).unwrap_err();
+        assert_eq!(
+            refused.line(),
+            "fude: the list runs inside this shell: an alias named builtin would run in the \
+             prelude's place"
+        );
+        // Other names are carried as before.
+        let mut from = fresh().await;
+        run(&mut from, "built() { :; }; alias built=ls").await;
+        assert!(prelude::write(&from).is_ok());
+    });
+}
+
+/// Final fix wave, T5d m3 (the narrowing invariant is fail-closed): a policy unit (`builtin
+/// profile`, `builtin always`) that fails in the list's Fude stops the list before it runs,
+/// with a line and status 126, so none of its programs runs un-narrowed. Here the list's
+/// Fude has `always` turned off (`enable -n`, a state a prelude does not carry).
+#[test]
+fn a_failed_policy_unit_stops_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let errors = dir.path().join("errors");
+    runtime().block_on(async {
+        let mut policy = fude::narrow::Policy::default();
+        policy.add_rule(fude::narrow::Rule {
+            commands: vec![String::from("ls")],
+            items: vec![String::from("/tmp")],
+        });
+        let from = fresh().await;
+        let prelude = prelude::policy_text(&policy).unwrap() + &prelude::write(&from).unwrap();
+        let list = format!("echo ran > {}", out.display());
+        let text = format!("{}\n{prelude}{list}", prelude.len());
+        // A Fude with its own builtins (`profile`, `always`).
+        type Fude =
+            ShellExtensionsImpl<DefaultErrorFormatter, FudeLauncher<DefaultProcessLauncher>>;
+        let fude = || async {
+            let launcher = FudeLauncher::new(DefaultProcessLauncher, LaunchLog::default(), false);
+            fude::build_fude_shell::<Fude>(&ShellOptions::default(), launcher)
+                .await
+                .unwrap()
+        };
+        // Whole, the list runs.
+        let mut to = fude().await;
+        assert_eq!(prelude::run_list(&mut to, &text).await, Ok(0));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "ran\n");
+        std::fs::remove_file(&out).unwrap();
+        let mut to = fude().await;
+        let params = to.default_exec_params();
+        let _ = to
+            .run_string(
+                "enable -n always",
+                &brush_core::SourceInfo::default(),
+                &params,
+            )
+            .await;
+        let file = std::fs::File::create(&errors).unwrap();
+        to.open_files_mut()
+            .set_fd(OpenFiles::STDERR_FD, OpenFile::File(Arc::new(file)));
+        assert_eq!(prelude::run_list(&mut to, &text).await, Ok(126));
+        assert!(!out.exists());
+        let said = std::fs::read_to_string(&errors).unwrap();
+        assert!(
+            said.contains("fude: --list: the policy could not be set; the list does not run"),
+            "{said}"
         );
     });
 }

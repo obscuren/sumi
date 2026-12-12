@@ -20,7 +20,7 @@ use brush_core::openfiles::{OpenFile, OpenFiles};
 use fude::narrow::{Narrowing, ONLY_VAR, quote};
 use fude::sumi::launcher::{
     ChildCtl, Console, Exit, FDS_PASSED_MAX, FIXED_HANDLES, Fd, Key, Launch, Launcher, Spawned,
-    Spawner, StreamEnd, terminal_mask,
+    Spawner, StreamEnd, given_fd_names, terminal_mask,
 };
 use fude::tasks::{StdThreads, ThreadSpawner};
 
@@ -2269,4 +2269,42 @@ fn a_given_stream_is_the_shells_and_its_programs() {
             tty: Some(2),
         }
     );
+}
+
+/// Final fix wave, T5d re-review: the descriptors a Fude takes at its start (`given_fds`) are
+/// named by canonical numbers from 3 up (`fd:3`, `fd:3:file`; not `fd:03` or `fd:+3`), one a
+/// number (the first name of a number wins; the others are let go, so no handle is lost in
+/// brush's table under a number another one holds), and at most `FDS_PASSED_MAX` of them, the
+/// lowest. `fd:0` to `fd:2` and every other name are `std`'s and left alone.
+#[test]
+fn given_fd_names_are_canonical_unique_and_capped() {
+    let names = [
+        "job",
+        "fd:0",
+        "fd:1",
+        "fd:2",
+        "fd:2:file",
+        "fd:3",
+        "fd:03",
+        "fd:+4",
+        "fd:4:file",
+        "fd:4",
+        "fd:x",
+        "fd:",
+        "fd:5:files",
+        "fd:-6",
+        "fd:00",
+    ];
+    let (keep, drop) = given_fd_names(names);
+    assert_eq!(keep, [("fd:3", 3, false), ("fd:4:file", 4, true)]);
+    assert_eq!(drop, ["fd:03", "fd:+4", "fd:4"]);
+    let many: Vec<String> = (3..3 + FDS_PASSED_MAX as i32 + 5)
+        .rev()
+        .map(|n| format!("fd:{n}"))
+        .collect();
+    let (keep, drop) = given_fd_names(many.iter().map(String::as_str));
+    assert_eq!(keep.len(), FDS_PASSED_MAX);
+    assert_eq!(keep.first().map(|k| k.1), Some(3));
+    assert_eq!(keep.last().map(|k| k.1), Some(2 + FDS_PASSED_MAX as i32));
+    assert_eq!(drop.len(), 5);
 }

@@ -109,6 +109,45 @@ pub const PUMP_CHUNK: usize = 32 * 1024;
 /// `SPAWN_MAX_HANDLES` (64): 8 + 32 = 40.
 pub const FDS_PASSED_MAX: usize = 32;
 
+/// Which of a start-up's handle names a Fude takes as its descriptors from 3 up (`given_fds`;
+/// final fix wave, T5d re-review): `fd:N` (a stream end) and `fd:N:file` (a file connection)
+/// with `N` from 3 up written as Rust writes it (`fd:03` and `fd:+3` are not 3), one name a
+/// number (the first wins), and at most [`FDS_PASSED_MAX`], the lowest: those kept, as
+/// `(name, N, is a file)` in the order of `N`, and the names to take and close, so that no
+/// handle is held unused or lost under a number another holds. Every other name, `fd:0` to
+/// `fd:2` included, is left alone (`std`'s).
+pub fn given_fd_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> (Vec<(&'a str, i32, bool)>, Vec<&'a str>) {
+    let mut keep: Vec<(&'a str, i32, bool)> = Vec::new();
+    let mut drop = Vec::new();
+    for name in names {
+        let Some(rest) = name.strip_prefix("fd:") else {
+            continue;
+        };
+        let (number, file) = match rest.strip_suffix(":file") {
+            Some(number) => (number, true),
+            None => (rest, false),
+        };
+        let Ok(n) = number.parse::<i32>() else {
+            continue;
+        };
+        if n < 3 {
+            continue;
+        }
+        if n.to_string() != number || keep.iter().any(|k| k.1 == n) {
+            drop.push(name);
+        } else {
+            keep.push((name, n, file));
+        }
+    }
+    keep.sort_by_key(|k| k.1);
+    if keep.len() > FDS_PASSED_MAX {
+        drop.extend(keep.split_off(FDS_PASSED_MAX).into_iter().map(|k| k.0));
+    }
+    (keep, drop)
+}
+
 /// The handles a program may be started with besides its descriptors from 3 up (pre-flight
 /// A24): the pipeline's `job`, its view `ns`, its console connection `tty`, the `session`,
 /// `std`'s own `ctl`, and `fd:0`-`fd:2`.
