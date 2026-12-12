@@ -4,7 +4,9 @@ Status: written for the owner's approval · 2026-12-12.
 
 Written 2026-12-11, from a design talk with the owner the same day. It builds on `main` at a1dea2a
 (phase 7.6 Tasks 1 and 2a merged; the rest of 7.6 is being built); the builder check read it against
-fa9ad5f (7.6 Tasks 2b and 2c merged), which changes nothing here. After the builder check the
+fa9ad5f (7.6 Tasks 2b and 2c merged), which changes nothing here. Rebased on 2026-12-12 onto
+`main` at 6b0b9ef (phase 7.6 closed); the references above (A1, A6, A8, `sumi_proto::homes`,
+`write_passwd`, `write_hashes`) were checked again there. After the builder check the
 designer settled the minor points it raised, marked **[builder check]** below. Nothing here was built or run,
 and no `cargo xtask` was run. Where a claim about the code was checked against the source it says
 "(read)".

@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 1.98 (the workspace toolchain), `no_std` + `alloc`, `blake3 = "=1.8.7"` with `default-features = false, features = ["pure"]` (in the local cargo cache; checked to build offline, 2026-12-12). No other dependency, tests included (a seeded xorshift generator lives in `sim`).
 
-**Spec:** `docs/superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md` at bb11c9f: §5 (the format), §5.2 (the fifteen improvements; items 1–6, 10, 12, 13 are this stage's), §5.3 (commits), §5.4 (objects and trees), §6.3 (the freeing margin), §8.1 (damage), §16 (testing), §17 (invariants K1–K4, K7, K8), §19 (stage 1). Snapshots, clones, purge, limits, service storage, `.versions` and scrub scheduling are later stages; this stage leaves their room (birth commits in every pointer, the volume item's fields) and builds none of them.
+**Spec:** `docs/superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md` on branch `kura-design` (rebased onto `main` at 6b0b9ef, phase 7.6 closed): §5 (the format), §5.2 (the fifteen improvements; items 1–6, 10, 12, 13 are this stage's), §5.3 (commits), §5.4 (objects and trees), §6.3 (the freeing margin), §8.1 (damage), §16 (testing), §17 (invariants K1–K4, K7, K8), §19 (stage 1). Snapshots, clones, purge, limits, service storage, `.versions` and scrub scheduling are later stages; this stage leaves their room (birth commits in every pointer, the volume item's fields) and builds none of them.
 
 ## Global Constraints
 
