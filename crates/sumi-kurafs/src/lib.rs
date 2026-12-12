@@ -6,6 +6,7 @@
 //! - [`gpt`]: finding and writing the GUID partition table.
 //! - `chunks`, `alloc.rs` (`allocator`), `store`: the block store: the chunk map, allocation
 //!   with a freeing margin, metadata written twice, reads that verify and repair.
+//! - `btree`: the copy-on-write B-tree every tree of the pool is.
 //!
 //! This file also holds the types every layer shares.
 #![no_std]
@@ -24,12 +25,16 @@ pub mod format;
 pub mod gpt;
 pub mod sim;
 
-// The block store (Task 3). Only the tests reach it until the tree and the pool (Tasks 4 and 5)
-// use it; drop the `allow`s then. `alloc.rs` is mounted as `allocator`: a module named `alloc`
-// would clash with the `alloc` crate.
+// The block store (Task 3) and the copy-on-write B-tree (Task 4). No public item reaches them
+// before the pool (Task 5): the tree's use of the store keeps only what it calls alive, and
+// without these `allow`s a non-test build still finds a dozen unused items in the store. Task 5
+// drops all four. `alloc.rs` is mounted as `allocator`: a module named `alloc` would clash with
+// the `alloc` crate.
 #[allow(dead_code)]
 #[path = "alloc.rs"]
 mod allocator;
+#[allow(dead_code)]
+mod btree;
 #[allow(dead_code)]
 mod chunks;
 #[allow(dead_code)]
