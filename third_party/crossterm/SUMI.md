@@ -71,7 +71,7 @@ All but the manifest's are behind `target_os = "sumi"` (or widen a `cfg(unix)` t
    cooked line, before the editor set its modes) spun there for ever instead of ending
    (phase 7.5b Task 7 review I-2). With the error returned, reedline goes on without a
    position, its event loop gets the same error from its first poll and returns it, and Fude
-   ends as on Ctrl+D. Checked by the `fude-editor` boot (`sessiontest eof-fude`).
+   ends as on Ctrl+D. Checked by the `fude-nested` boot (`sessiontest eof-fude`; the `fude-editor` boot's until Sumi phase 7.6 Task 8).
 
    What is typed before that Ctrl+D is dropped, not run (phase 7.5b Task 7 re-review n-2;
    the task's report said the opposite). The cursor query's poll takes the keys typed ahead

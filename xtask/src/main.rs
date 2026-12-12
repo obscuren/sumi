@@ -8157,7 +8157,8 @@ mod tests {
                 )
             })
             .expect("the kill window");
-        // Up to the `cgreet` that runs after the window (Task 8's steps follow it).
+        // Up to the `cgreet` that runs after the window, `FUDE_LIBS`' last step (phase 7.7
+        // Task 8's steps and `cother` follow it in `FUDE_SUDO` since phase 7.6 Task 8).
         let after = FUDE_LIBS
             .iter()
             .position(|step| {
@@ -8185,16 +8186,10 @@ mod tests {
         let after = " 40.497  checker  g10.out: cgreet: first 5 uid 1002".to_string();
         // What the program prints once its six bytes are in the page, before it calls them.
         let written = " 39.419  checker  s.out: cgreet: shadow written".to_string();
-        // The steps after the `cgreet` (phase 7.7 Task 9): `cother`'s refusal.
-        let cother = [
-            format!(" 41.210  checker  o1e.out: cother: {OTHER_LINKER_REFUSED}"),
-            " 41.211  checker  o1.out: 126".to_string(),
-        ];
         let run = |last: &[String]| {
             let lines: Vec<&str> = first
                 .iter()
                 .chain(last)
-                .chain(&cother)
                 .map(String::as_str)
                 .collect();
             qemu::replay(steps, &fail_on, &lines)
