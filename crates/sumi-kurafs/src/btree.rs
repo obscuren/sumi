@@ -776,6 +776,8 @@ impl Tree {
     }
 
     /// The items from `from` (inclusive) to `to` (exclusive), at most `max`, in key order.
+    // For the tests, and Task 6's directory listings.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn range<D: Disk>(
         &mut self,
         cache: &mut NodeCache,

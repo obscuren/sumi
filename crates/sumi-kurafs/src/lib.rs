@@ -25,25 +25,23 @@ pub mod format;
 pub mod gpt;
 pub mod sim;
 
-// The block store (Task 3) and the copy-on-write B-tree (Task 4). No public item reaches them
-// before the pool (Task 5): the tree's use of the store keeps only what it calls alive, and
-// without these `allow`s a non-test build still finds a dozen unused items in the store. Task 5
-// drops all four. `alloc.rs` is mounted as `allocator`: a module named `alloc` would clash with
-// the `alloc` crate.
-#[allow(dead_code)]
+// The engine: the block store (Task 3), the copy-on-write B-tree (Task 4), the pool (Task 5).
+// `alloc.rs` is mounted as `allocator`: a module named `alloc` would clash with the `alloc`
+// crate.
 #[path = "alloc.rs"]
 mod allocator;
-#[allow(dead_code)]
 mod btree;
-#[allow(dead_code)]
 mod chunks;
-#[allow(dead_code)]
+mod pool;
+mod ring;
+mod space;
 mod store;
 
 #[cfg(test)]
 mod tests;
 
 pub use disk::{Disk, DiskError, Partition};
+pub use pool::{FormatOptions, Pool, RootInfo, Usage};
 
 /// The size of a block, the unit the pool is laid out and checksummed in.
 pub const BLOCK: usize = 4096;

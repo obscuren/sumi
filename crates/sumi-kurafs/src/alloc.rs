@@ -15,6 +15,11 @@
 //! may go below the margin, so a full pool can always free.
 //!
 //! [`Alloc`] owns the [`ChunkMap`], so a chunk has a bit vector exactly while the map holds it.
+//!
+//! For the pool's commit (Task 5, pool.rs "Free space on disk"): while logging is on, every
+//! allocation is logged; [`Alloc::masked_bitmap`] is a chunk's vector without the logged
+//! extents, [`Alloc::free_now`] frees a logged extent replaced before any root saw it, and
+//! [`Alloc::mark_used`] marks what an open finds reachable.
 
 use crate::chunks::{Chunk, ChunkKind, ChunkMap};
 use crate::format::{PROFILE_DUP, PTR_BLOCKS_MAX};
@@ -27,6 +32,8 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Normal,
+    // Task 6 allocates with it (unlink, truncate, volume removal); the tests do now.
+    #[cfg_attr(not(test), allow(dead_code))]
     Freeing,
 }
 
@@ -128,6 +135,12 @@ pub(crate) struct Alloc {
     /// Chunks whose bit vector changed, or that were made or given back, since the last
     /// [`Alloc::take_changed`].
     changed: BTreeSet<u64>,
+    /// While on, every allocation is logged (the pool turns it on for a commit's metadata
+    /// phase: its bitmaps, pool tree and chunk tree).
+    logging: bool,
+    /// The logged allocations still allocated, `addr -> blocks`: what the commit being written
+    /// has allocated for its own metadata. [`Alloc::masked_bitmap`] leaves them out.
+    log: BTreeMap<u64, u16>,
 }
 
 impl Alloc {
@@ -144,6 +157,8 @@ impl Alloc {
             pending: BTreeMap::new(),
             pending_at: BTreeMap::new(),
             changed: BTreeSet::new(),
+            logging: false,
+            log: BTreeMap::new(),
         }
     }
 
@@ -218,7 +233,11 @@ impl Alloc {
         space.used += n;
         space.hint = (off + n) % cb;
         self.changed.insert(index);
-        Ok(index * cb + off)
+        let addr = index * cb + off;
+        if self.logging {
+            self.log.insert(addr, blocks);
+        }
+        Ok(addr)
     }
 
     /// Takes back an allocation nothing points to yet (a write that failed).
@@ -237,6 +256,7 @@ impl Alloc {
             }
             space.used = space.used.saturating_sub(n);
             self.changed.insert(index);
+            self.unlog(addr, blocks);
         }
     }
 
@@ -294,6 +314,87 @@ impl Alloc {
         Ok(())
     }
 
+    /// Frees an allocated extent that no root has seen: one the commit being written allocated
+    /// and has replaced already. `Invalid` (a caller's bug) unless every block is allocated and
+    /// none is pending.
+    pub(crate) fn free_now(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        if self.overlaps_pending(addr, n) {
+            return Err(Error::Invalid);
+        }
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        if !space.all(off, n, true) {
+            return Err(Error::Invalid);
+        }
+        for b in off..off + n {
+            space.put(b, false);
+        }
+        space.used = space.used.saturating_sub(n);
+        self.changed.insert(index);
+        self.unlog(addr, blocks);
+        Ok(())
+    }
+
+    /// Marks an extent allocated: a block the newest root reaches, found when a pool is opened.
+    /// Blocks already allocated stay so; a chunk whose bit vector changes is a change. `Invalid`
+    /// for an extent the map cannot place.
+    pub(crate) fn mark_used(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        let mut flipped = false;
+        for b in off..off + n {
+            if !space.get(b) {
+                space.put(b, true);
+                space.used += 1;
+                flipped = true;
+            }
+        }
+        if flipped {
+            self.changed.insert(index);
+        }
+        Ok(())
+    }
+
+    /// Turns the log of allocations on or off; what it holds stays.
+    pub(crate) fn set_logging(&mut self, on: bool) {
+        self.logging = on;
+    }
+
+    /// Forgets the logged allocations (the commit that made them is durable).
+    pub(crate) fn clear_log(&mut self) {
+        self.log.clear();
+    }
+
+    /// Whether exactly `addr..addr + blocks` is a logged allocation.
+    pub(crate) fn is_logged(&self, addr: u64, blocks: u16) -> bool {
+        self.log.get(&addr) == Some(&blocks)
+    }
+
+    fn unlog(&mut self, addr: u64, blocks: u16) {
+        if self.is_logged(addr, blocks) {
+            self.log.remove(&addr);
+        }
+    }
+
+    /// Chunk `index`'s bit vector without the logged allocations: the chunk's allocation as it
+    /// stood before the commit being written started on its own metadata.
+    pub(crate) fn masked_bitmap(&self, index: u64) -> Option<Vec<u8>> {
+        let space = self.spaces.get(&index)?;
+        let mut bits = space.bits.clone();
+        let cb = self.map.chunk_blocks();
+        let lo = index.checked_mul(cb)?;
+        let hi = lo.checked_add(cb)?;
+        for (&addr, &blocks) in self.log.range(lo..hi) {
+            let off = addr - lo;
+            for b in off..off.saturating_add(u64::from(blocks)).min(cb) {
+                if let Some(x) = bits.get_mut(byte(b)) {
+                    *x &= !(1 << (b % 8));
+                }
+            }
+        }
+        Some(bits)
+    }
+
     /// Unallocated blocks inside chunks plus the data region's blocks no chunk uses.
     pub(crate) fn free_blocks(&self) -> u64 {
         let cb = self.map.chunk_blocks();
@@ -321,6 +422,8 @@ impl Alloc {
     }
 
     /// Chunk `index`'s bit vector (`chunk_blocks / 8` bytes, layout in the module header).
+    // For the tests, and Task 9's check.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bitmap(&self, index: u64) -> Option<&[u8]> {
         self.spaces.get(&index).map(|s| &s.bits[..])
     }

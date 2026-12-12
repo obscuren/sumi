@@ -1,0 +1,1077 @@
+//! The pool (spec §5.1, §5.3, §5.2 items 2 and 3): format, open, commit and the ring of kept
+//! roots. Invariants K1, K3 and K4 live here.
+//!
+//! # Layout
+//!
+//! In pool blocks (`n` = the pool's blocks, from the label): label A at 0, ring A at 1..=74, the
+//! data region (the chunks) at 256 .. n - 256, ring B at n - 75 ..= n - 2, label B at n - 1. A
+//! commit's root is a slot: its number and time, the feature flags, the roots of the chunk tree
+//! and the pool tree, the SYSTEM chunks the chunk tree lives in, and the devices.
+//!
+//! # A commit (K3)
+//!
+//! Commit `N` (numbered above every root it could meet; see "Numbers"):
+//! 1. Writes every dirty tree with `birth = N`: (Tasks 6 and 7: the volume trees and file data
+//!    first), then the bitmaps of the chunks whose allocation changed, then the chunk tree and
+//!    the pool tree, again and again until neither has anything left to write (below).
+//! 2. Flushes.
+//! 3. Writes the slot to ring A, then ring B, at position `N % 64`, and when it is due (ring.rs)
+//!    at a timed position too.
+//! 4. Flushes. Only now does `commit` return `Ok(N)`.
+//!
+//! The recorded time is `max(now_ns, the time of the newest root)`, so it never goes back. A cut
+//! before the second flush leaves the old root: every block step 1 wrote was free in every kept
+//! root, and the slot positions written hold the oldest recent root and the oldest timed one,
+//! never the root this commit stands on. A cut after it leaves `N`.
+//!
+//! # Free space on disk (decision 8)
+//!
+//! The allocator's bits are kept on disk as bitmap pages (`TY_SPACE`, space.rs), rewritten in a
+//! commit only for chunks whose bits changed since the last commit. Writing them changes the
+//! allocation, and so does writing the trees; the fixpoint is cut this way:
+//! - While a commit writes its own metadata (bitmaps, chunk tree, pool tree: the *metadata
+//!   phase*) the allocator logs what it allocates. A bitmap page records the chunk's bits
+//!   **without** those logged blocks: allocation as it stood before the metadata phase.
+//! - Open loads the bitmaps, then marks allocated every block the newest root's chunk tree and
+//!   pool tree reach and the bitmap pages themselves (a walk of the two small trees), then
+//!   replays the pending lists. The logged blocks still in use are exactly blocks that walk
+//!   reaches, so open rebuilds the allocation the pool had when the commit was made; the tests
+//!   check it equals what the kept roots reach plus what is pending.
+//! - A block the metadata phase wrote and replaced again (a node of the pool tree written in one
+//!   pass and changed in the next, a bitmap page rewritten on a retry) was never in a durable
+//!   root: it is freed at once, and it is in no bitmap. Every other replaced block is released:
+//!   pending, under a `TY_PENDING` item of `N`.
+//! - The chunk tree and the pool tree are written in rounds: writing them allocates (perhaps a
+//!   new chunk: a `TY_CHUNK` item) and replaces old nodes (more `TY_PENDING` items), so each
+//!   round writes what the last one changed, until a round changes nothing.
+//!
+//! # Release (K1, K4)
+//!
+//! A block released in commit `N` becomes free once no kept root (a valid slot in either ring)
+//! has a commit below `N`. This is judged after a commit's slot is durable (it may have replaced
+//! the oldest root), and at open; the freed lists' `TY_PENDING` items go in the next commit.
+//! Empty chunks are then given back. The ring keeps the 64 newest roots and timed roots back
+//! five minutes, so a freed block waits at least 64 commits and the ring's five minutes.
+//!
+//! **Pressure.** When a commit runs out of space (a `Normal` allocation fails), the pool zeroes
+//! every slot but the [`KEEP_FLOOR`] newest roots' in both rings, flushes, releases what that
+//! allows, records `Event::KeepShortened { floor: 4 }` and tries once more: the second attempt
+//! goes on from the first (what it wrote stays written; the log still holds it).
+//!
+//! # Numbers
+//!
+//! `format` writes commit 0. A commit is numbered one above the root it stands on, or one more
+//! when that number's recent position holds that very root: after a rewind to the oldest
+//! recent root, the next number above every dropped root can land on it, and a cut in that
+//! commit's slot write would leave no root at all.
+//!
+//! # Open and rewind
+//!
+//! `open` reads label A (else label B at the disk's last block), takes the pool's size from it
+//! (rings and label B are found from the recorded size; a shorter disk is `Damaged`), reads both
+//! rings and takes the valid slot with the highest commit. `open_at` takes a given commit; in
+//! `ReadWrite` it first zeroes every slot newer than it in both rings and flushes, so those
+//! roots never come back and their blocks, free in the older root's bitmaps, are never theirs
+//! again; its next commit is numbered above every slot that was valid.
+//!
+//! # Read-only, and a failed pool (decision 10)
+//!
+//! A pool opened `ReadOnly` never writes: its store repairs only what it returns, and every
+//! change and `commit` is `Error::ReadOnly`. A tree change that fails with anything but
+//! `TooBig`, and a commit that fails with anything at all (`NoSpace` after the shortened keep
+//! included), may leave half a change in memory: the pool is then **failed**, and every later
+//! call but `into_disk`, `kept_roots`, `last_commit`, `usage` and `take_events` is
+//! `Error::Invalid`. (`ReadOnly`, and `Invalid` for a call refused before it touched anything,
+//! leave the pool as it was.) A failed pool's disk holds the last commit that returned `Ok`, or
+//! the one that failed if its slot went through: the owner reopens it.
+
+use crate::allocator::Purpose;
+use crate::btree::{NodeCache, NodeRef, Tree};
+use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
+use crate::format::{
+    BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
+    Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEVICE, TY_PENDING, TY_SPACE,
+};
+use crate::ring::{COPIES, Held, KEEP_FLOOR, RING_SLOTS, Ring, read_ring, recent_pos, slot_block};
+use crate::space::{
+    DEVICE_ID, PENDING_PER_ITEM, bitmap_bytes, chunk_key, decode_chunk, decode_pending, decode_ptr,
+    device_key, device_value_ok, encode_chunk, encode_device, encode_pending, encode_ptr, page,
+    pages, pending_key, space_key,
+};
+use crate::store::Store;
+use crate::{
+    BLOCK, Damage, DamageKind, Disk, DiskError, Error, Event, MIN_POOL_BYTES, Mode, OpenError,
+};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
+/// The `ro_compat` bits this build knows (none in v1). Unknown ones: read-only.
+pub(crate) const KNOWN_RO_COMPAT: u64 = 0;
+/// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
+pub(crate) const KNOWN_INCOMPAT: u64 = 0;
+
+/// A `TY_PENDING` item as open reads it: the commit it was freed in, its sequence number, its
+/// extents.
+type PendingList = (u64, u64, Vec<(u64, u16)>);
+
+/// The most rounds of chunk-tree and pool-tree writes one commit takes; it needs two or three.
+const SETTLE_ROUNDS: usize = 32;
+
+/// The item type the tests put in the pool tree (decision 11). Never written by the library.
+#[cfg(test)]
+pub(crate) const TY_TEST: u8 = 200;
+
+/// What `format` needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatOptions {
+    pub pool_uuid: [u8; 16],
+    pub device_uuid: [u8; 16],
+    /// The time commit 0 records.
+    pub now_ns: u64,
+}
+
+/// A kept root: a commit a valid slot holds, and the time it recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootInfo {
+    pub commit: u64,
+    pub time_ns: u64,
+}
+
+/// The pool's space, in blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    /// The pool's size, from its label.
+    pub pool_blocks: u64,
+    /// Free blocks (pending ones count as used): unallocated blocks in chunks plus the data
+    /// region's blocks no chunk uses.
+    pub free_blocks: u64,
+    /// Free blocks only freeing operations may take.
+    pub margin_blocks: u64,
+    /// Blocks released but still kept for older roots.
+    pub pending_blocks: u64,
+}
+
+/// An open pool.
+pub struct Pool<D: Disk> {
+    pub(crate) store: Store<D>,
+    pub(crate) cache: NodeCache,
+    pub(crate) chunk_tree: Tree,
+    pub(crate) pool_tree: Tree,
+    label: Label,
+    mode: Mode,
+    /// What the rings hold on disk.
+    ring: Ring,
+    /// The newest durable root: what the trees were read from or last committed as.
+    last: u64,
+    /// The time to record at least: no commit records an earlier one than a root it has seen.
+    time: u64,
+    /// The lowest number the next commit may take.
+    next: u64,
+    compat: u64,
+    ro_compat: u64,
+    devices: Vec<DeviceEntry>,
+    /// The chunk tree's `TY_CHUNK` items, as the (in-memory) chunk tree holds them.
+    chunk_items: BTreeMap<u64, Chunk>,
+    /// The pool tree's `TY_PENDING` items: commit freed in -> their sequence numbers.
+    pend_items: BTreeMap<u64, Vec<u64>>,
+    /// Pending lists made free whose items the next commit deletes.
+    freed_lists: BTreeSet<u64>,
+    /// Extents released in the commit being written (pending under its number).
+    pend_new: Vec<(u64, u16)>,
+    /// How many of `pend_new` the pool tree's items hold.
+    pend_synced: usize,
+    /// Chunks whose bitmap the commit being written writes (or deletes).
+    dirty_chunks: BTreeSet<u64>,
+    failed: bool,
+    events: Vec<Event>,
+}
+
+fn damaged(addr: u64, what: DamageKind) -> Error {
+    Error::Damaged(Damage {
+        addr,
+        what,
+        vol: None,
+        obj: None,
+    })
+}
+
+fn open_damaged(addr: u64) -> OpenError {
+    OpenError::Damaged(Damage {
+        addr,
+        what: DamageKind::Decode,
+        vol: None,
+        obj: None,
+    })
+}
+
+/// An error met while opening, as the open's error.
+fn open_err(e: Error) -> OpenError {
+    match e {
+        Error::Damaged(d) => OpenError::Damaged(d),
+        Error::Disk(d) => OpenError::Disk(d),
+        _ => open_damaged(0),
+    }
+}
+
+/// `chunk_blocks = clamp(prev_power_of_two(data_region_blocks / 64), 256, 262 144)`.
+fn chunk_blocks_for(region: u64) -> u64 {
+    let x = region / 64;
+    let p = if x == 0 {
+        0
+    } else {
+        1u64 << (63 - x.leading_zeros())
+    };
+    p.clamp(CHUNK_MIN, CHUNK_MAX)
+}
+
+/// A tree's root pointer once it is written.
+fn written_root(tree: &Tree) -> Result<BlockPtr, Error> {
+    match tree.root {
+        NodeRef::Disk(p) => Ok(p),
+        NodeRef::Dirty(_) => Err(Error::Invalid),
+    }
+}
+
+/// [`Tree::walk`] that stops at the first damaged node, with its damage: the node is read
+/// again to tell a bad checksum or a disk error from a node that does not decode.
+fn walk_strict<D: Disk>(
+    tree: &mut Tree,
+    cache: &mut NodeCache,
+    store: &mut Store<D>,
+    f: &mut dyn FnMut(&BlockPtr, &Node) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut bad: Option<BlockPtr> = None;
+    let walked = tree.walk(cache, store, &mut |ptr, node| match node {
+        Some(node) => f(ptr, node),
+        None => {
+            bad = Some(*ptr);
+            Err(Error::Invalid)
+        }
+    });
+    let Some(ptr) = bad else {
+        return walked;
+    };
+    Err(match store.read(&ptr) {
+        Err(e) => e,
+        Ok(bytes) => {
+            let what = match <&[u8; BLOCK]>::try_from(bytes.as_slice()) {
+                Ok(b) => Node::decode(b, tree.id).err().unwrap_or(DamageKind::Tree),
+                Err(_) => DamageKind::Decode,
+            };
+            damaged(ptr.addr, what)
+        }
+    })
+}
+
+/// The label at block 0, else the one at the disk's last block.
+fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
+    let blocks = disk.size() / BLOCK as u64;
+    if blocks == 0 {
+        return Err(OpenError::NotKura);
+    }
+    let mut buf = [0u8; BLOCK];
+    for at in [0, blocks - 1] {
+        match disk.read(at * BLOCK as u64, &mut buf) {
+            Ok(()) => {}
+            Err(DiskError::Io) => continue,
+            Err(e) => return Err(OpenError::Disk(e)),
+        }
+        if let Ok(label) = Label::decode(&buf) {
+            if label.version != FORMAT_VERSION {
+                return Err(OpenError::Unsupported);
+            }
+            return Ok(label);
+        }
+    }
+    Err(OpenError::NotKura)
+}
+
+impl<D: Disk> Pool<D> {
+    /// Makes a new, empty pool on `disk`, which is the pool's own range (a `Partition`): its
+    /// size, a multiple of `BLOCK` of at least `MIN_POOL_BYTES`, else `Invalid`. Writes commit 0
+    /// at `opts.now_ns`, then the labels.
+    pub fn format(disk: D, opts: &FormatOptions) -> Result<Pool<D>, Error> {
+        let size = disk.size();
+        if size < MIN_POOL_BYTES || !size.is_multiple_of(BLOCK as u64) {
+            return Err(Error::Invalid);
+        }
+        let n = size / BLOCK as u64;
+        let region = n
+            .checked_sub(DATA_START + DATA_TAIL)
+            .ok_or(Error::Invalid)?;
+        let chunk_blocks = chunk_blocks_for(region);
+        let mut store = Store::new(disk, ChunkMap::new(n, chunk_blocks)?)?;
+        let label = Label {
+            version: FORMAT_VERSION,
+            pool_uuid: opts.pool_uuid,
+            pool_blocks: n,
+            chunk_blocks,
+            created_ns: opts.now_ns,
+        };
+        // What an earlier pool left goes first: its labels and both rings.
+        let zero = [0u8; BLOCK];
+        store.write_block(0, &zero)?;
+        store.write_block(n - 1, &zero)?;
+        for copy in 0..COPIES {
+            for pos in 0..RING_SLOTS {
+                store.write_block(slot_block(n, copy, pos), &zero)?;
+            }
+        }
+        store.flush()?;
+        let mut cache = NodeCache::new();
+        let chunk_tree = Tree::new_empty(CHUNK_TREE, &mut cache);
+        let pool_tree = Tree::new_empty(POOL_TREE, &mut cache);
+        let device = DeviceEntry {
+            id: DEVICE_ID,
+            uuid: opts.device_uuid,
+            blocks: n,
+        };
+        let mut pool = Pool {
+            store,
+            cache,
+            chunk_tree,
+            pool_tree,
+            label,
+            mode: Mode::ReadWrite,
+            ring: Ring::new(),
+            last: 0,
+            time: opts.now_ns,
+            next: 0,
+            compat: 0,
+            ro_compat: 0,
+            devices: alloc::vec![device],
+            chunk_items: BTreeMap::new(),
+            pend_items: BTreeMap::new(),
+            freed_lists: BTreeSet::new(),
+            pend_new: Vec::new(),
+            pend_synced: 0,
+            dirty_chunks: BTreeSet::new(),
+            failed: false,
+            events: Vec::new(),
+        };
+        pool.chunk_tree.insert(
+            &mut pool.cache,
+            &mut pool.store,
+            device_key(DEVICE_ID),
+            &encode_device(&device),
+        )?;
+        pool.commit_as(0, opts.now_ns)?;
+        // The labels last: a disk cut before them holds no pool.
+        let bytes = label.encode();
+        pool.store.write_block(0, &bytes)?;
+        pool.store.write_block(n - 1, &bytes)?;
+        pool.store.flush()?;
+        Ok(pool)
+    }
+
+    /// Opens the pool on `disk` at its newest root.
+    pub fn open(disk: D, mode: Mode) -> Result<Pool<D>, OpenError> {
+        Self::open_inner(disk, None, mode)
+    }
+
+    /// Opens the pool on `disk` at kept root `commit` (`NoSuchRoot` if no valid slot holds it).
+    /// In `ReadWrite` this is a rewind: the newer roots are dropped from the disk first.
+    pub fn open_at(disk: D, commit: u64, mode: Mode) -> Result<Pool<D>, OpenError> {
+        Self::open_inner(disk, Some(commit), mode)
+    }
+
+    fn open_inner(mut disk: D, at: Option<u64>, mode: Mode) -> Result<Pool<D>, OpenError> {
+        let label = read_label(&mut disk)?;
+        let n = label.pool_blocks;
+        let bytes = n.checked_mul(BLOCK as u64).ok_or(open_damaged(0))?;
+        if bytes < MIN_POOL_BYTES || disk.size() < bytes {
+            return Err(open_damaged(0));
+        }
+        let map = ChunkMap::new(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
+        let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
+        let newest = found.ring.newest().ok_or(OpenError::NoSuchRoot)?;
+        let chosen = at.unwrap_or(newest.commit);
+        let slot = found
+            .slots
+            .get(&chosen)
+            .ok_or(OpenError::NoSuchRoot)?
+            .clone();
+        if slot.incompat & !KNOWN_INCOMPAT != 0 {
+            return Err(OpenError::Unsupported);
+        }
+        if mode == Mode::ReadWrite && slot.ro_compat & !KNOWN_RO_COMPAT != 0 {
+            return Err(OpenError::Unsupported);
+        }
+        let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
+        store.set_read_only(mode == Mode::ReadOnly);
+        let kept = found.ring.kept();
+        let time = kept.iter().map(|h| h.time_ns).max().unwrap_or(slot.time_ns);
+        let mut pool = Pool {
+            store,
+            cache: NodeCache::new(),
+            chunk_tree: Tree::open(CHUNK_TREE, slot.chunk_root),
+            pool_tree: Tree::open(POOL_TREE, slot.pool_root),
+            label,
+            mode,
+            ring: found.ring,
+            last: chosen,
+            time,
+            next: newest.commit.saturating_add(1),
+            compat: slot.compat,
+            ro_compat: slot.ro_compat,
+            devices: slot.devices.clone(),
+            chunk_items: BTreeMap::new(),
+            pend_items: BTreeMap::new(),
+            freed_lists: BTreeSet::new(),
+            pend_new: Vec::new(),
+            pend_synced: 0,
+            dirty_chunks: BTreeSet::new(),
+            failed: false,
+            events: Vec::new(),
+        };
+        pool.load(&slot).map_err(open_err)?;
+        if mode == Mode::ReadWrite && chosen < newest.commit {
+            pool.drop_newer(chosen).map_err(open_err)?;
+        }
+        pool.release_kept().map_err(open_err)?;
+        Ok(pool)
+    }
+
+    /// Rebuilds the chunk map and the allocation from the root `slot` names (module header).
+    fn load(&mut self, slot: &Slot) -> Result<(), Error> {
+        let bad = |addr| damaged(addr, DamageKind::Decode);
+        for b in &slot.bootstrap {
+            let kind = ChunkKind::from_u8(b.kind).filter(|&k| k == ChunkKind::System);
+            let Some(kind) = kind else {
+                return Err(bad(0));
+            };
+            let chunk = Chunk {
+                index: b.index,
+                kind,
+                profile: b.profile,
+                stripes: b.stripes,
+            };
+            self.store
+                .space_mut()
+                .add_chunk(chunk)
+                .map_err(|w| damaged(0, w))?;
+        }
+        // The chunk tree, read through the bootstrap chunks.
+        let mut reached: Vec<BlockPtr> = Vec::new();
+        let mut chunks: Vec<Chunk> = Vec::new();
+        walk_strict(
+            &mut self.chunk_tree,
+            &mut self.cache,
+            &mut self.store,
+            &mut |ptr, node| {
+                reached.push(*ptr);
+                if let Node::Leaf { items, .. } = node {
+                    for (k, v) in items {
+                        match k.ty {
+                            TY_CHUNK if k.off == 0 => chunks
+                                .push(decode_chunk(k.obj, v).map_err(|w| damaged(ptr.addr, w))?),
+                            TY_DEVICE if k.off == 0 && device_value_ok(v) => {}
+                            _ => return Err(bad(ptr.addr)),
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let root = slot.chunk_root.addr;
+        for c in &chunks {
+            if c.kind == ChunkKind::System {
+                if self.store.chunks().get(c.index) != Some(c) {
+                    return Err(bad(root));
+                }
+            } else {
+                self.store
+                    .space_mut()
+                    .add_chunk(*c)
+                    .map_err(|w| damaged(root, w))?;
+            }
+            self.chunk_items.insert(c.index, *c);
+        }
+        let all_named = self
+            .store
+            .chunks()
+            .iter()
+            .all(|c| self.chunk_items.get(&c.index) == Some(c));
+        if !all_named {
+            return Err(bad(root));
+        }
+
+        // The pool tree: the bitmap pages and the pending lists.
+        let mut space: BTreeMap<(u64, u64), BlockPtr> = BTreeMap::new();
+        let mut lists: Vec<PendingList> = Vec::new();
+        walk_strict(
+            &mut self.pool_tree,
+            &mut self.cache,
+            &mut self.store,
+            &mut |ptr, node| {
+                reached.push(*ptr);
+                if let Node::Leaf { items, .. } = node {
+                    for (k, v) in items {
+                        let w = |what| damaged(ptr.addr, what);
+                        match k.ty {
+                            TY_SPACE => {
+                                space.insert((k.obj, k.off), decode_ptr(v).map_err(w)?);
+                            }
+                            TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
+                            // Volumes and the rest: their owners read them.
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+
+        // The bitmaps: every page of a chunk, or none (a chunk made by the last commit's own
+        // metadata, which the walk above covers).
+        let cb = self.store.chunks().chunk_blocks();
+        let per_chunk = pages(cb);
+        for (&(index, p), ptr) in &space {
+            if p >= per_chunk || self.store.chunks().get(index).is_none() {
+                return Err(bad(ptr.addr));
+            }
+        }
+        let indexes: Vec<u64> = self.store.chunks().iter().map(|c| c.index).collect();
+        let len = bitmap_bytes(cb);
+        for index in indexes {
+            let ptrs: Vec<BlockPtr> = (0..per_chunk)
+                .filter_map(|p| space.get(&(index, p)).copied())
+                .collect();
+            let Some(first) = ptrs.first() else {
+                continue;
+            };
+            if ptrs.len() as u64 != per_chunk {
+                return Err(bad(first.addr));
+            }
+            let mut bits = Vec::with_capacity(ptrs.len() * BLOCK);
+            for p in &ptrs {
+                if p.kind != KIND_BITMAP || p.blocks != 1 || p.level != 0 {
+                    return Err(bad(p.addr));
+                }
+                bits.extend_from_slice(&self.store.read(p)?);
+                reached.push(*p);
+            }
+            if bits
+                .get(len..)
+                .is_none_or(|tail| tail.iter().any(|&b| b != 0))
+            {
+                return Err(bad(first.addr));
+            }
+            bits.truncate(len);
+            self.store
+                .space_mut()
+                .load_bitmap(index, &bits)
+                .map_err(|_| bad(first.addr))?;
+        }
+        for p in &reached {
+            self.store
+                .space_mut()
+                .mark_used(p.addr, p.blocks)
+                .map_err(|_| bad(p.addr))?;
+        }
+        for (freed_in, seq, extents) in lists {
+            if freed_in > self.last {
+                return Err(bad(root));
+            }
+            for (addr, blocks) in extents {
+                self.store
+                    .release(addr, blocks, freed_in)
+                    .map_err(|_| bad(addr))?;
+            }
+            self.pend_items.entry(freed_in).or_default().push(seq);
+        }
+        Ok(())
+    }
+
+    /// Zeroes every slot newer than `commit` in both rings and flushes (a rewind).
+    fn drop_newer(&mut self, commit: u64) -> Result<(), Error> {
+        self.zero_slots(|h| h.commit > commit)
+    }
+
+    /// Zeroes the slots `drop` picks in both rings, flushes, and forgets them.
+    fn zero_slots(&mut self, drop: impl Fn(&Held) -> bool) -> Result<(), Error> {
+        let n = self.label.pool_blocks;
+        let zero = [0u8; BLOCK];
+        let mut gone = Vec::new();
+        for copy in 0..COPIES {
+            for pos in 0..RING_SLOTS {
+                if self.ring.get(copy, pos).is_some_and(|h| drop(&h)) {
+                    self.store.write_block(slot_block(n, copy, pos), &zero)?;
+                    gone.push((copy, pos));
+                }
+            }
+        }
+        self.store.flush()?;
+        for (copy, pos) in gone {
+            self.ring.put(copy, pos, None);
+        }
+        Ok(())
+    }
+
+    /// The kept roots: every commit a valid slot holds, oldest first.
+    pub fn kept_roots(&self) -> Vec<RootInfo> {
+        self.ring
+            .kept()
+            .into_iter()
+            .map(|h| RootInfo {
+                commit: h.commit,
+                time_ns: h.time_ns,
+            })
+            .collect()
+    }
+
+    /// The newest root's commit: what the pool was opened at or last committed.
+    pub fn last_commit(&self) -> u64 {
+        self.last
+    }
+
+    pub fn usage(&self) -> Usage {
+        Usage {
+            pool_blocks: self.label.pool_blocks,
+            free_blocks: self.store.free_blocks(),
+            margin_blocks: self.store.margin(),
+            pending_blocks: self.store.space().pending_blocks(),
+        }
+    }
+
+    /// What the pool did by itself since the last call: repairs, a shortened keep.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        let mut out = self.store.take_events();
+        out.append(&mut self.events);
+        out
+    }
+
+    /// The disk, for a reopen.
+    pub fn into_disk(self) -> D {
+        self.store.into_disk()
+    }
+
+    /// Whether the pool may change: `Invalid` when it failed, `ReadOnly` when read-only.
+    pub(crate) fn writable(&self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Invalid);
+        }
+        if self.mode == Mode::ReadOnly {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Whether the pool may be read: `Invalid` when it failed.
+    // For the tests, and Task 6's volume calls.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn usable(&self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// The result of a tree change: any error but `TooBig` may have left half a change, so it
+    /// fails the pool.
+    // For the tests, and Task 6's volume calls.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn changed<T>(&mut self, r: Result<T, Error>) -> Result<T, Error> {
+        if r.as_ref().is_err_and(|e| *e != Error::TooBig) {
+            self.failed = true;
+        }
+        r
+    }
+
+    /// Makes every change so far durable as a new root, recorded at `max(now_ns, the newest
+    /// root's time)`; returns its commit number. See the module header.
+    pub fn commit(&mut self, now_ns: u64) -> Result<u64, Error> {
+        self.writable()?;
+        let mut n = self.next;
+        if self.ring.holds(recent_pos(n), self.last) {
+            n = n.checked_add(1).ok_or(Error::Invalid)?;
+        }
+        let time = now_ns.max(self.time);
+        let r = self.commit_as(n, time);
+        if r.is_err() {
+            self.failed = true;
+        }
+        r.map(|()| n)
+    }
+
+    /// The commit protocol for commit `n` at `time`.
+    fn commit_as(&mut self, n: u64, time: u64) -> Result<(), Error> {
+        match self.write_trees(n) {
+            Err(Error::NoSpace) => {
+                self.shorten_keep()?;
+                self.write_trees(n)?;
+            }
+            r => r?,
+        }
+        self.store.space_mut().set_logging(false);
+        self.store.flush()?;
+
+        let bytes = self.slot(n, time)?.encode()?;
+        let pool_blocks = self.label.pool_blocks;
+        let recent = recent_pos(n);
+        let timed = self
+            .ring
+            .timed_target(time)
+            .filter(|&p| !self.ring.holds(p, self.last));
+        for copy in 0..COPIES {
+            for pos in core::iter::once(recent).chain(timed) {
+                self.store
+                    .write_block(slot_block(pool_blocks, copy, pos), &bytes)?;
+            }
+        }
+        self.store.flush()?;
+
+        // Commit n is durable.
+        let held = Some(Held {
+            commit: n,
+            time_ns: time,
+        });
+        for copy in 0..COPIES {
+            for pos in core::iter::once(recent).chain(timed) {
+                self.ring.put(copy, pos, held);
+            }
+        }
+        self.last = n;
+        self.time = time;
+        self.next = n.checked_add(1).ok_or(Error::Invalid)?;
+        if !self.pend_new.is_empty() {
+            let items = self.pend_new.len().div_ceil(PENDING_PER_ITEM) as u64;
+            self.pend_items.insert(n, (0..items).collect());
+        }
+        self.pend_new.clear();
+        self.pend_synced = 0;
+        self.dirty_chunks.clear();
+        self.store.space_mut().clear_log();
+        self.release_kept()
+    }
+
+    /// The slot of commit `n` at `time`, once its trees are written.
+    fn slot(&self, n: u64, time: u64) -> Result<Slot, Error> {
+        let bootstrap = self
+            .store
+            .chunks()
+            .iter()
+            .filter(|c| c.kind == ChunkKind::System)
+            .map(|c| BootstrapChunk {
+                index: c.index,
+                kind: CHUNK_SYSTEM,
+                profile: c.profile,
+                stripes: c.stripes,
+            })
+            .collect();
+        Ok(Slot {
+            commit: n,
+            time_ns: time,
+            compat: self.compat,
+            ro_compat: self.ro_compat,
+            incompat: 0,
+            chunk_root: written_root(&self.chunk_tree)?,
+            pool_root: written_root(&self.pool_tree)?,
+            bootstrap,
+            devices: self.devices.clone(),
+        })
+    }
+
+    /// Step 1 of a commit: every dirty tree and bitmap written as commit `n`. On an error what
+    /// was written stays written and a second call goes on from it.
+    fn write_trees(&mut self, n: u64) -> Result<(), Error> {
+        // The volume phase (Tasks 6 and 7: volume trees, file data) goes here, before the log
+        // is on: what it allocates belongs in this commit's bitmaps.
+
+        // The metadata phase.
+        self.store.space_mut().set_logging(true);
+        let changed = self.store.space_mut().take_changed();
+        self.dirty_chunks.extend(changed);
+        self.drop_freed_lists()?;
+        self.write_bitmaps(n)?;
+        for _ in 0..SETTLE_ROUNDS {
+            self.sync_chunk_items()?;
+            self.sync_pending_items(n)?;
+            if !self.chunk_tree.is_dirty() && !self.pool_tree.is_dirty() {
+                return Ok(());
+            }
+            let mut released = Vec::new();
+            self.chunk_tree
+                .write_dirty(&mut self.cache, &mut self.store, n, &mut released)?;
+            self.retire_all(&mut released, n)?;
+            self.pool_tree
+                .write_dirty(&mut self.cache, &mut self.store, n, &mut released)?;
+            self.retire_all(&mut released, n)?;
+        }
+        Err(Error::Invalid)
+    }
+
+    /// A block the commit being written replaced: freed at once if this commit's metadata
+    /// phase wrote it (no durable root has it), else pending under `n`.
+    fn retire(&mut self, p: BlockPtr, n: u64) -> Result<(), Error> {
+        if self.store.space().is_logged(p.addr, p.blocks) {
+            return self.store.space_mut().free_now(p.addr, p.blocks);
+        }
+        self.store.release(p.addr, p.blocks, n)?;
+        self.pend_new.push((p.addr, p.blocks));
+        Ok(())
+    }
+
+    fn retire_all(&mut self, released: &mut Vec<BlockPtr>, n: u64) -> Result<(), Error> {
+        for p in core::mem::take(released) {
+            self.retire(p, n)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the `TY_PENDING` items of the lists made free since the last commit.
+    fn drop_freed_lists(&mut self) -> Result<(), Error> {
+        for freed_in in core::mem::take(&mut self.freed_lists) {
+            for seq in self.pend_items.remove(&freed_in).unwrap_or_default() {
+                self.pool_tree.remove(
+                    &mut self.cache,
+                    &mut self.store,
+                    &pending_key(freed_in, seq),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the bitmap pages of every chunk in `dirty_chunks` (its bits without this commit's
+    /// own metadata), or deletes them for a chunk given back.
+    fn write_bitmaps(&mut self, n: u64) -> Result<(), Error> {
+        let per_chunk = pages(self.store.chunks().chunk_blocks());
+        let chunks: Vec<u64> = self.dirty_chunks.iter().copied().collect();
+        for index in chunks {
+            match self.store.space().masked_bitmap(index) {
+                Some(bits) => {
+                    for p in 0..per_chunk {
+                        let ptr = self.store.write_new(
+                            ChunkKind::Meta,
+                            &page(&bits, p),
+                            n,
+                            0,
+                            KIND_BITMAP,
+                            Purpose::Normal,
+                        )?;
+                        let old = self.pool_tree.insert(
+                            &mut self.cache,
+                            &mut self.store,
+                            space_key(index, p),
+                            &encode_ptr(&ptr),
+                        )?;
+                        self.retire_value(old, n)?;
+                    }
+                }
+                None => {
+                    for p in 0..per_chunk {
+                        let old = self.pool_tree.remove(
+                            &mut self.cache,
+                            &mut self.store,
+                            &space_key(index, p),
+                        )?;
+                        self.retire_value(old, n)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Retires the page a `TY_SPACE` item pointed to before it was replaced or removed.
+    fn retire_value(&mut self, old: Option<Vec<u8>>, n: u64) -> Result<(), Error> {
+        match old {
+            Some(v) => {
+                let p = decode_ptr(&v).map_err(|w| damaged(0, w))?;
+                self.retire(p, n)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Brings the chunk tree's `TY_CHUNK` items in line with the chunk map.
+    fn sync_chunk_items(&mut self) -> Result<(), Error> {
+        let map: Vec<Chunk> = self.store.chunks().iter().copied().collect();
+        for c in &map {
+            if self.chunk_items.get(&c.index) != Some(c) {
+                self.chunk_tree.insert(
+                    &mut self.cache,
+                    &mut self.store,
+                    chunk_key(c.index),
+                    &encode_chunk(c),
+                )?;
+                self.chunk_items.insert(c.index, *c);
+            }
+        }
+        let gone: Vec<u64> = self
+            .chunk_items
+            .keys()
+            .filter(|&&i| self.store.chunks().get(i).is_none())
+            .copied()
+            .collect();
+        for index in gone {
+            self.chunk_tree
+                .remove(&mut self.cache, &mut self.store, &chunk_key(index))?;
+            self.chunk_items.remove(&index);
+        }
+        Ok(())
+    }
+
+    /// Writes the `TY_PENDING` items of commit `n` that `pend_new` has outgrown.
+    fn sync_pending_items(&mut self, n: u64) -> Result<(), Error> {
+        if self.pend_synced == self.pend_new.len() {
+            return Ok(());
+        }
+        let first = self.pend_synced / PENDING_PER_ITEM;
+        for (seq, group) in self
+            .pend_new
+            .chunks(PENDING_PER_ITEM)
+            .enumerate()
+            .skip(first)
+        {
+            self.pool_tree.insert(
+                &mut self.cache,
+                &mut self.store,
+                pending_key(n, seq as u64),
+                &encode_pending(group),
+            )?;
+        }
+        self.pend_synced = self.pend_new.len();
+        Ok(())
+    }
+
+    /// Frees every pending list no kept root needs any more (none has a commit below the one
+    /// it was freed in), then gives back the chunks left empty.
+    fn release_kept(&mut self) -> Result<(), Error> {
+        let Some(oldest) = self.ring.oldest() else {
+            return Ok(());
+        };
+        let due: Vec<(u64, u64, u16)> = self
+            .store
+            .space()
+            .pending()
+            .range(..=(oldest, u64::MAX))
+            .map(|(&(freed_in, addr), &blocks)| (freed_in, addr, blocks))
+            .collect();
+        for (freed_in, addr, blocks) in due {
+            self.store.make_free(addr, blocks)?;
+            if self.pend_items.contains_key(&freed_in) {
+                self.freed_lists.insert(freed_in);
+            }
+        }
+        self.store.return_empty_chunks();
+        Ok(())
+    }
+
+    /// Allocation pressure: drops every kept root but the [`KEEP_FLOOR`] newest from both
+    /// rings (durably), then frees what that allows.
+    fn shorten_keep(&mut self) -> Result<(), Error> {
+        let kept = self.ring.kept();
+        let Some(floor) = kept.len().checked_sub(KEEP_FLOOR).and_then(|i| kept.get(i)) else {
+            return Ok(());
+        };
+        let floor = floor.commit;
+        if kept.first().is_none_or(|h| h.commit >= floor) {
+            return Ok(());
+        }
+        self.zero_slots(|h| h.commit < floor)?;
+        self.events.push(Event::KeepShortened {
+            floor: KEEP_FLOOR as u32,
+        });
+        self.release_kept()
+    }
+}
+
+#[cfg(test)]
+use crate::format::Key;
+
+/// Raw access to the pool tree for the tests (decision 11), restricted to [`TY_TEST`] items.
+#[cfg(test)]
+impl<D: Disk> Pool<D> {
+    fn test_key(key: &Key) -> Result<(), Error> {
+        if key.ty == TY_TEST {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
+    pub(crate) fn test_put(&mut self, key: Key, value: &[u8]) -> Result<(), Error> {
+        self.writable()?;
+        Self::test_key(&key)?;
+        let r = self
+            .pool_tree
+            .insert(&mut self.cache, &mut self.store, key, value);
+        self.changed(r).map(|_| ())
+    }
+
+    pub(crate) fn test_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        self.usable()?;
+        Self::test_key(key)?;
+        self.pool_tree.get(&mut self.cache, &mut self.store, key)
+    }
+
+    pub(crate) fn test_remove(&mut self, key: &Key) -> Result<(), Error> {
+        self.writable()?;
+        Self::test_key(key)?;
+        let r = self.pool_tree.remove(&mut self.cache, &mut self.store, key);
+        self.changed(r).map(|_| ())
+    }
+
+    pub(crate) fn test_items(&mut self) -> Result<Vec<(Key, Vec<u8>)>, Error> {
+        self.usable()?;
+        let all = self.pool_tree.range(
+            &mut self.cache,
+            &mut self.store,
+            &Key {
+                obj: 0,
+                ty: 0,
+                off: 0,
+            },
+            &Key {
+                obj: u64::MAX,
+                ty: u8::MAX,
+                off: u64::MAX,
+            },
+            usize::MAX,
+        )?;
+        Ok(all.into_iter().filter(|(k, _)| k.ty == TY_TEST).collect())
+    }
+
+    pub(crate) fn disk_mut(&mut self) -> &mut D {
+        self.store.disk_mut()
+    }
+
+    /// Every pointer the newest root reaches (both trees and the bitmap pages), each read and
+    /// verified: Task 9's check takes this over.
+    pub(crate) fn reachable(&mut self) -> Result<Vec<BlockPtr>, Error> {
+        let mut out = Vec::new();
+        let mut space = Vec::new();
+        walk_strict(
+            &mut self.chunk_tree,
+            &mut self.cache,
+            &mut self.store,
+            &mut |p, _| {
+                out.push(*p);
+                Ok(())
+            },
+        )?;
+        walk_strict(
+            &mut self.pool_tree,
+            &mut self.cache,
+            &mut self.store,
+            &mut |p, node| {
+                out.push(*p);
+                if let Node::Leaf { items, .. } = node {
+                    for (k, v) in items {
+                        if k.ty == TY_SPACE {
+                            space.push(decode_ptr(v).map_err(|w| damaged(p.addr, w))?);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        for p in space {
+            self.store.read(&p)?;
+            out.push(p);
+        }
+        Ok(out)
+    }
+}

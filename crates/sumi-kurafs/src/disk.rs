@@ -26,6 +26,23 @@ pub trait Disk {
     fn flush(&mut self) -> Result<(), DiskError>;
 }
 
+/// A borrowed disk is a disk: a pool can be opened on a disk its owner keeps (the tests open
+/// every kept root of one image this way, without copying it).
+impl<D: Disk + ?Sized> Disk for &mut D {
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        (**self).read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        (**self).write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        (**self).flush()
+    }
+}
+
 /// Checks a range against a disk of `size` bytes: aligned first, then in range.
 pub(crate) fn check(off: u64, len: usize, size: u64) -> Result<(), DiskError> {
     let len = len as u64;

@@ -9,6 +9,11 @@
 //!   it) and [`Event::Repaired`] is recorded with the logical address. A pointer the map cannot
 //!   place is `Damaged(Decode)`; no copy that checks is `Damaged(Checksum)`, unless no copy
 //!   could be read at all, which is the disk's error.
+//! - [`Store::write_block`] writes one block at a pool block, outside the chunks: the labels
+//!   and the ring slots (Task 5).
+//! - A store set read-only ([`Store::set_read_only`], a pool opened `ReadOnly`) never writes:
+//!   `write_new` and `write_block` are `ReadOnly`, and a read that finds a bad first copy
+//!   returns the good second one without rewriting the first.
 //!
 //! The store's disk is the pool's own range (a [`crate::Partition`]): pool block `p` is at byte
 //! `p × BLOCK`.
@@ -25,6 +30,10 @@ pub(crate) struct Store<D: Disk> {
     disk: D,
     alloc: Alloc,
     events: Vec<Event>,
+    /// A read-only store never writes: [`Store::write_new`] and [`Store::write_block`] are
+    /// `ReadOnly`, and a read that finds a bad first copy returns the good second one without
+    /// rewriting the first (and records nothing).
+    read_only: bool,
 }
 
 impl<D: Disk> Store<D> {
@@ -43,7 +52,23 @@ impl<D: Disk> Store<D> {
             disk,
             alloc: Alloc::new(chunks),
             events: Vec::new(),
+            read_only: false,
         })
+    }
+
+    /// Turns the read-only switch on or off (see the field).
+    pub(crate) fn set_read_only(&mut self, on: bool) {
+        self.read_only = on;
+    }
+
+    /// Writes `bytes` (whole blocks) at pool block `block`, outside any chunk: the labels and
+    /// the ring of commit slots. `ReadOnly` on a read-only store.
+    pub(crate) fn write_block(&mut self, block: u64, bytes: &[u8]) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let off = byte_offset(block).ok_or(Error::Invalid)?;
+        self.disk.write(off, bytes).map_err(Error::Disk)
     }
 
     pub(crate) fn chunks(&self) -> &ChunkMap {
@@ -60,10 +85,12 @@ impl<D: Disk> Store<D> {
         &mut self.alloc
     }
 
+    #[cfg(test)]
     pub(crate) fn disk(&self) -> &D {
         &self.disk
     }
 
+    #[cfg(test)]
     pub(crate) fn disk_mut(&mut self) -> &mut D {
         &mut self.disk
     }
@@ -73,11 +100,15 @@ impl<D: Disk> Store<D> {
     }
 
     /// See [`Alloc::new_chunk`].
+    // For the tests, and Task 7's file data.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_chunk(&mut self, kind: ChunkKind) -> Result<u64, Error> {
         self.alloc.new_chunk(kind)
     }
 
     /// See [`Alloc::alloc`].
+    // For the tests, and Task 7's file data.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn alloc(
         &mut self,
         kind: ChunkKind,
@@ -125,6 +156,9 @@ impl<D: Disk> Store<D> {
         block_kind: u8,
         purpose: Purpose,
     ) -> Result<BlockPtr, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         if bytes.is_empty() || !bytes.len().is_multiple_of(BLOCK) {
             return Err(Error::Invalid);
         }
@@ -206,8 +240,12 @@ impl<D: Disk> Store<D> {
         }
     }
 
-    /// Rewrites copy 0 with `good`; records the repair if the write went through.
+    /// Rewrites copy 0 with `good`; records the repair if the write went through. A read-only
+    /// store repairs nothing.
     fn repair(&mut self, first: Option<Option<u64>>, good: &[u8], addr: u64) {
+        if self.read_only {
+            return;
+        }
         if let Some(Some(off)) = first
             && self.disk.write(off, good).is_ok()
         {

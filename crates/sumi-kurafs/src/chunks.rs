@@ -133,6 +133,8 @@ impl ChunkMap {
     }
 
     /// The data region as pool blocks `start..end`.
+    // For Task 9's check.
+    #[allow(dead_code)]
     pub(crate) fn data_region(&self) -> (u64, u64) {
         (self.data_start, self.data_end)
     }
