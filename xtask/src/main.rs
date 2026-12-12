@@ -1328,6 +1328,20 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// measurements).
 const ROOT_FRAMES_FLOOR: u64 = 92_000;
 
+/// The frames the root job has at least in the Doom boot (the login image with Doom and the
+/// owner's WAD added; `doom_boot_script`'s first step after the password check, on the same
+/// `root job: 56 MiB kernel heap, N frames` line as [`ROOT_FRAMES_FLOOR`]'s). It is below that
+/// floor on purpose: the Doom files cost the root about 1 150 frames.
+///
+/// An estimate until the owner runs `cargo xtask doom-boot` once from a checkout with Doom
+/// (phase 7.6 Task 9 had none, so it could not measure the boot): 91 668 frames at phase 7.8's
+/// close, less the drift the same boots show since (the login boot 92 820 then, 92 379 at this
+/// task, 441 fewer; the normal boot 93 565 then, 93 144 now, 421 fewer), 91 668 - 441 = 91 227,
+/// less a margin of about 600 for what a later change to the images costs: 90 627, rounded down
+/// to 90 600. Not the ktest boots' number (88 073), which are other images. If the owner's
+/// measurement is above or far below this, set the floor to it less the same margin.
+const DOOM_ROOT_FRAMES_FLOOR: u64 = 90_600;
+
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
 /// boots log in, [`FUDE_BOOTS`]), `ramfsd` makes their homes, and
@@ -6265,6 +6279,17 @@ fn doom_boot_script(lines: &DoomLines) -> Vec<qemu::Step<'_>> {
         text: "front 2 matches its buffer",
     };
     let mut script: Vec<qemu::Step> = FUDE_LOGIN.to_vec();
+    // The root job's frames, on the job line the login boot checks (V5): the boot has them
+    // before `nsd` is up, which is `FUDE_LOGIN`'s second step.
+    script.insert(
+        1,
+        qemu::Step::ExpectAtLeast {
+            tag: "job",
+            text: "kernel heap,",
+            min: DOOM_ROOT_FRAMES_FLOOR,
+            warn: None,
+        },
+    );
     script.extend([
         Forbid {
             tag: "",
@@ -7413,6 +7438,31 @@ mod tests {
     /// and the scripted quit (Esc, Up, Return, `y`), Ctrl+Alt+Backspace mid-game, and a crash;
     /// each time the borrow ends and console 2 is shown again (D11). A fault is forbidden but
     /// in the crash; the fault-on list leaves it to the script.
+    /// Phase 7.6 Task 9: the Doom boot checks a root-frames floor on the job line, before the
+    /// namespace is up, as the login boot does (invariant V5).
+    #[test]
+    fn doom_boot_checks_its_floor() {
+        let lines = DoomLines::new(
+            "/sys/share/doom/doom1.wad",
+            Path::new("/b/doom/doom-title.ppm"),
+        );
+        let script: Vec<String> = doom_boot_script(&lines)
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect();
+        let floor = format!(
+            "{:?}",
+            qemu::Step::ExpectAtLeast {
+                tag: "job",
+                text: "kernel heap,",
+                min: DOOM_ROOT_FRAMES_FLOOR,
+                warn: None,
+            }
+        );
+        assert_eq!(script.iter().filter(|s| **s == floor).count(), 1, "{floor}");
+        assert!(DOOM_ROOT_FRAMES_FLOOR < ROOT_FRAMES_FLOOR);
+    }
+
     #[test]
     fn doom_boot_quits_takes_back_and_crashes() {
         let lines = DoomLines::new(
@@ -7436,7 +7486,10 @@ mod tests {
         let text = |steps: &[qemu::Step]| -> Vec<String> {
             steps.iter().map(|s| format!("{s:?}")).collect()
         };
-        let script = text(&doom_boot_script(&lines));
+        let mut script = text(&doom_boot_script(&lines));
+        // The floor on the root job's frames is the one step added inside `FUDE_LOGIN`'s
+        // (`doom_boot_checks_its_floor`).
+        assert!(script.remove(1).contains("kernel heap,"));
         assert!(script.starts_with(&text(FUDE_LOGIN)) && script.ends_with(&text(FUDE_LOGOUT)));
         let at = |want: &qemu::Step| -> Vec<usize> {
             let want = format!("{want:?}");
@@ -8187,11 +8240,7 @@ mod tests {
         // What the program prints once its six bytes are in the page, before it calls them.
         let written = " 39.419  checker  s.out: cgreet: shadow written".to_string();
         let run = |last: &[String]| {
-            let lines: Vec<&str> = first
-                .iter()
-                .chain(last)
-                .map(String::as_str)
-                .collect();
+            let lines: Vec<&str> = first.iter().chain(last).map(String::as_str).collect();
             qemu::replay(steps, &fail_on, &lines)
         };
         // Written, then killed at the call: the step passes, and the script with it.

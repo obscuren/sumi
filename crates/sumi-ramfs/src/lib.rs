@@ -304,18 +304,18 @@ pub fn probe_room<H: Copy>(
     count as u64 * ROOM_PROBE_STEP
 }
 
-/// [`probe_room`]'s bytes as the log says them: `768 KiB`, or at the probe's most `4096 KiB or
-/// more` (the number first, for the login boot's `ExpectAtLeast`).
+/// [`probe_room`]'s bytes as the log says them: `768 KiB`, or at the probe's most `at least 4096
+/// KiB` (so the log's line reads `the heap can grow at least 4096 KiB more`; xtask's
+/// `number_after` skips the `at least `, for the login boot's `ExpectAtLeast`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room(pub u64);
 
 impl core::fmt::Display for Room {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{} KiB", self.0 >> 10)?;
         if self.0 >= ROOM_PROBE_MOST {
-            f.write_str(" or more")?;
+            f.write_str("at least ")?;
         }
-        Ok(())
+        write!(f, "{} KiB", self.0 >> 10)
     }
 }
 

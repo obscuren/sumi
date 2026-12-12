@@ -25,7 +25,7 @@
 //!    both, and 65 536 nodes (about 43 660 reachable in a 64 MiB quarter); past it the answer
 //!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged, with how much
 //!    more the heap could get then (`uid N is out of room; the heap can grow M KiB more`, or
-//!    `4096 KiB or more`: `sumi_ramfs::probe_room` takes at most 4 MiB and gives it back at
+//!    `at least 4096 KiB`: `sumi_ramfs::probe_room` takes at most 4 MiB and gives it back at
 //!    once; rulings T6-NC1, T6-I1). Before each open, and each request that can grow the
 //!    heap (`sumi_ramfs::needs_heap_room`), the heap's room is probed
 //!    (`sumi_ramfs::heap_room`): a heap that cannot grow answers `NO_SPACE` rather than
