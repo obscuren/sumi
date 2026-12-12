@@ -72,7 +72,7 @@ const ENV_READS: [&str; 2] = ["environ", "stdout"];
 /// What TCC says of `-run` when it is not built in: the text the fude-tcc boot looks for.
 pub const RUN_REFUSED: &str = "-run is not available in a cross compiler";
 /// The checks [`check`] makes, by name; each is named in its own error (invariant T8).
-pub const CHECKS: [&str; 11] = [
+pub const CHECKS: [&str; 12] = [
     "tcc_imports_nothing_for_run",
     "tcc_program_is_dynamic",
     "tcc_library_is_a_library",
@@ -84,6 +84,7 @@ pub const CHECKS: [&str; 11] = [
     "tcc_static_links_an_archive",
     "tcc_links_libm",
     "tcc_empty_relro_run_stays_empty",
+    "static_data_rel_ro_is_in_relro",
 ];
 /// Sumi's static start file (phase 7.8 Task 11): its name in TCC's start-file folder
 /// (`/sys/lib`), which `tcc -static` links in place of musl's `crt1.o` (patch 5).
@@ -248,8 +249,8 @@ const ET_REL: u16 = 1;
 const SHT_SYMTAB: u32 = 2;
 
 /// A section of an ELF file, as [`elf_sections`] reads it: `(name, sh_type, sh_link, offset,
-/// size)`.
-type Section = (String, u32, u32, usize, usize);
+/// size, sh_addr)`.
+type Section = (String, u32, u32, usize, usize, u64);
 
 /// The sections of the ELF file `elf`; an error if its section headers or their names lie
 /// outside it.
@@ -279,7 +280,7 @@ fn elf_sections(elf: &[u8]) -> Result<Vec<Section>, String> {
     {
         return Err(short());
     }
-    let header = |i: usize| -> Result<(u32, u32, u32, usize, usize), String> {
+    let header = |i: usize| -> Result<(u32, u32, u32, usize, usize, u64), String> {
         let at = shoff.checked_add(i * shentsize).ok_or_else(short)?;
         Ok((
             u32_at(at)?,
@@ -287,16 +288,19 @@ fn elf_sections(elf: &[u8]) -> Result<Vec<Section>, String> {
             u32_at(at + 40)?,
             u64_at(at + 24)?,
             u64_at(at + 32)?,
+            bytes(elf, at + 16)
+                .map(u64::from_le_bytes)
+                .ok_or_else(short)?,
         ))
     };
-    let (_, _, _, names_at, names_len) = header(shstrndx)?;
+    let (_, _, _, names_at, names_len, _) = header(shstrndx)?;
     let names = elf
         .get(names_at..)
         .and_then(|rest| rest.get(..names_len))
         .ok_or_else(short)?;
     (0..shnum)
         .map(|i| {
-            let (name, kind, link, offset, size) = header(i)?;
+            let (name, kind, link, offset, size, addr) = header(i)?;
             let name = names
                 .get(name as usize..)
                 .and_then(|rest| rest.split(|&b| b == 0).next())
@@ -307,6 +311,7 @@ fn elf_sections(elf: &[u8]) -> Result<Vec<Section>, String> {
                 link,
                 offset,
                 size,
+                addr,
             ))
         })
         .collect()
@@ -341,8 +346,9 @@ pub fn static_start_shape(elf: &[u8]) -> Result<(), String> {
     let defines = |wanted: &str| {
         sections.iter().filter(|s| s.1 == SHT_SYMTAB).try_fold(
             false,
-            |found, &(_, _, link, offset, size)| {
-                let (_, _, _, str_at, str_len) = sections.get(link as usize).ok_or_else(short)?;
+            |found, &(_, _, link, offset, size, _)| {
+                let (_, _, _, str_at, str_len, _) =
+                    sections.get(link as usize).ok_or_else(short)?;
                 let strings = elf
                     .get(*str_at..)
                     .and_then(|rest| rest.get(..*str_len))
@@ -656,7 +662,12 @@ pub fn copy_relocation_verdict(symbolic: &[(u32, String)]) -> Result<(), String>
 ///   (a dynamic program): the empty `libm.a` is found and nothing is missing;
 /// - `tcc_empty_relro_run_stays_empty`: a static `-nostdlib` link of an object with an empty
 ///   RELRO section (an empty `.init_array`) gets no RELRO run over another segment (patch 2
-///   pads only a run that holds a byte; Task 9's review, m1).
+///   pads only a run that holds a byte; Task 9's review, m1);
+/// - `static_data_rel_ro_is_in_relro` (phase 7.6 Task 10, patch 7): `hello.c` and
+///   `relro_libc.c` linked `-static` have every `.data.rel.ro*` section that holds a byte (from
+///   `libc.a` and [`STATIC_START`], clang's constant data that needs relocating) inside
+///   `PT_GNU_RELRO` ([`data_rel_ro_in_relro`]), `relro_libc.c` musl's `.data.rel.ro.stdout`
+///   among them (the section the fude-tcc-static boot's `s7` stores into).
 pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     let tools = LlvmTools::find()?;
     let tests = root.join(TESTS);
@@ -688,7 +699,7 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
     let fixed = |elf: &[u8], what: &str| {
         crate::pie::check_layout_fixed(elf).map_err(|e| format!("{what} {e}"))
     };
-    let checks: [&dyn Fn() -> Result<(), String>; 11] = [
+    let checks: [&dyn Fn() -> Result<(), String>; 12] = [
         &|| {
             let undefined = undefined_names(&tools.nm, &built.tcc)?;
             run_imports_verdict(&undefined).map_err(|e| format!("{} {e}", built.tcc.display()))
@@ -871,6 +882,21 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
             let elf = tcc_with(&["-static", "-nostdlib"], &object, &[], "empty-relro")?;
             relro_run_in_writable_segment(&elf).map_err(|e| format!("empty-relro.o {e}"))
         },
+        &|| {
+            let hello = tcc(&["-static"], "hello.c", "hsr")?;
+            data_rel_ro_in_relro(&hello).map_err(|e| format!("hello.c -static {e}"))?;
+            let libc = tcc(&["-static"], "relro_libc.c", "rl")?;
+            fixed(&libc, "relro_libc.c -static")?;
+            let names =
+                data_rel_ro_in_relro(&libc).map_err(|e| format!("relro_libc.c -static {e}"))?;
+            if !names.iter().any(|name| name == ".data.rel.ro.stdout") {
+                return Err(format!(
+                    "relro_libc.c -static has no .data.rel.ro.stdout (it has {names:?}): the \
+                     section its store is meant to fault in"
+                ));
+            }
+            Ok(())
+        },
     ];
     let failed: Vec<String> = CHECKS
         .iter()
@@ -885,7 +911,8 @@ pub fn check(root: &Path, built: &Built) -> Result<String, String> {
          env.c ET_DYN with no copy \
          relocation, forty headers compile, -run refused; hello.c, ab.c (an archive) and m.c \
          (-lm) static at fixed addresses, __ehdr_start the first segment's, {STATIC_START} \
-         clashing with no library, an empty RELRO run left empty ({})",
+         clashing with no library, an empty RELRO run left empty, .data.rel.ro inside the \
+         RELRO run ({})",
         built.tcc.display(),
         NOT_IMPORTED.join(", "),
         CHECKS.join(", ")
@@ -928,6 +955,41 @@ fn relro_run_in_writable_segment(elf: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The names of the `.data.rel.ro*` sections of `elf` that hold a byte, each inside the file's
+/// RELRO run (`PT_GNU_RELRO`): constant data that needs relocating, which the start makes
+/// read-only once relocated (patch 7). An error names the first one outside the run (it would
+/// stay writable for the program's life), or says there is none: the check would pass for
+/// nothing.
+fn data_rel_ro_in_relro(elf: &[u8]) -> Result<Vec<String>, String> {
+    use sumi_elf::layout::PT_GNU_RELRO;
+    let run = sumi_elf::layout::headers(elf)?
+        .phdrs
+        .iter()
+        .find(|p| p.kind == PT_GNU_RELRO)
+        .map(|p| (p.vaddr, p.vaddr.saturating_add(p.memsz)));
+    let mut names = Vec::new();
+    for (name, _, _, _, size, addr) in elf_sections(elf)?
+        .into_iter()
+        .filter(|s| s.0.starts_with(".data.rel.ro") && s.4 > 0)
+    {
+        let end = addr.saturating_add(size as u64);
+        if !run.is_some_and(|(from, to)| from <= addr && end <= to) {
+            let run = run.map_or("none".to_string(), |(from, to)| {
+                format!("{from:#x}..{to:#x}")
+            });
+            return Err(format!(
+                "has {name} at {addr:#x}..{end:#x} outside its RELRO run ({run}): it stays \
+                 writable"
+            ));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err("has no .data.rel.ro section with a byte: nothing was checked".into());
+    }
+    Ok(names)
 }
 
 /// `R_X86_64_COPY`.
@@ -1189,8 +1251,9 @@ mod tests {
             (1..=listed.len() as u32).collect::<Vec<_>>(),
             "numbered from 1"
         );
-        // Patches 1 to 3 (Task 9) and 4 to 6 (Task 11: `-static`).
-        assert_eq!(listed.len(), 6, "six patches");
+        // Patches 1 to 3 (7.8 Task 9), 4 to 6 (7.8 Task 11: `-static`) and 7 (7.6 Task 10:
+        // `.data.rel.ro` in the RELRO run).
+        assert_eq!(listed.len(), 7, "seven patches");
     }
 
     #[test]

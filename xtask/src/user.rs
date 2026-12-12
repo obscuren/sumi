@@ -1692,8 +1692,21 @@ mod tests {
         assert_eq!(
             names,
             [
-                "a.c", "ab.c", "b.c", "bad.c", "dl.c", "env.c", "forty.c", "hello.c", "m.c",
-                "relro.c", "t.c", "tz.c", "uset.c", "wait.c"
+                "a.c",
+                "ab.c",
+                "b.c",
+                "bad.c",
+                "dl.c",
+                "env.c",
+                "forty.c",
+                "hello.c",
+                "m.c",
+                "relro.c",
+                "relro_libc.c",
+                "t.c",
+                "tz.c",
+                "uset.c",
+                "wait.c"
             ]
         );
         for (path, bytes) in &login {
