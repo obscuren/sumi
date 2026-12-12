@@ -2330,6 +2330,12 @@ static int sort_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
             k = 0x48;
         } else if (s == s1->got) {
             k = 0x49; /* .got as RELRO needs BIND_NOW in DT_FLAGS */
+#ifdef CONFIG_TCC_SUMI /* Sumi patch 7: .data.rel.ro* in the RELRO run (SUMI.md) */
+        } else if (j == 0x200 && !strncmp(s->name, ".data.rel.ro", 12)) {
+            /* clang's constants that need relocating, writable in its objects (libc.a, the
+               static start): RELRO, after the constructor tables, before .dynamic */
+            j = 0x100, k = 0x46;
+#endif
         } else if (s->reloc && (s->reloc->sh_flags & SHF_ALLOC) && j == 0x100) {
             k = 0x45; /* +1 for data.ro */
         /* <-- */

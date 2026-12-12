@@ -63,7 +63,10 @@ Task 11 the static ones: `tcc_static_is_fixed` (`hello.c -static` is `ET_EXEC` a
 fixed-address layout check; `__ehdr_start` is absolute, at the first `PT_LOAD`: patches 4 to
 6), `tcc_static_start_defines_no_library_name`, `tcc_static_links_an_archive` (`a.c` and
 `b.c` with `-c`, `tcc -ar`, `ab.c -static -lab`), `tcc_links_libm` (`m.c` with `-lm`, static
-and dynamic) and `tcc_empty_relro_run_stays_empty` (patch 2).
+and dynamic) and `tcc_empty_relro_run_stays_empty` (patch 2), and from phase 7.6 Task 10
+`static_data_rel_ro_is_in_relro` (`hello.c` and `relro_libc.c` with `-static`: every
+`.data.rel.ro*` section that holds a byte lies inside `PT_GNU_RELRO`, musl's
+`.data.rel.ro.stdout` among `relro_libc.c`'s: patch 7).
 
 The Mac build's root also holds the static set: `lib/libc.a`, `lib/crt1-static.o` (below) and
 musl's eight empty archives (`libm.a`, `libpthread.a`, `librt.a`, `libdl.a`, `libutil.a`,
@@ -159,6 +162,26 @@ in `tcc.h`, `libtcc.c` and `tccelf.c` against this list.
    and no section starts at the ELF header), and it is defined only under `static_link` for
    a program (`TCC_OUTPUT_EXE`, which patch 4 leaves without the `ET_DYN` mark): only a
    fixed-address file knows its base at link time. `tcc_static_is_fixed` checks its value.
+7. **`.data.rel.ro*` in the RELRO run** (`tccelf.c`, `sort_sections`; phase 7.6 Task 10,
+   rulings 76-D48 and 76-C4). TCC files a section by its flags: a writable one is data
+   (class `0x200`) whatever its name, and only TCC's own constant data that needs
+   relocations, `.got`, the thread-local template and the constructor tables went into the
+   RELRO run. clang writes constant data that needs relocating (tables of pointers, musl's
+   `FILE *const stdout`) into sections named `.data.rel.ro` or `.data.rel.ro.<name>`, marked
+   writable so a run-time linker can relocate them, and TCC laid those of `libc.a` and of the
+   start file out as plain data: writable for a static program's whole life, at addresses
+   known in advance (no random base, M9). The patch gives an allocated, writable, non-TLS
+   section whose name starts with `.data.rel.ro` the RELRO class, after the constructor
+   tables and before `.dynamic` (`0x46` of the read-only classes, made writable with the
+   other RELRO sections by upstream's rule below it), so patch 2's page-end padding covers it
+   and the start (a static program's own, or musl's linker for a dynamic one) makes it
+   read-only after relocating. It covers every object TCC links that clang compiled:
+   `libc.a`, `crt1-static.o`, and any static library added later. TCC's own objects name
+   no section so unless the source asks (`__attribute__((section(".data.rel.ro…")))`, which
+   GNU ld and lld also put in the run); their constants that need relocating are `.data.ro`
+   (RELRO in a dynamic file, read-only data in a static one: ruling 78-B4).
+   `static_data_rel_ro_is_in_relro` checks it on the Mac, the fude-tcc-static boot's `s7` on
+   Sumi (a store into musl's `stdout` is killed at a page fault).
 
 ## The static start file
 
@@ -200,10 +223,11 @@ What was seen at the first link (phase 7.8 Task 11; the snags of ruling 78-B6, a
   null one relocates nothing. No patch.
 
 What a static TCC program holds and lacks: W^X; its RELRO run (the address table `.got`,
-the thread-local template, the constructor tables and TCC's own constant data that needs
-relocations) protected by its own start; a random stack, heap and mappings; **no random base
-for its code and data**; and the `.data.rel.ro` of `libc.a` and of the start file **stays
-writable**: TCC files those sections as plain data (spec §5.8, ruling 78-B4). A static hello
+the thread-local template, the constructor tables, TCC's own constant data that needs
+relocations and, since patch 7 (phase 7.6 Task 10), the `.data.rel.ro*` sections of `libc.a`
+and of the start file) protected by its own start; a random stack, heap and mappings; and
+**no random base for its code and data**. Until patch 7 those `.data.rel.ro` sections stayed
+writable: TCC filed them as plain data (phase 7.8 spec §5.8, ruling 78-B4). A static hello
 is about 142 KiB.
 
 ## Check against upstream
