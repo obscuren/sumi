@@ -1177,7 +1177,10 @@ Kernel tasks go to the strongest model.
 7. **System.** The idle timeout; the wipes; the process cap; the open flags (unknown bits stay
    `BAD_MESSAGE`, m5). The `NO_MEMORY` arm is already in from 4b; this task adds its boot step.
 8. **Test speed.** `login-admin`, `fude-jobs`, `fude-tools`; the three boots over 80 s brought
-   under it; the steps of earlier tasks moved to their boots; the times table.
+   under it; the steps of earlier tasks moved to their boots; the times table. (Ruling
+   76-T8-names: `login-admin` holds the privilege cases and Task 7's idle timeout; the account
+   steps of Tasks 2c and 4c, named `login-admin` above, live in `login-accounts` and
+   `login-sudo`.)
 9. **7.8's leftovers.** The Doom floor; the room line.
 10. **Patch 7.** 5.10.
 

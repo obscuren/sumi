@@ -1010,9 +1010,51 @@ impl<'a> Script<'a> {
 /// Fails at once on a `PANIC` line (any past the first, if `allow_panic`) or a line matching
 /// any `fail_on` `(tag, text)` (or an open `Forbid` window's), if QEMU exits first, if a
 /// monitor command fails, if a step bounded by a `Within` step is late or one bounded by a
-/// `NotWithin` step early, if an `ExpectAtMost` number is too large, or after `timeout`; the error names the steps it was
-/// waiting for and quotes the last 40 lines. QEMU is killed when done.
+/// `NotWithin` step early, if an `ExpectAtMost` number is too large, if QEMU prints nothing
+/// for too long ([`QUIET`]), or after `timeout` (even while lines keep coming); the error names
+/// the steps it was waiting for and quotes the last 40 lines. QEMU is killed when done.
 pub fn run_until(
+    cmd: Command,
+    script: &[Step],
+    fail_on: &[(&str, &str)],
+    allow_panic: bool,
+    timeout: Duration,
+    monitor: Option<&Path>,
+    console: &Console,
+) -> Result<(), String> {
+    run_watched(
+        cmd,
+        script,
+        fail_on,
+        allow_panic,
+        timeout,
+        monitor,
+        console,
+        QUIET,
+    )
+}
+
+/// How long a boot check waits while QEMU prints nothing (ruling 76-T2c-hang: a red boot once
+/// hung 52 minutes before its first line): for its first serial line, and for the next line
+/// once it has printed, counted from that line or the last monitor command sent, whichever is
+/// later. Either passing fails the boot at once, naming which.
+#[derive(Clone, Copy, Debug)]
+pub struct Quiet {
+    pub first: Duration,
+    pub between: Duration,
+}
+
+/// The boot checks' [`Quiet`]: the firmware prints within a few seconds of QEMU's start, and
+/// the longest silence between two lines of a passing boot was 9.6 s (phase 7.6 Task 8, every
+/// boot measured beside the owner's QEMU), so a minute of nothing is a boot that is stuck.
+pub const QUIET: Quiet = Quiet {
+    first: Duration::from_secs(60),
+    between: Duration::from_secs(60),
+};
+
+/// [`run_until`] with its own [`Quiet`].
+#[allow(clippy::too_many_arguments)]
+fn run_watched(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],
@@ -1020,6 +1062,7 @@ pub fn run_until(
     timeout: Duration,
     monitor: Option<&Path>,
     console: &Console,
+    quiet: Quiet,
 ) -> Result<(), String> {
     if let Some(path) = monitor {
         match std::fs::remove_file(path) {
@@ -1043,7 +1086,12 @@ pub fn run_until(
             }
         }
     });
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    // When QEMU last said something (`None`: nothing yet), and when the last monitor command
+    // went: what [`Quiet`] counts from.
+    let mut heard: Option<Instant> = None;
+    let mut last_sent = started;
     let mut script = Script::new(script, fail_on, allow_panic);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
@@ -1109,7 +1157,8 @@ pub fn run_until(
                             .rsplit_once(command)
                             .map_or(answer.as_str(), |(_, a)| a);
                         console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
-                        next_send = Instant::now() + gap;
+                        last_sent = Instant::now();
+                        next_send = last_sent + gap;
                     }
                     Err(e) => {
                         failed = Some(e);
@@ -1126,18 +1175,41 @@ pub fn run_until(
         if script.progress() == Progress::Done {
             break Ok(());
         }
-        let until = within.map_or(deadline, |(at, _, _)| at.min(deadline));
-        let left = until.saturating_duration_since(Instant::now());
-        let line = match rx.recv_timeout(left) {
+        // Ruling 76-T2c-hang: the deadline holds even while lines keep coming (a line queued
+        // at every look would otherwise never let the wait below time out), and a QEMU that
+        // says nothing for too long fails the boot long before it.
+        let now = Instant::now();
+        if now >= deadline {
+            break Err(format!("timed out after {}s", timeout.as_secs()));
+        }
+        let quiet_until = match heard {
+            None => started + quiet.first,
+            Some(at) => at.max(last_sent) + quiet.between,
+        };
+        if now >= quiet_until {
+            break Err(match heard {
+                None => format!(
+                    "QEMU printed nothing within {}s of its start",
+                    quiet.first.as_secs()
+                ),
+                Some(_) => format!("no serial line for {}s", quiet.between.as_secs()),
+            });
+        }
+        let until = within
+            .map_or(deadline, |(at, _, _)| at.min(deadline))
+            .min(quiet_until);
+        let line = match rx.recv_timeout(until.saturating_duration_since(now)) {
             Ok(line) => line,
             Err(mpsc::RecvTimeoutError::Timeout) => match within {
-                Some((at, secs, step)) if at < deadline => {
+                Some((at, secs, step)) if at < deadline && Instant::now() >= at => {
                     break Err(format!("step {} not within {secs}s", step + 1));
                 }
-                _ => break Err(format!("timed out after {}s", timeout.as_secs())),
+                // The deadline or the silence: told at the top of the loop.
+                _ => continue,
             },
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err("QEMU exited".into()),
         };
+        heard = Some(Instant::now());
         let progress = script.feed(&line);
         for warning in script.take_warnings() {
             console.line(&format!("xtask: warning: {warning}"));
@@ -1914,5 +1986,94 @@ mod tests {
         let started = Instant::now();
         assert!(Monitor::connect_within(&missing, Duration::from_millis(200)).is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Ruling 76-T2c-hang: a fake QEMU (`sh -c`, `exec` so that no grandchild holds its output
+    /// open) run by [`run_watched`] on a thread, to a script that waits for a line that never
+    /// comes: its error and how long it took, or `None` if it did not return within `bound`.
+    fn watched(
+        shell: &str,
+        timeout: Duration,
+        quiet: Quiet,
+        bound: Duration,
+    ) -> Option<(String, Duration)> {
+        let shell = shell.to_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &shell]);
+            let started = Instant::now();
+            let result = run_watched(
+                cmd,
+                &[Step::Expect {
+                    tag: "",
+                    text: "a line that never comes",
+                }],
+                &[],
+                false,
+                timeout,
+                None,
+                &Console::kept(),
+                quiet,
+            );
+            let _ = tx.send((result.expect_err("the line never comes"), started.elapsed()));
+        });
+        rx.recv_timeout(bound).ok()
+    }
+
+    #[test]
+    fn a_boot_that_prints_nothing_fails_early() {
+        let quiet = Quiet {
+            first: Duration::from_secs(1),
+            between: Duration::from_secs(30),
+        };
+        let (why, took) = watched(
+            "exec sleep 30",
+            Duration::from_secs(20),
+            quiet,
+            Duration::from_secs(25),
+        )
+        .expect("run_watched returns");
+        assert!(
+            why.starts_with("QEMU printed nothing within 1s of its start"),
+            "{why}"
+        );
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_boot_that_falls_silent_fails_early() {
+        let quiet = Quiet {
+            first: Duration::from_secs(30),
+            between: Duration::from_secs(1),
+        };
+        let (why, took) = watched(
+            "echo one line; exec sleep 30",
+            Duration::from_secs(20),
+            quiet,
+            Duration::from_secs(25),
+        )
+        .expect("run_watched returns");
+        assert!(why.starts_with("no serial line for 1s"), "{why}");
+        assert!(why.contains("one line"), "the last lines are quoted: {why}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_boot_that_never_stops_printing_still_times_out() {
+        // A line every 10 ms: never silent, so only the deadline ends it.
+        let quiet = Quiet {
+            first: Duration::from_secs(1),
+            between: Duration::from_secs(1),
+        };
+        let (why, took) = watched(
+            "while :; do echo again; sleep 0.01; done",
+            Duration::from_secs(2),
+            quiet,
+            Duration::from_secs(15),
+        )
+        .expect("run_watched returns within 15 s of a 2 s deadline");
+        assert!(why.starts_with("timed out after 2s"), "{why}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 }
