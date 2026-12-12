@@ -36,6 +36,10 @@ pub mod system;
 /// `ps`'s rows (phase 7.6 Task 4c): host-tested; `ps` itself asks Sumi ([`platform`]).
 pub mod ps;
 
+/// `passwd`'s passwords read past `std`'s stdin buffer into one zeroed when dropped (final
+/// review M2); host-tested.
+pub mod secret;
+
 /// What `useradd`, `userdel` and `usermod` share on Sumi: the grant from `privd` and the one
 /// request sent on it.
 #[cfg(target_os = "sumi")]

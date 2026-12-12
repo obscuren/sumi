@@ -43,7 +43,7 @@ mod sumi {
 /// The accounts, through `/svc/accounts` and `privd`.
 #[cfg(target_os = "sumi")]
 mod sumi {
-    use std::io::{Read, Write};
+    use std::io::{Stdin, Write};
     use std::os::sumi::terminal::{self, Terminal};
     use std::process::ExitCode;
 
@@ -54,6 +54,11 @@ mod sumi {
     use sumi_proto::{CANCELLED, OK, Status, from_error};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{Error, Handle, call, deadline_after, handle_close, ns, privilege};
+    use tools::secret::SecretBytes;
+
+    /// Standard input, read past `std`'s buffer (final review M2): one for the program, so
+    /// what was typed ahead is read by the next prompt.
+    type Input = SecretBytes<Stdin>;
 
     const SECOND: u64 = 1_000_000_000;
     /// How long a password check may take: `accountd`'s rate limit (up to 30 s) plus the hash
@@ -126,13 +131,13 @@ mod sumi {
 
     /// Prints `prompt` and reads a line (without its end), cleared when dropped: `None` if the
     /// input ended, failed, or the line is longer than a password may be.
-    fn read_secret(prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
+    fn read_secret(input: &mut Input, prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
         print!("{prompt}");
         let _ = std::io::stdout().flush();
         // One buffer of the longest password and its line end, never grown: a growing one would
-        // free earlier copies unzeroed (task 5 review M11, final re-review N5). The stdin buffer
-        // keeps its own copy.
-        let read = read_password_line(&mut std::io::stdin().lock().bytes());
+        // free earlier copies unzeroed (task 5 review M11, final re-review N5). Read past
+        // `std`'s stdin buffer, which would keep a copy (final review M2).
+        let read = read_password_line(input);
         // The newline was not echoed.
         println!();
         match read {
@@ -146,9 +151,9 @@ mod sumi {
     }
 
     /// The new password, typed twice the same (with echo off: the caller holds a [`NoEcho`]).
-    fn new_password() -> Result<Zeroizing<Vec<u8>>, ExitCode> {
-        let first = read_secret("New password: ").ok_or(ExitCode::from(1))?;
-        let again = read_secret("New password again: ").ok_or(ExitCode::from(1))?;
+    fn new_password(input: &mut Input) -> Result<Zeroizing<Vec<u8>>, ExitCode> {
+        let first = read_secret(input, "New password: ").ok_or(ExitCode::from(1))?;
+        let again = read_secret(input, "New password again: ").ok_or(ExitCode::from(1))?;
         if *first != *again {
             eprintln!("passwd: the two differ; nothing changed");
             return Err(ExitCode::from(1));
@@ -169,15 +174,15 @@ mod sumi {
         }
     }
 
-    fn own(view: Handle) -> ExitCode {
+    fn own(view: Handle, input: &mut Input) -> ExitCode {
         let quiet = match NoEcho::or_refuse() {
             Ok(q) => q,
             Err(code) => return code,
         };
-        let Some(old) = read_secret("Current password: ") else {
+        let Some(old) = read_secret(input, "Current password: ") else {
             return ExitCode::from(1);
         };
-        let new = match new_password() {
+        let new = match new_password(input) {
             Ok(n) => n,
             Err(code) => return code,
         };
@@ -204,7 +209,7 @@ mod sumi {
         ExitCode::SUCCESS
     }
 
-    fn other(view: Handle, user: &str) -> ExitCode {
+    fn other(view: Handle, user: &str, input: &mut Input) -> ExitCode {
         // Echo goes off before the grant is asked (review of Task 6, N-1): the grant takes
         // as long as the user needs at the admin box, and a password typed early, before
         // this program's prompt, must not be shown either.
@@ -220,7 +225,7 @@ mod sumi {
                 return failed(user, s);
             }
         };
-        let new = match new_password() {
+        let new = match new_password(input) {
             Ok(n) => n,
             Err(code) => {
                 let _ = handle_close(admin);
@@ -252,9 +257,10 @@ mod sumi {
             eprintln!("passwd: no namespace");
             return ExitCode::from(3);
         };
+        let mut input = SecretBytes::new(std::io::stdin());
         let code = match user {
-            None => own(view),
-            Some(user) => other(view, user),
+            None => own(view, &mut input),
+            Some(user) => other(view, user, &mut input),
         };
         let _ = handle_close(view);
         code

@@ -522,7 +522,7 @@ mod tests {
         // The record of what xtask wrote is what it wrote (spec §5.2, ruling 76-D13).
         let record = loaded.record();
         assert_eq!(
-            (record.passwd, record.group, record.hashes),
+            (record.passwd, record.group, record.hashes.to_string()),
             (f.passwd, f.group, f.hashes)
         );
         // Listing its own group does not count twice.
