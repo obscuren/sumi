@@ -56,9 +56,10 @@
 //! not be read at open holds back every release until it is written again (R12).
 //!
 //! **Pressure.** When a commit runs out of space (a `Normal` allocation fails), the pool zeroes
-//! every slot but the [`KEEP_FLOOR`] newest roots' in both rings, flushes, releases what that
-//! allows, records `Event::KeepShortened { floor: 4 }` and tries once more: the second attempt
-//! goes on from the first (what it wrote stays written; the log still holds it).
+//! every slot but the [`KEEP_FLOOR`] newest roots' in both rings, and every blind position (R14),
+//! flushes, releases what that allows, records `Event::KeepShortened { floor: 4 }` and tries once
+//! more: the second attempt goes on from the first (what it wrote stays written; the log still
+//! holds it). A blind copy whose zero write fails stays blind and keeps holding release.
 //!
 //! # Numbers
 //!
@@ -585,12 +586,15 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    /// Zeroes every slot newer than `commit` in both rings and flushes (a rewind).
+    /// Zeroes every slot newer than `commit`, and every blind position (R14), in both rings and
+    /// flushes (a rewind).
     fn drop_newer(&mut self, commit: u64) -> Result<(), Error> {
         self.zero_slots(|h| h.commit > commit)
     }
 
-    /// Zeroes the slots `drop` picks in both rings, flushes, and forgets them.
+    /// Zeroes the slots `drop` picks and every blind position (R14) in both rings, flushes, and
+    /// forgets them. A blind copy whose write fails with `Io` stays blind (it keeps holding
+    /// release); any other error is returned.
     fn zero_slots(&mut self, drop: impl Fn(&Held) -> bool) -> Result<(), Error> {
         let n = self.label.pool_blocks;
         let zero = [0u8; BLOCK];
@@ -600,6 +604,12 @@ impl<D: Disk> Pool<D> {
                 if self.ring.get(copy, pos).is_some_and(|h| drop(&h)) {
                     self.store.write_block(slot_block(n, copy, pos), &zero)?;
                     gone.push((copy, pos));
+                } else if self.ring.is_blind(copy, pos) {
+                    match self.store.write_block(slot_block(n, copy, pos), &zero) {
+                        Ok(()) => gone.push((copy, pos)),
+                        Err(Error::Disk(DiskError::Io)) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
@@ -961,18 +971,20 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    /// Allocation pressure: drops every kept root but the [`KEEP_FLOOR`] newest from both
-    /// rings (durably), then frees what that allows.
+    /// Allocation pressure: drops every kept root but the [`KEEP_FLOOR`] newest, and every
+    /// blind position (R14), from both rings (durably), then frees what that allows.
     fn shorten_keep(&mut self) -> Result<(), Error> {
         let kept = self.ring.kept();
-        let Some(floor) = kept.len().checked_sub(KEEP_FLOOR).and_then(|i| kept.get(i)) else {
-            return Ok(());
-        };
-        let floor = floor.commit;
-        if kept.first().is_none_or(|h| h.commit >= floor) {
+        let floor = kept
+            .len()
+            .checked_sub(KEEP_FLOOR)
+            .and_then(|i| kept.get(i))
+            .map(|h| h.commit);
+        let older = floor.is_some_and(|f| kept.first().is_some_and(|h| h.commit < f));
+        if !older && !self.ring.blind() {
             return Ok(());
         }
-        self.zero_slots(|h| h.commit < floor)?;
+        self.zero_slots(|h| floor.is_some_and(|f| h.commit < f))?;
         self.events.push(Event::KeepShortened {
             floor: KEEP_FLOOR as u32,
         });

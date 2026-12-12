@@ -21,7 +21,8 @@
 //! A position whose block reads fail with a disk error (not a bad slot) in **both** copies at
 //! open is **blind**: it may hold a root nobody could read, so it counts as a kept root of commit
 //! 0 and holds back every release, until commits have written that position in both copies
-//! (ruling R12). A position that reads in one copy is judged by that copy.
+//! (ruling R12), or a shortened keep or a rewind has zeroed it in both (R14; a copy that does not
+//! take the write stays blind). A position that reads in one copy is judged by that copy.
 //!
 //! [`Ring`] mirrors what each position of each copy holds on disk. The pool changes it only
 //! after the writes it describes are flushed, so a root it no longer lists is gone from the disk
@@ -100,6 +101,14 @@ impl Ring {
         if let Some(b) = self.blind.get_mut(copy).and_then(|c| c.get_mut(pos)) {
             *b = false;
         }
+    }
+
+    /// Whether copy `copy` of position `pos` is blind and not written since (R12).
+    pub(crate) fn is_blind(&self, copy: usize, pos: usize) -> bool {
+        self.blind
+            .get(copy)
+            .and_then(|c| c.get(pos))
+            .is_some_and(|&b| b)
     }
 
     /// Whether some position may still hold a root nobody could read (R12).
