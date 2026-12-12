@@ -10,8 +10,10 @@
 //!   (the services, which `init` starts with none; a shell `logind` starts shows its path,
 //!   `/bin/fude`).
 //!
-//! Every column but the last is as wide as its widest value, its header included; the columns
-//! are two spaces apart; the rows go in pid order.
+//! Every column but the last is as wide as its widest value, its header included, and never
+//! narrower than §5.4's example shows it (`PID` and `MEM` 5, `TIME` 7, `USER` 4): `USER` is
+//! left-aligned, `PID`, `MEM` and `TIME` right-aligned, `COMMAND` as it is. The columns are two
+//! spaces apart; the rows go in pid order.
 
 use sumi_abi::ProcessInfo;
 

@@ -1581,7 +1581,7 @@ mod tests {
         ));
     }
 
-    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.    /// Phase 7.6 Task 9 (pre-flight A21): the room line reads both forms, the old `4096 KiB or
+    /// Phase 7.6 Task 9 (pre-flight A21): the room line reads both forms, the old `4096 KiB or
     /// more more` and the new `at least 4096 KiB more`, and `number_after` gives 4096 for both.
     #[test]
     fn room_line_parses_both_forms() {

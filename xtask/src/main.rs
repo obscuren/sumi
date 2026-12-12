@@ -7569,11 +7569,6 @@ fn panicked_as_expected(output: &str, name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Plan 7.5 Task 3 (ruling 75-L13): the Doom boot logs in as the fude boots do, then runs
-    /// Doom three times, each a line typed after the last one's result: the title screen dumped
-    /// and the scripted quit (Esc, Up, Return, `y`), Ctrl+Alt+Backspace mid-game, and a crash;
-    /// each time the borrow ends and console 2 is shown again (D11). A fault is forbidden but
-    /// in the crash; the fault-on list leaves it to the script.
     /// Phase 7.6 Task 9: the Doom boot checks a root-frames floor on the job line, before the
     /// namespace is up, as the login boot does (invariant V5).
     #[test]
@@ -7599,6 +7594,11 @@ mod tests {
         assert!(DOOM_ROOT_FRAMES_FLOOR < ROOT_FRAMES_FLOOR);
     }
 
+    /// Plan 7.5 Task 3 (ruling 75-L13): the Doom boot logs in as the fude boots do, then runs
+    /// Doom three times, each a line typed after the last one's result: the title screen dumped
+    /// and the scripted quit (Esc, Up, Return, `y`), Ctrl+Alt+Backspace mid-game, and a crash;
+    /// each time the borrow ends and console 2 is shown again (D11). A fault is forbidden but
+    /// in the crash; the fault-on list leaves it to the script.
     #[test]
     fn doom_boot_quits_takes_back_and_crashes() {
         let lines = DoomLines::new(
