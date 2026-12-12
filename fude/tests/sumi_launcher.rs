@@ -309,7 +309,8 @@ impl ChildCtl for FakeCtl {
 /// line to its fd 3, phase 7.6 Task 5b), `upper` (`fd:0` to `fd:1` in upper case), `line` (one line of `fd:0`, a byte at a time, to `fd:1`),
 /// `mixed` (`o1` to `fd:1`, `e1` to `fd:2`, `o2` to `fd:1`), `wait` (until killed), `optin`
 /// (handles interrupts: exits with 0 at one), `stubborn` (handles them and goes on), `during`
-/// (Ctrl+C comes while it starts; then as `wait`).
+/// (Ctrl+C comes while it starts; then as `wait`), `exit3` (exits with 3 at once; phase 7.6
+/// Task 5c).
 fn behave(program: &str, args: &[String], fds: [End; 3], more: Vec<(u32, End)>, proc: &Proc) {
     let [mut input, mut output, mut errors] = fds;
     let ok = Exit::Code(0);
@@ -328,6 +329,7 @@ fn behave(program: &str, args: &[String], fds: [End; 3], more: Vec<(u32, End)>, 
             };
             proc.finish(Exit::Code(code));
         }
+        "exit3" => proc.finish(Exit::Code(3)),
         "cat3" => {
             let code = match more.into_iter().find(|(n, _)| *n == 3) {
                 Some((_, mut three)) => {
@@ -2011,4 +2013,21 @@ fn its_own_redirect_hands_a_read_fd_to_a_background_job() {
     assert_eq!(status, 0, "{}", h.read("stderr"));
     assert_eq!(h.read("out"), "a\nb\n");
     assert_eq!(h.read("out2"), "z\n");
+}
+
+/// Phase 7.6 Task 5c (brush patch 17): `wait PID` for the first stage of an `&` pipeline gives
+/// that process's own status, 3, not its job's (the last stage's 0); and after the job was
+/// reported done the status is still there.
+#[test]
+fn wait_for_a_first_stage_gives_its_own_status() {
+    let mut h = Harness::new(true);
+    let script = format!(
+        "./exit3 | ./upper & jobs -p > {}; read first < {}; wait $first; echo $? > {}; jobs > /dev/null; wait $first; echo $? >> {}",
+        h.path("pid"),
+        h.path("pid"),
+        h.path("status"),
+        h.path("status")
+    );
+    h.run(&script, none);
+    assert_eq!(h.read("status"), "3\n3\n");
 }

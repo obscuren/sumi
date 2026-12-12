@@ -22,6 +22,51 @@ pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 pub struct JobManager {
     /// The jobs that are currently managed by the shell.
     pub jobs: Vec<Job>,
+
+    /// The statuses of the last processes that ended in jobs no longer managed (Sumi patch 17).
+    pub remembered: Remembered,
+}
+
+/// How many ended processes' statuses are remembered (Sumi patch 17).
+pub const REMEMBERED_MAX: usize = 64;
+
+/// The statuses of the last [`REMEMBERED_MAX`] processes that ended, oldest dropped first, so
+/// that `wait PID` still has a process's own status after its job was reported (Sumi
+/// patch 17).
+#[derive(Default, Clone, Debug)]
+pub struct Remembered {
+    /// Oldest first.
+    ended: VecDeque<(sys::process::ProcessId, u8)>,
+}
+
+impl Remembered {
+    /// Remembers that process `pid` ended with `status`; the oldest of
+    /// [`REMEMBERED_MAX`] is forgotten.
+    pub fn remember(&mut self, pid: sys::process::ProcessId, status: u8) {
+        self.ended.retain(|(p, _)| *p != pid);
+        if self.ended.len() == REMEMBERED_MAX {
+            self.ended.pop_front();
+        }
+        self.ended.push_back((pid, status));
+    }
+
+    /// The status process `pid` ended with, if it is remembered.
+    pub fn get(&self, pid: sys::process::ProcessId) -> Option<u8> {
+        self.ended
+            .iter()
+            .rev()
+            .find_map(|(p, status)| (*p == pid).then_some(*status))
+    }
+
+    /// How many statuses are remembered.
+    pub fn len(&self) -> usize {
+        self.ended.len()
+    }
+
+    /// Whether none is.
+    pub fn is_empty(&self) -> bool {
+        self.ended.is_empty()
+    }
 }
 
 /// Represents a task that is part of a job.
@@ -160,6 +205,24 @@ impl JobManager {
         }
     }
 
+    /// The status process `pid` ended with, if it ended in a job (managed still, or
+    /// remembered): Sumi patch 17.
+    pub fn ended_status(&self, pid: sys::process::ProcessId) -> Option<u8> {
+        self.jobs
+            .iter()
+            .find_map(|job| job.ended_status(pid))
+            .or_else(|| self.remembered.get(pid))
+    }
+
+    /// Removes the job at `index`, remembering the statuses of its ended processes.
+    fn remove_job(&mut self, index: usize) -> Job {
+        let job = self.jobs.remove(index);
+        for (pid, status) in &job.ended {
+            self.remembered.remember(*pid, *status);
+        }
+        job
+    }
+
     /// Waits for all managed jobs to complete.
     pub async fn wait_all(&mut self) -> Result<Vec<Job>, error::Error> {
         for job in &mut self.jobs {
@@ -178,12 +241,12 @@ impl JobManager {
         let mut i = 0;
         while i != self.jobs.len() {
             if let Some(result) = self.jobs[i].poll_done()? {
-                let job = self.jobs.remove(i);
+                let job = self.remove_job(i);
                 results.push((job, result));
             } else if matches!(self.jobs[i].state, JobState::Done) {
                 // TODO(jobs): This is a workaround to remove jobs that are done but for which we
                 // don't know what happened.
-                results.push((self.jobs.remove(i), Ok(ExecutionResult::success())));
+                results.push((self.remove_job(i), Ok(ExecutionResult::success())));
             } else {
                 i += 1;
             }
@@ -198,7 +261,7 @@ impl JobManager {
         let mut i = 0;
         while i != self.jobs.len() {
             if self.jobs[i].tasks.is_empty() {
-                completed_jobs.push(self.jobs.remove(i));
+                completed_jobs.push(self.remove_job(i));
             } else {
                 i += 1;
             }
@@ -271,6 +334,9 @@ pub struct Job {
 
     /// The current operational state of the job.
     pub state: JobState,
+
+    /// The processes of the job that ended, with the statuses they ended with (Sumi patch 17).
+    ended: Vec<(sys::process::ProcessId, u8)>,
 }
 
 impl Display for Job {
@@ -301,6 +367,53 @@ impl Job {
             annotation: JobAnnotation::None,
             command_line,
             state,
+            ended: Vec::new(),
+        }
+    }
+
+    /// Notes that `task` ended with `result`, if it is a process with an ID.
+    fn note_ended(&mut self, pid: Option<sys::process::ProcessId>, result: &ExecutionResult) {
+        if let Some(pid) = pid {
+            self.ended.push((pid, u8::from(result.exit_code)));
+        }
+    }
+
+    /// The status process `pid` ended with, if it is one of the job's and ended.
+    pub fn ended_status(&self, pid: sys::process::ProcessId) -> Option<u8> {
+        self.ended
+            .iter()
+            .rev()
+            .find_map(|(p, status)| (*p == pid).then_some(*status))
+    }
+
+    /// Waits for process `pid` of the job to end, and gives the status it ended with (Sumi
+    /// patch 17); `None` if it is not one of the job's live processes. Its stop ends the wait
+    /// with [`ExecutionResult::stopped`], as the job's does.
+    pub async fn wait_process(
+        &mut self,
+        pid: sys::process::ProcessId,
+    ) -> Result<Option<ExecutionResult>, error::Error> {
+        let Some(index) = self
+            .tasks
+            .iter()
+            .position(|task| matches!(task, JobTask::External(child) if child.pid() == Some(pid)))
+        else {
+            return Ok(None);
+        };
+
+        match self.tasks[index].wait().await? {
+            JobTaskWaitResult::Completed(result) => {
+                self.tasks.remove(index);
+                self.note_ended(Some(pid), &result);
+                if self.tasks.is_empty() {
+                    self.state = JobState::Done;
+                }
+                Ok(Some(result))
+            }
+            JobTaskWaitResult::Stopped => {
+                self.state = JobState::Stopped;
+                Ok(Some(ExecutionResult::stopped()))
+            }
         }
     }
 
@@ -349,6 +462,13 @@ impl Job {
             let task = &mut self.tasks[0];
             match task.poll() {
                 Some(r) => {
+                    let pid = match &self.tasks[0] {
+                        JobTask::External(child) => child.pid(),
+                        JobTask::Internal(_) => None,
+                    };
+                    if let Ok(done) = &r {
+                        self.note_ended(pid, done);
+                    }
                     self.tasks.remove(0);
                     result = Some(r);
                 }
@@ -370,9 +490,14 @@ impl Job {
         let mut result = ExecutionResult::success();
 
         while let Some(task) = self.tasks.back_mut() {
+            let pid = match task {
+                JobTask::External(child) => child.pid(),
+                JobTask::Internal(_) => None,
+            };
             match task.wait().await? {
                 JobTaskWaitResult::Completed(execution_result) => {
                     result = execution_result;
+                    self.note_ended(pid, &result);
                     self.tasks.pop_back();
                 }
                 JobTaskWaitResult::Stopped => {
