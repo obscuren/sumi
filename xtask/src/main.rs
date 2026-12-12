@@ -4256,8 +4256,10 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Type(
         "TZ=CET-1CEST ./tz 1796126400 > z7w.out; TZ=CET-1CEST ./tz 1785585600 > z7s.out\n",
     ),
-    // (`checker` logs the files in name order: `z7s` before `z7w`.)
-    qemu::Step::Expect {
+    // `checker` logs the two files as they are written, in either order (ruling 76-T5b-z7: a
+    // boot of Task 5b's full run saw `z7w` 0.2 s before `z7s`), so `z7s` is met whenever it
+    // comes.
+    qemu::Step::Seen {
         tag: "checker",
         text: "z7s.out: 14 CEST",
     },
@@ -4360,15 +4362,17 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 /// - **j6**: `always ls = ~/nope`, then `ls`: refused with one plain line (`j6e.out`, the
 ///   rule as the shell expanded it) and status 126 (`j6.out`), not brush's `error: failed to
 ///   execute command …`.
-/// - **j7** (pre-flight A10), a regression check: a `fude -c` in a narrowed view prints its
-///   uid and euid, read from the kernel's stamp (`j7.out: 1002 1002`), and `env` sees no `UID`
-///   (`j7e.out: 0`): `UID` and `EUID` are shell variables, not exported. Neither half failed
-///   with the old code put back (Task 5b's RED run): a narrowed view keeps `/svc/accounts`,
-///   so the old `ME` look-up gave `1002 1002` there too (A10's premise does not hold), and
-///   brush's `wellknownvars` replaced the `UID` Fude set in its environment with a variable
-///   that is not exported, so `env` never saw it. The `env | grep -c '^UID='` half is the one
-///   that would catch `UID` exported again. What the stamp removes, a 10 s wait at a start
-///   when `/svc/accounts` is slow, no boot shows.
+/// - **j7** (pre-flight A10; fix round 1, review m2): a `fude -c` started by `env -i` in a
+///   narrowed view prints its uid and euid (`j7.out: 1002 1002`): with no `UID` or `USER` in
+///   its environment only the kernel's stamp can answer (`own_uid`); with it returning
+///   nothing the line was empty. `env` sees no `UID` (`j7e.out: 0`): `UID` and `EUID` are
+///   shell variables, not exported; that half is a regression check (with the old
+///   `set_var` put back it still printed 0: brush's `wellknownvars` replaced the imported
+///   `UID` with a variable that is not exported).
+/// - **j8** (fix round 1, review I1, ruling 76-T5b-rfd): `exec 3<j8.in; while read -u 3 x; do
+///   echo $x; done | sort`: the loop reads fd 3 while `sort`, a stage beside it, runs; `sort`
+///   is not given the file, so the loop reads every line (`j8.out: a`, `b`, `c`). Before,
+///   `sort`'s pump on fd 3 read the file ahead and the loop read nothing.
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4453,7 +4457,7 @@ const FUDE_JOBS: &[qemu::Step] = &[
         tag: "checker",
         text: "j6.out: 126",
     },
-    qemu::Step::Type("only /tmp -- fude -c 'echo $UID $EUID' > j7.out\n"),
+    qemu::Step::Type("only /tmp -- env -i /bin/fude -c 'echo $UID $EUID' > j7.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "j7.out: 1002 1002",
@@ -4462,6 +4466,21 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j7e.out: 0",
+    },
+    qemu::Step::Type(
+        "echo b > j8.in; echo c >> j8.in; echo a >> j8.in; exec 3<j8.in; while read -u 3 x; do echo $x; done | sort > j8.out; exec 3<&-\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j8.out: a",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j8.out: b",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j8.out: c",
     },
 ];
 
@@ -7283,10 +7302,11 @@ mod tests {
                 .iter()
                 .filter_map(|step| match step {
                     // A text may end in a space (`z6.out: `), which a log line's message
-                    // never does (it is trimmed): the line goes on past it.
-                    qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
-                        Some(format!(" 10.000  {tag:<8} {text}."))
-                    }
+                    // never does (it is trimmed): the line goes on past it. A `Seen` (z7s,
+                    // ruling 76-T5b-z7) is met in place too.
+                    qemu::Step::Expect { tag, text }
+                    | qemu::Step::Await { tag, text }
+                    | qemu::Step::Seen { tag, text } => Some(format!(" 10.000  {tag:<8} {text}.")),
                     qemu::Step::ExpectAtMost { tag, text, .. } => {
                         Some(format!(" 10.000  {tag:<8} {text} 120 ms"))
                     }
@@ -8476,7 +8496,6 @@ mod tests {
             "z6c.out: 1",
             // z7: the summer-name-only rule, in the C library and in `date -d`.
             "z7w.out: 13 CET",
-            "z7s.out: 14 CEST",
             "z7d.out: 13 CET",
             "z7d.out: 14 CEST",
             // p1 to p4: `ps`.
@@ -8493,6 +8512,14 @@ mod tests {
                 "{text}"
             );
         }
+        // z7s may come before or after z7w (ruling 76-T5b-z7): a `Seen`, not an `Expect`.
+        assert!(FUDE_TOOLS.iter().any(|s| matches!(
+            s,
+            qemu::Step::Seen {
+                tag: "checker",
+                text: "z7s.out: 14 CEST"
+            }
+        )));
         // z6 compiles the C source the system image holds, and it is there.
         assert!(typed.iter().any(|l| l.contains("/sys/share/test/tcc/tz.c")));
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -8552,7 +8579,10 @@ mod tests {
                 "j6e.out: fude: ls: not run: the rule \"always ls = /home/shelltest/nope\" cannot be applied: /home/shelltest/nope does not exist",
                 "j6.out: 126",
                 "j7.out: 1002 1002",
-                "j7e.out: 0"
+                "j7e.out: 0",
+                "j8.out: a",
+                "j8.out: b",
+                "j8.out: c"
             ]
         );
         // Task 5b: j5's pipelines have 20 stages (`echo` and 19 programs, 18 `cat`s made by
@@ -8562,7 +8592,17 @@ mod tests {
         assert!(typed[j5].contains("{2..18}") && typed[j5].contains("echo twenty|$p|cat "));
         assert!(typed[j5 + 1].contains("{ sleep 5; echo t; }|$p|ttytest streams "));
         assert!(expects.iter().all(|e| e.len() <= 128), "{expects:?}");
-        assert!(typed.iter().any(|l| l.starts_with("only /tmp -- fude -c ")));
+        assert!(
+            typed
+                .iter()
+                .any(|l| l.starts_with("only /tmp -- env -i /bin/fude -c "))
+        );
+        // Fix round 1: j8 reads fd 3 in a loop whose output a program sorts.
+        assert!(
+            typed
+                .iter()
+                .any(|l| l.contains("exec 3<j8.in; while read -u 3 x"))
+        );
         let steps = text(FUDE_JOBS);
         let at = |step: qemu::Step| {
             let want = format!("{step:?}");

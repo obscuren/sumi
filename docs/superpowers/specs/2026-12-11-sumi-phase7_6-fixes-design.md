@@ -757,6 +757,11 @@ only 0 to 2 (read: `user-std/sumi-posix/src/start.rs`).
   `fd:N:file`. One pump per file keeps one shared offset, as Unix's open-file description does;
   two programs given one file connection each would not share it. Each passed fd costs a pump
   thread for the program's life.
+- [ruling 76-T5b-rfd] A file opened for reading (a read pump reads ahead, moving the offset the
+  shell's own `read -u N` uses) is handed only to a launch run in the foreground on its own, or
+  whose own command redirects that fd (`prog 3<f`, `job 3<&3 &`); an `&` launch or a stage of a
+  pipeline otherwise gets none at that fd, as `&` gets no stdin. Files written to, pipes and
+  the shell's own streams are handed as above.
 - At most 32 of them; past that the start is refused with `fude: PROG: too many open files to
   pass (at most 32 besides 0 to 2)`. 32 leaves room in `SPAWN_MAX_HANDLES` (64) for the fixed
   handles, which the launcher's host test sums.

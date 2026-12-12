@@ -60,8 +60,12 @@
 //!   the shell's own streams as a duplicate, the terminal's input as the run's. A file is
 //!   pumped the way it was opened ([`writes`]): written to if it was opened for writing
 //!   (`3>f`, `3>>f`, and `3<>f`, which a one-way stream cannot give both ways), else read
-//!   from. Each costs a pump thread for the program's life. More than [`FDS_PASSED_MAX`] of
-//!   them refuse the start, with one line and 126, before anything is made for it.
+//!   from. Each costs a pump thread for the program's life. A file opened for reading goes
+//!   only to a program run in the foreground on its own, or whose own command redirected it
+//!   (`job 3<&3 &`; ruling 76-T5b-rfd): its pump reads ahead, on the offset the shell's own
+//!   `read -u 3` uses, so an `&` job or a pipeline's stage beside a loop reading fd 3 gets
+//!   none, as `&` gets no stdin. More than [`FDS_PASSED_MAX`] of them refuse the start, with
+//!   one line and 126, before anything is made for it.
 //! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
 //! - **Narrowing** (plan 7e Task 4; Fude spec §3): a launch whose environment carries
 //!   [`ONLY_VAR`] (what `only` or a rule gives it, handed on by
@@ -1053,13 +1057,18 @@ impl<S: Spawner> Launcher<S> {
 
     /// What a process gets as descriptor `n` from 3 up (phase 7.6 spec §5.5.4), as [`Self::fd`]
     /// gives 0 to 2: `None` for what is not handed on (nothing there, a stream of no kind it
-    /// knows, the terminal's input in the background). `fds` are the process's 0 to 2: the
-    /// terminal's input there is given again, not taken a second time.
+    /// knows, the terminal's input in the background, a file read beside the shell). `fds` are
+    /// the process's 0 to 2: the terminal's input there is given again, not taken a second
+    /// time. `may_read` says a file opened for reading may be given (ruling 76-T5b-rfd: the
+    /// process runs in the foreground on its own, or its own command redirected `n`): its
+    /// pump reads ahead on the offset the shell's own `read -u n` uses, so a file is not given
+    /// to a process that runs while the shell may read it.
     fn more_fd(
         &self,
         state: &mut State<S>,
         file: OpenFile,
         foreground: bool,
+        may_read: bool,
         fds: &[Fd<S>; 3],
         pumps: &mut Vec<(Arc<PumpShared<S::Stream>>, bool)>,
     ) -> io::Result<Option<Fd<S>>> {
@@ -1087,6 +1096,9 @@ impl<S: Spawner> Launcher<S> {
             }
             OpenFile::File(file) => {
                 let input = !writes(&file);
+                if input && !may_read {
+                    return Ok(None);
+                }
                 let pump = self.pump(state, &file, input)?;
                 let end = pump.end.duplicate()?;
                 if input {
@@ -1238,8 +1250,12 @@ impl<S: Spawner> Launcher<S> {
                     let Some(file) = request.open_files.remove_fd(fd) else {
                         continue;
                     };
+                    // A file read at `fd` goes only to a process the shell waits for, alone,
+                    // or one whose own command asked for it (ruling 76-T5b-rfd).
+                    let may_read =
+                        (foreground && !request.in_pipeline) || request.own_fds.contains(&fd);
                     if let Some(given) =
-                        self.more_fd(&mut state, file, foreground, &fds, &mut pumps)?
+                        self.more_fd(&mut state, file, foreground, may_read, &fds, &mut pumps)?
                     {
                         more_fds.push((u32::try_from(fd).unwrap_or(u32::MAX), given));
                     }

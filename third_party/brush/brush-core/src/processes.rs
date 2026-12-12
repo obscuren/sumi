@@ -230,6 +230,14 @@ pub struct LaunchRequest {
     /// launched itself (Sumi patch 10). A launcher that gives processes the terminal doesn't
     /// give it this one.
     pub background: bool,
+    /// Whether the process is in a stage of a pipeline of more than one command, run beside
+    /// the other stages (Sumi patch 19). A launcher that would read ahead on a descriptor the
+    /// shell may read itself meanwhile can leave it out.
+    pub in_pipeline: bool,
+    /// The descriptors above 2 the command's own redirections and process substitutions set
+    /// (`prog 3<f`, `prog 3<&4`, `prog <(cmd)`), as opposed to those it inherits from the
+    /// shell (`exec 3<f`) or an enclosing command (Sumi patch 19).
+    pub own_fds: Vec<crate::ShellFd>,
 }
 
 /// The process group a process should run in. Platforms and

@@ -328,6 +328,18 @@ fn behave(program: &str, args: &[String], fds: [End; 3], more: Vec<(u32, End)>, 
             };
             proc.finish(Exit::Code(code));
         }
+        "cat3" => {
+            let code = match more.into_iter().find(|(n, _)| *n == 3) {
+                Some((_, mut three)) => {
+                    let mut all = Vec::new();
+                    let _ = three.read_to_end(&mut all);
+                    let _ = output.write_all(&all);
+                    0
+                }
+                None => 9,
+            };
+            proc.finish(Exit::Code(code));
+        }
         "upper" => {
             let mut all = Vec::new();
             let _ = input.read_to_end(&mut all);
@@ -1922,4 +1934,81 @@ fn uid_is_not_exported() {
         !source.contains("fn my_uid"),
         "the uid is still asked of a service"
     );
+}
+
+/// Ruling 76-T5b-rfd: a file the shell reads at fd 3 is not handed to a program run beside
+/// it, so the program's pump cannot read ahead on the offset the shell's own `read -u 3`
+/// uses. Each `&` job of the loop gets no fd 3, and the loop reads every line.
+#[test]
+fn background_jobs_leave_a_read_fd_three_to_the_shell() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\nc\n").unwrap();
+    let out = h.path("out");
+    let status = h.run(
+        &format!(
+            "exec 3<{list}; while read -u 3 x; do ./emit \"$x\" >> {out} & done; wait; exec 3<&-"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    let mut lines: Vec<String> = h.read("out").lines().map(str::to_string).collect();
+    lines.sort();
+    assert_eq!(lines, ["a", "b", "c"]);
+    let more = lock(&h.world.more).clone();
+    assert_eq!(more.len(), 3, "{more:?}");
+    assert!(more.iter().all(|(_, given)| given.is_empty()), "{more:?}");
+}
+
+/// Ruling 76-T5b-rfd: a stage of a pipeline is not given the read file at fd 3 either, so a
+/// loop reading it in another stage gets every line.
+#[test]
+fn a_pipeline_stage_leaves_a_read_fd_three_to_the_shell() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\nc\n").unwrap();
+    let status = h.run(
+        &format!("exec 3<{list}; while read -u 3 x; do echo \"$x\"; done | ./upper; exec 3<&-"),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("stdout"), "A\nB\nC\n");
+    assert_eq!(
+        lock(&h.world.more).clone(),
+        [("./upper".to_string(), vec![])]
+    );
+}
+
+/// Ruling 76-T5b-rfd: a program run in the foreground on its own still reads the shell's
+/// read file at fd 3 (`exec 3<f; prog`).
+#[test]
+fn a_foreground_program_reads_fd_three() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\n").unwrap();
+    let status = h.run(&format!("exec 3<{list}; ./cat3; exec 3<&-"), none);
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("stdout"), "a\nb\n");
+}
+
+/// Ruling 76-T5b-rfd: a background job whose own command redirects fd 3 (`job 3<&3 &`,
+/// `job 3<f &`) is given it as asked.
+#[test]
+fn its_own_redirect_hands_a_read_fd_to_a_background_job() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\n").unwrap();
+    let other = h.path("other");
+    std::fs::write(&other, "z\n").unwrap();
+    let out = h.path("out");
+    let out2 = h.path("out2");
+    let status = h.run(
+        &format!(
+            "exec 3<{list}; ./cat3 3<&3 > {out} & wait; ./cat3 3<{other} > {out2} & wait; exec 3<&-"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("out"), "a\nb\n");
+    assert_eq!(h.read("out2"), "z\n");
 }
