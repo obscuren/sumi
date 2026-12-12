@@ -45,6 +45,7 @@
 pub mod control;
 pub mod editor;
 pub mod launcher;
+pub mod prelude;
 pub mod reactor;
 pub mod terminal;
 
@@ -324,6 +325,127 @@ fn take_tty_job() -> Option<u32> {
     // SAFETY: called from `Session::start`, before any other thread runs.
     unsafe { std::env::remove_var(TTY_JOB_VAR) };
     value?.parse().ok().filter(|&n| n != 0)
+}
+
+/// An `&` list's Fude (phase 7.6 Task 5d): the pid of the shell that started it, from
+/// [`launcher::SHELL_PID_VAR`], taken out of the environment (the programs the list starts
+/// must not see it). Call it first, before any other thread runs, as [`Session::start`].
+#[must_use]
+pub fn take_shell_pid() -> Option<u32> {
+    let value = std::env::var(launcher::SHELL_PID_VAR).ok();
+    // SAFETY: called from `main`, before any other thread runs.
+    unsafe { std::env::remove_var(launcher::SHELL_PID_VAR) };
+    value?.parse().ok().filter(|&n| n != 0)
+}
+
+/// An `&` list's Fude (phase 7.6 Task 5d): all that comes on its `list` stream, to its end
+/// (the shell's launcher wrote it: [`launcher::Launcher::launch_list`]).
+///
+/// # Errors
+///
+/// When it was given no `list`, or it cannot be read or is not UTF-8.
+pub fn read_list() -> io::Result<String> {
+    use launcher::StreamEnd as _;
+    let h = startup::take("list")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no list was given"))?;
+    let stream = SumiStream { h, writes: false };
+    let mut text = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match stream.try_read(&mut buf)? {
+            Some(0) => break,
+            Some(n) => text.extend_from_slice(&buf[..n]),
+            None => stream.wait_readable()?,
+        }
+    }
+    String::from_utf8(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// The descriptors from 3 up the process was started with (`fd:N`, a stream end; `fd:N:file`,
+/// a file connection; review of Task 5d, I1, ruling 76-T5d-fds), as open files for brush:
+/// every Fude takes them at its start, before anything runs, so an `&` list's Fude given the
+/// shell's `exec 3>f` writes there with `>&3`, and a script started with an fd 3 reads it with
+/// `read -u 3`. Before, brush on Sumi held 0 to 2 alone (Task 5b's re-review, m12). A stream
+/// end is the shell's [`launcher::Given`], handed on to the programs it starts; a file
+/// connection is read at an offset of its own, as `std` reads an `fd:0:file`, and not handed
+/// on (no starter gives one but for a descriptor 0 to 2 of its own that is one).
+#[must_use]
+pub fn given_fds() -> Vec<(brush_core::ShellFd, OpenFile)> {
+    let mut fds = Vec::new();
+    for name in startup::names() {
+        let Some(rest) = name.strip_prefix("fd:") else {
+            continue;
+        };
+        let (number, file) = match rest.strip_suffix(":file") {
+            Some(number) => (number, true),
+            None => (rest, false),
+        };
+        let Ok(n) = number.parse::<brush_core::ShellFd>() else {
+            continue;
+        };
+        if n < 3 {
+            continue;
+        }
+        let Some(h) = startup::take(&name) else {
+            continue;
+        };
+        let open = if file {
+            OpenFile::Stream(Box::new(GivenFile(std::sync::Arc::new(
+                std::sync::Mutex::new((h, 0)),
+            ))))
+        } else {
+            // Its rights say which way it goes: a read end may read.
+            let writes = match handle_duplicate(Handle(h.as_raw_handle()), rights::READ) {
+                Ok(probe) => {
+                    let _ = handle_close(probe);
+                    false
+                }
+                Err(_) => true,
+            };
+            launcher::Given::open_file(SumiStream { h, writes })
+        };
+        fds.push((n, open));
+    }
+    fds
+}
+
+/// A file connection the process was started with as a descriptor from 3 up ([`given_fds`]):
+/// read with the file protocol at an offset its clones share; not written (as `std`'s stdio
+/// does not write an `fd:N:file`).
+#[derive(Clone)]
+struct GivenFile(std::sync::Arc<std::sync::Mutex<(OwnedHandle, u64)>>);
+
+impl io::Read for GivenFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut file = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (conn, offset) = &mut *file;
+        let n = sumi_rt::file::read(Handle(conn.as_raw_handle()), *offset, buf, WAIT_FOREVER)
+            .map_err(|s| io::Error::other(format!("{}", StatusName(s))))?;
+        *offset += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Write for GivenFile {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "writing to a file connection is not supported yet",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl brush_core::openfiles::Stream for GivenFile {
+    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
+        Box::new(self.clone())
+    }
 }
 
 /// This process's uid, as the kernel stamps it on the messages it writes: read from a message
@@ -953,6 +1075,10 @@ impl launcher::Spawner for SumiSpawner {
         } else {
             None
         });
+        // An `&` list's Fude (phase 7.6 Task 5d): its prelude and its list come on `list`.
+        if let Some(list) = launch.list {
+            command.handle("list", list.h);
+        }
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;

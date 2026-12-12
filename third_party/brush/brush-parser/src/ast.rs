@@ -7,6 +7,104 @@ use crate::{SourceSpan, tokenizer};
 
 const DISPLAY_INDENT: &str = "    ";
 
+/// Sumi patch 20: `Display`'s indentation of a block's lines, which never goes inside text
+/// written as it was read. Upstream used the `indenter` crate, which indents every line it is
+/// given, so a quoted string over several lines (`echo "a` / `b"`) or a here-document's body
+/// came back with spaces it did not have, and a function holding one did not read back as
+/// itself. A word's text ([`Word`]) is written through [`verbatim`]: a line it starts still
+/// gets the indentation, the lines inside it none; a here-document's body through [`raw`]:
+/// none at all.
+mod indent {
+    use std::cell::Cell;
+    use std::fmt;
+
+    thread_local! {
+        /// How many writers of verbatim text are writing now, and how many of them raw.
+        static VERBATIM: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Ends a [`verbatim`] or [`raw`] write when dropped.
+    struct Guard(bool);
+
+    impl Guard {
+        fn new(raw: bool) -> Self {
+            VERBATIM.with(|v| {
+                let (all, raws) = v.get();
+                v.set((all + 1, raws + u32::from(raw)));
+            });
+            Self(raw)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            VERBATIM.with(|v| {
+                let (all, raws) = v.get();
+                v.set((all - 1, raws - u32::from(self.0)));
+            });
+        }
+    }
+
+    /// Writes `text` so that no [`Indented`] puts anything inside it (one that starts a line is
+    /// indented before it).
+    pub(super) fn verbatim(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+        let _guard = Guard::new(false);
+        f.write_str(text)
+    }
+
+    /// Writes `text` so that no [`Indented`] puts anything before it or inside it.
+    pub(super) fn raw(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+        let _guard = Guard::new(true);
+        f.write_str(text)
+    }
+
+    /// Indents each line written through it that has text on it, as `indenter`'s `indented`
+    /// with a string did, except inside [`verbatim`] and [`raw`] text.
+    pub(super) struct Indented<'a, W: fmt::Write + ?Sized> {
+        inner: &'a mut W,
+        needs_indent: bool,
+    }
+
+    pub(super) const fn indented<W: fmt::Write + ?Sized>(inner: &mut W) -> Indented<'_, W> {
+        Indented {
+            inner,
+            needs_indent: true,
+        }
+    }
+
+    impl<W: fmt::Write + ?Sized> fmt::Write for Indented<'_, W> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let (verbatim, raws) = VERBATIM.with(Cell::get);
+            if verbatim > 0 {
+                if s.is_empty() {
+                    return Ok(());
+                }
+                if self.needs_indent && raws == 0 {
+                    self.inner.write_str(super::DISPLAY_INDENT)?;
+                }
+                self.needs_indent = s.ends_with('\n');
+                return self.inner.write_str(s);
+            }
+            for (i, line) in s.split('\n').enumerate() {
+                if i > 0 {
+                    self.inner.write_char('\n')?;
+                    self.needs_indent = true;
+                }
+                if self.needs_indent {
+                    // A line with no text gets no indentation.
+                    if line.is_empty() {
+                        continue;
+                    }
+                    self.inner.write_str(super::DISPLAY_INDENT)?;
+                    self.needs_indent = false;
+                }
+                self.inner.write_str(line)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Trait implemented by all AST nodes. Used to aggregate traits expected
 /// to be implemented.
 pub trait Node: Display + SourceLocation {}
@@ -682,7 +780,7 @@ impl Display for CaseClauseCommand {
         // Note the trailing space, which the shell emits when printing a case clause.
         write!(f, "case {} in ", self.value)?;
         for case in &self.cases {
-            write!(indenter::indented(f).with_str(DISPLAY_INDENT), "{case}")?;
+            write!(indent::indented(f), "{case}")?;
         }
         writeln!(f)?;
         write!(f, "esac")
@@ -821,11 +919,7 @@ impl SourceLocation for IfClauseCommand {
 impl Display for IfClauseCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "if {}; then", self.condition)?;
-        write!(
-            indenter::indented(f).with_str(DISPLAY_INDENT),
-            "{}",
-            self.then.terminated()
-        )?;
+        write!(indent::indented(f), "{}", self.then.terminated())?;
         if let Some(elses) = &self.elses {
             for else_clause in elses {
                 write!(f, "{else_clause}")?;
@@ -866,11 +960,7 @@ impl Display for ElseClause {
             writeln!(f, "else")?;
         }
 
-        write!(
-            indenter::indented(f).with_str(DISPLAY_INDENT),
-            "{}",
-            self.body.terminated()
-        )
+        write!(indent::indented(f), "{}", self.body.terminated())
     }
 }
 
@@ -953,7 +1043,7 @@ impl Display for CaseItem {
         writeln!(f, ")")?;
 
         if let Some(cmd) = &self.cmd {
-            write!(indenter::indented(f).with_str(DISPLAY_INDENT), "{cmd}")?;
+            write!(indent::indented(f), "{cmd}")?;
         }
         writeln!(f)?;
         write!(f, "{}", self.post_action)
@@ -1114,11 +1204,7 @@ impl SourceLocation for BraceGroupCommand {
 impl Display for BraceGroupCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{{ ")?;
-        write!(
-            indenter::indented(f).with_str(DISPLAY_INDENT),
-            "{}",
-            self.list
-        )?;
+        write!(indent::indented(f), "{}", self.list)?;
         writeln!(f)?;
         write!(f, "}}")?;
 
@@ -1143,11 +1229,7 @@ pub struct DoGroupCommand {
 impl Display for DoGroupCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "do")?;
-        write!(
-            indenter::indented(f).with_str(DISPLAY_INDENT),
-            "{}",
-            self.list.terminated()
-        )?;
+        write!(indent::indented(f), "{}", self.list.terminated())?;
         writeln!(f)?;
         write!(f, "done")
     }
@@ -1519,8 +1601,10 @@ impl SourceLocation for RedirectList {
 
 impl Display for RedirectList {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Sumi patch 20: a space before each, so that a numbered one does not join the word
+        // before it (`fi2>&1`, `}> log2>&1` read back as other commands).
         for item in &self.0 {
-            write!(f, "{item}")?;
+            write!(f, " {item}")?;
         }
         Ok(())
     }
@@ -1707,7 +1791,8 @@ impl Display for IoHereDocument {
         }
 
         writeln!(f, "{}", self.here_end)?;
-        write!(f, "{}", self.doc)?;
+        // Sumi patch 20: the body as it was read, not indented.
+        indent::raw(f, &self.doc.value)?;
         writeln!(f, "{}", self.here_end)?;
 
         Ok(())
@@ -2022,7 +2107,8 @@ impl SourceLocation for Word {
 
 impl Display for Word {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.value)
+        // Sumi patch 20: as it was read, whatever block it is in.
+        indent::verbatim(f, &self.value)
     }
 }
 
@@ -2555,5 +2641,43 @@ my_func
             input.get(loc.start.byte_offset..loc.end.byte_offset),
             Some("ls")
         );
+    }
+
+    /// What `Display` writes, and what it writes again for that (Sumi patch 20).
+    fn written_twice(input: &str) -> (String, String) {
+        let once = parse(input).to_string();
+        let twice = parse(&once).to_string();
+        (once, twice)
+    }
+
+    /// Sumi patch 20: a compound command's redirections are written with a space before each,
+    /// so a numbered one does not join the word before it (`}> log2>&1`, `done2>/dev/null`),
+    /// and the text reads back as the same command.
+    #[test]
+    fn a_compound_commands_redirections_keep_their_spaces() {
+        for (input, end) in [
+            ("{ make; } > log 2>&1\n", "} > log 2>& 1"),
+            ("while false; do :; done 2>/dev/null\n", "done 2> /dev/null"),
+            ("f() { if true; then :; fi 2>&1; }\n", "fi 2>& 1"),
+            ("f() { :; } 3>&2\n", "} 3>& 2"),
+        ] {
+            let (once, twice) = written_twice(input);
+            assert!(once.contains(end), "{once:?}");
+            assert_eq!(once, twice, "{input:?}");
+        }
+    }
+
+    /// Sumi patch 20: the indentation `Display` gives a block's lines never goes inside a quoted
+    /// string over several lines, a word's text, or a here-document's body.
+    #[test]
+    fn quoted_text_over_lines_is_written_as_it_was() {
+        let input = "f() {\n  echo \"a\n  b\nc\" 'd\ne'\n  x=$'1\\n2'\"3\n4\"\n}\n";
+        let (once, twice) = written_twice(input);
+        assert!(once.contains("echo \"a\n  b\nc\" 'd\ne'"), "{once:?}");
+        assert!(once.contains("x=$'1\\n2'\"3\n4\""), "{once:?}");
+        assert!(once.contains("\n    echo "), "{once:?}");
+        assert_eq!(once, twice);
+        let here = parse("f() {\n  cat <<EOF\n  body\nend\nEOF\n}\n").to_string();
+        assert!(here.contains("\n  body\nend\n"), "{here:?}");
     }
 }

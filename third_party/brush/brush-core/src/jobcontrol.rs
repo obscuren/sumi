@@ -23,6 +23,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use crate::processes::{ChildProcess, LaunchRequest};
 use crate::{error, sys::process::ProcessId, traps};
 
 /// A future the shell waits on.
@@ -108,6 +109,23 @@ pub trait JobControl: Send + Sync {
     fn set_terminal_echo(&self, _on: bool) -> Result<(), error::Error> {
         Err(error::ErrorKind::NotSupportedOnThisPlatform("terminal echo").into())
     }
+
+    /// Starts the `&` list `list` (its text) in a process of its own, which applies `prelude`
+    /// (the shell's state as shell text, from its launcher's
+    /// [`list_prelude`](crate::extensions::ProcessLauncher::list_prelude)) and runs the list
+    /// (Sumi patch 10). `request` is what to start it with, the program left to the hook: the
+    /// shell's environment, working directory and open files (stdin null, as for any `&`
+    /// list), a new process group, in the background. The shell keeps the child as the list's
+    /// job, so `$!`, `kill %N` and `wait` reach it. Default: `None`, and the list runs as a
+    /// task of the shell's own.
+    fn launch_list(
+        &self,
+        _list: &str,
+        _prelude: String,
+        _request: LaunchRequest,
+    ) -> Option<std::io::Result<ChildProcess>> {
+        None
+    }
 }
 
 /// What a request goes to when no hook is installed.
@@ -138,12 +156,21 @@ pub(crate) fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
 }
 
 /// Whether an embedder's job control is installed (Sumi patch 10: the shell then launches an
-/// `&` pipeline of plain commands itself).
+/// `&` pipeline of plain commands itself, and asks the hook to start any other `&` list).
 pub(crate) fn installed() -> bool {
     INSTALLED
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .is_some()
+}
+
+/// See [`JobControl::launch_list`].
+pub(crate) fn launch_list(
+    list: &str,
+    prelude: String,
+    request: LaunchRequest,
+) -> Option<std::io::Result<ChildProcess>> {
+    with_installed(|c| c.launch_list(list, prelude, request))
 }
 
 /// See [`JobControl::stop_notification`].

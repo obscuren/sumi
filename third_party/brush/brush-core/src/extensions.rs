@@ -117,6 +117,27 @@ pub trait ProcessLauncher: Clone + Default + Send + Sync + 'static {
         let _ = request;
         std::io::ErrorKind::Unsupported.into()
     }
+
+    /// The shell's state as shell text, for an `&` list (its text `list`) run in a process
+    /// of its own through the job-control hook's
+    /// [`launch_list`](crate::jobcontrol::JobControl::launch_list) (Sumi patch 10).
+    ///
+    /// By default `None`: the launcher writes none, and the list runs as a task of the
+    /// shell's own. `Some(Err(line))`: this list cannot leave the shell (`line` says why; the
+    /// shell shows it and runs the list as a task).
+    ///
+    /// # Arguments
+    ///
+    /// * `shell` - The shell whose state the list starts with.
+    /// * `list` - The list's text.
+    fn list_prelude(
+        &self,
+        shell: &Shell<impl extensions::ShellExtensions>,
+        list: &str,
+    ) -> Option<Result<String, String>> {
+        let _ = (shell, list);
+        None
+    }
 }
 
 /// Default process launcher implementation: launches native processes, where

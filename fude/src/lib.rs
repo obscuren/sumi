@@ -32,6 +32,7 @@ pub mod sumi;
 pub mod sumi {
     pub mod control;
     pub mod launcher;
+    pub mod prelude;
 }
 pub mod tasks;
 

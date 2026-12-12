@@ -428,6 +428,8 @@ struct World {
     more: Mutex<Vec<(String, MoreKinds)>>,
     /// Each program started, with its environment.
     envs: Mutex<Vec<(String, Env)>>,
+    /// Each `&` list's Fude (phase 7.6 Task 5d): its arguments and what came on its `list`.
+    lists: Mutex<Vec<(Vec<String>, String)>>,
 }
 
 impl World {
@@ -574,6 +576,7 @@ impl Spawner for Fake {
             ns,
             terminal,
             session,
+            list,
             ..
         } = launch;
         let name = program
@@ -631,7 +634,36 @@ impl Spawner for Fake {
             .map(|(n, fd)| (n, End::from(fd)))
             .collect();
         let running = Arc::clone(&proc);
-        std::thread::spawn(move || behave(&name, &args, ends, more, &running));
+        if let Some(list) = list {
+            // An `&` list's Fude: what comes on its `list`, read to its end.
+            let world = Arc::clone(&self.0);
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match list.try_read(&mut buf) {
+                        Ok(Some(0)) | Err(_) => break,
+                        Ok(Some(n)) => text.extend_from_slice(&buf[..n]),
+                        Ok(None) => {
+                            let _ = list.wait_readable();
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&text).into_owned();
+                let waits = text.contains("./wait");
+                lock(&world.lists).push((args, text));
+                world.changed.notify_all();
+                // It runs no list: one with `./wait` in it runs until it is killed, any
+                // other ends at once.
+                if waits {
+                    running.wait(false);
+                } else {
+                    running.finish(Exit::Code(0));
+                }
+            });
+        } else {
+            std::thread::spawn(move || behave(&name, &args, ends, more, &running));
+        }
         Ok(Spawned {
             pid,
             ctl: FakeCtl {
@@ -2030,4 +2062,211 @@ fn wait_for_a_first_stage_gives_its_own_status() {
     );
     h.run(&script, none);
     assert_eq!(h.read("status"), "3\n3\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `&` lists in a Fude of their own (phase 7.6 Task 5d, invariant P3).
+
+/// The `&` lists' Fudes started so far, once `n` of them have read their `list` to its end:
+/// each one's arguments, prelude (its units) and list.
+fn lists(world: &World, n: usize) -> Vec<(Vec<String>, Vec<String>, String)> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let lists = lock(&world.lists).clone();
+        if lists.len() >= n {
+            return lists
+                .into_iter()
+                .map(|(args, text)| {
+                    let (len, rest) = text.split_once('\n').unwrap();
+                    let (prelude, list) = rest.split_at(len.parse().unwrap());
+                    let units = prelude.split_terminator('\0').map(str::to_string).collect();
+                    (args, units, list.to_string())
+                })
+                .collect();
+        }
+        assert!(Instant::now() < deadline, "waited for {n} lists: {lists:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Phase 7.6 Task 5d (spec §5.5.3, invariant P3): an `&` list that is not a pipeline of plain
+/// commands runs in a Fude of its own, `/bin/fude --list`, started at once in a job of its
+/// own, with no terminal and `/dev/null` as its stdin; its prelude (the shell's state) and the
+/// list come on its `list`, and it is told the shell's pid (`FUDE_SHELL_PID`, its `$$`). `$!`
+/// is that Fude's pid from the first moment, and `kill %1` and `wait %1` reach it.
+#[test]
+fn and_list_gets_a_pid_at_once() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(
+        &format!(
+            "x=1; {{ ./emit a > /dev/null; echo b; }} & echo $! > {f}; jobs -p >> {f}; wait $!; echo $? >> {f}"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    // The fake's first process is 101.
+    assert_eq!(h.read("f"), "101\n101\n0\n");
+    assert_eq!(
+        h.world.spawns(),
+        [Call::Spawn {
+            job: 1,
+            program: "/bin/fude".into(),
+            // Its stdin `/dev/null`: on the host a file, so pumped (as `./wait &`'s).
+            fds: ["stream", "stream", "stream"],
+            tty: None,
+        }]
+    );
+    let [(args, prelude, list)] = lists(&h.world, 1).try_into().unwrap();
+    assert_eq!(args, ["--list"]);
+    assert_eq!(list, "{ \n    ./emit a > /dev/null;\n    echo b\n}");
+    assert!(
+        prelude.iter().any(|u| u == "declare -- x=\"1\""),
+        "{prelude:?}"
+    );
+    let envs = lock(&h.world.envs).clone();
+    assert!(
+        envs[0]
+            .1
+            .iter()
+            .any(|(k, v)| k == "FUDE_SHELL_PID" && *v == std::process::id().to_string()),
+        "{envs:?}"
+    );
+    assert_eq!(lock(&h.world.marks).clone(), [("/bin/fude".into(), 0)]);
+
+    // `kill %1` and `wait %1` reach it: 128 + `TERM`'s number.
+    drop(h);
+    let mut h = Harness::new(true);
+    let status = h.run("{ ./wait; } & kill %1; wait %1", none);
+    assert_eq!(status, 143, "{}", h.read("stderr"));
+}
+
+/// Phase 7.6 Task 5d: a function run with `&` (`f &`) is such a list too; its Fude gets the
+/// function in its prelude.
+#[test]
+fn function_and_list_too() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(
+        &format!("f() {{ ./emit hi; }}; f & echo $! > {f}; wait $!; echo $? >> {f}"),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "101\n0\n");
+    let [(args, prelude, list)] = lists(&h.world, 1).try_into().unwrap();
+    assert_eq!(args, ["--list"]);
+    assert_eq!(list, "f");
+    assert!(
+        prelude.iter().any(|u| u.starts_with("f () \n{")),
+        "{prelude:?}"
+    );
+}
+
+/// Phase 7.6 Task 5d: while a coprocess is open the shell cannot carry its state (the
+/// coprocess's pipes are its own): the list runs as a task, as before, with a line, and no
+/// Fude starts.
+#[test]
+fn with_a_coprocess_the_list_stays_a_task() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(
+        &format!(
+            "coproc {{ read -r x; }}; {{ ./emit a; }} & echo \"<$!>\" > {f}; echo b >&\"${{COPROC[1]}}\""
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "<>\n");
+    assert_eq!(
+        h.read("stderr"),
+        "fude: the list runs inside this shell: a coprocess is open\n"
+    );
+    assert!(lock(&h.world.lists).is_empty());
+}
+
+/// Review of Task 5d, I3 (ruling 76-T5d-fb): a function brush cannot write as text keeps every
+/// `&` list in the shell, and the line saying so names the function and the cause, once per
+/// shell, not at every `&`.
+#[test]
+fn a_functions_line_comes_once() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(
+        &format!(
+            "f() {{\n  cat <<EOF\nx\nEOF\n}}\n{{ echo a > {f}; }} & wait; {{ echo b >> {f}; }} & wait"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "a\nb\n");
+    assert_eq!(
+        h.read("stderr"),
+        "fude: the list runs inside this shell: f: a here-document cannot be passed on yet\n"
+    );
+    assert!(lock(&h.world.lists).is_empty());
+}
+
+/// Review of Task 5d, Minor 5: a list whose Fude cannot start (here its stream) runs in the
+/// shell, as before 5d, after a line; the rest of the command line goes on.
+#[test]
+fn a_list_whose_fude_cannot_start_runs_in_the_shell() {
+    let mut h = Harness::new(true);
+    *lock(&h.world.failing_pair) = Some(1);
+    let f = h.path("f");
+    let status = h.run(
+        &format!("{{ echo in > {f}; }} & wait; echo after >> {f}"),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "in\nafter\n");
+    assert_eq!(
+        h.read("stderr"),
+        "fude: the list runs inside this shell: its Fude did not start: no stream\n"
+    );
+    assert!(h.world.spawns().is_empty());
+}
+
+/// Review of Task 5d, I1 (ruling 76-T5d-fds): a stream the shell was started with as a
+/// descriptor from 3 up (an `&` list's Fude given the shell's `exec 3>f`) is one of its open
+/// files: a builtin writes to it, and a program it starts is given it, as fd 3 or as its
+/// stdout.
+#[test]
+fn a_given_stream_is_the_shells_and_its_programs() {
+    let mut h = Harness::new(true);
+    let (writer, reader) = FakeStream::pair();
+    h.shell
+        .open_files_mut()
+        .set_fd(3, fude::sumi::launcher::Given::open_file(writer));
+    let status = h.run("echo three >&3; ./emit3 hi; ./emit x >&3; exec 3>&-", none);
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    let mut all = Vec::new();
+    let mut buf = [0u8; 256];
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match reader.try_read(&mut buf).unwrap() {
+            Some(0) => break,
+            Some(n) => all.extend_from_slice(&buf[..n]),
+            None => {
+                assert!(Instant::now() < deadline, "{all:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    assert_eq!(String::from_utf8(all).unwrap(), "three\nhi\nx\n");
+    assert_eq!(
+        lock(&h.world.more).clone(),
+        [
+            ("./emit3".to_string(), vec![(3, "stream")]),
+            ("./emit".to_string(), vec![(3, "stream")])
+        ]
+    );
+    assert_eq!(
+        h.world.spawns()[1],
+        Call::Spawn {
+            job: 2,
+            program: "./emit".into(),
+            fds: ["console", "stream", "stream"],
+            tty: Some(2),
+        }
+    );
 }

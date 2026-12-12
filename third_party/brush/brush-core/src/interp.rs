@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::arithmetic::{self, ExpandAndEvaluate};
 use crate::commands::{self, CommandArg};
 use crate::env::{EnvironmentLookup, EnvironmentScope, valid_variable_name};
-use crate::extensions::TaskSpawner as _;
+use crate::extensions::{ProcessLauncher as _, TaskSpawner as _};
 use crate::openfiles::{OpenFile, OpenFiles};
 use crate::results::{
     ExecutionExitCode, ExecutionResult, ExecutionSpawnResult, ExecutionWaitResult,
@@ -19,7 +19,7 @@ use crate::variables::{
 };
 use crate::{
     ShellFd, builtins, error, expansion, extendedtests, extensions, ioutils, jobcontrol, jobs,
-    openfiles, sys, tasks, timing,
+    openfiles, processes, sys, tasks, timing,
 };
 
 /// Encapsulates the context of execution in a command pipeline.
@@ -264,8 +264,11 @@ impl Execute for ast::CompoundList {
             if run_async {
                 // Sumi patch 10: a pipeline of plain commands is launched here, under an
                 // embedder's job control, so its job has its processes.
+                // Any other list, in a process of its own the hook starts, if it can.
                 let job_formatted = if let Some(pipeline) = plain_async_pipeline(ao_list, shell) {
                     Box::pin(spawn_async_pipeline(ao_list, pipeline, shell, params)).await?
+                } else if let Some(job_formatted) = spawn_async_list(ao_list, shell, params)? {
+                    job_formatted
                 } else {
                     shell.set_last_background_pid(None);
                     spawn_async_ao_list_in_task(ao_list, shell, params).to_pid_style_string()
@@ -402,6 +405,130 @@ async fn spawn_async_pipeline<SE: extensions::ShellExtensions>(
         jobs::JobState::Running,
     ));
     Ok(job.to_pid_style_string())
+}
+
+/// Sumi patch 10 (phase 7.6 Task 5d): starts `ao_list`, run with `&` and not a pipeline of
+/// plain commands, in a process of its own, while an embedder's job control is installed
+/// whose launcher writes the shell's state as shell text
+/// ([`extensions::ProcessLauncher::list_prelude`]) and whose hook starts the process
+/// ([`jobcontrol::JobControl::launch_list`]): its job then holds that process, and `$!` is its
+/// ID. The process gets the shell's environment (exported functions left out: the prelude
+/// defines them), working directory and open files, stdin null as for a task; of the
+/// descriptors above 2 the list's own commands name as a source to duplicate (`3<&3`), as
+/// [`processes::LaunchRequest::own_fds`]. Returns the job's pid-style line, or `None` when the
+/// list stays a task: no hook, no prelude, one the launcher refused (its line is shown, unless
+/// it is empty: the launcher showed it before), or a process that could not start (its error
+/// is shown).
+fn spawn_async_list<SE: extensions::ShellExtensions>(
+    ao_list: &ast::AndOrList,
+    shell: &mut Shell<SE>,
+    params: &ExecutionParameters,
+) -> Result<Option<String>, error::Error> {
+    if !jobcontrol::installed() {
+        return Ok(None);
+    }
+    let text = ao_list.to_string();
+    let prelude = match shell.process_launcher().list_prelude(shell, &text) {
+        None => return Ok(None),
+        Some(Err(line)) => {
+            // An empty one: the launcher has shown it before.
+            if !line.is_empty() {
+                writeln!(params.stderr(shell), "{line}")?;
+            }
+            return Ok(None);
+        }
+        Some(Ok(prelude)) => prelude,
+    };
+    let mut open_files: OpenFiles = params.iter_fds(shell).into();
+    if let Ok(null) = openfiles::null() {
+        open_files.set_fd(OpenFiles::STDIN_FD, null);
+    }
+    let env = commands::compose_env(shell, None)
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("BASH_FUNC_"))
+        .collect();
+    let request = processes::LaunchRequest {
+        program: PathBuf::new(),
+        argv0: String::new(),
+        args: Vec::new(),
+        env,
+        working_dir: shell.working_dir().to_owned(),
+        open_files,
+        process_group: processes::ProcessGroup::New {
+            take_foreground: false,
+        },
+        kill_on_drop: false,
+        background: true,
+        in_pipeline: false,
+        own_fds: duplicated_fds(ao_list),
+    };
+    let Some(child) = jobcontrol::launch_list(&text, prelude, request) else {
+        return Ok(None);
+    };
+    // A process that could not start: the list runs as a task, as without a hook, after the
+    // launcher's line (its error), so a loop of `&` lists goes on past the session's limit.
+    let child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            writeln!(params.stderr(shell), "{e}")?;
+            return Ok(None);
+        }
+    };
+    shell.set_last_background_pid(child.pid());
+    let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+        [jobs::JobTask::External(child)],
+        text,
+        jobs::JobState::Running,
+    ));
+    Ok(Some(job.to_pid_style_string()))
+}
+
+/// The descriptors above 2 that `ao_list`'s commands duplicate from (`cmd 4<&3`,
+/// `{ …; } 3<&3`): the ones the list takes from the shell by its own redirections (Sumi patch
+/// 10, for [`spawn_async_list`]).
+fn duplicated_fds(ao_list: &ast::AndOrList) -> Vec<ShellFd> {
+    fn source(redirect: &ast::IoRedirect) -> Option<ShellFd> {
+        match redirect {
+            ast::IoRedirect::File(
+                _,
+                ast::IoFileRedirectKind::DuplicateInput | ast::IoFileRedirectKind::DuplicateOutput,
+                target,
+            ) => match target {
+                ast::IoFileRedirectTarget::Fd(fd) => Some(*fd),
+                ast::IoFileRedirectTarget::Duplicate(word) => word.value.parse().ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let mut fds = Vec::new();
+    for (_, pipeline) in ao_list {
+        for command in &pipeline.seq {
+            let redirects: Vec<&ast::IoRedirect> = match command {
+                ast::Command::Simple(simple) => simple
+                    .prefix
+                    .iter()
+                    .flat_map(|p| p.0.iter())
+                    .chain(simple.suffix.iter().flat_map(|s| s.0.iter()))
+                    .filter_map(|item| match item {
+                        CommandPrefixOrSuffixItem::IoRedirect(r) => Some(r),
+                        _ => None,
+                    })
+                    .collect(),
+                ast::Command::Compound(_, Some(list)) => list.0.iter().collect(),
+                _ => Vec::new(),
+            };
+            fds.extend(
+                redirects
+                    .into_iter()
+                    .filter_map(source)
+                    .filter(|&fd| fd > OpenFiles::STDERR_FD),
+            );
+        }
+    }
+    fds.sort_unstable();
+    fds.dedup();
+    fds
 }
 
 fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
