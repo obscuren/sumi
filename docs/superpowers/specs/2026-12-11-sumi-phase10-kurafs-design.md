@@ -163,7 +163,7 @@ repartitioning. [decided]
 | `usr` | `/usr` (`/usr/local`, `/usr/lib`, …) | root, through `sudo` | shared files added after install, as on Linux [decided] |
 | `applications` | `/applications` | admins, through `sudo` (which is the admin box) | programs for everyone [decided]; root-owned `0755`, as `/usr` [builder check] |
 | `etc` | `/etc` | root, through `sudo` (`accountd` writes the public `passwd` and `group`) | settings people may read and change, as on Unix [decided after the builder check] |
-| `var` | `/var` | services | service state, Kura's own records (purge log copy, scrub results) [proposal] |
+| `var` | `/var` | services | logs (`/var/log`), ordinary service state (`/var/state/NAME`), Kura's own records (purge log copy, scrub results) [proposal; paths in `docs/hierarchy.md`] |
 | `home/NAME` | `/home/NAME` | that user (F1) | **one volume per user** [decided]; holds `~/applications` |
 | `service/NAME` | nowhere | only service NAME | **a service's own storage** (§10.1): in no namespace [decided after the builder check] |
 
@@ -503,12 +503,15 @@ belongs to (namespaces are per process, OS design §5.3). [proposal]
    `storage = own`, it opens `service/NAME` through that node and hands the directory connection
    to the service as the start handle `storage`, as it hands grants today; `sumi-config` refuses
    `storage` where it is not configured.
-3. The service binds it in its own view at `/own` (`accountd` reads `/own/passwd`, `/own/group`,
-   `/own/hashes`). `/own` exists in no other view, so `sudo ls /own` finds nothing.
-4. A service passes neither the connection nor a view holding `/own` to anything it starts (as A6
-   holds for `privd`).
-5. In rescue, `kurafsd` mounts the whole pool read-only, service volumes included, at
-   `/pool/service/NAME` (§8.3).
+3. The service binds it in its own view at **`/var/private/NAME`** (`accountd` reads
+   `/var/private/accountd/passwd`, `…/group`, `…/hashes`). [decided 2026-12-12: the owner chose
+   `/var/private` over `/own`, `/opt/private` and systemd's `/var/lib/private`; recorded in
+   `docs/hierarchy.md`] In every other view `/var/private` is empty, so `sudo ls
+   /var/private/accountd` finds nothing.
+4. A service passes neither the connection nor a view holding `/var/private/NAME` to anything it
+   starts (as A6 holds for `privd`).
+5. In rescue, `kurafsd` mounts the whole pool read-only at `/pool`, each volume at its usual path
+   below it (`/pool/sys`, `/pool/home/jeff`, `/pool/var/private/accountd`) (§8.3).
 6. `kurafsd` starts from the boot module before `accountd` (§8.3's early set).
 
 **Why** (the builder check's question 1 and the owner's "this feels bolted on"): putting the
@@ -524,7 +527,7 @@ secure hardware). [decided]
 **Who uses it:** `accountd` now. The keyring (`keyringd`, security design §2.3) later, and through it
 `sshd`'s host keys, Wi-Fi and browser passwords, tokens. Any other service whose state is internal
 may use it; what people are meant to read or edit stays where Unix puts it (settings in `/etc`, logs
-in `/var/log`). [decided]
+in `/var/log`, ordinary service state in `/var/state/NAME`). [decided; `/var/state` proposal]
 
 **A stolen disk** is not something a running system can protect against: anything unencrypted can
 be read on another computer, service storage included. Until v2 the slow Argon2 hashes are the
@@ -534,6 +537,7 @@ protection; v2's direction (§10.3) removes the hash file. [decided]
 - The record is the three texts 7.6 defined, byte for byte (`passwd`, `group`, the hashes file, in
   `write_passwd`'s, `write_group`'s and `write_hashes`' formats), kept in **`accountd`'s own
   storage** (§10.1). `accountd` writes all three, then `fsync`s, before it answers a change (§5.3).
+- **Where:** `/var/private/accountd/` in `accountd`'s own view (§10.1).
 - **Public copies:** after each change `accountd` writes `/etc/passwd` and `/etc/group` (never the
   hashes) for programs that read them (POSIX's `getpwnam` later, brush's `users`, `ls -l`). They are
   copies: `accountd` never reads them back, so editing them changes nothing (`sudo kibi /etc/passwd`
