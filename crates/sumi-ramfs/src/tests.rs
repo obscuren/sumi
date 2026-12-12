@@ -112,8 +112,17 @@ fn cap_from_args_parses_and_refuses() {
     }
 }
 
+/// Phase 7.6 Task 9: the room line reads `N KiB`, or `at least N KiB` when the probe was full
+/// (the line goes on `... grow {room} more`: never "4096 KiB or more more").
+#[test]
+fn room_says_at_least() {
+    use std::format;
+    assert_eq!(format!("{}", Room(ROOM_PROBE_MOST)), "at least 4096 KiB");
+    assert_eq!(format!("{}", Room(768 << 10)), "768 KiB");
+}
+
 /// Ruling T6-I1: the room probe takes at most [`ROOM_PROBE_MOST`] (4 MiB) in
-/// [`ROOM_PROBE_STEP`] objects, gives back every one it made, and says "or more" when full.
+/// [`ROOM_PROBE_STEP`] objects, gives back every one it made, and says "at least" when full.
 #[test]
 fn room_probe_is_bounded_and_given_back() {
     use std::cell::RefCell;
@@ -139,7 +148,7 @@ fn room_probe_is_bounded_and_given_back() {
         (1..=16).collect::<Vec<_>>(),
         "every object given back"
     );
-    assert_eq!(format!("{}", Room(room)), "4096 KiB or more");
+    assert_eq!(format!("{}", Room(room)), "at least 4096 KiB");
     // Refused at the fourth: three made, three given back.
     let (made, freed) = (RefCell::new(0), RefCell::new(0));
     let room = probe_room(

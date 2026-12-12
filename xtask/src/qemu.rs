@@ -517,10 +517,12 @@ fn punctuation(c: char) -> Option<(&'static str, bool)> {
     })
 }
 
-/// The number right after `text` in `line` (spaces skipped), if both are there.
+/// The number right after `text` in `line` (spaces skipped, and an `at least ` the room line
+/// puts before it), if both are there.
 fn number_after(line: &str, text: &str) -> Option<u64> {
     let (_, rest) = line.split_once(text)?;
     let rest = rest.trim_start();
+    let rest = rest.strip_prefix("at least ").unwrap_or(rest).trim_start();
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
@@ -1579,7 +1581,35 @@ mod tests {
         ));
     }
 
-    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.
+    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.    /// Phase 7.6 Task 9 (pre-flight A21): the room line reads both forms, the old `4096 KiB or
+    /// more more` and the new `at least 4096 KiB more`, and `number_after` gives 4096 for both.
+    #[test]
+    fn room_line_parses_both_forms() {
+        let text = "the heap can grow";
+        for line in [
+            "  9.000  ramfsd   uid 1001 is out of room; the heap can grow 4096 KiB or more more",
+            "  9.000  ramfsd   uid 1001 is out of room; the heap can grow at least 4096 KiB more",
+        ] {
+            assert_eq!(number_after(line, text), Some(4096), "{line}");
+        }
+        assert_eq!(
+            number_after("the heap can grow 768 KiB more", text),
+            Some(768)
+        );
+        let steps: &[Step] = &[Step::ExpectAtLeast {
+            tag: "ramfsd",
+            text,
+            min: 1024,
+            warn: Some(2048),
+        }];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(
+            s.feed("  9.000  ramfsd   uid 1001 is out of room; the heap can grow at least 4096 KiB more"),
+            Progress::Done
+        );
+    }
+
+    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.
     #[test]
     fn not_within_steps_bound_the_next_step_from_below() {
         let steps: &[Step] = &[
