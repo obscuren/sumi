@@ -65,3 +65,16 @@ fn touch_sets_an_existing_files_time() {
         "{r:?}"
     );
 }
+
+/// Review I2 (fix round 1): a date past what the clock type holds is an error, not a panic.
+#[test]
+fn touch_dash_d_out_of_range_is_an_error() {
+    let d = Dir::new();
+    d.file("o", "x");
+    let r = run(TOUCH, &d, &["-d", "@18446744073709551615", "o"], "");
+    assert_eq!(r.code, 1, "{r:?}");
+    assert_eq!(
+        r.stderr,
+        "touch: @18446744073709551615: date out of range\n"
+    );
+}

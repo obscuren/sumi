@@ -21,7 +21,13 @@ fn main() -> ExitCode {
         let Some(seconds) = seconds else {
             specs::TOUCH.usage_error(&format!("not a date: {d} (only @SECONDS is read)"));
         };
-        UNIX_EPOCH + Duration::from_secs(seconds)
+        // A time past what the clock type holds is refused, not a panic.
+        UNIX_EPOCH
+            .checked_add(Duration::from_secs(seconds))
+            .unwrap_or_else(|| {
+                eprintln!("touch: {d}: date out of range");
+                std::process::exit(1);
+            })
     });
     let mut tool = Tool::new("touch");
     for operand in &args.operands {

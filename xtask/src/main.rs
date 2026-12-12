@@ -4354,12 +4354,14 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Type(
         "mkdir -p r/a r/b;touch r/a/f r/b/g;chmod 500 r/a;rm -r r 2>t2e.out;echo $?>t2.out;ls r>t2l.out\n",
     ),
-    // (`checker` logs a batch of files in name order: `t2.out` before `t2e.out`.)
-    qemu::Step::Expect {
+    // The files are written in the order `t2e.out`, `t2.out`, `t2l.out`, but `checker` may log
+    // the first alone, or a batch in name order: `Seen` meets each wherever it comes
+    // (review I1, as Task 3's z7).
+    qemu::Step::Seen {
         tag: "checker",
         text: "t2.out: 1",
     },
-    qemu::Step::Expect {
+    qemu::Step::Seen {
         tag: "checker",
         text: "t2e.out: rm: r/a/f: permission denied",
     },
