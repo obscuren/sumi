@@ -64,15 +64,27 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
                         result = ExecutionExitCode::GeneralError.into();
                     }
                 } else if let Ok(pid) = id.parse() {
-                    // It's a process ID: the job it is one of (Sumi patch 10), as for `%N`.
-                    if let Some(job) = context
+                    // It's a process ID: that process's own status (Sumi patch 17), whether
+                    // it is live (waited for), or ended and remembered.
+                    let live = context
                         .shell
                         .jobs_mut()
                         .jobs
                         .iter_mut()
-                        .find(|job| job.has_process(pid))
-                    {
-                        result = job.wait().await?.exit_code.into();
+                        .find(|job| job.has_process(pid));
+                    let status = if let Some(job) = live {
+                        job.wait_process(pid)
+                            .await?
+                            .map(|r| ExecutionResult::from(r.exit_code))
+                    } else {
+                        context
+                            .shell
+                            .jobs_mut()
+                            .ended_status(pid)
+                            .map(ExecutionResult::new)
+                    };
+                    if let Some(status) = status {
+                        result = status;
                     } else {
                         writeln!(
                             context.stderr(),

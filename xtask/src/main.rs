@@ -4373,6 +4373,18 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   echo $x; done | sort`: the loop reads fd 3 while `sort`, a stage beside it, runs; `sort`
 ///   is not given the file, so the loop reads every line (`j8.out: a`, `b`, `c`). Before,
 ///   `sort`'s pump on fd 3 read the file ahead and the loop read nothing.
+///
+/// Task 5c (brush patch 17; its brief's `j7`, numbered `j9` here, as 5a and 5b took j1 to j8):
+///
+/// - **j9**: `fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last;
+///   echo $? > j9b.out; wait; wait $first; echo $? > j9.out`: `wait` for the last stage of an `&`
+///   pipeline gives its own status (`j9b.out: 0`), then `wait` for the first its own (`j9.out:
+///   3`; `checker` lists `j9.out` before `j9b.out`, so the steps expect them so). `jobs -p` gives the job's first process; read through a file, since `$(jobs -p)`
+///   runs in a subshell that has no jobs, and `jobs -p %1` is not implemented. The brief's
+///   form (`wait $first` alone, `j9.out: 3`) passed with the old code too: brush's
+///   `Job::wait` returned the status of the job's first stage (it overwrote the result as it
+///   popped the stages from the back), so only waiting for the last stage fails there
+///   (`j9b.out: 3`, then `wait $first` is 127).
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4481,6 +4493,17 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j8.out: c",
+    },
+    qemu::Step::Type(
+        "fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last; echo $? > j9b.out; wait; wait $first; echo $? > j9.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j9.out: 3",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j9b.out: 0",
     },
 ];
 
@@ -8582,7 +8605,9 @@ mod tests {
                 "j7e.out: 0",
                 "j8.out: a",
                 "j8.out: b",
-                "j8.out: c"
+                "j8.out: c",
+                "j9.out: 3",
+                "j9b.out: 0"
             ]
         );
         // Task 5b: j5's pipelines have 20 stages (`echo` and 19 programs, 18 `cat`s made by

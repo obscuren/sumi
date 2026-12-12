@@ -158,7 +158,7 @@ fn control() -> Arc<FakeControl> {
 }
 
 /// Gives each process it starts the next ID from its first; a program named `./stops` is
-/// stopped at its start, any other exits with 0 at once.
+/// stopped at its start, `./exit3` exits with 3 at once, any other with 0.
 #[derive(Clone, Default)]
 struct IdLauncher {
     next: Arc<Mutex<i32>>,
@@ -224,6 +224,8 @@ impl ProcessLauncher for IdLauncher {
                 .lock()
                 .map_err(|_| std::io::Error::other("poisoned"))?
                 .insert(pid);
+        } else if request.program.ends_with("exit3") {
+            let _ = exit.send(ExecutionResult::new(3));
         } else {
             let _ = exit.send(ExecutionResult::success());
         }
@@ -498,4 +500,58 @@ async fn other_and_lists_stay_tasks() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// `wait PID` gives that process's own status (patch 17), not its job's: the first stage of a
+/// pipeline, which exits with 3, piped into a stage that exits with 0.
+#[tokio::test]
+async fn wait_for_a_first_stage_gives_its_status() -> Result<()> {
+    let launcher = IdLauncher::new(14_000);
+    let (shell, _, err) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(
+            &launcher,
+            "./exit3 | ./a &\nwait 14000\necho \"s=$?\"\nwait 14001",
+        ),
+    )
+    .await
+    .context("`wait` did not finish")??;
+    assert_eq!(shell.last_exit_status(), 0, "{err:?}");
+
+    let (_, out, err) = run(&launcher, "./exit3 | ./a &\nwait 14002\necho \"s=$?\"").await?;
+    assert_eq!(out.trim(), "s=3", "{err:?}");
+
+    Ok(())
+}
+
+/// `$!` waited for after `jobs` reported the job done still has its status, not 127.
+#[tokio::test]
+async fn wait_after_the_job_was_reported() -> Result<()> {
+    let launcher = IdLauncher::new(14_100);
+    // A bare `wait` sweeps the finished job away: its status is then only in `Remembered`.
+    let (shell, out, err) = run(
+        &launcher,
+        "./exit3 &\nx=$!\njobs\nwait\nwait $x\necho \"s=$?\"\nwait $x\necho \"again=$?\"",
+    )
+    .await?;
+    assert!(shell.jobs().jobs.is_empty());
+    assert_eq!(shell.jobs().remembered.len(), 1);
+    assert!(out.contains("s=3"), "{out:?} {err:?}");
+    assert!(out.contains("again=3"), "{out:?} {err:?}");
+    assert!(!err.contains("not a child"), "{err:?}");
+
+    Ok(())
+}
+
+/// Only the last 64 ended processes' statuses are remembered, the oldest dropped first.
+#[test]
+fn sixty_fifth_status_is_forgotten() {
+    let mut remembered = brush_core::jobs::Remembered::default();
+    for pid in 1..=65_i32 {
+        remembered.remember(pid, u8::try_from(pid).unwrap_or(0));
+    }
+    assert_eq!(remembered.len(), 64);
+    assert_eq!(remembered.get(1), None);
+    assert_eq!(remembered.get(2), Some(2));
+    assert_eq!(remembered.get(65), Some(65));
 }
