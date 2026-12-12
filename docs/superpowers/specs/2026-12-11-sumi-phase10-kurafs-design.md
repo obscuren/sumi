@@ -825,3 +825,51 @@ here. [designer, unless marked]
     `MAKE_HOME`/`REMOVE_HOME`'s rules (moved to `kurafsd`, §10.2), the 16-group limit (76-D14),
     brush patch 16 (`users` from `/svc/accounts`), A1, A6, A8.
 
+## 22. Room for backups [decided 2026-12-12: "leave room in the design so we can integrate backups later"]
+
+Backups are not designed in phase 10. This section lists what v1 must hold so that they can be added
+later without a format change, and the questions a backup design will meet. References: ZFS
+`send`/`receive` (incremental streams, bookmarks, resume tokens, raw encrypted sends), btrfs `send`,
+macOS Time Machine (exclusions, holds while a backup runs).
+
+**Already in the format:**
+- A **birth commit in every block pointer** (§5.4): "everything that changed between two snapshots"
+  is found by walking only blocks born after the first, without reading or comparing data. This is
+  what makes incremental backups cheap.
+- **Names apart from ids** (`TY_VOLUME_NAME` → volume id): a restore can receive into a new volume
+  and swap names in one commit.
+- **Checksums in every pointer**: a backup can be verified end to end, and a copy of a block can be
+  checked against the original's checksum without the original.
+
+**Added to the v1 format now** [proposal, made at the owner's request]:
+1. **A uuid per volume** (16 bytes in the `TY_VOLUME` value), kept by every copy received from it,
+   so a backup target knows "this is the same volume as last time" across renames and machines.
+2. **A guid per snapshot** (in the snapshot item, stage 5), so an incremental stream can say "this
+   continues from snapshot X" and the receiver can check it holds X.
+3. **Bookmarks** (item type reserved now, `TY_BOOKMARK`): a snapshot's guid, commit and time without
+   its tree, so an old snapshot can be removed and still serve as the starting point of the next
+   incremental backup.
+4. **Holds** (a `holds: u32` in the snapshot item, stage 5): a snapshot a backup is reading cannot be
+   removed by the schedule or by pressure (§6.1) until the hold is released.
+5. **"Do not back up" on files and folders** (a `flags: u32` in the inode item, bit `NO_BACKUP`;
+   nothing sets it in v1): build output, caches and downloads can be left out, as Time Machine and
+   the `CACHEDIR.TAG` convention do.
+6. **Snapshots of several volumes in one commit** (the snapshot call of stage 5 takes a set of
+   volumes): a backup of `/etc`, `/usr` and the homes is of one moment.
+
+**Left to the backup design** (each recorded so it is not forgotten):
+- **The stream:** `kura send` writes a versioned stream, independent of the on-disk format (its own
+  feature flags, a checksum per record), so a target can be another pool, a file, or later a
+  network service, not only a second Kura disk.
+- **Raw sends:** with encryption (v2), a backup to an untrusted place (a home server, a cloud) carries
+  the blocks still encrypted, nonce, tag and key id as stored; the target never holds the key (v2
+  open question 6).
+- **Resuming** an interrupted send: the stream is ordered by object and offset, so a resume point
+  is `(object, offset)`.
+- **Service storage** (`/var/private`, §10.1) is never snapshotted (§21.2), so it cannot be sent as
+  a snapshot. A backup of it (the accounts, later the keyring) needs either a short-lived snapshot
+  taken only for the send, removed and wiped after it, or an export by the service itself
+  (encrypted). The choice is the backup design's.
+- **Where backups run:** a backup service with its own storage (`/var/private/backupd`), its
+  targets' credentials in the keyring, its schedule beside the snapshot schedule.
+
