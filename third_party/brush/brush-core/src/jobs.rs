@@ -27,6 +27,14 @@ pub struct JobManager {
     pub remembered: Remembered,
 }
 
+/// The order processes ended in, across every job (Sumi patch 17): the newest of two ended
+/// processes with one ID (a reused ID) is the one `wait PID` answers for.
+static ENDED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_seq() -> u64 {
+    ENDED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many ended processes' statuses are remembered (Sumi patch 17).
 pub const REMEMBERED_MAX: usize = 64;
 
@@ -36,26 +44,34 @@ pub const REMEMBERED_MAX: usize = 64;
 #[derive(Default, Clone, Debug)]
 pub struct Remembered {
     /// Oldest first.
-    ended: VecDeque<(sys::process::ProcessId, u8)>,
+    ended: VecDeque<(sys::process::ProcessId, u8, u64)>,
 }
 
 impl Remembered {
     /// Remembers that process `pid` ended with `status`; the oldest of
     /// [`REMEMBERED_MAX`] is forgotten.
     pub fn remember(&mut self, pid: sys::process::ProcessId, status: u8) {
-        self.ended.retain(|(p, _)| *p != pid);
+        self.remember_at(pid, status, next_seq());
+    }
+
+    fn remember_at(&mut self, pid: sys::process::ProcessId, status: u8, seq: u64) {
+        self.ended.retain(|(p, ..)| *p != pid);
         if self.ended.len() == REMEMBERED_MAX {
             self.ended.pop_front();
         }
-        self.ended.push_back((pid, status));
+        self.ended.push_back((pid, status, seq));
+    }
+
+    fn get_at(&self, pid: sys::process::ProcessId) -> Option<(u8, u64)> {
+        self.ended
+            .iter()
+            .rev()
+            .find_map(|(p, status, seq)| (*p == pid).then_some((*status, *seq)))
     }
 
     /// The status process `pid` ended with, if it is remembered.
     pub fn get(&self, pid: sys::process::ProcessId) -> Option<u8> {
-        self.ended
-            .iter()
-            .rev()
-            .find_map(|(p, status)| (*p == pid).then_some(*status))
+        self.get_at(pid).map(|(status, _)| status)
     }
 
     /// How many statuses are remembered.
@@ -208,17 +224,20 @@ impl JobManager {
     /// The status process `pid` ended with, if it ended in a job (managed still, or
     /// remembered): Sumi patch 17.
     pub fn ended_status(&self, pid: sys::process::ProcessId) -> Option<u8> {
+        // The newest ended process with that ID wins, listed or remembered.
         self.jobs
             .iter()
-            .find_map(|job| job.ended_status(pid))
-            .or_else(|| self.remembered.get(pid))
+            .filter_map(|job| job.ended_at(pid))
+            .chain(self.remembered.get_at(pid))
+            .max_by_key(|(_, seq)| *seq)
+            .map(|(status, _)| status)
     }
 
     /// Removes the job at `index`, remembering the statuses of its ended processes.
     fn remove_job(&mut self, index: usize) -> Job {
         let job = self.jobs.remove(index);
-        for (pid, status) in &job.ended {
-            self.remembered.remember(*pid, *status);
+        for (pid, status, seq) in &job.ended {
+            self.remembered.remember_at(*pid, *status, *seq);
         }
         job
     }
@@ -336,7 +355,7 @@ pub struct Job {
     pub state: JobState,
 
     /// The processes of the job that ended, with the statuses they ended with (Sumi patch 17).
-    ended: Vec<(sys::process::ProcessId, u8)>,
+    ended: Vec<(sys::process::ProcessId, u8, u64)>,
 }
 
 impl Display for Job {
@@ -374,16 +393,17 @@ impl Job {
     /// Notes that `task` ended with `result`, if it is a process with an ID.
     fn note_ended(&mut self, pid: Option<sys::process::ProcessId>, result: &ExecutionResult) {
         if let Some(pid) = pid {
-            self.ended.push((pid, u8::from(result.exit_code)));
+            self.ended
+                .push((pid, u8::from(result.exit_code), next_seq()));
         }
     }
 
-    /// The status process `pid` ended with, if it is one of the job's and ended.
-    pub fn ended_status(&self, pid: sys::process::ProcessId) -> Option<u8> {
+    /// The status process `pid` ended with, and when, if it is one of the job's and ended.
+    fn ended_at(&self, pid: sys::process::ProcessId) -> Option<(u8, u64)> {
         self.ended
             .iter()
             .rev()
-            .find_map(|(p, status)| (*p == pid).then_some(*status))
+            .find_map(|(p, status, seq)| (*p == pid).then_some((*status, *seq)))
     }
 
     /// Waits for process `pid` of the job to end, and gives the status it ended with (Sumi

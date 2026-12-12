@@ -528,11 +528,14 @@ async fn wait_for_a_first_stage_gives_its_status() -> Result<()> {
 #[tokio::test]
 async fn wait_after_the_job_was_reported() -> Result<()> {
     let launcher = IdLauncher::new(14_100);
-    let (_, out, err) = run(
+    // A bare `wait` sweeps the finished job away: its status is then only in `Remembered`.
+    let (shell, out, err) = run(
         &launcher,
-        "./exit3 &\nx=$!\njobs\njobs\nwait $x\necho \"s=$?\"\nwait $x\necho \"again=$?\"",
+        "./exit3 &\nx=$!\njobs\nwait\nwait $x\necho \"s=$?\"\nwait $x\necho \"again=$?\"",
     )
     .await?;
+    assert!(shell.jobs().jobs.is_empty());
+    assert_eq!(shell.jobs().remembered.len(), 1);
     assert!(out.contains("s=3"), "{out:?} {err:?}");
     assert!(out.contains("again=3"), "{out:?} {err:?}");
     assert!(!err.contains("not a child"), "{err:?}");

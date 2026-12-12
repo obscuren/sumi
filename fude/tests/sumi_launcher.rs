@@ -2022,7 +2022,7 @@ fn its_own_redirect_hands_a_read_fd_to_a_background_job() {
 fn wait_for_a_first_stage_gives_its_own_status() {
     let mut h = Harness::new(true);
     let script = format!(
-        "./exit3 | ./upper & jobs -p > {}; read first < {}; wait $first; echo $? > {}; jobs > /dev/null; wait $first; echo $? >> {}",
+        "./exit3 | ./upper & jobs -p > {}; read first < {}; wait $first; echo $? > {}; wait; wait $first; echo $? >> {}",
         h.path("pid"),
         h.path("pid"),
         h.path("status"),

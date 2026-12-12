@@ -4377,7 +4377,7 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 /// Task 5c (brush patch 17; its brief's `j7`, numbered `j9` here, as 5a and 5b took j1 to j8):
 ///
 /// - **j9**: `fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last;
-///   echo $? > j9b.out; wait $first; echo $? > j9.out`: `wait` for the last stage of an `&`
+///   echo $? > j9b.out; wait; wait $first; echo $? > j9.out`: `wait` for the last stage of an `&`
 ///   pipeline gives its own status (`j9b.out: 0`), then `wait` for the first its own (`j9.out:
 ///   3`; `checker` lists `j9.out` before `j9b.out`, so the steps expect them so). `jobs -p` gives the job's first process; read through a file, since `$(jobs -p)`
 ///   runs in a subshell that has no jobs, and `jobs -p %1` is not implemented. The brief's
@@ -4495,7 +4495,7 @@ const FUDE_JOBS: &[qemu::Step] = &[
         text: "j8.out: c",
     },
     qemu::Step::Type(
-        "fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last; echo $? > j9b.out; wait $first; echo $? > j9.out\n",
+        "fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last; echo $? > j9b.out; wait; wait $first; echo $? > j9.out\n",
     ),
     qemu::Step::Expect {
         tag: "checker",

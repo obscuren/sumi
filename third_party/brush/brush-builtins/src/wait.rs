@@ -73,7 +73,9 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
                         .iter_mut()
                         .find(|job| job.has_process(pid));
                     let status = if let Some(job) = live {
-                        job.wait_process(pid).await?
+                        job.wait_process(pid)
+                            .await?
+                            .map(|r| ExecutionResult::from(r.exit_code))
                     } else {
                         context
                             .shell
