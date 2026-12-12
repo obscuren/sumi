@@ -45,6 +45,7 @@
 pub mod control;
 pub mod editor;
 pub mod launcher;
+pub mod prelude;
 pub mod reactor;
 pub mod terminal;
 
@@ -324,6 +325,40 @@ fn take_tty_job() -> Option<u32> {
     // SAFETY: called from `Session::start`, before any other thread runs.
     unsafe { std::env::remove_var(TTY_JOB_VAR) };
     value?.parse().ok().filter(|&n| n != 0)
+}
+
+/// An `&` list's Fude (phase 7.6 Task 5d): the pid of the shell that started it, from
+/// [`launcher::SHELL_PID_VAR`], taken out of the environment (the programs the list starts
+/// must not see it). Call it first, before any other thread runs, as [`Session::start`].
+#[must_use]
+pub fn take_shell_pid() -> Option<u32> {
+    let value = std::env::var(launcher::SHELL_PID_VAR).ok();
+    // SAFETY: called from `main`, before any other thread runs.
+    unsafe { std::env::remove_var(launcher::SHELL_PID_VAR) };
+    value?.parse().ok().filter(|&n| n != 0)
+}
+
+/// An `&` list's Fude (phase 7.6 Task 5d): all that comes on its `list` stream, to its end
+/// (the shell's launcher wrote it: [`launcher::Launcher::launch_list`]).
+///
+/// # Errors
+///
+/// When it was given no `list`, or it cannot be read or is not UTF-8.
+pub fn read_list() -> io::Result<String> {
+    use launcher::StreamEnd as _;
+    let h = startup::take("list")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no list was given"))?;
+    let stream = SumiStream { h, writes: false };
+    let mut text = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match stream.try_read(&mut buf)? {
+            Some(0) => break,
+            Some(n) => text.extend_from_slice(&buf[..n]),
+            None => stream.wait_readable()?,
+        }
+    }
+    String::from_utf8(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// This process's uid, as the kernel stamps it on the messages it writes: read from a message
@@ -953,6 +988,10 @@ impl launcher::Spawner for SumiSpawner {
         } else {
             None
         });
+        // An `&` list's Fude (phase 7.6 Task 5d): its prelude and its list come on `list`.
+        if let Some(list) = launch.list {
+            command.handle("list", list.h);
+        }
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;

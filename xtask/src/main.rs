@@ -4385,6 +4385,23 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   `Job::wait` returned the status of the job's first stage (it overwrote the result as it
 ///   popped the stages from the back), so only waiting for the last stage fails there
 ///   (`j9b.out: 3`, then `wait $first` is 127).
+///
+/// Task 5d (spec §5.5.3, invariant P3; its brief's j8 to j10, numbered j10 to j12 here): an
+/// `&` list that is not a pipeline of plain commands runs in a Fude of its own (`fude
+/// --list`), with a pid from its start. Before, it ran as a task of the shell's, with none.
+///
+/// - **j10**: `{ sleep 1; echo a>j10a.out; }& p=$!; wait $p; echo $? ${p:+p}>j10b.out`: `$!`
+///   is set at once and `wait` for it gives the list's status (`j10b.out: 0 p`; before,
+///   `$!` was empty: `j10b.out: 0 `), and the list ran (`j10a.out: a`). The list writes
+///   `j10a.out` before the shell writes `j10b.out`, which `checker` lists after it.
+/// - **j11**: `f() { sleep 30; }; f& sleep 1; kill %1; wait %1`: a function run with `&` is a
+///   process that `kill %1` ends: `wait %1` gives 128 + `TERM`'s number (`j11.out: 143`;
+///   before, the task could not be killed and `wait` gave 0 after 30 s), and its `sleep`,
+///   in a job below the list's, ended with it (`j11s.out: 0`: `ps` lists no `sleep 30`).
+/// - **j12** (pre-flight A16: no `;` after `&`): `x=1; { echo $x $$ $BASHPID>j12.out; }&
+///   wait`: the list's Fude has the shell's variables (`x` is 1), its `$$` is the shell's (it
+///   is told it: `FUDE_SHELL_PID`) and its `$BASHPID` its own; the shell compares them
+///   itself (`j12s.out: 0 1`; as a task, `$BASHPID` was the shell's: `1 1`).
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4504,6 +4521,33 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j9b.out: 0",
+    },
+    qemu::Step::Type("{ sleep 1; echo a>j10a.out; }& p=$!; wait $p; echo $? ${p:+p}>j10b.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j10a.out: a",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j10b.out: 0 p",
+    },
+    qemu::Step::Type(
+        "f() { sleep 30; }; f& sleep 1; kill %1; wait %1; echo $?>j11.out; ps|grep -c '[s]leep 30'>j11s.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j11.out: 143",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j11s.out: 0",
+    },
+    qemu::Step::Type(
+        "x=1; { echo $x $$ $BASHPID>j12.out; }& wait; read a b c<j12.out; [ $b = $$ ]&&[ $c != $$ ]; echo $? $a>j12s.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j12s.out: 0 1",
     },
 ];
 
@@ -8607,7 +8651,12 @@ mod tests {
                 "j8.out: b",
                 "j8.out: c",
                 "j9.out: 3",
-                "j9b.out: 0"
+                "j9b.out: 0",
+                "j10a.out: a",
+                "j10b.out: 0 p",
+                "j11.out: 143",
+                "j11s.out: 0",
+                "j12s.out: 0 1"
             ]
         );
         // Task 5b: j5's pipelines have 20 stages (`echo` and 19 programs, 18 `cat`s made by
@@ -8621,6 +8670,23 @@ mod tests {
             typed
                 .iter()
                 .any(|l| l.starts_with("only /tmp -- env -i /bin/fude -c "))
+        );
+        // Task 5d: j10 to j12 start `&` lists that are not pipelines of plain commands; j12's
+        // has no `;` after its `&` (pre-flight A16).
+        assert!(
+            typed
+                .iter()
+                .any(|l| l.starts_with("{ sleep 1; ") && l.contains("}& p=$!;"))
+        );
+        assert!(
+            typed
+                .iter()
+                .any(|l| l.starts_with("f() { sleep 30; }; f& "))
+        );
+        assert!(
+            typed
+                .iter()
+                .any(|l| l.starts_with("x=1; { echo $x $$ $BASHPID") && l.contains("}& wait;"))
         );
         // Fix round 1: j8 reads fd 3 in a loop whose output a program sorts.
         assert!(

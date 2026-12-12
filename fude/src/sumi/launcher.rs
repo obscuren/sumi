@@ -137,6 +137,20 @@ pub fn writes(file: &std::fs::File) -> bool {
 /// A pump thread's stack.
 const PUMP_STACK: usize = 64 * 1024;
 
+/// The program an `&` list runs in (phase 7.6 Task 5d, invariant P3): a Fude of its own, as
+/// `fude --list`.
+pub const LIST_PROGRAM: &str = "/bin/fude";
+
+/// What tells an `&` list's Fude the pid of the shell that started it: its `$$` (bash's
+/// subshell keeps its parent's). It takes the variable out of its environment before
+/// anything runs, so the programs it starts never see it.
+pub const SHELL_PID_VAR: &str = "FUDE_SHELL_PID";
+
+/// The most of an `&` list's text and prelude the launcher writes into its `list` before the
+/// Fude starts, well within a stream's ring (64 KiB); more goes in from a thread of its own
+/// while the Fude reads.
+pub const LIST_INLINE_MAX: usize = 48 * 1024;
+
 /// One end of a stream (a Sumi stream object's, or the tests').
 pub trait StreamEnd: Send + Sync + Sized + 'static {
     /// Another handle to the same end.
@@ -256,6 +270,9 @@ pub struct Launch<S: Spawner> {
     /// is not narrowed; a narrowed one never (ruling 76-C8 m3: it should not read the
     /// session's command lines, and lists its own job's subtree).
     pub session: bool,
+    /// An `&` list's Fude (phase 7.6 Task 5d, invariant P3): the read end it gets as `list`,
+    /// from which it reads its prelude and its list ([`Launcher::launch_list`]).
+    pub list: Option<S::Stream>,
 }
 
 /// The marks a stage gets (phase 7.5b, invariants P7 and D13): [`terminal_mask`] when it has a
@@ -577,6 +594,9 @@ pub(crate) struct Inner<S: Spawner> {
     pub(crate) interrupts: watch::Sender<u64>,
     /// Whether the shell said that the console refused a `TAKE_INPUT` (once).
     pub(crate) take_refused_said: AtomicBool,
+    /// Itself, for the hook, which brush holds as an `Arc<dyn JobControl>` of it and which
+    /// starts an `&` list's Fude as the launcher does ([`Launcher::launch_list`]).
+    pub(crate) this: std::sync::Weak<Inner<S>>,
 }
 
 /// Fude's Sumi launcher (see the module docs). Clones share their state.
@@ -857,7 +877,8 @@ impl<S: Spawner> Launcher<S> {
     #[must_use]
     pub fn with_terminal(spawner: S, own: Option<u32>, terminal: u8) -> Self {
         Self {
-            inner: Arc::new(Inner {
+            inner: Arc::new_cyclic(|this| Inner {
+                this: this.clone(),
                 spawner,
                 own,
                 terminal,
@@ -1152,8 +1173,56 @@ impl<S: Spawner> Launcher<S> {
         Ok(&mut state.pumps[at])
     }
 
-    /// Starts `request` (see the module docs).
-    fn launch(&self, mut request: LaunchRequest) -> io::Result<ChildProcess> {
+    /// Starts the `&` list `list` in a Fude of its own (phase 7.6 Task 5d, spec §5.5.3,
+    /// invariant P3), as brush's hook asks ([`JobControl::launch_list`]): [`LIST_PROGRAM`]
+    /// `--list`, launched as any program of an `&` pipeline is (a job of its own, no terminal,
+    /// the files `request` holds, the read ones from fd 3 up only where the list's own command
+    /// asked for them: ruling 76-T5b-rfd), told the shell's pid ([`SHELL_PID_VAR`]). Its
+    /// `list` stream carries `LEN\n`, the prelude (`LEN` bytes) and the list.
+    ///
+    /// [`JobControl::launch_list`]: brush_core::jobcontrol::JobControl::launch_list
+    ///
+    /// # Errors
+    ///
+    /// When its stream, its thread or the launch fails.
+    pub fn launch_list(
+        &self,
+        list: &str,
+        prelude: &str,
+        mut request: LaunchRequest,
+    ) -> io::Result<ChildProcess> {
+        let text = format!("{}\n{prelude}{list}", prelude.len());
+        let (writer, reader) = self.inner.spawner.stream_pair()?;
+        if text.len() <= LIST_INLINE_MAX {
+            writer.write_all(text.as_bytes())?;
+            drop(writer);
+        } else {
+            // A Fude that cannot start leaves no reader: the write ends with `BrokenPipe`.
+            std::thread::Builder::new()
+                .name("fude-list".into())
+                .stack_size(PUMP_STACK)
+                .spawn(move || {
+                    let _ = writer.write_all(text.as_bytes());
+                })?;
+        }
+        request.program = PathBuf::from(LIST_PROGRAM);
+        request.argv0 = String::from("fude");
+        request.args = vec![String::from("--list")];
+        request
+            .env
+            .retain(|(name, _)| name != SHELL_PID_VAR && name != ONLY_VAR);
+        request
+            .env
+            .push((SHELL_PID_VAR.to_owned(), std::process::id().to_string()));
+        self.launch(request, Some(reader))
+    }
+
+    /// Starts `request` (see the module docs); an `&` list's Fude gets `list` as its `list`.
+    fn launch(
+        &self,
+        mut request: LaunchRequest,
+        list: Option<S::Stream>,
+    ) -> io::Result<ChildProcess> {
         let inner = &self.inner;
         // Narrowed: its view first, so that a refusal starts nothing.
         let ns = match take_narrowing(&mut request.env)? {
@@ -1298,6 +1367,7 @@ impl<S: Spawner> Launcher<S> {
                 // Narrowed: no session (ruling 76-C8 m3).
                 session: ns.is_none(),
                 ns,
+                list,
             };
             (id, job, launch)
         };
@@ -1428,7 +1498,17 @@ impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
 
 impl<S: Spawner + Default> ProcessLauncher for Launcher<S> {
     fn spawn(&self, request: LaunchRequest) -> io::Result<ChildProcess> {
-        self.launch(request)
+        self.launch(request, None)
+    }
+
+    /// An `&` list runs in a Fude of its own (phase 7.6 Task 5d): the shell's state as shell
+    /// text ([`super::prelude::for_list`]).
+    fn list_prelude(
+        &self,
+        shell: &brush_core::Shell<impl brush_core::ShellExtensions>,
+        list: &str,
+    ) -> Option<Result<String, String>> {
+        Some(super::prelude::for_list(shell, list).map_err(|e| e.line()))
     }
 }
 

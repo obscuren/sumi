@@ -274,7 +274,7 @@ pub fn compose_launch_request<S: AsRef<str>, SE: extensions::ShellExtensions>(
 ///
 /// * `shell` - The shell whose exported state should be used.
 /// * `program` - The program's path, to set `_` to, if it's to be set.
-fn compose_env(
+pub(crate) fn compose_env(
     shell: &Shell<impl extensions::ShellExtensions>,
     program: Option<&str>,
 ) -> Vec<(String, String)> {

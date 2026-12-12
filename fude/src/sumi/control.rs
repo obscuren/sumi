@@ -71,6 +71,17 @@ fn stops(signal: TrapSignal) -> bool {
 }
 
 impl<S: Spawner> JobControl for Inner<S> {
+    /// Phase 7.6 Task 5d: the `&` list in a Fude of its own ([`Launcher::launch_list`]).
+    fn launch_list(
+        &self,
+        list: &str,
+        prelude: String,
+        request: brush_core::processes::LaunchRequest,
+    ) -> Option<std::io::Result<brush_core::processes::ChildProcess>> {
+        let inner = self.this.upgrade()?;
+        Some(Launcher { inner }.launch_list(list, &prelude, request))
+    }
+
     fn stop_notification(&self) -> Notification {
         next_change(&self.stops)
     }

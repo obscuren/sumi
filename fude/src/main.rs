@@ -1,7 +1,9 @@
 //! The `fude` binary: brush, run with Fude's extensions.
 //!
 //! `fude` reads commands interactively, runs `fude -c 'COMMANDS'`, or runs the script
-//! `fude FILE [ARGS...]` (its arguments as `$1`...).
+//! `fude FILE [ARGS...]` (its arguments as `$1`...). `fude --list` is an `&` list's own Fude
+//! (phase 7.6 Task 5d, invariant P3): it reads the shell's state and the list on its `list`
+//! (on the host, its stdin), applies the one and runs the other ([`fude::sumi::prelude`]).
 //! Interactive shells run `~/.config/fude/init` first. They edit with reedline, Fude's own
 //! editor (`fude::editor`); `FUDE_EDITOR=brush` picks brush's own editor, which is also what
 //! a shell falls back to when reedline cannot start. On Sumi reedline edits on the shell's own
@@ -23,11 +25,13 @@ use fude::launcher::{FudeLauncher, LaunchLog};
 use fude::{FudeExtensions, FudeShell, ShellOptions};
 use tokio::sync::Mutex;
 
-/// What the shell runs: lines read (interactively or not), `-c`'s commands, or a script.
+/// What the shell runs: lines read (interactively or not), `-c`'s commands, a script, or an
+/// `&` list with the state of the shell that started it (`--list`).
 enum Input {
     Lines,
     Command(String),
     Script(String, Vec<String>),
+    List,
 }
 
 impl Input {
@@ -44,6 +48,7 @@ fn main() {
             Some(command) => Input::Command(command.clone()),
             None => usage(),
         },
+        Some("--list") if args.len() == 2 => Input::List,
         Some(option) if option.starts_with('-') => usage(),
         Some(script) => Input::Script(script.to_owned(), args[2..].to_vec()),
     };
@@ -55,10 +60,23 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-/// Runs `-c`'s commands or a script: `None` for lines, which the caller reads.
+/// Runs `-c`'s commands, a script or an `&` list (`text`, what came on its `list`): `None` for
+/// lines, which the caller reads.
 async fn run_given(shell: &mut FudeShell, input: Input) -> Result<Option<u8>, ShellError> {
     match input {
         Input::Lines => Ok(None),
+        Input::List => Ok(Some(match list_text() {
+            Ok(text) => fude::sumi::prelude::run_list(shell, &text)
+                .await
+                .unwrap_or_else(|line| {
+                    eprintln!("{line}");
+                    2
+                }),
+            Err(e) => {
+                eprintln!("fude: --list: {e}");
+                2
+            }
+        })),
         Input::Command(command) => {
             let _ = shell.run_dash_c_command(command).await?;
             Ok(Some(shell.last_exit_status()))
@@ -67,6 +85,18 @@ async fn run_given(shell: &mut FudeShell, input: Input) -> Result<Option<u8>, Sh
             let _ = shell.run_script(script, args.into_iter()).await?;
             Ok(Some(shell.last_exit_status()))
         }
+    }
+}
+
+/// What came for `fude --list`: on Sumi its `list` stream, on the host its stdin.
+fn list_text() -> std::io::Result<String> {
+    #[cfg(target_os = "sumi")]
+    {
+        fude::sumi::read_list()
+    }
+    #[cfg(not(target_os = "sumi"))]
+    {
+        std::io::read_to_string(std::io::stdin())
     }
 }
 
@@ -101,6 +131,10 @@ fn platform_main(command: Input) -> i32 {
 /// is the second thread, and Fude's spawner adds its own ([`fude::tasks`]).
 #[cfg(target_os = "sumi")]
 fn platform_main(command: Input) -> i32 {
+    // An `&` list's Fude: its `$$` is the shell's that started it (bash's subshell's is).
+    let shell_pid = matches!(command, Input::List)
+        .then(fude::sumi::take_shell_pid)
+        .flatten();
     let session = match fude::sumi::Session::start(command.is_lines()) {
         Ok(session) => session,
         Err(err) => {
@@ -122,7 +156,7 @@ fn platform_main(command: Input) -> i32 {
                     return 1;
                 }
             };
-            exit_code(runtime.block_on(run_sumi(command, session)))
+            exit_code(runtime.block_on(run_sumi(command, session, shell_pid)))
         });
     match interpreter.map(std::thread::JoinHandle::join) {
         Ok(Ok(code)) => code,
@@ -223,8 +257,16 @@ fn reedline(
 
 /// The shell on Sumi: Fude's own editor on the shell's console job, or brush's `vt` editor on
 /// the session's terminal ([`fude::sumi`]), or lines read from standard input without one.
+///
+/// An `&` list's Fude (`--list`) installs no job-control hook: an `&` inside the list runs as
+/// a task of its own, and the list's programs end with its job. Its `$$` is `shell_pid`.
 #[cfg(target_os = "sumi")]
-async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, ShellError> {
+async fn run_sumi(
+    command: Input,
+    session: fude::sumi::Session,
+    shell_pid: Option<u32>,
+) -> Result<u8, ShellError> {
+    let list = matches!(command, Input::List);
     let interactive = command.is_lines() && session.terminal.is_some();
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
     // Without a terminal of its own the launcher opens no console jobs (`own` is `None`).
@@ -235,7 +277,7 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
         own,
         fude::sumi::own_terminal(),
     );
-    if let Err(err) = fude::sumi::install(&sumi) {
+    if !list && let Err(err) = fude::sumi::install(&sumi) {
         eprintln!("fude: Ctrl+C and Ctrl+Z will not work: {err}");
     }
     let launcher = FudeLauncher::new(sumi.clone(), LaunchLog::default(), echo);
@@ -246,6 +288,10 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
         command_mode: !command.is_lines(),
     };
     let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
+    // After the shell is built, so `$BASHPID` stays this process's own.
+    if let Some(pid) = shell_pid {
+        brush_core::sys::process::set_shell_pid(pid);
+    }
 
     if let Some(status) = run_given(&mut shell, command).await? {
         return Ok(status);

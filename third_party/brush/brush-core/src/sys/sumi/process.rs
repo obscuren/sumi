@@ -7,10 +7,24 @@ use crate::processes::{ChildProcess, LaunchRequest};
 /// A process ID: Sumi's process IDs fit, as do the launcher's own (ruling L4).
 pub(crate) type ProcessId = i32;
 
-/// Returns the shell's own process ID.
+/// The process ID `$$` gives, when the embedder set one ([`set_shell_pid`]); 0 for none.
+static SHELL_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Returns the shell's own process ID (`$$`): the one the embedder set with
+/// [`set_shell_pid`], else this process's.
 #[must_use]
 pub fn id() -> u32 {
-    std::process::id()
+    match SHELL_PID.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => std::process::id(),
+        pid => pid,
+    }
+}
+
+/// Makes `$$` read `pid` from now on (Sumi patch 10): a process an embedder started to run
+/// one `&` list of another shell's keeps that shell's `$$`, as a subshell does. `BASHPID`,
+/// set when a shell is built, stays the process's own if the shell is built first.
+pub fn set_shell_pid(pid: u32) {
+    SHELL_PID.store(pid, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Starts a process; on Sumi only the embedder's launcher can.

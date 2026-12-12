@@ -325,6 +325,21 @@ impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
         Ok(child)
     }
 
+    /// The inner launcher's prelude for an `&` list's Fude (phase 7.6 Task 5d), with the
+    /// `profile`s and `always` rules first ([`crate::sumi::prelude::policy_text`]): a program
+    /// the list starts is narrowed as one this shell starts.
+    fn list_prelude(
+        &self,
+        shell: &brush_core::Shell<impl brush_core::ShellExtensions>,
+        list: &str,
+    ) -> Option<Result<String, String>> {
+        let prelude = self.inner.list_prelude(shell, list)?;
+        Some(prelude.map(|prelude| {
+            let policy = crate::sumi::prelude::policy_text(&narrow::lock(&self.policy));
+            policy + &prelude
+        }))
+    }
+
     fn exec(&self, mut request: LaunchRequest) -> std::io::Error {
         match self.prepare(LaunchKind::Exec, &mut request) {
             Err(e) => e,
