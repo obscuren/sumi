@@ -4349,19 +4349,26 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 /// - **j4**: `exec 3>j4.out; echo three | ccat3; exec 3>&-`: Fude hands the shell's fd 3 on as
 ///   `fd:3`, through the file's pump, and `ccat3` (a C program) writes its stdin there
 ///   (`j4.out: three`; before, nothing past 2 was handed on).
-/// - **j5**: pipelines of 20 stages (`echo` and 19 programs; a builtin stage starts no
-///   process): `cat`s carry their line to the end (`j5.out: twenty`), and the 19th program of
-///   the second, `ttytest streams`, still has the terminal: its stdout and stderr are the
-///   console's (`j5t.out: streams 011 …`). With 16 connections a job it was past the 15 a job
-///   gave its programs, got no `tty` (Fude printed `no terminal for …`) and answered
-///   `streams 000 0x0`.
+/// - **j5**: pipelines of 20 stages: `echo` and 19 programs carry their line to the end
+///   (`j5.out: twenty`); then `{ sleep 5; echo t; }` and the same 19, of which the last,
+///   `ttytest streams`, still has the terminal: its stdout and stderr are the console's
+///   (`j5t.out: streams 011 …`). The first stage holds its pipe open for 5 s, so every `cat`
+///   is still waiting when `ttytest` starts: 20 programs hold a connection to the job at
+///   once (`sleep` among them), each its own. With 16 connections a job it was past the 15 a
+///   job gave its programs, got no `tty` (Fude printed `no terminal for …`) and answered
+///   `streams 000 0x0`. (Without the sleep the `cat`s ended as they went, and 16 sufficed.)
 /// - **j6**: `always ls = ~/nope`, then `ls`: refused with one plain line (`j6e.out`, the
 ///   rule as the shell expanded it) and status 126 (`j6.out`), not brush's `error: failed to
 ///   execute command …`.
-/// - **j7** (pre-flight A10): a `fude -c` in a narrowed view prints its uid and euid, read
-///   from the kernel's stamp (`j7.out: 1002 1002`), and `env` sees no `UID` (`j7e.out: 0`):
-///   `UID` and `EUID` are shell variables, not exported (before, Fude set both in its
-///   environment, so every program inherited them).
+/// - **j7** (pre-flight A10), a regression check: a `fude -c` in a narrowed view prints its
+///   uid and euid, read from the kernel's stamp (`j7.out: 1002 1002`), and `env` sees no `UID`
+///   (`j7e.out: 0`): `UID` and `EUID` are shell variables, not exported. Neither half failed
+///   with the old code put back (Task 5b's RED run): a narrowed view keeps `/svc/accounts`,
+///   so the old `ME` look-up gave `1002 1002` there too (A10's premise does not hold), and
+///   brush's `wellknownvars` replaced the `UID` Fude set in its environment with a variable
+///   that is not exported, so `env` never saw it. The `env | grep -c '^UID='` half is the one
+///   that would catch `UID` exported again. What the stamp removes, a 10 s wait at a start
+///   when `/svc/accounts` is slow, no boot shows.
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4422,10 +4429,19 @@ const FUDE_JOBS: &[qemu::Step] = &[
         tag: "checker",
         text: "j5.out: twenty",
     },
-    qemu::Step::Type("eval \"echo t|$p|ttytest streams j5t.out\"\n"),
+    // No terminal for the last stage fails at once, not at the boot's end.
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "j5t.out: streams 000",
+    },
+    qemu::Step::Type("eval \"{ sleep 5; echo t; }|$p|ttytest streams j5t.out\"\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "j5t.out: streams 011 ",
+    },
+    qemu::Step::Allow {
+        tag: "checker",
+        text: "j5t.out: streams 000",
     },
     qemu::Step::Type("always ls = ~/nope; ls 2> j6e.out\n"),
     qemu::Step::Expect {
@@ -8544,7 +8560,7 @@ mod tests {
         // runs narrowed.
         let j5 = typed.iter().position(|l| l.starts_with("p=cat; ")).unwrap();
         assert!(typed[j5].contains("{2..18}") && typed[j5].contains("echo twenty|$p|cat "));
-        assert!(typed[j5 + 1].contains("echo t|$p|ttytest streams "));
+        assert!(typed[j5 + 1].contains("{ sleep 5; echo t; }|$p|ttytest streams "));
         assert!(expects.iter().all(|e| e.len() <= 128), "{expects:?}");
         assert!(typed.iter().any(|l| l.starts_with("only /tmp -- fude -c ")));
         let steps = text(FUDE_JOBS);
