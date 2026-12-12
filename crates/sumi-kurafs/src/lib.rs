@@ -18,6 +18,7 @@ extern crate std;
 
 pub mod crc32;
 pub mod disk;
+pub mod format;
 pub mod gpt;
 pub mod sim;
 
