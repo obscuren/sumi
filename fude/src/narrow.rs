@@ -201,6 +201,23 @@ pub struct Rule {
     pub items: Vec<String>,
 }
 
+/// The status of a command a rule refused (phase 7.6 spec §5.5.8): bash's "cannot execute".
+pub const REFUSED_STATUS: u8 = 126;
+
+impl Rule {
+    /// The line that says `command` was not run because this rule cannot be applied, for
+    /// `cause` ([`Policy::resolve_existing`]'s word): `fude: ls: not run: the rule "always ls =
+    /// ~/x" cannot be applied: ~/x does not exist` (phase 7.6 spec §5.5.8), with its newline.
+    #[must_use]
+    pub fn refusal(&self, command: &str, cause: &str) -> String {
+        format!(
+            "fude: {command}: not run: the rule \"always {} = {}\" cannot be applied: {cause}\n",
+            self.commands.join(" "),
+            self.items.join(" ")
+        )
+    }
+}
+
 /// Profiles and rules, shared by the builtins, the launcher and the editor.
 #[derive(Clone, Debug, Default)]
 pub struct Policy {
@@ -333,7 +350,20 @@ impl Policy {
     /// For an unknown or self-referencing profile.
     pub fn resolve(&self, items: &[String], cwd: &Path) -> Result<Narrowing, String> {
         let mut n = Narrowing::default();
-        self.resolve_into(items, cwd, &mut n, &mut Vec::new())?;
+        self.resolve_into(items, cwd, &mut n, &mut Vec::new(), false)?;
+        Ok(n)
+    }
+
+    /// [`Policy::resolve`], for a rule (`always`, phase 7.6 spec §5.5.8): every folder or file
+    /// it names must be there, as `only` asks of its own; the cause names the item as written
+    /// (in the rule, or in the profile it came from).
+    ///
+    /// # Errors
+    ///
+    /// For an unknown or self-referencing profile, or `<item> does not exist`.
+    pub fn resolve_existing(&self, items: &[String], cwd: &Path) -> Result<Narrowing, String> {
+        let mut n = Narrowing::default();
+        self.resolve_into(items, cwd, &mut n, &mut Vec::new(), true)?;
         Ok(n)
     }
 
@@ -343,6 +373,7 @@ impl Policy {
         cwd: &Path,
         n: &mut Narrowing,
         seen: &mut Vec<String>,
+        existing: bool,
     ) -> Result<(), String> {
         for item in items {
             if item == "net" {
@@ -355,10 +386,13 @@ impl Policy {
                     return Err(format!("no profile @{name}"));
                 };
                 seen.push(name.to_owned());
-                self.resolve_into(sub, cwd, n, seen)?;
+                self.resolve_into(sub, cwd, n, seen, existing)?;
                 seen.pop();
             } else {
                 let folder = absolute(cwd, Path::new(item));
+                if existing && !folder.exists() {
+                    return Err(format!("{item} does not exist"));
+                }
                 if !n.folders.contains(&folder) {
                     n.folders.push(folder);
                 }

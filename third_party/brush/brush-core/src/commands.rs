@@ -262,6 +262,8 @@ pub fn compose_launch_request<S: AsRef<str>, SE: extensions::ShellExtensions>(
         process_group: processes::ProcessGroup::Inherit,
         kill_on_drop: context.shell.options().kill_external_commands_on_drop,
         background: context.params.background,
+        in_pipeline: context.params.in_pipeline,
+        own_fds: context.params.own_fds.clone(),
     }
 }
 

@@ -12,12 +12,17 @@
 //! `only`, or a rule), and the inner one takes it out before the program starts.
 //!
 //! Narrowing fails closed: an [`ONLY_VAR`] that doesn't decode, or a rule that doesn't
-//! resolve, refuses the command; it never runs with everything.
+//! resolve, refuses the command; it never runs with everything. A rule's refusal is one plain
+//! line on the command's stderr and status 126 (phase 7.6 spec §5.5.8: [`Rule::refusal`]),
+//! never brush's `error: failed to execute command …`.
+//!
+//! [`Rule::refusal`]: crate::narrow::Rule::refusal
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use brush_core::ExecutionResult;
 use brush_core::extensions::ProcessLauncher;
 use brush_core::openfiles::OpenFiles;
 use brush_core::processes::{ChildProcess, LaunchRequest};
@@ -142,17 +147,14 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     }
 
     /// Takes Fude's own markers out of the request, works out its narrowing,
-    /// and records it. Returns the peek id, if any.
+    /// and records it. Returns the peek id, if any, or that the user's rule for the command
+    /// refused it ([`Prepared::Refused`]: its line is on the command's stderr already, unless a
+    /// peek asked).
     ///
     /// # Errors
     ///
-    /// When the narrowing can't be worked out: an [`ONLY_VAR`] that doesn't decode, or a rule
-    /// for this command that doesn't resolve. The command is then not started.
-    fn prepare(
-        &self,
-        kind: LaunchKind,
-        request: &mut LaunchRequest,
-    ) -> std::io::Result<Option<u64>> {
+    /// When an [`ONLY_VAR`] doesn't decode. The command is then not started.
+    fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> std::io::Result<Prepared> {
         let mut peek = None;
         let mut only = None;
         request.env.retain(|(name, value)| {
@@ -193,7 +195,16 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
                 }
                 Some(n)
             }
-            None => self.by_rule(request, &mut notice)?,
+            None => match self.by_rule(request, &mut notice) {
+                Ok(n) => n,
+                Err(line) => {
+                    // Not run, and said plainly where its own errors go (a peek stays quiet).
+                    if peek.is_none() {
+                        say(request, Some(&line));
+                    }
+                    return Ok(Prepared::Refused);
+                }
+            },
         };
         // The Sumi launcher enforces it: it gets the narrowing, the program does not.
         if self.hand_off
@@ -202,12 +213,8 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             request.env.push((ONLY_VAR.to_owned(), n.encode()));
         }
         // The notice goes where the command's own errors go; a peek stays quiet.
-        if let (Some(text), None) = (notice, peek)
-            && let Some(mut err) = request.open_files.remove_fd(OpenFiles::STDERR_FD)
-        {
-            let _ = std::io::Write::write_all(&mut err, text.as_bytes());
-            let _ = std::io::Write::flush(&mut err);
-            request.open_files.set_fd(OpenFiles::STDERR_FD, err);
+        if peek.is_none() {
+            say(request, notice.as_deref());
         }
         let record = LaunchRecord {
             kind,
@@ -228,7 +235,7 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             );
         }
         self.log.push(record);
-        Ok(peek)
+        Ok(Prepared::Go(peek))
     }
 
     /// The narrowing the user's rule for this command gives, if there is a rule, with the
@@ -236,29 +243,21 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     ///
     /// # Errors
     ///
-    /// When the rule doesn't resolve (an unknown or self-referencing profile): a rule that
-    /// can't be applied refuses the command, never runs it with everything.
+    /// The line to print ([`narrow::Rule::refusal`]) when the rule cannot be applied (an
+    /// unknown or self-referencing profile, a folder or file it names that is not there): a
+    /// rule that can't be applied refuses the command, never runs it with everything.
     fn by_rule(
         &self,
         request: &LaunchRequest,
         notice: &mut Option<String>,
-    ) -> std::io::Result<Option<Narrowing>> {
+    ) -> Result<Option<Narrowing>, String> {
         let policy = narrow::lock(&self.policy);
         let Some(rule) = policy.rule_for(&request.argv0) else {
             return Ok(None);
         };
         let n = policy
-            .resolve(&rule.items, &request.working_dir)
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "rule `always {} = {}`: {e}; not started",
-                        rule.commands.join(" "),
-                        rule.items.join(" ")
-                    ),
-                )
-            })?;
+            .resolve_existing(&rule.items, &request.working_dir)
+            .map_err(|cause| rule.refusal(&request.argv0, &cause))?;
         // Never pretend: say each time a rule would have applied.
         #[cfg(not(target_os = "sumi"))]
         {
@@ -279,6 +278,25 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     }
 }
 
+/// What [`FudeLauncher::prepare`] found.
+enum Prepared {
+    /// Start it; the peek it belongs to, if any.
+    Go(Option<u64>),
+    /// The user's rule for the command cannot be applied: not started (status 126).
+    Refused,
+}
+
+/// Writes `text`, if any, to the request's stderr: where the command's own errors go.
+fn say(request: &mut LaunchRequest, text: Option<&str>) {
+    if let Some(text) = text
+        && let Some(mut err) = request.open_files.remove_fd(OpenFiles::STDERR_FD)
+    {
+        let _ = std::io::Write::write_all(&mut err, text.as_bytes());
+        let _ = std::io::Write::flush(&mut err);
+        request.open_files.set_fd(OpenFiles::STDERR_FD, err);
+    }
+}
+
 impl<L> HasPolicy for FudeLauncher<L> {
     fn policy(&self) -> &SharedPolicy {
         &self.policy
@@ -287,7 +305,14 @@ impl<L> HasPolicy for FudeLauncher<L> {
 
 impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
     fn spawn(&self, mut request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
-        let peek = self.prepare(LaunchKind::Spawn, &mut request)?;
+        let peek = match self.prepare(LaunchKind::Spawn, &mut request)? {
+            Prepared::Go(peek) => peek,
+            Prepared::Refused => {
+                return Ok(ChildProcess::from_future(std::future::ready(Ok(
+                    ExecutionResult::new(narrow::REFUSED_STATUS),
+                ))));
+            }
+        };
         let child = self.inner.spawn(request)?;
         if let (Some(id), Some(pid)) = (peek, child.pid()) {
             let mut shared = lock(&self.shared);
@@ -303,9 +328,14 @@ impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
     fn exec(&self, mut request: LaunchRequest) -> std::io::Error {
         match self.prepare(LaunchKind::Exec, &mut request) {
             Err(e) => e,
+            // Its line is said; the shell stays.
+            Ok(Prepared::Refused) => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "not run: its rule cannot be applied",
+            ),
             // A peek never replaces the shell.
-            Ok(Some(_)) => std::io::ErrorKind::Unsupported.into(),
-            Ok(None) => self.inner.exec(request),
+            Ok(Prepared::Go(Some(_))) => std::io::ErrorKind::Unsupported.into(),
+            Ok(Prepared::Go(None)) => self.inner.exec(request),
         }
     }
 }

@@ -19,7 +19,8 @@ use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use fude::narrow::{Narrowing, ONLY_VAR, quote};
 use fude::sumi::launcher::{
-    ChildCtl, Console, Exit, Fd, Key, Launch, Launcher, Spawned, Spawner, StreamEnd, terminal_mask,
+    ChildCtl, Console, Exit, FDS_PASSED_MAX, FIXED_HANDLES, Fd, Key, Launch, Launcher, Spawned,
+    Spawner, StreamEnd, terminal_mask,
 };
 use fude::tasks::{StdThreads, ThreadSpawner};
 
@@ -304,18 +305,40 @@ impl ChildCtl for FakeCtl {
     }
 }
 
-/// What a fake program does, by its name: `emit WORDS` (a line to `fd:1`), `upper` (`fd:0`
-/// to `fd:1` in upper case), `line` (one line of `fd:0`, a byte at a time, to `fd:1`),
+/// What a fake program does, by its name: `emit WORDS` (a line to `fd:1`), `emit3 WORDS` (a
+/// line to its fd 3, phase 7.6 Task 5b), `upper` (`fd:0` to `fd:1` in upper case), `line` (one line of `fd:0`, a byte at a time, to `fd:1`),
 /// `mixed` (`o1` to `fd:1`, `e1` to `fd:2`, `o2` to `fd:1`), `wait` (until killed), `optin`
 /// (handles interrupts: exits with 0 at one), `stubborn` (handles them and goes on), `during`
 /// (Ctrl+C comes while it starts; then as `wait`).
-fn behave(program: &str, args: &[String], fds: [End; 3], proc: &Proc) {
+fn behave(program: &str, args: &[String], fds: [End; 3], more: Vec<(u32, End)>, proc: &Proc) {
     let [mut input, mut output, mut errors] = fds;
     let ok = Exit::Code(0);
     match program {
         "emit" => {
             let _ = writeln!(output, "{}", args.join(" "));
             proc.finish(ok);
+        }
+        "emit3" => {
+            let code = match more.into_iter().find(|(n, _)| *n == 3) {
+                Some((_, mut three)) => {
+                    let _ = writeln!(three, "{}", args.join(" "));
+                    0
+                }
+                None => 9,
+            };
+            proc.finish(Exit::Code(code));
+        }
+        "cat3" => {
+            let code = match more.into_iter().find(|(n, _)| *n == 3) {
+                Some((_, mut three)) => {
+                    let mut all = Vec::new();
+                    let _ = three.read_to_end(&mut all);
+                    let _ = output.write_all(&all);
+                    0
+                }
+                None => 9,
+            };
+            proc.finish(Exit::Code(code));
         }
         "upper" => {
             let mut all = Vec::new();
@@ -356,6 +379,11 @@ fn behave(program: &str, args: &[String], fds: [End; 3], proc: &Proc) {
 // ---------------------------------------------------------------------------------------------
 // The fake system.
 
+/// What a program was given from fd 3 up: each number and its kind.
+type MoreKinds = Vec<(u32, &'static str)>;
+/// A program's environment.
+type Env = Vec<(String, String)>;
+
 /// What a test runs as each program is spawned, before it starts.
 type SpawnHook = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -393,6 +421,11 @@ struct World {
     pending: Mutex<BTreeMap<u32, VecDeque<FakeStream>>>,
     /// The console jobs `TAKE_INPUT` was asked on, in order.
     takes: Mutex<Vec<u32>>,
+    /// Each program started, with what it was given from fd 3 up (phase 7.6 Task 5b): each
+    /// number and its kind.
+    more: Mutex<Vec<(String, MoreKinds)>>,
+    /// Each program started, with its environment.
+    envs: Mutex<Vec<(String, Env)>>,
 }
 
 impl World {
@@ -534,6 +567,7 @@ impl Spawner for Fake {
             args,
             env,
             fds,
+            more_fds,
             tty,
             ns,
             terminal,
@@ -570,6 +604,11 @@ impl Spawner for Fake {
         });
         lock(&self.0.marks).push((program.display().to_string(), terminal));
         lock(&self.0.sessions).push((program.display().to_string(), session));
+        lock(&self.0.more).push((
+            program.display().to_string(),
+            more_fds.iter().map(|(n, fd)| (*n, fd.kind())).collect(),
+        ));
+        lock(&self.0.envs).push((program.display().to_string(), env.clone()));
         if let Some(view) = ns {
             self.0.call(Call::Narrowed {
                 program: program.display().to_string(),
@@ -585,8 +624,12 @@ impl Spawner for Fake {
         }
         lock(&self.0.procs).insert(pid, Arc::clone(&proc));
         let ends = fds.map(End::from);
+        let more: Vec<(u32, End)> = more_fds
+            .into_iter()
+            .map(|(n, fd)| (n, End::from(fd)))
+            .collect();
         let running = Arc::clone(&proc);
-        std::thread::spawn(move || behave(&name, &args, ends, &running));
+        std::thread::spawn(move || behave(&name, &args, ends, more, &running));
         Ok(Spawned {
             pid,
             ctl: FakeCtl {
@@ -1771,4 +1814,201 @@ fn stage_without_its_console_gets_no_terminal() {
     assert_eq!(h.run("./emit a", none), 0);
     assert_eq!(h.world.marks(), [("./emit".to_string(), 0b000)]);
     assert_eq!(ttys(&h.world), [("./emit".to_string(), None)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Descriptors from 3 up (phase 7.6 Task 5b, spec §5.5.4).
+
+/// `exec 3>f; prog`: the program is given fd 3 as `fd:3`, a stream a pump copies into the file
+/// (ruling L10: never the file itself), and what it writes there is in the file when its end is
+/// reported. Before, descriptors past 2 were not handed on at all.
+#[test]
+fn fd_three_reaches_the_program() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(&format!("exec 3>{f}; ./emit3 hi"), none);
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "hi\n");
+    assert_eq!(
+        lock(&h.world.more).clone(),
+        [("./emit3".to_string(), vec![(3, "stream")])]
+    );
+}
+
+/// Two programs given the shell's fd 3 one after the other write through one pump (one
+/// stream for the file), so they share its offset as Unix's open-file description does: the
+/// second line follows the first. The shell's stdout and stderr files have a pump each.
+#[test]
+fn two_programs_share_fd_threes_offset() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(
+        &format!("exec 3>{f}; ./emit3 a; ./emit3 b; exec 3>&-"),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("f"), "a\nb\n");
+    assert_eq!(h.world.count(&Call::StreamPair), 3);
+}
+
+/// More than [`FDS_PASSED_MAX`] descriptors from 3 up refuse the start, with the line of the
+/// global constraints and status 126, before anything is made for it; at 32 it starts, with
+/// each of them.
+#[test]
+fn thirty_three_fds_refuse_the_start() {
+    let mut h = Harness::new(true);
+    let dir = h.dir.path().display().to_string();
+    let script = format!(
+        "for i in {{3..35}}; do eval \"exec $i>{dir}/f$i\"; done; ./emit hi; echo \"st $?\""
+    );
+    h.run(&script, none);
+    assert!(
+        h.read("stderr")
+            .contains("fude: ./emit: too many open files to pass (at most 32 besides 0 to 2)\n"),
+        "{}",
+        h.read("stderr")
+    );
+    assert_eq!(h.read("stdout"), "st 126\n");
+    assert!(h.world.spawns().is_empty());
+    assert!(
+        lock(&h.world.calls)
+            .iter()
+            .all(|c| !matches!(c, Call::CreateJob(_)))
+    );
+    // One fewer: it starts, and gets all 32.
+    assert_eq!(h.run("exec 35>&-; ./emit hi", none), 0);
+    let more = lock(&h.world.more).clone();
+    assert_eq!(more.len(), 1);
+    assert_eq!(more[0].1.len(), FDS_PASSED_MAX);
+    assert_eq!(more[0].1.first(), Some(&(3, "stream")));
+    assert_eq!(more[0].1.last(), Some(&(34, "stream")));
+}
+
+/// Pre-flight A24: the handles every spawn may carry besides the fds from 3 up (`job`, `ns`,
+/// `tty`, `session`, `std`'s own `ctl` and `fd:0`-`fd:2`), with [`FDS_PASSED_MAX`] of those,
+/// fit one spawn's handles, and their names its names.
+#[test]
+fn fixed_handles_and_fds_fit_a_spawn() {
+    assert_eq!(
+        FIXED_HANDLES,
+        ["job", "ns", "tty", "session", "ctl", "fd:0", "fd:1", "fd:2"]
+    );
+    assert_eq!(FDS_PASSED_MAX, 32);
+    let handles = FIXED_HANDLES.len() + FDS_PASSED_MAX;
+    assert_eq!(handles, 40);
+    assert!(handles <= sumi_abi::SPAWN_MAX_HANDLES);
+    // The longest names: `fd:N` for N up to brush's last descriptor, 1023.
+    let names: usize = FIXED_HANDLES.iter().map(|n| n.len() + 1).sum::<usize>()
+        + FDS_PASSED_MAX * ("fd:1023".len() + 1);
+    assert!(names <= sumi_abi::SPAWN_NAMES_MAX, "{names}");
+}
+
+/// Phase 7.6 spec §5.5.7: `UID` and `EUID` are shell variables, not exported, as in bash. A
+/// program the shell starts sees neither in its environment, and `Session::start` sets no
+/// environment variable for them any more: it reads the uid from the kernel's stamp and hands
+/// it to brush (patch 18, `set_own_ids`), with no service asked and so no wait.
+#[test]
+fn uid_is_not_exported() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("echo \"u $UID\"; ./emit hi", none), 0);
+    assert!(h.read("stdout").starts_with("u "), "{}", h.read("stdout"));
+    let envs = lock(&h.world.envs).clone();
+    assert_eq!(envs.len(), 1);
+    assert!(
+        envs[0].1.iter().all(|(k, _)| k != "UID" && k != "EUID"),
+        "{:?}",
+        envs[0].1
+    );
+    let source = include_str!("../src/sumi/mod.rs");
+    let start = source
+        .find("pub fn start(lines: bool)")
+        .expect("Session::start");
+    let body = &source[start..start + source[start..].find("\n    }\n").unwrap()];
+    assert!(!body.contains("set_var(\"UID\""), "UID still exported");
+    assert!(!body.contains("set_var(\"EUID\""), "EUID still exported");
+    assert!(
+        body.contains("set_own_ids("),
+        "the ids are not handed to brush"
+    );
+    assert!(
+        !source.contains("fn my_uid"),
+        "the uid is still asked of a service"
+    );
+}
+
+/// Ruling 76-T5b-rfd: a file the shell reads at fd 3 is not handed to a program run beside
+/// it, so the program's pump cannot read ahead on the offset the shell's own `read -u 3`
+/// uses. Each `&` job of the loop gets no fd 3, and the loop reads every line.
+#[test]
+fn background_jobs_leave_a_read_fd_three_to_the_shell() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\nc\n").unwrap();
+    let out = h.path("out");
+    let status = h.run(
+        &format!(
+            "exec 3<{list}; while read -u 3 x; do ./emit \"$x\" >> {out} & done; wait; exec 3<&-"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    let mut lines: Vec<String> = h.read("out").lines().map(str::to_string).collect();
+    lines.sort();
+    assert_eq!(lines, ["a", "b", "c"]);
+    let more = lock(&h.world.more).clone();
+    assert_eq!(more.len(), 3, "{more:?}");
+    assert!(more.iter().all(|(_, given)| given.is_empty()), "{more:?}");
+}
+
+/// Ruling 76-T5b-rfd: a stage of a pipeline is not given the read file at fd 3 either, so a
+/// loop reading it in another stage gets every line.
+#[test]
+fn a_pipeline_stage_leaves_a_read_fd_three_to_the_shell() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\nc\n").unwrap();
+    let status = h.run(
+        &format!("exec 3<{list}; while read -u 3 x; do echo \"$x\"; done | ./upper; exec 3<&-"),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("stdout"), "A\nB\nC\n");
+    assert_eq!(
+        lock(&h.world.more).clone(),
+        [("./upper".to_string(), vec![])]
+    );
+}
+
+/// Ruling 76-T5b-rfd: a program run in the foreground on its own still reads the shell's
+/// read file at fd 3 (`exec 3<f; prog`).
+#[test]
+fn a_foreground_program_reads_fd_three() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\n").unwrap();
+    let status = h.run(&format!("exec 3<{list}; ./cat3; exec 3<&-"), none);
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("stdout"), "a\nb\n");
+}
+
+/// Ruling 76-T5b-rfd: a background job whose own command redirects fd 3 (`job 3<&3 &`,
+/// `job 3<f &`) is given it as asked.
+#[test]
+fn its_own_redirect_hands_a_read_fd_to_a_background_job() {
+    let mut h = Harness::new(true);
+    let list = h.path("list");
+    std::fs::write(&list, "a\nb\n").unwrap();
+    let other = h.path("other");
+    std::fs::write(&other, "z\n").unwrap();
+    let out = h.path("out");
+    let out2 = h.path("out2");
+    let status = h.run(
+        &format!(
+            "exec 3<{list}; ./cat3 3<&3 > {out} & wait; ./cat3 3<{other} > {out2} & wait; exec 3<&-"
+        ),
+        none,
+    );
+    assert_eq!(status, 0, "{}", h.read("stderr"));
+    assert_eq!(h.read("out"), "a\nb\n");
+    assert_eq!(h.read("out2"), "z\n");
 }

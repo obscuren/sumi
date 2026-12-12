@@ -43,6 +43,14 @@ pub struct ExecutionParameters {
     /// Whether the processes started run in the background: the stages of an `&` pipeline the
     /// shell launches itself (Sumi patch 10; [`processes::LaunchRequest::background`]).
     pub background: bool,
+    /// Whether the processes started are in a stage of a pipeline of more than one command,
+    /// so they run beside its other stages (Sumi patch 19;
+    /// [`processes::LaunchRequest::in_pipeline`]).
+    pub in_pipeline: bool,
+    /// The descriptors above 2 the simple command being run set by its own redirections and
+    /// process substitutions (`prog 3<f`, `prog 3<&4`), not inherited from the shell or an
+    /// enclosing command (Sumi patch 19; [`processes::LaunchRequest::own_fds`]).
+    pub own_fds: Vec<ShellFd>,
 }
 
 impl ExecutionParameters {
@@ -630,6 +638,10 @@ async fn spawn_pipeline_processes(
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();
+        // A stage of a pipeline of more than one command runs beside the others (Sumi patch 19).
+        if pipeline_len > 1 {
+            cmd_params.in_pipeline = true;
+        }
 
         // Install pipes.
         if let Some(Some(reader)) = pipe_readers.pop() {
@@ -1312,6 +1324,10 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
         let mut args: Vec<CommandArg> = vec![];
         let mut command_takes_assignments = false;
 
+        // The descriptors above 2 this command's own redirections set (Sumi patch 19): none
+        // inherited from an enclosing command's.
+        params.own_fds.clear();
+
         // Capture the status change count before expansion, so we can detect
         // if expansion (e.g., command substitution) set an exit status.
         let status_change_count_before_expansion = context.shell.last_exit_status_change_count();
@@ -1323,6 +1339,13 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                     {
                         writeln!(params.stderr(&context.shell), "error: {e}")?;
                         return Ok(ExecutionResult::general_error().into());
+                    }
+                    if let ast::IoRedirect::File(Some(fd), ..)
+                    | ast::IoRedirect::HereDocument(Some(fd), ..)
+                    | ast::IoRedirect::HereString(Some(fd), ..) = redirect
+                        && *fd > OpenFiles::STDERR_FD
+                    {
+                        params.own_fds.push(*fd);
                     }
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
@@ -1336,6 +1359,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                     params
                         .open_files
                         .set_fd(installed_fd_num, substitution_file);
+                    params.own_fds.push(installed_fd_num);
 
                     args.push(CommandArg::String(std::format!(
                         "/dev/fd/{installed_fd_num}"

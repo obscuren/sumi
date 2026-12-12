@@ -752,21 +752,26 @@ async fn an_undecodable_narrowing_starts_nothing() {
 }
 
 /// Plan 7e Task 4 review I2: a rule that doesn't resolve refuses the command, naming the
-/// rule; it never runs with everything.
+/// rule; it never runs with everything. Since phase 7.6 (spec §5.5.8) its line is
+/// [`fude::narrow::Rule::refusal`]'s, alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_does_not_resolve_starts_nothing() {
     let mut t = T::handing_off().await;
     t.run("always prog = . @nope\nprofile loop = @loop\nalways other = @loop")
         .await;
     for (script, msg) in [
-        ("./prog a", "rule `always prog = . @nope`: no profile @nope"),
+        (
+            "./prog a",
+            "fude: ./prog: not run: the rule \"always prog = . @nope\" cannot be applied: no profile @nope\n",
+        ),
         (
             "./sub/other",
-            "rule `always other = @loop`: profile @loop refers to itself",
+            "fude: ./sub/other: not run: the rule \"always other = @loop\" cannot be applied: profile @loop refers to itself\n",
         ),
     ] {
         let (code, _, err) = t.run(script).await;
-        assert_ne!(code, 0, "{script}");
+        // Phase 7.6 spec §5.5.8: one plain line, and 126.
+        assert_eq!(code, 126, "{script}");
         assert!(err.contains(msg), "{script}: {err}");
     }
     assert!(t.launches().is_empty());
@@ -904,4 +909,43 @@ async fn an_explicit_narrowing_over_a_rule_says_it_replaces_it() {
         let (_, _, err) = t.run(script).await;
         assert!(!err.contains("replaces the rule"), "{script}: {err}");
     }
+}
+
+/// Phase 7.6 spec §5.5.8: a rule that cannot be applied refuses its command (it still fails
+/// closed) with one plain line, the cause as `resolve` gives it, and status 126, without
+/// brush's `error: failed to execute command` prefix; nothing is launched or logged.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_refusal_line() {
+    let mut t = T::handing_off().await;
+    t.run("always prog = ./nope").await;
+    let (code, out, err) = t.run("./prog a").await;
+    assert_eq!(code, 126);
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        "fude: ./prog: not run: the rule \"always prog = ./nope\" cannot be applied: ./nope does not exist\n"
+    );
+    // Through a profile, the item as the profile wrote it; an unknown profile, `resolve`'s
+    // own word.
+    t.run("profile p = project ./gone; always prog = @p").await;
+    let (code, _, err) = t.run("./prog").await;
+    assert_eq!(code, 126);
+    assert_eq!(
+        err,
+        "fude: ./prog: not run: the rule \"always prog = @p\" cannot be applied: ./gone does not exist\n"
+    );
+    t.run("always prog = @missing").await;
+    let (code, _, err) = t.run("./prog").await;
+    assert_eq!(code, 126);
+    assert_eq!(
+        err,
+        "fude: ./prog: not run: the rule \"always prog = @missing\" cannot be applied: no profile @missing\n"
+    );
+    assert!(t.launches().is_empty());
+    assert!(t.fake.values(ONLY_VAR).is_empty());
+    // A folder that is there: the rule applies, and the program starts.
+    t.run("always prog = project").await;
+    let (code, _, _) = t.run("./prog").await;
+    assert_eq!(code, 0);
+    assert_eq!(t.launches().len(), 1);
 }

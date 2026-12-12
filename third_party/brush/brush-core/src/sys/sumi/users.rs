@@ -1,12 +1,15 @@
 //! Users on Sumi, from `std` alone (Sumi patch 2; ruling L6): who the shell runs as is its
-//! environment's (`USER`, `HOME`, `SHELL` from the login service; `UID` and `EUID`, which the
-//! embedder sets from the accounts service), and other accounts and groups are the embedder's
-//! accounts service's if it installed one (Sumi patch 16: [`accounts`], so accounts made while
-//! the system runs are seen), else `/boot/etc/passwd`'s and `/boot/etc/group`'s ([`etc`]).
-//! Nothing here compares a uid with root's: on Sumi no rule is a root check, and the prompt's
-//! `#` is not shown.
+//! embedder's word for its uid and euid ([`set_own_ids`], Sumi patch 18: Fude reads them from
+//! the kernel's stamp on a message it sends itself) and its environment's (`USER`, `HOME`,
+//! `SHELL` from the login service; `UID` and `EUID` only when the embedder said nothing), and
+//! other accounts and groups are the embedder's accounts service's if it installed one (Sumi
+//! patch 16: [`accounts`], so accounts made while the system runs are seen), else
+//! `/boot/etc/passwd`'s and `/boot/etc/group`'s ([`etc`]). brush makes `UID` and `EUID` shell
+//! variables from these, read-only and not exported, as bash does. Nothing here compares a uid
+//! with root's: on Sumi no rule is a root check, and the prompt's `#` is not shown.
 
 use std::path::PathBuf;
+use std::sync::{PoisonError, RwLock};
 
 use super::accounts::{self, Answer, Query, User};
 use super::etc;
@@ -15,6 +18,28 @@ use crate::error;
 /// A number from the environment variable `name`.
 fn env_number(name: &str) -> Option<u32> {
     std::env::var(name).ok()?.parse().ok()
+}
+
+/// The shell's own uid and euid as the embedder gave them ([`set_own_ids`]), if it did.
+static OWN_IDS: RwLock<Option<(u32, u32)>> = RwLock::new(None);
+
+/// Tells brush the shell's own uid and euid (Sumi patch 18), in place of any told before.
+/// Call it before the shell is built: brush reads them for `UID` and `EUID` then, before the
+/// environment, which they replace. An embedder seam as patch 16's [`accounts::set_accounts`]:
+/// brush speaks no Sumi protocol, and the embedder reads them from the kernel.
+pub fn set_own_ids(uid: u32, euid: u32) {
+    *OWN_IDS.write().unwrap_or_else(PoisonError::into_inner) = Some((uid, euid));
+}
+
+/// Forgets the ids [`set_own_ids`] gave: the environment answers again.
+#[cfg(test)]
+fn clear_own_ids() {
+    *OWN_IDS.write().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// The ids [`set_own_ids`] gave, if any.
+fn own_ids() -> Option<(u32, u32)> {
+    *OWN_IDS.read().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl From<etc::Account<'_>> for User {
@@ -47,9 +72,9 @@ fn find_user(query: Query<'_>, passwd: &str) -> Option<User> {
         .map(User::from)
 }
 
-/// `f` of the shell's own account: `UID`'s, else `USER`'s.
+/// `f` of the shell's own account: its uid's ([`get_current_uid`]'s ways), else `USER`'s.
 fn own_account<T>(f: impl FnOnce(User) -> T) -> Option<T> {
-    let uid = env_number("UID");
+    let uid = own_ids().map(|(uid, _)| uid).or_else(|| env_number("UID"));
     let user = std::env::var("USER").ok();
     let query = match (uid, user.as_deref()) {
         (Some(uid), _) => Query::UserByUid(uid),
@@ -80,7 +105,9 @@ pub(crate) const fn is_root() -> bool {
 }
 
 pub(crate) fn get_current_uid() -> Result<u32, error::Error> {
-    env_number("UID")
+    own_ids()
+        .map(|(uid, _)| uid)
+        .or_else(|| env_number("UID"))
         .or_else(|| own_account(|a| a.uid))
         .ok_or_else(|| not_known("getting current uid"))
 }
@@ -90,6 +117,9 @@ pub(crate) fn get_current_gid() -> Result<u32, error::Error> {
 }
 
 pub(crate) fn get_effective_uid() -> Result<u32, error::Error> {
+    if let Some((_, euid)) = own_ids() {
+        return Ok(euid);
+    }
     env_number("EUID").map_or_else(get_current_uid, Ok)
 }
 
@@ -205,5 +235,22 @@ mod tests {
 
     fn clear_for_test() {
         accounts::clear_accounts();
+    }
+
+    /// Patch 18: the shell's own uid and euid are the ones the embedder read (Fude: the
+    /// kernel's stamp) before the shell starts, not the environment's: brush sets `UID` and
+    /// `EUID` from them as shell variables it does not export. Without them, the environment
+    /// answers as before (a shell started by a starter that does not set them).
+    #[test]
+    fn own_ids_come_from_the_embedder() {
+        set_own_ids(1002, 1002);
+        assert_eq!(get_current_uid().ok(), Some(1002));
+        assert_eq!(get_effective_uid().ok(), Some(1002));
+        // Not the environment's, whatever it says (the host's `UID`, if it exports one).
+        set_own_ids(1500, 1501);
+        assert_eq!(get_current_uid().ok(), Some(1500));
+        assert_eq!(get_effective_uid().ok(), Some(1501));
+        clear_own_ids();
+        assert_eq!(get_current_uid().ok(), env_number("UID"));
     }
 }

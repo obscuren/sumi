@@ -1183,6 +1183,16 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "share/test/cother", In::Login)),
     },
+    // A C program that copies its stdin to descriptor 3 (phase 7.6 Task 5b, spec §5.5.4):
+    // the fude-jobs boot runs `exec 3>j4.out; echo three | ccat3` to see Fude hand fd 3 on
+    // (the login image only).
+    Program {
+        package: "user/c/ccat3",
+        bin: "ccat3",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/ccat3", In::Login)),
+    },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
     Program {
@@ -1839,7 +1849,8 @@ mod tests {
                 ("user/c/cgreet", "cgreet"),
                 ("user/c/cwait", "cwait"),
                 ("user/c/cfake", "cfake"),
-                ("user/c/cother", "cother")
+                ("user/c/cother", "cother"),
+                ("user/c/ccat3", "ccat3")
             ]
         );
         for p in c {
@@ -1895,7 +1906,7 @@ mod tests {
 
     /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
     /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
-    /// `cgreet`, `cwait`, `cfake`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// `cgreet`, `cwait`, `cfake`, `cother`, `ccat3`) is dynamic, and so is any C program added later. (Doom, which is no
     /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
     #[test]
     fn c_programs_are_dynamic_by_default() {
@@ -1919,7 +1930,7 @@ mod tests {
         assert_eq!(
             dynamic,
             [
-                "chello", "cstack", "cterm", "cgreet", "cwait", "cfake", "cother"
+                "chello", "cstack", "cterm", "cgreet", "cwait", "cfake", "cother", "ccat3"
             ]
         );
         // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
