@@ -34,7 +34,8 @@
 //!
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
-//! `Write`, `SetSize` (if opened with `WRITE` by someone who may write), `Sync` and
+//! `Write`, `SetSize` (if opened with `WRITE` by someone who may write), `SetTimes` (Linux's
+//! rule: `Fs::set_mtime`), `Sync` and
 //! `GetSnapshot` (below); anything else is `UNSUPPORTED` (`GetVmo` and `GetSlice` too: its
 //! files are written, never shared as objects; ruling 78-D3), and what does not decode
 //! `BAD_MESSAGE`. Only `GetSnapshot` carries a handle (its quota); every other request's
@@ -86,8 +87,8 @@ use std::time::SystemTime;
 
 use sumi_proto::dir::{self, Entry, Mkdir, NODE, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
-    self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SetSize, Stat, StatReply, Sync,
-    Write, WriteReply,
+    self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SET_TIMES_NOW, SetSize,
+    SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
@@ -371,6 +372,15 @@ impl Ramfsd {
                 Ok(s) => status(header, self.fs.set_size(c.ino, s.size, now())),
                 Err(s) => Reply::status(header, s),
             },
+            // Linux's rule (`Fs::set_mtime`, invariant F1): "now" by the owner or a connection
+            // opened for writing, a given time by the owner only.
+            file::SET_TIMES => status(
+                header,
+                SetTimes::decode(msg).and_then(|t| {
+                    let when = (t.mtime_ns != SET_TIMES_NOW).then_some(t.mtime_ns);
+                    self.fs.set_mtime(c.ino, &c.who, when, c.write, now())
+                }),
+            ),
             file::SYNC => status(header, Sync::decode(msg).map(drop)),
             _ => Reply::status(header, UNSUPPORTED),
         }

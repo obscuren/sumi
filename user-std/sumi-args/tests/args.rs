@@ -38,6 +38,7 @@ const DEMO: Spec = Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 fn args(list: &[&str]) -> impl Iterator<Item = String> {
@@ -251,4 +252,42 @@ fn completion_matches_parser() {
             assert!(help.contains(flag.about), "{}", spec.name);
         }
     }
+}
+
+/// Phase 7.6 Task 6: a spec that names a number flag reads `-5` as `-n 5`; `-n5` and `-n 5`
+/// are as they were; a spec that names none has `-5` as an unknown option.
+#[test]
+fn number_flag_stands_for_its_flag() {
+    const LINES: Spec = Spec {
+        number_flag: Some("lines"),
+        ..DEMO
+    };
+    let p = LINES.parse(args(&["-5", "f"])).unwrap();
+    assert_eq!(p.value("n"), Some("5"));
+    assert_eq!(p.operands, ["f"]);
+    assert_eq!(LINES.parse(args(&["-n5"])).unwrap().value("n"), Some("5"));
+    assert_eq!(
+        LINES.parse(args(&["-n", "5"])).unwrap().value("n"),
+        Some("5")
+    );
+    // Only digits: `-5a` is bundled shorts as before (5 is no flag).
+    assert_eq!(
+        LINES.parse(args(&["-5a"])),
+        Err(Usage::Error("unknown option -5".into()))
+    );
+    // A spec naming none: an unknown flag.
+    assert_eq!(
+        parse(&["-5"]),
+        Err(Usage::Error("unknown option -5".into()))
+    );
+    // `head` and `tail` name `lines`; the others none.
+    assert_eq!(specs::HEAD.number_flag, Some("lines"));
+    assert_eq!(specs::TAIL.number_flag, Some("lines"));
+    assert_eq!(
+        specs::ALL
+            .iter()
+            .filter(|s| s.number_flag.is_some())
+            .count(),
+        2
+    );
 }

@@ -9,6 +9,7 @@
 //! The command line, as GNU tools read it:
 //! - `-abc` is `-a -b -c`; a short flag that takes a value takes the rest of its word (`-n5`)
 //!   or, if that is empty, the next word (`-n 5`), whatever it starts with;
+//! - a spec with a [`Spec::number_flag`] reads `-5` as that flag with the value 5 (`head -5`);
 //! - `--long=value` or `--long value`; long names are matched whole;
 //! - `--` ends the flags: every word after it is an operand; `-` alone is an operand
 //!   (standard input, by convention);
@@ -54,6 +55,10 @@ pub struct Spec {
     pub flags: &'static [Flag],
     /// Its operands as the help shows them (`[FILE]...`).
     pub operands: &'static str,
+    /// The long name of the flag a bare number stands for (`Some("lines")`: `head -5` is
+    /// `head -n 5`), if the tool has one (phase 7.6 Task 6). A word of a dash and digits only
+    /// (`-5`) is that flag's value; for a spec with none it is an unknown option, as before.
+    pub number_flag: Option<&'static str>,
 }
 
 /// Why a command line was not parsed.
@@ -128,6 +133,9 @@ impl Spec {
                 } else {
                     self.long(long, &mut args, &mut parsed)
                 }
+            } else if let Some((flag, digits)) = self.number_word(&arg[1..]) {
+                parsed.found.push((flag, Some(digits.to_owned())));
+                Ok(())
             } else {
                 self.shorts(&arg[1..], &mut args, &mut parsed)
             };
@@ -142,6 +150,17 @@ impl Spec {
             Some(e) => Err(Usage::Error(e)),
             None => Ok(parsed),
         }
+    }
+
+    /// The flag `body` (a word without its dash) stands for, and its value, if the spec has a
+    /// [`Spec::number_flag`] and `body` is digits only (`5` of `-5`).
+    fn number_word<'b>(&self, body: &'b str) -> Option<(&'static Flag, &'b str)> {
+        let name = self.number_flag?;
+        if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let flag = self.flags.iter().find(|f| f.long == name)?;
+        Some((flag, body))
     }
 
     /// One `--name` or `--name=value` word (`long`, without its dashes).

@@ -226,9 +226,10 @@ consoled = { path = "../consoled" }
 # `console.conf`'s `timezone` (`system::local_zone`).
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-tz = { path = "../../crates/sumi-tz" }
-# Bytes and ASCII only (see `grep`'s documentation): without the Unicode tables and fast paths
-# `grep` is 0.7 MB rather than 2 MB.
-regex = { version = "1", default-features = false, features = ["std"] }
+# Bytes, with Unicode for `\w` and for `-i` (phase 7.6 Task 6: `unicode-perl`, `unicode-case`);
+# not the other Unicode tables (`\p{L}`), which would take `grep` past its budget (`grep`'s
+# documentation).
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 
 # Sumi's services (`/svc/accounts`, `/svc/log`, `privd`, the job connection): only on Sumi.
 # `passwd` reads passwords as `logind` does.

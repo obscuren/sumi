@@ -930,6 +930,32 @@ impl Fs {
         Ok(())
     }
 
+    /// Sets the time of the last change of `ino` (`SET_TIMES`, phase 7.6), by Linux's rule: a
+    /// given time (`when` is `Some`) only by the node's owner; "now" (`None`, the server's
+    /// own `now`) by its owner or on a connection opened for writing (`opened_for_write`: the
+    /// open's permission check gave it). Anything else is `ACCESS_DENIED`. No uid is special
+    /// (invariant F1): root is no owner.
+    pub fn set_mtime(
+        &mut self,
+        ino: Ino,
+        who: &Who,
+        when: Option<u64>,
+        opened_for_write: bool,
+        now: u64,
+    ) -> Result<(), Status> {
+        let node = self.nodes.get_mut(&ino).ok_or(NOT_FOUND)?;
+        let owner = node.uid == who.uid;
+        let allowed = match when {
+            Some(_) => owner,
+            None => owner || opened_for_write,
+        };
+        if !allowed {
+            return Err(denied());
+        }
+        node.mtime_ns = when.unwrap_or(now);
+        Ok(())
+    }
+
     /// Whether `who` may have a snapshot of the file `ino` made (phase 7.8, ruling 78-D4): the
     /// file's size if `who` has execute permission on it by [`check`]'s one rule (the owner's
     /// bits for its owner, else the group's for a member, else the others'), else

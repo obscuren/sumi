@@ -1404,3 +1404,47 @@ fn remove_tree_of_a_deep_tree() {
     assert_eq!(fs.remove_tree(top), Err(NOT_FOUND));
     assert_eq!(fs.remove_tree(home), Err(INVALID), "a root stays");
 }
+
+/// Phase 7.6 Task 6 (invariant F1): `SET_TIMES`' rule is Linux's. The owner sets any time; a
+/// user who is not the owner may ask for "now" only, and only on a connection opened for
+/// writing (which the open's own permission check already gave them); without that, or for a
+/// given time, `ACCESS_DENIED`. Root has no exception.
+#[test]
+fn set_mtime_rules() {
+    let mut w = world(Limits::of_cap(CAP_FRAMES));
+    let tmp = w.tmp;
+    let f = put(&mut w.fs, tmp, "f", &test(), b"x").unwrap();
+    let then = 1_000_000_000_000_000_000u64;
+    let later = NOW + 5;
+    // The owner: any time, with or without a write connection; "now" is the server's.
+    w.fs.set_mtime(f, &test(), Some(then), false, later)
+        .unwrap();
+    assert_eq!(w.fs.stat(f).unwrap().mtime_ns, then);
+    w.fs.set_mtime(f, &test(), None, false, later).unwrap();
+    assert_eq!(w.fs.stat(f).unwrap().mtime_ns, later);
+    // Another user (guest, who may write the file: mode 0666): "now" on a write connection.
+    w.fs.set_mode(tmp, "f", 0o666, &test(), NOW).unwrap();
+    w.fs.set_mtime(f, &guest(), None, true, NOW + 9).unwrap();
+    assert_eq!(w.fs.stat(f).unwrap().mtime_ns, NOW + 9);
+    // ... but not on a connection that cannot write, and never a given time.
+    assert_eq!(
+        w.fs.set_mtime(f, &guest(), None, false, NOW + 20),
+        Err(DENIED)
+    );
+    assert_eq!(
+        w.fs.set_mtime(f, &guest(), Some(then), true, NOW + 20),
+        Err(DENIED)
+    );
+    assert_eq!(w.fs.stat(f).unwrap().mtime_ns, NOW + 9);
+    // Root is no owner: no exception (F1).
+    assert_eq!(
+        w.fs.set_mtime(f, &root(), Some(then), true, NOW),
+        Err(DENIED)
+    );
+    w.fs.set_mtime(f, &root(), None, true, NOW + 30).unwrap();
+    // A node that is gone.
+    assert_eq!(
+        w.fs.set_mtime(9999, &test(), None, true, NOW),
+        Err(NOT_FOUND)
+    );
+}

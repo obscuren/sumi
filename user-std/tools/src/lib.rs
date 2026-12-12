@@ -10,7 +10,7 @@
 //! This library is what they share: their command lines ([`specs`], parsed by `sumi-args`), the
 //! one wording of errors ([`reason`], [`Tool::fail`]: `<tool>: <path>: <reason>`, ruling L17),
 //! standard output that ends quietly when its reader is gone ([`Out`]), inputs ([`Tool::open`],
-//! [`lines`]), the folder walks of `cp`, `mv` and `rm` ([`copy_tree`], [`remove_tree`]) and the
+//! [`lines`]), the folder walks of `cp`, `mv` and `rm` ([`copy_tree`], [`remove_tree`], [`remove_tree_reporting`]) and the
 //! platform parts ([`platform`]: modes, owners and times through `std::os::sumi` on Sumi, and
 //! `std::os::unix` on the Mac; Sumi's services), and the system tools' logic ([`system`],
 //! [`bootlog`]).
@@ -343,6 +343,56 @@ pub fn remove_tree(path: &Path) -> Result<(), (PathBuf, io::Error)> {
         remove_tree(&entry.path())?;
     }
     fs::remove_dir(path).map_err(at)
+}
+
+/// [`remove_tree`] that goes on past a failure (`rm -r`, phase 7.6 Task 6): every failure is
+/// handed to `report` with its path, the rest is removed, and a folder with something left in
+/// it is not tried (its own "not empty" would only repeat what was reported). Whether
+/// everything was removed.
+pub fn remove_tree_reporting(path: &Path, report: &mut dyn FnMut(&Path, &io::Error)) -> bool {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            report(path, &e);
+            return false;
+        }
+    };
+    if !meta.is_dir() {
+        return match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => {
+                report(path, &e);
+                false
+            }
+        };
+    }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report(path, &e);
+            return false;
+        }
+    };
+    let mut all = true;
+    for entry in entries {
+        match entry {
+            Ok(entry) => all &= remove_tree_reporting(&entry.path(), report),
+            Err(e) => {
+                report(path, &e);
+                all = false;
+            }
+        }
+    }
+    if !all {
+        return false;
+    }
+    match fs::remove_dir(path) {
+        Ok(()) => true,
+        Err(e) => {
+            report(path, &e);
+            false
+        }
+    }
 }
 
 /// Copies the file or folder `from` to `to` (a folder with everything in it; `to` is made, or

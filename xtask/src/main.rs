@@ -4203,6 +4203,20 @@ const FUDE_KIBI: &[qemu::Step] = &[
 ///   only its own pipeline (no `/bin/fude` line while it runs).
 /// - **p4** (Review Focus 5): `env A=<150 é> ps`: the start is not refused, and `env`'s line,
 ///   past 256 bytes, ends in `…` (a `grep -c` of the line's end).
+///
+/// Then the four tool fixes (phase 7.6 Task 6, spec §5.9):
+///
+/// - **t1**: `head -2` of three lines, `tail -1` of those: `2` (`-NUM` is `-n NUM`).
+/// - **t2**: `rm -r` of a folder with an unremovable file goes on, reports it, removes the
+///   rest and exits 1.
+/// - **t3** (pre-flight A25 (b)): `touch -d @1000000000 o` gives a file of 2001, `touch o` makes
+///   it today's (`ls -l` shows minutes, so a given old time is what shows the change; `2001-09-`
+///   holds in every zone).
+/// - **t4**: `grep 'caf.$'` matches `café`: `.` is a character.
+///
+/// Each was seen failing with its fix taken out: `-NUM` unknown (t1), `rm -r` stopping at its
+/// first failure (t2), `ramfsd` refusing `SET_TIMES` (t3), `grep` built for bytes (t4). The
+/// commands are typed short: this boot's time is the typing (about 55 ms a key).
 const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; date > z1.out; grep -c -E ' (CET|CEST)$' z1.out > z1c.out\n"),
     qemu::Step::Expect {
@@ -4323,6 +4337,59 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "p4c.out: 1",
+    },
+    // t1: `-NUM` is `-n NUM`: `head -2` of three lines, then `tail -1` of those: `2`. (The
+    // commands are typed short: this boot's time is the typing, at about 55 ms a key.)
+    qemu::Step::Type("printf '1\\n2\\n3\\n'>a;head -2 a|tail -1>t1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t1.out: 2",
+    },
+    // t2: `rm -r` goes on past `r/a/f` (`r/a` takes no removals): `b` is gone, `a` stays, the
+    // failure is said, the status 1.
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "t2l.out: b",
+    },
+    qemu::Step::Type(
+        "mkdir -p r/a r/b;touch r/a/f r/b/g;chmod 500 r/a;rm -r r 2>t2e.out;echo $?>t2.out;ls r>t2l.out\n",
+    ),
+    // The files are written in the order `t2e.out`, `t2.out`, `t2l.out`, but `checker` may log
+    // the first alone, or a batch in name order: `Seen` meets each wherever it comes
+    // (review I1, as Task 3's z7).
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "t2.out: 1",
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "t2e.out: rm: r/a/f: permission denied",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t2l.out: a",
+    },
+    qemu::Step::Allow {
+        tag: "checker",
+        text: "t2l.out: b",
+    },
+    // t3 (pre-flight A25 (b)): a given old time shows, then `touch` makes it today's.
+    qemu::Step::Type(
+        "touch -d @1000000000 o;ls -l o|grep -c 2001-09- >t3a.out;touch o;ls -l o|grep -c 2001-09- >t3b.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t3a.out: 1",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t3b.out: 0",
+    },
+    // t4: `.` is one character, not one byte of `é`.
+    qemu::Step::Type("e=$'\\u00e9';echo caf$e|grep 'caf.$'>t4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t4.out: café",
     },
 ];
 

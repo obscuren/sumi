@@ -1,6 +1,6 @@
 //! The tools' platform parts (ruling L17), in one place: a node's mode, owner, group and time,
 //! the mode of new folders, setting a node's mode (phase 7.8: the server's `SetMode`, which
-//! only the node's owner may ask), setting a file's time, the names of owners and groups; and for the
+//! only the node's owner may ask), setting a file's time (`touch_time`), the names of owners and groups; and for the
 //! system tools (plan 7e Task 6) who the process runs as, the time since boot, the system log,
 //! the job connection's modes and running a command; and `ps`'s processes (phase 7.6 Task 4c).
 //!
@@ -69,27 +69,36 @@ pub fn set_dir_mode(builder: &mut DirBuilder, mode: u32) {
     builder.mode(mode);
 }
 
-/// Sets the time of the existing file `path` to now. On Sumi the file protocol has no request
-/// for it (`set_times` is `Unsupported`, ruling L17): the time is left as it is.
+/// Sets the time of the last change of the existing file `path`: to `when` (a given time:
+/// its owner's to set), or to now (`None`: its owner's, or any writer's). The file is opened
+/// for writing (no truncation), or, if that is refused, for reading: Linux's rule, which the
+/// file's server (`Fs::set_mtime`, invariant F1) decides on that connection.
 ///
 /// # Errors
 ///
-/// The Mac's, if the file cannot be opened or its time set.
-#[cfg(not(target_os = "sumi"))]
-pub fn touch_time(path: &Path) -> io::Result<()> {
-    std::fs::File::open(path)?.set_modified(std::time::SystemTime::now())
+/// What the file's server answers; `Unsupported` from one that keeps no times.
+pub fn touch_time(path: &Path, when: Option<std::time::SystemTime>) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .or_else(|_| std::fs::File::open(path))?;
+    match when {
+        Some(t) => file.set_times(std::fs::FileTimes::new().set_modified(t)),
+        None => set_modified_now(&file),
+    }
 }
 
-/// Sets the time of the existing file `path` to now. On Sumi the file protocol has no request
-/// for it (`set_times` is `Unsupported`, ruling L17): the time is left as it is.
-///
-/// # Errors
-///
-/// None on Sumi.
+/// Sets `file`'s time to now, as its server tells it.
 #[cfg(target_os = "sumi")]
-pub fn touch_time(path: &Path) -> io::Result<()> {
-    let _ = path;
-    Ok(())
+fn set_modified_now(file: &std::fs::File) -> io::Result<()> {
+    use std::os::sumi::fs::FileExt;
+    file.set_modified_now()
+}
+
+/// Sets `file`'s time to now.
+#[cfg(not(target_os = "sumi"))]
+fn set_modified_now(file: &std::fs::File) -> io::Result<()> {
+    file.set_modified(std::time::SystemTime::now())
 }
 
 /// The names of owners and groups, each looked up once.
