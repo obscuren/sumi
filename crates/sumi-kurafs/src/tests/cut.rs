@@ -179,9 +179,10 @@ fn seventy_commits() -> (Vec<u8>, Vec<Model>) {
 
 #[test]
 fn a_rewind_to_the_oldest_root_survives_a_cut() {
-    // Kept roots are 7..=70 (see rewind_to_a_kept_root). After a rewind to 7 the next number
-    // would be 71, whose recent position is 7's own; the pool takes 72, so a cut in that commit's
-    // slot writes cannot leave the pool without the root it was rewound to.
+    // Kept roots are 6 (timed) and 7..=70 (see rewind_to_a_kept_root); 7 is the oldest recent
+    // root, in no timed position. After a rewind to 7 the next number would be 71, whose recent
+    // position is 7's own; the pool takes 72, so a cut in that commit's slot writes cannot leave
+    // the pool without the root it was rewound to.
     let (image, models) = seventy_commits();
     let mut want = models[7].clone();
     want.insert(tkey(5000), b"after the rewind".to_vec());
@@ -189,7 +190,7 @@ fn a_rewind_to_the_oldest_root_survives_a_cut() {
     // writes: the commit's result and its writes.
     let run = |disk: &mut SimDisk, k: Option<u64>| -> (Result<u64, Error>, u64) {
         let mut q = Pool::open_at(&mut *disk, 7, Mode::ReadWrite).unwrap();
-        assert_eq!(commits(&q), vec![7]);
+        assert_eq!(commits(&q), vec![6, 7]);
         if let Some(k) = k {
             q.disk_mut().arm_cut_after(k);
         }

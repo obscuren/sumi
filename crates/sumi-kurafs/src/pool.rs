@@ -50,8 +50,10 @@
 //! A block released in commit `N` becomes free once no kept root (a valid slot in either ring)
 //! has a commit below `N`. This is judged after a commit's slot is durable (it may have replaced
 //! the oldest root), and at open; the freed lists' `TY_PENDING` items go in the next commit.
-//! Empty chunks are then given back. The ring keeps the 64 newest roots and timed roots back
-//! five minutes, so a freed block waits at least 64 commits and the ring's five minutes.
+//! Empty chunks are then given back. The ring keeps the 64 newest roots and timed roots reaching
+//! back at least five minutes (R11, ring.rs), so a block freed in commit N waits at least 300 s
+//! after N, and the last root that has it stays kept for 64 commits. A ring position that could
+//! not be read at open holds back every release until it is written again (R12).
 //!
 //! **Pressure.** When a commit runs out of space (a `Normal` allocation fails), the pool zeroes
 //! every slot but the [`KEEP_FLOOR`] newest roots' in both rings, flushes, releases what that

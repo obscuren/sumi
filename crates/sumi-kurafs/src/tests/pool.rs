@@ -4,7 +4,7 @@
 
 use crate::format::{BlockPtr, Key, Slot};
 use crate::pool::{FormatOptions, Pool, RootInfo, TY_TEST};
-use crate::ring::{COPIES, RECENT_SLOTS, RING_SLOTS, slot_block};
+use crate::ring::{COPIES, RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block};
 use crate::sim::SimDisk;
 use crate::{BLOCK, Disk, DiskError, Error, Event, Mode, OpenError};
 use std::collections::{BTreeMap, BTreeSet};
@@ -396,19 +396,18 @@ fn pending_lists<D: Disk>(p: &Pool<D>) -> BTreeSet<u64> {
     p.store.space().pending().keys().map(|&(f, _)| f).collect()
 }
 
-#[test]
-fn freed_blocks_wait_for_the_kept_roots() {
+/// `count` commits `gap` seconds apart (commit c at c × gap s), each changing one item, on a
+/// disk that logs its writes: no commit writes over a pending block or one the newest root
+/// reaches. Returns, per commit with a pending list, the commit after which the list was free;
+/// every kept root and the allocation are checked at the end.
+fn release_times(count: u64, gap: u64) -> BTreeMap<u64, u64> {
     let disk = LogDisk {
         inner: SimDisk::new(POOL),
         writes: Vec::new(),
     };
     let mut p = Pool::format(disk, &opts(0)).unwrap();
-    // Commit c at c seconds changes one item. Released lists: commit freed in -> the commit
-    // after which they were free.
     let mut released_at: BTreeMap<u64, u64> = BTreeMap::new();
-    for c in 1..=400u64 {
-        // What this commit must not write: every pending block, every block the newest root
-        // reaches.
+    for c in 1..=count {
         let mut protected = allocated(&p).1;
         for ptr in p.reachable().unwrap() {
             for at in copies(&p, &ptr) {
@@ -418,7 +417,7 @@ fn freed_blocks_wait_for_the_kept_roots() {
         let before = pending_lists(&p);
         p.disk_mut().writes.clear();
         p.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
-        assert_eq!(p.commit(c * S).unwrap(), c);
+        assert_eq!(p.commit(c * gap * S).unwrap(), c);
         for range in p.disk_mut().writes.drain(..) {
             let hit: Vec<u64> = range.filter(|b| protected.contains(b)).collect();
             assert!(hit.is_empty(), "commit {c} wrote over pool blocks {hit:?}");
@@ -427,22 +426,114 @@ fn freed_blocks_wait_for_the_kept_roots() {
             released_at.insert(*f, c);
         }
     }
-    // What commit 1 replaced (commit 0's blocks) waits for commit 0's timed slot: until commit
-    // 300 at 300 s, not 64 commits. Every list waits 64 commits and at least the ring's 270 s
-    // (nine gaps of 30 s; a list of commit N goes when the timed root before N does).
-    assert_eq!(released_at.get(&1), Some(&300));
-    for (&n, &r) in &released_at {
-        assert!(r >= n + 64, "the list of {n} went at {r}");
-        assert!(r >= n + 270, "the list of {n} went at {r} s");
-    }
-    for n in 1..=90 {
-        assert!(
-            released_at.contains_key(&n),
-            "the list of {n} is still pending"
-        );
-    }
     let reached = verify_kept_roots(p.disk_mut());
-    allocation_matches(&p, &reached, "after 400 commits");
+    allocation_matches(
+        &p,
+        &reached,
+        &format!("after {count} commits {gap} s apart"),
+    );
+    released_at
+}
+
+#[test]
+fn freed_blocks_wait_for_the_kept_roots() {
+    // Commits 1 s apart: the timed roots govern (R11). A list of commit N goes at a commit at
+    // least 300 s after N, and at most two timed gaps later than that.
+    let released_at = release_times(500, 1);
+    // Commit 0 is the oldest timed root until 330 s, when the second oldest (30 s) is five
+    // minutes back.
+    assert_eq!(released_at.get(&1), Some(&330));
+    for (&n, &r) in &released_at {
+        assert!(r >= n + 300, "the list of {n} went at {r} s");
+        assert!(r <= n + 300 + 2 * 30, "the list of {n} went at {r} s");
+    }
+    for n in 1..=140 {
+        assert!(released_at.contains_key(&n), "the list of {n} is pending");
+    }
+}
+
+#[test]
+fn freed_blocks_wait_for_64_commits() {
+    // Commits 10 s apart: the 64 recent roots govern. The last root that has the blocks a commit
+    // N freed, N - 1, stays kept for 64 commits: its recent position is taken by N + 63, after
+    // which the list goes, never sooner (and 630 s after N).
+    let released_at = release_times(200, 10);
+    for (&n, &r) in &released_at {
+        assert_eq!(r, (n - 1) + 64, "the list of {n}");
+    }
+    for n in 1..=137 {
+        assert!(released_at.contains_key(&n), "the list of {n} is pending");
+    }
+}
+
+/// A disk whose reads of some pool blocks fail with `Io`; its writes go through.
+struct BlindDisk {
+    inner: SimDisk,
+    blocks: Vec<u64>,
+}
+
+impl Disk for BlindDisk {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        let b = BLOCK as u64;
+        let span = off / b..(off + buf.len() as u64).div_ceil(b);
+        if self.blocks.iter().any(|x| span.contains(x)) {
+            return Err(DiskError::Io);
+        }
+        self.inner.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        self.inner.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn an_unreadable_slot_holds_every_release() {
+    // 100 commits 10 s apart: from then on, each commit c frees the list of c - 63 (see
+    // freed_blocks_wait_for_the_kept_roots).
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    for c in 1..=100u64 {
+        p.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
+        assert_eq!(p.commit(c * 10 * S).unwrap(), c);
+    }
+    let image = p.into_disk().image().to_vec();
+    // Recent position 46 holds commit 46; 110 is the next commit to write it.
+    let pos = recent_pos(110);
+    let n = POOL / BLOCK as u64;
+    // Opens with that position unreadable in `copies`, then commits 101..=115: the lists each
+    // commit freed.
+    let run = |copies: &[usize]| -> Vec<usize> {
+        let disk = BlindDisk {
+            inner: SimDisk::from_image(image.clone()),
+            blocks: copies.iter().map(|&c| slot_block(n, c, pos)).collect(),
+        };
+        let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+        assert_eq!(q.last_commit(), 100);
+        (101..=115u64)
+            .map(|c| {
+                let before = pending_lists(&q);
+                q.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
+                assert_eq!(q.commit(c * 10 * S).unwrap(), c);
+                before.difference(&pending_lists(&q)).count()
+            })
+            .collect()
+    };
+    // Unreadable in one copy: judged by the other (it holds 46). One list a commit, as ever.
+    assert_eq!(run(&[0]), vec![1; 15], "ring A unreadable");
+    assert_eq!(run(&[1]), vec![1; 15], "ring B unreadable");
+    // Unreadable in both: it may hold any root, so nothing goes until commit 110 has written it
+    // in both copies (R12). Then the lists of 37..=47 go at once (37's went after commit 100,
+    // but its items go in the next commit, so the open finds it pending again, and the open's
+    // own release is held too), and one a commit after that.
+    let mut want = vec![0; 9];
+    want.push(11);
+    want.extend([1; 5]);
+    assert_eq!(run(&[0, 1]), want, "both copies unreadable");
 }
 
 #[test]
@@ -458,16 +549,18 @@ fn rewind_to_a_kept_root() {
         models.push(m);
     }
     let mut disk = p.into_disk();
-    // Recent roots 7..=70; timed ones about every 30 s (12, 18, ..., 66): none before 7.
+    // Recent roots 7..=70. Timed ones: 0, 6, 12, ..., 54 (every 30 s) fill the ten positions at
+    // 270 s; 66 (330 s) is the first with the second oldest (6, 30 s) five minutes back, and
+    // takes 0's position (R11). 6 is kept as a timed root.
     let kept = commits(&Pool::open(&mut disk, Mode::ReadOnly).unwrap());
-    assert_eq!(kept, (7..=70).collect::<Vec<_>>());
+    assert_eq!(kept, (6..=70).collect::<Vec<_>>());
     for &c in &kept {
         let mut q = Pool::open_at(&mut disk, c, Mode::ReadOnly)
             .unwrap_or_else(|e| panic!("root {c}: {e:?}"));
         assert_eq!(q.last_commit(), c);
         assert_eq!(items(&mut q), models[c as usize], "root {c}");
     }
-    for c in [0, 3, 6, 71, 500] {
+    for c in [0, 3, 5, 71, 500] {
         assert_eq!(
             Pool::open_at(&mut disk, c, Mode::ReadOnly).err(),
             Some(OpenError::NoSuchRoot),
@@ -477,7 +570,7 @@ fn rewind_to_a_kept_root() {
 
     // A rewind in ReadWrite drops the newer roots; the next commit is numbered above them all.
     let mut q = Pool::open_at(&mut disk, 40, Mode::ReadWrite).unwrap();
-    assert_eq!(commits(&q), (7..=40).collect::<Vec<_>>());
+    assert_eq!(commits(&q), (6..=40).collect::<Vec<_>>());
     assert_eq!(items(&mut q), models[40]);
     q.test_put(tkey(1000), b"after").unwrap();
     assert_eq!(q.commit(1000 * S).unwrap(), 71);
@@ -487,8 +580,10 @@ fn rewind_to_a_kept_root() {
     let mut want = models[40].clone();
     want.insert(tkey(1000), b"after".to_vec());
     assert_eq!(items(&mut r), want);
-    // 71 took the recent position of 7.
-    let mut kept: Vec<u64> = (8..=40).collect();
+    // 71 took the recent position of 7 (and a timed position: fewer than ten timed roots were
+    // left, 6 to 36).
+    let mut kept: Vec<u64> = vec![6];
+    kept.extend(8..=40);
     kept.push(71);
     assert_eq!(commits(&r), kept);
     drop(r);
