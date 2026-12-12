@@ -34,6 +34,7 @@ pub const LS: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 /// `cat`.
@@ -42,6 +43,7 @@ pub const CAT: sumi_args::Spec = sumi_args::Spec {
     about: "Write each FILE (standard input for none or -) to standard output.",
     flags: &[],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 /// `head`.
@@ -63,6 +65,7 @@ pub const HEAD: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: Some("lines"),
 };
 
 /// `tail`.
@@ -84,6 +87,7 @@ pub const TAIL: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: Some("lines"),
 };
 
 /// `wc`.
@@ -111,6 +115,7 @@ pub const WC: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 /// `grep`.
@@ -168,6 +173,7 @@ pub const GREP: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "PATTERN [FILE]...",
+    number_flag: None,
 };
 
 /// `sort`.
@@ -201,6 +207,7 @@ pub const SORT: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 /// `uniq`.
@@ -222,6 +229,7 @@ pub const UNIQ: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[INPUT [OUTPUT]]",
+    number_flag: None,
 };
 
 /// `cut`.
@@ -249,6 +257,7 @@ pub const CUT: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 /// `tr`.
@@ -270,6 +279,7 @@ pub const TR: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "SET1 [SET2]",
+    number_flag: None,
 };
 
 /// `tee`.
@@ -283,6 +293,7 @@ pub const TEE: sumi_args::Spec = sumi_args::Spec {
         about: "add to the FILEs, do not replace them",
     }],
     operands: "[FILE]...",
+    number_flag: None,
 };
 
 /// `mkdir`.
@@ -304,6 +315,7 @@ pub const MKDIR: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "DIR...",
+    number_flag: None,
 };
 
 /// `rm`.
@@ -325,6 +337,7 @@ pub const RM: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "FILE...",
+    number_flag: None,
 };
 
 /// `cp`.
@@ -338,6 +351,7 @@ pub const CP: sumi_args::Spec = sumi_args::Spec {
         about: "copy folders and everything in them",
     }],
     operands: "SOURCE... DEST",
+    number_flag: None,
 };
 
 /// `mv`.
@@ -346,14 +360,21 @@ pub const MV: sumi_args::Spec = sumi_args::Spec {
     about: "Move SOURCE to DEST, or each SOURCE into the folder DEST.",
     flags: &[],
     operands: "SOURCE... DEST",
+    number_flag: None,
 };
 
 /// `touch`.
 pub const TOUCH: sumi_args::Spec = sumi_args::Spec {
     name: "touch",
-    about: "Make each FILE that is not there, empty.",
-    flags: &[],
+    about: "Make each FILE that is not there, empty; set the time of one that is, to now.",
+    flags: &[sumi_args::Flag {
+        short: Some('d'),
+        long: "date",
+        value: Some("@SECONDS"),
+        about: "set the time to SECONDS since 1970 (the owner's to set)",
+    }],
     operands: "FILE...",
+    number_flag: None,
 };
 
 /// `chmod` (phase 7.8; a MODE that starts with `-` is the mode, not an option).
@@ -362,6 +383,7 @@ pub const CHMOD: sumi_args::Spec = sumi_args::Spec {
     about: "Set each FILE's mode: octal (755), or [ugoa][+-=][rwx] clauses joined by commas (+x, go-w).",
     flags: &[],
     operands: "MODE FILE...",
+    number_flag: None,
 };
 
 /// `env` (its flags end at its first operand: ruling T5-C7).
@@ -383,6 +405,7 @@ pub const ENV: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "[NAME=VALUE]... [COMMAND [ARG]...]",
+    number_flag: None,
 };
 
 /// `sleep`.
@@ -391,6 +414,7 @@ pub const SLEEP: sumi_args::Spec = sumi_args::Spec {
     about: "Wait for the sum of the times: seconds, or with s, m or h after the number.",
     flags: &[],
     operands: "NUMBER[s|m|h]...",
+    number_flag: None,
 };
 
 /// `id`.
@@ -399,6 +423,7 @@ pub const ID: sumi_args::Spec = sumi_args::Spec {
     about: "Print your user and groups, with their numbers.",
     flags: &[],
     operands: "",
+    number_flag: None,
 };
 
 /// `whoami`.
@@ -407,6 +432,7 @@ pub const WHOAMI: sumi_args::Spec = sumi_args::Spec {
     about: "Print your user name.",
     flags: &[],
     operands: "",
+    number_flag: None,
 };
 
 /// `uptime`.
@@ -415,6 +441,7 @@ pub const UPTIME: sumi_args::Spec = sumi_args::Spec {
     about: "Print the time (in the TZ zone) and how long since the machine started.",
     flags: &[],
     operands: "",
+    number_flag: None,
 };
 
 /// `date`.
@@ -436,6 +463,7 @@ pub const DATE: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "",
+    number_flag: None,
 };
 
 /// `clear`.
@@ -444,6 +472,7 @@ pub const CLEAR: sumi_args::Spec = sumi_args::Spec {
     about: "Clear the terminal and its scrollback.",
     flags: &[],
     operands: "",
+    number_flag: None,
 };
 
 /// `reset`.
@@ -452,6 +481,7 @@ pub const RESET: sumi_args::Spec = sumi_args::Spec {
     about: "Reset the terminal, and its input to lines with echo.",
     flags: &[],
     operands: "",
+    number_flag: None,
 };
 
 /// `bootlog`.
@@ -479,6 +509,7 @@ pub const BOOTLOG: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "",
+    number_flag: None,
 };
 
 /// `devctl`.
@@ -487,6 +518,7 @@ pub const DEVCTL: sumi_args::Spec = sumi_args::Spec {
     about: "List the drivers, or restart one (privd asks for your password).",
     flags: &[],
     operands: "list | restart NAME",
+    number_flag: None,
 };
 
 /// `passwd`.
@@ -495,6 +527,7 @@ pub const PASSWD: sumi_args::Spec = sumi_args::Spec {
     about: "Change your password, or USER's (privd asks for your password).",
     flags: &[],
     operands: "[USER]",
+    number_flag: None,
 };
 
 /// `sudo` (its flags end at its program: ruling T5-C7).
@@ -503,6 +536,7 @@ pub const SUDO: sumi_args::Spec = sumi_args::Spec {
     about: "Run PROGRAM as root (privd asks for your password).",
     flags: &[],
     operands: "PROGRAM [ARG]...",
+    number_flag: None,
 };
 
 /// `useradd` (phase 7.6 Task 2c; `-G` is left out: `usermod -aG` adds groups).
@@ -518,6 +552,7 @@ pub const USERADD: sumi_args::Spec = sumi_args::Spec {
         about: "the user's full name",
     }],
     operands: "NAME",
+    number_flag: None,
 };
 
 /// `userdel`.
@@ -533,6 +568,7 @@ pub const USERDEL: sumi_args::Spec = sumi_args::Spec {
         about: "remove the home and its files too",
     }],
     operands: "NAME",
+    number_flag: None,
 };
 
 /// `usermod`.
@@ -557,6 +593,7 @@ pub const USERMOD: sumi_args::Spec = sumi_args::Spec {
         },
     ],
     operands: "NAME",
+    number_flag: None,
 };
 
 /// `ps` (phase 7.6 spec §5.4).
@@ -570,6 +607,7 @@ pub const PS: sumi_args::Spec = sumi_args::Spec {
         about: "every process on the system, with its user (asks privd: the admin box)",
     }],
     operands: "",
+    number_flag: None,
 };
 
 /// Every tool's spec.

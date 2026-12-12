@@ -63,3 +63,11 @@ fn head_missing_file_is_reported() {
     let r = run(HEAD, &d, &["nope"], "");
     assert_eq!((r.code, r.stderr.as_str()), (1, "head: nope: not found\n"));
 }
+
+/// Phase 7.6 Task 6: `-5` is `-n 5`.
+#[test]
+fn head_dash_number() {
+    let d = Dir::new();
+    assert_eq!(ok(HEAD, &d, &["-5"], &numbered(30)), numbered(5));
+    assert_eq!(ok(HEAD, &d, &["-8"], &numbered(30)), numbered(8));
+}

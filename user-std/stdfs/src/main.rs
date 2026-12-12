@@ -24,10 +24,10 @@
 //! - `tmp_is_shared`: `/tmp` is `0o1777`, root's; a file made in it is `test`'s.
 //! - `set_times_reaches_the_server` (phase 7.6 §5.11; pre-flight A13): on a file of `/tmp`
 //!   `File::set_times` (a modification time) and `FileExt::set_modified_now` are sent to
-//!   `ramfsd` (`SET_TIMES`), which does not keep times yet: both fail with `status_error`'s
-//!   `UNSUPPORTED` message, `the node does not support the request` (never `std`'s own
-//!   "unsupported on this platform": the request reached the server). Task 6 makes them
-//!   succeed.
+//!   `ramfsd` (`SET_TIMES`, answered since Task 6): the first sets exactly the time given
+//!   (read back through `metadata`, to the nanosecond), the second the server's own time now
+//!   (not the given one, and not before the file was made). Before Task 6 both failed with
+//!   `status_error`'s `UNSUPPORTED` message, `the node does not support the request`.
 //! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
 //!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
 //!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4). The C library is there
@@ -355,21 +355,31 @@ fn tmp_is_shared() -> Result<(), String> {
 fn set_times_reaches_the_server() -> Result<(), String> {
     let path = "/tmp/stdfs.times";
     let file = ok(File::create(path), "create /tmp/stdfs.times")?;
-    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let made = ok(fs::metadata(path), "metadata of the new file")?.mtime_ns();
+    let given = 1_000_000_000u64;
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(given);
     let times = std::fs::FileTimes::new().set_modified(when);
-    let results = [
-        ("set_times", file.set_times(times)),
-        ("set_modified_now", file.set_modified_now()),
-    ];
+    let first = file.set_times(times);
+    let at = fs::metadata(path).map(|m| m.mtime_ns());
+    let second = file.set_modified_now();
+    let now = fs::metadata(path).map(|m| m.mtime_ns());
     drop(file);
     ok(fs::remove_file(path), "remove /tmp/stdfs.times")?;
-    let want = "the node does not support the request";
-    for (what, result) in results {
-        match result {
-            Err(e) if e.kind() == ErrorKind::Unsupported && e.to_string() == want => {}
-            Ok(()) => return Err(format!("{what}: succeeded, wanted {want:?}")),
-            Err(e) => return Err(format!("{what}: {e} ({:?}), wanted {want:?}", e.kind())),
-        }
+    ok(first, "set_times")?;
+    // Exactly the time given, read back from the server (not only that the call succeeded).
+    let at = ok(at, "metadata after set_times")?;
+    if at != given * 1_000_000_000 {
+        return Err(format!(
+            "set_times: the file's time reads {at} ns, wanted {given} s"
+        ));
+    }
+    ok(second, "set_modified_now")?;
+    // "Now" is the server's own: not the given time, and not before the file was made.
+    let now = ok(now, "metadata after set_modified_now")?;
+    if now == at || now < made {
+        return Err(format!(
+            "set_modified_now: the file's time reads {now} ns (made at {made} ns, was set to {at} ns)"
+        ));
     }
     Ok(())
 }

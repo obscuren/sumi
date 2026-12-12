@@ -3,11 +3,13 @@
 //! regular expression (`-E`: extended; `-F`: plain text), on the `regex` crate. With several
 //! files, or `-r`, each line is prefixed with its file's name.
 //!
-//! The expressions work on bytes, as in the C locale: classes (`\w`, `[[:alpha:]]`) and `-i`
-//! know ASCII only, `.` matches one byte, and other characters match their UTF-8 bytes. (So
-//! `regex` is built without its Unicode tables and fast paths: `grep` is 0.7 MB rather than
-//! 2 MB, which mattered while a session copied a program's whole image to start it, before
-//! plan 7e Task 3b; turning Unicode back on is a follow-up.)
+//! The expressions work on bytes (`regex::bytes`: a line that is not UTF-8 is searched all the
+//! same) and know Unicode in two ways: `.` is one character, and `\w`, `\d`, `\s`
+//! and `-i` go beyond ASCII (`regex`'s `unicode-perl` and `unicode-case`).
+//! The other Unicode classes (`\p{L}`, scripts) are not built in: a pattern that uses one is
+//! refused with the regex's own error. (The tables cost size: `grep` was 403 920 bytes
+//! without any, and a session copied a program's whole image to start it before plan 7e
+//! Task 3b.)
 //!
 //! It reads a line at a time and writes each match as it comes (`-q` ends at the first), so it
 //! works on endless input.
@@ -102,7 +104,7 @@ fn main() -> ExitCode {
         extended(pattern)
     };
     let re = match RegexBuilder::new(&pattern)
-        .unicode(false)
+        .unicode(true)
         .case_insensitive(args.has("i"))
         .build()
     {

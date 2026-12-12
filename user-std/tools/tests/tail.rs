@@ -57,3 +57,11 @@ fn tail_bad_number_is_a_usage_error() {
     let r = run(TAIL, &d, &["-c", "-"], "");
     assert_eq!(r.code, 2, "{r:?}");
 }
+
+/// Phase 7.6 Task 6: `-5` is `-n 5`.
+#[test]
+fn tail_dash_number() {
+    let d = Dir::new();
+    assert_eq!(ok(TAIL, &d, &["-5"], &numbered(1, 30)), numbered(26, 30));
+    assert_eq!(ok(TAIL, &d, &["-8"], &numbered(1, 30)), numbered(23, 30));
+}

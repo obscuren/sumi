@@ -66,3 +66,33 @@ fn rm_refuses_dot_however_written() {
         assert!(d.exists("a/f"), "{operand}");
     }
 }
+
+/// Phase 7.6 Task 6: `rm -r` reports a failure, goes on, and exits 1; a folder with something
+/// left is not tried again as "not empty".
+#[test]
+fn rm_r_goes_on_past_a_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new();
+    d.file("r/a/f", "");
+    d.file("r/b/g", "");
+    d.file("r/z", "");
+    let locked = d.path().join("r/a");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = run(RM, &d, &["-r", "r"], "");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        (r.code, r.stderr.as_str()),
+        (1, "rm: r/a: permission denied\n"),
+        "{r:?}"
+    );
+    // The rest is gone; the unreadable folder and `r` above it stay.
+    assert!(!d.exists("r/b") && !d.exists("r/z"), "{r:?}");
+    assert!(d.exists("r/a/f"));
+    // Another operand after a failure is still removed.
+    d.file("other", "");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = run(RM, &d, &["-r", "r", "other"], "");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(!d.exists("other"));
+}

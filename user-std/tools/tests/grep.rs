@@ -100,12 +100,29 @@ fn grep_several_files_and_folders() {
     assert_eq!(r.stdout, "a:hit one\n");
 }
 
+/// Phase 7.6 Task 6: patterns know Unicode (`regex`'s `unicode-perl` and `unicode-case`): `.`
+/// is one character, `\w` and `-i` go beyond ASCII; lines that are not UTF-8 are still
+/// searched as bytes. (The other Unicode classes, `\p{L}`, are not built in.)
 #[test]
-fn grep_works_on_bytes_with_ascii_classes() {
+fn grep_matches_beyond_ascii() {
     let d = Dir::new();
-    assert_eq!(ok(GREP, &d, &["-i", "HÉ"], "hé\nhÉ\n"), "hÉ\n");
-    assert_eq!(ok(GREP, &d, &["-E", "^\\w+$"], "abc_1\nab c\n"), "abc_1\n");
+    assert_eq!(ok(GREP, &d, &["-i", "HÉ"], "hé\nhÉ\nhe\n"), "hé\nhÉ\n");
+    assert_eq!(ok(GREP, &d, &["-i", "é"], "É\ne\n"), "É\n");
+    assert_eq!(
+        ok(GREP, &d, &["-E", "^\\w+$"], "abc_1\nab c\nüber\n"),
+        "abc_1\nüber\n"
+    );
     assert_eq!(ok(GREP, &d, &["é"], "café\ncafe\n"), "café\n");
+    // `.` is one character, not one byte of it.
+    assert_eq!(
+        ok(GREP, &d, &["caf.$"], "café\ncafe\ncaf\n"),
+        "café\ncafe\n"
+    );
+    assert_eq!(ok(GREP, &d, &["^.$"], "é\nab\n"), "é\n");
+    // A class the Unicode tables built in do not hold is refused with the regex's error.
+    let r = run(GREP, &d, &["\\p{L}", "-"], "x\n");
+    assert_eq!(r.code, 2, "{r:?}");
+    assert!(r.stderr.starts_with("grep: regex parse error:"), "{r:?}");
     // A NUL is searched past.
     let r = common::run(GREP, &d, &["-c", "x"], "a\u{0}x\n");
     assert_eq!(r.stdout, "1\n");
