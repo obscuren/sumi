@@ -141,6 +141,14 @@ pub fn idle_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> u64 {
     PASSWORD_IDLE_NS
 }
 
+/// What `logind` does with a wait it cannot arm (no timer could be made or set): the refusal's
+/// delay is skipped (the wait is taken as over at once), but the idle wait at the password
+/// prompt never fires, so a console whose timer fails still lets a user type a password
+/// (phase 7.6 Task 7, review m2).
+pub fn ends_if_timer_fails(wait: &Action) -> bool {
+    matches!(wait, Action::Wait { ns, .. } if *ns == DELAY_NS)
+}
+
 /// A password as typed: cleared when dropped, and never shown by `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Password(pub Zeroizing<Vec<u8>>);
@@ -916,6 +924,23 @@ mod tests {
 
     /// Phase 7.6 Task 7: a password prompt nobody answers goes back to the login prompt with
     /// the screen cleared (what was typed is dropped, echo is on again).
+    #[test]
+    fn a_failed_timer_skips_the_delay_but_never_the_password() {
+        let mut d = at_password();
+        let a = d.step(Input::Interrupt);
+        assert!(!a.is_empty());
+        let a = d.step(Input::Line(b"test\n"));
+        let idle = a.iter().find(|a| matches!(a, Action::Wait { .. })).unwrap();
+        assert!(!ends_if_timer_fails(idle), "{idle:?}");
+        let mut d = at_password();
+        let check = type_password(&mut d, b"wrong\n");
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied { known: true },
+        });
+        assert!(ends_if_timer_fails(&a[0]), "{a:?}");
+    }
+
     #[test]
     fn password_idle_comes_from_the_arguments() {
         assert_eq!(idle_from_args([]), PASSWORD_IDLE_NS);

@@ -501,6 +501,11 @@ impl Handler for Ramfsd {
                     if !base.node || !open.path.is_empty() {
                         return Err(NOT_FOUND);
                     }
+                    // A service that writes no file: the write flags it ignores are refused
+                    // (phase 7.6 Task 7, review m7).
+                    if let Some(status) = dir::open_refused(open.flags, 0) {
+                        return Err(status);
+                    }
                     heap_room()?;
                     self.conns.insert(open.conn, homes_conn(false));
                     return Ok(kind::SERVICE);

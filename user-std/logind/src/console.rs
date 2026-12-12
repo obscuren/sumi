@@ -11,7 +11,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use logind::dialogue::{Account, Action, Dialogue, Input, Level, Mark, Verdict};
+use logind::dialogue::{
+    Account, Action, Dialogue, Input, Level, Mark, Verdict, ends_if_timer_fails,
+};
 use sumi_abi::{LOG_INFO, LOG_WARN};
 use sumi_accounts::Zeroizing;
 use sumi_proto::accounts::{Verify, VerifyReply};
@@ -77,6 +79,9 @@ pub struct Console {
     timer: Option<Handle>,
     /// The number of the wait the timer was last set for (its packet carries none).
     wait_id: u64,
+    /// The clock time the timer was last set for: a timer packet that comes earlier is one of
+    /// an older wait (the timer was set again after it fired), not this wait's.
+    wait_deadline: u64,
     /// The line being read.
     line: Zeroizing<Vec<u8>>,
     stdin_watched: bool,
@@ -129,6 +134,7 @@ impl Console {
             dialogue: Dialogue::new(n).with_password_idle(l.password_idle_ns),
             timer: None,
             wait_id: 0,
+            wait_deadline: 0,
             line: Zeroizing::new(Vec::with_capacity(LINE_MAX)),
             stdin_watched: false,
             modes: None,
@@ -205,8 +211,15 @@ impl Logind {
             }
             K_JOB => self.job_message(id),
             K_TIMER => {
-                let wait = self.consoles.get(&id).map_or(0, |c| c.wait_id);
-                self.run(id, Some(Fed::Waited(wait)))
+                // A packet of an older wait (its timer fired, then was set again) reaches here
+                // before the new deadline: it is not this wait's (review m1).
+                let due = self
+                    .consoles
+                    .get(&id)
+                    .and_then(|c| (sumi_rt::clock_get() >= c.wait_deadline).then_some(c.wait_id));
+                if let Some(wait) = due {
+                    self.run(id, Some(Fed::Waited(wait)))
+                }
             }
             K_SHELL => self.end(id),
             K_PROBE => self.probe_answered(id),
@@ -510,17 +523,22 @@ impl Logind {
                         Err(e) => {
                             let n = c.n;
                             self.say(format_args!("console {n}: timer: {e:?}"));
-                            return Some(Fed::Waited(wait));
+                            return ends_if_timer_fails(&Action::Wait { id: wait, ns })
+                                .then_some(Fed::Waited(wait));
                         }
                     },
                 };
                 let key = c.key(K_TIMER);
-                let armed = timer_set(timer, deadline_after(ns))
+                let deadline = deadline_after(ns);
+                c.wait_deadline = deadline;
+                let armed = timer_set(timer, deadline)
                     .and_then(|()| wait_async(timer, SIG_SIGNALED, port, key));
                 if let Err(e) = armed {
                     let n = c.n;
                     self.say(format_args!("console {n}: timer: {e:?}"));
-                    return Some(Fed::Waited(wait));
+                    // No timer: the delay is skipped, the idle wait never fires (m2).
+                    return ends_if_timer_fails(&Action::Wait { id: wait, ns })
+                        .then_some(Fed::Waited(wait));
                 }
             }
             Action::Flush => {

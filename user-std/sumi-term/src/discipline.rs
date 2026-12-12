@@ -278,10 +278,10 @@ impl Discipline {
                     out.0.push(DisciplineOut::Deliver(self.line.take()));
                 }
                 c if c as u32 == u32::from(BACKSPACE) || c as u32 == u32::from(DEL) => {
-                    if let Some(erased) = self.pop_char()
+                    if let Some(width) = self.pop_char()
                         && echo
                     {
-                        out.erase(&[erased]);
+                        out.erase(&[width]);
                     }
                 }
                 c if c as u32 == u32::from(CTRL_U) => {
@@ -319,8 +319,9 @@ impl Discipline {
         }
     }
 
-    /// Removes the last character of the line, returning it.
-    fn pop_char(&mut self) -> Option<char> {
+    /// Removes the last character of the line, returning its width in cells (never the
+    /// character: no copy of what was typed is made outside the line's buffer).
+    fn pop_char(&mut self) -> Option<usize> {
         let start = self
             .line()
             .iter()
@@ -328,14 +329,16 @@ impl Discipline {
             .unwrap_or(0);
         let c = std::str::from_utf8(&self.line()[start..])
             .ok()
-            .and_then(|s| s.chars().next());
+            .and_then(|s| s.chars().next())
+            .map(cells);
         // The line holds only whole characters (bytes come through `from_utf8_lossy`).
         self.line.truncate(start);
         c
     }
 
-    /// Removes trailing characters while `keep_going`; returns them.
-    fn pop_while(&mut self, keep_going: impl Fn(char) -> bool) -> Vec<char> {
+    /// Removes trailing characters while `keep_going`; returns their widths in cells, last
+    /// removed first (never the characters: Ctrl+U on a password must leave no copy of it).
+    fn pop_while(&mut self, keep_going: impl Fn(char) -> bool) -> Vec<usize> {
         let mut gone = Vec::new();
         while let Some(&last) = self.line().last() {
             let start = self
@@ -351,10 +354,15 @@ impl Discipline {
                 break;
             }
             self.line.truncate(start);
-            gone.push(c);
+            gone.push(cells(c));
         }
         gone
     }
+}
+
+/// The cells `c` takes on the screen.
+fn cells(c: char) -> usize {
+    c.width().unwrap_or(1).max(1)
 }
 
 /// Raw and non-canonical echo: printable text and Enter; never an escape sequence.
@@ -388,15 +396,36 @@ impl Out {
         }
     }
 
-    /// Erases characters from the screen, last typed first: back, blank, back, per cell.
-    fn erase(&mut self, chars: &[char]) {
-        for &c in chars {
-            let w = c.width().unwrap_or(1).max(1);
+    /// Erases characters of these widths from the screen, last typed first: back, blank, back,
+    /// per cell.
+    fn erase(&mut self, widths: &[usize]) {
+        for &w in widths {
             let mut seq = Vec::with_capacity(3 * w);
             seq.extend(std::iter::repeat_n(b'\x08', w));
             seq.extend(std::iter::repeat_n(b' ', w));
             seq.extend(std::iter::repeat_n(b'\x08', w));
             self.echo(&seq);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Phase 7.6 Task 7, fix round 1 (review I1): what the kill and word-erase paths collect
+    /// is widths, not characters, so no copy of what was typed is made outside the line's
+    /// buffer (and none is left unzeroed in the heap).
+    #[test]
+    fn erase_paths_hold_widths_not_characters() {
+        let mut d = Discipline::new();
+        d.line.extend_from_slice("pä汉".as_bytes());
+        let widths: Vec<usize> = d.pop_while(|_| true);
+        assert_eq!(widths, [2, 1, 1]);
+        assert!(d.line().is_empty());
+        assert!(d.buffer().iter().all(|&b| b == 0));
+        d.line.extend_from_slice("é".as_bytes());
+        let one: Option<usize> = d.pop_char();
+        assert_eq!(one, Some(1));
     }
 }
