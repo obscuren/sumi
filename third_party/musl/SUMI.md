@@ -217,7 +217,9 @@ shows only `arch/x86_64/syscall_arch.h`, `src/time/__tz.c`, `sumi/` and this fil
 1. Fetch the new release tag (network; the owner's OK), check its `WHATSNEW`.
 2. Replace this folder with `git archive <tag>` of it, in a commit of its own; keep this
    file and `sumi/`.
-3. Redo change 1 in the new `syscall_arch.h`; look for new `syscall` instructions
+3. Redo change 1 in the new `syscall_arch.h` and change 9 in the new `src/time/__tz.c`
+   (`do_tzset`'s rule string; a release that leaves it out loses the time zone's summer
+   rule, phase 7.6's final fix wave); look for new `syscall` instructions
    (`grep -rlw syscall src/*/x86_64`) and give each its `sumi/` file.
 4. `cargo xtask musl` (its `no_raw_syscalls` names any missed, in either build; its
    `libc_so_binds_inside` names a relocation a new release leaves outside `dynamic.list`;

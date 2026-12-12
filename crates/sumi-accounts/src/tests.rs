@@ -918,6 +918,35 @@ fn groups_of_never_truncates() {
     }
 }
 
+/// Final review M1: the hash file's text is made in one buffer of exactly its size (no copy
+/// left behind by growing it), and the record and the accounts hold it, and each hash, in a
+/// `Zeroizing`, so a record replaced after a change, or a hash replaced or removed, is zeroed.
+#[test]
+fn hash_text_is_one_exact_buffer_and_zeroed() {
+    let salt = [3u8; SALT_LEN];
+    let phc = hash_with(CHEAP, b"pw", &salt).unwrap();
+    let hashes = vec![
+        ("root".to_string(), String::new()),
+        ("test".to_string(), phc.clone()),
+    ];
+    // Three or more lines: a buffer grown line by line doubles and keeps room to spare.
+    let many: Vec<(String, String)> = (0..5)
+        .map(|i| (std::format!("u{i}"), phc.clone()))
+        .collect();
+    let text = files::write_hashes(&many);
+    assert_eq!(text.capacity(), text.len());
+    let text = files::write_hashes(&hashes);
+    assert_eq!(text.capacity(), text.len());
+    let mut a = Accounts::load(PASSWD, GROUP, &text).unwrap();
+    let record = a.record();
+    let held: &Zeroizing<String> = &record.hashes;
+    assert_eq!(**held, text);
+    assert_eq!(held.capacity(), held.len());
+    a.set_hash("test", phc.replace("$argon2id", "$argon2i"))
+        .unwrap();
+    assert_ne!(*a.record().hashes, text);
+}
+
 /// Spec §5.2 (ruling 76-D13): the record of a fresh load is the three texts it loaded, byte for
 /// byte (xtask writes them with `write_passwd`, `write_group`, `write_hashes`).
 #[test]
@@ -930,7 +959,7 @@ fn record_of_a_fresh_load_is_the_files() {
     let record = a.record();
     assert_eq!(record.passwd, PASSWD);
     assert_eq!(record.group, group);
-    assert_eq!(record.hashes, hashes);
+    assert_eq!(*record.hashes, hashes);
     let shown = std::format!("{record:?}");
     assert!(
         !shown.contains(&phc) && !shown.contains("argon2id"),

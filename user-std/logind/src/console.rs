@@ -511,7 +511,7 @@ impl Logind {
                     verdict,
                 });
             }
-            Action::Wait { id: wait, ns } => {
+            Action::Wait { id: wait, ns, kind } => {
                 c.wait_id = wait;
                 let timer = match c.timer {
                     Some(t) => t,
@@ -523,7 +523,7 @@ impl Logind {
                         Err(e) => {
                             let n = c.n;
                             self.say(format_args!("console {n}: timer: {e:?}"));
-                            return ends_if_timer_fails(&Action::Wait { id: wait, ns })
+                            return ends_if_timer_fails(&Action::Wait { id: wait, ns, kind })
                                 .then_some(Fed::Waited(wait));
                         }
                     },
@@ -537,7 +537,7 @@ impl Logind {
                     let n = c.n;
                     self.say(format_args!("console {n}: timer: {e:?}"));
                     // No timer: the delay is skipped, the idle wait never fires (m2).
-                    return ends_if_timer_fails(&Action::Wait { id: wait, ns })
+                    return ends_if_timer_fails(&Action::Wait { id: wait, ns, kind })
                         .then_some(Fed::Waited(wait));
                 }
             }

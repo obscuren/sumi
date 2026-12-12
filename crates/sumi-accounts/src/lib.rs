@@ -379,8 +379,9 @@ impl Refused {
 pub struct Accounts {
     users: Vec<User>,
     groups: Vec<Group>,
-    /// `(name, PHC string)`; empty for an account that cannot log in.
-    hashes: Vec<(String, String)>,
+    /// `(name, PHC string)`; empty for an account that cannot log in. Each hash is zeroed
+    /// when it is replaced or removed (final review M1).
+    hashes: Vec<(String, Zeroizing<String>)>,
     /// The uids given or removed in this boot, and the gids of the groups made or removed
     /// with them: never given again ([`Accounts::add_user`]). Never in the [`Record`]: after a
     /// reboot the pick starts again from the files, which is right while removed users' files
@@ -392,12 +393,13 @@ pub struct Accounts {
 /// exactly the formats xtask writes ([`files::write_passwd`], [`files::write_group`],
 /// [`files::write_hashes`]): the form a later phase hands to Kura unchanged (phase 7.6 spec
 /// §5.2, ruling 76-D13). [`Accounts::load`] of it gives the same accounts back. Its `Debug`
-/// leaves the hashes out.
+/// leaves the hashes out, and the hash file's text is zeroed when a record is dropped
+/// (`accountd` makes a new one after every change; final review M1).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Record {
     pub passwd: String,
     pub group: String,
-    pub hashes: String,
+    pub hashes: Zeroizing<String>,
 }
 
 impl core::fmt::Debug for Record {
@@ -455,11 +457,15 @@ impl Accounts {
             reason: LoadReason::BadLine,
         })?;
         too_many_groups(&users, &groups, group)?;
-        let hashes = files::parse_hashes(hashes_text).map_err(|line| LoadError {
-            file: "hashes",
-            line,
-            reason: LoadReason::BadLine,
-        })?;
+        let hashes: Vec<(String, Zeroizing<String>)> = files::parse_hashes(hashes_text)
+            .map_err(|line| LoadError {
+                file: "hashes",
+                line,
+                reason: LoadReason::BadLine,
+            })?
+            .into_iter()
+            .map(|(name, phc)| (name, Zeroizing::new(phc)))
+            .collect();
         if let Some((name, _)) = hashes
             .iter()
             .find(|(name, _)| !users.iter().any(|u| &u.name == name))
@@ -497,7 +503,7 @@ impl Accounts {
         Record {
             passwd: files::write_passwd(&self.users),
             group: files::write_group(&self.groups),
-            hashes: files::write_hashes(&self.hashes),
+            hashes: Zeroizing::new(files::write_hashes(&self.hashes)),
         }
     }
 
@@ -574,8 +580,9 @@ impl Accounts {
             return Err(Refused::Invalid);
         }
         match self.hashes.iter_mut().find(|(n, _)| n == name) {
-            Some((_, old)) => *old = phc,
-            None => self.hashes.push((name.to_string(), phc)),
+            // The old hash is zeroed as it is dropped.
+            Some((_, old)) => *old = Zeroizing::new(phc),
+            None => self.hashes.push((name.to_string(), Zeroizing::new(phc))),
         }
         Ok(())
     }

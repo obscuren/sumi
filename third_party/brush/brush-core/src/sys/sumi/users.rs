@@ -43,8 +43,8 @@ fn own_ids() -> Option<(u32, u32)> {
 }
 
 impl From<etc::Account<'_>> for User {
-    fn from(a: etc::Account<'_>) -> User {
-        User {
+    fn from(a: etc::Account<'_>) -> Self {
+        Self {
             name: a.name.to_owned(),
             uid: a.uid,
             gid: a.gid,

@@ -29,8 +29,8 @@
 //!   [`Snapshots`]: at most [`SNAPSHOTS_PER_APP`] unread per requesting app.
 //! - A root program (phase 7.6 Task 1; invariant A8): [`root_environment`] (a fresh
 //!   environment, as Linux's `sudo` makes with `env_reset`), [`box_command`] (the command line
-//!   the box shows), [`RootPrograms`] (at most [`ROOT_PROGRAMS_PER_APP`] live per requesting
-//!   app), [`program_path`] and [`gives_job`].
+//!   the box shows), [`RootViews`] (at most [`ROOT_PROGRAMS_PER_APP`] live views per
+//!   requesting app), [`program_path`] and [`gives_job`].
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -174,11 +174,17 @@ impl Wanted {
 
     /// `run-as-root <path>` with `args` (a `RUN_AS_ROOT`'s program and its arguments after
     /// its own name): the program as asked, which the log names, and the command line the box
-    /// shows ([`box_command`]: `BAD_MESSAGE` for a control character in either; pre-flight A7).
+    /// shows ([`box_command`]; pre-flight A7). `BAD_MESSAGE` if the program holds a character
+    /// the box would mark ([`box_hides`]: a control or format character), as the log's word
+    /// must not; in an argument such a character is shown marked (final fix wave, ruling
+    /// 76-final-B).
     pub fn run_as_root(path: &str, args: &[String]) -> Result<Wanted, Status> {
+        if path.chars().any(box_hides) {
+            return Err(BAD_MESSAGE);
+        }
         Ok(Wanted::RunAsRoot {
             program: path.to_string(),
-            command: box_command(path, args)?,
+            command: box_command(path, args),
         })
     }
 
@@ -530,10 +536,12 @@ pub fn gives_job(path: &str) -> bool {
     SHELLS.contains(&bin.unwrap_or(path))
 }
 
-/// The most live programs `privd` started as root for one requesting app (phase 7.6 Task 1,
-/// ruling 76-C8 I9): each holds a view `privd` derived, which counts for `privd`'s own app at
-/// `nsd` (64 at most, `CONNECTIONS_PER_APP` in `sumi-ns`), so one session alone may not hold
-/// them all.
+/// The most live views of root programs one requesting app may hold (phase 7.6 Task 1, ruling
+/// 76-C8 I9; final fix wave, review I-A, ruling 76-final-A): each root program runs in a view
+/// `privd` derived, which counts for `privd`'s own app at `nsd` (64 at most,
+/// `CONNECTIONS_PER_APP` in `sumi-ns`) until its last connection closes, also after the
+/// program itself ended (its background children hold it). So one session alone may not hold
+/// them all: the cap counts the views ([`RootViews`]), not the processes.
 pub const ROOT_PROGRAMS_PER_APP: usize = 8;
 
 /// The most unread process lists (`processes.list`'s snapshots) one requesting app may hold
@@ -555,12 +563,6 @@ pub fn snapshots_busy() -> String {
 pub struct PerApp<const MAX: usize> {
     live: BTreeMap<u64, usize>,
 }
-
-/// The live root programs per requesting app ([`ROOT_PROGRAMS_PER_APP`] at most each).
-/// `privd` admits one before it starts it, and calls [`PerApp::ended`] when the program's
-/// process ends (it watches a `WAIT` duplicate of the process handle on its port) or when the
-/// start failed.
-pub type RootPrograms = PerApp<ROOT_PROGRAMS_PER_APP>;
 
 /// The unread process lists per requesting app ([`SNAPSHOTS_PER_APP`] at most each).
 /// `privd` admits one before it takes the snapshot, keeps its own end of the list's channel
@@ -596,35 +598,197 @@ impl<const MAX: usize> PerApp<MAX> {
     }
 }
 
-/// The most characters of a command line the admin box shows (pre-flight A8): `"session 99
-/// wants to run "` is 24 and `" as root"` 8, and the box's line holds 56 (`dispd`'s
-/// `adminbox::TEXT_MAX`), so a longer one would be cut by the box itself and hide `as root`.
-pub const BOX_COMMAND_MAX: usize = 24;
+/// The views of the root programs per requesting app, at most [`ROOT_PROGRAMS_PER_APP`] each
+/// (final fix wave, review I-A, ruling 76-final-A). `privd` admits a start before it makes
+/// anything ([`RootViews::admit`]), then holds the view's token once the view is derived
+/// ([`RootViews::made`]: a `READ` duplicate of the quota the view's deposit is paid from), or
+/// gives the place back if no view was made ([`RootViews::unmade`]). A place is held from then
+/// until the view has ended, whatever became of the program: `nsd` frees a view's deposit when
+/// its last connection closes, and [`RootViews::forget_ended`] (before each admission, with the
+/// quota's `quota_used` at 0 as "ended") forgets every view that has, app by app.
+#[derive(Debug)]
+pub struct RootViews<T> {
+    apps: BTreeMap<u64, AppViews<T>>,
+}
 
-/// The command line a `RUN_AS_ROOT` box shows (phase 7.6 Task 1; ruling 76-C8 I2): the
-/// program as asked and its arguments, every run of whitespace in or between them one space
-/// (fix round 1, review I2: padding cannot push the rest out of sight), cut to
-/// [`BOX_COMMAND_MAX`] characters with `…` last when cut. `BAD_MESSAGE` if any holds a
-/// control character (as an action's target: the box draws what it is given).
-pub fn box_command(path: &str, args: &[String]) -> Result<String, Status> {
+/// One app's places: starts admitted whose view is not made yet, and the views made.
+#[derive(Debug)]
+struct AppViews<T> {
+    starting: usize,
+    views: Vec<T>,
+}
+
+impl<T> Default for RootViews<T> {
+    fn default() -> RootViews<T> {
+        RootViews {
+            apps: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> RootViews<T> {
+    /// A place for `app`'s next root program: `BUSY` if it holds [`ROOT_PROGRAMS_PER_APP`]
+    /// (call [`RootViews::forget_ended`] first). [`RootViews::made`] or [`RootViews::unmade`]
+    /// follows.
+    pub fn admit(&mut self, app: u64) -> Result<(), Status> {
+        if self.full(app) {
+            return Err(BUSY);
+        }
+        self.apps
+            .entry(app)
+            .or_insert_with(|| AppViews {
+                starting: 0,
+                views: Vec::new(),
+            })
+            .starting += 1;
+        Ok(())
+    }
+
+    /// The place [`RootViews::admit`] took for `app` now holds `view` until it has ended.
+    pub fn made(&mut self, app: u64, view: T) {
+        if let Some(a) = self.apps.get_mut(&app) {
+            a.starting = a.starting.saturating_sub(1);
+            a.views.push(view);
+        }
+    }
+
+    /// The place [`RootViews::admit`] took for `app` is given back: no view was made.
+    pub fn unmade(&mut self, app: u64) {
+        if let Some(a) = self.apps.get_mut(&app) {
+            a.starting = a.starting.saturating_sub(1);
+            if a.starting == 0 && a.views.is_empty() {
+                self.apps.remove(&app);
+            }
+        }
+    }
+
+    /// Forgets every view, of any app, for which `ended` says so; returns them (the caller
+    /// closes them). An app left holding nothing is forgotten too.
+    pub fn forget_ended(&mut self, mut ended: impl FnMut(&T) -> bool) -> Vec<T> {
+        let mut gone = Vec::new();
+        for a in self.apps.values_mut() {
+            let (out, kept): (Vec<T>, Vec<T>) = a.views.drain(..).partition(|v| ended(v));
+            a.views = kept;
+            gone.extend(out);
+        }
+        self.apps
+            .retain(|_, a| a.starting > 0 || !a.views.is_empty());
+        gone
+    }
+
+    /// Whether `app` holds as many places as it may (a request is refused before any box
+    /// then).
+    pub fn full(&self, app: u64) -> bool {
+        self.held(app) >= ROOT_PROGRAMS_PER_APP
+    }
+
+    /// The places `app` holds: starts admitted and views not known to have ended.
+    pub fn held(&self, app: u64) -> usize {
+        self.apps
+            .get(&app)
+            .map_or(0, |a| a.starting + a.views.len())
+    }
+
+    /// How many apps hold a place.
+    pub fn apps(&self) -> usize {
+        self.apps.len()
+    }
+}
+
+/// The most characters of a command line the admin box shows (pre-flight A8; final fix wave,
+/// review I-B, ruling 76-T2b-cmd): what `dispd`'s three rows of 56 hold
+/// ([`sumi_style::admin_box`], ruling 76-T2b-wrap) besides `session 4294967295 wants to run `
+/// (32, the longest program the box names) and ` as root` (8). [`box_command`] cuts shorter
+/// when the rows' breaks leave less room, so `as root` is never cut.
+pub const BOX_COMMAND_MAX: usize =
+    sumi_style::admin_box::ACTION_ROWS * sumi_style::admin_box::TEXT_MAX - 32 - 8;
+
+/// The longest `<program>` the admin box names: a session's, with the largest number
+/// ([`Privilege::decide`] names `session N` or `a system service`).
+const LONGEST_PROGRAM: &str = "session 4294967295";
+
+/// What the box shows for a character it must not draw as it is ([`box_hides`]): U+FFFD, the
+/// replacement character, which the console font always has (its fallback glyph).
+pub const BOX_MARK: char = '\u{fffd}';
+
+/// Whether the admin box shows `c` as [`BOX_MARK`] (final fix wave, review I-B and Task 1's
+/// rm1/m3, ruling 76-final-B): a control character (C0, DEL, C1; `char::is_control`) or a
+/// Unicode format character, every one of category Cf as of Unicode 16 (the soft hyphen, the
+/// Arabic number signs, the zero-width space and joiners, the directional marks, embeddings,
+/// overrides and isolates, the word joiner and the invisible operators, the byte-order mark,
+/// the interlinear annotations, the Egyptian, shorthand and musical format controls, the
+/// tags). Each draws nothing, or moves what is drawn after it, so an argument holding one
+/// could make the box show another command than the one that runs.
+pub fn box_hides(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0001}'
+                | '\u{e0020}'..='\u{e007f}'
+        )
+}
+
+/// The command line a `RUN_AS_ROOT` box shows (phase 7.6 Task 1; ruling 76-C8 I2; final fix
+/// wave, rulings 76-T2b-cmd and 76-final-B): the program as asked and its arguments, each
+/// character the box must not draw as it is shown as [`BOX_MARK`] ([`box_hides`]), every run
+/// of whitespace in or between them one space (fix round 1, review I2: padding cannot push the
+/// rest out of sight), cut to [`BOX_COMMAND_MAX`] characters with `…` last when cut, and
+/// shorter still if `"<the longest program> wants to run <it> as root"` would not fit the
+/// box's three rows whole ([`sumi_style::admin_box::fits`]): so `as root` is always shown.
+pub fn box_command(path: &str, args: &[String]) -> String {
     let words = std::iter::once(path).chain(args.iter().map(String::as_str));
     let mut line = String::new();
     for word in words {
-        if word.chars().any(char::is_control) {
-            return Err(BAD_MESSAGE);
-        }
-        for part in word.split_whitespace() {
+        let shown: String = word
+            .chars()
+            .map(|c| if box_hides(c) { BOX_MARK } else { c })
+            .collect();
+        for part in shown.split_whitespace() {
             if !line.is_empty() {
                 line.push(' ');
             }
             line.push_str(part);
         }
     }
-    if line.chars().count() > BOX_COMMAND_MAX {
-        line = line.chars().take(BOX_COMMAND_MAX - 1).collect();
-        line.push('…');
+    let fits = |command: &str| {
+        sumi_style::admin_box::fits(&box_line(
+            LONGEST_PROGRAM,
+            &format!("run {command} as root"),
+        ))
+    };
+    let total = line.chars().count();
+    if total <= BOX_COMMAND_MAX && fits(&line) {
+        return line;
     }
-    Ok(line)
+    // The longest cut that fits, `…` included (one character always does).
+    let mut keep = total.min(BOX_COMMAND_MAX).saturating_sub(1);
+    loop {
+        let mut cut: String = line.chars().take(keep).collect();
+        cut.push('…');
+        if keep == 0 || fits(&cut) {
+            return cut;
+        }
+        keep -= 1;
+    }
 }
 
 /// Root's account as `accountd` has it (`LOOKUP_UID 0`): what a root program's `HOME` and

@@ -145,8 +145,24 @@ pub fn idle_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> u64 {
 /// delay is skipped (the wait is taken as over at once), but the idle wait at the password
 /// prompt never fires, so a console whose timer fails still lets a user type a password
 /// (phase 7.6 Task 7, review m2).
+/// Told apart by the wait's [`WaitKind`], never its length (final fix wave, T7 re-review).
 pub fn ends_if_timer_fails(wait: &Action) -> bool {
-    matches!(wait, Action::Wait { ns, .. } if *ns == DELAY_NS)
+    matches!(
+        wait,
+        Action::Wait {
+            kind: WaitKind::Delay,
+            ..
+        }
+    )
+}
+
+/// What an [`Action::Wait`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitKind {
+    /// The refusal's delay ([`DELAY_NS`]).
+    Delay,
+    /// The idle wait at the password prompt (`password_idle`).
+    Idle,
 }
 
 /// A password as typed: cleared when dropped, and never shown by `Debug`.
@@ -210,8 +226,9 @@ pub enum Action {
         password: Password,
     },
     /// Comes back as [`Input::Waited`] with `id` after `ns` nanoseconds. A new wait replaces
-    /// the one before it (one timer): the dialogue ignores the old number.
-    Wait { id: u64, ns: u64 },
+    /// the one before it (one timer): the dialogue ignores the old number. `kind` says what
+    /// it is for ([`ends_if_timer_fails`]).
+    Wait { id: u64, ns: u64, kind: WaitKind },
     /// Drops what was typed and not read yet.
     Flush,
     /// Logs this line.
@@ -334,6 +351,7 @@ impl Dialogue {
                             Action::Wait {
                                 id,
                                 ns: self.idle_ns,
+                                kind: WaitKind::Idle,
                             },
                         ],
                     )
@@ -412,7 +430,11 @@ impl Dialogue {
                                 who: who(&name, known),
                                 wait: id,
                             },
-                            vec![Action::Wait { id, ns: DELAY_NS }],
+                            vec![Action::Wait {
+                                id,
+                                ns: DELAY_NS,
+                                kind: WaitKind::Delay,
+                            }],
                         )
                     }
                     Verdict::Failed { why, known } => {
@@ -423,7 +445,11 @@ impl Dialogue {
                             State::Delay { who, wait: id },
                             vec![
                                 Action::Log(Level::Warn, line),
-                                Action::Wait { id, ns: DELAY_NS },
+                                Action::Wait {
+                                    id,
+                                    ns: DELAY_NS,
+                                    kind: WaitKind::Delay,
+                                },
                             ],
                         )
                     }
@@ -621,7 +647,8 @@ mod tests {
                 Action::Write(PASSWORD_PROMPT),
                 Action::Wait {
                     id: 1,
-                    ns: PASSWORD_IDLE_NS
+                    ns: PASSWORD_IDLE_NS,
+                    kind: WaitKind::Idle
                 }
             ]
         );
@@ -650,7 +677,8 @@ mod tests {
             a,
             vec![Action::Wait {
                 id: 2,
-                ns: DELAY_NS
+                ns: DELAY_NS,
+                kind: WaitKind::Delay
             }]
         );
         // The delay is not cut short, and nothing is read meanwhile.
@@ -689,7 +717,8 @@ mod tests {
                 ),
                 Action::Wait {
                     id: 4,
-                    ns: DELAY_NS
+                    ns: DELAY_NS,
+                    kind: WaitKind::Delay
                 },
             ]
         );
@@ -789,7 +818,8 @@ mod tests {
                 Action::Write(PASSWORD_PROMPT),
                 Action::Wait {
                     id: 2,
-                    ns: PASSWORD_IDLE_NS
+                    ns: PASSWORD_IDLE_NS,
+                    kind: WaitKind::Idle
                 }
             ]
         );
@@ -922,13 +952,21 @@ mod tests {
         assert_eq!(format!("{p:?}"), "Password(..)");
     }
 
-    /// Phase 7.6 Task 7: a password prompt nobody answers goes back to the login prompt with
-    /// the screen cleared (what was typed is dropped, echo is on again).
+    /// Phase 7.6 Task 7, review m2: a wait whose timer cannot be armed ends at once if it is
+    /// the refusal's delay, and never if it is the password prompt's idle wait, so a console
+    /// whose timer fails still lets a user type a password. Told apart by the wait's kind,
+    /// never its length (final fix wave, T7 re-review): an idle wait as long as the delay is
+    /// still the idle wait.
     #[test]
     fn a_failed_timer_skips_the_delay_but_never_the_password() {
         let mut d = at_password();
         let a = d.step(Input::Interrupt);
         assert!(!a.is_empty());
+        let a = d.step(Input::Line(b"test\n"));
+        let idle = a.iter().find(|a| matches!(a, Action::Wait { .. })).unwrap();
+        assert!(!ends_if_timer_fails(idle), "{idle:?}");
+        let mut d = Dialogue::new(2).with_password_idle(DELAY_NS);
+        d.step(Input::Start);
         let a = d.step(Input::Line(b"test\n"));
         let idle = a.iter().find(|a| matches!(a, Action::Wait { .. })).unwrap();
         assert!(!ends_if_timer_fails(idle), "{idle:?}");
@@ -955,6 +993,8 @@ mod tests {
         assert_eq!(idle_from_args(["password_idle"]), PASSWORD_IDLE_NS);
     }
 
+    /// Phase 7.6 Task 7: a password prompt nobody answers goes back to the login prompt with
+    /// the screen cleared (what was typed is dropped, echo is on again).
     #[test]
     fn password_idle_returns_to_login() {
         let mut d = Dialogue::new(2).with_password_idle(5_000_000_000);
@@ -964,7 +1004,8 @@ mod tests {
             a.last(),
             Some(&Action::Wait {
                 id: 1,
-                ns: 5_000_000_000
+                ns: 5_000_000_000,
+                kind: WaitKind::Idle
             })
         );
         let a = d.step(Input::Waited(1));
@@ -993,7 +1034,8 @@ mod tests {
             a.last(),
             Some(&Action::Wait {
                 id: 2,
-                ns: PASSWORD_IDLE_NS
+                ns: PASSWORD_IDLE_NS,
+                kind: WaitKind::Idle
             })
         );
         assert_eq!(PASSWORD_IDLE_NS, 60_000_000_000);

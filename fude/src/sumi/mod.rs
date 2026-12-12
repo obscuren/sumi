@@ -368,25 +368,20 @@ pub fn read_list() -> io::Result<String> {
 /// `read -u 3`. Before, brush on Sumi held 0 to 2 alone (Task 5b's re-review, m12). A stream
 /// end is the shell's [`launcher::Given`], handed on to the programs it starts; a file
 /// connection is read at an offset of its own, as `std` reads an `fd:0:file`, and not handed
-/// on (no starter gives one but for a descriptor 0 to 2 of its own that is one).
+/// on (no starter gives one but for a descriptor 0 to 2 of its own that is one). Only
+/// canonical numbers, one name a number, at most [`launcher::FDS_PASSED_MAX`]: the others are
+/// taken and closed ([`launcher::given_fd_names`]; final fix wave, T5d re-review).
 #[must_use]
 pub fn given_fds() -> Vec<(brush_core::ShellFd, OpenFile)> {
+    let names = startup::names();
+    let (keep, unused) = launcher::given_fd_names(names.iter().map(String::as_str));
+    for name in unused {
+        // Taken and closed (dropped) at once.
+        let _ = startup::take(name);
+    }
     let mut fds = Vec::new();
-    for name in startup::names() {
-        let Some(rest) = name.strip_prefix("fd:") else {
-            continue;
-        };
-        let (number, file) = match rest.strip_suffix(":file") {
-            Some(number) => (number, true),
-            None => (rest, false),
-        };
-        let Ok(n) = number.parse::<brush_core::ShellFd>() else {
-            continue;
-        };
-        if n < 3 {
-            continue;
-        }
-        let Some(h) = startup::take(&name) else {
+    for (name, n, file) in keep {
+        let Some(h) = startup::take(name) else {
             continue;
         };
         let open = if file {

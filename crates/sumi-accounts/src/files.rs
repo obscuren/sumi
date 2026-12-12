@@ -287,11 +287,20 @@ pub fn write_group(groups: &[Group]) -> String {
     out
 }
 
-/// `(name, PHC string)` pairs as the hash file holds them.
-pub fn write_hashes(hashes: &[(String, String)]) -> String {
-    let mut out = String::new();
+/// `(name, PHC string)` pairs as the hash file holds them. The text is made in one buffer of
+/// exactly its size, with no other copy of a hash along the way (final review M1): `accountd`
+/// keeps it in a `Zeroizing` ([`crate::Record`]), so nothing it held is left in freed memory.
+pub fn write_hashes<S: AsRef<str>>(hashes: &[(String, S)]) -> String {
+    let len = hashes
+        .iter()
+        .map(|(name, phc)| name.len() + 1 + phc.as_ref().len() + 1)
+        .sum();
+    let mut out = String::with_capacity(len);
     for (name, phc) in hashes {
-        out.push_str(&alloc::format!("{name}:{phc}\n"));
+        out.push_str(name);
+        out.push(':');
+        out.push_str(phc.as_ref());
+        out.push('\n');
     }
     out
 }
