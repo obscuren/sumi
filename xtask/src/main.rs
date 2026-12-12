@@ -1354,13 +1354,8 @@ const ROOT_FRAMES_FLOOR: u64 = 92_000;
 /// prompt comes back, marked, and reads the next login's lines in canonical mode (Review
 /// Focus 2, ruling T4-I4).
 ///
-/// Then the privilege service (plan 7d Task 5): from `test`'s session on 2, `devctl restart
-/// i8042` waits 5 s while console 3 is brought in front, and the admin box goes on 2 (Review
-/// Focus 4), marked `admin`; typed into on 2, it grants one restart of i8042 (ruling K23); a
-/// second `RESTART` on a grant is refused (A6); `guest` is refused by the policy with no box;
-/// a box `fakebox` paints in a borrowed screen vanishes on Ctrl+Alt+Backspace, while
-/// `dispd`'s, asked for by `sudo` under it, stays (A7) until Esc cancels it; and `sudo`
-/// granted runs its program as root.
+/// The privilege service's cases and the password prompt's idle timeout are
+/// [`LOGIN_ADMIN_BOOT`]'s (phase 7.6 Task 8, spec §5.8: the login boot split).
 ///
 /// Each password check of a login logs `accountd  verify took N ms`: N over 2000 fails the
 /// boot, over 800 is a warning (ruling T2-I2).
@@ -1796,6 +1791,127 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "logind",
         text: "test logged in on 2 (session 4)",
     },
+];
+
+/// The `login-admin` boot (phase 7.6 Task 8, spec §5.8: the login boot split, as the follow-ups
+/// proposed): the login image, `test` (an admin) logged in on console 2 and `guest` on 3, each
+/// at its `sessiontest` prompt, and the login boot's privilege cases, moved as they were.
+///
+/// The privilege service (plan 7d Task 5): from `test`'s session on 2, `devctl restart i8042`
+/// waits 5 s while console 3 is brought in front, and the admin box goes on 2 (Review Focus 4),
+/// marked `admin`; typed into on 2, it grants one restart of i8042 (ruling K23); a second
+/// `RESTART` on a grant is refused (A6), now on `rtc` (`sessiontest grant2 rtc`: nothing waits
+/// for the keyboard's restart); `guest` is refused by the policy with no box; a box `fakebox`
+/// paints in a borrowed screen vanishes on Ctrl+Alt+Backspace, while `dispd`'s, asked for by
+/// `sudo` under it, stays (A7) until Esc cancels it; `sudo` granted runs its program as root;
+/// and a `sudo` killed while its box is up withdraws its request (ruling T5-I1).
+///
+/// Last, phase 7.6 Task 7 (i1): the password prompt on console 5 gives up after 5 s of
+/// nothing (`password_idle = 5` in `user/testconf/login.conf`).
+///
+/// Each password check of a login logs `accountd  verify took N ms`: N over 2000 fails the
+/// boot, over 800 is a warning (ruling T2-I2).
+const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
+    // Invariant A1 (ruling T4-I1): the fixture's password is in no line of the boot.
+    qemu::Step::Forbid {
+        tag: "",
+        text: "sumi-test-password",
+    },
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    qemu::Step::Seen {
+        tag: "logind",
+        text: "5 session slots reserved",
+    },
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "4 users, 5 groups",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "claimed the screen 1920x1200",
+    },
+    // Keys typed before `dispd` reads the keyboard would be lost.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open",
+    },
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "attached 2",
+    },
+    qemu::Step::Seen {
+        tag: "console3",
+        text: "attached 3",
+    },
+    qemu::Step::Seen {
+        tag: "console5",
+        text: "attached 5",
+    },
+    // Each dialogue holds its input before its console is typed on (D8, ruling K21).
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 3 mark login",
+    },
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 5 mark login",
+    },
+    // `test`, an admin, on console 2: the requester below.
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("test\n"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "test logged in on 2 (session 1)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 2 user test",
+    },
+    // `guest`, in no group the policy names, on console 3: refused below.
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Type("guest\n"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "guest logged in on 3 (session 2)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 3 user guest",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
     // Plan 7d Task 5 (Review Focus 4 `prompt_on_requesters_screen`): `test` asks to restart
     // i8042 from its session on 2 while console 3 is in front: the admin box goes on 2, marks
     // it `admin`, and waits there (ruling K24: `after`).
@@ -1840,8 +1956,9 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         text: "devctl  restarted i8042",
     },
     // Spec §21 "`privd` grant used once" (invariant A6): a second `RESTART` on the same grant
-    // is refused.
-    qemu::Step::Type("grant2 i8042\n"),
+    // is refused. On `rtc` (phase 7.6 Task 8, spec §5.8): no key waits for the keyboard to
+    // come back.
+    qemu::Step::Type("grant2 rtc\n"),
     qemu::Step::Expect {
         tag: "dispd",
         text: "prompt on 2",
@@ -1849,19 +1966,15 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Type("sumi-test-password\n"),
     qemu::Step::Expect {
         tag: "privd",
-        text: "devices.restart i8042 for test: granted (password)",
+        text: "devices.restart rtc for test: granted (password)",
     },
     qemu::Step::Expect {
         tag: "devd",
-        text: "i8042 crashed (",
+        text: "rtc crashed (",
     },
     qemu::Step::Expect {
         tag: "devd",
-        text: "i8042 → /dev/kbd0",
-    },
-    qemu::Step::Expect {
-        tag: "dispd",
-        text: "keyboard open again",
+        text: "rtc → /dev/rtc0",
     },
     qemu::Step::Await {
         tag: "checker",
@@ -2065,6 +2178,18 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     )
 }
 
+/// Boots the login image (`image`) in `place` as [`login_boot_check`] does, and checks
+/// [`LOGIN_ADMIN_BOOT`] (phase 7.6 Task 8), failing on the login boot's lines.
+fn login_admin_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    monitored_login_boot(
+        place,
+        image,
+        LOGIN_ADMIN_BOOT,
+        &fail_on(LOGIN_BOOT_FAIL_ON),
+        LOGIN_BOOT_TIMEOUT,
+    )
+}
+
 /// Boots the login image (`image`) at the consoles' size in `place`, with a QEMU monitor, and
 /// checks `script`, failing on `fail` or after `timeout` seconds.
 fn monitored_login_boot(
@@ -2130,7 +2255,14 @@ fn monitored_login_boot(
 /// `fude-tools` ([`FUDE_TOOLS`]): the time zone in `date`, `ls -l` and a C program; Task 5a
 /// adds `fude-jobs` ([`FUDE_JOBS`]): Ctrl+D ends one program's input, and type-ahead survives
 /// a command's end.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 13] = [
+///
+/// Phase 7.6 Task 8 splits the boots over 80 s (each runs beside the others, so a split costs a
+/// boot's start, about 4 s, and no wall time to speak of): `fude-keys` is `fude`'s second half
+/// ([`FUDE_KEYS`]), `fude-views` `fude-pipes`'s ([`FUDE_VIEWS`]), `fude-stacks` `fude-start`'s
+/// first steps ([`FUDE_STACKS`]), `fude-nested` `fude-editor`'s second half ([`FUDE_NESTED`]),
+/// `fude-sudo` `fude-libs`'s ([`FUDE_SUDO`]), `fude-ps` `fude-tools`'s ([`FUDE_PS`]) and
+/// `fude-wait` `fude-jobs`'s ([`FUDE_WAIT`]), appended so that the others keep their places.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 20] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2144,6 +2276,21 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 13] = [
     ("fude-kibi", FUDE_KIBI),
     ("fude-tools", FUDE_TOOLS),
     ("fude-jobs", FUDE_JOBS),
+    ("fude-keys", FUDE_KEYS),
+    ("fude-views", FUDE_VIEWS),
+    ("fude-stacks", FUDE_STACKS),
+    ("fude-nested", FUDE_NESTED),
+    ("fude-sudo", FUDE_SUDO),
+    ("fude-ps", FUDE_PS),
+    ("fude-wait", FUDE_WAIT),
+];
+
+/// The boots of the login image whose shell is Fude but which are not [`FUDE_BOOTS`] (phase
+/// 7.6 Task 2c, pre-flight A2: the account tools, first as `login-admin`; Task 8 split them in
+/// two, each under 80 s).
+const LOGIN_FUDE_BOOTS: [(&str, &[qemu::Step]); 2] = [
+    ("login-accounts", LOGIN_ACCOUNTS),
+    ("login-sudo", LOGIN_SUDO),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -2218,8 +2365,9 @@ const FUDE_LOGIN: &[qemu::Step] = &[
 ];
 
 /// The `fude` boot's command lines: the interpreter (builtins, redirections, recursion and
-/// nested substitutions at the session's memory edge, background tasks) and the terminal's
-/// keys (Ctrl+D, Ctrl+C, Ctrl+Z, `jobs`, `fg`).
+/// nested substitutions at the session's memory edge, background tasks), Ctrl+D ending a
+/// program's input, and `read -s`. The terminal's other keys and the programs after them are
+/// [`FUDE_KEYS`]'s (phase 7.6 Task 8: a boot of their own, so that each runs under 80 s).
 const FUDE_SHELL: &[qemu::Step] = &[
     // Plan 7e Task 2: a builtin's redirect, typed before the editor may be reading (ruling L13:
     // `consoled` hands a typed line on when the editor turns raw).
@@ -2337,6 +2485,15 @@ const FUDE_SHELL: &[qemu::Step] = &[
         tag: "checker",
         text: "rs.out: 16",
     },
+];
+
+/// The `fude-keys` boot's command lines (phase 7.6 Task 8: the second half of the `fude` boot,
+/// moved as they were, so that each runs under 80 s): the terminal's keys (Ctrl+C to a program
+/// that handles it and to one that does not, Ctrl+Z, `jobs`, `fg`), then programs Fude starts:
+/// `id`, `whoami`, `ls -ld`, `uptime` in a view without the clock, `env`, `sleep`, the C
+/// program `chello` (its file, its arguments, its calls traced) and `devctl restart` through
+/// the admin box. Every file is named by its whole path, so the boot needs no `cd`.
+const FUDE_KEYS: &[qemu::Step] = &[
     // Plan 7e Task 3 (ruling L24(d)). Ctrl+C reaches the program that handles it, which ends
     // as it likes (0), and is not killed.
     qemu::Step::Type("sessiontest interruptible; echo $? > /tmp/intst.out\n"),
@@ -2502,7 +2659,8 @@ const FUDE_SHELL: &[qemu::Step] = &[
 
 /// The `fude-pipes` boot's command lines: pipelines, redirections through pumps, Fude started
 /// from the session, `&` jobs, a builtin `read` and the tools in pipelines. The steps that read
-/// `/tmp/in` follow the one that writes it.
+/// `/tmp/in` follow the one that writes it. The `only` and `bootlog` steps are [`FUDE_VIEWS`]'s
+/// (phase 7.6 Task 8: a boot of their own, so that each runs under 80 s).
 const FUDE_PIPES: &[qemu::Step] = &[
     // Ruling L14: a pipeline's reader that ends early ends its writer (its writes fail: it
     // ends with 141, Task 3 M5), and the pipeline's status is the reader's.
@@ -2603,6 +2761,15 @@ const FUDE_PIPES: &[qemu::Step] = &[
         tag: "checker",
         text: PIPELINE_COUNT,
     },
+];
+
+/// The `fude-views` boot's command lines (phase 7.6 Task 8: the second half of `fude-pipes`,
+/// moved as they were, so that each runs under 80 s): `only` gives a program a view of its
+/// own (plan 7e Task 4), a view inside a view, a builtin refused, a file as a view, and
+/// `mkdir -p` of a folder that is there; then a wrong login on console 3 and `bootlog`, whose
+/// warnings hold that one `login incorrect` and no `ok` line. Every file is named by its whole
+/// path, so the boot needs no `cd`.
+const FUDE_VIEWS: &[qemu::Step] = &[
     // Plan 7e Task 4: `only` gives the program a view of its own from `nsd`, keeping the
     // folders named (paths inside `ramfsd`'s `/tmp`: sub-mounts) and what a program always
     // gets: `/tmp/b` is not in `/tmp/a`'s view, and is in its own. The redirects are Fude's.
@@ -2744,6 +2911,10 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// constant table of function pointers after start (`stacktest relro`) is killed by the page
 /// fault, with the kernel's line, and Fude reports 137: `std`'s start made the program's
 /// RELRO run read-only before `main`.
+///
+/// Phase 7.6 Task 8: the programs' own stacks (the steps from `stacktest deep 6` to `stacktest
+/// giveback 4`) are [`FUDE_STACKS`]'s, a boot of their own, so that each runs under 80 s; the
+/// shell's steps stay here as they were.
 const FUDE_START: &[qemu::Step] = &[
     // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the kill. These first `Forbid` steps stand before the login
@@ -2755,54 +2926,6 @@ const FUDE_START: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "user",
         text: KILLED_AT_TOUCH,
-    },
-    qemu::Step::Type("stacktest deep 6 > /tmp/deep.out\n"),
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "deep.out: deep 6 ok",
-    },
-    qemu::Step::Type("stacktest thread 6 deep > /tmp/thr.out\n"),
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "thr.out: thread 6 ok",
-    },
-    qemu::Step::Type("stacktest usage > /tmp/use.out\n"),
-    qemu::Step::ExpectAtMost {
-        tag: "checker",
-        text: "use.out: usage",
-        max: 1024,
-        warn: None,
-    },
-    // Phase 7.5b Task 4: a C program (musl over `sumi-posix`, static-pie) recurses through
-    // 6 MiB of its main stack, the kernel's, in 64 KiB frames whose stack-clash probes touch
-    // every page in order.
-    qemu::Step::Type("cstack 6 > /tmp/cstack.out\n"),
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "cstack.out: cstack 6 ok",
-    },
-    qemu::Step::Type("bigstack 2> /tmp/big.out\n"),
-    qemu::Step::Seen {
-        tag: "user",
-        text: "bigstack: asks for a 300 MiB stack; the most is 256 MiB",
-    },
-    // The only `checker` line that can hold it: `big.out: ` and Fude's words for a command
-    // that cannot start, with `Command`'s error.
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "bigstack: asks for a 300 MiB stack; the most is 256 MiB",
-    },
-    qemu::Step::Type("stacktest thread 512 2> /tmp/t512.out\n"),
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "t512.out: stacktest: a thread's stack may be at most 256 MiB",
-    },
-    // Phase 7.5b Task 9: a program hands the stack it touched back (`vm_give_back`), on its
-    // main thread and on one of `std`'s, and its job is charged that much less.
-    qemu::Step::Type("stacktest giveback 4 > /tmp/give.out\n"),
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "give.out: giveback 4 ok",
     },
     // Phase 7.5b Task 9: the shell's two long-lived threads hand a deep run's stack back.
     // First a deep run on a thread that ends (a pipeline stage's, joined at the next prompt,
@@ -2976,6 +3099,62 @@ const FUDE_START: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "user",
         text: KILLED_AT_TOUCH,
+    },
+];
+
+/// The `fude-stacks` boot's command lines (phase 7.6 Task 8: the first steps of `fude-start`,
+/// moved as they were, so that each runs under 80 s; [`FUDE_START`]'s comment tells what each
+/// shows): a program's main stack and a thread's, 6 MiB down each; a C program's; what a
+/// program is charged for the stack it touched; a stack too large to start; a thread's refused;
+/// and a stack handed back. No kill is allowed here: the kill lines stay in the fail-on list.
+const FUDE_STACKS: &[qemu::Step] = &[
+    qemu::Step::Type("stacktest deep 6 > /tmp/deep.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "deep.out: deep 6 ok",
+    },
+    qemu::Step::Type("stacktest thread 6 deep > /tmp/thr.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "thr.out: thread 6 ok",
+    },
+    qemu::Step::Type("stacktest usage > /tmp/use.out\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "use.out: usage",
+        max: 1024,
+        warn: None,
+    },
+    // Phase 7.5b Task 4: a C program (musl over `sumi-posix`, static-pie) recurses through
+    // 6 MiB of its main stack, the kernel's, in 64 KiB frames whose stack-clash probes touch
+    // every page in order.
+    qemu::Step::Type("cstack 6 > /tmp/cstack.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "cstack.out: cstack 6 ok",
+    },
+    qemu::Step::Type("bigstack 2> /tmp/big.out\n"),
+    qemu::Step::Seen {
+        tag: "user",
+        text: "bigstack: asks for a 300 MiB stack; the most is 256 MiB",
+    },
+    // The only `checker` line that can hold it: `big.out: ` and Fude's words for a command
+    // that cannot start, with `Command`'s error.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bigstack: asks for a 300 MiB stack; the most is 256 MiB",
+    },
+    qemu::Step::Type("stacktest thread 512 2> /tmp/t512.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t512.out: stacktest: a thread's stack may be at most 256 MiB",
+    },
+    // Phase 7.5b Task 9: a program hands the stack it touched back (`vm_give_back`), on its
+    // main thread and on one of `std`'s, and its job is charged that much less.
+    qemu::Step::Type("stacktest giveback 4 > /tmp/give.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "give.out: giveback 4 ok",
     },
 ];
 
@@ -3224,21 +3403,9 @@ const FUDE_TERM: &[qemu::Step] = &[
 ///   background one none; Ctrl+C kills its pipeline (130) and not the shell, at its prompt
 ///   only clears the line; Ctrl+Z, `jobs`, `bg`, `fg` are its own; `exit` gives the keys back
 ///   and the outer line goes on.
-/// - **A shell killed with a shell inside it** (behaviours 9 and 12): the console ends its
-///   sub-session and the one below it, the innermost shell hears that and kills its program
-///   (`ttytest kill-fude` sees the counter stand still before its own line ends), and the
-///   outer line goes on.
-/// - **`sudo fude`**: the same as root.
-/// - **Its editor**: the inner shell and the root one edit with Fude's own editor, each shown
-///   by a trace file of its own (`ie.out`, `re.out`).
-/// - **The key input's end** (`sessiontest eof-fude`): a shell started on a job whose key
-///   input has ended exits with 0, as on Ctrl+D; it does not ask for the cursor for ever.
-/// - **Refused** (behaviour 13): a shell refused a sub-session (its job has one), and one
-///   refused a job in its sub-session (the console's jobs are taken), each says so and reads
-///   its lines without job control.
-/// - **brush's editor** (`FUDE_EDITOR=brush fude`), in a shell inside the shell, and Fude's own
-///   reads on after it (behaviour 5b).
-/// - **brush's own history** is a file of its own beside Fude's, which Fude's editor keeps.
+///
+/// The rest (a shell killed with a shell inside it, `sudo fude`, the refused sub-sessions, the
+/// key input's end, brush's editor and history) is [`FUDE_NESTED`]'s (phase 7.6 Task 8).
 const FUDE_EDITOR: &[qemu::Step] = &[
     // The trace is on from the next line read.
     qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/editor.out; echo traced > /tmp/t.out\n"),
@@ -3401,6 +3568,35 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "outer.out: outer unset",
+    },
+];
+
+/// The `fude-nested` boot's command lines (phase 7.6 Task 8: the second half of `fude-editor`,
+/// moved as they were, so that each runs under 80 s). Its first line sets the outer shell's
+/// trace as `fude-editor`'s first line does (`editor.out`: the last step reads a suggestion
+/// from it).
+///
+/// - **A shell killed with a shell inside it** (behaviours 9 and 12): the console ends its
+///   sub-session and the one below it, the innermost shell hears that and kills its program
+///   (`ttytest kill-fude` sees the counter stand still before its own line ends), and the
+///   outer line goes on.
+/// - **`sudo fude`**: the same as root.
+/// - **Its editor**: the inner shell and the root one edit with Fude's own editor, each shown
+///   by a trace file of its own (`ie.out`, `re.out`).
+/// - **The key input's end** (`sessiontest eof-fude`): a shell started on a job whose key
+///   input has ended exits with 0, as on Ctrl+D; it does not ask for the cursor for ever.
+/// - **Refused** (behaviour 13): a shell refused a sub-session (its job has one), and one
+///   refused a job in its sub-session (the console's jobs are taken), each says so and reads
+///   its lines without job control.
+/// - **brush's editor** (`FUDE_EDITOR=brush fude`), in a shell inside the shell, and Fude's own
+///   reads on after it (behaviour 5b).
+/// - **brush's own history** is a file of its own beside Fude's, which Fude's editor keeps.
+const FUDE_NESTED: &[qemu::Step] = &[
+    // The outer shell's trace, as `fude-editor` sets it: the last step reads it.
+    qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/editor.out; echo traced > /tmp/t.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t.out: traced",
     },
     // Behaviours 9 and 12: a shell (started by `ttytest kill-fude`) with a shell inside it, which
     // runs a counter; the first is killed once the counter runs (that process alone). The console
@@ -3583,10 +3779,12 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
     },
 ];
 
-/// The `login-admin` boot's command lines (phase 7.6 Task 2c; spec §5.2, pre-flight A2, A3, A4,
-/// A5, A6, A19; ruling 76-A1): the account tools on Sumi, through `privd`'s grants and the admin
-/// box. A boot of its own beside the fude boots (a new entry in the table of boots, not in
-/// [`FUDE_BOOTS`]): `shelltest`, an admin, in Fude on console 2 ([`FUDE_LOGIN`]), then
+/// The `login-accounts` boot's command lines (phase 7.6 Task 2c, as `login-admin`; named so in
+/// Task 8, which gave that name to the privilege cases, [`LOGIN_ADMIN_BOOT`]; spec §5.2,
+/// pre-flight A2, A3, A4, A5, A6, A19; ruling 76-A1): the account tools on Sumi, through
+/// `privd`'s grants and the admin box. A boot of its own beside the fude boots (a new entry in
+/// the table of boots, not in [`FUDE_BOOTS`]): `shelltest`, an admin, in Fude on console 2
+/// ([`FUDE_LOGIN`]), then
 /// `cd /tmp`, so that every `.out` is where `checker` reads. Each box is `prompt on 2`, then
 /// `shelltest`'s password typed, and is checked by `privd`'s outcome line (the box's words are
 /// host-tested, `Wanted::words`: nothing logs them). The steps:
@@ -3606,17 +3804,12 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 /// - **`u10`** (Review Focus 4): `useradd admin` is refused by the tool (a group has the
 ///   name), status 1, with no box and no `privd` line. **`u11`**: `userdel root` likewise (a
 ///   system account, pre-flight A6).
-/// - **`n9`** (Task 1, ruling 76-T1-cv): nine `sudo id` in one session, one after the other,
-///   are all granted: the eight a requester may have at a time are released as each ends.
-/// - **`p5`** (Task 4c, spec §5.4): `ps -a`, after the box, lists `[init]`, `[dispd]` and
-///   `shelltest`'s `/bin/fude` (one `grep -c` of the three rows). **`p6`**: `guest` logs in on
-///   console 3 and types `ps -a` at its `sessiontest` prompt: `privd` refuses it by the policy,
-///   with no box (`prompt on 3` forbidden).
 ///
 /// A `userdel` that ends the removed user's open session is not a step: `privd` refuses the
 /// removal while a session is open (`u5`), so only a login racing the removal is ended
-/// (`END_SESSIONS_OF_UID`), which no script can time.
-const LOGIN_ADMIN: &[qemu::Step] = &[
+/// (`END_SESSIONS_OF_UID`), which no script can time. The steps after `u11` (`n9`, `p5`, `p6`)
+/// are [`LOGIN_SUDO`]'s (phase 7.6 Task 8).
+const LOGIN_ACCOUNTS: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "",
         text: "bob-secret",
@@ -3899,21 +4092,25 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
         text: "accounts.add admin",
     },
     qemu::Step::Type("useradd admin 2> /tmp/u10e.out; echo $? > /tmp/u10.out\n"),
-    qemu::Step::Expect {
+    // `u10e.out` is written before `u10.out`, which `checker` lists first when it finds both
+    // in one look: either order (phase 7.6 Task 8).
+    qemu::Step::Await {
         tag: "checker",
         text: "u10.out: 1",
     },
-    qemu::Step::Expect {
+    qemu::Step::Await {
         tag: "checker",
         text: "u10e.out: useradd: a group named admin exists",
     },
     // u11: a system account is refused by the tool before `privd` is asked, status 1.
     qemu::Step::Type("userdel root 2> /tmp/u11e.out; echo $? > /tmp/u11.out\n"),
-    qemu::Step::Expect {
+    // `u11e.out` is written before `u11.out`, which `checker` lists first when it finds both
+    // in one look: either order (phase 7.6 Task 8).
+    qemu::Step::Await {
         tag: "checker",
         text: "u11.out: 1",
     },
-    qemu::Step::Expect {
+    qemu::Step::Await {
         tag: "checker",
         text: "u11e.out: userdel: root is a system account",
     },
@@ -3924,6 +4121,30 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
     qemu::Step::Allow {
         tag: "dispd",
         text: "prompt on 2",
+    },
+];
+
+/// The `login-sudo` boot's command lines (phase 7.6 Task 8: the second half of the account
+/// tools' boot, moved as they were, so that each runs under 80 s): `shelltest`, an admin, in
+/// Fude on console 2 ([`FUDE_LOGIN`]), then `cd /tmp` (pre-flight A19).
+///
+/// - **`n9`** (Task 1, ruling 76-T1-cv): nine `sudo id` in one session, one after the other,
+///   are all granted: the eight a requester may have at a time are released as each ends.
+/// - **`l3`** (Task 8, ruling 76-T4c-snap): `sessiontest lists 3` asks for three process lists
+///   and reads none: two boxes, two grants, and the third is refused `BUSY` before any box
+///   (`privd`: `2 unread process lists of this session`; `prompt on 2` forbidden meanwhile).
+///   The program then ends, and its lists with it.
+/// - **`p5`** (Task 4c, spec §5.4): `ps -a`, after the box, lists `[init]`, `[dispd]` and
+///   `shelltest`'s `/bin/fude` (one `grep -c` of the three rows). Its grant also shows that
+///   `l3`'s two lists were given back when their reader ended (`PEER_CLOSED`), or it would be
+///   `BUSY`. **`p6`**: `guest` logs in on console 3 and types `ps -a` at its `sessiontest`
+///   prompt: `privd` refuses it by the policy, with no box (`prompt on 3` forbidden).
+const LOGIN_SUDO: &[qemu::Step] = &[
+    // Pre-flight A19: `checker` reads `/tmp`, not `shelltest`'s home.
+    qemu::Step::Type("cd /tmp; pwd > n0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "n0.out: /tmp",
     },
     // n9 (Task 1, ruling 76-T1-cv): a ninth `sudo` in one session, the earlier ones ended, is granted:
     // the count of root programs is released as each ends.
@@ -4014,6 +4235,45 @@ const LOGIN_ADMIN: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "n9d.out: 9",
+    },
+    // l3 (Task 8, ruling 76-T4c-snap): three process lists asked for and none read. The first
+    // two are granted through the box; the third is refused `BUSY` before any box (two
+    // unread lists are an app's most); `sessiontest` says how each went, then ends, which
+    // closes its two lists.
+    qemu::Step::Type("sessiontest lists 3\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "processes.list  for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "processes.list  for shelltest: granted (password)",
+    },
+    qemu::Step::Forbid {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "processes.list  for shelltest: refused (2 unread process lists of this session)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "lists: granted granted BUSY",
+    },
+    qemu::Step::Allow {
+        tag: "dispd",
+        text: "prompt on 2",
     },
     // p5 (Task 4c, spec §5.4): `ps -a`, after the box ("list every process", host-tested:
     // `processes_list_is_an_action`), lists every process with its user: the services by name
@@ -4218,28 +4478,7 @@ const FUDE_KIBI: &[qemu::Step] = &[
 /// `date` always UTC (z1), `date -u` local (z2), the tools ignoring `TZ` (z3), `ls -l` in UTC
 /// (z4), and a `TZ` that is no rule read as the system's zone instead of UTC (z5).
 ///
-/// Then `ps` (phase 7.6 Task 4c, spec §5.4):
-///
-/// - **p1**: `ps` lists the session: the shell (`/bin/fude`) and itself (`/bin/ps`).
-/// - **p2**: `sleep 5 &`, then `ps`: the background pipeline is listed too.
-/// - **p3** (ruling 76-C8 m3): `only /tmp -- ps`: narrowed, it gets no `session` and lists
-///   only its own pipeline (no `/bin/fude` line while it runs).
-/// - **p4** (Review Focus 5): `env A=<150 é> ps`: the start is not refused, and `env`'s line,
-///   past 256 bytes, ends in `…` (a `grep -c` of the line's end).
-///
-/// Then the four tool fixes (phase 7.6 Task 6, spec §5.9):
-///
-/// - **t1**: `head -2` of three lines, `tail -1` of those: `2` (`-NUM` is `-n NUM`).
-/// - **t2**: `rm -r` of a folder with an unremovable file goes on, reports it, removes the
-///   rest and exits 1.
-/// - **t3** (pre-flight A25 (b)): `touch -d @1000000000 o` gives a file of 2001, `touch o` makes
-///   it today's (`ls -l` shows minutes, so a given old time is what shows the change; `2001-09-`
-///   holds in every zone).
-/// - **t4**: `grep 'caf.$'` matches `café`: `.` is a character.
-///
-/// Each was seen failing with its fix taken out: `-NUM` unknown (t1), `rm -r` stopping at its
-/// first failure (t2), `ramfsd` refusing `SET_TIMES` (t3), `grep` built for bytes (t4). The
-/// commands are typed short: this boot's time is the typing (about 55 ms a key).
+/// `ps` (p1 to p4) and the tool fixes (t1 to t4) are [`FUDE_PS`]'s (phase 7.6 Task 8).
 const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; date > z1.out; grep -c -E ' (CET|CEST)$' z1.out > z1c.out\n"),
     qemu::Step::Expect {
@@ -4314,6 +4553,41 @@ const FUDE_TOOLS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "z7d.out: 14 CEST",
+    },
+];
+
+/// The `fude-ps` boot's command lines (phase 7.6 Task 8: the second half of `fude-tools`,
+/// moved as they were, so that each runs under 80 s). Its first line is `cd /tmp` (pre-flight
+/// A19).
+///
+/// Then `ps` (phase 7.6 Task 4c, spec §5.4):
+///
+/// - **p1**: `ps` lists the session: the shell (`/bin/fude`) and itself (`/bin/ps`).
+/// - **p2**: `sleep 5 &`, then `ps`: the background pipeline is listed too.
+/// - **p3** (ruling 76-C8 m3): `only /tmp -- ps`: narrowed, it gets no `session` and lists
+///   only its own pipeline (no `/bin/fude` line while it runs).
+/// - **p4** (Review Focus 5): `env A=<150 é> ps`: the start is not refused, and `env`'s line,
+///   past 256 bytes, ends in `…` (a `grep -c` of the line's end).
+///
+/// Then the four tool fixes (phase 7.6 Task 6, spec §5.9):
+///
+/// - **t1**: `head -2` of three lines, `tail -1` of those: `2` (`-NUM` is `-n NUM`).
+/// - **t2**: `rm -r` of a folder with an unremovable file goes on, reports it, removes the
+///   rest and exits 1.
+/// - **t3** (pre-flight A25 (b)): `touch -d @1000000000 o` gives a file of 2001, `touch o` makes
+///   it today's (`ls -l` shows minutes, so a given old time is what shows the change; `2001-09-`
+///   holds in every zone).
+/// - **t4**: `grep 'caf.$'` matches `café`: `.` is a character.
+///
+/// Each was seen failing with its fix taken out: `-NUM` unknown (t1), `rm -r` stopping at its
+/// first failure (t2), `ramfsd` refusing `SET_TIMES` (t3), `grep` built for bytes (t4). The
+/// commands are typed short: this boot's time is the typing (about 55 ms a key).
+const FUDE_PS: &[qemu::Step] = &[
+    // Pre-flight A19: `checker` reads `/tmp`, not `shelltest`'s home.
+    qemu::Step::Type("cd /tmp; pwd > p0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p0.out: /tmp",
     },
     // p1 (Task 4c): the session's processes: the shell, `/bin/fude` (`logind` starts it with
     // its path as its command line; pre-flight A17 expected `[fude]`, a shell started with
@@ -4459,54 +4733,8 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   shell variables, not exported; that half is a regression check (with the old
 ///   `set_var` put back it still printed 0: brush's `wellknownvars` replaced the imported
 ///   `UID` with a variable that is not exported).
-/// - **j8** (fix round 1, review I1, ruling 76-T5b-rfd): `exec 3<j8.in; while read -u 3 x; do
-///   echo $x; done | sort`: the loop reads fd 3 while `sort`, a stage beside it, runs; `sort`
-///   is not given the file, so the loop reads every line (`j8.out: a`, `b`, `c`). Before,
-///   `sort`'s pump on fd 3 read the file ahead and the loop read nothing.
 ///
-/// Task 5c (brush patch 17; its brief's `j7`, numbered `j9` here, as 5a and 5b took j1 to j8):
-///
-/// - **j9**: `fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last;
-///   echo $? > j9b.out; wait; wait $first; echo $? > j9.out`: `wait` for the last stage of an `&`
-///   pipeline gives its own status (`j9b.out: 0`), then `wait` for the first its own (`j9.out:
-///   3`; `checker` lists `j9.out` before `j9b.out`, so the steps expect them so). `jobs -p` gives the job's first process; read through a file, since `$(jobs -p)`
-///   runs in a subshell that has no jobs, and `jobs -p %1` is not implemented. The brief's
-///   form (`wait $first` alone, `j9.out: 3`) passed with the old code too: brush's
-///   `Job::wait` returned the status of the job's first stage (it overwrote the result as it
-///   popped the stages from the back), so only waiting for the last stage fails there
-///   (`j9b.out: 3`, then `wait $first` is 127).
-///
-/// Task 5d (spec §5.5.3, invariant P3; its brief's j8 to j10, numbered j10 to j12 here): an
-/// `&` list that is not a pipeline of plain commands runs in a Fude of its own (`fude
-/// --list`), with a pid from its start. Before, it ran as a task of the shell's, with none.
-///
-/// - **j10**: `{ sleep 1; echo a>j10a.out; }& p=$!; wait $p; echo $? ${p:+p}>j10b.out`: `$!`
-///   is set at once and `wait` for it gives the list's status (`j10b.out: 0 p`; before,
-///   `$!` was empty: `j10b.out: 0 `), and the list ran (`j10a.out: a`). The list writes
-///   `j10a.out` before the shell writes `j10b.out`, which `checker` lists after it.
-/// - **j11**: `f() { sleep 30; }; f& sleep 1; kill %1; wait %1`: a function run with `&` is a
-///   process that `kill %1` ends: `wait %1` gives 128 + `TERM`'s number (`j11.out: 143`;
-///   before, the task could not be killed and `wait` gave 0 after 30 s), and its `sleep`,
-///   in a job below the list's, ended with it (`j11s.out: 0`: `ps` lists no `sleep 30`).
-/// - **j12** (pre-flight A16: no `;` after `&`): `x=1; { echo $x $$ $BASHPID>j12.out; }&
-///   wait`: the list's Fude has the shell's variables (`x` is 1), its `$$` is the shell's (it
-///   is told it: `FUDE_SHELL_PID`) and its `$BASHPID` its own; the shell compares them
-///   itself (`j12s.out: 0 1`; as a task, `$BASHPID` was the shell's: `1 1`).
-/// - **j13** (fix round 1, review I1, ruling 76-T5d-fds): `exec 3>j13.out; { { echo
-///   three>&3; }& wait; } 2>j13e.out`: the list's Fude takes the `fd:3` it is given into its
-///   open files at its start, so `>&3` writes the shell's file (`j13.out: three`; before, brush
-///   on Sumi held fds 0 to 2 alone and the list said `error: bad file descriptor: 3`). The
-///   list's stderr, where its prelude's errors would go too (they reach no log), is
-///   `j13e.out`: no `checker` line of it may say `error` or `fude`, and it holds no line but
-///   the interactive shell's own job line (`[1]+`, a tab and the pid, which goes to the
-///   group's stderr too): `j13s.out: 0`. Seen failing with `given_fds` taken out of
-///   `run_sumi` (`j13e.out: error: bad file descriptor: 3`).
-/// - **j14** (phase 7.6 Task 7, spec §5.7): `{ for i in {1..140}; do sleep 40 & done; } 2>j14.out`:
-///   a start refused for memory prints `not enough memory` (`j14.out: error: failed to execute
-///   command 'sleep': not enough memory`; before Task 4b the kernel's `NoMemory` read
-///   `NoMemory (os error -3)`). The session's frames run out at about 65 sleeps, before its 128
-///   processes; the kernel's refusal is the same `NoMemory` for both. Last: the sleeps outlive
-///   the script.
+/// From j8 on the steps are [`FUDE_WAIT`]'s (phase 7.6 Task 8).
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4601,6 +4829,69 @@ const FUDE_JOBS: &[qemu::Step] = &[
         tag: "checker",
         text: "j7e.out: 0",
     },
+];
+
+/// The `fude-wait` boot's command lines (phase 7.6 Task 8: the second half of `fude-jobs`,
+/// moved as they were, so that each runs under 80 s; j9's two files are waited for in either
+/// order). Its first line is `cd /tmp` (pre-flight A19).
+///
+/// - **j8** (fix round 1, review I1, ruling 76-T5b-rfd): `exec 3<j8.in; while read -u 3 x; do
+///   echo $x; done | sort`: the loop reads fd 3 while `sort`, a stage beside it, runs; `sort`
+///   is not given the file, so the loop reads every line (`j8.out: a`, `b`, `c`). Before,
+///   `sort`'s pump on fd 3 read the file ahead and the loop read nothing.
+///
+/// Task 5c (brush patch 17; its brief's `j7`, numbered `j9` here, as 5a and 5b took j1 to j8):
+///
+/// - **j9**: `fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last;
+///   echo $? > j9b.out; wait; wait $first; echo $? > j9.out`: `wait` for the last stage of an `&`
+///   pipeline gives its own status (`j9b.out: 0`), then `wait` for the first its own (`j9.out:
+///   3`; `j9b.out` is written first, but `checker` lists `j9.out` first when it finds both in
+///   one look, so the steps wait for the two in either order). `jobs -p` gives the job's first
+///   process; read through a file, since `$(jobs -p)`
+///   runs in a subshell that has no jobs, and `jobs -p %1` is not implemented. The brief's
+///   form (`wait $first` alone, `j9.out: 3`) passed with the old code too: brush's
+///   `Job::wait` returned the status of the job's first stage (it overwrote the result as it
+///   popped the stages from the back), so only waiting for the last stage fails there
+///   (`j9b.out: 3`, then `wait $first` is 127).
+///
+/// Task 5d (spec §5.5.3, invariant P3; its brief's j8 to j10, numbered j10 to j12 here): an
+/// `&` list that is not a pipeline of plain commands runs in a Fude of its own (`fude
+/// --list`), with a pid from its start. Before, it ran as a task of the shell's, with none.
+///
+/// - **j10**: `{ sleep 1; echo a>j10a.out; }& p=$!; wait $p; echo $? ${p:+p}>j10b.out`: `$!`
+///   is set at once and `wait` for it gives the list's status (`j10b.out: 0 p`; before,
+///   `$!` was empty: `j10b.out: 0 `), and the list ran (`j10a.out: a`). The list writes
+///   `j10a.out` before the shell writes `j10b.out`, which `checker` lists after it.
+/// - **j11**: `f() { sleep 30; }; f& sleep 1; kill %1; wait %1`: a function run with `&` is a
+///   process that `kill %1` ends: `wait %1` gives 128 + `TERM`'s number (`j11.out: 143`;
+///   before, the task could not be killed and `wait` gave 0 after 30 s), and its `sleep`,
+///   in a job below the list's, ended with it (`j11s.out: 0`: `ps` lists no `sleep 30`).
+/// - **j12** (pre-flight A16: no `;` after `&`): `x=1; { echo $x $$ $BASHPID>j12.out; }&
+///   wait`: the list's Fude has the shell's variables (`x` is 1), its `$$` is the shell's (it
+///   is told it: `FUDE_SHELL_PID`) and its `$BASHPID` its own; the shell compares them
+///   itself (`j12s.out: 0 1`; as a task, `$BASHPID` was the shell's: `1 1`).
+/// - **j13** (fix round 1, review I1, ruling 76-T5d-fds): `exec 3>j13.out; { { echo
+///   three>&3; }& wait; } 2>j13e.out`: the list's Fude takes the `fd:3` it is given into its
+///   open files at its start, so `>&3` writes the shell's file (`j13.out: three`; before, brush
+///   on Sumi held fds 0 to 2 alone and the list said `error: bad file descriptor: 3`). The
+///   list's stderr, where its prelude's errors would go too (they reach no log), is
+///   `j13e.out`: no `checker` line of it may say `error` or `fude`, and it holds no line but
+///   the interactive shell's own job line (`[1]+`, a tab and the pid, which goes to the
+///   group's stderr too): `j13s.out: 0`. Seen failing with `given_fds` taken out of
+///   `run_sumi` (`j13e.out: error: bad file descriptor: 3`).
+/// - **j14** (phase 7.6 Task 7, spec §5.7): `{ for i in {1..140}; do sleep 40 & done; } 2>j14.out`:
+///   a start refused for memory prints `not enough memory` (`j14.out: error: failed to execute
+///   command 'sleep': not enough memory`; before Task 4b the kernel's `NoMemory` read
+///   `NoMemory (os error -3)`). The session's frames run out at about 65 sleeps, before its 128
+///   processes; the kernel's refusal is the same `NoMemory` for both. Last: the sleeps outlive
+///   the script.
+const FUDE_WAIT: &[qemu::Step] = &[
+    // Pre-flight A19: `checker` reads `/tmp`, not `shelltest`'s home.
+    qemu::Step::Type("cd /tmp; pwd > w0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "w0.out: /tmp",
+    },
     qemu::Step::Type(
         "echo b > j8.in; echo c >> j8.in; echo a >> j8.in; exec 3<j8.in; while read -u 3 x; do echo $x; done | sort > j8.out; exec 3<&-\n",
     ),
@@ -4619,11 +4910,13 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type(
         "fude -c 'exit 3' | cat & last=$!; jobs -p > j9.p; read first < j9.p; wait $last; echo $? > j9b.out; wait; wait $first; echo $? > j9.out\n",
     ),
-    qemu::Step::Expect {
+    // `j9b.out` is written first and `j9.out` after the two `wait`s, but `checker` lists
+    // `j9.out` first when it finds both in one look: either order (phase 7.6 Task 8).
+    qemu::Step::Await {
         tag: "checker",
         text: "j9.out: 3",
     },
-    qemu::Step::Expect {
+    qemu::Step::Await {
         tag: "checker",
         text: "j9b.out: 0",
     },
@@ -5291,54 +5584,8 @@ const DYNAMIC_CHELLO_MAX: u64 = 16 << 10;
 ///   around the four. The `cgreet` after them (`g10.out`) runs the library as before: its
 ///   pages in the image are what they were.
 ///
-/// Phase 7.7 Task 8 (invariant A8): the broker's three locks. A program `privd` starts as
-/// root for `sudo` gets no `LD_*` variable, a marked start, and `privd`'s own `/sys` as the
-/// handle `sys`, through which a marked C program takes the image. Each `sudo` shows the
-/// admin box, and the password is typed there.
-///
-/// - **`LD_PRELOAD=… sudo cgreet`**, **`LD_LIBRARY_PATH=… sudo cgreet`** (`s1.out`,
-///   `s2.out`): the root program greets as `first`. These show the result, not which lock
-///   gave it: the strip and the mark each give it alone.
-/// - **`stacktest secure`** starts `cgreet` itself, as the session's user, so that one lock
-///   shows at a time. With both variables set and its own `/sys` as `sys`: marked, `first`
-///   (`s3.out`: the mark alone, nothing was stripped); unmarked, `preloaded` (`s4.out`).
-///   With no variable, in a view of its making whose `/sys/lib` is the image's `lib/second`
-///   and whose `/alt` is the real `lib`: unmarked, `second` (`s6.out`: the view chooses);
-///   marked, `first` (`s7.out`: `sys` alone). `cgreet load /alt/libshout.so
-///   /sys/lib/libshout.so` there: unmarked it loads the first and the view has no second
-///   (`s8.out`); marked it is refused the first, the image's own file by a name of the
-///   view's, and loads the second through `sys` (`s9.out`).
-/// - **`stacktest secure-nosys`** (`s5.out`): marked and given no `sys`, the program loads
-///   nothing: musl's linker says `Permission denied` for the library and ends the start
-///   with 127, its own code for a library it cannot load. One code, and no other passes.
-/// - **`stacktest secure-sudo`** (`s10.out`): `sudo cgreet` asked with that made view as its
-///   `ns`. The root program greets as `first`: `privd` marked it and gave it its own
-///   `/sys`, whatever view the asker handed over.
-///
-/// With the three locks taken out the same steps answered `preloaded 5 uid 0`, `second 5
-/// uid 0`, and `second 5 uid 0` for `s10.out` (Task 8's report);
-/// `fude_libs_tells_the_locks_from_the_window` walks the script over such logs.
-///
-/// Phase 7.6 Task 1 (invariant A8; spec §5.1): the root program's view is the system's and
-/// its environment fresh, so nothing the asker chooses besides the arguments and the
-/// directory reaches root one step down. From the first of these steps on, a `checker` line
-/// holding `fake` (`cfake`'s word, or the planted init file's) or `s12.out: made` fails the
-/// boot at once. Each `sudo` shows the box.
-///
-/// - **s11, `stacktest sudo-view-id`**: `sudo fude -c id` in a view whose `/bin` is a folder
-///   holding a copy of `cfake` as `id`: `s11.out: uid=0(root)`, the image's `id`. A shell,
-///   not `env`: only a shell started as root gets a `job` to start programs in (invariant
-///   A5; a root `env id` answers `this process may not start programs`).
-/// - **s12, `stacktest sudo-view-file`**: `sudo cat /tmp/x` in a view whose `/tmp` holds an
-///   `x` that says `made`: `s12.out: real`, the system's `/tmp/x`.
-/// - **s13, the `PATH` road**: `PATH=/tmp/p:/bin sudo fude -c id`, `cfake` first in that
-///   `PATH`: `uid=0(root)` (the root program's `PATH` is `/bin`).
-/// - **s14, the `HOME` road**: `HOME=/tmp/h sudo fude`, interactive (an init file is read
-///   only then), whose `/tmp/h/.config/fude/init` would write `s14f.out: fake`: the root
-///   shell's `$HOME` is `/home/root`, and the planted file is never run.
-/// - **s15, from a home root cannot enter** (Review Focus 1; a guard, not a fix: it answered
-///   the same before Task 1): `cd ~; sudo ls`: `ls: .: permission denied`, status 1, and the
-///   step ends.
+/// The `sudo` steps (s1 to s15: the broker's three locks, phase 7.7 Task 8, and the root
+/// program's view, phase 7.6 Task 1) are [`FUDE_SUDO`]'s (phase 7.6 Task 8).
 const FUDE_LIBS: &[qemu::Step] = &[
     // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the four crashes. This first `Forbid` step stands before the
@@ -5499,6 +5746,67 @@ const FUDE_LIBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "g10.out: cgreet: first 5 uid 1002",
+    },
+];
+
+/// The `fude-sudo` boot's command lines (phase 7.6 Task 8: the `sudo` steps of `fude-libs`,
+/// moved as they were, so that each runs under 80 s). Its first line is `cd /tmp` (pre-flight
+/// A19: the relative files below land where `checker` reads).
+///
+/// Phase 7.7 Task 8 (invariant A8): the broker's three locks. A program `privd` starts as
+/// root for `sudo` gets no `LD_*` variable, a marked start, and `privd`'s own `/sys` as the
+/// handle `sys`, through which a marked C program takes the image. Each `sudo` shows the
+/// admin box, and the password is typed there.
+///
+/// - **`LD_PRELOAD=… sudo cgreet`**, **`LD_LIBRARY_PATH=… sudo cgreet`** (`s1.out`,
+///   `s2.out`): the root program greets as `first`. These show the result, not which lock
+///   gave it: the strip and the mark each give it alone.
+/// - **`stacktest secure`** starts `cgreet` itself, as the session's user, so that one lock
+///   shows at a time. With both variables set and its own `/sys` as `sys`: marked, `first`
+///   (`s3.out`: the mark alone, nothing was stripped); unmarked, `preloaded` (`s4.out`).
+///   With no variable, in a view of its making whose `/sys/lib` is the image's `lib/second`
+///   and whose `/alt` is the real `lib`: unmarked, `second` (`s6.out`: the view chooses);
+///   marked, `first` (`s7.out`: `sys` alone). `cgreet load /alt/libshout.so
+///   /sys/lib/libshout.so` there: unmarked it loads the first and the view has no second
+///   (`s8.out`); marked it is refused the first, the image's own file by a name of the
+///   view's, and loads the second through `sys` (`s9.out`).
+/// - **`stacktest secure-nosys`** (`s5.out`): marked and given no `sys`, the program loads
+///   nothing: musl's linker says `Permission denied` for the library and ends the start
+///   with 127, its own code for a library it cannot load. One code, and no other passes.
+/// - **`stacktest secure-sudo`** (`s10.out`): `sudo cgreet` asked with that made view as its
+///   `ns`. The root program greets as `first`: `privd` marked it and gave it its own
+///   `/sys`, whatever view the asker handed over.
+///
+/// With the three locks taken out the same steps answered `preloaded 5 uid 0`, `second 5
+/// uid 0`, and `second 5 uid 0` for `s10.out` (Task 8's report);
+/// `fude_libs_tells_the_locks_from_the_window` walks the script over such logs.
+///
+/// Phase 7.6 Task 1 (invariant A8; spec §5.1): the root program's view is the system's and
+/// its environment fresh, so nothing the asker chooses besides the arguments and the
+/// directory reaches root one step down. From the first of these steps on, a `checker` line
+/// holding `fake` (`cfake`'s word, or the planted init file's) or `s12.out: made` fails the
+/// boot at once. Each `sudo` shows the box.
+///
+/// - **s11, `stacktest sudo-view-id`**: `sudo fude -c id` in a view whose `/bin` is a folder
+///   holding a copy of `cfake` as `id`: `s11.out: uid=0(root)`, the image's `id`. A shell,
+///   not `env`: only a shell started as root gets a `job` to start programs in (invariant
+///   A5; a root `env id` answers `this process may not start programs`).
+/// - **s12, `stacktest sudo-view-file`**: `sudo cat /tmp/x` in a view whose `/tmp` holds an
+///   `x` that says `made`: `s12.out: real`, the system's `/tmp/x`.
+/// - **s13, the `PATH` road**: `PATH=/tmp/p:/bin sudo fude -c id`, `cfake` first in that
+///   `PATH`: `uid=0(root)` (the root program's `PATH` is `/bin`).
+/// - **s14, the `HOME` road**: `HOME=/tmp/h sudo fude`, interactive (an init file is read
+///   only then), whose `/tmp/h/.config/fude/init` would write `s14f.out: fake`: the root
+///   shell's `$HOME` is `/home/root`, and the planted file is never run.
+/// - **s15, from a home root cannot enter** (Review Focus 1; a guard, not a fix: it answered
+///   the same before Task 1): `cd ~; sudo ls`: `ls: .: permission denied`, status 1, and the
+///   step ends.
+const FUDE_SUDO: &[qemu::Step] = &[
+    // Pre-flight A19: `checker` reads `/tmp`, not `shelltest`'s home.
+    qemu::Step::Type("cd /tmp; pwd > s0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s0.out: /tmp",
     },
     // Phase 7.7 Task 8, the broker's three locks. Each `sudo` shows the admin box, which
     // takes the password (the test policy remembers no grant).
@@ -6367,6 +6675,14 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             }
             Ok(())
         }),
+        // Phase 7.6 Task 8: the login boot's privilege cases, in a boot of their own.
+        boot(root, live, "login-admin".into(), move |_, place, o| {
+            match login_admin_boot_check(place, login) {
+                Ok(()) => o.pass("xtask: login-admin boot passed".into()),
+                Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
+            }
+            Ok(())
+        }),
     ];
     for (name, lines) in FUDE_BOOTS {
         boots.push(boot(root, live, name.into(), move |_, place, o| {
@@ -6377,19 +6693,16 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
-    // Phase 7.6 Task 2c: the account tools, in a boot of its own beside the fude boots.
-    boots.push(boot(
-        root,
-        live,
-        "login-admin".into(),
-        move |_, place, o| {
-            match fude_boot_check(place, login, LOGIN_ADMIN) {
-                Ok(()) => o.pass("xtask: login-admin boot passed".into()),
-                Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
+    // Phase 7.6 Task 2c: the account tools, in boots of their own beside the fude boots.
+    for (name, lines) in LOGIN_FUDE_BOOTS {
+        boots.push(boot(root, live, name.into(), move |_, place, o| {
+            match fude_boot_check(place, login, lines) {
+                Ok(()) => o.pass(format!("xtask: {name} boot passed")),
+                Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
             }
             Ok(())
-        },
-    ));
+        }));
+    }
     if let Some((doom, image)) = doom {
         boots.push(doom_boot(root, live, doom, image));
     }
@@ -7362,20 +7675,161 @@ mod tests {
 
     #[test]
     fn the_login_boot_types_what_it_can() {
-        let mut marked = false;
-        for step in LOGIN_BOOT {
-            match step {
-                qemu::Step::Await {
-                    tag: "dispd",
-                    text: "screen 2 mark login",
-                } => marked = true,
-                qemu::Step::Type(text) => {
-                    assert!(marked, "{text:?} typed before the dialogue");
-                    assert!(qemu::type_keys(text).is_ok(), "{text:?}");
+        // `login-admin` (phase 7.6 Task 8) types as the login boot does.
+        for script in [LOGIN_BOOT, LOGIN_ADMIN_BOOT] {
+            let mut marked = false;
+            for step in script {
+                match step {
+                    qemu::Step::Await {
+                        tag: "dispd",
+                        text: "screen 2 mark login",
+                    } => marked = true,
+                    qemu::Step::Type(text) => {
+                        assert!(marked, "{text:?} typed before the dialogue");
+                        assert!(qemu::type_keys(text).is_ok(), "{text:?}");
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+    }
+
+    /// Phase 7.6 Task 8: two files one command line writes, the second's name before the
+    /// first's, reach the log in either order (`checker` lists a look's files by name, so a look
+    /// between the two writes logs the first alone and one after both the second first): the
+    /// script passes both ways. Before, `Expect` steps in name order waited for ever when the
+    /// first file was logged alone (Task 3's z7 and Task 6's t2 had it).
+    #[test]
+    fn two_files_of_one_line_come_in_either_order() {
+        let good = |steps: &[qemu::Step]| -> Vec<String> {
+            steps
+                .iter()
+                .filter_map(|step| match step {
+                    qemu::Step::Expect { tag, text }
+                    | qemu::Step::Await { tag, text }
+                    | qemu::Step::Seen { tag, text } => Some(format!(" 10.000  {tag:<8} {text}")),
+                    qemu::Step::ExpectAtMost { tag, text, .. } => {
+                        Some(format!(" 10.000  {tag:<8} {text} 120 ms"))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for (steps, first, second) in [
+            (FUDE_WAIT, "j9.out: 3", "j9b.out: 0"),
+            (LOGIN_ACCOUNTS, "u10.out: 1", "u10e.out: "),
+            (LOGIN_ACCOUNTS, "u11.out: 1", "u11e.out: "),
+        ] {
+            let log = good(steps);
+            let a = log.iter().position(|l| l.contains(first)).unwrap();
+            let b = log.iter().position(|l| l.contains(second)).unwrap();
+            assert_eq!(b, a + 1, "{first} then {second}");
+            let mut swapped = log.clone();
+            swapped.swap(a, b);
+            for lines in [&log, &swapped] {
+                let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                assert_eq!(
+                    qemu::replay(steps, &fude_fail_on(steps), &refs),
+                    Ok(true),
+                    "{first} and {second}: {:?}",
+                    &lines[a..=b]
+                );
+            }
+        }
+    }
+
+    /// Phase 7.6 Task 8 (spec §5.8): the login boot's privilege cases are `login-admin`'s, moved
+    /// as they were but `grant2`, which restarts `rtc` (nothing waits for the keyboard), and so
+    /// is the password prompt's idle timeout (Task 7's i1); the login boot keeps none of them.
+    /// `login-admin` logs `test` in on console 2 and `guest` on 3 first, each check bounded as
+    /// the login boot's are, and a box comes only on 2.
+    #[test]
+    fn login_admin_holds_the_privilege_cases() {
+        let typed = |steps: &[qemu::Step<'static>]| -> Vec<&'static str> {
+            steps
+                .iter()
+                .filter_map(|s| match *s {
+                    qemu::Step::Type(line) => Some(line),
+                    _ => None,
+                })
+                .collect()
+        };
+        let expects = |steps: &[qemu::Step<'static>]| -> Vec<(&'static str, &'static str)> {
+            steps
+                .iter()
+                .filter_map(|s| match *s {
+                    qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
+                        Some((tag, text))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let (login, admin) = (typed(LOGIN_BOOT), typed(LOGIN_ADMIN_BOOT));
+        for line in [
+            "after 5 devctl restart i8042\n",
+            "grant2 rtc\n",
+            "devctl restart i8042\n",
+            "run fakebox\n",
+            "run fakebox sudo devctl list\n",
+            "run sudo devctl list\n",
+            "killafter 4 sudo devctl list\n",
+        ] {
+            assert!(admin.contains(&line), "{line:?}");
+            assert!(!login.contains(&line), "{line:?}");
+        }
+        assert!(!admin.contains(&"grant2 i8042\n"));
+        let (login, admin) = (expects(LOGIN_BOOT), expects(LOGIN_ADMIN_BOOT));
+        for want in [
+            (
+                "privd",
+                "devices.restart i8042 for test: granted (password)",
+            ),
+            ("privd", "devices.restart rtc for test: granted (password)"),
+            ("devd", "rtc crashed ("),
+            ("devd", "rtc → /dev/rtc0"),
+            ("checker", "second restart refused"),
+            ("privd", "devices.restart i8042 for guest: refused (policy)"),
+            ("dispd", "box still shown on 2"),
+            ("checker", "sudo killed"),
+            ("logind", "password idle on 5"),
+            ("logind", "login incorrect for unknown user on 5"),
+        ] {
+            assert!(admin.contains(&want), "{want:?}");
+            assert!(!login.contains(&want), "{want:?}");
+        }
+        // One i8042 restart for `test` (the first case's); `grant2`'s are `rtc`'s.
+        let i8042 = (
+            "privd",
+            "devices.restart i8042 for test: granted (password)",
+        );
+        assert_eq!(admin.iter().filter(|w| **w == i8042).count(), 1);
+        for want in [
+            ("logind", "test logged in on 2 (session 1)"),
+            ("logind", "guest logged in on 3 (session 2)"),
+        ] {
+            assert!(admin.contains(&want), "{want:?}");
+        }
+        let bounds: Vec<(u64, Option<u64>)> = LOGIN_ADMIN_BOOT
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::ExpectAtMost {
+                    tag: "accountd",
+                    text: "verify took",
+                    max,
+                    warn,
+                } => Some((*max, *warn)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bounds, [(2000, Some(800)); 2]);
+        assert!(matches!(
+            LOGIN_ADMIN_BOOT[0],
+            qemu::Step::Forbid {
+                tag: "",
+                text: "sumi-test-password"
+            }
+        ));
     }
 
     /// Each fude boot (ruling L25) types only after console 2's dialogue holds its input, only
@@ -7395,14 +7849,17 @@ mod tests {
         }
     }
 
-    /// Phase 7.6 Task 2c: `login-admin` is a fude boot's script in every way the others are
-    /// (types only after the dialogue, one line a box, no line before the last one's answer);
-    /// the lines typed on console 5 are `bob`'s, not the shell's on 2.
+    /// Phase 7.6 Task 2c: the account tools' boots (`login-accounts` and `login-sudo` since
+    /// Task 8) are fude boots' scripts in every way the others are (types only after the
+    /// dialogue, one line a box, no line before the last one's answer); the lines typed on
+    /// console 5 are `bob`'s, not the shell's on 2.
     #[test]
     fn login_admin_types_what_it_can() {
         let count = pipeline_count();
-        let script = fude_boot_script(LOGIN_ADMIN, &count);
-        fude_boot_types_what_it_can("login-admin", &script);
+        for (name, lines) in LOGIN_FUDE_BOOTS {
+            let script = fude_boot_script(lines, &count);
+            fude_boot_types_what_it_can(name, &script);
+        }
     }
 
     /// Phase 7.6 Task 2c: the lines `login-admin` waits for, one a step, in order, are its good
@@ -7413,25 +7870,32 @@ mod tests {
     /// `sudo` he is no longer allowed. And a step's missing line leaves the script waiting.
     #[test]
     fn login_admin_tells_the_tools_apart() {
-        let fail_on = fude_fail_on(LOGIN_ADMIN);
-        let mut good: Vec<String> = Vec::new();
-        for step in LOGIN_ADMIN {
-            match step {
-                qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
-                    good.push(format!(" 10.000  {tag:<8} {text}"));
+        // What each step of `steps` waits for, one line a step, in order.
+        let good_of = |steps: &[qemu::Step]| -> Vec<String> {
+            let mut good: Vec<String> = Vec::new();
+            for step in steps {
+                match step {
+                    qemu::Step::Expect { tag, text } | qemu::Step::Await { tag, text } => {
+                        good.push(format!(" 10.000  {tag:<8} {text}"));
+                    }
+                    qemu::Step::ExpectAtMost { tag, text, .. } => {
+                        good.push(format!(" 10.000  {tag:<8} {text} 120 ms"));
+                    }
+                    _ => {}
                 }
-                qemu::Step::ExpectAtMost { tag, text, .. } => {
-                    good.push(format!(" 10.000  {tag:<8} {text} 120 ms"));
-                }
-                _ => {}
             }
-        }
-        let lines = |good: &[String]| -> Vec<String> { good.to_vec() };
-        let walk = |lines: &[String]| {
-            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-            qemu::replay(LOGIN_ADMIN, &fail_on, &refs)
+            good
         };
+        let walk_in = |steps: &[qemu::Step], lines: &[String]| {
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            qemu::replay(steps, &fude_fail_on(steps), &refs)
+        };
+        let good = good_of(LOGIN_ACCOUNTS);
+        let sudo = good_of(LOGIN_SUDO);
+        let lines = |good: &[String]| -> Vec<String> { good.to_vec() };
+        let walk = |lines: &[String]| walk_in(LOGIN_ACCOUNTS, lines);
         assert_eq!(walk(&good), Ok(true));
+        assert_eq!(walk_in(LOGIN_SUDO, &sudo), Ok(true));
         // `userdel -r`'s listing still has `bob`, after the `ls` was typed.
         let at = |text: &str| {
             good.iter()
@@ -7472,15 +7936,41 @@ mod tests {
         );
         assert!(walk(&boxed).unwrap_err().contains("forbidden"));
         // Nine `sudo`s: without the ninth's grant, the script waits.
-        let mut eight = lines(&good);
+        let mut eight = lines(&sudo);
         let last = eight
             .iter()
             .rposition(|l| l.ends_with("run-as-root id for shelltest: granted (password)"))
             .unwrap();
         eight.remove(last);
-        assert_eq!(walk(&eight), Ok(false));
-        // The tools' own lines are the ones the script waits for (`checker` reads `/tmp`).
-        for line in &good {
+        assert_eq!(walk_in(LOGIN_SUDO, &eight), Ok(false));
+        // Phase 7.6 Task 8 (l3, ruling 76-T4c-snap): a box for the third unread list fails the
+        // script there; without `privd`'s refusal, or with the third granted, it waits.
+        let busy =
+            "processes.list  for shelltest: refused (2 unread process lists of this session)";
+        let at_busy = sudo.iter().position(|l| l.ends_with(busy)).unwrap();
+        let mut boxed = lines(&sudo);
+        boxed.insert(at_busy, " 10.000  dispd    prompt on 2".into());
+        assert!(
+            walk_in(LOGIN_SUDO, &boxed)
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        let mut granted = sudo[..at_busy].to_vec();
+        granted.push(" 10.000  privd    processes.list  for shelltest: granted (password)".into());
+        assert_eq!(walk_in(LOGIN_SUDO, &granted), Ok(false));
+        let answer = sudo
+            .iter()
+            .position(|l| l.ends_with("lists: granted granted BUSY"))
+            .unwrap();
+        let mut three = sudo[..answer].to_vec();
+        three.push(" 10.000  checker  lists: granted granted granted".into());
+        assert_eq!(walk_in(LOGIN_SUDO, &three), Ok(false));
+        // The tools' own lines are the ones the script waits for (`checker` reads `/tmp`;
+        // `sessiontest`'s answer is its own file's line, unnamed).
+        for line in good.iter().chain(&sudo) {
+            if line.ends_with("lists: granted granted BUSY") {
+                continue;
+            }
             if line.contains(" checker ") {
                 let text = line.split(" checker ").nth(1).unwrap().trim();
                 assert!(text.contains(".out: "), "{text}");
@@ -7492,8 +7982,8 @@ mod tests {
     /// Phase 7.6 Task 4c: the `ps` steps tell a working `ps` from a broken one. Over the
     /// good log of each boot (what each `Expect` and `Await` wants, in order) the script
     /// passes; a narrowed `ps` that lists the shell (`/bin/fude` in `p3.out`: it was given the
-    /// session, ruling 76-C8 m3) fails `fude-tools` at that line; a box on `guest`'s screen
-    /// for `ps -a` fails `login-admin` there (p6, pre-flight A17); and without the count of
+    /// session, ruling 76-C8 m3) fails `fude-ps` at that line; a box on `guest`'s screen
+    /// for `ps -a` fails `login-sudo` there (p6, pre-flight A17); and without the count of
     /// p5's three rows, or of p4's cut line, the script waits.
     #[test]
     fn the_ps_steps_tell_the_cases_apart() {
@@ -7527,11 +8017,11 @@ mod tests {
         };
         for (steps, texts) in [
             (
-                FUDE_TOOLS,
+                FUDE_PS,
                 &["p1c.out: 2", "/bin/sleep 5", "p3.out:   PID", "p4c.out: 1"][..],
             ),
             (
-                LOGIN_ADMIN,
+                LOGIN_SUDO,
                 &[
                     "processes.list  for shelltest: granted (password)",
                     "p5c.out: 3",
@@ -7548,18 +8038,18 @@ mod tests {
                 assert_eq!(walk(steps, &missing), Ok(false), "{text}");
             }
         }
-        let mut shell = good(FUDE_TOOLS);
+        let mut shell = good(FUDE_PS);
         shell.insert(
             at(&shell, "p3.out:   PID") + 1,
             " 10.000  checker  p3.out:    23   5.1M  0:03.84  /bin/fude".into(),
         );
-        assert!(walk(FUDE_TOOLS, &shell).unwrap_err().contains("forbidden"));
-        let mut boxed = good(LOGIN_ADMIN);
+        assert!(walk(FUDE_PS, &shell).unwrap_err().contains("forbidden"));
+        let mut boxed = good(LOGIN_SUDO);
         boxed.insert(
             at(&boxed, "processes.list  for guest: refused (policy)"),
             " 10.000  dispd    prompt on 3".into(),
         );
-        assert!(walk(LOGIN_ADMIN, &boxed).unwrap_err().contains("forbidden"));
+        assert!(walk(LOGIN_SUDO, &boxed).unwrap_err().contains("forbidden"));
     }
 
     fn fude_boot_types_what_it_can(name: &str, script: &[qemu::Step]) {
@@ -7773,20 +8263,21 @@ mod tests {
         );
     }
 
-    /// Phase 7.7 Task 8 (invariant A8): the fude-libs boot's steps for the broker's three
-    /// locks tell a closed window from an open one. The script from the first `sudo` line
+    /// Phase 7.7 Task 8 (invariant A8): the broker's three locks' steps (`fude-sudo`'s since
+    /// phase 7.6 Task 8) tell a closed window from an open one. The script from the first `sudo` line
     /// on, walked over logs: the log of a system with the three locks passes; each line a
     /// missing lock would give instead leaves the script waiting (the boot then fails by its
     /// time), and no line is met by another file's (`s1.out` and `s10.out`, uid 0 and uid
     /// 1002). Every `sudo` waits for the admin box before the password is typed.
     #[test]
     fn fude_libs_tells_the_locks_from_the_window() {
-        let first = FUDE_LIBS
+        // Phase 7.6 Task 8: those steps are `fude-sudo`'s now.
+        let first = FUDE_SUDO
             .iter()
             .position(|step| matches!(step, qemu::Step::Type(text) if text.contains("sudo")))
             .expect("the first sudo line");
-        let steps = &FUDE_LIBS[first..];
-        let fail_on = fude_fail_on(FUDE_LIBS);
+        let steps = &FUDE_SUDO[first..];
+        let fail_on = fude_fail_on(FUDE_SUDO);
         let boxed = " 50.000  dispd    prompt on 2 for run cgreet as root";
         let granted = " 51.000  privd    run-as-root cgreet for shelltest: granted (password)";
         let o1_err = format!(" 61.000  checker  o1e.out: cother: {OTHER_LINKER_REFUSED}");
@@ -7981,7 +8472,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 13);
+        assert_eq!(FUDE_BOOTS.len(), 20);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -8066,7 +8557,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 13);
+        assert_eq!(FUDE_BOOTS.len(), 20);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -8177,7 +8668,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 13);
+        assert_eq!(FUDE_BOOTS.len(), 20);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -8212,7 +8703,7 @@ mod tests {
     /// before that line is typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 13);
+        assert_eq!(FUDE_BOOTS.len(), 20);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -8305,7 +8796,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 13);
+        assert_eq!(FUDE_BOOTS.len(), 20);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -8329,7 +8820,14 @@ mod tests {
                 "fude-tcc-static",
                 "fude-kibi",
                 "fude-tools",
-                "fude-jobs"
+                "fude-jobs",
+                "fude-keys",
+                "fude-views",
+                "fude-stacks",
+                "fude-nested",
+                "fude-sudo",
+                "fude-ps",
+                "fude-wait"
             ]
         );
         let count = pipeline_count();
@@ -8446,9 +8944,22 @@ mod tests {
                 }
             ]
         ));
+        // Phase 7.6 Task 8: the `sudo` steps are `fude-sudo`'s, after its `cd /tmp`: read on
+        // as one list.
+        assert!(matches!(
+            FUDE_SUDO[..2],
+            [
+                qemu::Step::Type("cd /tmp; pwd > s0.out\n"),
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text: "s0.out: /tmp"
+                }
+            ]
+        ));
+        let whole: Vec<qemu::Step> = lines.iter().chain(&FUDE_SUDO[2..]).copied().collect();
         // `cother`'s refusal (phase 7.7 Task 9) comes after Task 8's locks, and the `sudo`
         // view's steps (phase 7.6 Task 1) after it, from their two `Forbid`s on.
-        let task1 = lines
+        let task1 = whole
             .iter()
             .position(|step| {
                 matches!(
@@ -8461,7 +8972,7 @@ mod tests {
             })
             .expect("the sudo view's steps");
         assert!(matches!(
-            lines[task1 - 3..task1],
+            whole[task1 - 3..task1],
             [
                 qemu::Step::Type("/sys/share/test/cother 2> /tmp/o1e.out; echo $? > /tmp/o1.out\n"),
                 qemu::Step::SeenAfter {
@@ -8475,7 +8986,7 @@ mod tests {
             ]
         ));
         // What it types, and the line of `checker` each waits for.
-        let typed: Vec<&str> = lines
+        let typed: Vec<&str> = whole
             .iter()
             .filter_map(|step| match step {
                 qemu::Step::Type(text) => Some(*text),
@@ -8524,7 +9035,7 @@ mod tests {
                 "sumi-test-password\n",
             ]
         );
-        let expected: Vec<&str> = lines
+        let expected: Vec<&str> = whole
             .iter()
             .filter_map(|step| match step {
                 qemu::Step::Expect {
@@ -8584,7 +9095,7 @@ mod tests {
             ]
         );
         // The copy in `/tmp` must be there for `g6.out` to mean anything (A17).
-        assert!(lines.iter().any(|step| matches!(
+        assert!(whole.iter().any(|step| matches!(
             step,
             qemu::Step::ExpectAtLeast {
                 tag: "checker",
@@ -8598,17 +9109,17 @@ mod tests {
         // ordered step, the line may come before or after it. The same for `g8.out` and
         // `g8e.out` (Task 7).
         for code in ["d3.out: 126", "g8.out: 127", "o1.out: 126"] {
-            let at = lines
+            let at = whole
                 .iter()
                 .position(|step| matches!(step, qemu::Step::Expect { text, .. } if *text == code))
                 .unwrap_or_else(|| panic!("{code}"));
             assert!(
-                matches!(lines[at - 1], qemu::Step::SeenAfter { .. }),
+                matches!(whole[at - 1], qemu::Step::SeenAfter { .. }),
                 "{code}"
             );
         }
         // The dynamic program's file holds no C library: at most four pages.
-        assert!(lines.iter().any(|step| matches!(
+        assert!(whole.iter().any(|step| matches!(
             step,
             qemu::Step::ExpectAtMost {
                 tag: "checker",
@@ -8678,8 +9189,16 @@ mod tests {
             steps.iter().map(|step| format!("{step:?}")).collect()
         };
         assert_eq!(text(lines), text(FUDE_TOOLS));
+        // Phase 7.6 Task 8: `ps` and the tool fixes are `fude-ps`'s, whose first line is
+        // `cd /tmp` too.
+        let ps_first = FUDE_PS.iter().find_map(|s| match s {
+            qemu::Step::Type(line) => Some(*line),
+            _ => None,
+        });
+        assert!(ps_first.is_some_and(|l| l.starts_with("cd /tmp; ")));
         let typed: Vec<&str> = FUDE_TOOLS
             .iter()
+            .chain(FUDE_PS)
             .filter_map(|s| match s {
                 qemu::Step::Type(line) => Some(*line),
                 _ => None,
@@ -8705,7 +9224,7 @@ mod tests {
             "p4c.out: 1",
         ] {
             assert!(
-                FUDE_TOOLS.iter().any(|s| matches!(
+                FUDE_TOOLS.iter().chain(FUDE_PS).any(|s| matches!(
                     s,
                     qemu::Step::Expect { tag: "checker", text: t } if *t == text
                 )),
@@ -8753,8 +9272,16 @@ mod tests {
             steps.iter().map(|step| format!("{step:?}")).collect()
         };
         assert_eq!(text(lines), text(FUDE_JOBS));
+        // Phase 7.6 Task 8: from j8 on the steps are `fude-wait`'s, whose first line is
+        // `cd /tmp` too.
+        let wait_first = FUDE_WAIT.iter().find_map(|s| match s {
+            qemu::Step::Type(line) => Some(*line),
+            _ => None,
+        });
+        assert!(wait_first.is_some_and(|l| l.starts_with("cd /tmp; ")));
         let typed: Vec<&str> = FUDE_JOBS
             .iter()
+            .chain(FUDE_WAIT)
             .filter_map(|s| match s {
                 qemu::Step::Type(line) => Some(*line),
                 _ => None,
@@ -8764,8 +9291,13 @@ mod tests {
         assert!(typed.iter().all(|l| !l.contains("/tmp/")), "{typed:?}");
         let expects: Vec<&str> = FUDE_JOBS
             .iter()
+            .chain(FUDE_WAIT)
             .filter_map(|s| match s {
                 qemu::Step::Expect {
+                    tag: "checker",
+                    text,
+                }
+                | qemu::Step::Await {
                     tag: "checker",
                     text,
                 } => Some(*text),
@@ -8789,6 +9321,7 @@ mod tests {
                 "j6.out: 126",
                 "j7.out: 1002 1002",
                 "j7e.out: 0",
+                "w0.out: /tmp",
                 "j8.out: a",
                 "j8.out: b",
                 "j8.out: c",
@@ -8841,7 +9374,7 @@ mod tests {
             && l.contains("grep -v -c '^\\[' j13e.out>j13s.out")));
         for text in ["j13e.out: error", "j13e.out: fude"] {
             assert!(
-                steps_before(FUDE_JOBS, "exec 3>j13.out; ").iter().any(
+                steps_before(FUDE_WAIT, "exec 3>j13.out; ").iter().any(
                     |s| matches!(s, qemu::Step::Forbid { tag: "checker", text: t } if *t == text)
                 ),
                 "{text}"
@@ -9096,7 +9629,8 @@ mod tests {
     #[test]
     fn the_login_boot_never_fails_on_what_it_expects() {
         let fail = [LOGIN_BOOT_FAIL_ON, SERVICES_FAIL_ON].concat();
-        for step in LOGIN_BOOT {
+        // `login-admin` (phase 7.6 Task 8) fails on the same lines.
+        for step in LOGIN_BOOT.iter().chain(LOGIN_ADMIN_BOOT) {
             let (tag, text) = match *step {
                 qemu::Step::Expect { tag, text }
                 | qemu::Step::Seen { tag, text }

@@ -51,6 +51,9 @@
 //!   running again, `fg`) answers `resumed (modes kept)` if `GET_MODES` still gives its modes.
 //! - `flood`: writes lines to its stdout until a write fails (its reader is gone) and exits with
 //!   141 (128 + Unix's `SIGPIPE`), quietly (ruling L14).
+//! - `lists <n>` (phase 7.6 Task 8, ruling 76-T4c-snap): asks `privd` for `processes.list` `n`
+//!   times and keeps each list unread, then answers `lists: ` and each outcome (`granted`, or
+//!   the status: `BUSY` for a third, two unread lists being an app's most) and exits.
 //! - `take <n>`: copies the first `n` bytes of its stdin to its stdout and exits with 0. It reads
 //!   its `fd:0` stream itself, never more than it copies (`std`'s stdin would read ahead into its
 //!   buffer), so a second reader of the same stream reads on where it stopped (ruling L10).
@@ -94,7 +97,7 @@ use std::process::{Command, ExitCode, Stdio};
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, MSG_MAX_HANDLES};
 use sumi_proto::accounts::{ChangeOwn, Me, UserReply};
 use sumi_proto::header::Header;
-use sumi_proto::privilege::DEVICES_RESTART;
+use sumi_proto::privilege::{DEVICES_RESTART, PROCESSES_LIST};
 use sumi_proto::screen::{self, ASPECT_SQUARE, FORMAT_32};
 use sumi_proto::term::{
     self, ConnectJob, CurrentModes, GetModes, JobOpened, Modes, OpenJob, SetForeground, SetModes,
@@ -494,6 +497,38 @@ fn grant2(driver: &str) -> String {
             StatusName(second)
         ),
     }
+}
+
+/// `lists <n>` (phase 7.6 Task 8, ruling 76-T4c-snap): asks `privd` for `processes.list` `n`
+/// times, keeping every list it is given unread (its grant held, nothing read from it), and
+/// answers `lists: ` and each request's outcome (`granted`, or the status: `BUSY` past the two
+/// unread lists an app may hold); then exits, which closes the lists.
+fn lists(out: &mut Out, n: &str) -> ExitCode {
+    let Ok(n) = n.parse::<u32>() else {
+        out.answer("FAILED: lists: not a number");
+        return ExitCode::from(2);
+    };
+    let Some(view) = ns::root() else {
+        out.answer("FAILED: lists: no namespace");
+        return ExitCode::from(3);
+    };
+    let mut held = Vec::new();
+    let mut words = Vec::new();
+    for _ in 0..n {
+        match privilege::request(view, PROCESSES_LIST, "", deadline_after(GRANT_NS)) {
+            Ok(list) => {
+                held.push(list);
+                words.push("granted".to_string());
+            }
+            Err(s) => words.push(StatusName(s).to_string()),
+        }
+    }
+    out.answer(&format!("lists: {}", words.join(" ")));
+    for list in held {
+        let _ = handle_close(list);
+    }
+    let _ = handle_close(view);
+    ExitCode::SUCCESS
 }
 
 /// One command line.
@@ -932,6 +967,7 @@ fn case(out: &mut Out, args: &[&str]) -> ExitCode {
             let result = eof_fude(out);
             answered(out, result)
         }
+        ["lists", n] => lists(out, n),
         _ => {
             eprintln!("sessiontest: unknown case {args:?}");
             ExitCode::from(2)
