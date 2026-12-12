@@ -1,0 +1,370 @@
+//! Allocation (mounted as `allocator`): which logical blocks are in use, which wait to be
+//! released, and the margin that keeps freeing possible on a full pool.
+//!
+//! Per chunk an in-memory bit vector, one bit per block, bit `b` of byte `b / 8` (least
+//! significant first) for block `b` of the chunk: 1 = allocated. A chunk's vector is
+//! `chunk_blocks / 8` bytes, so a 4096-byte bitmap page covers 32 768 blocks. Blocks pending
+//! release (replaced in commit `freed_in`, still reachable from kept roots) stay 1 in the
+//! vector and are listed in the pending set until [`Alloc::make_free`] clears them.
+//!
+//! Free space (spec §6.3, Global Constraints "Space"): `free` = the unallocated blocks inside
+//! chunks (pending ones count as allocated) + the data region's blocks no chunk uses. A
+//! [`Purpose::Normal`] allocation fails with `NoSpace` if it would leave `free` below
+//! [`margin_for`] the data region; making a DUP chunk for it costs its second copy too. A
+//! [`Purpose::Freeing`] allocation (the metadata of an unlink, a truncate, a volume removal)
+//! may go below the margin, so a full pool can always free.
+//!
+//! [`Alloc`] owns the [`ChunkMap`], so a chunk has a bit vector exactly while the map holds it.
+
+use crate::chunks::{Chunk, ChunkKind, ChunkMap};
+use crate::format::{PROFILE_DUP, PTR_BLOCKS_MAX};
+use crate::{DamageKind, Error};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Why blocks are allocated: `Freeing` may use the margin, `Normal` may not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Normal,
+    Freeing,
+}
+
+/// The margin, in blocks, for a data region of `data_region_blocks`:
+/// `max(64, min(3 % of the region, 1 << 20))`.
+pub(crate) fn margin_for(data_region_blocks: u64) -> u64 {
+    (data_region_blocks.saturating_mul(3) / 100).clamp(64, 1 << 20)
+}
+
+/// One chunk's allocation state.
+#[derive(Debug, Clone)]
+struct Space {
+    kind: ChunkKind,
+    /// 1 bit per block, 1 = allocated (pending included).
+    bits: Vec<u8>,
+    /// Set bits.
+    used: u64,
+    /// Blocks of this chunk in the pending set.
+    pending: u64,
+    /// Where the next search starts (just after the last allocation).
+    hint: u64,
+}
+
+impl Space {
+    fn new(kind: ChunkKind, chunk_blocks: u64) -> Space {
+        Space {
+            kind,
+            bits: vec![0; bitmap_bytes(chunk_blocks)],
+            used: 0,
+            pending: 0,
+            hint: 0,
+        }
+    }
+
+    fn get(&self, b: u64) -> bool {
+        self.bits
+            .get(byte(b))
+            .is_some_and(|&x| x & (1 << (b % 8)) != 0)
+    }
+
+    fn put(&mut self, b: u64, on: bool) {
+        if let Some(x) = self.bits.get_mut(byte(b)) {
+            if on {
+                *x |= 1 << (b % 8);
+            } else {
+                *x &= !(1 << (b % 8));
+            }
+        }
+    }
+
+    fn all(&self, off: u64, n: u64, on: bool) -> bool {
+        (off..off + n).all(|b| self.get(b) == on)
+    }
+
+    /// The first offset of a run of `n` clear bits below `end`, searched from `from`.
+    fn run_from(&self, from: u64, end: u64, n: u64) -> Option<u64> {
+        let mut start = from;
+        let mut b = from;
+        while b < end {
+            if b.is_multiple_of(8) && self.bits.get(byte(b)) == Some(&0xFF) {
+                b += 8;
+                start = b;
+                continue;
+            }
+            if self.get(b) {
+                start = b + 1;
+            } else if b + 1 - start == n {
+                return Some(start);
+            }
+            b += 1;
+        }
+        None
+    }
+
+    /// A run of `n` free blocks: from the hint on, else from the start.
+    fn find(&self, n: u64, chunk_blocks: u64) -> Option<u64> {
+        self.run_from(self.hint, chunk_blocks, n)
+            .or_else(|| self.run_from(0, chunk_blocks, n))
+    }
+}
+
+fn byte(b: u64) -> usize {
+    usize::try_from(b / 8).unwrap_or(usize::MAX)
+}
+
+fn bitmap_bytes(chunk_blocks: u64) -> usize {
+    usize::try_from(chunk_blocks / 8).unwrap_or(0)
+}
+
+/// The pool's chunks and the allocation state of each.
+#[derive(Debug, Clone)]
+pub(crate) struct Alloc {
+    map: ChunkMap,
+    spaces: BTreeMap<u64, Space>,
+    /// The pending set: `(freed_in, addr) -> blocks`.
+    pending: BTreeMap<(u64, u64), u16>,
+    /// The same extents by address: `addr -> (blocks, freed_in)`.
+    pending_at: BTreeMap<u64, (u16, u64)>,
+    /// Chunks whose bit vector changed, or that were made or given back, since the last
+    /// [`Alloc::take_changed`].
+    changed: BTreeSet<u64>,
+}
+
+impl Alloc {
+    /// Every chunk of `map` with nothing allocated.
+    pub(crate) fn new(map: ChunkMap) -> Alloc {
+        let cb = map.chunk_blocks();
+        let spaces = map
+            .iter()
+            .map(|c| (c.index, Space::new(c.kind, cb)))
+            .collect();
+        Alloc {
+            map,
+            spaces,
+            pending: BTreeMap::new(),
+            pending_at: BTreeMap::new(),
+            changed: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn chunks(&self) -> &ChunkMap {
+        &self.map
+    }
+
+    /// Adds a chunk read from disk (the chunk tree), with nothing allocated; `Decode` when the
+    /// map refuses it ([`ChunkMap::insert`]). Not a change: the chunk is already on disk.
+    pub(crate) fn add_chunk(&mut self, chunk: Chunk) -> Result<(), DamageKind> {
+        self.map.insert(chunk)?;
+        self.spaces
+            .insert(chunk.index, Space::new(chunk.kind, self.map.chunk_blocks()));
+        Ok(())
+    }
+
+    /// Makes a chunk of `kind` where [`ChunkMap::place`] puts it; returns its index. The
+    /// margin is the caller's ([`Alloc::alloc`] checks it).
+    pub(crate) fn new_chunk(&mut self, kind: ChunkKind) -> Result<u64, Error> {
+        let chunk = self.map.place(kind)?;
+        self.map.insert(chunk).map_err(|_| Error::NoSpace)?;
+        self.spaces
+            .insert(chunk.index, Space::new(kind, self.map.chunk_blocks()));
+        self.changed.insert(chunk.index);
+        Ok(chunk.index)
+    }
+
+    /// Allocates `blocks` (1..=32, else `Invalid`) contiguous blocks in a chunk of `kind`: the
+    /// first chunk with room, else a new one. `NoSpace` when there is no room, or when a
+    /// `Normal` allocation would leave less than the margin free.
+    pub(crate) fn alloc(
+        &mut self,
+        kind: ChunkKind,
+        blocks: u16,
+        purpose: Purpose,
+    ) -> Result<u64, Error> {
+        if blocks == 0 || blocks > PTR_BLOCKS_MAX {
+            return Err(Error::Invalid);
+        }
+        let n = u64::from(blocks);
+        let cb = self.map.chunk_blocks();
+        let floor = match purpose {
+            Purpose::Normal => self.margin(),
+            Purpose::Freeing => 0,
+        };
+        let free = self.free_blocks();
+        let found = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.kind == kind && s.used + n <= cb)
+            .find_map(|(&index, s)| s.find(n, cb).map(|off| (index, off)));
+        let (index, off) = match found {
+            Some(at) => {
+                if free.checked_sub(n).is_none_or(|left| left < floor) {
+                    return Err(Error::NoSpace);
+                }
+                at
+            }
+            None => {
+                // A DUP chunk takes its blocks twice from the device.
+                let extra = if kind.profile() == PROFILE_DUP { cb } else { 0 };
+                if free.checked_sub(n + extra).is_none_or(|left| left < floor) {
+                    return Err(Error::NoSpace);
+                }
+                (self.new_chunk(kind)?, 0)
+            }
+        };
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        for b in off..off + n {
+            space.put(b, true);
+        }
+        space.used += n;
+        space.hint = (off + n) % cb;
+        self.changed.insert(index);
+        Ok(index * cb + off)
+    }
+
+    /// Takes back an allocation nothing points to yet (a write that failed).
+    pub(crate) fn undo_alloc(&mut self, addr: u64, blocks: u16) {
+        let Ok((index, off, n)) = self.split(addr, blocks) else {
+            return;
+        };
+        if self.overlaps_pending(addr, n) {
+            return;
+        }
+        if let Some(space) = self.spaces.get_mut(&index)
+            && space.all(off, n, true)
+        {
+            for b in off..off + n {
+                space.put(b, false);
+            }
+            space.used = space.used.saturating_sub(n);
+            self.changed.insert(index);
+        }
+    }
+
+    /// Chunk index, offset and block count of an extent inside one chunk of the map.
+    fn split(&self, addr: u64, blocks: u16) -> Result<(u64, u64, u64), Error> {
+        self.map.locate(addr, blocks).map_err(|_| Error::Invalid)?;
+        let cb = self.map.chunk_blocks();
+        Ok((addr / cb, addr % cb, u64::from(blocks)))
+    }
+
+    /// Whether any of `addr..addr + n` is pending. Pending extents never overlap, so only the
+    /// last one starting before `addr + n` can.
+    fn overlaps_pending(&self, addr: u64, n: u64) -> bool {
+        let end = addr.saturating_add(n);
+        self.pending_at
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&a, &(b, _))| a.saturating_add(u64::from(b)) > addr)
+    }
+
+    /// Marks an allocated extent pending: replaced in commit `freed_in`, still allocated until
+    /// [`Alloc::make_free`]. `Invalid` (a caller's bug) unless every block is allocated and
+    /// none is pending already.
+    pub(crate) fn release(&mut self, addr: u64, blocks: u16, freed_in: u64) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        let space = self.spaces.get(&index).ok_or(Error::Invalid)?;
+        if !space.all(off, n, true) || self.overlaps_pending(addr, n) {
+            return Err(Error::Invalid);
+        }
+        self.pending.insert((freed_in, addr), blocks);
+        self.pending_at.insert(addr, (blocks, freed_in));
+        if let Some(space) = self.spaces.get_mut(&index) {
+            space.pending += n;
+        }
+        Ok(())
+    }
+
+    /// Frees a pending extent for reuse. `Invalid` (a caller's bug) unless `addr..addr +
+    /// blocks` is exactly one pending extent.
+    pub(crate) fn make_free(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        let freed_in = match self.pending_at.get(&addr) {
+            Some(&(b, freed_in)) if b == blocks => freed_in,
+            _ => return Err(Error::Invalid),
+        };
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        self.pending_at.remove(&addr);
+        self.pending.remove(&(freed_in, addr));
+        for b in off..off + n {
+            space.put(b, false);
+        }
+        space.used = space.used.saturating_sub(n);
+        space.pending = space.pending.saturating_sub(n);
+        self.changed.insert(index);
+        Ok(())
+    }
+
+    /// Unallocated blocks inside chunks plus the data region's blocks no chunk uses.
+    pub(crate) fn free_blocks(&self) -> u64 {
+        let cb = self.map.chunk_blocks();
+        let in_chunks: u64 = self
+            .spaces
+            .values()
+            .map(|s| cb.saturating_sub(s.used))
+            .sum();
+        in_chunks + self.map.device_free()
+    }
+
+    /// The free blocks only `Freeing` allocations may take.
+    pub(crate) fn margin(&self) -> u64 {
+        margin_for(self.map.data_region_blocks())
+    }
+
+    /// Blocks pending release.
+    pub(crate) fn pending_blocks(&self) -> u64 {
+        self.spaces.values().map(|s| s.pending).sum()
+    }
+
+    /// The pending set, `(freed_in, addr) -> blocks`, ordered by commit.
+    pub(crate) fn pending(&self) -> &BTreeMap<(u64, u64), u16> {
+        &self.pending
+    }
+
+    /// Chunk `index`'s bit vector (`chunk_blocks / 8` bytes, layout in the module header).
+    pub(crate) fn bitmap(&self, index: u64) -> Option<&[u8]> {
+        self.spaces.get(&index).map(|s| &s.bits[..])
+    }
+
+    /// Replaces chunk `index`'s bit vector with one read from disk. `Invalid` for a chunk the
+    /// map does not hold, a length other than `chunk_blocks / 8`, or a chunk with pending
+    /// blocks (load bitmaps before the pending lists). Not a change.
+    pub(crate) fn load_bitmap(&mut self, index: u64, bits: &[u8]) -> Result<(), Error> {
+        let len = bitmap_bytes(self.map.chunk_blocks());
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        if bits.len() != len || space.pending != 0 {
+            return Err(Error::Invalid);
+        }
+        space.bits.copy_from_slice(bits);
+        space.used = bits.iter().map(|x| u64::from(x.count_ones())).sum();
+        space.hint = 0;
+        Ok(())
+    }
+
+    /// The chunks changed since the last call: bit vectors that changed, chunks made, and
+    /// chunks given back (no longer in the map).
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
+        core::mem::take(&mut self.changed)
+    }
+
+    /// Gives back every chunk with no allocated and no pending blocks, except the only META
+    /// chunk and the last SYSTEM chunk; their device room becomes free. Returns their indexes.
+    pub(crate) fn return_empty_chunks(&mut self) -> Vec<u64> {
+        let empty: Vec<(u64, ChunkKind)> = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.used == 0 && s.pending == 0)
+            .map(|(&index, s)| (index, s.kind))
+            .collect();
+        let mut out = Vec::new();
+        for (index, kind) in empty {
+            if kind != ChunkKind::Data && self.map.count(kind) <= 1 {
+                continue;
+            }
+            self.map.remove(index);
+            self.spaces.remove(&index);
+            self.changed.insert(index);
+            out.push(index);
+        }
+        out
+    }
+}

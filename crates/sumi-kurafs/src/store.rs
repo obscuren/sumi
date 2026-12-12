@@ -1,0 +1,232 @@
+//! The block store: writes blocks where the chunk map and the allocator put them, every copy,
+//! and reads them back verified (spec §5.2 items 1 and 6, §8.1).
+//!
+//! - [`Store::write_new`] allocates 1..=32 contiguous blocks in one chunk of the kind asked for,
+//!   writes each copy (two for SYSTEM and META, one for DATA) and returns the pointer with the
+//!   BLAKE3 checksum of the bytes.
+//! - [`Store::read`] reads copy 0 and checks it. On a mismatch or a disk error it reads copy 1;
+//!   if that one checks, copy 0 is rewritten with its bytes (no flush: the next commit's covers
+//!   it) and [`Event::Repaired`] is recorded with the logical address. A pointer the map cannot
+//!   place is `Damaged(Decode)`; no copy that checks is `Damaged(Checksum)`, unless no copy
+//!   could be read at all, which is the disk's error.
+//!
+//! The store's disk is the pool's own range (a [`crate::Partition`]): pool block `p` is at byte
+//! `p × BLOCK`.
+
+use crate::allocator::{Alloc, Purpose};
+use crate::chunks::{ChunkKind, ChunkMap};
+use crate::format::{BlockPtr, CSUM_BLAKE3, PTR_BLOCKS_MAX};
+use crate::{BLOCK, Damage, DamageKind, Disk, DiskError, Error, Event};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// The pool's disk, its chunks and their allocation state.
+pub(crate) struct Store<D: Disk> {
+    disk: D,
+    alloc: Alloc,
+    events: Vec<Event>,
+}
+
+impl<D: Disk> Store<D> {
+    /// A store over `disk` (the pool's range) with the chunks of `chunks`, nothing allocated
+    /// in them yet (load the bitmaps with [`Alloc::load_bitmap`]). `Invalid` when the disk is
+    /// smaller than the map's pool.
+    pub(crate) fn new(disk: D, chunks: ChunkMap) -> Result<Self, Error> {
+        let bytes = chunks
+            .pool_blocks()
+            .checked_mul(BLOCK as u64)
+            .ok_or(Error::Invalid)?;
+        if disk.size() < bytes {
+            return Err(Error::Invalid);
+        }
+        Ok(Store {
+            disk,
+            alloc: Alloc::new(chunks),
+            events: Vec::new(),
+        })
+    }
+
+    pub(crate) fn chunks(&self) -> &ChunkMap {
+        self.alloc.chunks()
+    }
+
+    /// The allocation state: bitmaps, the pending set, free blocks.
+    pub(crate) fn space(&self) -> &Alloc {
+        &self.alloc
+    }
+
+    /// The allocation state, to load it from disk or change it.
+    pub(crate) fn space_mut(&mut self) -> &mut Alloc {
+        &mut self.alloc
+    }
+
+    pub(crate) fn disk(&self) -> &D {
+        &self.disk
+    }
+
+    pub(crate) fn disk_mut(&mut self) -> &mut D {
+        &mut self.disk
+    }
+
+    pub(crate) fn into_disk(self) -> D {
+        self.disk
+    }
+
+    /// See [`Alloc::new_chunk`].
+    pub(crate) fn new_chunk(&mut self, kind: ChunkKind) -> Result<u64, Error> {
+        self.alloc.new_chunk(kind)
+    }
+
+    /// See [`Alloc::alloc`].
+    pub(crate) fn alloc(
+        &mut self,
+        kind: ChunkKind,
+        blocks: u16,
+        purpose: Purpose,
+    ) -> Result<u64, Error> {
+        self.alloc.alloc(kind, blocks, purpose)
+    }
+
+    /// See [`Alloc::release`].
+    pub(crate) fn release(&mut self, addr: u64, blocks: u16, freed_in: u64) -> Result<(), Error> {
+        self.alloc.release(addr, blocks, freed_in)
+    }
+
+    /// See [`Alloc::make_free`].
+    pub(crate) fn make_free(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        self.alloc.make_free(addr, blocks)
+    }
+
+    /// See [`Alloc::free_blocks`].
+    pub(crate) fn free_blocks(&self) -> u64 {
+        self.alloc.free_blocks()
+    }
+
+    /// See [`Alloc::margin`].
+    pub(crate) fn margin(&self) -> u64 {
+        self.alloc.margin()
+    }
+
+    /// See [`Alloc::return_empty_chunks`].
+    pub(crate) fn return_empty_chunks(&mut self) -> Vec<u64> {
+        self.alloc.return_empty_chunks()
+    }
+
+    /// Writes `bytes` (a non-zero multiple of `BLOCK`, at most 32 blocks, else `Invalid`) to
+    /// newly allocated blocks of a `kind` chunk, every copy, and returns the pointer to them:
+    /// `birth`, `level`, `block_kind` as given, the BLAKE3 checksum of `bytes`. On a disk error
+    /// the blocks are given back.
+    pub(crate) fn write_new(
+        &mut self,
+        kind: ChunkKind,
+        bytes: &[u8],
+        birth: u64,
+        level: u8,
+        block_kind: u8,
+        purpose: Purpose,
+    ) -> Result<BlockPtr, Error> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(BLOCK) {
+            return Err(Error::Invalid);
+        }
+        let blocks = u16::try_from(bytes.len() / BLOCK)
+            .ok()
+            .filter(|&b| b <= PTR_BLOCKS_MAX)
+            .ok_or(Error::Invalid)?;
+        let addr = self.alloc.alloc(kind, blocks, purpose)?;
+        if let Err(e) = self.write_copies(addr, blocks, bytes) {
+            self.alloc.undo_alloc(addr, blocks);
+            return Err(e);
+        }
+        Ok(BlockPtr {
+            addr,
+            blocks,
+            kind: block_kind,
+            level,
+            birth,
+            csum_alg: CSUM_BLAKE3,
+            checksum: *blake3::hash(bytes).as_bytes(),
+        })
+    }
+
+    fn write_copies(&mut self, addr: u64, blocks: u16, bytes: &[u8]) -> Result<(), Error> {
+        let copies = self
+            .alloc
+            .chunks()
+            .locate(addr, blocks)
+            .map_err(|_| Error::Invalid)?;
+        for phys in copies.into_iter().flatten() {
+            let off = byte_offset(phys).ok_or(Error::Invalid)?;
+            self.disk.write(off, bytes).map_err(Error::Disk)?;
+        }
+        Ok(())
+    }
+
+    /// The bytes `ptr` points to, verified against its checksum; a bad first copy is repaired
+    /// from a good second one (module header).
+    pub(crate) fn read(&mut self, ptr: &BlockPtr) -> Result<Vec<u8>, Error> {
+        let damaged = |what| {
+            Error::Damaged(Damage {
+                addr: ptr.addr,
+                what,
+                vol: None,
+                obj: None,
+            })
+        };
+        if ptr.csum_alg != CSUM_BLAKE3 {
+            return Err(damaged(DamageKind::Decode));
+        }
+        let [first, second] = self
+            .alloc
+            .chunks()
+            .locate(ptr.addr, ptr.blocks)
+            .map_err(damaged)?;
+        let offsets = [first.map(byte_offset), second.map(byte_offset)];
+        let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
+        let mut disk_error: Option<DiskError> = None;
+        let mut bad_sum = false;
+        for (copy, off) in offsets.into_iter().enumerate() {
+            let Some(off) = off else { continue };
+            let off = off.ok_or_else(|| damaged(DamageKind::Decode))?;
+            match self.disk.read(off, &mut buf) {
+                Ok(()) if blake3::hash(&buf).as_bytes() == &ptr.checksum => {
+                    if copy > 0 {
+                        self.repair(offsets[0], &buf, ptr.addr);
+                    }
+                    return Ok(buf);
+                }
+                Ok(()) => bad_sum = true,
+                Err(e) => {
+                    disk_error.get_or_insert(e);
+                }
+            }
+        }
+        match disk_error {
+            Some(e) if !bad_sum => Err(Error::Disk(e)),
+            _ => Err(damaged(DamageKind::Checksum)),
+        }
+    }
+
+    /// Rewrites copy 0 with `good`; records the repair if the write went through.
+    fn repair(&mut self, first: Option<Option<u64>>, good: &[u8], addr: u64) {
+        if let Some(Some(off)) = first
+            && self.disk.write(off, good).is_ok()
+        {
+            self.events.push(Event::Repaired { addr });
+        }
+    }
+
+    /// Makes every write so far durable.
+    pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        self.disk.flush().map_err(Error::Disk)
+    }
+
+    /// What the store did by itself since the last call.
+    pub(crate) fn take_events(&mut self) -> Vec<Event> {
+        core::mem::take(&mut self.events)
+    }
+}
+
+/// The byte offset of pool block `phys`.
+fn byte_offset(phys: u64) -> Option<u64> {
+    phys.checked_mul(BLOCK as u64)
+}

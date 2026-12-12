@@ -4,6 +4,8 @@
 //! - [`disk`]: the [`Disk`] trait, its errors and [`Partition`].
 //! - [`sim`]: [`sim::SimDisk`], a disk that loses power, and its [`sim::Rng`].
 //! - [`gpt`]: finding and writing the GUID partition table.
+//! - `chunks`, `alloc.rs` (`allocator`), `store`: the block store: the chunk map, allocation
+//!   with a freeing margin, metadata written twice, reads that verify and repair.
 //!
 //! This file also holds the types every layer shares.
 #![no_std]
@@ -21,6 +23,17 @@ pub mod disk;
 pub mod format;
 pub mod gpt;
 pub mod sim;
+
+// The block store (Task 3). Only the tests reach it until the tree and the pool (Tasks 4 and 5)
+// use it; drop the `allow`s then. `alloc.rs` is mounted as `allocator`: a module named `alloc`
+// would clash with the `alloc` crate.
+#[allow(dead_code)]
+#[path = "alloc.rs"]
+mod allocator;
+#[allow(dead_code)]
+mod chunks;
+#[allow(dead_code)]
+mod store;
 
 #[cfg(test)]
 mod tests;
