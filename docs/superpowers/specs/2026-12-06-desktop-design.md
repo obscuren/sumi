@@ -4,6 +4,10 @@ Status: approved by the owner · 2026-12-06. Round 2 (Sumi menu, launcher, Setti
 §8.4, §8.5, §8.10–8.13) and the logo (§5.5) approved by the owner the same day.
 Builds on: `2026-12-06-os-design.md` (§1, §5.6, §5.10, §7). Where this document and that one differ,
 this one wins for everything about the look, the consoles and the desktop.
+Amended 2026-12-11 (owner, Kura design talk): programs for everyone are installed in `/applications` (was `/apps`), and each
+user may install their own in `~/applications`, shown in their launcher and in Files; how a program asks for a file (a picker,
+per-program sandboxes) is an agenda item of the graphical-API talk (phase 10 design §11).
+
 Mockups: `2026-12-06-desktop-mockups/` next to this file (`index.html` to open in a browser, plus PNG renders
 in `png/` at the real 1920×1200 pixel size). Where the text and a mockup disagree, the text wins.
 This document describes what to build, not when: each phase's implementation plan is written when that phase comes
@@ -366,7 +370,7 @@ Opens upward from the Sumi button (mockup 07). A narrow dark strip (`term_bg`) r
 - **Favourites** at the top: programs the user pinned. Pin from the launcher or from Files (right-click → *Add to Sumi menu*);
   unpin by right-clicking the entry (→ *Remove from Sumi menu*). Default favourites: Terminal, Files, Notes. [proposal]
 - **No "Programs ▸" or "Recent files ▸" submenus.** [decided] Starting programs is the launcher's job (§8.5); browsing all
-  installed programs happens in Files, under `/apps`. [decided]
+  installed programs happens in Files, under `/applications`. [decided]
 - **Settings** (§8.10) and **Devices** (§8.11) open their windows. [decided]
 
 ### 8.5 Launching programs [decided: Super+Space launcher like macOS; details proposal]
@@ -493,12 +497,12 @@ The owner's aim: as easy as the Windows Explorer for someone who just wants thei
 - One window: menu bar (File, Edit, View, Go, Tools, Help); a toolbar with Back, Forward, Up, New folder, Copy, Paste, Delete and the
   view choice, and a **Filter** box on the right; an **Address** bar with Go; a sidebar; the file list; a status bar (items, selection,
   free space).
-- The **sidebar** has *Places* (Home, Documents, Downloads, Pictures, Programs = `/apps`, Trash), a **folder tree** with `+`/`–` boxes,
+- The **sidebar** has *Places* (Home, Documents, Downloads, Pictures, Programs = `/applications`, Trash), a **folder tree** with `+`/`–` boxes,
   and *This computer* (disks and removable drives).
 - **Details** is the default view (Name, Size, Type, Modified); Icons and List are under View. Extra columns can be switched on:
   Owner, Group, Mode, Created, Integrity.
 - **Right-click**: Open, Open with ▸, Open a shell here, Cut, Copy, Copy to other pane (when two panes are open), Copy path, Rename (F2),
-  Delete, Actions ▸, Properties. For programs in `/apps` also *Add to Sumi menu* (§8.4).
+  Delete, Actions ▸, Properties. For programs in `/applications` also *Add to Sumi menu* (§8.4).
 - **Delete** moves to Trash; Shift+Delete deletes for good after asking. File operations can be **undone** (Super+Z): a copy, move,
   rename or move to Trash.
 - Typing in the **Filter** box narrows the list as you type; it takes plain text or a pattern (`*.rs`). Typing while the list has focus
@@ -548,7 +552,7 @@ same name.
   Restore… . Which snapshots exist (hourly, daily, weekly, before a system update) is set by the system, not by Files.
 - *Integrity*: whether the file's blocks matched their checksums when last read or scrubbed, and when.
 
-**The whole namespace**: View ▸ System folders shows the whole tree, with `/apps`, `/dev`, `/svc` and `/sys` dimmed (mockup 15).
+**The whole namespace**: View ▸ System folders shows the whole tree, with `/applications`, `/dev`, `/svc` and `/sys` dimmed (mockup 15).
 Entries that are **services or devices** rather than files get their own icon; opening one shows a small page with its name, state and
 supervisor, and for drivers a link to Devices (§8.11). Files never reads or writes a service as if it were a file.
 
@@ -733,8 +737,8 @@ With `MANAGE`: `activate(id)`, `minimise(id)`, `restore(id)`, `maximise(id)`, `m
   The console sessions of the same user may share it [builder]. A "primary selection" (middle-click paste) is later.
 
 ### 9.10 Program descriptions [proposal]
-Installed graphical programs have a small description file (e.g. `/apps/<name>/app.toml`): name, executable, icon, category,
-`windowed = true`, optional `tray_only = true`, the desktop rights it asks for. The launcher and Files (`/apps`) read these. The launcher grants
+Installed graphical programs have a small description file (e.g. `/applications/<name>/app.toml`): name, executable, icon, category,
+`windowed = true`, optional `tray_only = true`, the desktop rights it asks for. The launcher and Files (`/applications`) read these. The launcher grants
 `CREATE` plus whatever the description asks for and the user's policy allows. Format [builder].
 
 ### 9.11 The widget library: `sumi-ui` [proposal]
@@ -837,7 +841,7 @@ user right-clicks the icon → button event on the tray surface → program: cre
 | Phase 8 scope | includes observe/manage and minimal widgets so the bar etc. meet R7 from the start | designer |
 | Settings before phase 10 | built into the image by xtask; boot-screen choice on the kernel command line; changes last until reboot | designer (superseded 2026-12-11: Kura comes first, owner) |
 | Sumi menu | variant C: dark SUMI strip; favourites, Launch…, Settings, Devices, Lock / Log out / Shut down; no Programs or Recent files | owner |
-| Starting programs | Super+Space launcher like macOS, programs only; all programs browsable in Files under `/apps` | owner |
+| Starting programs | Super+Space launcher like macOS, programs only; all programs browsable in Files under `/applications` | owner |
 | Settings | one window, categories left, OK / Cancel / Apply; ten pages of §8.10 | owner (layout, pages), designer (details) |
 | Devices | drivers with state and restarts; restart crashed ones; tray warning on failure | owner (purpose), designer (layout) |
 | Administrators | root, groups, an `admin` group, queryable; system-drawn admin prompt granting one action | owner (A1, A2), designer (A3, A4) |
