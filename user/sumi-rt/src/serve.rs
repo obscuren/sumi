@@ -76,8 +76,9 @@ pub struct OpenRequest<'a> {
     pub conn: u64,
     /// The path, checked: relative, no `.`/`..`/empty components.
     pub path: &'a str,
-    /// `dir::NODE` (only on `outgoing`), or any of the other `dir::OPEN_FLAGS` (`WRITE`,
-    /// `CREATE`, …: what a server that does not write may refuse or ignore).
+    /// `dir::NODE` (only on `outgoing`), or any of the other `dir::OPEN_FLAGS`. The write flags
+    /// (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`) reach the handler only if it honours them
+    /// ([`Handler::open_flags`]): the [`Server`] refuses the rest with `ACCESS_DENIED`.
     pub flags: u32,
     /// The client the namespace service forwarded it for; only for opens on `outgoing` or on a
     /// node connection accepted from `outgoing` ([`trusted`]).
@@ -105,6 +106,14 @@ impl Reply {
 
 /// What a service does with what its [`Server`] receives.
 pub trait Handler {
+    /// The open flags this handler honours: an open that asks for a write flag
+    /// (`dir::WRITE_FLAGS`) outside them is refused with `ACCESS_DENIED` by the [`Server`],
+    /// before [`Handler::open`] sees it (phase 7.6 Task 7). The default is `NODE | DIRECTORY`:
+    /// a handler that writes nothing honours no write flag.
+    fn open_flags(&self) -> u32 {
+        dir::NODE | dir::DIRECTORY
+    }
+
     /// An open: `Ok(kind)` accepts it (the server writes `OnOpen { OK, kind }` and serves the
     /// connection as `open.conn`), `Err(status)` refuses it.
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status>;
@@ -121,6 +130,15 @@ pub trait Handler {
 
     /// The connection `conn` is gone (its client closed it, or the server shed it).
     fn closed(&mut self, _conn: u64) {}
+}
+
+/// Zeroes `bytes` in a way the compiler may not drop as a dead store.
+fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// A connection the server accepted (or adopted).
@@ -313,7 +331,11 @@ impl Server {
                 let handles = &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)];
                 let msg = core::mem::take(&mut self.buf);
                 self.message(from, &msg[..len], &info, handles, handler);
+                // What was read may hold a password (`VERIFY`, a box's answer): no copy of it
+                // stays in this buffer for the next message to leave behind (phase 7.6 Task 7;
+                // `write_volatile` bytes, so the compiler cannot drop it as a dead store).
                 self.buf = msg;
+                wipe(&mut self.buf[..len]);
             }
             Err(e) => {
                 self.failed(from, Op::Read, e, handler);
@@ -391,6 +413,7 @@ impl Server {
         let conn = self.next;
         // `NODE` only on `outgoing` itself (ruling K1); `on_behalf_of` also on node connections.
         let trust = trusted(from, &self.node_conns);
+        let honoured = handler.open_flags();
         let admitted = self.admission.open(
             msg,
             handles.len(),
@@ -398,6 +421,9 @@ impl Server {
             trust,
             &info.stamp,
             |open| {
+                if let Some(status) = dir::open_refused(open.flags, honoured) {
+                    return Err(status);
+                }
                 handler.open(&OpenRequest {
                     from,
                     conn,

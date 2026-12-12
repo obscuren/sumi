@@ -37,6 +37,12 @@ use sumi_abi::JobLimits;
 pub const CONSOLES: u64 = 5;
 /// A session's priority ceiling (ruling K18).
 pub const SESSION_PRIORITY: u64 = 16;
+/// The most processes a session's job may hold (phase 7.6 Task 7): a runaway meets
+/// `NoMemory` ("not enough memory") here instead of filling the session's kernel heap. At least
+/// four times the highest count the fude boots reach (report of Task 7).
+pub const SESSION_PROCESSES: u64 = 128;
+/// The most threads a session's job may hold (every process has at least one).
+pub const SESSION_THREADS: u64 = 512;
 /// `logind`'s own use, measured between packets in the login boot (fix round 1).
 pub const MEASURED_FRAMES: u64 = 165;
 pub const MEASURED_KERNEL_BYTES: u64 = 48 << 10;
@@ -86,6 +92,8 @@ pub fn session_limits(in_force: &JobLimits) -> JobLimits {
         kernel_bytes: in_force.kernel_bytes.saturating_sub(OWN_KERNEL_BYTES) / CONSOLES,
         frames: in_force.frames.saturating_sub(OWN_FRAMES) / CONSOLES,
         max_priority: SESSION_PRIORITY,
+        processes: SESSION_PROCESSES,
+        threads: SESSION_THREADS,
         ..JobLimits::UNLIMITED
     }
 }

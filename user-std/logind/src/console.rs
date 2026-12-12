@@ -75,6 +75,8 @@ pub struct Console {
     job_txid: u32,
     pub dialogue: Dialogue,
     timer: Option<Handle>,
+    /// The number of the wait the timer was last set for (its packet carries none).
+    wait_id: u64,
     /// The line being read.
     line: Zeroizing<Vec<u8>>,
     stdin_watched: bool,
@@ -124,8 +126,9 @@ impl Console {
             calls: BTreeMap::new(),
             term: None,
             job_txid: 0,
-            dialogue: Dialogue::new(n),
+            dialogue: Dialogue::new(n).with_password_idle(l.password_idle_ns),
             timer: None,
+            wait_id: 0,
             line: Zeroizing::new(Vec::with_capacity(LINE_MAX)),
             stdin_watched: false,
             modes: None,
@@ -183,7 +186,7 @@ enum Fed {
     Line(Zeroizing<Vec<u8>>),
     Interrupt,
     Verified { check: u64, verdict: Verdict },
-    Waited,
+    Waited(u64),
 }
 
 impl Logind {
@@ -201,7 +204,10 @@ impl Logind {
                 self.run(id, None);
             }
             K_JOB => self.job_message(id),
-            K_TIMER => self.run(id, Some(Fed::Waited)),
+            K_TIMER => {
+                let wait = self.consoles.get(&id).map_or(0, |c| c.wait_id);
+                self.run(id, Some(Fed::Waited(wait)))
+            }
             K_SHELL => self.end(id),
             K_PROBE => self.probe_answered(id),
             _ => {}
@@ -374,7 +380,7 @@ impl Logind {
                 Fed::Verified { check, verdict } => {
                     c.dialogue.step(Input::Verified { check, verdict })
                 }
-                Fed::Waited => c.dialogue.step(Input::Waited),
+                Fed::Waited(id) => c.dialogue.step(Input::Waited(id)),
             };
             for action in actions {
                 if let Some(more) = self.act(id, action) {
@@ -492,7 +498,8 @@ impl Logind {
                     verdict,
                 });
             }
-            Action::Wait(ns) => {
+            Action::Wait { id: wait, ns } => {
+                c.wait_id = wait;
                 let timer = match c.timer {
                     Some(t) => t,
                     None => match timer_create() {
@@ -503,7 +510,7 @@ impl Logind {
                         Err(e) => {
                             let n = c.n;
                             self.say(format_args!("console {n}: timer: {e:?}"));
-                            return Some(Fed::Waited);
+                            return Some(Fed::Waited(wait));
                         }
                     },
                 };
@@ -513,7 +520,7 @@ impl Logind {
                 if let Err(e) = armed {
                     let n = c.n;
                     self.say(format_args!("console {n}: timer: {e:?}"));
-                    return Some(Fed::Waited);
+                    return Some(Fed::Waited(wait));
                 }
             }
             Action::Flush => {

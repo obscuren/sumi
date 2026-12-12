@@ -56,6 +56,25 @@ pub const DIRECTORY: u32 = 32;
 /// to a mount unchanged (but `NODE`, which it refuses there).
 pub const OPEN_FLAGS: u32 = NODE | WRITE | CREATE | EXCLUSIVE | TRUNCATE | DIRECTORY;
 
+/// The flags that ask a server to write: [`WRITE`], [`CREATE`], [`EXCLUSIVE`] and
+/// [`TRUNCATE`]. A server that does not honour one must refuse an open that asks for it, not
+/// ignore it (phase 7.6 Task 7): a client that asked for a file to be written, made or cut must
+/// not be told it was opened.
+pub const WRITE_FLAGS: u32 = WRITE | CREATE | EXCLUSIVE | TRUNCATE;
+
+/// Why an open asking `flags` is refused by a server that honours `honoured`: `ACCESS_DENIED`
+/// if it asks for any of [`WRITE_FLAGS`] that `honoured` does not hold, else `None` (the server
+/// goes on). [`NODE`] and [`DIRECTORY`] are never refused here (they change what is opened, not
+/// whether it may be written), and a bit outside [`OPEN_FLAGS`] is not this function's concern:
+/// [`Open::decode`] refuses it as `BAD_MESSAGE` before any server sees it.
+pub const fn open_refused(flags: u32, honoured: u32) -> Option<Status> {
+    if flags & WRITE_FLAGS & !honoured != 0 {
+        Some(crate::from_error(sumi_abi::Error::AccessDenied))
+    } else {
+        None
+    }
+}
+
 /// The most `keep` paths of a [`Derive`].
 pub const MAX_KEEP: usize = 64;
 /// The most `add` paths of a [`Derive`] (a message carries at most 16 handles: the server end,

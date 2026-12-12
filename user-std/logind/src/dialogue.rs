@@ -26,7 +26,15 @@
 //!   password is asked clears the dialogue: echo on, the screen and its scrollback cleared
 //!   ([`CLEAR`], final re-review N3), the prompt again. While a password is being checked, or
 //!   during the delay, it changes nothing: the check runs to its end and the delay is never cut
-//!   short. There is no idle timeout at `password: ` (a follow-up).
+//!   short.
+//! - **Idle at `password: `** (phase 7.6 Task 7): entering the password prompt arms a wait of
+//!   `password_idle` ([`PASSWORD_IDLE_NS`], 60 s unless `logind` is told another). Every wait
+//!   has a number ([`Action::Wait`]) and the dialogue acts on [`Input::Waited`] only for the
+//!   wait it is in now, so a wait that fires late (after a line, or in another state) changes
+//!   nothing. If the idle wait fires before a line: what was typed is dropped, echo comes back
+//!   on, the screen and its scrollback are cleared ([`CLEAR`]: a half-typed password is not
+//!   left for the next person), `password idle on N` is logged (no name: the line may be
+//!   anything) and the login prompt comes again.
 //!
 //! The mark (invariant D8) is `login` exactly while the dialogue holds the console's input:
 //! from its start until a session starts (Review Focus 3); nothing after that sets it again.
@@ -46,6 +54,9 @@ pub const INCORRECT: &str = "login incorrect\n";
 pub const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
 /// What a login past [`SESSIONS_MAX`] prints.
 pub const TOO_MANY: &str = "too many sessions\n";
+/// How long the password prompt waits for a line before going back to the login prompt
+/// (decided: 60 s; `logind`'s argument `password_idle`, in seconds, says another).
+pub const PASSWORD_IDLE_NS: u64 = 60_000_000_000;
 /// The wait after a refused password before the dialogue goes on (decided: 2 s).
 pub const DELAY_NS: u64 = 2_000_000_000;
 /// The most sessions one user may have at once (spec §17).
@@ -114,6 +125,22 @@ pub fn session_zone(read: Result<Vec<u8>, String>) -> sumi_tz::Rule {
     sumi_config::console::load(read).0.timezone
 }
 
+/// The idle wait at the password prompt from `logind`'s arguments: `password_idle SECONDS`
+/// (the test configuration's 5), else [`PASSWORD_IDLE_NS`]. A value that is not a number of
+/// seconds from 1 to 3600 is not taken (the default stays).
+pub fn idle_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> u64 {
+    let mut args = args.into_iter();
+    while let Some(word) = args.next() {
+        if word == "password_idle" {
+            return match args.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(s) if (1..=3600).contains(&s) => s * 1_000_000_000,
+                _ => PASSWORD_IDLE_NS,
+            };
+        }
+    }
+    PASSWORD_IDLE_NS
+}
+
 /// A password as typed: cleared when dropped, and never shown by `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Password(pub Zeroizing<Vec<u8>>);
@@ -148,8 +175,9 @@ pub enum Input<'a> {
     Interrupt,
     /// The answer to the [`Action::Verify`] numbered `check`.
     Verified { check: u64, verdict: Verdict },
-    /// The [`Action::Wait`] is over.
-    Waited,
+    /// The [`Action::Wait`] numbered so is over (a number that is not the dialogue's current
+    /// wait changes nothing).
+    Waited(u64),
 }
 
 /// What the program does, in order.
@@ -173,8 +201,9 @@ pub enum Action {
         name: Zeroizing<String>,
         password: Password,
     },
-    /// Comes back as [`Input::Waited`] after this many nanoseconds.
-    Wait(u64),
+    /// Comes back as [`Input::Waited`] with `id` after `ns` nanoseconds. A new wait replaces
+    /// the one before it (one timer): the dialogue ignores the old number.
+    Wait { id: u64, ns: u64 },
     /// Drops what was typed and not read yet.
     Flush,
     /// Logs this line.
@@ -191,11 +220,11 @@ enum State {
     /// Asking for the name.
     Name,
     /// Asking for `name`'s password (`name` as typed, cleared when dropped).
-    Password { name: Zeroizing<String> },
+    Password { name: Zeroizing<String>, wait: u64 },
     /// The password is with `accountd` (check number `check`).
     Checking { name: Zeroizing<String>, check: u64 },
     /// Refused: waiting out the delay; `who` is what the log line names.
-    Delay { who: String },
+    Delay { who: String, wait: u64 },
     /// A session started.
     Done,
 }
@@ -207,6 +236,10 @@ pub struct Dialogue {
     state: State,
     /// The last check's number.
     checks: u64,
+    /// The last wait's number.
+    waits: u64,
+    /// The idle wait at the password prompt, in nanoseconds.
+    idle_ns: u64,
 }
 
 /// `line` without a final line break (`\n`, `\r\n` or `\r`).
@@ -231,7 +264,21 @@ impl Dialogue {
             console,
             state: State::Idle,
             checks: 0,
+            waits: 0,
+            idle_ns: PASSWORD_IDLE_NS,
         }
+    }
+
+    /// The same dialogue with another idle wait at the password prompt (`password_idle`).
+    pub fn with_password_idle(mut self, ns: u64) -> Dialogue {
+        self.idle_ns = ns;
+        self
+    }
+
+    /// The next wait's number.
+    fn next_wait(&mut self) -> u64 {
+        self.waits += 1;
+        self.waits
     }
 
     /// Whether the dialogue reads a line now (a name or a password): lines typed at other times
@@ -266,14 +313,25 @@ impl Dialogue {
             ),
             (State::Name, Input::Line(line)) => match chomp(line) {
                 [] => (State::Name, vec![Action::Write(LOGIN_PROMPT)]),
-                name => (
-                    State::Password {
-                        name: Zeroizing::new(String::from_utf8_lossy(name).into_owned()),
-                    },
-                    vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)],
-                ),
+                name => {
+                    let id = self.next_wait();
+                    (
+                        State::Password {
+                            name: Zeroizing::new(String::from_utf8_lossy(name).into_owned()),
+                            wait: id,
+                        },
+                        vec![
+                            Action::Echo(false),
+                            Action::Write(PASSWORD_PROMPT),
+                            Action::Wait {
+                                id,
+                                ns: self.idle_ns,
+                            },
+                        ],
+                    )
+                }
             },
-            (State::Password { name }, Input::Line(line)) => {
+            (State::Password { name, .. }, Input::Line(line)) => {
                 self.checks += 1;
                 let check = self.checks;
                 let password = Password(Zeroizing::new(chomp(line).to_vec()));
@@ -299,6 +357,18 @@ impl Dialogue {
             (State::Name, Input::Interrupt) => (
                 State::Name,
                 vec![Action::Write(CLEAR), Action::Write(LOGIN_PROMPT)],
+            ),
+            // Nobody typed a line in time: what was typed is dropped, and the screen is cleared.
+            // No name in the line: what was typed here may be anything.
+            (State::Password { wait, .. }, Input::Waited(id)) if id == wait => (
+                State::Name,
+                vec![
+                    Action::Flush,
+                    Action::Log(Level::Warn, format!("password idle on {n}")),
+                    Action::Echo(true),
+                    Action::Write(CLEAR),
+                    Action::Write(LOGIN_PROMPT),
+                ],
             ),
             (State::Password { .. }, Input::Interrupt) => (
                 State::Name,
@@ -327,23 +397,31 @@ impl Dialogue {
                         State::Done,
                         vec![Action::Mark(Mark::None), Action::Start(account)],
                     ),
-                    Verdict::Denied { known } => (
-                        State::Delay {
-                            who: who(&name, known),
-                        },
-                        vec![Action::Wait(DELAY_NS)],
-                    ),
+                    Verdict::Denied { known } => {
+                        let id = self.next_wait();
+                        (
+                            State::Delay {
+                                who: who(&name, known),
+                                wait: id,
+                            },
+                            vec![Action::Wait { id, ns: DELAY_NS }],
+                        )
+                    }
                     Verdict::Failed { why, known } => {
                         let who = who(&name, known);
                         let line = format!("cannot check the password for {who} on {n}: {why}");
+                        let id = self.next_wait();
                         (
-                            State::Delay { who },
-                            vec![Action::Log(Level::Warn, line), Action::Wait(DELAY_NS)],
+                            State::Delay { who, wait: id },
+                            vec![
+                                Action::Log(Level::Warn, line),
+                                Action::Wait { id, ns: DELAY_NS },
+                            ],
                         )
                     }
                 }
             }
-            (State::Delay { who }, Input::Waited) => (
+            (State::Delay { who, wait }, Input::Waited(id)) if id == wait => (
                 State::Name,
                 vec![
                     Action::Flush,
@@ -492,6 +570,11 @@ mod tests {
         check.expect("the password goes to accountd")
     }
 
+    /// The input for the dialogue's current wait (the last one it numbered).
+    fn wait_over(d: &Dialogue) -> Input<'static> {
+        Input::Waited(d.waits)
+    }
+
     fn writes(actions: &[Action]) -> Vec<&'static str> {
         actions
             .iter()
@@ -523,7 +606,17 @@ mod tests {
             vec![Action::Write(LOGIN_PROMPT)]
         );
         let a = d.step(Input::Line(b"test\r\n"));
-        assert_eq!(a, vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)]);
+        assert_eq!(
+            a,
+            vec![
+                Action::Echo(false),
+                Action::Write(PASSWORD_PROMPT),
+                Action::Wait {
+                    id: 1,
+                    ns: PASSWORD_IDLE_NS
+                }
+            ]
+        );
         let a = d.step(Input::Line(b"sumi-test-password\n"));
         assert_eq!(a[0], Action::Write("\n"));
         assert_eq!(a[1], Action::Echo(true));
@@ -545,11 +638,17 @@ mod tests {
             check,
             verdict: Verdict::Denied { known: true },
         });
-        assert_eq!(a, vec![Action::Wait(DELAY_NS)]);
+        assert_eq!(
+            a,
+            vec![Action::Wait {
+                id: 2,
+                ns: DELAY_NS
+            }]
+        );
         // The delay is not cut short, and nothing is read meanwhile.
         assert!(!d.wants_line());
         assert_eq!(d.step(Input::Interrupt), vec![]);
-        let a = d.step(Input::Waited);
+        let a = d.step(wait_over(&d));
         assert_eq!(
             a,
             vec![
@@ -580,11 +679,14 @@ mod tests {
                     Level::Warn,
                     "cannot check the password for test on 2: BUSY".into()
                 ),
-                Action::Wait(DELAY_NS),
+                Action::Wait {
+                    id: 4,
+                    ns: DELAY_NS
+                },
             ]
         );
         assert_eq!(
-            writes(&d.step(Input::Waited)),
+            writes(&d.step(wait_over(&d))),
             vec![CLEAR, INCORRECT, LOGIN_PROMPT]
         );
         // An answer to an old check, or one that comes twice, changes nothing.
@@ -625,7 +727,7 @@ mod tests {
             check,
             verdict: Verdict::Denied { known: false },
         }));
-        let waited = d.step(Input::Waited);
+        let waited = d.step(wait_over(&d));
         assert!(
             waited.contains(&Action::Log(
                 Level::Warn,
@@ -652,7 +754,7 @@ mod tests {
             "cannot check the password for unknown user on 2: BUSY".into()
         )));
         all.extend(failed);
-        all.extend(d.step(Input::Waited));
+        all.extend(d.step(wait_over(&d)));
         let text = format!("{all:?}");
         assert!(!text.contains(TYPED), "{text}");
     }
@@ -674,7 +776,14 @@ mod tests {
         // The next line is a name.
         assert_eq!(
             d.step(Input::Line(b"test")),
-            vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)]
+            vec![
+                Action::Echo(false),
+                Action::Write(PASSWORD_PROMPT),
+                Action::Wait {
+                    id: 2,
+                    ns: PASSWORD_IDLE_NS
+                }
+            ]
         );
         // At the name: the prompt again, echo untouched.
         let mut d = Dialogue::new(2);
@@ -734,7 +843,7 @@ mod tests {
             check,
             verdict: Verdict::Denied { known: true },
         });
-        all.extend(d.step(Input::Waited));
+        all.extend(d.step(wait_over(&d)));
         all.extend(d.step(Input::Interrupt));
         assert!(!all.iter().any(|x| matches!(x, Action::Mark(_))), "{all:?}");
         assert!(d.holds_input());
@@ -756,7 +865,7 @@ mod tests {
         let mut after = d.step(Input::Start);
         after.extend(d.step(Input::Line(b"test")));
         after.extend(d.step(Input::Interrupt));
-        after.extend(d.step(Input::Waited));
+        after.extend(d.step(wait_over(&d)));
         after.extend(d.step(Input::Verified {
             check,
             verdict: Verdict::Denied { known: true },
@@ -803,5 +912,107 @@ mod tests {
     fn password_debug_shows_nothing() {
         let p = Password(Zeroizing::new(PASSWORD.to_vec()));
         assert_eq!(format!("{p:?}"), "Password(..)");
+    }
+
+    /// Phase 7.6 Task 7: a password prompt nobody answers goes back to the login prompt with
+    /// the screen cleared (what was typed is dropped, echo is on again).
+    #[test]
+    fn password_idle_comes_from_the_arguments() {
+        assert_eq!(idle_from_args([]), PASSWORD_IDLE_NS);
+        assert_eq!(idle_from_args(["password_idle", "5"]), 5_000_000_000);
+        for bad in [
+            ["password_idle", "0"],
+            ["password_idle", "x"],
+            ["password_idle", "99999"],
+        ] {
+            assert_eq!(idle_from_args(bad), PASSWORD_IDLE_NS, "{bad:?}");
+        }
+        assert_eq!(idle_from_args(["password_idle"]), PASSWORD_IDLE_NS);
+    }
+
+    #[test]
+    fn password_idle_returns_to_login() {
+        let mut d = Dialogue::new(2).with_password_idle(5_000_000_000);
+        d.step(Input::Start);
+        let a = d.step(Input::Line(b"test\n"));
+        assert_eq!(
+            a.last(),
+            Some(&Action::Wait {
+                id: 1,
+                ns: 5_000_000_000
+            })
+        );
+        let a = d.step(Input::Waited(1));
+        assert_eq!(
+            a,
+            vec![
+                Action::Flush,
+                Action::Log(Level::Warn, "password idle on 2".into()),
+                Action::Echo(true),
+                Action::Write(CLEAR),
+                Action::Write(LOGIN_PROMPT)
+            ]
+        );
+        // The name prompt again: a name is asked, and the dialogue still holds the input.
+        assert!(d.wants_line() && d.holds_input());
+        let a = d.step(Input::Line(b"test\n"));
+        assert!(
+            matches!(a.last(), Some(Action::Wait { id: 2, .. })),
+            "{a:?}"
+        );
+        // The default is 60 s.
+        let mut d = at_password();
+        d.step(Input::Interrupt);
+        let a = d.step(Input::Line(b"test\n"));
+        assert_eq!(
+            a.last(),
+            Some(&Action::Wait {
+                id: 2,
+                ns: PASSWORD_IDLE_NS
+            })
+        );
+        assert_eq!(PASSWORD_IDLE_NS, 60_000_000_000);
+    }
+
+    /// A line that came before the idle wait fired is the answer: the wait that fires after it
+    /// (the check runs) changes nothing, and the check goes on to its end.
+    #[test]
+    fn line_just_before_the_timeout_wins() {
+        let mut d = at_password();
+        let check = type_password(&mut d, b"wrong\n");
+        assert_eq!(d.step(Input::Waited(1)), vec![]);
+        assert!(d.holds_input() && !d.wants_line());
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied { known: true },
+        });
+        assert!(
+            matches!(a.as_slice(), [Action::Wait { id: 2, .. }]),
+            "{a:?}"
+        );
+    }
+
+    /// A wait that is not the current one is ignored: the idle wait's number during the
+    /// refusal's 2 s delay (the delay is not cut short), and the delay's number at the next
+    /// password prompt (the new idle wait is not cut short either).
+    #[test]
+    fn stale_wait_is_ignored() {
+        let mut d = at_password();
+        let check = type_password(&mut d, b"wrong\n");
+        d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied { known: true },
+        });
+        // In the delay (wait 2): wait 1 is old.
+        assert_eq!(d.step(Input::Waited(1)), vec![]);
+        assert!(!d.wants_line());
+        assert!(!d.step(Input::Waited(2)).is_empty());
+        // At a new password prompt (wait 3): the delay's number again, and a number from nowhere.
+        d.step(Input::Line(b"test\n"));
+        assert!(d.wants_line());
+        assert_eq!(d.step(Input::Waited(2)), vec![]);
+        assert_eq!(d.step(Input::Waited(99)), vec![]);
+        assert!(d.wants_line());
+        assert!(!d.step(Input::Waited(3)).is_empty());
     }
 }

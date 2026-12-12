@@ -1973,6 +1973,29 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "sudo killed",
     },
+    // Phase 7.6 Task 7 (i1): console 5's dialogue, a name typed, then nothing: the password
+    // prompt (`password_idle = 5` in `user/testconf/login.conf`; 60 s shipped) gives up after
+    // 5 s, not before 3 (the screen is cleared and the login prompt comes again; the dialogue's
+    // host tests pin the clearing). The prompt is back at the name: a name and a password typed
+    // after it are refused as an unknown user, where a dialogue still at `password: ` would have
+    // read `x` as `guest`'s password. No session is needed, so no Fude is.
+    qemu::Step::Monitor("sendkey ctrl-alt-f5"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 5 matches its buffer",
+    },
+    qemu::Step::Type("guest\n"),
+    qemu::Step::NotWithin(3),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "password idle on 5",
+    },
+    qemu::Step::Type("x\n"),
+    qemu::Step::Type("y\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "login incorrect for unknown user on 5",
+    },
 ];
 
 /// The most milliseconds one password check may take in the login boot (ruling T2-I2): a
@@ -4478,6 +4501,12 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   the interactive shell's own job line (`[1]+`, a tab and the pid, which goes to the
 ///   group's stderr too): `j13s.out: 0`. Seen failing with `given_fds` taken out of
 ///   `run_sumi` (`j13e.out: error: bad file descriptor: 3`).
+/// - **j14** (phase 7.6 Task 7, spec §5.7): `{ for i in {1..140}; do sleep 40 & done; } 2>j14.out`:
+///   a start refused for memory prints `not enough memory` (`j14.out: error: failed to execute
+///   command 'sleep': not enough memory`; before Task 4b the kernel's `NoMemory` read
+///   `NoMemory (os error -3)`). The session's frames run out at about 65 sleeps, before its 128
+///   processes; the kernel's refusal is the same `NoMemory` for both. Last: the sleeps outlive
+///   the script.
 const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Type("cd /tmp; echo go > j0.out; cat > j1.out; cat > j1b.out\n"),
     qemu::Step::Expect {
@@ -4643,6 +4672,15 @@ const FUDE_JOBS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "j13s.out: 0",
+    },
+    // Phase 7.6 Task 7 (j14): a start refused for memory reads `not enough memory`. 140 `sleep &`
+    // in one line: the session's room runs out (its frames, at about 65 sleeps; the process cap
+    // of 128 is behind it) and each refused start says so in the group's stderr, `j14.out`.
+    // Last: the sleeps outlive the script.
+    qemu::Step::Type("{ for i in {1..140}; do sleep 40 & done; } 2>j14.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j14.out: error: failed to execute command 'sleep': not enough memory",
     },
 ];
 
@@ -8762,7 +8800,8 @@ mod tests {
                 "j11s.out: 0",
                 "j12s.out: 0 1",
                 "j13.out: three",
-                "j13s.out: 0"
+                "j13s.out: 0",
+                "j14.out: error: failed to execute command 'sleep': not enough memory"
             ]
         );
         // Task 5b: j5's pipelines have 20 stages (`echo` and 19 programs, 18 `cat`s made by
