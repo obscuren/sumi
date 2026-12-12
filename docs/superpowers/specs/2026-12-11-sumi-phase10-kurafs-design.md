@@ -495,6 +495,22 @@ No process, root included, can name it, so none can read or change it; F1 still 
 size counts against the system reserve's side of the pool, and its configuration may give it a
 limit (`storage = own 16M`). [proposal: the line's spelling and the limit]
 
+**Where it is "mounted"** (owner's question, 2026-12-12): only in the view of the one service it
+belongs to (namespaces are per process, OS design §5.3). [proposal]
+1. `kurafsd` publishes `storage:/admin/kurafs-storage`, kept only in `init`'s view: no session,
+   `privd` or `sudo` program has it.
+2. When `init` (or a supervisor under it) starts a service whose configuration says
+   `storage = own`, it opens `service/NAME` through that node and hands the directory connection
+   to the service as the start handle `storage`, as it hands grants today; `sumi-config` refuses
+   `storage` where it is not configured.
+3. The service binds it in its own view at `/own` (`accountd` reads `/own/passwd`, `/own/group`,
+   `/own/hashes`). `/own` exists in no other view, so `sudo ls /own` finds nothing.
+4. A service passes neither the connection nor a view holding `/own` to anything it starts (as A6
+   holds for `privd`).
+5. In rescue, `kurafsd` mounts the whole pool read-only, service volumes included, at
+   `/pool/service/NAME` (§8.3).
+6. `kurafsd` starts from the boot module before `accountd` (§8.3's early set).
+
 **Why** (the builder check's question 1 and the owner's "this feels bolted on"): putting the
 password hashes in a root-only `/etc/shadow` would let `sudo cat` read them, against A1; a private
 place for `accountd` alone would be a special case. Fuchsia shows the general form: each component
