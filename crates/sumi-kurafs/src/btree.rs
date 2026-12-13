@@ -688,15 +688,37 @@ fn walk_in<D: Disk>(
     Ok(())
 }
 
+/// What a [`drain`] does with a node that reads the disk's `Io`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OnIo<'a> {
+    /// The drain stops before it ([`DrainEnd::Stalled`]), unless its address is one of these
+    /// (nodes given up): those are visited unread, as a node that does not read is.
+    Stall { give_up: &'a [u64] },
+    /// Every such node is visited unread (the tests' listings of what a dead tree holds).
+    #[cfg(test)]
+    Skip,
+}
+
+impl OnIo<'_> {
+    /// Whether the node at `addr`, reading `Io`, is visited unread.
+    fn skips(self, addr: u64) -> bool {
+        match self {
+            OnIo::Stall { give_up } => give_up.contains(&addr),
+            #[cfg(test)]
+            OnIo::Skip => true,
+        }
+    }
+}
+
 /// Where a [`drain`] is: the tree, the cursor, what the visits so far weighed and the most they
-/// may, whether a node reading `Io` is visited unread, and the node it stopped at when not.
+/// may, what a node reading `Io` gets, and the node it stopped at.
 struct DrainState<'w> {
     tree: u64,
     cursor: Key,
     used: u64,
     budget: u64,
     weigh: &'w Weigh<'w>,
-    give_up: bool,
+    on_io: OnIo<'w>,
     stalled: Option<u64>,
 }
 
@@ -741,10 +763,11 @@ pub(crate) type Weigh<'a> = dyn Fn(&Node) -> u64 + 'a;
 /// completes above it (at most `MAX_HEIGHT` visits whatever the budget), unless a node reads
 /// `Io`. Returns [`DrainEnd::Done`] once the root is visited; otherwise `cursor` says where to
 /// go on. A node that does not read as `tree`'s (`Damaged`) is visited without its children,
-/// and so, with `give_up`, is one that reads the disk's `Io`. Without `give_up` such a node is
-/// not visited: the drain stops before it, [`DrainEnd::Stalled`], with `cursor` at its entry key
-/// (as it was, for the root, or when the cursor is past that key already). Any other error is
-/// returned (`cursor` is then as it was).
+/// and so is one that reads the disk's `Io` when `on_io` skips it ([`OnIo`]: a node given up,
+/// or every one). Any other node reading `Io` is not visited: the drain stops before it,
+/// [`DrainEnd::Stalled`], with `cursor` at its entry key (as it was, for the root, or when the
+/// cursor is past that key already). Any other error is returned (`cursor` is then as it
+/// was).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drain<D: Disk>(
     store: &mut Store<D>,
@@ -753,7 +776,7 @@ pub(crate) fn drain<D: Disk>(
     cursor: &mut Key,
     budget: u64,
     weigh: &Weigh<'_>,
-    give_up: bool,
+    on_io: OnIo<'_>,
     f: &mut Drained<'_>,
 ) -> Result<DrainEnd, Error> {
     let mut st = DrainState {
@@ -762,7 +785,7 @@ pub(crate) fn drain<D: Disk>(
         used: 0,
         budget,
         weigh,
-        give_up,
+        on_io,
         stalled: None,
     };
     let Reached::Visit(node) = read_drained(store, &st, root, Expect::ROOT)? else {
@@ -781,12 +804,12 @@ pub(crate) fn drain<D: Disk>(
 enum Reached {
     /// The node, or `None` when it does not read and is visited without its children.
     Visit(Option<Node>),
-    /// It read the disk's `Io` and the drain does not give up on it: the drain stops before it.
+    /// It read the disk's `Io` and the drain does not skip it: the drain stops before it.
     Stall,
 }
 
-/// The node at `ptr` for a drain: `Visit(None)` when it does not read (`Damaged`, or with
-/// `give_up` the disk's `Io`), `Stall` when it reads `Io` without `give_up`.
+/// The node at `ptr` for a drain: `Visit(None)` when it does not read (`Damaged`, or the disk's
+/// `Io` when the drain's [`OnIo`] skips it), `Stall` when it reads `Io` otherwise.
 fn read_drained<D: Disk>(
     store: &mut Store<D>,
     st: &DrainState,
@@ -796,7 +819,9 @@ fn read_drained<D: Disk>(
     match read_node(store, st.tree, ptr, expect) {
         Ok(node) => Ok(Reached::Visit(Some(node))),
         Err(Error::Damaged(_)) => Ok(Reached::Visit(None)),
-        Err(Error::Disk(crate::DiskError::Io)) if st.give_up => Ok(Reached::Visit(None)),
+        Err(Error::Disk(crate::DiskError::Io)) if st.on_io.skips(ptr.addr) => {
+            Ok(Reached::Visit(None))
+        }
         Err(Error::Disk(crate::DiskError::Io)) => Ok(Reached::Stall),
         Err(e) => Err(e),
     }

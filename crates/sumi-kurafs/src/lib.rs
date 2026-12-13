@@ -198,9 +198,11 @@ pub enum Event {
     /// failed: it stays pending with its wipe flag (never freed unzeroed) and is tried again at
     /// the next commit or open (R26). `addr` is its first logical block.
     WipeFailed { addr: u64 },
-    /// Shortening the keep did not reach the disk (a slot's zero write, or the flush after the
-    /// zero writes, failed): it released nothing, and the next commit tries again (R26). Roots
-    /// whose slots did take the zeros are gone.
+    /// Shortening the keep did not go through: after the writes that are durable, a root below
+    /// the floor still counts, because a picked copy refused its write (the zeros, or the newest
+    /// root's slot written over a stale timed copy, R37) or the flush after the writes failed.
+    /// It released nothing, and the next commit tries again (R26). Roots whose slots did take
+    /// their writes are gone.
     ShortenFailed,
     /// The walk that frees a removed volume's tree met a pointer it could not release (the
     /// block is pending already, not allocated, in a chunk of the wrong kind, or reached a

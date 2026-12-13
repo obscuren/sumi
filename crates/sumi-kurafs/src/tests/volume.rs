@@ -622,6 +622,74 @@ fn a_dead_node_that_never_reads_is_given_up() {
     p.commit(t).unwrap();
 }
 
+#[test]
+fn giving_up_skips_only_the_node_given_up() {
+    // Item 20: the commit that gives up a node reading `Io` gives up that node only. Another
+    // node reading `Io` there (here the root, met first) still stops the walk, is not skipped,
+    // and gets tries of its own; the node given up keeps its count, so once the root reads
+    // again the next commit gives the node up at once.
+    use crate::Event;
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let (v, node, below) = tall(&mut p);
+    let root = p.vols.live[&v.0].disk_root.unwrap();
+    let saved: Vec<(u64, Vec<u8>)> = copies(&p, &root)
+        .into_iter()
+        .map(|at| {
+            let off = at * BLOCK as u64;
+            let bytes = &p.store.disk().image()[off as usize..][..BLOCK];
+            (off, bytes.to_vec())
+        })
+        .collect();
+    assert_eq!(saved.len(), 2, "both copies of the root");
+    for at in copies(&p, &node) {
+        p.disk_mut().fail_reads(at * BLOCK as u64, BLOCK as u64);
+    }
+    p.remove_volume(v).unwrap();
+    p.take_events();
+    // The commit that removes it and 8 that try the node: the next one would give it up.
+    let mut t = 20 * S;
+    for _ in 1..=9 {
+        p.commit(t).unwrap();
+        t += 10 * S;
+    }
+    assert_eq!(dead(&p), std::vec![v]);
+    // From here the root reads `Io` too: three commits stop before it, the first of them the
+    // one that gives up the node.
+    for (off, _) in &saved {
+        p.disk_mut().fail_reads(*off, BLOCK as u64);
+    }
+    for c in 1..=3 {
+        p.commit(t).unwrap();
+        t += 10 * S;
+        assert_eq!(dead(&p), std::vec![v], "after the root's try {c}");
+    }
+    let events = p.take_events();
+    assert!(
+        !events.contains(&Event::DeadSkipped { addr: root.addr })
+            && !events.contains(&Event::DeadSkipped { addr: node.addr }),
+        "{events:?}"
+    );
+    // The root reads again: the next commit meets the node and gives it up at once.
+    for (off, bytes) in &saved {
+        p.disk_mut().write(*off, bytes).unwrap();
+    }
+    let t = walk_out(&mut p, t, 10);
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DeadSkipped { addr: node.addr })
+            && !events.contains(&Event::DeadSkipped { addr: root.addr }),
+        "{events:?}"
+    );
+    // Only the node and what only it reaches leak; the root was released.
+    let t = idle(&mut p, t, 80, 10);
+    let r = p.check().unwrap();
+    assert!(
+        r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 1 + below,
+        "{r:?}, {below} blocks below the node"
+    );
+    p.commit(t).unwrap();
+}
+
 /// Item 88 (R33): a hostile dead tree whose root names a node of a live volume's tree. That
 /// node fails the dead tree's tree-id check, so it does not read as the dead tree's own: it is
 /// skipped (`DeadSkipped`), never released, and the live volume keeps every entry. The check

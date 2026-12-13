@@ -29,8 +29,8 @@
 //!    which then stops counting (ring.rs, R29). When no copy lands, the same trees are written
 //!    again under the next number, at most 4 numbers, and then the commit fails (`write_slot`).
 //! 4. Flushes. Commit `N` (or the number it was retried under) is durable; `commit` returns
-//!    `Ok(N)` after the steps that follow it (a shortened keep, the release: below), which never
-//!    fail it or the pool (R26).
+//!    the durable number (`N`, or above it after a refusal) after the steps that follow it (a
+//!    shortened keep, the release: below), which never fail it or the pool (R26).
 //!
 //! The recorded time is `now_ns` while that is not behind the time of the newest root; behind it,
 //! the newest time plus the clock's step since this session's last commit (nothing when it went
@@ -1282,8 +1282,17 @@ impl<D: Disk> Pool<D> {
     /// tree, and a dead volume's walk puts or deletes its `TY_DEAD_VOLUME` item whenever it
     /// releases anything (one stopped before a node reading `Io`, with nothing visited, releases
     /// nothing and leaves the item as it was: R33).
+    ///
+    /// Blocks retired under this commit (`pend_new` not empty) also make it due. Today every
+    /// path that retires a block also dirties the pool tree, so this changes nothing; it guards
+    /// that invariant. Without it, a future path that retired blocks with a clean pool tree
+    /// would make the commit idle, and its slot would name older trees that still reach blocks
+    /// just retired under `n` (K1).
     fn metadata_due(&self) -> bool {
-        self.pool_tree.is_dirty() || self.chunk_tree.is_dirty() || self.space_rebuilt.is_some()
+        self.pool_tree.is_dirty()
+            || self.chunk_tree.is_dirty()
+            || self.space_rebuilt.is_some()
+            || !self.pend_new.is_empty()
     }
 
     /// Step 1 of a commit: every dirty tree and bitmap written as commit `n`. Returns whether it

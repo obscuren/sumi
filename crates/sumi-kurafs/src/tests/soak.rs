@@ -639,9 +639,8 @@ impl Soak<'_> {
             // The first cut at a write of this commit (or of the next, when this one writes
             // fewer than the last). The second inside its slot writes (the recent position in
             // ring A and ring B, then a timed one: one to three writes after its first flush),
-            // or one to three writes after its
-            // second flush (in the wipe of released service blocks, else in the next commit's
-            // first writes).
+            // or one to three writes after its second flush (in the wipe of released service
+            // blocks, else in the next commit's first writes).
             if self.cut_at.is_empty() {
                 let (f, w) = (1 + self.rng.below(2), 1 + self.rng.below(3));
                 self.p().disk_mut().after_flush = Some((f, w));

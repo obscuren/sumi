@@ -56,14 +56,15 @@
 //! skipped as above, with what is below it: it may be a live tree's. One that reads the disk's
 //! `Io` (a bad sector may read later) stops the walk before it, the cursor not past it, and is
 //! tried again at each commit while the dead volumes after it wait; after [`DEAD_IO_TRIES`]
-//! commits stopped at the same cursor in this session, the next commit gives it up and skips it
-//! as damage. A step that stops with nothing visited and the cursor where it was changes
-//! nothing: no item written, nothing released. File data is released unread (a data block
-//! records no owner): a hostile dead leaf naming another file's extent frees it, and the check
-//! reports that extent (K8).
+//! commits stopped before it at the same cursor in this session, the next commit that meets it
+//! gives it up and skips it as damage. Each node counts its own tries: in the commit that gives
+//! one up, another node reading `Io` still stops the walk. A step that stops with nothing
+//! visited and the cursor where it was changes nothing: no item written, nothing released. File
+//! data is released unread (a data block records no owner): a hostile dead leaf naming another
+//! file's extent frees it, and the check reports that extent (K8).
 
 use crate::allocator::{Need, Purpose};
-use crate::btree::{DrainEnd, Tree, drain};
+use crate::btree::{DrainEnd, OnIo, Tree, drain};
 use crate::chunks::ChunkKind;
 use crate::data::{Dirt, leaf_extents, weigh};
 use crate::dir::{bucket, scan_bucket};
@@ -174,6 +175,18 @@ struct NewVolume {
     created: u64,
 }
 
+/// Where the dead walk stopped before a node reading `Io`: the dead volume, the cursor it
+/// stopped at, and for each node it stopped before at that cursor, how many commits stopped
+/// before it. A node is given up once [`DEAD_IO_TRIES`] commits stopped before it; each node
+/// counts its own tries. The nodes that can stop a walk at one cursor lie on the path to it, so
+/// the list stays short; it starts again when the volume or the cursor changes.
+#[derive(Debug, Clone)]
+struct Stalled {
+    vol: u64,
+    cursor: Key,
+    tries: Vec<(u64, u32)>,
+}
+
 /// The pool's volumes.
 #[derive(Debug, Default)]
 pub(crate) struct Volumes {
@@ -183,10 +196,9 @@ pub(crate) struct Volumes {
     next_id: u64,
     /// The commit whose volume phase walked the dead volumes (a retried phase walks once).
     walked: Option<u64>,
-    /// The dead volume whose walk last stopped before a node reading `Io`, the cursor it stopped
-    /// at, and how many commits in a row stopped there (this session only: an open starts
-    /// counting again).
-    stalled: Option<(u64, Key, u32)>,
+    /// Where the dead walk last stopped before a node reading `Io` (this session only: an open
+    /// starts counting again).
+    stalled: Option<Stalled>,
     /// Tests: every name hashes to this (to force cookie collisions).
     #[cfg(test)]
     pub(crate) hash_hook: Option<u64>,
@@ -762,11 +774,13 @@ impl<D: Disk> Pool<D> {
     /// another tree's: R33) is skipped with [`Event::DeadSkipped`], as is a pointer it cannot
     /// release (pending already, not allocated, in a chunk of the wrong kind, reached twice):
     /// the cursor moves past them (R27). A node that reads the disk's `Io` stops the walk before
-    /// it instead, and is tried again at each commit; after [`DEAD_IO_TRIES`] commits stopped at
-    /// the same cursor in this session, the next one gives it up and skips it. The step puts or
-    /// deletes the volume's `TY_DEAD_VOLUME` item whenever it visits anything or moves the
-    /// cursor, so the pool tree is dirty whenever it retired a block (`metadata_due` in pool.rs);
-    /// a step that stops with nothing visited and the cursor where it was changes nothing.
+    /// it instead, and is tried again at each commit; after [`DEAD_IO_TRIES`] commits stopped
+    /// before it at the same cursor in this session, the next one that meets it gives it up and
+    /// skips it. Only that node is given up: another node reading `Io` in that commit stops the
+    /// walk and counts tries of its own ([`Stalled`]). The step puts or deletes the volume's
+    /// `TY_DEAD_VOLUME` item whenever it visits anything or moves the cursor, so the pool tree is
+    /// dirty whenever it retired a block (`metadata_due` in pool.rs); a step that stops with
+    /// nothing visited and the cursor where it was changes nothing.
     fn free_dead(&mut self, n: u64) -> Result<(), Error> {
         if self.vols.walked == Some(n) {
             return Ok(());
@@ -776,10 +790,16 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         };
         let d = d.clone();
-        let give_up = self
-            .vols
-            .stalled
-            .is_some_and(|(at, c, k)| (at, c) == (id, d.cursor) && k >= DEAD_IO_TRIES);
+        // The nodes stopped before at this cursor in `DEAD_IO_TRIES` commits: given up.
+        let give_up: Vec<u64> = match &self.vols.stalled {
+            Some(s) if (s.vol, s.cursor) == (id, d.cursor) => s
+                .tries
+                .iter()
+                .filter(|&&(_, k)| k >= DEAD_IO_TRIES)
+                .map(|&(addr, _)| addr)
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut cursor = d.cursor;
         let mut visited: Vec<BlockPtr> = Vec::new();
         let mut unread: Vec<u64> = Vec::new();
@@ -792,7 +812,7 @@ impl<D: Disk> Pool<D> {
             &mut cursor,
             budget,
             &weigh,
-            give_up,
+            OnIo::Stall { give_up: &give_up },
             &mut |p, node| {
                 match node {
                     Some(node) => {
@@ -822,12 +842,20 @@ impl<D: Disk> Pool<D> {
             }
         }
         self.vols.stalled = match end {
-            DrainEnd::Stalled { .. } => {
-                let tries = match self.vols.stalled {
-                    Some((at, c, k)) if (at, c) == (id, cursor) => k.saturating_add(1),
-                    _ => 1,
+            DrainEnd::Stalled { addr } => {
+                let mut tries = match self.vols.stalled.take() {
+                    Some(s) if (s.vol, s.cursor) == (id, cursor) => s.tries,
+                    _ => Vec::new(),
                 };
-                Some((id, cursor, tries))
+                match tries.iter_mut().find(|(at, _)| *at == addr) {
+                    Some((_, k)) => *k = k.saturating_add(1),
+                    None => tries.push((addr, 1)),
+                }
+                Some(Stalled {
+                    vol: id,
+                    cursor,
+                    tries,
+                })
             }
             DrainEnd::Done | DrainEnd::More => None,
         };
@@ -913,7 +941,7 @@ impl<D: Disk> Pool<D> {
             &mut cursor,
             u64::MAX,
             &|_| 1,
-            true,
+            OnIo::Skip,
             &mut |p, node| {
                 let node = node.ok_or(Error::Invalid)?;
                 out.push(*p);

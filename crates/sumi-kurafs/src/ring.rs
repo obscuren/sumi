@@ -32,8 +32,10 @@
 //! and its old root still counts (R30). A shortening never zeroes the twin that keeps a stale
 //! timed copy out: it writes the newest root's slot there (R37), and a read-write rewind to `r`
 //! writes `r`'s slot over such a twin above `r` (R40); the rotation goes on after that
-//! position. A stale copy whose twin is lost (torn by a power cut, or reading `Io` at open)
-//! counts again until the next timed write at its position (R38).
+//! position. The one exception is accepted (R39): a failed flush after that write leaves the
+//! twin blind, and the stale root counts until the next timed write at its position. A stale
+//! copy whose twin is lost (torn by a power cut, or reading `Io` at open) counts again until the
+//! next timed write at its position (R38).
 //!
 //! A position whose block reads fail with a disk error (not a bad slot) in **both** copies at
 //! open is **blind**: it may hold a root nobody could read, so it counts as a kept root of commit

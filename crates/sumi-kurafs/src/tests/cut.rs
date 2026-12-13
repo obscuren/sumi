@@ -236,6 +236,10 @@ fn cut_while_a_slot_is_refused() {
             let mut cut = disk.power_cut(&mut Rng::new(k * 1000 + seed + 1));
             let mut q =
                 Pool::open(&mut cut, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            // A commit that returned 5 is durable: its retry flushed the slot before returning.
+            if r == Ok(5) {
+                assert_eq!(q.last_commit(), 5, "{what}");
+            }
             match q.last_commit() {
                 3 => assert_eq!(items(&mut q), ok, "{what}"),
                 5 => assert_eq!(items(&mut q), next, "{what}"),
