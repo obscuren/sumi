@@ -1245,6 +1245,8 @@ A block released in commit `N` becomes free when no kept root has a commit below
 - **Recent roots.** The ring keeps the 64 newest commits (positions 0–63). `N - 1`, the last root that holds the block, stays kept until `N + 63` takes its position, so the release comes at `(N - 1) + 64` (R13).
 - **Timed roots.** The ring also keeps up to 10 timed roots, written at most every 30 s. A new one replaces the oldest timed root only when the second-oldest is at least 300 s older than this commit (R11). So once the pool is 5 minutes old its oldest kept root is too, and a freed block waits at least 64 commits and at least 300 s of commit time.
 
+The recorded time is `max(now, previous)` while the clock is ahead; while it is behind, the recorded time advances by the clock's steps since this session's last commit (R31): a clock that jumps forward and then runs on at its old rate costs the record one step, not the jump, and one that jumps back does not stop the record. After an open there is no earlier reading, so a commit with the clock behind is recorded at the newest root's time. `record_time`, `commit` pool.rs.
+
 A read-write rewind (`open_at`) drops the roots newer than the one it opens. What only those roots reached was never allocated in the root opened.
 
 The keep is shortened in two cases:

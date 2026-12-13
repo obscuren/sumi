@@ -25,7 +25,10 @@
 //!    `Ok(N)` after the steps that follow it (a shortened keep, the release: below), which never
 //!    fail it or the pool (R26).
 //!
-//! The recorded time is `max(now_ns, the time of the newest root)`, so it never goes back. A cut
+//! The recorded time is `now_ns` while that is not behind the time of the newest root; behind it,
+//! the newest time plus the clock's step since this session's last commit (nothing when it went
+//! back, or when there is no earlier reading), so it never goes back and follows the clock's
+//! steps, not its jumps (`record_time`, K4). A cut
 //! before the second flush leaves the old root: every block step 1 wrote was free in every kept
 //! root, and the slot positions written hold the oldest recent root and the oldest timed one,
 //! never the root this commit stands on (a retry, at most 3 numbers past `N`, takes the position
@@ -287,6 +290,8 @@ pub struct Pool<D: Disk> {
     last_slot: Option<(Held, Box<[u8; BLOCK]>)>,
     /// The time to record at least: no commit records an earlier one than a root it has seen.
     time: u64,
+    /// The caller's `now_ns` at this session's last durable commit; `None` after an open.
+    clock: Option<u64>,
     /// The lowest number the next commit may take.
     next: u64,
     compat: u64,
@@ -474,6 +479,7 @@ impl<D: Disk> Pool<D> {
             last: 0,
             last_slot: None,
             time: opts.now_ns,
+            clock: Some(opts.now_ns),
             next: 0,
             compat: 0,
             ro_compat: 0,
@@ -563,6 +569,7 @@ impl<D: Disk> Pool<D> {
                 (held, Box::new(bytes))
             }),
             time,
+            clock: None,
             // Set below, once the rewind has dropped the newer roots.
             next: 0,
             compat: slot.compat,
@@ -1013,20 +1020,36 @@ impl<D: Disk> Pool<D> {
         Ok(self.next)
     }
 
-    /// Makes every change so far durable as a new root, recorded at `max(now_ns, the newest
-    /// root's time)`; returns its commit number, which is above the one asked for when the disk
+    /// Makes every change so far durable as a new root, recorded at `record_time(now_ns)`; returns its commit number, which is above the one asked for when the disk
     /// refused that number's slot writes (`write_slot`). See the module header. An error means
     /// the commit's slot did not become durable (and fails the pool); what follows a durable
     /// slot never makes it an error (R26).
     pub fn commit(&mut self, now_ns: u64) -> Result<u64, Error> {
         self.writable()?;
         let n = self.next_commit()?;
-        let time = now_ns.max(self.time);
+        let time = self.record_time(now_ns);
         let r = self.commit_as(n, time);
+        if r.is_ok() {
+            self.clock = Some(now_ns);
+        }
         if r.is_err() {
             self.failed = true;
         }
         r
+    }
+
+    /// The time a commit at the caller's `now_ns` is recorded at: `now_ns` when it is not behind
+    /// the newest root's time; else that time plus the clock's step forward since the last
+    /// commit of this session, so a jump of the clock (either way) costs the record one step,
+    /// not the jump. With no earlier reading (just opened) it is the newest root's time.
+    fn record_time(&self, now_ns: u64) -> u64 {
+        if now_ns >= self.time {
+            return now_ns;
+        }
+        match self.clock {
+            Some(clock) => self.time.saturating_add(now_ns.saturating_sub(clock)),
+            None => self.time,
+        }
     }
 
     /// The commit protocol for the trees of commit `n` at `time`: an error only before its slot

@@ -258,10 +258,69 @@ fn clock_going_back_keeps_order() {
             "copy {copy}"
         );
     }
-    // After a reopen, a clock still behind records the newest time again.
+    // After a reopen, a clock still behind records the newest time again (it has no earlier
+    // reading to measure a step from).
     let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
-    assert_eq!(q.commit(10 * S).unwrap(), 4);
+    assert_eq!(q.commit(150 * S).unwrap(), 4);
     assert_eq!(q.kept_roots().last(), Some(&root(4, 200)));
+}
+
+#[test]
+fn a_forward_clock_jump_does_not_stall_release() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    let mut commit = |p: &mut Pool<SimDisk>, c: u64, at: u64| {
+        rewrite_all(p, &mut model, c, 4);
+        assert_eq!(p.commit(at * S).unwrap(), c);
+    };
+    for c in 1..=100 {
+        commit(&mut p, c, c);
+    }
+    commit(&mut p, 101, 1_000_000);
+    for c in 102..=600 {
+        commit(&mut p, c, c - 1);
+    }
+    let roots = p.kept_roots();
+    let late: Vec<_> = roots.iter().filter(|r| r.commit >= 102).collect();
+    assert!(late.len() >= 64, "{}", late.len());
+    for r in late {
+        assert_eq!(r.time_ns, (1_000_000 + r.commit - 102) * S, "{r:?}");
+    }
+    assert!(!p.take_events().contains(&Event::KeepShortened { floor: 4 }));
+    assert!(
+        pending_lists(&p).iter().all(|&f| f > 200),
+        "{:?}",
+        pending_lists(&p)
+    );
+}
+
+#[test]
+fn a_backward_clock_jump_keeps_timed_writes() {
+    let b = 100_000u64;
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(b * S)).unwrap();
+    for c in 1..=20u64 {
+        let at = if c <= 12 {
+            b + 40 * c
+        } else {
+            b - 86_400 + 40 * c
+        };
+        p.test_put(tkey(c), b"x").unwrap();
+        assert_eq!(p.commit(at * S).unwrap(), c);
+    }
+    let roots = p.kept_roots();
+    let time = |c: u64| roots.iter().find(|r| r.commit == c).unwrap().time_ns;
+    assert_eq!(time(13), (b + 480) * S);
+    for c in 14..=20 {
+        assert_eq!(time(c), (b + 480 + 40 * (c - 13)) * S, "commit {c}");
+    }
+    let mut disk = p.into_disk();
+    for c in 14..=20u64 {
+        for copy in 0..COPIES {
+            let pos = RECENT_SLOTS + ((c - 1) % 10) as usize;
+            let slot = read_slot(&mut disk, POOL_BLOCKS, copy, pos).unwrap();
+            assert_eq!(slot.commit, c, "commit {c} copy {copy}");
+        }
+    }
 }
 
 #[test]

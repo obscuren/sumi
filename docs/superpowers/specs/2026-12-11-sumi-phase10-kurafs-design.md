@@ -994,3 +994,10 @@ build". Where an entry and an earlier section differ, the entry holds.
     count again once the newer slots are gone, and keeps out every such timed copy by writing the
     rewind's own root's slot over its twin (R40), so one refusing timed sector does not stop
     rewinds. `open_at` of a root that does not count is `NoSuchRoot`.
+15. **The recorded time follows the clock's steps (stage 2, R31; amends R11's "commit time").**
+    A commit is recorded at `now` while `now` is not behind the newest root's time. While it is
+    behind, the commit is recorded at the newest root's time plus the clock's step forward since
+    this session's last commit (nothing when the clock went back, or when the session has no
+    earlier reading, which is after an open). So a clock that jumps forward and runs on is
+    followed from the jump, and one that jumps back keeps the timed slots (30 s apart) and the
+    300 s release going; the record never goes back.
