@@ -639,6 +639,16 @@ Open for the v2 talk (each changes what v2 builds):
 | `kura format DEV --name NAME`, `kura mount DEV`, `kura adopt PATH --to NAME` | admins | `kura.format`, `kura.mount`, `kura.adopt` |
 | `kura check`, `kura rewind`, `kura copy-out` | rescue console | (rescue; no `privd`) |
 | `kura send` | volume owner / admins | `kura.send` for others' |
+| `kura restore PATH` (later, v2: not this phase) | anyone, for what they could read then | |
+
+**`kura restore PATH`** [owner, 2026-12-12: "later in v2, not this phase"]: an interactive tool
+in the terminal that browses the history of one file or folder: every version the snapshots hold
+(the same list `.versions` gives, §6), with each version's time and size, a preview or a diff
+against the current file, and a choice to restore it in place or beside the current one as a copy
+(`NAME (restored TIME)`). It works on a deleted path too, as long as a snapshot still holds it. It
+reads through `.versions`, so it sees only what the person could read at that time; a restore is an
+ordinary write by that person and so is itself undoable. Phase 10 builds nothing for it beyond
+`.versions` and the `VERSIONS` request (§7.2), which are what it needs.
 
 Each admin action is a one-use grant on `kurafsd`'s admin node that passes exactly the request the box
 named, as 7.6's `AccountGrant` does; policy lines in `user/conf/policy.conf` as
@@ -658,6 +668,7 @@ named, as 7.6's `AccountGrant` does; policy lines in `user/conf/policy.conf` as
 | Snapshot schedule, `.versions`, snapshot space not counted against users | owner (agreed to the designer's three proposals) |
 | `kura purge`, reaching deleted files too, asking first or `-f` | owner |
 | Encryption later; format room for every option | owner |
+| `kura restore PATH`, an interactive history browser: later (v2), not phase 10 | owner |
 | Moving the file picker and sandbox to the desktop API talk | owner |
 | No per-user limit by default; limit + warning by admin; system reserve by capability | owner |
 | Freeing always has room; admins clean through `kura clean` and the box | owner |
