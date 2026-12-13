@@ -1376,3 +1376,66 @@ fn a_lost_twin_brings_a_stale_copy_back_for_a_while() {
     assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(86));
     clean(&mut p, "shortened past the stale copy");
 }
+
+#[test]
+fn a_rewind_supersedes_a_stale_timed_copys_twin() {
+    // R40: ring A's 65 refuses and keeps the stale 11, ring B's holds 71. A rewind to any root
+    // in 16..71 would let 11 count again once 71 is gone, and A-65 cannot take zeros: the
+    // rewind writes its own root's slot over B-65 instead, and rule X keeps 11 out.
+    let t = RECENT_SLOTS + 1;
+    for r in [16, 40, 70] {
+        let mut disk = stale_timed_copy(0).into_disk();
+        let opened = Pool::open_at(&mut disk, r, Mode::ReadWrite);
+        assert!(opened.is_ok(), "rewind to {r}: {:?}", opened.as_ref().err());
+        let Ok(mut q) = opened else { return };
+        assert_eq!(slot_commit(q.disk_mut(), 0, t), Some(11), "r {r}");
+        assert_eq!(slot_commit(q.disk_mut(), 1, t), Some(r), "r {r}");
+        // The recent roots at or below r (16 on); the timed ones (70..=79) are above it, but
+        // for 70 itself.
+        assert_eq!(commits(&q), (16..=r).collect::<Vec<_>>(), "r {r}");
+        assert!(!timed_roots(&q).contains(&11), "r {r}");
+        clean(&mut q, &format!("rewound to {r}"));
+        // Numbered r + 1, and the timed rotation goes on after 65 (it holds r, the root the
+        // commit stands on).
+        rewrite_one(&mut q, 80);
+        assert_eq!(q.commit(80 * 40 * S), Ok(r + 1), "r {r}");
+        for copy in 0..COPIES {
+            assert_eq!(
+                slot_commit(q.disk_mut(), copy, t + 1),
+                Some(r + 1),
+                "r {r} copy {copy}"
+            );
+        }
+        drop(q);
+        let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+        assert_eq!(q.last_commit(), r + 1);
+        assert_eq!(
+            commits(&q),
+            (16..=r + 1).collect::<Vec<_>>(),
+            "r {r} reopened"
+        );
+        assert!(!timed_roots(&q).contains(&11), "r {r} reopened");
+        clean(&mut q, &format!("rewound to {r}, reopened"));
+    }
+}
+
+#[test]
+fn a_rewind_whose_supersede_is_refused_changes_nothing() {
+    // Both copies of 65 refuse: the rewind cannot keep 11 out, so it fails, and the pool still
+    // stands where it stood.
+    let t = RECENT_SLOTS + 1;
+    let mut p = stale_timed_copy(0);
+    refuse(&mut p, 1, t);
+    let before = commits(&p);
+    let mut disk = p.into_disk();
+    assert_eq!(
+        Pool::open_at(&mut disk, 40, Mode::ReadWrite).err(),
+        Some(OpenError::Disk(DiskError::Io))
+    );
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), 79);
+    assert_eq!(commits(&q), before);
+    assert_eq!(slot_commit(q.disk_mut(), 0, t), Some(11));
+    assert_eq!(slot_commit(q.disk_mut(), 1, t), Some(71));
+    clean(&mut q, "the rewind refused");
+}

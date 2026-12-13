@@ -904,9 +904,10 @@ build". Where an entry and an earlier section differ, the entry holds.
 3. **An unreadable slot position holds release (R12, R14).** A ring position that reads `Io` in both
    rings counts as a kept root of commit 0. A recent one stops counting once a commit whose number
    falls on it is durable; a timed one once a commit has written it in both rings. Keep shortening
-   and a read-write rewind zero such positions too; the rewind first zeroes every copy that would
-   count again once the slots above `r` are gone, and fails if one refuses (R12 and R14 as changed
-   by stage 2, entry 14).
+   and a read-write rewind zero such positions too; the rewind first zeroes every recent copy that
+   would count again once the slots above `r` are gone, and writes `r`'s slot over the twin of
+   every such timed copy (R40), and fails if one of those writes is refused (R12 and R14 as
+   changed by stage 2, entry 14).
 4. **The value layouts** (little-endian; key `(obj, ty, off)`):
    - `TY_SPACE` (pool tree, obj = chunk index, off = bitmap page): a 96-byte `BlockPtr` to one
      `KIND_BITMAP` block in a META chunk, page `off` of the chunk's bitmap (1 = allocated, pending
@@ -989,6 +990,7 @@ build". Where an entry and an earlier section differ, the entry holds.
     root's slot, not zeros, over a picked timed copy whose twin holds an older slot, so that
     stale root never counts again (R37). A stale copy whose twin is lost (torn by a power cut,
     or reading `Io` at open) counts again until the next timed write at its position; any read
-    through it is `Damaged` (R38). A read-write rewind first zeroes every copy that would count
-    again once the newer slots are gone. `open_at` of a root that does not count is
-    `NoSuchRoot`.
+    through it is `Damaged` (R38). A read-write rewind first zeroes every recent copy that would
+    count again once the newer slots are gone, and keeps out every such timed copy by writing the
+    rewind's own root's slot over its twin (R40), so one refusing timed sector does not stop
+    rewinds. `open_at` of a root that does not count is `NoSuchRoot`.

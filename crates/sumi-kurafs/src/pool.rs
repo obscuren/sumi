@@ -170,12 +170,14 @@
 //! `open` reads label A (else label B at the disk's last block), takes the pool's size from it
 //! (rings and label B are found from the recorded size; a shorter disk is `Damaged`), reads both
 //! rings and takes the valid slot with the highest commit. `open_at` takes a given kept root (a
-//! valid slot that does not count is `NoSuchRoot`); in `ReadWrite` it first zeroes, and
-//! flushes, every copy that does not count but would once the newer slots are gone (left by a
-//! refused write), then zeroes every slot newer than it in both rings and flushes, so those
-//! roots never come back and their blocks, free in the older root's bitmaps, are never theirs
-//! again (R14). A refusal in either step fails the open with `Disk(Io)`. Its next commit is
-//! one above the root it opened.
+//! valid slot that does not count is `NoSuchRoot`); in `ReadWrite` it first deals with every
+//! copy that does not count but would once the newer slots are gone (left by a refused write):
+//! a recent one is zeroed, and a timed one is kept out by writing the opened root's slot over
+//! its twin, which is above that root (R40; the stale copy's sector refused once and is not
+//! asked again). It flushes, then zeroes every slot newer than the root in both rings and
+//! flushes, so those roots never come back and their blocks, free in the older root's bitmaps,
+//! are never theirs again (R14). A refusal in either step fails the open with `Disk(Io)`. Its
+//! next commit is one above the root it opened.
 //!
 //! # Read-only, and a failed pool (decision 10)
 //!
@@ -796,15 +798,18 @@ impl<D: Disk> Pool<D> {
         Ok(unreadable)
     }
 
-    /// The rewind to `commit` (R14): first zeroes and flushes every copy that does not count but
-    /// would once the newer slots are gone (a recent slot with `c <= commit < c + 64`, a timed
-    /// one at or below `commit` whose twin is above it: the copies a refused write left
-    /// behind); then zeroes every slot newer than `commit`, and every blind position, in both
-    /// rings and flushes. A copy that does not take its zeros fails the rewind (`Disk(Io)`),
-    /// and a refusal in the first step changes nothing more: a stale root left counting, or a
-    /// dropped one left on the disk, would come back with blocks the pool reuses.
+    /// The rewind to `commit` (R14): first deals with every copy that does not count but would
+    /// once the newer slots are gone (left by a refused write). It zeroes and flushes each such
+    /// recent slot (`c <= commit < c + 64`); for each such timed one (at or below `commit`,
+    /// its twin above), it writes `commit`'s own slot over the twin instead and flushes, so
+    /// rule X keeps the stale copy out without writing to the sector that refused it (R40).
+    /// Then it zeroes every slot newer than `commit`, and every blind position, in both rings
+    /// and flushes. A copy that does not take its write fails the rewind (`Disk(Io)`), and a
+    /// refusal in the first step changes nothing more: a stale root left counting, or a dropped
+    /// one left on the disk, would come back with blocks the pool reuses.
     fn drop_newer(&mut self, commit: u64) -> Result<(), Error> {
         let mut stale = Vec::new();
+        let mut twins = Vec::new();
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
                 let Some(h) = self.ring.get(copy, pos) else {
@@ -813,19 +818,20 @@ impl<D: Disk> Pool<D> {
                 if h.commit > commit || self.ring.counted(copy, pos).is_some() {
                     continue;
                 }
-                let revives = if pos < RECENT_SLOTS {
-                    h.commit.saturating_add(RECENT_SLOTS as u64) > commit
-                } else {
-                    self.ring
-                        .get((copy + 1) % COPIES, pos)
-                        .is_some_and(|twin| twin.commit > commit)
-                };
-                if revives {
-                    stale.push((copy, pos));
+                let twin = (copy + 1) % COPIES;
+                if pos < RECENT_SLOTS {
+                    if h.commit.saturating_add(RECENT_SLOTS as u64) > commit {
+                        stale.push((copy, pos));
+                    }
+                } else if self.ring.get(twin, pos).is_some_and(|t| t.commit > commit) {
+                    twins.push((twin, pos));
                 }
             }
         }
         if !stale.is_empty() && !self.drop_slots(&stale, &[], false)? {
+            return Err(Error::Disk(DiskError::Io));
+        }
+        if !twins.is_empty() && !self.drop_slots(&[], &twins, false)? {
             return Err(Error::Disk(DiskError::Io));
         }
         let mut newer = Vec::new();
