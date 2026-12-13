@@ -7,7 +7,7 @@
 use super::data::checked_newest;
 use super::pool::{MIB, S, opts};
 use super::volume::ROOT;
-use crate::allocator::{Alloc, COMMIT_RESERVE, Need, Purpose, RESERVE_PER_OP};
+use crate::allocator::{Alloc, COMMIT_RESERVE, Kinds, Need, Purpose, RESERVE_PER_OP};
 use crate::chunks::{CHUNK_MAX, ChunkKind, ChunkMap};
 use crate::format::BlockPtr;
 use crate::pool::Pool;
@@ -39,24 +39,21 @@ fn need(meta: u64, data: u64) -> Need {
     Need { meta, data }
 }
 
-/// Commits at `*t`, then moves `*t` on by [`STEP`]. The commit must go through without
-/// shortening the keep (the last resort) and without drawing more blocks of a kind than were
-/// reserved for it.
-fn commit(p: &mut Pool<SimDisk>, t: &mut u64) {
+/// Commits at `*t`, then moves `*t` on by [`STEP`]; returns the commit's events. The commit
+/// must go through without meeting `NoSpace` (the last resort: a keep shortened under pressure
+/// is allowed) and without drawing more blocks of a kind than were reserved for it.
+fn commit(p: &mut Pool<SimDisk>, t: &mut u64) -> Vec<Event> {
     let at = *t / S;
     let r = p.commit(*t);
     assert!(r.is_ok(), "commit at {at} s: {r:?}");
-    let events = p.take_events();
-    assert!(
-        !events.contains(&Event::KeepShortened { floor: 4 }),
-        "commit at {at} s: {events:?}"
-    );
+    assert_eq!(p.fallbacks(), 0, "commit at {at} s met NoSpace");
     assert_eq!(
         p.overruns(),
         0,
         "commit at {at} s drew more than was reserved"
     );
     *t += STEP;
+    p.take_events()
 }
 
 /// A 32 MiB pool with one file volume, committed.
@@ -117,8 +114,10 @@ type Made = (Vec<u8>, ObjId, Vec<u8>);
 
 /// Fills the pool with files of `len` bytes (none written when 0) named `{prefix}{i}` in `v`,
 /// a commit after every `per` files, until a call is `NoSpace` right after a commit (one refused
-/// while calls since the last commit hold reservations is tried again after one). Returns the
-/// files made: the last one empty if its write was the call refused.
+/// while calls since the last commit hold reservations is tried again after one: kurafsd's rule).
+/// Returns the files made: the last one empty if its write was the call refused. The refusal
+/// raises the pressure (R18) if pending blocks hold the room, so the next commit may shorten the
+/// keep and make room: a test asserts what a full pool refuses before that commit.
 fn fill(
     p: &mut Pool<SimDisk>,
     v: VolId,
@@ -177,7 +176,6 @@ fn full_pool_still_frees() {
     let files = fill(&mut p, v, "f", WINDOW, 8, &mut t);
     assert!(files.len() > 100, "{} files", files.len());
     fill(&mut p, v, "e", 0, 8, &mut t);
-    commit(&mut p, &mut t);
     assert_eq!(
         p.create(v, ROOT_OBJ, b"more", ObjKind::File, ROOT, t),
         Err(Error::NoSpace)
@@ -218,7 +216,6 @@ fn no_space_changes_nothing() {
     let mut t = S;
     let (mut p, v) = pool(&mut t);
     let files = fill(&mut p, v, "f", WINDOW, 8, &mut t);
-    commit(&mut p, &mut t);
     let (_, o, want) = files[3].clone();
     let st = p.stat(v, o).unwrap();
     let held = p.store.space().reserved();
@@ -239,7 +236,6 @@ fn no_space_changes_nothing() {
 
     // A create refused for room leaves the directory as it was.
     fill(&mut p, v, "e", 0, 8, &mut t);
-    commit(&mut p, &mut t);
     let list = p.read_dir(v, ROOT_OBJ, 0, usize::MAX).unwrap();
     let dir = p.stat(v, ROOT_OBJ).unwrap();
     let held = p.store.space().reserved();
@@ -256,11 +252,118 @@ fn no_space_changes_nothing() {
 /// The files of [`churn`]: name -> (object, bytes).
 type Files = BTreeMap<Vec<u8>, (ObjId, Vec<u8>)>;
 
+/// A call of [`churn`], decided before it is made (so a refused one can be made again).
+enum Op {
+    Write(Vec<u8>, u64, Vec<u8>),
+    SetSize(Vec<u8>, u64),
+    Create(Vec<u8>),
+    Unlink(Vec<u8>),
+    Rename(Vec<u8>, Vec<u8>),
+    SetMode(Vec<u8>, u32),
+    /// Removes the scratch volume, or makes it with three files.
+    Scratch,
+    Read(Vec<u8>),
+}
+
+/// What [`churn`] counts per call: made, refused, made on the retry, refused again.
+type Tally = BTreeMap<&'static str, [u64; 4]>;
+
+/// Makes `op`, and updates the model `m` when it goes through; a refused write or cut must leave
+/// the file's size. `None` for a read (checked here).
+fn apply(
+    p: &mut Pool<SimDisk>,
+    v: VolId,
+    m: &mut Files,
+    scratch: &mut Option<VolId>,
+    op: &Op,
+    t: u64,
+    what: &str,
+) -> Option<(&'static str, Result<(), Error>)> {
+    Some(match op {
+        Op::Write(n, off, data) => {
+            let (o, bytes) = m[n].clone();
+            let r = p.write(v, o, *off, data, t).map(|_| ());
+            if r.is_ok() {
+                let f = &mut m.get_mut(n).unwrap().1;
+                let end = *off as usize + data.len();
+                if f.len() < end {
+                    f.resize(end, 0);
+                }
+                f[*off as usize..end].copy_from_slice(data);
+            } else {
+                assert_eq!(p.stat(v, o).unwrap().size, bytes.len() as u64, "{what}");
+            }
+            ("write", r)
+        }
+        Op::SetSize(n, to) => {
+            let (o, bytes) = m[n].clone();
+            let r = p.set_size(v, o, *to, t);
+            if r.is_ok() {
+                m.get_mut(n).unwrap().1.resize(*to as usize, 0);
+            } else {
+                assert_eq!(p.stat(v, o).unwrap().size, bytes.len() as u64, "{what}");
+            }
+            ("set_size", r)
+        }
+        Op::Create(n) => {
+            let r = p.create(v, ROOT_OBJ, n, ObjKind::File, ROOT, t);
+            if let Ok(o) = r {
+                m.insert(n.clone(), (o, Vec::new()));
+            }
+            ("create", r.map(|_| ()))
+        }
+        Op::Unlink(n) => {
+            let r = p.unlink(v, ROOT_OBJ, n, t);
+            if r.is_ok() {
+                m.remove(n);
+            }
+            ("unlink", r)
+        }
+        Op::Rename(n, to) => {
+            let r = p.rename(v, ROOT_OBJ, n, ROOT_OBJ, to, t);
+            if r.is_ok() && to != n {
+                let f = m.remove(n).unwrap();
+                m.insert(to.clone(), f);
+            }
+            ("rename", r)
+        }
+        Op::SetMode(n, mode) => ("set_mode", p.set_mode(v, m[n].0, *mode, t)),
+        Op::Scratch => match *scratch {
+            Some(s) => {
+                let r = p.remove_volume(s);
+                if r.is_ok() {
+                    *scratch = None;
+                }
+                ("remove_volume", r)
+            }
+            None => {
+                let r = p.create_volume("scratch", [9; 16], VolumeKind::Service, ROOT, t);
+                if let Ok(s) = r {
+                    *scratch = Some(s);
+                    for i in 0..3u64 {
+                        let n = format!("s{i}").into_bytes();
+                        if let Ok(o) = p.create(s, ROOT_OBJ, &n, ObjKind::File, ROOT, t) {
+                            let _ = p.write(s, o, 0, &body(i, 5 * PAGE), t);
+                        }
+                    }
+                }
+                ("create_volume", r.map(|_| ()))
+            }
+        },
+        Op::Read(n) => {
+            let (o, want) = m[n].clone();
+            assert!(contents(p, v, o) == want, "{what}: read");
+            return None;
+        }
+    })
+}
+
 /// `ops` random calls on a nearly full pool, a commit after every 20: every commit goes through
-/// (none shortens the keep or draws more than was reserved), a call refused for room leaves its
+/// (none meets `NoSpace` or draws more than was reserved), a call refused for room leaves its
 /// file as it was, and the files read back as the model has them. The pool is filled until a
-/// write is refused, then a third of the files go and their blocks come free again.
-fn churn(ops: u64, seed: u64) {
+/// write is refused, then a third of the files go and their blocks come free again. With
+/// `retry`, a refused call is made once more after a commit (kurafsd's rule, pool.rs "Space").
+fn churn(ops: u64, seed: u64, retry: bool) -> Tally {
     let mut rng = Rng::new(seed);
     let mut t = S;
     let (mut p, v) = pool(&mut t);
@@ -279,69 +382,38 @@ fn churn(ops: u64, seed: u64) {
         commit(&mut p, &mut t);
     }
     let mut scratch: Option<VolId> = None;
-    let mut tally: BTreeMap<&str, [u64; 2]> = BTreeMap::new();
+    let mut tally = Tally::new();
     let mut fresh = 0u64;
     let mut commits = 0u64;
-    for op in 0..ops {
-        let what = format!("op {op}");
+    for i in 0..ops {
+        let what = format!("op {i}");
         let names: Vec<Vec<u8>> = m.keys().cloned().collect();
         let pick = names.get(rng.below(names.len() as u64) as usize).cloned();
         let roll = rng.below(100);
-        let (kind, r) = match (roll, pick) {
+        let op = match (roll, pick) {
             (0..=34, Some(n)) => {
-                let (o, bytes) = m[&n].clone();
                 let off = rng.below(3 * WINDOW);
                 let len = 1 + match rng.below(3) {
                     0 => rng.below(2 * PAGE),
                     1 => rng.below(16 * PAGE),
                     _ => rng.below(40 * PAGE),
                 };
-                let data = body(rng.next_u64(), len);
-                let r = p.write(v, o, off, &data, t).map(|_| ());
-                if r.is_ok() {
-                    let f = &mut m.get_mut(&n).unwrap().1;
-                    let end = (off + len) as usize;
-                    if f.len() < end {
-                        f.resize(end, 0);
-                    }
-                    f[off as usize..end].copy_from_slice(&data);
-                } else {
-                    assert_eq!(p.stat(v, o).unwrap().size, bytes.len() as u64, "{what}");
-                }
-                ("write", r)
+                Op::Write(n, off, body(rng.next_u64(), len))
             }
             (35..=44, Some(n)) => {
-                let (o, bytes) = m[&n].clone();
-                let size = bytes.len() as u64;
+                let size = m[&n].1.len() as u64;
                 let to = if rng.below(2) == 0 {
                     rng.below(size + 1)
                 } else {
                     size + rng.below(WINDOW)
                 };
-                let r = p.set_size(v, o, to, t);
-                if r.is_ok() {
-                    m.get_mut(&n).unwrap().1.resize(to as usize, 0);
-                } else {
-                    assert_eq!(p.stat(v, o).unwrap().size, size, "{what}");
-                }
-                ("set_size", r)
+                Op::SetSize(n, to)
             }
             (45..=56, _) => {
                 fresh += 1;
-                let n = format!("n{fresh:05}").into_bytes();
-                let r = p.create(v, ROOT_OBJ, &n, ObjKind::File, ROOT, t);
-                if let Ok(o) = r {
-                    m.insert(n, (o, Vec::new()));
-                }
-                ("create", r.map(|_| ()))
+                Op::Create(format!("n{fresh:05}").into_bytes())
             }
-            (57..=66, Some(n)) => {
-                let r = p.unlink(v, ROOT_OBJ, &n, t);
-                if r.is_ok() {
-                    m.remove(&n);
-                }
-                ("unlink", r)
-            }
+            (57..=66, Some(n)) => Op::Unlink(n),
             (67..=74, Some(n)) => {
                 let to = if rng.below(2) == 0 {
                     names[rng.below(names.len() as u64) as usize].clone()
@@ -349,52 +421,33 @@ fn churn(ops: u64, seed: u64) {
                     fresh += 1;
                     format!("r{fresh:05}").into_bytes()
                 };
-                let r = p.rename(v, ROOT_OBJ, &n, ROOT_OBJ, &to, t);
-                if r.is_ok() && to != n {
-                    let f = m.remove(&n).unwrap();
-                    m.insert(to, f);
-                }
-                ("rename", r)
+                Op::Rename(n, to)
             }
-            (75..=82, Some(n)) => {
-                let r = p.set_mode(v, m[&n].0, rng.below(0o10000) as u32, t);
-                ("set_mode", r)
-            }
-            (83..=85, _) => match scratch {
-                Some(s) => {
-                    let r = p.remove_volume(s);
-                    if r.is_ok() {
-                        scratch = None;
-                    }
-                    ("remove_volume", r)
-                }
-                None => {
-                    let r = p.create_volume("scratch", [9; 16], VolumeKind::Service, ROOT, t);
-                    if let Ok(s) = r {
-                        scratch = Some(s);
-                        for i in 0..3u64 {
-                            let n = format!("s{i}").into_bytes();
-                            if let Ok(o) = p.create(s, ROOT_OBJ, &n, ObjKind::File, ROOT, t) {
-                                let _ = p.write(s, o, 0, &body(i, 5 * PAGE), t);
-                            }
-                        }
-                    }
-                    ("create_volume", r.map(|_| ()))
-                }
-            },
-            (_, Some(n)) => {
-                let (o, want) = m[&n].clone();
-                assert!(contents(&mut p, v, o) == want, "{what}: read");
-                continue;
-            }
+            (75..=82, Some(n)) => Op::SetMode(n, rng.below(0o10000) as u32),
+            (83..=85, _) => Op::Scratch,
+            (_, Some(n)) => Op::Read(n),
             _ => continue,
         };
+        let Some((kind, r)) = apply(&mut p, v, &mut m, &mut scratch, &op, t, &what) else {
+            continue;
+        };
+        let count = tally.entry(kind).or_default();
         match r {
-            Ok(()) => tally.entry(kind).or_default()[0] += 1,
-            Err(Error::NoSpace) => tally.entry(kind).or_default()[1] += 1,
+            Ok(()) => count[0] += 1,
+            Err(Error::NoSpace) => count[1] += 1,
             Err(e) => panic!("{what}: {kind}: {e:?}"),
         }
-        if op % 20 == 19 {
+        if retry && r == Err(Error::NoSpace) {
+            commit(&mut p, &mut t);
+            let again = apply(&mut p, v, &mut m, &mut scratch, &op, t, &what);
+            let count = tally.entry(kind).or_default();
+            match again.map(|a| a.1) {
+                Some(Ok(())) => count[2] += 1,
+                Some(Err(Error::NoSpace)) => count[3] += 1,
+                other => panic!("{what}: {kind} again: {other:?}"),
+            }
+        }
+        if i % 20 == 19 {
             commit(&mut p, &mut t);
             commits += 1;
             if commits.is_multiple_of(25) {
@@ -415,21 +468,40 @@ fn churn(ops: u64, seed: u64) {
         );
     }
     // The pool was full: calls were refused for room, and freeing calls still went through.
-    let ok = |kind: &str| tally.get(kind).map_or(0, |c| c[0]);
+    let made = |kind: &str| tally.get(kind).map_or(0, |c| c[0]);
     let refused: u64 = tally.values().map(|c| c[1]).sum();
-    assert!(ok("unlink") > 0 && refused > 0, "{tally:?}");
+    assert!(made("unlink") > 0 && refused > 0, "{tally:?}");
+    tally
 }
 
 #[test]
 fn commit_never_runs_out() {
-    churn(env_u64("KURAFS_ITERS", 2_000), env_u64("KURAFS_SEED", 1));
+    let seed = env_u64("KURAFS_SEED", 1);
+    churn(env_u64("KURAFS_ITERS", 2_000), seed, false);
 }
 
 #[test]
-#[ignore = "5 seeds of 10 000 calls; run in release"]
+fn refused_calls_go_through_after_a_commit() {
+    // kurafsd's rule (pool.rs "Space"): on NoSpace, commit and make the call once more. A call
+    // refused for room that pending blocks hold makes that commit shorten the keep (R18), so
+    // the retry finds them free. Seed 1: 214 of 224 retries go through (without R18: 163 of
+    // 521); the rest are refused again for room the pool does not have.
+    let tally = churn(2_000, 1, true);
+    let refused: u64 = tally.values().map(|c| c[1]).sum();
+    let again: u64 = tally.values().map(|c| c[2]).sum();
+    assert!(refused > 100, "{tally:?}");
+    assert!(
+        again * 5 >= refused * 4,
+        "{again} of {refused} retries: {tally:?}"
+    );
+}
+
+#[test]
+#[ignore = "5 seeds of 10 000 calls, without and with retries; run in release"]
 fn commit_never_runs_out_long() {
     for seed in 2..7 {
-        churn(10_000, seed);
+        churn(10_000, seed, false);
+        churn(10_000, seed, true);
     }
 }
 
@@ -587,7 +659,6 @@ fn full_pool_takes_every_freeing_call() {
     // Files of two BIG extents.
     let files = fill(&mut p, v, "f", 2 * WINDOW, 8, &mut t);
     fill(&mut p, v, "e", 0, 8, &mut t);
-    commit(&mut p, &mut t);
     let file = |i: usize| (files[i].0.clone(), files[i].1);
 
     // Normal calls are refused.
@@ -851,6 +922,83 @@ fn commits_draw_below_the_margin() {
     assert!(p.usage().free_blocks < margin);
     let mut p = reopen(p);
     assert_eq!(p.lookup(v, ROOT_OBJ, b"f").unwrap(), None);
+}
+
+#[test]
+fn refused_write_shortens_the_keep() {
+    // R18. A full pool; a quarter of its files go (spread out, so no DATA chunk empties) and
+    // their blocks come free. Then empty files, a commit each, while a 3-page write would still
+    // fit: the metadata the commits replace waits for the keep, until the metadata room is gone.
+    // The write is refused, with nothing changed, and raises the metadata pressure; the next
+    // commit shortens the keep, so the pending metadata comes free; the same write then goes
+    // through.
+    let mut t = S;
+    let (mut p, v) = pool(&mut t);
+    let files = fill(&mut p, v, "f", WINDOW, 8, &mut t);
+    for (i, (n, _, _)) in files.iter().step_by(4).enumerate() {
+        p.unlink(v, ROOT_OBJ, n, t).unwrap();
+        if i % 4 == 3 {
+            commit(&mut p, &mut t);
+        }
+    }
+    commit(&mut p, &mut t);
+    let o = p
+        .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
+        .unwrap();
+    for _ in 0..70 {
+        commit(&mut p, &mut t);
+    }
+    let data = body(9, 3 * PAGE);
+    let call = Need::call(3, 0);
+    let room = |p: &Pool<SimDisk>| {
+        let (room, margin) = p.store.space().room();
+        let room = room.unwrap();
+        (
+            room.meta >= call.meta + margin,
+            room.data >= call.data + margin,
+        )
+    };
+    let mut made = 0u64;
+    while room(&p) == (true, true) {
+        made += 1;
+        assert!(made < 2_000, "the metadata room stays");
+        let n = format!("e{made:05}").into_bytes();
+        p.create(v, ROOT_OBJ, &n, ObjKind::File, ROOT, t).unwrap();
+        let events = commit(&mut p, &mut t);
+        assert!(!events.contains(&Event::KeepShortened { floor: 4 }));
+    }
+    assert_eq!(room(&p), (false, true), "after {made} files");
+    let pending = p.store.space().pending_by_kind();
+    assert!(pending.meta > 100, "{pending:?}");
+    assert_eq!(p.store.space().pressure(), Kinds::default());
+
+    let st = p.stat(v, o).unwrap();
+    assert_eq!(p.write(v, o, 0, &data, t), Err(Error::NoSpace));
+    assert_eq!(p.stat(v, o).unwrap(), st);
+    assert!(contents(&mut p, v, o).is_empty());
+    assert_eq!(
+        p.store.space().pressure(),
+        Kinds {
+            meta: true,
+            data: false
+        }
+    );
+    let events = commit(&mut p, &mut t);
+    assert!(
+        events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    assert_eq!(p.kept_roots().len(), 4);
+    assert!(p.store.space().pending_by_kind().meta < pending.meta / 2);
+    assert_eq!(p.store.space().pressure(), Kinds::default());
+
+    p.write(v, o, 0, &data, t).unwrap();
+    // No pressure now: the next commit keeps what it keeps.
+    let events = commit(&mut p, &mut t);
+    assert!(!events.contains(&Event::KeepShortened { floor: 4 }));
+    assert_eq!(p.kept_roots().len(), 5);
+    let mut p = checked_newest(p, "after the write");
+    assert!(contents(&mut p, v, o) == data);
 }
 
 /// The free blocks inside the chunks of `kind`.

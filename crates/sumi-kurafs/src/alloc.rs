@@ -43,6 +43,11 @@
 //! under the margin; a `Freeing` one (an unlink, a cut, a rename over a name, a volume's
 //! removal) only if it does not fit at all. Refused: `NoSpace`, nothing changed.
 //!
+//! A refusal also raises the **pressure** of each kind that is short of room even with nothing
+//! reserved but the next commit's reserve (what the calls since the last commit hold comes back
+//! at that commit by itself) and that has blocks pending release ([`Alloc::take_pressure`]): the
+//! next commit shortens the keep (pool.rs "Pressure", R18).
+//!
 //! A whole window of file data is written as one BIG extent only if [`Alloc::big_fits`]: a
 //! DATA chunk has the run, or a new DATA chunk leaves room for what is still reserved. Else its
 //! pages go one block each (data.rs): fragmented DATA chunks never take a place the reserved
@@ -229,6 +234,9 @@ pub(crate) struct Alloc {
     /// Blocks set aside for the next commit (module header): [`COMMIT_RESERVE`] at all times,
     /// plus what each call since the last commit reserved.
     reserved: Need,
+    /// The kinds a refused reservation found short of room while blocks of that kind were
+    /// pending (R18): the next commit shortens the keep ([`Alloc::take_pressure`]).
+    pressure: Kinds,
     /// Blocks allocated since the last commit (less those freed at once), by kind: what the
     /// commit being written has drawn on `reserved`. Every allocation is a commit's.
     drawn: Need,
@@ -238,6 +246,13 @@ pub(crate) struct Alloc {
     peak: Need,
     #[cfg(test)]
     overruns: u64,
+}
+
+/// A flag for each kind: metadata, data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Kinds {
+    pub(crate) meta: bool,
+    pub(crate) data: bool,
 }
 
 /// The free blocks inside each kind's chunks.
@@ -265,6 +280,7 @@ impl Alloc {
             logging: false,
             log: BTreeMap::new(),
             reserved: HELD,
+            pressure: Kinds::default(),
             drawn: Need::default(),
             #[cfg(test)]
             peak: Need::default(),
@@ -587,20 +603,88 @@ impl Alloc {
 
     /// Sets aside `need` for the next commit (module header "Reservations"): `NoSpace`, with
     /// nothing changed, when it does not fit next to what is reserved already, or when a
-    /// `Normal` reservation would leave less than the margin of a kind it needs.
+    /// `Normal` reservation would leave less than the margin of a kind it needs. A refusal that
+    /// the next commit's fresh start would not cure (the room itself is short, not taken by
+    /// this commit's other calls) raises the pressure of each short kind with pending blocks
+    /// (module header "Pressure").
     pub(crate) fn reserve(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
         let total = self.reserved.plus(need).ok_or(Error::NoSpace)?;
-        let left = self
-            .left(self.outstanding(total), 0)
-            .ok_or(Error::NoSpace)?;
-        if purpose == Purpose::Normal {
-            let margin = self.margin();
-            if (need.meta > 0 && left.meta < margin) || (need.data > 0 && left.data < margin) {
-                return Err(Error::NoSpace);
-            }
+        let short = self.short(self.outstanding(total), need, purpose);
+        if short.meta || short.data {
+            let fresh = HELD.plus(need).map_or(
+                Kinds {
+                    meta: true,
+                    data: true,
+                },
+                |r| self.short(r, need, purpose),
+            );
+            self.pressure.meta |= fresh.meta && self.pending_in(ChunkKind::Meta) > 0;
+            self.pressure.data |= fresh.data && self.pending_in(ChunkKind::Data) > 0;
+            return Err(Error::NoSpace);
         }
         self.reserved = total;
         Ok(())
+    }
+
+    /// The kinds whose room does not hold `r` (outstanding, the call's `need` included), or for
+    /// a `Normal` call would hold it with less than the margin left of a kind it needs.
+    fn short(&self, r: Need, need: Need, purpose: Purpose) -> Kinds {
+        let Some(room) = self.rooms(r, 0) else {
+            return Kinds {
+                meta: true,
+                data: true,
+            };
+        };
+        let margin = self.margin();
+        let floor = |needed: u64| {
+            if purpose == Purpose::Normal && needed > 0 {
+                margin
+            } else {
+                0
+            }
+        };
+        Kinds {
+            meta: room.meta < r.meta.saturating_add(floor(need.meta)),
+            data: room.data < r.data.saturating_add(floor(need.data)),
+        }
+    }
+
+    /// Whether a refused reservation raised the pressure since the last call (R18); clears it.
+    pub(crate) fn take_pressure(&mut self) -> bool {
+        let p = core::mem::take(&mut self.pressure);
+        p.meta || p.data
+    }
+
+    /// Tests: the pressure raised so far.
+    #[cfg(test)]
+    pub(crate) fn pressure(&self) -> Kinds {
+        self.pressure
+    }
+
+    /// Tests: each kind's room left beside what is reserved and not yet drawn (`None` when
+    /// that does not fit), and the margin.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> (Option<Need>, u64) {
+        (self.left(self.outstanding(self.reserved), 0), self.margin())
+    }
+
+    /// Tests: the blocks pending release, metadata (META and SYSTEM) and data.
+    #[cfg(test)]
+    pub(crate) fn pending_by_kind(&self) -> Need {
+        Need {
+            meta: self.pending_in(ChunkKind::Meta),
+            data: self.pending_in(ChunkKind::Data),
+        }
+    }
+
+    /// The pending blocks in chunks of `kind`'s class: metadata (META and SYSTEM) or DATA.
+    fn pending_in(&self, kind: ChunkKind) -> u64 {
+        let data = kind == ChunkKind::Data;
+        self.spaces
+            .values()
+            .filter(|s| (s.kind == ChunkKind::Data) == data)
+            .map(|s| s.pending)
+            .sum()
     }
 
     /// After a commit: every reservation it did not use is given back, and the next commit's
@@ -670,6 +754,16 @@ impl Alloc {
     /// "Reservations"), with `made` chunk places already taken by new (empty) DATA chunks;
     /// `None` when `r` does not fit.
     fn left(&self, r: Need, made: u64) -> Option<Need> {
+        let room = self.rooms(r, made)?;
+        Some(Need {
+            meta: room.meta.checked_sub(r.meta)?,
+            data: room.data.checked_sub(r.data)?,
+        })
+    }
+
+    /// Each kind's room for `r` (module header "Reservations"), with `made` chunk places
+    /// already taken by new (empty) DATA chunks; `None` when there are not `made` places.
+    fn rooms(&self, r: Need, made: u64) -> Option<Need> {
         let cb = self.map.chunk_blocks();
         let mut free = self.free_by_kind();
         free.data = free.data.saturating_add(made.saturating_mul(cb));
@@ -687,14 +781,13 @@ impl Alloc {
         let new_meta = r.meta.saturating_sub(free.meta).div_ceil(cb);
         let new_data = r.data.saturating_sub(free.data).div_ceil(cb);
         // A commit writes its data first, and a DATA chunk never takes the last two places;
-        // a META chunk takes two (DUP).
-        let meta_places = places.checked_sub(new_data)? / 2;
+        // a META chunk takes two (DUP). (Data needing more places than there are is short of
+        // room by itself.)
+        let meta_places = places.saturating_sub(new_data) / 2;
         let data_places = places.saturating_sub(new_meta.saturating_mul(2).max(2));
-        let meta_room = free.meta.saturating_add(meta_places.saturating_mul(cb));
-        let data_room = free.data.saturating_add(data_places.saturating_mul(cb));
         Some(Need {
-            meta: meta_room.checked_sub(r.meta)?,
-            data: data_room.checked_sub(r.data)?,
+            meta: free.meta.saturating_add(meta_places.saturating_mul(cb)),
+            data: free.data.saturating_add(data_places.saturating_mul(cb)),
         })
     }
 

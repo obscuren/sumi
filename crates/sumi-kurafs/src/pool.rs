@@ -64,13 +64,22 @@
 //! opened `ReadOnly` frees it in memory unwritten; nothing reuses it there, and the pending item
 //! is still on disk for the next writable open.)
 //!
-//! **Pressure.** The last resort, which reservations ("Space") keep an honest disk from
-//! reaching: when a commit runs out of space anyway (an allocation finds no room at all; a
-//! commit allocates as `Freeing`), the pool zeroes every slot but the [`KEEP_FLOOR`] newest
-//! roots' in both rings, and every blind position (R14), flushes, releases what that allows,
-//! records `Event::KeepShortened { floor: 4 }` and tries once more: the second attempt goes on
-//! from the first (what it wrote stays written; the log still holds it). A blind copy whose zero
-//! write fails stays blind and keeps holding release.
+//! **Pressure.** Freed blocks are not reused for 64 commits, but for [`KEEP_FLOOR`] (4) when
+//! the pool is nearly full, logged (spec K4). To shorten the keep, the pool zeroes every slot but
+//! the [`KEEP_FLOOR`] newest roots' in both rings, and every blind position (R14), flushes,
+//! releases what that allows and records `Event::KeepShortened { floor: 4 }`. A blind copy whose
+//! zero write fails stays blind and keeps holding release. It happens in two places:
+//!
+//! - Under pending pressure (R18). A call refused for room of a kind (metadata or data) that
+//!   blocks of that kind pending release hold raises that kind's pressure (alloc.rs
+//!   "Reservations"); the call itself is `NoSpace` with nothing changed. The next commit, once
+//!   its root is durable, shortens the keep and clears the pressure: once, whether or not that
+//!   freed anything of the kind (no loop). A refusal that the commit cures by itself (room held
+//!   by the calls since the last commit) raises nothing.
+//! - The last resort, which reservations ("Space") keep an honest disk from reaching: when a
+//!   commit runs out of space anyway (an allocation finds no room at all; a commit allocates as
+//!   `Freeing`), the commit shortens the keep and tries once more: the second attempt goes on
+//!   from the first (what it wrote stays written; the log still holds it).
 //!
 //! # Space (Task 8, K7)
 //!
@@ -100,6 +109,13 @@
 //! did not use. Each `TY_PENDING` value holds 85 extents, so a call reserves a block per 100;
 //! each newly dirty page becomes at most one `TY_EXTENT` item and lets go of at most one extent
 //! (129 bytes), and half-full leaves hold 15 of those.
+//!
+//! **On `NoSpace`, commit and retry once.** That is the rule for kurafsd (and any caller): a
+//! call refused for room may fit after the next commit, which gives back what the calls since
+//! the last one reserved and, under pending pressure ("Pressure"), shortens the keep so the
+//! pending blocks come free. If the call is refused again right after a commit, the pool is
+//! full: the answer is `NoSpace` (ENOSPC) to the program. On the churn test of a nearly full
+//! pool, 214 of 224 refused calls went through on that retry (tests/space.rs).
 //!
 //! **Limits.** On a completely full pool, a file whose extents need more metadata than the
 //! margin holds (more than about margin × 100 extents) cannot be freed in one commit; background
@@ -243,6 +259,9 @@ pub struct Pool<D: Disk> {
     /// Chunks whose bitmap the commit being written writes (or deletes).
     dirty_chunks: BTreeSet<u64>,
     failed: bool,
+    /// Tests: commits that met `NoSpace` and took the last resort ("Pressure").
+    #[cfg(test)]
+    fallbacks: u64,
     events: Vec<Event>,
 }
 
@@ -408,6 +427,8 @@ impl<D: Disk> Pool<D> {
             pend_synced: 0,
             dirty_chunks: BTreeSet::new(),
             failed: false,
+            #[cfg(test)]
+            fallbacks: 0,
             events: Vec::new(),
         };
         pool.chunk_tree.insert(
@@ -484,6 +505,8 @@ impl<D: Disk> Pool<D> {
             pend_synced: 0,
             dirty_chunks: BTreeSet::new(),
             failed: false,
+            #[cfg(test)]
+            fallbacks: 0,
             events: Vec::new(),
         };
         pool.load(&slot).map_err(open_err)?;
@@ -791,6 +814,10 @@ impl<D: Disk> Pool<D> {
     fn commit_as(&mut self, n: u64, time: u64) -> Result<(), Error> {
         match self.write_trees(n) {
             Err(Error::NoSpace) => {
+                #[cfg(test)]
+                {
+                    self.fallbacks = self.fallbacks.saturating_add(1);
+                }
                 self.shorten_keep()?;
                 self.write_trees(n)?;
             }
@@ -836,6 +863,11 @@ impl<D: Disk> Pool<D> {
         self.dirty_chunks.clear();
         self.store.space_mut().clear_log();
         self.store.space_mut().reset_reserved();
+        // A call refused for room that pending blocks hold: the keep is shortened now, once
+        // ("Pressure", R18).
+        if self.store.space_mut().take_pressure() {
+            self.shorten_keep()?;
+        }
         self.release_kept()
     }
 
@@ -1181,6 +1213,11 @@ impl<D: Disk> Pool<D> {
     /// Commits that drew more blocks of a kind than was reserved for them.
     pub(crate) fn overruns(&self) -> u64 {
         self.store.space().overruns()
+    }
+
+    /// Commits that met `NoSpace` and shortened the keep as the last resort.
+    pub(crate) fn fallbacks(&self) -> u64 {
+        self.fallbacks
     }
 
     /// Every pointer the newest root reaches (both trees, the bitmap pages, the volume trees and
