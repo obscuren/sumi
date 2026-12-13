@@ -62,6 +62,8 @@ pub struct Admitted<'a> {
     pub path: &'a str,
     /// `dir::NODE` or 0.
     pub flags: u32,
+    /// The mode a `dir::CREATE` gives its file (at most `sumi_proto::MODE_BITS`).
+    pub mode: u16,
     /// The client app it counts for.
     pub app: u64,
     /// The client the namespace service forwarded it for; only for opens on `outgoing` or a
@@ -110,6 +112,7 @@ pub fn node_publication<H: Copy>(
 ) -> Result<NodePublication<H>, Status> {
     let open = Open {
         flags: dir::NODE,
+        mode: 0,
         path: name,
         on_behalf_of: None,
     };
@@ -170,6 +173,7 @@ impl Admission {
         let admitted = Admitted {
             path: open.path,
             flags: open.flags,
+            mode: open.mode,
             app: on_behalf_of.as_ref().map_or(stamp.app, |s| s.app),
             on_behalf_of,
         };

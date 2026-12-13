@@ -235,7 +235,7 @@ impl Ramfsd {
                                 })
                                 .collect(),
                         };
-                        reply_with(header, HEADER_LEN + 6 + dir::READ_DIR_MAX, |b| {
+                        reply_with(header, HEADER_LEN + 10 + dir::READ_DIR_MAX, |b| {
                             reply.encode(b)
                         })
                     }
@@ -535,7 +535,9 @@ impl Handler for Ramfsd {
             );
             return Ok(kind::DIR);
         }
-        let opened = self.fs.open(ino, open.path, open.flags, &who, now());
+        let opened = self
+            .fs
+            .open(ino, open.path, open.flags, open.mode, &who, now());
         if opened == Err(NO_SPACE) {
             self.out_of_room(who.uid);
         }

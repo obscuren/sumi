@@ -69,7 +69,8 @@ use sumi_proto::{
 pub const PAGE: usize = 4096;
 /// The uid (and gid) a request without a trusted stamp acts as.
 pub const NOBODY: u32 = 65_534;
-/// The mode of a file an open makes (`dir::CREATE`): `rw-r--r--`.
+/// The mode of a file the server makes itself (a home's files; `Open` carries its own mode):
+/// `rw-r--r--`.
 pub const CREATE_MODE: u16 = 0o644;
 /// The sticky bit: in a directory that has it, only a name's owner or the directory's owner
 /// removes or renames the name.
@@ -681,12 +682,15 @@ impl Fs {
     }
 
     /// Opens `path` below `from` with the `Open` `flags` for `who` (see the crate docs and
-    /// `sumi_proto::dir`'s flags): what it reached and what the connection may do.
+    /// `sumi_proto::dir`'s flags): what it reached and what the connection may do. A file that
+    /// `CREATE` makes gets `mode` (its [`dir::CREATE_MODE_BITS`] only); without `CREATE` the
+    /// mode is not read.
     pub fn open(
         &mut self,
         from: Ino,
         path: &str,
         flags: u32,
+        mode: u16,
         who: &Who,
         now: u64,
     ) -> Result<Opened, Status> {
@@ -710,7 +714,8 @@ impl Fs {
                         pages: BTreeMap::new(),
                     };
                     self.room_for_node(who.uid, name)?;
-                    let node = Fs::new_node(who.uid, who.gid(), CREATE_MODE, now, body);
+                    let node =
+                        Fs::new_node(who.uid, who.gid(), mode & dir::CREATE_MODE_BITS, now, body);
                     self.add(Some((dir, name)), node)
                 }
                 Err(e) => return Err(e),
@@ -1129,9 +1134,9 @@ impl Fs {
         &self,
         ino: Ino,
         who: &Who,
-        cursor: u32,
+        cursor: u64,
         max_bytes: usize,
-    ) -> Result<(Vec<(String, u32)>, u32), Status> {
+    ) -> Result<(Vec<(String, u32)>, u64), Status> {
         let node = self.nodes.get(&ino).ok_or(NOT_FOUND)?;
         let Body::Dir(entries) = &node.body else {
             return Err(NOT_DIR);
@@ -1141,7 +1146,9 @@ impl Fs {
         }
         let mut out = Vec::new();
         let mut bytes = 0;
-        for (name, child) in entries.iter().skip(cursor as usize) {
+        // A cursor past `usize` is past the end.
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+        for (name, child) in entries.iter().skip(start) {
             let size = dir::ENTRY_OVERHEAD + name.len();
             if bytes + size > max_bytes {
                 break;
@@ -1150,11 +1157,11 @@ impl Fs {
             let k = self.nodes.get(child).map_or(kind::FILE, Inode::kind);
             out.push((name.clone(), k));
         }
-        let listed = (cursor as usize).saturating_add(out.len());
+        let listed = start.saturating_add(out.len());
         let next = if listed >= entries.len() {
             0
         } else {
-            u32::try_from(listed).unwrap_or(0)
+            listed as u64
         };
         Ok((out, next))
     }

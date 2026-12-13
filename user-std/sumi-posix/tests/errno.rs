@@ -52,6 +52,7 @@ fn statuses_become_errno() {
         (sumi_proto::NOT_DIR, errno::ENOTDIR),
         (sumi_proto::EXISTS, errno::EEXIST),
         (sumi_proto::NOT_EMPTY, errno::ENOTEMPTY),
+        (sumi_proto::CROSS_DEVICE, errno::EXDEV),
         (sumi_proto::NO_SPACE, errno::ENOSPC),
         (sumi_proto::BUSY, errno::EBUSY),
         (sumi_proto::BAD_PATH, errno::EINVAL),

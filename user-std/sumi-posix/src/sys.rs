@@ -173,13 +173,14 @@ impl Sumi {
         road: Road,
         path: &str,
         flags: u32,
+        mode: u16,
         deadline: u64,
     ) -> Result<(Handle, u32), Errno> {
         let root = match road {
             Road::View => self.root.ok_or(ENOENT)?,
             Road::Sys => self.sys.ok_or(EACCES)?,
         };
-        sumi_rt::ns::open(root, path, flags, deadline).map_err(from_status)
+        sumi_rt::ns::open_mode(root, path, flags, mode, deadline).map_err(from_status)
     }
 
     /// Opens the directory `dir` on `road`, sends the request `encode` writes on it and waits
@@ -190,7 +191,7 @@ impl Sumi {
         dir: &str,
         encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
     ) -> Result<(), Errno> {
-        let (conn, node) = self.open_until(road, dir, 0, WAIT_FOREVER)?;
+        let (conn, node) = self.open_until(road, dir, 0, 0, WAIT_FOREVER)?;
         let result = if node == kind::DIR {
             let mut request = vec![0u8; HEADER_LEN + 2 * (2 + sumi_proto::PATH_MAX) + 2];
             match encode(&mut request) {
@@ -346,8 +347,14 @@ impl Os for Sumi {
         }
     }
 
-    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), Errno> {
-        self.open_until(road, path, flags, WAIT_FOREVER)
+    fn open(
+        &mut self,
+        road: Road,
+        path: &str,
+        flags: u32,
+        mode: u16,
+    ) -> Result<(Handle, u32), Errno> {
+        self.open_until(road, path, flags, mode, WAIT_FOREVER)
     }
 
     fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
@@ -453,7 +460,7 @@ impl Os for Sumi {
     /// so 1970 plus the time since boot) if it cannot be read, as `std` on Sumi does.
     fn wall_at_boot_ns(&mut self) -> u64 {
         let deadline = sumi_rt::deadline_after(RTC_READ_NS);
-        let Ok((conn, _)) = self.open_until(Road::View, RTC_PATH, 0, deadline) else {
+        let Ok((conn, _)) = self.open_until(Road::View, RTC_PATH, 0, 0, deadline) else {
             return 0;
         };
         let mut request = [0u8; HEADER_LEN];

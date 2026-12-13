@@ -184,6 +184,7 @@ mod program {
                         channel_create().map_err(|e| format!("channel: {e:?}"))?;
                     let open = Open {
                         flags: 0,
+                        mode: 0,
                         path: self.path,
                         on_behalf_of: None,
                     };

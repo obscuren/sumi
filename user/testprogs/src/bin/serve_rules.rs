@@ -80,6 +80,7 @@ impl Rig {
         let mut buf = [0u8; 128];
         let n = Open {
             flags,
+            mode: 0o644,
             path: "",
             on_behalf_of: None,
         }

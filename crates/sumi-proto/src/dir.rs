@@ -44,7 +44,7 @@ pub const NODE: u32 = 1;
 /// [`Open`] flag: the file is opened for writing too (without it, for reading only). A server
 /// that holds nothing writable (`/boot`) refuses it (`AccessDenied`).
 pub const WRITE: u32 = 2;
-/// [`Open`] flag: a file that is not there is made (empty, the opener's, mode `0o644`).
+/// [`Open`] flag: a file that is not there is made (empty, the opener's, with the open's `mode`).
 pub const CREATE: u32 = 4;
 /// [`Open`] flag, with [`CREATE`]: a file that is there already is `EXISTS`.
 pub const EXCLUSIVE: u32 = 8;
@@ -75,6 +75,10 @@ pub const fn open_refused(flags: u32, honoured: u32) -> Option<Status> {
     }
 }
 
+/// The permission bits a create keeps: read, write and search for the owner, the group and
+/// others. A file made by [`Open`] with [`CREATE`] may not be sticky, set-id or anything else.
+pub const CREATE_MODE_BITS: u16 = 0o777;
+
 /// The most `keep` paths of a [`Derive`].
 pub const MAX_KEEP: usize = 64;
 /// The most `add` paths of a [`Derive`] (a message carries at most 16 handles: the server end,
@@ -101,6 +105,10 @@ pub const ENTRY_OVERHEAD: usize = 2;
 pub struct Open<'a> {
     /// Bits of [`OPEN_FLAGS`].
     pub flags: u32,
+    /// The mode of a file that [`CREATE`] makes (a server keeps the bits of
+    /// [`CREATE_MODE_BITS`]); read only with `CREATE`, but at most [`MODE_BITS`](crate::MODE_BITS)
+    /// always.
+    pub mode: u16,
     /// At most [`PATH_MAX`] bytes.
     pub path: &'a str,
     /// The client the namespace service forwards for.
@@ -114,12 +122,12 @@ impl Open<'_> {
     /// The bytes its encoding takes: a buffer of this size always holds it (a host test pins
     /// it to what [`Open::encode`] writes). Size a send buffer with it rather than by hand.
     pub fn encoded_len(&self) -> usize {
-        // The header, the flags, the stamp flag, the stamp (pid, app, uid, gid, the group
+        // The header, the flags, the mode, the stamp flag, the stamp (pid, app, uid, gid, the group
         // count and the groups) if there is one, and the path with its two-byte length.
         let stamp = self.on_behalf_of.as_ref().map_or(0, |s| {
             8 + 8 + 4 + 4 + 1 + 4 * (s.ngroups as usize).min(MAX_GROUPS)
         });
-        HEADER_LEN + 4 + 1 + stamp + 2 + self.path.len()
+        HEADER_LEN + 4 + 2 + 1 + stamp + 2 + self.path.len()
     }
 }
 
@@ -127,10 +135,11 @@ impl<'a> Body<'a> for Open<'a> {
     const ORDINAL: u32 = OPEN;
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        if self.flags & !OPEN_FLAGS != 0 {
+        if self.flags & !OPEN_FLAGS != 0 || self.mode & !MODE_BITS != 0 {
             return Err(BAD_MESSAGE);
         }
         w.u32(self.flags)?;
+        w.u16(self.mode)?;
         w.bool(self.on_behalf_of.is_some())?;
         if let Some(stamp) = &self.on_behalf_of {
             let groups = stamp
@@ -152,7 +161,8 @@ impl<'a> Body<'a> for Open<'a> {
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         let flags = r.u32()?;
-        if flags & !OPEN_FLAGS != 0 {
+        let mode = r.u16()?;
+        if flags & !OPEN_FLAGS != 0 || mode & !MODE_BITS != 0 {
             return Err(BAD_MESSAGE);
         }
         let on_behalf_of = if r.bool()? {
@@ -179,6 +189,7 @@ impl<'a> Body<'a> for Open<'a> {
         let path = r.str16(PATH_MAX)?;
         Ok(Open {
             flags,
+            mode,
             path,
             on_behalf_of,
         })
@@ -232,18 +243,18 @@ fn check_kind_or_none(k: u32) -> Result<(), Status> {
 /// Lists a directory from `cursor` (0: the start). Answered by [`ReadDirReply`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadDir {
-    pub cursor: u32,
+    pub cursor: u64,
 }
 
 impl<'a> Body<'a> for ReadDir {
     const ORDINAL: u32 = READ_DIR;
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        w.u32(self.cursor)
+        w.u64(self.cursor)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        Ok(ReadDir { cursor: r.u32()? })
+        Ok(ReadDir { cursor: r.u64()? })
     }
 }
 
@@ -262,7 +273,7 @@ pub struct Entry<'a> {
 /// to continue from (0: that was the end).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadDirReply<'a> {
-    pub next_cursor: u32,
+    pub next_cursor: u64,
     pub entries: Vec<Entry<'a>>,
 }
 
@@ -279,7 +290,7 @@ impl<'a> Body<'a> for ReadDirReply<'a> {
         if total > READ_DIR_MAX {
             return Err(BAD_MESSAGE);
         }
-        w.u32(self.next_cursor)?;
+        w.u64(self.next_cursor)?;
         w.u16(count)?;
         for e in &self.entries {
             // A valid kind is at most 4.
@@ -290,7 +301,7 @@ impl<'a> Body<'a> for ReadDirReply<'a> {
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        let next_cursor = r.u32()?;
+        let next_cursor = r.u64()?;
         let count = r.u16()?;
         let mut entries = Vec::new();
         let mut total = 0usize;

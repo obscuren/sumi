@@ -80,6 +80,9 @@ pub struct OpenRequest<'a> {
     /// (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`) reach the handler only if it honours them
     /// ([`Handler::open_flags`]): the [`Server`] refuses the rest with `ACCESS_DENIED`.
     pub flags: u32,
+    /// The mode of a file that `dir::CREATE` makes (at most `sumi_proto::MODE_BITS`; a server
+    /// keeps `dir::CREATE_MODE_BITS` of it); not read without `CREATE`.
+    pub mode: u16,
     /// The client the namespace service forwarded it for; only for opens on `outgoing` or on a
     /// node connection accepted from `outgoing` ([`trusted`]).
     pub on_behalf_of: Option<&'a Stamp>,
@@ -429,6 +432,7 @@ impl Server {
                     conn,
                     path: open.path,
                     flags: open.flags,
+                    mode: open.mode,
                     on_behalf_of: open.on_behalf_of.as_ref(),
                 })
             },

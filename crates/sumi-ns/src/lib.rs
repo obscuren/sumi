@@ -1117,13 +1117,14 @@ impl Namespace {
     pub fn read_dir(
         &self,
         node: NodeId,
-        cursor: u32,
+        cursor: u64,
         max_bytes: usize,
-    ) -> (Vec<(String, Kind)>, u32) {
+    ) -> (Vec<(String, Kind)>, u64) {
         let Some(children) = self.children(node) else {
             return (Vec::new(), 0);
         };
-        let start = cursor as usize;
+        // A cursor past `usize` is past the end.
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
         let mut total = 0usize;
         let mut entries = Vec::new();
         for (name, id) in children.iter().skip(start) {
@@ -1140,8 +1141,7 @@ impl Namespace {
             entries.push((name.clone(), kind));
         }
         let end = start + entries.len();
-        // Fewer than 2^32 children: `end` fits.
-        let next = if end < children.len() { end as u32 } else { 0 };
+        let next = if end < children.len() { end as u64 } else { 0 };
         (entries, next)
     }
 

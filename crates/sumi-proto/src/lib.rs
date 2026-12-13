@@ -85,6 +85,8 @@ pub const EXISTS: Status = -109;
 pub const NOT_EMPTY: Status = -110;
 /// The user cancelled (the admin box's Esc, plan 7d Task 5).
 pub const CANCELLED: Status = -111;
+/// The two paths are on different volumes (a rename or a link cannot cross them).
+pub const CROSS_DEVICE: Status = -112;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {

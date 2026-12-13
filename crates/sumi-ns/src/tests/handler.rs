@@ -181,9 +181,19 @@ impl Fixture {
 }
 
 pub(super) fn open_msg(flags: u32, path: &str, on_behalf_of: Option<Stamp>) -> Vec<u8> {
+    open_msg_mode(flags, 0o644, path, on_behalf_of)
+}
+
+pub(super) fn open_msg_mode(
+    flags: u32,
+    mode: u16,
+    path: &str,
+    on_behalf_of: Option<Stamp>,
+) -> Vec<u8> {
     let mut buf = vec![0u8; 2048];
     let n = Open {
         flags,
+        mode,
         path,
         on_behalf_of,
     }
@@ -222,8 +232,24 @@ pub(super) fn derive_msg(keep: &[&str], add: &[&str]) -> Vec<u8> {
     })
 }
 
-pub(super) fn read_dir_msg(cursor: u32) -> Vec<u8> {
+pub(super) fn read_dir_msg(cursor: u64) -> Vec<u8> {
     encode(|b| ReadDir { cursor }.encode(b))
+}
+
+#[test]
+fn forward_keeps_the_mode() {
+    let mut f = fixture();
+    let end = f.hs.take(1)[0];
+    let msg = open_msg_mode(dir::CREATE | dir::WRITE, 0o600, "/boot/new", Some(stamp(1)));
+    let effects = f.send(f.plain, &msg, CLIENT, &[end]);
+    let [Effect::Forward { bytes, .. }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let fwd = Open::decode(bytes).unwrap();
+    assert_eq!(fwd.mode, 0o600);
+    assert_eq!(fwd.flags, dir::CREATE | dir::WRITE);
+    assert_eq!(fwd.path, "new");
+    assert_eq!(fwd.on_behalf_of.unwrap().pid, CLIENT);
 }
 
 #[test]
@@ -1101,7 +1127,7 @@ fn ns_hostile_requests() {
     let mut rng = Rng(0x5EED_00A1);
     let goods: [Generator; 6] = [
         |r| (open_msg(r.below(2) as u32, &r.path(), None), 1),
-        |r| (read_dir_msg(r.next() as u32), 0),
+        |r| (read_dir_msg(r.next() as u64), 0),
         |r| (bind_msg(&r.path()), 1),
         |r| (unbind_msg(&r.path()), 0),
         |r| (scope_msg(&r.path()), 1),

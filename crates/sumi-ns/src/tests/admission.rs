@@ -10,7 +10,7 @@ use std::vec;
 use std::vec::Vec;
 
 use sumi_abi::{Error, Stamp};
-use sumi_proto::dir::{NODE, Open};
+use sumi_proto::dir::{self, NODE, Open};
 use sumi_proto::header::HEADER_LEN;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, from_error, kind};
 
@@ -18,7 +18,7 @@ use crate::CONNECTIONS_PER_APP;
 use crate::admission::{Admission, is_trusted_node, node_publication, serve_failure, trusted};
 use crate::server::{Next, Op};
 
-use super::handler::{open_msg, stamp, stamp_in};
+use super::handler::{open_msg, open_msg_mode, stamp, stamp_in};
 
 const NSD: u64 = 10;
 const CLIENT: u64 = 20;
@@ -50,6 +50,19 @@ fn admit_trusting(
         Ok(kind::FILE)
     });
     (result.map(|(open, _)| open.app), seen.get())
+}
+
+#[test]
+fn an_admitted_open_keeps_its_mode() {
+    let mut a = Admission::new();
+    let msg = open_msg_mode(dir::CREATE | dir::WRITE, 0o600, "new", None);
+    let seen = Cell::new(0);
+    let result = a.open(&msg, 1, false, false, &stamp(CLIENT), |open| {
+        seen.set(open.mode);
+        Ok(kind::FILE)
+    });
+    assert_eq!(result.map(|(open, _)| open.mode), Ok(0o600));
+    assert_eq!(seen.get(), 0o600);
 }
 
 #[test]

@@ -58,7 +58,7 @@ fn world(limits: Limits) -> World {
 
 /// Opens (making it) `path` below `from` for writing as `who`, and writes `bytes` at 0.
 fn put(fs: &mut Fs, from: Ino, path: &str, who: &Who, bytes: &[u8]) -> Result<Ino, Status> {
-    let o = fs.open(from, path, WRITE | CREATE, who, NOW)?;
+    let o = fs.open(from, path, WRITE | CREATE, CREATE_MODE, who, NOW)?;
     fs.write(o.ino, 0, bytes, NOW)?;
     Ok(o.ino)
 }
@@ -202,21 +202,41 @@ fn owner_rw_others_denied_0700() {
     let t = put(&mut fs, home, "test/notes", &test(), b"mine").unwrap();
     assert_eq!(read_all(&fs, t), b"mine");
     // Guest cannot pass through /home/test (0700), to read, make or list.
-    assert_eq!(fs.open(home, "test/notes", 0, &guest(), NOW), Err(DENIED));
     assert_eq!(
-        fs.open(home, "test/other", WRITE | CREATE, &guest(), NOW),
+        fs.open(home, "test/notes", 0, CREATE_MODE, &guest(), NOW),
         Err(DENIED)
     );
-    assert_eq!(fs.open(home, "test", 0, &guest(), NOW), Err(DENIED));
     assert_eq!(
-        fs.open(home, "guest", 0, &test(), NOW).map(|o| o.ino),
+        fs.open(
+            home,
+            "test/other",
+            WRITE | CREATE,
+            CREATE_MODE,
+            &guest(),
+            NOW
+        ),
+        Err(DENIED)
+    );
+    assert_eq!(
+        fs.open(home, "test", 0, CREATE_MODE, &guest(), NOW),
+        Err(DENIED)
+    );
+    assert_eq!(
+        fs.open(home, "guest", 0, CREATE_MODE, &test(), NOW)
+            .map(|o| o.ino),
         Err(DENIED)
     );
     // Nobody neither; root neither (N10: root is not special).
-    assert_eq!(fs.open(home, "test", 0, &Who::nobody(), NOW), Err(DENIED));
-    assert_eq!(fs.open(home, "test/notes", 0, &root(), NOW), Err(DENIED));
+    assert_eq!(
+        fs.open(home, "test", 0, CREATE_MODE, &Who::nobody(), NOW),
+        Err(DENIED)
+    );
+    assert_eq!(
+        fs.open(home, "test/notes", 0, CREATE_MODE, &root(), NOW),
+        Err(DENIED)
+    );
     // The owner lists and makes.
-    let d = fs.open(home, "test", 0, &test(), NOW).unwrap();
+    let d = fs.open(home, "test", 0, CREATE_MODE, &test(), NOW).unwrap();
     assert_eq!(d.kind, kind::DIR);
     let (names, next) = fs.read_dir(d.ino, &test(), 0, 8192).unwrap();
     assert_eq!(next, 0);
@@ -239,9 +259,14 @@ fn group_read_0750() {
     fs.set_mode(tmp, "shared/f", 0o640, &test(), NOW).unwrap();
     let in_group = Who::new(1002, 1002, &[1002, 1000]);
     // A member of group 1000 searches the directory and reads the file, but cannot write.
-    let o = fs.open(tmp, "shared/f", 0, &in_group, NOW).unwrap();
+    let o = fs
+        .open(tmp, "shared/f", 0, CREATE_MODE, &in_group, NOW)
+        .unwrap();
     assert!(o.read && !o.write);
-    assert_eq!(fs.open(tmp, "shared/f", WRITE, &in_group, NOW), Err(DENIED));
+    assert_eq!(
+        fs.open(tmp, "shared/f", WRITE, CREATE_MODE, &in_group, NOW),
+        Err(DENIED)
+    );
     assert_eq!(
         fs.mkdir(tmp, "shared/sub", 0o755, &in_group, NOW),
         Err(DENIED)
@@ -256,7 +281,10 @@ fn group_read_0750() {
         .unwrap();
     assert_eq!(names.len(), 1);
     // Others: nothing below it.
-    assert_eq!(fs.open(tmp, "shared/f", 0, &guest(), NOW), Err(DENIED));
+    assert_eq!(
+        fs.open(tmp, "shared/f", 0, CREATE_MODE, &guest(), NOW),
+        Err(DENIED)
+    );
     assert_eq!(fs.lookup(tmp, "shared/f", &guest()), Err(DENIED));
 }
 
@@ -272,7 +300,7 @@ fn sticky_tmp_only_owner_removes() {
     put(&mut fs, tmp, "t", &test(), b"test's").unwrap();
     assert_eq!(fs.rename(tmp, "t", "g", &test(), NOW), Err(DENIED));
     // test may still write into it (its mode says so).
-    let o = fs.open(tmp, "g", WRITE, &test(), NOW).unwrap();
+    let o = fs.open(tmp, "g", WRITE, CREATE_MODE, &test(), NOW).unwrap();
     assert!(o.write);
     // The owner may.
     fs.rename(tmp, "g", "g2", &guest(), NOW).unwrap();
@@ -295,7 +323,7 @@ fn pages_left(fs: &Fs, limits: &Limits, uid: u32) -> u64 {
 fn per_user_limit_no_space() {
     let World { mut fs, tmp, .. } = world(SMALL);
     let a = fs
-        .open(tmp, "a", WRITE | CREATE, &guest(), NOW)
+        .open(tmp, "a", WRITE | CREATE, CREATE_MODE, &guest(), NOW)
         .unwrap()
         .ino;
     let page = vec![7u8; PAGE];
@@ -361,7 +389,7 @@ fn whole_service_limit() {
     assert_eq!(fs.total().bytes, limits.total_bytes);
     assert_eq!(fs.write(a, 3 * PAGE as u64, b"x", NOW), Err(NO_SPACE));
     assert_eq!(
-        fs.open(tmp, "b", WRITE | CREATE, &test(), NOW),
+        fs.open(tmp, "b", WRITE | CREATE, CREATE_MODE, &test(), NOW),
         Err(NO_SPACE)
     );
     assert_eq!(fs.mkdir(tmp, "e", 0o755, &test(), NOW), Err(NO_SPACE));
@@ -387,12 +415,13 @@ fn inode_limit() {
     // The inode limit, not the bytes, stops it.
     assert!(fs.usage(1001).bytes + node_cost("more") <= SMALL.user_bytes);
     assert_eq!(
-        fs.open(tmp, "more", WRITE | CREATE, &guest(), NOW),
+        fs.open(tmp, "more", WRITE | CREATE, CREATE_MODE, &guest(), NOW),
         Err(NO_SPACE)
     );
     assert_eq!(fs.mkdir(tmp, "more", 0o700, &guest(), NOW), Err(NO_SPACE));
     // Opening one it has is no new inode.
-    fs.open(tmp, "f0", WRITE | CREATE, &guest(), NOW).unwrap();
+    fs.open(tmp, "f0", WRITE | CREATE, CREATE_MODE, &guest(), NOW)
+        .unwrap();
     // Others still make files.
     put(&mut fs, tmp, "t", &test(), b"").unwrap();
     // Removing one gives it back.
@@ -537,58 +566,125 @@ fn unlink_non_empty_dir_refused() {
 }
 
 #[test]
+fn create_carries_its_mode() {
+    let World { mut fs, tmp, home } = world(SMALL);
+    let o = fs
+        .open(tmp, "k", WRITE | CREATE, 0o600, &test(), NOW)
+        .unwrap();
+    assert_eq!(fs.stat(o.ino).unwrap().mode, 0o600);
+    // Only the permission bits are kept: sticky, set-id and the rest are not.
+    let o = fs
+        .open(tmp, "k2", WRITE | CREATE, 0o7777, &test(), NOW)
+        .unwrap();
+    assert_eq!(fs.stat(o.ino).unwrap().mode, 0o777);
+    // The mode is read only with CREATE: an open of what is there leaves its mode.
+    fs.open(tmp, "k", WRITE | CREATE, 0o666, &test(), NOW)
+        .unwrap();
+    let again = fs.open(tmp, "k", 0, 0, &test(), NOW).unwrap().ino;
+    assert_eq!(fs.stat(again).unwrap().mode, 0o600);
+    // A user who may not make the file is refused at once: nothing is made, however it is
+    // opened (no window in which a file exists with the wrong mode).
+    assert_eq!(
+        fs.open(home, "test/other", WRITE | CREATE, 0o600, &guest(), NOW),
+        Err(DENIED)
+    );
+    assert_eq!(
+        fs.open(home, "test/other", 0, 0, &test(), NOW),
+        Err(NOT_FOUND)
+    );
+}
+
+#[test]
 fn open_flags() {
     let World { mut fs, tmp, .. } = world(SMALL);
     // CREATE makes; again it opens what is there; EXCLUSIVE refuses it.
-    let a = fs.open(tmp, "a", WRITE | CREATE, &test(), NOW).unwrap();
+    let a = fs
+        .open(tmp, "a", WRITE | CREATE, CREATE_MODE, &test(), NOW)
+        .unwrap();
     assert_eq!((a.kind, a.read, a.write), (kind::FILE, true, true));
     assert_eq!(
-        fs.open(tmp, "a", WRITE | CREATE, &test(), NOW)
+        fs.open(tmp, "a", WRITE | CREATE, CREATE_MODE, &test(), NOW)
             .map(|o| o.ino),
         Ok(a.ino)
     );
     assert_eq!(
-        fs.open(tmp, "a", WRITE | CREATE | EXCLUSIVE, &test(), NOW),
+        fs.open(
+            tmp,
+            "a",
+            WRITE | CREATE | EXCLUSIVE,
+            CREATE_MODE,
+            &test(),
+            NOW
+        ),
         Err(EXISTS)
     );
     // No CREATE: not there is NOT_FOUND.
-    assert_eq!(fs.open(tmp, "b", WRITE, &test(), NOW), Err(NOT_FOUND));
+    assert_eq!(
+        fs.open(tmp, "b", WRITE, CREATE_MODE, &test(), NOW),
+        Err(NOT_FOUND)
+    );
     // TRUNCATE cuts.
     fs.write(a.ino, 0, b"hello", NOW).unwrap();
-    fs.open(tmp, "a", WRITE | TRUNCATE, &test(), NOW).unwrap();
+    fs.open(tmp, "a", WRITE | TRUNCATE, CREATE_MODE, &test(), NOW)
+        .unwrap();
     assert_eq!(fs.stat(a.ino).unwrap().size, 0);
     // Flags that do not go together.
-    assert_eq!(fs.open(tmp, "a", TRUNCATE, &test(), NOW), Err(INVALID));
-    assert_eq!(fs.open(tmp, "a", EXCLUSIVE, &test(), NOW), Err(INVALID));
     assert_eq!(
-        fs.open(tmp, "z", CREATE | DIRECTORY, &test(), NOW),
+        fs.open(tmp, "a", TRUNCATE, CREATE_MODE, &test(), NOW),
+        Err(INVALID)
+    );
+    assert_eq!(
+        fs.open(tmp, "a", EXCLUSIVE, CREATE_MODE, &test(), NOW),
+        Err(INVALID)
+    );
+    assert_eq!(
+        fs.open(tmp, "z", CREATE | DIRECTORY, CREATE_MODE, &test(), NOW),
         Err(INVALID)
     );
     // DIRECTORY: only a directory.
-    assert_eq!(fs.open(tmp, "a", DIRECTORY, &test(), NOW), Err(NOT_DIR));
     assert_eq!(
-        fs.open(tmp, "", DIRECTORY, &test(), NOW).map(|o| o.ino),
+        fs.open(tmp, "a", DIRECTORY, CREATE_MODE, &test(), NOW),
+        Err(NOT_DIR)
+    );
+    assert_eq!(
+        fs.open(tmp, "", DIRECTORY, CREATE_MODE, &test(), NOW)
+            .map(|o| o.ino),
         Ok(tmp)
     );
     // A directory is not opened for writing.
-    assert_eq!(fs.open(tmp, "", WRITE, &test(), NOW), Err(INVALID));
+    assert_eq!(
+        fs.open(tmp, "", WRITE, CREATE_MODE, &test(), NOW),
+        Err(INVALID)
+    );
     // Write without read: a write-only connection.
     fs.set_mode(tmp, "a", 0o200, &test(), NOW).unwrap();
-    let w = fs.open(tmp, "a", WRITE, &test(), NOW).unwrap();
+    let w = fs.open(tmp, "a", WRITE, CREATE_MODE, &test(), NOW).unwrap();
     assert!(w.write && !w.read);
-    assert_eq!(fs.open(tmp, "a", 0, &test(), NOW), Err(DENIED));
+    assert_eq!(fs.open(tmp, "a", 0, CREATE_MODE, &test(), NOW), Err(DENIED));
     // Read-only file: no WRITE.
     fs.set_mode(tmp, "a", 0o444, &test(), NOW).unwrap();
-    assert_eq!(fs.open(tmp, "a", WRITE, &test(), NOW), Err(DENIED));
-    // Walking through a file.
-    assert_eq!(fs.open(tmp, "a/b", 0, &test(), NOW), Err(NOT_DIR));
     assert_eq!(
-        fs.open(tmp, "a/b", WRITE | CREATE, &test(), NOW),
+        fs.open(tmp, "a", WRITE, CREATE_MODE, &test(), NOW),
+        Err(DENIED)
+    );
+    // Walking through a file.
+    assert_eq!(
+        fs.open(tmp, "a/b", 0, CREATE_MODE, &test(), NOW),
+        Err(NOT_DIR)
+    );
+    assert_eq!(
+        fs.open(tmp, "a/b", WRITE | CREATE, CREATE_MODE, &test(), NOW),
         Err(NOT_DIR)
     );
     // A path the rules refuse.
-    assert_eq!(fs.open(tmp, "../a", 0, &test(), NOW), Err(BAD_PATH));
-    assert_eq!(fs.open(tmp, "", CREATE | WRITE, &test(), NOW), Err(INVALID));
+    assert_eq!(
+        fs.open(tmp, "../a", 0, CREATE_MODE, &test(), NOW),
+        Err(BAD_PATH)
+    );
+    assert_eq!(
+        fs.open(tmp, "", CREATE | WRITE, CREATE_MODE, &test(), NOW),
+        Err(INVALID)
+    );
 }
 
 #[test]
@@ -664,15 +760,15 @@ fn mkdir_set_mode_and_search() {
     put(&mut fs, tmp, "s/in", &test(), b"").unwrap();
     fs.set_mode(tmp, "s", 0o600, &test(), NOW).unwrap();
     assert_eq!(fs.lookup(tmp, "s/in", &test()), Err(DENIED));
-    let s = fs.open(tmp, "s", 0, &test(), NOW).unwrap();
+    let s = fs.open(tmp, "s", 0, CREATE_MODE, &test(), NOW).unwrap();
     assert_eq!(fs.read_dir(s.ino, &test(), 0, 8192).unwrap().0.len(), 1);
     // A directory without read: reached (search), not listed.
     fs.set_mode(tmp, "s", 0o100, &test(), NOW).unwrap();
-    let s = fs.open(tmp, "s", 0, &test(), NOW).unwrap();
+    let s = fs.open(tmp, "s", 0, CREATE_MODE, &test(), NOW).unwrap();
     assert_eq!(fs.read_dir(s.ino, &test(), 0, 8192), Err(DENIED));
     // Neither: not opened.
     fs.set_mode(tmp, "s", 0o000, &test(), NOW).unwrap();
-    assert_eq!(fs.open(tmp, "s", 0, &test(), NOW), Err(DENIED));
+    assert_eq!(fs.open(tmp, "s", 0, CREATE_MODE, &test(), NOW), Err(DENIED));
 }
 
 #[test]
@@ -730,7 +826,7 @@ fn random_operations_keep_the_accounting() {
         match next() % 9 {
             0 => {
                 let flags = (next() % 64) as u32 & !sumi_proto::dir::NODE;
-                if let Ok(o) = fs.open(at, p, flags, who, NOW) {
+                if let Ok(o) = fs.open(at, p, flags, CREATE_MODE, who, NOW) {
                     open.push(o.ino);
                 }
             }
@@ -794,7 +890,7 @@ fn one_user_cannot_starve_another() {
         let mut i = 0u64;
         loop {
             let name = std::format!("{}-{i}", who.uid);
-            match fs.open(tmp, &name, WRITE | CREATE, &who, NOW) {
+            match fs.open(tmp, &name, WRITE | CREATE, CREATE_MODE, &who, NOW) {
                 Ok(_) => i += 1,
                 Err(e) => {
                     assert_eq!(e, NO_SPACE, "uid {} after {i}", who.uid);
@@ -810,7 +906,7 @@ fn one_user_cannot_starve_another() {
     fs.mkdir(tmp, "mine.d", 0o755, &test(), NOW).unwrap();
     // `guest` is still refused: the limit is its own.
     assert_eq!(
-        fs.open(tmp, "more", WRITE | CREATE, &guest(), NOW),
+        fs.open(tmp, "more", WRITE | CREATE, CREATE_MODE, &guest(), NOW),
         Err(NO_SPACE)
     );
 }
@@ -870,7 +966,9 @@ fn charged_bytes_bound_the_heap() {
         let d = long('d', i);
         fs.mkdir(tmp, &d, 0o755, &test(), NOW).unwrap();
         let f = std::format!("{d}/{}", long('f', i));
-        let o = fs.open(tmp, &f, WRITE | CREATE, &test(), NOW).unwrap();
+        let o = fs
+            .open(tmp, &f, WRITE | CREATE, CREATE_MODE, &test(), NOW)
+            .unwrap();
         fs.write(o.ino, 0, b"x", NOW).unwrap();
     }
     check(&fs, "one file a directory");
@@ -878,7 +976,8 @@ fn charged_bytes_bound_the_heap() {
     fs.mkdir(tmp, "many", 0o755, &guest(), NOW).unwrap();
     for i in (0..2000).rev() {
         let f = std::format!("many/{}", long('m', i));
-        fs.open(tmp, &f, WRITE | CREATE, &guest(), NOW).unwrap();
+        fs.open(tmp, &f, WRITE | CREATE, CREATE_MODE, &guest(), NOW)
+            .unwrap();
     }
     check(&fs, "falling names");
     // Every other removed: the maps keep their nodes half full.
@@ -890,7 +989,14 @@ fn charged_bytes_bound_the_heap() {
     // Files with scattered pages.
     for i in 0..50 {
         let o = fs
-            .open(tmp, &std::format!("p{i}"), WRITE | CREATE, &root(), NOW)
+            .open(
+                tmp,
+                &std::format!("p{i}"),
+                WRITE | CREATE,
+                CREATE_MODE,
+                &root(),
+                NOW,
+            )
             .unwrap();
         for k in 0..20u64 {
             fs.write(o.ino, k * 7 * PAGE as u64, b"y", NOW).unwrap();
@@ -1082,7 +1188,7 @@ fn stat_names_the_file() {
     let d = fs.lookup(tmp, "d", &test()).unwrap();
     let c = put(&mut fs, d, "c", &test(), b"").unwrap();
     // One file, however it is reached and however often it is opened.
-    let again = fs.open(tmp, "a", 0, &test(), NOW).unwrap().ino;
+    let again = fs.open(tmp, "a", 0, CREATE_MODE, &test(), NOW).unwrap().ino;
     assert_eq!(id(&fs, again), id(&fs, a));
     assert_eq!(id(&fs, fs.lookup(tmp, "d/c", &test()).unwrap()), id(&fs, c));
     assert_eq!(id(&fs, fs.lookup(d, "c", &test()).unwrap()), id(&fs, c));
