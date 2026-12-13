@@ -198,8 +198,10 @@ pub enum Event {
     ShortenFailed,
     /// The walk that frees a removed volume's tree met a pointer it could not release (the
     /// block is pending already, not allocated, in a chunk of the wrong kind, or reached a
-    /// second time): it skipped it and went on, so the walk always moves and commits keep
-    /// succeeding. If the block was the volume's it leaks, and the check reports it (R27).
+    /// second time), or a node that does not read as that tree's own (damaged, another tree's,
+    /// or still reading `Io` after 8 commits in this open): it skipped it (a node that does not
+    /// read with everything below it) and went on, so the walk ends and commits keep
+    /// succeeding. If the block was the volume's it leaks, and the check reports it (R27, R33).
     /// `addr` is its first logical block.
     DeadSkipped { addr: u64 },
     /// The disk refused (`Disk(Io)`) a commit's slot write to ring block `block`, a pool block:

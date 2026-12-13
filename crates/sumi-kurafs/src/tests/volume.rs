@@ -325,8 +325,11 @@ fn removed_volume_is_freed_in_steps() {
 
 #[test]
 fn a_damaged_dead_volume_is_still_freed() {
-    // A node of a dead volume's tree that no copy of reads is released without what is below
-    // it (that leaks, for Task 9's check to find): the pool goes on committing.
+    // A node of a dead volume's tree that no copy of reads is skipped (`DeadSkipped`), not
+    // released: a node that does not read as the dead tree's own may be another tree's (item
+    // 88, R33). It and what is below it leak, for Task 9's check to find; the walk ends and the
+    // pool goes on committing.
+    use crate::Event;
     let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
     let v = p
         .create_volume("bad", [1; 16], VolumeKind::File, ROOT, S)
@@ -342,8 +345,14 @@ fn a_damaged_dead_volume_is_still_freed() {
     }
     p.remove_volume(v).unwrap();
     p.commit(20 * S).unwrap();
+    p.take_events();
     p.commit(30 * S).unwrap();
     assert_eq!(dead(&p), Vec::<VolId>::new());
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DeadSkipped { addr: leaf.addr }),
+        "{events:?}"
+    );
     let mut p = reopen(p);
     p.commit(40 * S).unwrap();
     assert_eq!(dead(&p), Vec::<VolId>::new());
@@ -424,6 +433,275 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
         "{r:?}"
     );
+    p.commit(t).unwrap();
+}
+
+/// A volume whose tree has three levels (A4): 600 entries with 200-byte names, every 50th a file
+/// of one block. Returns the volume, one level-1 node of its tree with file data below it, and
+/// the number of blocks only that node reaches (its leaves and the file data they hold).
+fn tall(p: &mut Pool<SimDisk>) -> (VolId, BlockPtr, u64) {
+    use crate::btree::decode_node;
+    use crate::data::leaf_extents;
+    use crate::format::Node;
+    use crate::volume::tree_id;
+    let v = p
+        .create_volume("tall", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let long = |i: u64| format!("{i:05}-{}", "t".repeat(194)).into_bytes();
+    for i in 0..600 {
+        let o = p
+            .create(v, ROOT_OBJ, &long(i), ObjKind::File, ROOT, S)
+            .unwrap();
+        if i % 50 == 0 {
+            p.write(v, o, 0, &[0x5A; BLOCK], S).unwrap();
+        }
+        // Every call reserves metadata for the next commit (Task 8): commit now and then.
+        if i % 100 == 99 {
+            p.commit(S).unwrap();
+        }
+    }
+    p.commit(10 * S).unwrap();
+    let blocks = p.vol_blocks(v).unwrap();
+    let at = |level| blocks.iter().filter(|b| b.level == level).count();
+    assert!(at(2) == 1 && at(3) == 0, "one node at level 2, the root");
+    assert!(at(1) >= 2, "{} nodes at level 1", at(1));
+    let tree = tree_id(v.0).unwrap();
+    let mut read = |ptr: &BlockPtr| {
+        let bytes = p.store.read(ptr).unwrap();
+        decode_node(&bytes, ptr, tree, None, None).unwrap()
+    };
+    // For each level-1 node: its leaves, and the blocks of the file data they hold.
+    let mut reach = Vec::new();
+    for node in blocks.iter().filter(|b| b.level == 1) {
+        let Node::Interior { items, .. } = read(node) else {
+            panic!("a level-1 node is interior");
+        };
+        let data: u64 = items
+            .iter()
+            .flat_map(|(_, leaf)| leaf_extents(&read(leaf)))
+            .map(|e| u64::from(e.blocks))
+            .sum();
+        reach.push((*node, items.len() as u64, data));
+    }
+    let &(node, leaves, data) = reach
+        .iter()
+        .find(|r| r.2 > 0)
+        .expect("a level-1 node with file data below it");
+    (v, node, leaves + data)
+}
+
+/// Commits from `t`, 10 s apart, until no volume is dead (at most `most`): returns the next time.
+fn walk_out(p: &mut Pool<SimDisk>, mut t: u64, most: u32) -> u64 {
+    let mut c = 0;
+    while !dead(p).is_empty() {
+        c += 1;
+        assert!(c <= most, "the walk does not end");
+        p.commit(t).unwrap();
+        t += 10 * S;
+    }
+    t
+}
+
+#[test]
+fn a_damaged_dead_interior_node_leaks_what_is_below() {
+    // Item 41: a level-1 node of a three-level dead tree that no copy of reads is skipped
+    // (`DeadSkipped`), with everything below it: it and what only it reaches leak, for the
+    // check to report once no kept root holds the volume.
+    use crate::Event;
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let (v, node, below) = tall(&mut p);
+    for at in copies(&p, &node) {
+        p.disk_mut().corrupt(at * BLOCK as u64 + 100, &[0xFF; 8]);
+    }
+    p.remove_volume(v).unwrap();
+    p.commit(20 * S).unwrap();
+    p.take_events();
+    let t = walk_out(&mut p, 30 * S, 10);
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DeadSkipped { addr: node.addr }),
+        "{events:?}"
+    );
+    let mut p = reopen(p);
+    let t = idle(&mut p, t, 80, 10);
+    let r = p.check().unwrap();
+    assert!(
+        r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 1 + below,
+        "{r:?}, {below} blocks below the node"
+    );
+    p.commit(t).unwrap();
+}
+
+#[test]
+fn a_dead_node_reading_io_is_tried_again() {
+    // Item 40: a node of a dead tree that reads the disk's `Io` stops the walk before it, the
+    // cursor not past it, and is tried again at each commit; once it reads, the walk goes on
+    // and frees all of the volume. (Before, it was released unread and what was below it
+    // leaked.)
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let (v, node, below) = tall(&mut p);
+    let saved: Vec<(u64, Vec<u8>)> = copies(&p, &node)
+        .into_iter()
+        .map(|at| {
+            let off = at * BLOCK as u64;
+            let bytes = &p.store.disk().image()[off as usize..][..BLOCK];
+            (off, bytes.to_vec())
+        })
+        .collect();
+    assert_eq!(saved.len(), 2, "both copies of the node");
+    for (off, _) in &saved {
+        p.disk_mut().fail_reads(*off, BLOCK as u64);
+    }
+    p.remove_volume(v).unwrap();
+    // The commit that removes it, then one that frees what comes before the node and stops
+    // before it, then one that stops before it at once.
+    let mut t = 20 * S;
+    for c in 1..=3 {
+        let w0 = p.disk_mut().writes();
+        p.commit(t).unwrap();
+        t += 10 * S;
+        if c == 3 {
+            // That stop released nothing and moved nothing, so the commit wrote only its slot:
+            // both copies, and both of a timed one when one was due (R32).
+            let w = p.disk_mut().writes() - w0;
+            assert!(w <= 4, "a stopped walk's commit wrote {w} blocks");
+        }
+    }
+    assert_eq!(dead(&p), std::vec![v]);
+    // The same bytes written back: the sectors read again.
+    for (off, bytes) in &saved {
+        p.disk_mut().write(*off, bytes).unwrap();
+    }
+    let t = walk_out(&mut p, t, 10);
+    let t = idle(&mut p, t, 80, 10);
+    let r = p.check().unwrap();
+    assert!(r.is_clean(), "{r:?}, {below} blocks below the node");
+    p.commit(t).unwrap();
+}
+
+#[test]
+fn a_dead_node_that_never_reads_is_given_up() {
+    // Item 40: a node of a dead tree that keeps reading `Io` is tried at 8 commits
+    // (`DEAD_IO_TRIES`), then skipped as damage (`DeadSkipped`): the walk ends, and the node and
+    // what only it reaches leak, for the check to report.
+    use crate::Event;
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let (v, node, below) = tall(&mut p);
+    for at in copies(&p, &node) {
+        p.disk_mut().fail_reads(at * BLOCK as u64, BLOCK as u64);
+    }
+    p.remove_volume(v).unwrap();
+    p.take_events();
+    // The commit that removes it, 8 that try the node, and the one that gives it up.
+    let mut t = 20 * S;
+    for c in 1..=10 {
+        assert_eq!(dead(&p), std::vec![v], "before commit {c}");
+        p.commit(t).unwrap();
+        t += 10 * S;
+    }
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DeadSkipped { addr: node.addr }),
+        "{events:?}"
+    );
+    let t = idle(&mut p, t, 80, 10);
+    let r = p.check().unwrap();
+    assert!(
+        r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 1 + below,
+        "{r:?}, {below} blocks below the node"
+    );
+    p.commit(t).unwrap();
+}
+
+/// Item 88 (R33): a hostile dead tree whose root names a node of a live volume's tree. That
+/// node fails the dead tree's tree-id check, so it does not read as the dead tree's own: it is
+/// skipped (`DeadSkipped`), never released, and the live volume keeps every entry. The check
+/// reports what leaked (the dead leaf the entry stood for, and the old root).
+#[test]
+fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
+    use crate::btree::{Tree, decode_node};
+    use crate::chunks::ChunkKind;
+    use crate::format::{KIND_NODE, Node};
+    use crate::volume::tree_id;
+    use crate::{Event, allocator::Purpose};
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let u = p
+        .create_volume("kept", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let v = p
+        .create_volume("hostile", [2; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    fill(&mut p, u, 300, S);
+    fill(&mut p, v, 300, S);
+    p.commit(10 * S).unwrap();
+    let interior = |p: &mut Pool<SimDisk>, vol: VolId| {
+        let tree = tree_id(vol.0).unwrap();
+        let root = p.vols.live[&vol.0].disk_root.unwrap();
+        let bytes = p.store.read(&root).unwrap();
+        let Ok(Node::Interior { level, items, .. }) = decode_node(&bytes, &root, tree, None, None)
+        else {
+            panic!("the root is one interior node over the leaves");
+        };
+        (tree, level, items)
+    };
+    let (_, _, u_items) = interior(&mut p, u);
+    let u_leaf = u_items[0].1;
+    assert_eq!(u_leaf.level, 0);
+    let (tree, level, mut items) = interior(&mut p, v);
+    assert!(items.len() > 2);
+    items[1].1 = u_leaf;
+    let hostile = Node::Interior {
+        tree,
+        birth: 10,
+        level,
+        items,
+    };
+    let hostile = p
+        .store
+        .write_new(
+            ChunkKind::Meta,
+            &hostile.encode().unwrap(),
+            10,
+            level,
+            KIND_NODE,
+            Purpose::Normal,
+        )
+        .unwrap();
+    let vol = p.vols.live.get_mut(&v.0).unwrap();
+    vol.tree = Tree::open(tree, hostile);
+    vol.disk_root = Some(hostile);
+    p.remove_volume(v).unwrap();
+    p.commit(20 * S).unwrap();
+    assert_eq!(dead(&p), std::vec![v]);
+    p.take_events();
+    let mut t = 30 * S;
+    for _ in 0..3 {
+        p.commit(t).unwrap();
+        t += 10 * S;
+    }
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DeadSkipped { addr: u_leaf.addr }),
+        "{events:?}"
+    );
+    let mut p = reopen(p);
+    let t = idle(&mut p, t, 80, 10);
+    let r = p.check().unwrap();
+    assert!(
+        r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
+        "{r:?}"
+    );
+    let mut listed = BTreeSet::new();
+    let mut start = Some(0);
+    while let Some(at) = start {
+        let page = p.read_dir(u, ROOT_OBJ, at, 64).unwrap();
+        listed.extend(page.entries.into_iter().map(|e| e.name));
+        start = page.next;
+    }
+    let want: BTreeSet<Vec<u8>> = (0..300).map(name).collect();
+    assert_eq!(listed, want);
     p.commit(t).unwrap();
 }
 

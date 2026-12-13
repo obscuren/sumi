@@ -57,8 +57,12 @@
 //! stops only before a child, with the cursor at that child's entry key, only after it has
 //! visited something (so the cursor only moves forward), and only when the child and every node
 //! above it could still be visited within the budget, so a node is never left unvisited after
-//! its last child. A resume therefore reads only nodes not visited yet: the root, the path down
-//! to the cursor and what comes after it. The budget counts weights: a node weighs 1 (its own
+//! its last child. It also stops before a node that reads the disk's `Io` (a bad sector may
+//! read later), whether it has visited anything or not: the cursor goes to that node's entry key
+//! unless it is past it already, and stays as it was for the root. Its caller says when to give
+//! up on such a node instead, which is then visited unread, as a damaged one is (A4). A resume
+//! therefore reads only nodes not visited yet: the root, the path down to the cursor and what
+//! comes after it. The budget counts weights: a node weighs 1 (its own
 //! block), a leaf what its caller says (a volume's: 1 plus the blocks of the file data it holds,
 //! Task 7), known before it is visited because a leaf is read before the check.
 //!
@@ -687,13 +691,15 @@ fn walk_in<D: Disk>(
 }
 
 /// Where a [`drain`] is: the tree, the cursor, what the visits so far weighed and the most they
-/// may.
+/// may, whether a node reading `Io` is visited unread, and the node it stopped at when not.
 struct DrainState<'w> {
     tree: u64,
     cursor: Key,
     used: u64,
     budget: u64,
     weigh: &'w Weigh<'w>,
+    give_up: bool,
+    stalled: Option<u64>,
 }
 
 impl DrainState<'_> {
@@ -701,6 +707,25 @@ impl DrainState<'_> {
     fn cost(&self, node: Option<&Node>) -> u64 {
         node.map_or(1, |n| (self.weigh)(n).max(1))
     }
+
+    /// Stops the drain before the node at `ptr` (expected as `expect`), which read `Io`: the
+    /// cursor goes to its entry key, never back. Returns `false` (not done).
+    fn stall(&mut self, ptr: &BlockPtr, expect: Expect) -> bool {
+        self.stalled = Some(ptr.addr);
+        self.cursor = expect.lo.map_or(self.cursor, |lo| lo.max(self.cursor));
+        false
+    }
+}
+
+/// How a [`drain`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainEnd {
+    /// The root was visited: the tree is done.
+    Done,
+    /// The budget ran out; the cursor says where to go on.
+    More,
+    /// The node at `addr` read the disk's `Io` and was not visited; the cursor is not past it.
+    Stalled { addr: u64 },
 }
 
 /// What [`drain`] calls for every node it visits: its pointer, and the node (`None` when no copy
@@ -715,10 +740,14 @@ pub(crate) type Weigh<'a> = dyn Fn(&Node) -> u64 + 'a;
 /// each after every node below it (module header), while what they weigh (`weigh`, at least 1
 /// a node; 1 for a node that does not read) stays within `budget`: a leaf is read before it is
 /// visited, so its weight is known first. The first visit always goes ahead, with what it
-/// completes above it, so a drain always moves (at most `MAX_HEIGHT` visits whatever the
-/// budget). Returns whether the root was visited (the tree is done); otherwise `cursor` says
-/// where to go on. A node that does not read (`Damaged`, or the disk's `Io`) is visited without
-/// its children; any other error is returned (`cursor` is then as it was).
+/// completes above it (at most `MAX_HEIGHT` visits whatever the budget), unless a node reads
+/// `Io`. Returns [`DrainEnd::Done`] once the root is visited; otherwise `cursor` says where to
+/// go on. A node that does not read as `tree`'s (`Damaged`) is visited without its children,
+/// and so, with `give_up`, is one that reads the disk's `Io`. Without `give_up` such a node is
+/// not visited: the drain stops before it, [`DrainEnd::Stalled`], with `cursor` at its entry key
+/// (as it was, for the root, or when the cursor is past that key already). Any other error is
+/// returned (`cursor` is then as it was).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn drain<D: Disk>(
     store: &mut Store<D>,
     tree: u64,
@@ -726,31 +755,51 @@ pub(crate) fn drain<D: Disk>(
     cursor: &mut Key,
     budget: u64,
     weigh: &Weigh<'_>,
+    give_up: bool,
     f: &mut Drained<'_>,
-) -> Result<bool, Error> {
+) -> Result<DrainEnd, Error> {
     let mut st = DrainState {
         tree,
         cursor: *cursor,
         used: 0,
         budget,
         weigh,
+        give_up,
+        stalled: None,
     };
-    let node = read_drained(store, &st, root, Expect::ROOT)?;
+    let Reached::Visit(node) = read_drained(store, &st, root, Expect::ROOT)? else {
+        return Ok(DrainEnd::Stalled { addr: root.addr });
+    };
     let done = drain_in(store, root, Expect::ROOT, node, 0, &mut st, f)?;
     *cursor = st.cursor;
-    Ok(done)
+    Ok(match (done, st.stalled) {
+        (true, _) => DrainEnd::Done,
+        (false, Some(addr)) => DrainEnd::Stalled { addr },
+        (false, None) => DrainEnd::More,
+    })
 }
 
-/// The node at `ptr` for a drain: `None` when it does not read (`Damaged`, or the disk's `Io`).
+/// A node as a drain reads it.
+enum Reached {
+    /// The node, or `None` when it does not read and is visited without its children.
+    Visit(Option<Node>),
+    /// It read the disk's `Io` and the drain does not give up on it: the drain stops before it.
+    Stall,
+}
+
+/// The node at `ptr` for a drain: `Visit(None)` when it does not read (`Damaged`, or with
+/// `give_up` the disk's `Io`), `Stall` when it reads `Io` without `give_up`.
 fn read_drained<D: Disk>(
     store: &mut Store<D>,
     st: &DrainState,
     ptr: &BlockPtr,
     expect: Expect,
-) -> Result<Option<Node>, Error> {
+) -> Result<Reached, Error> {
     match read_node(store, st.tree, ptr, expect) {
-        Ok(node) => Ok(Some(node)),
-        Err(Error::Damaged(_) | Error::Disk(crate::DiskError::Io)) => Ok(None),
+        Ok(node) => Ok(Reached::Visit(Some(node))),
+        Err(Error::Damaged(_)) => Ok(Reached::Visit(None)),
+        Err(Error::Disk(crate::DiskError::Io)) if st.give_up => Ok(Reached::Visit(None)),
+        Err(Error::Disk(crate::DiskError::Io)) => Ok(Reached::Stall),
         Err(e) => Err(e),
     }
 }
@@ -780,7 +829,9 @@ fn drain_in<D: Disk>(
             // A leaf is read first and weighed; an interior child costs 1 when it completes
             // (its children are weighed as it reaches them).
             let (leaf, cost) = if child.expect.level == Some(0) {
-                let leaf = read_drained(store, st, &p, child.expect)?;
+                let Reached::Visit(leaf) = read_drained(store, st, &p, child.expect)? else {
+                    return Ok(st.stall(&p, child.expect));
+                };
                 let cost = st.cost(leaf.as_ref());
                 (Some(leaf), cost)
             } else {
@@ -797,7 +848,10 @@ fn drain_in<D: Disk>(
             }
             let below = match leaf {
                 Some(leaf) => leaf,
-                None => read_drained(store, st, &p, child.expect)?,
+                None => match read_drained(store, st, &p, child.expect)? {
+                    Reached::Visit(node) => node,
+                    Reached::Stall => return Ok(st.stall(&p, child.expect)),
+                },
             };
             if !drain_in(store, &p, child.expect, below, depth + 1, st, f)? {
                 return Ok(false);

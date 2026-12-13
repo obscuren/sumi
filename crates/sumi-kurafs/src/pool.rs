@@ -1279,7 +1279,9 @@ impl<D: Disk> Pool<D> {
     /// metadata phase allocated in) wait for the next commit that writes a tree. The volume
     /// phase then wrote and released nothing: every data extent it writes goes into a volume
     /// tree, every changed volume tree is written with its `TY_VOLUME` item put in the pool
-    /// tree, and a dead volume's walk puts or deletes its `TY_DEAD_VOLUME` item.
+    /// tree, and a dead volume's walk puts or deletes its `TY_DEAD_VOLUME` item whenever it
+    /// releases anything (one stopped before a node reading `Io`, with nothing visited, releases
+    /// nothing and leaves the item as it was: R33).
     fn metadata_due(&self) -> bool {
         self.pool_tree.is_dirty() || self.chunk_tree.is_dirty() || self.space_rebuilt.is_some()
     }

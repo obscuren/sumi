@@ -47,11 +47,22 @@
 //! blocks: a leaf is weighed (1 + its extents' blocks) before it is visited. A pointer it
 //! cannot release (the block is pending already, not allocated, in a chunk of the wrong kind,
 //! or reached a second time: a damaged or hostile tree) is skipped and recorded as
-//! `Event::DeadSkipped`, so the cursor always moves and every commit goes on (R27); what that
+//! `Event::DeadSkipped`, so the cursor moves past it and every commit goes on (R27); what that
 //! leaves allocated leaks, for the check to report.
+//!
+//! Only a node that reads as a node of the dead tree is released (R33). One that does not
+//! (`Damaged`: no copy checks, or it is another tree's node and fails the tree-id check) is
+//! skipped as above, with what is below it: it may be a live tree's. One that reads the disk's
+//! `Io` (a bad sector may read later) stops the walk before it, the cursor not past it, and is
+//! tried again at each commit while the dead volumes after it wait; after [`DEAD_IO_TRIES`]
+//! commits stopped at the same cursor in this session, the next commit gives it up and skips it
+//! as damage. A step that stops with nothing visited and the cursor where it was changes
+//! nothing: no item written, nothing released. File data is released unread (a data block
+//! records no owner): a hostile dead leaf naming another file's extent frees it, and the check
+//! reports that extent (K8).
 
 use crate::allocator::{Need, Purpose};
-use crate::btree::{Tree, drain};
+use crate::btree::{DrainEnd, Tree, drain};
 use crate::chunks::ChunkKind;
 use crate::data::{Dirt, leaf_extents, weigh};
 use crate::dir::{bucket, scan_bucket};
@@ -67,6 +78,9 @@ use alloc::vec::Vec;
 
 /// The most blocks of dead volumes one commit releases.
 pub(crate) const VOLUME_FREE_PER_COMMIT: u64 = 4096;
+/// The commits in one open at which a dead tree's walk stops before a node that reads the disk's
+/// `Io`, at the same cursor, before it gives that node up (R33).
+const DEAD_IO_TRIES: u32 = 8;
 /// The longest volume name.
 const VOLUME_NAME_MAX: usize = 64;
 /// Bytes of a volume's key slot (the later stages' room).
@@ -168,6 +182,10 @@ pub(crate) struct Volumes {
     next_id: u64,
     /// The commit whose volume phase walked the dead volumes (a retried phase walks once).
     walked: Option<u64>,
+    /// The dead volume whose walk last stopped before a node reading `Io`, the cursor it stopped
+    /// at, and how many commits in a row stopped there (this session only: an open starts
+    /// counting again).
+    stalled: Option<(u64, Key, u32)>,
     /// Tests: every name hashes to this (to force cookie collisions).
     #[cfg(test)]
     pub(crate) hash_hook: Option<u64>,
@@ -719,9 +737,16 @@ impl<D: Disk> Pool<D> {
         self.free_dead(n)
     }
 
-    /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit. A
-    /// pointer it cannot release (pending already, not allocated, in a chunk of the wrong kind,
-    /// reached twice) is skipped with [`Event::DeadSkipped`]: the cursor always moves (R27).
+    /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit. Only
+    /// a node that reads as the dead tree's own is released; one that does not (damaged, or
+    /// another tree's: R33) is skipped with [`Event::DeadSkipped`], as is a pointer it cannot
+    /// release (pending already, not allocated, in a chunk of the wrong kind, reached twice):
+    /// the cursor moves past them (R27). A node that reads the disk's `Io` stops the walk before
+    /// it instead, and is tried again at each commit; after [`DEAD_IO_TRIES`] commits stopped at
+    /// the same cursor in this session, the next one gives it up and skips it. The step puts or
+    /// deletes the volume's `TY_DEAD_VOLUME` item whenever it visits anything or moves the
+    /// cursor, so the pool tree is dirty whenever it retired a block (`metadata_due` in pool.rs);
+    /// a step that stops with nothing visited and the cursor where it was changes nothing.
     fn free_dead(&mut self, n: u64) -> Result<(), Error> {
         if self.vols.walked == Some(n) {
             return Ok(());
@@ -731,24 +756,41 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         };
         let d = d.clone();
+        let give_up = self
+            .vols
+            .stalled
+            .is_some_and(|(at, c, k)| (at, c) == (id, d.cursor) && k >= DEAD_IO_TRIES);
         let mut cursor = d.cursor;
         let mut visited: Vec<BlockPtr> = Vec::new();
+        let mut unread: Vec<u64> = Vec::new();
         let mut data: Vec<BlockPtr> = Vec::new();
         let budget = self.vols.budget();
-        let done = drain(
+        let end = drain(
             &mut self.store,
             tree_id(id)?,
             &d.root,
             &mut cursor,
             budget,
             &weigh,
+            give_up,
             &mut |p, node| {
-                visited.push(*p);
-                data.extend(node.map(leaf_extents).unwrap_or_default());
+                match node {
+                    Some(node) => {
+                        visited.push(*p);
+                        data.extend(leaf_extents(node));
+                    }
+                    None => unread.push(p.addr),
+                }
                 Ok(())
             },
         )?;
         let wipe = d.kind == VolumeKind::Service;
+        // Whether the item is written below: always when a block is retired (`metadata_due`).
+        let moved_on = !visited.is_empty() || !unread.is_empty() || cursor != d.cursor;
+        // A node that does not read may be another tree's: it is skipped, not released (R33).
+        for addr in unread {
+            self.events.push(Event::DeadSkipped { addr });
+        }
         // What it cannot release is skipped, so the walk always moves (R27).
         let nodes = visited.into_iter().map(|p| (p, ChunkKind::Meta));
         for (p, kind) in nodes.chain(data.into_iter().map(|p| (p, ChunkKind::Data))) {
@@ -759,11 +801,21 @@ impl<D: Disk> Pool<D> {
                 self.events.push(Event::DeadSkipped { addr: p.addr });
             }
         }
-        if done {
+        self.vols.stalled = match end {
+            DrainEnd::Stalled { .. } => {
+                let tries = match self.vols.stalled {
+                    Some((at, c, k)) if (at, c) == (id, cursor) => k.saturating_add(1),
+                    _ => 1,
+                };
+                Some((id, cursor, tries))
+            }
+            DrainEnd::Done | DrainEnd::More => None,
+        };
+        if end == DrainEnd::Done {
             self.vols.dead.remove(&id);
             self.pool_tree
                 .remove(&mut self.cache, &mut self.store, &dead_key(id))?;
-        } else {
+        } else if moved_on {
             let moved = Dead { cursor, ..d };
             self.pool_tree.insert(
                 &mut self.cache,
@@ -841,6 +893,7 @@ impl<D: Disk> Pool<D> {
             &mut cursor,
             u64::MAX,
             &|_| 1,
+            true,
             &mut |p, node| {
                 let node = node.ok_or(Error::Invalid)?;
                 out.push(*p);

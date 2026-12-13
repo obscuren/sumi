@@ -1012,3 +1012,16 @@ build". Where an entry and an earlier section differ, the entry holds.
     chunk whose bitmap the next commit rewrites are reserved quietly as `Freeing` (refused, the
     margin carries them, as before), and the check allows for them. Open reserves its rebuild's
     pages after its release, which may make the room.
+17. **The dead walk retries a node that reads `Io` and releases only its own nodes (stage 2, R33;
+    amends R27).** A removed volume's walk releases a node only when it reads as a node of that
+    volume's tree. One that does not (no copy checks, or it is another tree's node and fails
+    the tree-id check) is skipped with `Event::DeadSkipped`, never released, and what is below
+    it leaks for the check to report. A node that reads the disk's `Io` stops the walk before
+    it, the cursor not past it, and is tried again at each commit while the dead volumes after
+    it wait; after 8 commits stopped at the same cursor in one open (counted in memory, so an
+    open starts again) the next commit skips it as damage. A step that stops with nothing
+    visited and its cursor unmoved writes nothing, so its commit writes only its slot (entry
+    16). File data a dead leaf names is released unread, as a data block records no owner: a
+    hostile dead tree that names another file's extent frees it, and the check counts that
+    extent in `doubly_used` while both trees reach it. The image's author already owned those
+    bytes, and nothing panics or stops (K8).
