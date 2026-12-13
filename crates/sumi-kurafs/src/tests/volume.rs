@@ -413,6 +413,12 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
     p.remove_volume(v).unwrap();
     p.commit(20 * S).unwrap();
     assert_eq!(dead(&p), std::vec![v]);
+    // The hostile root reaches the leaf twice and both reads are good: the check counts it.
+    let r = p.check().unwrap();
+    assert!(
+        r.doubly_used == 1 && r.damaged.is_empty() && r.leaked == 0,
+        "{r:?}"
+    );
     p.take_events();
     // The walk (one commit with the default budget): the second reach of the leaf is skipped.
     let mut t = 30 * S;

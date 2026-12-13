@@ -1073,3 +1073,125 @@ impl<D: Disk> Pool<D> {
         Ok(w)
     }
 }
+
+/// The four places the walk counts a block used twice (A6), on a `Walk` without a pool: a block
+/// another extent has (`mark`), two pointers to one block in one root or one address with two
+/// checksums (`meet`), a block in two pending lists, and a pending block a kept root reaches.
+#[cfg(test)]
+mod detectors {
+    use super::*;
+    use crate::chunks::{Chunk, ChunkKind};
+    use crate::format::{KIND_NODE, PROFILE_DUP};
+
+    /// A map of 256-block chunks holding META chunk 1 (pool blocks 256..512 in one stripe).
+    fn map() -> ChunkMap {
+        let mut m = ChunkMap::new(16_384, 256).unwrap();
+        m.insert(Chunk {
+            index: 1,
+            kind: ChunkKind::Meta,
+            profile: PROFILE_DUP,
+            stripes: [256, 8_192],
+        })
+        .unwrap();
+        m
+    }
+
+    /// A pointer to the block at logical address 300, whose checksum is `sum`.
+    fn ptr(sum: u8) -> BlockPtr {
+        BlockPtr {
+            addr: 300,
+            blocks: 1,
+            kind: KIND_NODE,
+            checksum: [sum; 32],
+            ..BlockPtr::NULL
+        }
+    }
+
+    fn walk(commit: u64, root: usize) -> Walk {
+        let mut w = Walk::new(256, false);
+        w.commit = commit;
+        w.root = root;
+        w
+    }
+
+    #[test]
+    fn two_pointers_in_one_root() {
+        let m = map();
+        let mut w = walk(9, 0);
+        assert!(matches!(w.meet(&m, &ptr(1), None), Meet::New));
+        assert_eq!(w.doubly, 0);
+        assert!(matches!(w.meet(&m, &ptr(1), None), Meet::Shared));
+        assert_eq!(w.doubly, 1);
+    }
+
+    #[test]
+    fn one_address_two_checksums() {
+        let m = map();
+        // A kept block written over: the older root's pointer says another checksum.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.root = 1;
+        w.commit = 8;
+        w.meet(&m, &ptr(2), None);
+        assert_eq!(w.doubly, 1);
+        // The same block in two roots is shared, as every kept block is.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.root = 1;
+        w.commit = 8;
+        w.meet(&m, &ptr(1), None);
+        assert_eq!(w.doubly, 0);
+    }
+
+    #[test]
+    fn a_block_in_two_pending_lists() {
+        let m = map();
+        let mut w = walk(9, 0);
+        w.pending(
+            &m,
+            &[(5, vec![(300, 1, 0)]), (6, vec![(300, 1, 0)])],
+            0,
+            &BTreeMap::new(),
+        );
+        assert_eq!(w.doubly, 1);
+    }
+
+    #[test]
+    fn pending_and_reached_at_or_after() {
+        let m = map();
+        // Met by commit 9's root, then released by commit 9: the root still reaches it.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.pending(&m, &[(9, vec![(300, 1, 0)])], 0, &BTreeMap::new());
+        assert_eq!(w.doubly, 1);
+        // Released by commit 10, after the last root that reached it: fine.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.pending(&m, &[(10, vec![(300, 1, 0)])], 0, &BTreeMap::new());
+        assert_eq!(w.doubly, 0);
+    }
+
+    #[test]
+    fn an_extent_over_another() {
+        let m = map();
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        let over = BlockPtr {
+            addr: 299,
+            blocks: 2,
+            ..ptr(2)
+        };
+        assert!(matches!(w.meet(&m, &over, None), Meet::New));
+        assert_eq!(w.doubly, 1);
+        // The same outside every chunk of the map.
+        let mut w = walk(9, 0);
+        let at = |addr, blocks| BlockPtr {
+            addr,
+            blocks,
+            ..ptr(1)
+        };
+        w.meet(&m, &at(700, 1), None);
+        w.meet(&m, &at(699, 2), None);
+        assert_eq!(w.doubly, 1);
+    }
+}

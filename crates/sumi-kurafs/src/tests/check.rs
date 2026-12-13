@@ -377,6 +377,40 @@ fn bottom_interior(p: &mut Pool<SimDisk>, tree: u64, ptrs: &[BlockPtr]) -> Vec<(
     best
 }
 
+/// A pending list that names a block a kept root still reaches (K2): the block would be freed
+/// and reused under a live tree. The check counts it in `doubly_used` and does not call it
+/// damage.
+#[test]
+fn a_pending_block_still_reached_is_doubly_used() {
+    use crate::format::TY_PENDING;
+    use crate::space::encode_pending;
+    let (mut p, v, _) = populated();
+    clean(&mut p, "before");
+    let leaf = p
+        .vol_blocks(v)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.level == 0)
+        .unwrap();
+    let last = p.last_commit();
+    let key = Key {
+        obj: last + 1,
+        ty: TY_PENDING,
+        off: 1000,
+    };
+    let list = encode_pending(&[(leaf.addr, 1, 0)]);
+    p.pool_tree
+        .insert(&mut p.cache, &mut p.store, key, &list)
+        .unwrap();
+    p.commit(1000 * S).unwrap();
+    let r = p.check().unwrap();
+    assert!(
+        r.doubly_used == 1 && r.damaged.is_empty(),
+        "{}",
+        summary(&r)
+    );
+}
+
 #[test]
 fn both_copies_bad_names_what_is_below() {
     let (mut p, v, files) = populated();
