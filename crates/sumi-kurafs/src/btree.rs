@@ -48,6 +48,18 @@
 //! other failure is `Damaged(Tree)` at the pointer's address. No descent goes deeper than the
 //! checked levels allow.
 //!
+//! # Draining a frozen tree (Task 6)
+//!
+//! [`drain`] visits a tree nobody changes any more (a removed volume's) node by node, each
+//! after every node below it, from a cursor key on, a few at a time: its caller releases what
+//! it visits. The cursor means: every subtree whose keys end at or below it (an entry whose
+//! next sibling's key, or its parent's end, is `<= cursor`) has been visited whole. A drain
+//! stops only before a child, with the cursor at that child's entry key, only after it has
+//! visited something (so the cursor only moves forward), and only when the child and every node
+//! above it could still be visited within the budget, so a node is never left unvisited after
+//! its last child. A resume therefore reads only nodes not visited yet: the root, the path down
+//! to the cursor and what comes after it.
+//!
 //! # The clean cache
 //!
 //! Nodes read from disk, and nodes just written, are kept up to [`CLEAN_CACHE`], the least
@@ -651,6 +663,84 @@ fn walk_in<D: Disk>(
     Ok(())
 }
 
+/// Where a [`drain`] is: the cursor, the visits so far and the most it may make.
+struct DrainState {
+    cursor: Key,
+    used: u64,
+    budget: u64,
+}
+
+/// What [`drain`] calls for every node it visits: its pointer, and the node (`None` when no copy
+/// of it reads: it is visited, and nothing below it).
+pub(crate) type Drained<'a> = dyn FnMut(&BlockPtr, Option<&Node>) -> Result<(), Error> + 'a;
+
+/// Visits the nodes of the frozen tree `tree` (root `root`) that come at or after `cursor`,
+/// each after every node below it (module header), at most `budget` of them; the first visit
+/// always goes ahead, with what it completes above it, so a drain always moves (at most
+/// `MAX_HEIGHT` visits whatever the budget). Returns whether the root was visited (the tree is
+/// done); otherwise `cursor` says where to go on. A node that does not read (`Damaged`, or the
+/// disk's `Io`) is visited without its children; any other error is returned (`cursor` is then
+/// as it was).
+pub(crate) fn drain<D: Disk>(
+    store: &mut Store<D>,
+    tree: u64,
+    root: &BlockPtr,
+    cursor: &mut Key,
+    budget: u64,
+    f: &mut Drained<'_>,
+) -> Result<bool, Error> {
+    let mut st = DrainState {
+        cursor: *cursor,
+        used: 0,
+        budget,
+    };
+    let done = drain_in(store, tree, root, Expect::ROOT, 0, &mut st, f)?;
+    *cursor = st.cursor;
+    Ok(done)
+}
+
+fn drain_in<D: Disk>(
+    store: &mut Store<D>,
+    tree: u64,
+    ptr: &BlockPtr,
+    expect: Expect,
+    depth: usize,
+    st: &mut DrainState,
+    f: &mut Drained<'_>,
+) -> Result<bool, Error> {
+    if depth >= MAX_HEIGHT {
+        return Err(Error::Invalid);
+    }
+    let node = match read_node(store, tree, ptr, expect) {
+        Ok(node) => Some(node),
+        Err(Error::Damaged(_) | Error::Disk(crate::DiskError::Io)) => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(Node::Interior { level, items, .. }) = &node {
+        let kids = children_in(items, *level, expect.hi, None, |p| NodeRef::Disk(*p))?;
+        for child in kids {
+            if child.expect.hi.is_some_and(|h| h <= st.cursor) {
+                continue;
+            }
+            // The child, and every node from it up to the root, may complete: depth + 2.
+            let worst = st.used.saturating_add(depth as u64 + 2);
+            if st.used > 0 && worst > st.budget {
+                st.cursor = child.expect.lo.ok_or(Error::Invalid)?;
+                return Ok(false);
+            }
+            let NodeRef::Disk(p) = child.at else {
+                return Err(Error::Invalid);
+            };
+            if !drain_in(store, tree, &p, child.expect, depth + 1, st, f)? {
+                return Ok(false);
+            }
+        }
+    }
+    f(ptr, node.as_ref())?;
+    st.used = st.used.saturating_add(1);
+    Ok(true)
+}
+
 /// One tree: its id, its root, and the old pointers of nodes replaced or dropped since the last
 /// [`Tree::write_dirty`]. Its dirty nodes live in the [`NodeCache`] it changed them through, so
 /// a tree is always used with the same cache; a tree dropped while dirty leaves its dirty nodes
@@ -682,6 +772,20 @@ impl Tree {
             id,
             root: NodeRef::Disk(root),
             freed: Vec::new(),
+        }
+    }
+
+    /// Gives the tree up without writing it: its dirty nodes leave the cache's slab. The old
+    /// pointers it holds are nodes of its last written root, which its owner frees from there.
+    pub(crate) fn discard(self, cache: &mut NodeCache) {
+        let mut todo = vec![self.root];
+        while let Some(at) = todo.pop() {
+            if let NodeRef::Dirty(i) = at
+                && let Ok(d) = cache.take(i)
+                && let Body::Interior { items, .. } = d.body
+            {
+                todo.extend(items.into_iter().map(|e| e.1));
+            }
         }
     }
 

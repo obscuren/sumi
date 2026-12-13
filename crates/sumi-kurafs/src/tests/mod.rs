@@ -1,7 +1,9 @@
 mod btree;
 mod cut;
+mod dir;
 mod disk;
 mod format;
 mod gpt;
 mod pool;
 mod store;
+mod volume;

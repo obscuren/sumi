@@ -32,16 +32,22 @@ pub mod sim;
 mod allocator;
 mod btree;
 mod chunks;
+mod dir;
+mod object;
 mod pool;
 mod ring;
 mod space;
 mod store;
+mod volume;
 
 #[cfg(test)]
 mod tests;
 
+pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
+pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
+pub use volume::VolumeInfo;
 
 /// The size of a block, the unit the pool is laid out and checksummed in.
 pub const BLOCK: usize = 4096;
@@ -57,6 +63,9 @@ pub struct VolId(pub u64);
 /// An object's id inside a volume (`ROOT_OBJ` is 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObjId(pub u64);
+
+/// Every volume's root directory.
+pub const ROOT_OBJ: ObjId = ObjId(1);
 
 /// How a pool is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

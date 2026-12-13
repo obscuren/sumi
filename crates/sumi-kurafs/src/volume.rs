@@ -1,0 +1,760 @@
+//! Volumes (spec §5.2 item 11, §5.4, §21.2, §22): each volume is a tree of its own, id
+//! `VOLUME_TREE_BASE + volume id`, of objects (object.rs) and directory entries (dir.rs). The
+//! pool tree names them.
+//!
+//! # Items
+//!
+//! ```text
+//! TY_VOLUME       pool tree, obj = volume id (from 1), off 0 (290 + L bytes):
+//!                 0 L = name length (1..=64)  1..1+L name, then from o = 1 + L:
+//!                 o..o+16 uuid (the caller's, spec §22)  o+16 kind (VolumeKind)
+//!                 o+17..o+113 root BlockPtr of the volume's tree  o+113..o+121 created_commit
+//!                 o+121..o+129 next_obj  o+129..o+137 limit (0)  o+137..o+145 reserve (0)
+//!                 o+145..o+153 newest_snapshot (0)  o+153..o+161 flags (0)
+//!                 o+161..o+289 key_slot [u8; 128] (0)
+//!                 (limit .. key_slot: the later stages' room, kept as read.)
+//! TY_VOLUME       pool tree, obj 0 (no volume has id 0), off 0 (8 bytes): the id the next
+//!                 volume gets. Volume ids are never reused in a pool: this counter only grows.
+//! TY_VOLUME_NAME  pool tree, obj 0, off = the cookie of the name (dir.rs's rule, `h` from the
+//!                 volume name): 0..8 volume id, 8.. the name (1..=64 bytes).
+//! TY_DEAD_VOLUME  pool tree, obj = volume id, off 0 (128 bytes): 0 kind, 1..8 (0),
+//!                 8..104 root BlockPtr of its tree as last committed, 104..121 cursor Key
+//!                 (obj u64, ty u8, off u64: how far the freeing walk got), 121..128 (0).
+//! ```
+//!
+//! # The volume phase
+//!
+//! A commit writes the volume trees first, before the pool's own metadata (pool.rs
+//! `write_trees`), with the allocator's log off: what they allocate is in the commit's bitmaps,
+//! so open never walks a volume tree. Each changed volume's tree is written, its `TY_VOLUME`
+//! item updated with the new root, and every node it replaced retired under the commit (pending
+//! until no kept root needs it). A [`VolumeKind::Service`] volume's blocks are retired with the
+//! wipe flag (spec §21.2): every copy is zeroed, and that flushed, before the block becomes free.
+//!
+//! # Removing a volume
+//!
+//! `remove_volume` drops the volume's name and its `TY_VOLUME` item and records it as
+//! `TY_DEAD_VOLUME` with the root it last committed (a volume never committed leaves nothing).
+//! From the commit after that one, each commit's volume phase walks one dead tree (the lowest
+//! id that may be walked) with btree.rs's `drain`, post-order from the persisted cursor,
+//! releasing at most [`VOLUME_FREE_PER_COMMIT`] blocks (a service volume's with the wipe flag),
+//! and saves the cursor; a node is released only after everything below it, so a resume after a
+//! reboot reads only blocks not released yet, however long the walk takes. When the root is
+//! released the item goes; the next dead volume waits for the next commit. (Task 7 releases the
+//! extents' data blocks in the same walk.)
+
+use crate::btree::{Tree, drain};
+use crate::dir::{bucket, scan_bucket};
+use crate::format::{BlockPtr, Key, TY_DEAD_VOLUME, TY_VOLUME, TY_VOLUME_NAME, VOLUME_TREE_BASE};
+use crate::object::{Inode, inode_key};
+use crate::pool::Pool;
+use crate::{Damage, DamageKind, Disk, Error, ObjId, ObjKind, Owner, ROOT_OBJ, VolId, VolumeKind};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// The most blocks of dead volumes one commit releases.
+pub(crate) const VOLUME_FREE_PER_COMMIT: u64 = 4096;
+/// The longest volume name.
+const VOLUME_NAME_MAX: usize = 64;
+/// Bytes of a volume's key slot (the later stages' room).
+const KEY_SLOT: usize = 128;
+/// Bytes of a `TY_VOLUME` value past its name.
+const VOLUME_FIXED: usize = 16 + 1 + 96 + 6 * 8 + KEY_SLOT;
+/// Bytes of a `TY_DEAD_VOLUME` value.
+const DEAD_VALUE: usize = 128;
+/// The cursor of a walk not started: below every key.
+const CURSOR_START: Key = Key {
+    obj: 0,
+    ty: 0,
+    off: 0,
+};
+
+/// A volume as [`Pool::volumes`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub id: VolId,
+    pub uuid: [u8; 16],
+    pub name: String,
+    pub kind: VolumeKind,
+    /// The commit that made it.
+    pub created_commit: u64,
+}
+
+/// What the later stages keep in a volume's item: 0 in stage 1, kept as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Room {
+    limit: u64,
+    reserve: u64,
+    newest_snapshot: u64,
+    flags: u64,
+    key_slot: [u8; KEY_SLOT],
+}
+
+impl Room {
+    const ZERO: Room = Room {
+        limit: 0,
+        reserve: 0,
+        newest_snapshot: 0,
+        flags: 0,
+        key_slot: [0; KEY_SLOT],
+    };
+}
+
+/// A live volume.
+#[derive(Debug)]
+pub(crate) struct Vol {
+    pub(crate) name: String,
+    pub(crate) uuid: [u8; 16],
+    pub(crate) kind: VolumeKind,
+    pub(crate) created: u64,
+    /// The id the next object gets.
+    pub(crate) next_obj: u64,
+    pub(crate) tree: Tree,
+    /// The tree's root as the last commit recorded it (`None` before the volume's first).
+    pub(crate) disk_root: Option<BlockPtr>,
+    /// The item changed since the last commit (`next_obj`).
+    pub(crate) dirty: bool,
+    room: Room,
+}
+
+/// A removed volume whose tree is being freed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Dead {
+    kind: VolumeKind,
+    root: BlockPtr,
+    cursor: Key,
+    /// The commit that removed it: its walk starts in the next one (0: read at open).
+    removed_in: u64,
+}
+
+/// A volume name's item, if there is one (its cookie and volume id), and the cookie a new one
+/// would take.
+type NameSlot = (Option<(u64, u64)>, Option<u64>);
+
+/// What `create_volume` checked before it changes anything.
+#[derive(Debug, Clone, Copy)]
+struct NewVolume {
+    cookie: u64,
+    id: u64,
+    next: u64,
+    tree: u64,
+    created: u64,
+}
+
+/// The pool's volumes.
+#[derive(Debug, Default)]
+pub(crate) struct Volumes {
+    pub(crate) live: BTreeMap<u64, Vol>,
+    dead: BTreeMap<u64, Dead>,
+    /// The id the next volume gets (0 stands for 1).
+    next_id: u64,
+    /// The commit whose volume phase walked the dead volumes (a retried phase walks once).
+    walked: Option<u64>,
+    /// Tests: every name hashes to this (to force cookie collisions).
+    #[cfg(test)]
+    pub(crate) hash_hook: Option<u64>,
+    /// Tests: blocks released per commit instead of `VOLUME_FREE_PER_COMMIT`.
+    #[cfg(test)]
+    free_budget: Option<u64>,
+}
+
+/// `Damaged(Decode)` at `addr`, in volume `vol`.
+fn bad(addr: u64, vol: u64) -> Error {
+    Error::Damaged(Damage {
+        addr,
+        what: DamageKind::Decode,
+        vol: Some(VolId(vol)),
+        obj: None,
+    })
+}
+
+/// A damage found in volume `vol` (and object `obj`), so labelled.
+pub(crate) fn in_vol(e: Error, vol: VolId, obj: Option<ObjId>) -> Error {
+    match e {
+        Error::Damaged(mut d) => {
+            d.vol = Some(vol);
+            if obj.is_some() {
+                d.obj = obj;
+            }
+            Error::Damaged(d)
+        }
+        e => e,
+    }
+}
+
+fn volume_kind(b: u8) -> Option<VolumeKind> {
+    match b {
+        1 => Some(VolumeKind::File),
+        2 => Some(VolumeKind::Service),
+        3 => Some(VolumeKind::Sealed),
+        _ => None,
+    }
+}
+
+/// A volume name: 1..=64 bytes of `[a-z0-9._-]` and `/`, no leading, trailing or doubled `/`.
+pub(crate) fn check_volume_name(name: &str) -> Result<(), Error> {
+    let b = name.as_bytes();
+    let chars_ok = b.iter().all(|&c| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-' | b'/')
+    });
+    let ok = (1..=VOLUME_NAME_MAX).contains(&b.len())
+        && chars_ok
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("//");
+    if ok { Ok(()) } else { Err(Error::InvalidName) }
+}
+
+fn volume_key(id: u64) -> Key {
+    Key {
+        obj: id,
+        ty: TY_VOLUME,
+        off: 0,
+    }
+}
+
+fn dead_key(id: u64) -> Key {
+    Key {
+        obj: id,
+        ty: TY_DEAD_VOLUME,
+        off: 0,
+    }
+}
+
+fn name_key(cookie: u64) -> Key {
+    Key {
+        obj: 0,
+        ty: TY_VOLUME_NAME,
+        off: cookie,
+    }
+}
+
+/// The volume tree id of volume `id`.
+pub(crate) fn tree_id(id: u64) -> Result<u64, Error> {
+    VOLUME_TREE_BASE.checked_add(id).ok_or(Error::Invalid)
+}
+
+fn rd64(b: &[u8], at: usize) -> Option<u64> {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b.get(at..at.checked_add(8)?)?);
+    Some(u64::from_le_bytes(a))
+}
+
+fn encode_volume(v: &Vol, root: &BlockPtr) -> Vec<u8> {
+    let name = v.name.as_bytes();
+    let mut out = Vec::with_capacity(1 + name.len() + VOLUME_FIXED);
+    out.push(name.len() as u8);
+    out.extend_from_slice(name);
+    out.extend_from_slice(&v.uuid);
+    out.push(v.kind as u8);
+    let mut p = [0u8; 96];
+    root.encode(&mut p);
+    out.extend_from_slice(&p);
+    for x in [
+        v.created,
+        v.next_obj,
+        v.room.limit,
+        v.room.reserve,
+        v.room.newest_snapshot,
+        v.room.flags,
+    ] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.extend_from_slice(&v.room.key_slot);
+    out
+}
+
+/// Volume `id` from its `TY_VOLUME` value. `None` for a wrong length, a bad name or kind, a null
+/// root or a `next_obj` below 2.
+fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
+    let len = usize::from(*v.first()?);
+    if v.len() != 1 + len + VOLUME_FIXED {
+        return None;
+    }
+    let name = core::str::from_utf8(v.get(1..1 + len)?).ok()?;
+    check_volume_name(name).ok()?;
+    let o = 1 + len;
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(v.get(o..o + 16)?);
+    let kind = volume_kind(*v.get(o + 16)?)?;
+    let root = BlockPtr::decode(v.get(o + 17..o + 113)?.try_into().ok()?).ok()?;
+    if root.is_null() {
+        return None;
+    }
+    let next_obj = rd64(v, o + 121)?;
+    if next_obj <= ROOT_OBJ.0 {
+        return None;
+    }
+    let mut key_slot = [0u8; KEY_SLOT];
+    key_slot.copy_from_slice(v.get(o + 161..o + 161 + KEY_SLOT)?);
+    Some(Vol {
+        name: String::from(name),
+        uuid,
+        kind,
+        created: rd64(v, o + 113)?,
+        next_obj,
+        tree: Tree::open(tree_id(id).ok()?, root),
+        disk_root: Some(root),
+        dirty: false,
+        room: Room {
+            limit: rd64(v, o + 129)?,
+            reserve: rd64(v, o + 137)?,
+            newest_snapshot: rd64(v, o + 145)?,
+            flags: rd64(v, o + 153)?,
+            key_slot,
+        },
+    })
+}
+
+fn encode_dead(d: &Dead) -> [u8; DEAD_VALUE] {
+    let mut out = [0u8; DEAD_VALUE];
+    out[0] = d.kind as u8;
+    let mut p = [0u8; 96];
+    d.root.encode(&mut p);
+    out[8..104].copy_from_slice(&p);
+    let mut k = [0u8; 17];
+    d.cursor.encode(&mut k);
+    out[104..121].copy_from_slice(&k);
+    out
+}
+
+fn decode_dead(v: &[u8]) -> Option<Dead> {
+    let v: &[u8; DEAD_VALUE] = v.try_into().ok()?;
+    let kind = volume_kind(v[0])?;
+    let root = BlockPtr::decode(v[8..104].try_into().ok()?).ok()?;
+    if root.is_null() {
+        return None;
+    }
+    let cursor = Key::decode(v[104..121].try_into().ok()?);
+    Some(Dead {
+        kind,
+        root,
+        cursor,
+        removed_in: 0,
+    })
+}
+
+fn encode_name(id: u64, name: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + name.len());
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// The name a `TY_VOLUME_NAME` value holds (`None` for one too short or too long).
+fn name_of(v: &[u8]) -> Option<&[u8]> {
+    v.get(8..)
+        .filter(|n| (1..=VOLUME_NAME_MAX).contains(&n.len()))
+}
+
+impl Volumes {
+    /// The volumes from the pool tree's `TY_VOLUME` and `TY_DEAD_VOLUME` items (with the address
+    /// of the leaf each came from). `Damaged(Decode)` for an item that does not decode.
+    pub(crate) fn load(items: &[(Key, Vec<u8>, u64)]) -> Result<Volumes, Error> {
+        let mut vols = Volumes::default();
+        let mut next = 1u64;
+        for (k, v, addr) in items {
+            let id = k.obj;
+            let fail = || bad(*addr, id);
+            if k.off != 0 {
+                return Err(fail());
+            }
+            let above = id.checked_add(1).ok_or_else(fail)?;
+            match k.ty {
+                TY_VOLUME if id == 0 => {
+                    next = next.max(rd64(v, 0).filter(|_| v.len() == 8).ok_or_else(fail)?);
+                }
+                TY_VOLUME => {
+                    let vol = decode_volume(id, v).ok_or_else(fail)?;
+                    vols.live.insert(id, vol);
+                    next = next.max(above);
+                }
+                TY_DEAD_VOLUME if id != 0 => {
+                    tree_id(id).map_err(|_| fail())?;
+                    vols.dead.insert(id, decode_dead(v).ok_or_else(fail)?);
+                    next = next.max(above);
+                }
+                _ => return Err(fail()),
+            }
+        }
+        if let Some(&id) = vols.live.keys().find(|id| vols.dead.contains_key(id)) {
+            return Err(bad(0, id));
+        }
+        vols.next_id = next;
+        Ok(vols)
+    }
+
+    fn budget(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(b) = self.free_budget {
+            return b;
+        }
+        VOLUME_FREE_PER_COMMIT
+    }
+}
+
+impl<D: Disk> Pool<D> {
+    /// Makes volume `name` (1..=64 bytes of `[a-z0-9._-]` and `/`, no leading, trailing or
+    /// doubled `/`: else `InvalidName`) with the caller's `uuid`; its root directory belongs to
+    /// `root`. `Exists` if a volume has the name. Its id is new in this pool.
+    pub fn create_volume(
+        &mut self,
+        name: &str,
+        uuid: [u8; 16],
+        kind: VolumeKind,
+        root: Owner,
+        now_ns: u64,
+    ) -> Result<VolId, Error> {
+        self.writable()?;
+        check_volume_name(name)?;
+        let (found, free) = self.find_volume(name)?;
+        if found.is_some() {
+            return Err(Error::Exists);
+        }
+        let id = self.vols.next_id.max(1);
+        let plan = NewVolume {
+            cookie: free.ok_or(Error::NoSpace)?,
+            id,
+            next: id.checked_add(1).ok_or(Error::Invalid)?,
+            tree: tree_id(id)?,
+            created: self.next_commit()?,
+        };
+        let r = self.create_volume_in(name, uuid, kind, root, now_ns, &plan);
+        self.settled(r.map(|()| VolId(id)))
+    }
+
+    fn create_volume_in(
+        &mut self,
+        name: &str,
+        uuid: [u8; 16],
+        kind: VolumeKind,
+        root: Owner,
+        now_ns: u64,
+        plan: &NewVolume,
+    ) -> Result<(), Error> {
+        let NewVolume {
+            cookie,
+            id,
+            next,
+            tree: tree_id,
+            created,
+        } = *plan;
+        self.pool_tree.insert(
+            &mut self.cache,
+            &mut self.store,
+            name_key(cookie),
+            &encode_name(id, name),
+        )?;
+        self.pool_tree.insert(
+            &mut self.cache,
+            &mut self.store,
+            volume_key(0),
+            &next.to_le_bytes(),
+        )?;
+        let mut tree = Tree::new_empty(tree_id, &mut self.cache);
+        let inode = Inode::new(ObjKind::Dir, root, 2, now_ns);
+        tree.insert(
+            &mut self.cache,
+            &mut self.store,
+            inode_key(ROOT_OBJ),
+            &inode.encode(),
+        )?;
+        self.vols.next_id = next;
+        self.vols.live.insert(
+            id,
+            Vol {
+                name: String::from(name),
+                uuid,
+                kind,
+                created,
+                next_obj: ROOT_OBJ.0 + 1,
+                tree,
+                disk_root: None,
+                dirty: true,
+                room: Room::ZERO,
+            },
+        );
+        Ok(())
+    }
+
+    /// The volume named `name` (`InvalidName` for a name no volume can have).
+    pub fn volume(&mut self, name: &str) -> Result<Option<VolId>, Error> {
+        self.usable()?;
+        check_volume_name(name)?;
+        Ok(self.find_volume(name)?.0.map(|(_, id)| VolId(id)))
+    }
+
+    /// Every live volume, by id.
+    pub fn volumes(&mut self) -> Result<Vec<VolumeInfo>, Error> {
+        self.usable()?;
+        Ok(self
+            .vols
+            .live
+            .iter()
+            .map(|(&id, v)| VolumeInfo {
+                id: VolId(id),
+                uuid: v.uuid,
+                name: v.name.clone(),
+                kind: v.kind,
+                created_commit: v.created,
+            })
+            .collect())
+    }
+
+    /// Removes volume `vol` (`NotFound` if it is not a live volume): its name is free at once;
+    /// its blocks are released by the commits after the next one (module header).
+    pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
+        self.writable()?;
+        let name = self.vol(vol)?.name.clone();
+        let cookie = self
+            .find_volume(&name)?
+            .0
+            .filter(|&(_, id)| id == vol.0)
+            .map(|(c, _)| c);
+        let removed_in = self.next_commit()?;
+        let r = self.remove_volume_in(vol.0, cookie, removed_in);
+        self.settled(r)
+    }
+
+    fn remove_volume_in(
+        &mut self,
+        id: u64,
+        cookie: Option<u64>,
+        removed_in: u64,
+    ) -> Result<(), Error> {
+        let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
+        v.tree.discard(&mut self.cache);
+        if let Some(c) = cookie {
+            self.pool_tree
+                .remove(&mut self.cache, &mut self.store, &name_key(c))?;
+        }
+        if let Some(root) = v.disk_root {
+            self.pool_tree
+                .remove(&mut self.cache, &mut self.store, &volume_key(id))?;
+            let dead = Dead {
+                kind: v.kind,
+                root,
+                cursor: CURSOR_START,
+                removed_in,
+            };
+            self.pool_tree.insert(
+                &mut self.cache,
+                &mut self.store,
+                dead_key(id),
+                &encode_dead(&dead),
+            )?;
+            self.vols.dead.insert(id, dead);
+        }
+        Ok(())
+    }
+
+    /// The name item of `name`: its cookie and volume id if there is one, and the cookie a new
+    /// one would take (`None`: all 256 of its bucket are taken).
+    fn find_volume(&mut self, name: &str) -> Result<NameSlot, Error> {
+        let h = self.name_hash(name.as_bytes());
+        let (from, to) = bucket(0, TY_VOLUME_NAME, h);
+        let items = self
+            .pool_tree
+            .range(&mut self.cache, &mut self.store, &from, &to, 256)?;
+        let found =
+            scan_bucket(&items, from.off, name.as_bytes(), name_of).map_err(|_| bad(0, 0))?;
+        let hit = match found.found {
+            Some((cookie, v)) => Some((cookie, rd64(&v, 0).ok_or_else(|| bad(0, 0))?)),
+            None => None,
+        };
+        Ok((hit, found.free))
+    }
+
+    /// Live volume `vol` (`NotFound` if there is none).
+    pub(crate) fn vol(&self, vol: VolId) -> Result<&Vol, Error> {
+        self.vols.live.get(&vol.0).ok_or(Error::NotFound)
+    }
+
+    /// Live volume `vol`, to change (`NotFound` if there is none).
+    pub(crate) fn vol_mut(&mut self, vol: VolId) -> Result<&mut Vol, Error> {
+        self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)
+    }
+
+    /// The value under `key` in volume `vol`'s tree.
+    pub(crate) fn vget(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
+        v.tree
+            .get(&mut self.cache, &mut self.store, key)
+            .map_err(|e| in_vol(e, vol, None))
+    }
+
+    /// Sets `key` to `value` in volume `vol`'s tree.
+    pub(crate) fn vput(&mut self, vol: VolId, key: Key, value: &[u8]) -> Result<(), Error> {
+        let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
+        v.tree
+            .insert(&mut self.cache, &mut self.store, key, value)
+            .map(|_| ())
+            .map_err(|e| in_vol(e, vol, None))
+    }
+
+    /// Removes `key` from volume `vol`'s tree; returns its value.
+    pub(crate) fn vdel(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
+        v.tree
+            .remove(&mut self.cache, &mut self.store, key)
+            .map_err(|e| in_vol(e, vol, None))
+    }
+
+    /// The items of volume `vol`'s tree from `from` (inclusive) to `to` (exclusive), at most
+    /// `max`.
+    pub(crate) fn vrange(
+        &mut self,
+        vol: VolId,
+        from: &Key,
+        to: &Key,
+        max: usize,
+    ) -> Result<Vec<(Key, Vec<u8>)>, Error> {
+        let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
+        v.tree
+            .range(&mut self.cache, &mut self.store, from, to, max)
+            .map_err(|e| in_vol(e, vol, None))
+    }
+
+    /// The volume phase of commit `n` (module header): every changed volume tree written, its
+    /// item updated, what it replaced retired; then the dead volumes' walk.
+    pub(crate) fn write_volumes(&mut self, n: u64) -> Result<(), Error> {
+        let ids: Vec<u64> = self
+            .vols
+            .live
+            .iter()
+            .filter(|(_, v)| v.dirty || v.tree.is_dirty())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            let mut released = Vec::new();
+            let v = self.vols.live.get_mut(&id).ok_or(Error::Invalid)?;
+            let root = v
+                .tree
+                .write_dirty(&mut self.cache, &mut self.store, n, &mut released)?;
+            v.disk_root = Some(root);
+            v.dirty = false;
+            let wipe = v.kind == VolumeKind::Service;
+            let value = encode_volume(v, &root);
+            self.pool_tree
+                .insert(&mut self.cache, &mut self.store, volume_key(id), &value)?;
+            for p in released {
+                self.retire(p, n, wipe)?;
+            }
+        }
+        self.free_dead(n)
+    }
+
+    /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit.
+    fn free_dead(&mut self, n: u64) -> Result<(), Error> {
+        if self.vols.walked == Some(n) {
+            return Ok(());
+        }
+        self.vols.walked = Some(n);
+        let Some((&id, d)) = self.vols.dead.iter().find(|(_, d)| d.removed_in < n) else {
+            return Ok(());
+        };
+        let d = d.clone();
+        let mut cursor = d.cursor;
+        let mut visited: Vec<BlockPtr> = Vec::new();
+        let budget = self.vols.budget();
+        let done = drain(
+            &mut self.store,
+            tree_id(id)?,
+            &d.root,
+            &mut cursor,
+            budget,
+            &mut |p, _| {
+                visited.push(*p);
+                Ok(())
+            },
+        )?;
+        let wipe = d.kind == VolumeKind::Service;
+        for p in visited {
+            self.retire(p, n, wipe)?;
+        }
+        if done {
+            self.vols.dead.remove(&id);
+            self.pool_tree
+                .remove(&mut self.cache, &mut self.store, &dead_key(id))?;
+        } else {
+            let moved = Dead { cursor, ..d };
+            self.pool_tree.insert(
+                &mut self.cache,
+                &mut self.store,
+                dead_key(id),
+                &encode_dead(&moved),
+            )?;
+            self.vols.dead.insert(id, moved);
+        }
+        Ok(())
+    }
+}
+
+/// Test access (Task 6's tests).
+#[cfg(test)]
+impl<D: Disk> Pool<D> {
+    pub(crate) fn set_hash_hook(&mut self, h: Option<u64>) {
+        self.vols.hash_hook = h;
+    }
+
+    pub(crate) fn set_free_budget(&mut self, b: u64) {
+        self.vols.free_budget = Some(b);
+    }
+
+    pub(crate) fn dead_volumes(&self) -> Vec<VolId> {
+        self.vols.dead.keys().map(|&id| VolId(id)).collect()
+    }
+
+    /// Every node of live volume `v`'s tree as last written (read and checked).
+    pub(crate) fn vol_blocks(&mut self, v: VolId) -> Result<Vec<BlockPtr>, Error> {
+        let vol = self.vols.live.get_mut(&v.0).ok_or(Error::NotFound)?;
+        let mut out = Vec::new();
+        vol.tree.walk(
+            &mut self.cache,
+            &mut self.store,
+            &mut |p, node| match node {
+                Some(_) => {
+                    out.push(*p);
+                    Ok(())
+                }
+                None => Err(Error::Invalid),
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Every node of dead volume `v`'s tree not released yet.
+    pub(crate) fn dead_blocks(&mut self, v: VolId) -> Result<Vec<BlockPtr>, Error> {
+        let d = self.vols.dead.get(&v.0).ok_or(Error::NotFound)?.clone();
+        let mut cursor = d.cursor;
+        let mut out = Vec::new();
+        drain(
+            &mut self.store,
+            tree_id(v.0)?,
+            &d.root,
+            &mut cursor,
+            u64::MAX,
+            &mut |p, node| {
+                node.ok_or(Error::Invalid)?;
+                out.push(*p);
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Every block the volumes reach: the live trees and what the dead ones hold still.
+    pub(crate) fn volume_blocks(&mut self) -> Result<Vec<BlockPtr>, Error> {
+        let mut out = Vec::new();
+        let live: Vec<u64> = self.vols.live.keys().copied().collect();
+        for id in live {
+            out.extend(self.vol_blocks(VolId(id))?);
+        }
+        let dead: Vec<u64> = self.vols.dead.keys().copied().collect();
+        for id in dead {
+            out.extend(self.dead_blocks(VolId(id))?);
+        }
+        Ok(out)
+    }
+}

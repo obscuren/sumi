@@ -11,9 +11,10 @@
 //! # A commit (K3)
 //!
 //! Commit `N` (numbered above every root it could meet; see "Numbers"):
-//! 1. Writes every dirty tree with `birth = N`: (Tasks 6 and 7: the volume trees and file data
-//!    first), then the bitmaps of the chunks whose allocation changed, then the chunk tree and
-//!    the pool tree, again and again until neither has anything left to write (below).
+//! 1. Writes every dirty tree with `birth = N`: first the *volume phase* (volume.rs: each changed
+//!    volume tree, its `TY_VOLUME` item updated, then one step of a dead volume's walk; Task 7
+//!    adds file data), then the bitmaps of the chunks whose allocation changed, then the chunk
+//!    tree and the pool tree, again and again until neither has anything left to write (below).
 //! 2. Flushes.
 //! 3. Writes the slot to ring A, then ring B, at position `N % 64`, and when it is due (ring.rs)
 //!    at a timed position too.
@@ -32,6 +33,8 @@
 //! - While a commit writes its own metadata (bitmaps, chunk tree, pool tree: the *metadata
 //!   phase*) the allocator logs what it allocates. A bitmap page records the chunk's bits
 //!   **without** those logged blocks: allocation as it stood before the metadata phase.
+//! - The volume phase allocates with the log off, so the volume trees' blocks are in the
+//!   bitmaps and open never walks a volume tree.
 //! - Open loads the bitmaps, then marks allocated every block the newest root's chunk tree and
 //!   pool tree reach and the bitmap pages themselves (a walk of the two small trees), then
 //!   replays the pending lists. The logged blocks still in use are exactly blocks that walk
@@ -54,6 +57,11 @@
 //! back at least five minutes (R11, ring.rs), so a block freed in commit N waits at least 300 s
 //! after N, and the last root that has it stays kept for 64 commits. A ring position that could
 //! not be read at open holds back every release until it is written again (R12).
+//!
+//! **Wipe.** A block a service volume releases carries the wipe flag (`TY_PENDING` flags bit 0):
+//! when it comes due, every copy of it is zeroed and flushed before it is made free. (A pool
+//! opened `ReadOnly` frees it in memory unwritten; nothing reuses it there, and the pending item
+//! is still on disk for the next writable open.)
 //!
 //! **Pressure.** When a commit runs out of space (a `Normal` allocation fails), the pool zeroes
 //! every slot but the [`KEEP_FLOOR`] newest roots' in both rings, and every blind position (R14),
@@ -85,23 +93,27 @@
 //! included), may leave half a change in memory: the pool is then **failed**, and every later
 //! call but `into_disk`, `kept_roots`, `last_commit`, `usage` and `take_events` is
 //! `Error::Invalid`. (`ReadOnly`, and `Invalid` for a call refused before it touched anything,
-//! leave the pool as it was.) A failed pool's disk holds the last commit that returned `Ok`, or
-//! the one that failed if its slot went through: the owner reopens it.
+//! leave the pool as it was.) The volume, object and directory calls check everything they can
+//! refuse before their first change, so a refusal leaves the pool as it was; any error after
+//! that first change fails the pool (`settled`). A failed pool's disk holds the last commit
+//! that returned `Ok`, or the one that failed if its slot went through: the owner reopens it.
 
 use crate::allocator::Purpose;
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
-    Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEVICE, TY_PENDING, TY_SPACE,
+    Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING, TY_SPACE,
+    TY_VOLUME,
 };
 use crate::ring::{COPIES, Held, KEEP_FLOOR, RING_SLOTS, Ring, read_ring, recent_pos, slot_block};
 use crate::space::{
-    DEVICE_ID, PENDING_PER_ITEM, bitmap_bytes, chunk_key, decode_chunk, decode_pending, decode_ptr,
-    device_key, device_value_ok, encode_chunk, encode_device, encode_pending, encode_ptr, page,
-    pages, pending_key, space_key,
+    DEVICE_ID, PENDING_PER_ITEM, PENDING_WIPE, bitmap_bytes, chunk_key, decode_chunk,
+    decode_pending, decode_ptr, device_key, device_value_ok, encode_chunk, encode_device,
+    encode_pending, encode_ptr, page, pages, pending_key, space_key,
 };
 use crate::store::Store;
+use crate::volume::Volumes;
 use crate::{
     BLOCK, Damage, DamageKind, Disk, DiskError, Error, Event, MIN_POOL_BYTES, Mode, OpenError,
 };
@@ -114,8 +126,8 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = 0;
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
 /// A `TY_PENDING` item as open reads it: the commit it was freed in, its sequence number, its
-/// extents.
-type PendingList = (u64, u64, Vec<(u64, u16)>);
+/// extents `(addr, blocks, flags)`.
+type PendingList = (u64, u64, Vec<(u64, u16, u16)>);
 
 /// The most rounds of chunk-tree and pool-tree writes one commit takes; it needs two or three.
 const SETTLE_ROUNDS: usize = 32;
@@ -160,6 +172,8 @@ pub struct Pool<D: Disk> {
     pub(crate) cache: NodeCache,
     pub(crate) chunk_tree: Tree,
     pub(crate) pool_tree: Tree,
+    /// The volumes, live and dead (volume.rs).
+    pub(crate) vols: Volumes,
     label: Label,
     mode: Mode,
     /// What the rings hold on disk.
@@ -179,8 +193,9 @@ pub struct Pool<D: Disk> {
     pend_items: BTreeMap<u64, Vec<u64>>,
     /// Pending lists made free whose items the next commit deletes.
     freed_lists: BTreeSet<u64>,
-    /// Extents released in the commit being written (pending under its number).
-    pend_new: Vec<(u64, u16)>,
+    /// Extents released in the commit being written (pending under its number), with their
+    /// `TY_PENDING` flags.
+    pend_new: Vec<(u64, u16, u16)>,
     /// How many of `pend_new` the pool tree's items hold.
     pend_synced: usize,
     /// Chunks whose bitmap the commit being written writes (or deletes).
@@ -334,6 +349,7 @@ impl<D: Disk> Pool<D> {
             cache,
             chunk_tree,
             pool_tree,
+            vols: Volumes::default(),
             label,
             mode: Mode::ReadWrite,
             ring: Ring::new(),
@@ -409,6 +425,7 @@ impl<D: Disk> Pool<D> {
             cache: NodeCache::new(),
             chunk_tree: Tree::open(CHUNK_TREE, slot.chunk_root),
             pool_tree: Tree::open(POOL_TREE, slot.pool_root),
+            vols: Volumes::default(),
             label,
             mode,
             ring: found.ring,
@@ -499,9 +516,10 @@ impl<D: Disk> Pool<D> {
             return Err(bad(root));
         }
 
-        // The pool tree: the bitmap pages and the pending lists.
+        // The pool tree: the bitmap pages, the pending lists and the volumes.
         let mut space: BTreeMap<(u64, u64), BlockPtr> = BTreeMap::new();
         let mut lists: Vec<PendingList> = Vec::new();
+        let mut volumes: Vec<(Key, Vec<u8>, u64)> = Vec::new();
         walk_strict(
             &mut self.pool_tree,
             &mut self.cache,
@@ -516,7 +534,8 @@ impl<D: Disk> Pool<D> {
                                 space.insert((k.obj, k.off), decode_ptr(v).map_err(w)?);
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
-                            // Volumes and the rest: their owners read them.
+                            TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
+                            // Volume names and the rest: their owners read them.
                             _ => {}
                         }
                     }
@@ -524,6 +543,8 @@ impl<D: Disk> Pool<D> {
                 Ok(())
             },
         )?;
+        // Volume trees are not walked: what they hold is in the bitmaps (pool.rs header).
+        self.vols = Volumes::load(&volumes)?;
 
         // The bitmaps: every page of a chunk, or none (a chunk made by the last commit's own
         // metadata, which the walk above covers).
@@ -576,10 +597,13 @@ impl<D: Disk> Pool<D> {
             if freed_in > self.last {
                 return Err(bad(root));
             }
-            for (addr, blocks) in extents {
-                self.store
-                    .release(addr, blocks, freed_in)
-                    .map_err(|_| bad(addr))?;
+            for (addr, blocks, flags) in extents {
+                let r = if flags & PENDING_WIPE != 0 {
+                    self.store.release_wipe(addr, blocks, freed_in)
+                } else {
+                    self.store.release(addr, blocks, freed_in)
+                };
+                r.map_err(|_| bad(addr))?;
             }
             self.pend_items.entry(freed_in).or_default().push(seq);
         }
@@ -670,8 +694,6 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Whether the pool may be read: `Invalid` when it failed.
-    // For the tests, and Task 6's volume calls.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn usable(&self) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Invalid);
@@ -681,8 +703,8 @@ impl<D: Disk> Pool<D> {
 
     /// The result of a tree change: any error but `TooBig` may have left half a change, so it
     /// fails the pool.
-    // For the tests, and Task 6's volume calls.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // For the tests.
+    #[cfg(test)]
     pub(crate) fn changed<T>(&mut self, r: Result<T, Error>) -> Result<T, Error> {
         if r.as_ref().is_err_and(|e| *e != Error::TooBig) {
             self.failed = true;
@@ -690,14 +712,31 @@ impl<D: Disk> Pool<D> {
         r
     }
 
+    /// The result of a change of several steps, made after everything it could refuse was
+    /// checked (Task 6's calls): any error at all may have left part of it, so it fails the
+    /// pool.
+    pub(crate) fn settled<T>(&mut self, r: Result<T, Error>) -> Result<T, Error> {
+        if r.is_err() {
+            self.failed = true;
+        }
+        r
+    }
+
+    /// The number the next commit takes: one above every root the pool has seen, or one more
+    /// when that number's recent position holds the root the pool stands on (module header).
+    pub(crate) fn next_commit(&self) -> Result<u64, Error> {
+        let n = self.next;
+        if self.ring.holds(recent_pos(n), self.last) {
+            return n.checked_add(1).ok_or(Error::Invalid);
+        }
+        Ok(n)
+    }
+
     /// Makes every change so far durable as a new root, recorded at `max(now_ns, the newest
     /// root's time)`; returns its commit number. See the module header.
     pub fn commit(&mut self, now_ns: u64) -> Result<u64, Error> {
         self.writable()?;
-        let mut n = self.next;
-        if self.ring.holds(recent_pos(n), self.last) {
-            n = n.checked_add(1).ok_or(Error::Invalid)?;
-        }
+        let n = self.next_commit()?;
         let time = now_ns.max(self.time);
         let r = self.commit_as(n, time);
         if r.is_err() {
@@ -787,8 +826,11 @@ impl<D: Disk> Pool<D> {
     /// Step 1 of a commit: every dirty tree and bitmap written as commit `n`. On an error what
     /// was written stays written and a second call goes on from it.
     fn write_trees(&mut self, n: u64) -> Result<(), Error> {
-        // The volume phase (Tasks 6 and 7: volume trees, file data) goes here, before the log
-        // is on: what it allocates belongs in this commit's bitmaps.
+        // The volume phase (volume.rs; Task 7: file data), before the log is on: what it
+        // allocates belongs in this commit's bitmaps. On a retry it goes on from the first
+        // attempt (and the dead volumes' walk is not run twice).
+        self.store.space_mut().set_logging(false);
+        self.write_volumes(n)?;
 
         // The metadata phase.
         self.store.space_mut().set_logging(true);
@@ -814,19 +856,31 @@ impl<D: Disk> Pool<D> {
     }
 
     /// A block the commit being written replaced: freed at once if this commit's metadata
-    /// phase wrote it (no durable root has it), else pending under `n`.
-    fn retire(&mut self, p: BlockPtr, n: u64) -> Result<(), Error> {
+    /// phase wrote it (no durable root has it), else pending under `n`; with `wipe` (a service
+    /// volume's block) its copies are zeroed before it becomes free. A wiped block is never one
+    /// the metadata phase wrote: the volume phase allocates with the log off, so that is a bug
+    /// (`Invalid`).
+    pub(crate) fn retire(&mut self, p: BlockPtr, n: u64, wipe: bool) -> Result<(), Error> {
         if self.store.space().is_logged(p.addr, p.blocks) {
+            if wipe {
+                return Err(Error::Invalid);
+            }
             return self.store.space_mut().free_now(p.addr, p.blocks);
         }
-        self.store.release(p.addr, p.blocks, n)?;
-        self.pend_new.push((p.addr, p.blocks));
+        let flags = if wipe {
+            self.store.release_wipe(p.addr, p.blocks, n)?;
+            PENDING_WIPE
+        } else {
+            self.store.release(p.addr, p.blocks, n)?;
+            0
+        };
+        self.pend_new.push((p.addr, p.blocks, flags));
         Ok(())
     }
 
     fn retire_all(&mut self, released: &mut Vec<BlockPtr>, n: u64) -> Result<(), Error> {
         for p in core::mem::take(released) {
-            self.retire(p, n)?;
+            self.retire(p, n, false)?;
         }
         Ok(())
     }
@@ -891,7 +945,7 @@ impl<D: Disk> Pool<D> {
         match old {
             Some(v) => {
                 let p = decode_ptr(&v).map_err(|w| damaged(0, w))?;
-                self.retire(p, n)
+                self.retire(p, n, false)
             }
             None => Ok(()),
         }
@@ -949,7 +1003,10 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Frees every pending list no kept root needs any more (none has a commit below the one
-    /// it was freed in), then gives back the chunks left empty.
+    /// it was freed in), then gives back the chunks left empty. The extents to be wiped (a
+    /// service volume's) are zeroed first, every copy, and that is flushed before any of them is
+    /// free, so a zero write and a later write of new data to the same block are never in the
+    /// disk's cache together. A read-only pool writes nothing (it never reuses a block either).
     fn release_kept(&mut self) -> Result<(), Error> {
         let Some(oldest) = self.ring.oldest() else {
             return Ok(());
@@ -961,6 +1018,18 @@ impl<D: Disk> Pool<D> {
             .range(..=(oldest, u64::MAX))
             .map(|(&(freed_in, addr), &blocks)| (freed_in, addr, blocks))
             .collect();
+        if self.mode == Mode::ReadWrite {
+            let mut zeroed = false;
+            for &(_, addr, blocks) in &due {
+                if self.store.space().wipes(addr) {
+                    self.store.zero(addr, blocks)?;
+                    zeroed = true;
+                }
+            }
+            if zeroed {
+                self.store.flush()?;
+            }
+        }
         for (freed_in, addr, blocks) in due {
             self.store.make_free(addr, blocks)?;
             if self.pend_items.contains_key(&freed_in) {
@@ -991,9 +1060,6 @@ impl<D: Disk> Pool<D> {
         self.release_kept()
     }
 }
-
-#[cfg(test)]
-use crate::format::Key;
 
 /// Raw access to the pool tree for the tests (decision 11), restricted to [`TY_TEST`] items.
 #[cfg(test)]
@@ -1052,8 +1118,8 @@ impl<D: Disk> Pool<D> {
         self.store.disk_mut()
     }
 
-    /// Every pointer the newest root reaches (both trees and the bitmap pages), each read and
-    /// verified: Task 9's check takes this over.
+    /// Every pointer the newest root reaches (both trees, the bitmap pages, the volume trees and
+    /// what the dead ones still hold), each read and verified: Task 9's check takes this over.
     pub(crate) fn reachable(&mut self) -> Result<Vec<BlockPtr>, Error> {
         let mut out = Vec::new();
         let mut space = Vec::new();
@@ -1086,6 +1152,7 @@ impl<D: Disk> Pool<D> {
             self.store.read(&p)?;
             out.push(p);
         }
+        out.extend(self.volume_blocks()?);
         Ok(out)
     }
 }

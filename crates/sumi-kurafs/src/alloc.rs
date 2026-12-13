@@ -20,6 +20,9 @@
 //! allocation is logged; [`Alloc::masked_bitmap`] is a chunk's vector without the logged
 //! extents, [`Alloc::free_now`] frees a logged extent replaced before any root saw it, and
 //! [`Alloc::mark_used`] marks what an open finds reachable.
+//!
+//! A pending extent released with [`Alloc::release_wipe`] (a service volume's block, Task 6) is
+//! marked to be wiped: the pool zeroes every copy, and flushes, before it calls `make_free`.
 
 use crate::chunks::{Chunk, ChunkKind, ChunkMap};
 use crate::format::{PROFILE_DUP, PTR_BLOCKS_MAX};
@@ -132,6 +135,9 @@ pub(crate) struct Alloc {
     pending: BTreeMap<(u64, u64), u16>,
     /// The same extents by address: `addr -> (blocks, freed_in)`.
     pending_at: BTreeMap<u64, (u16, u64)>,
+    /// The pending extents (by address) whose every copy is overwritten with zeros before they
+    /// are made free: a service volume's blocks (Task 6).
+    wipe: BTreeSet<u64>,
     /// Chunks whose bit vector changed, or that were made or given back, since the last
     /// [`Alloc::take_changed`].
     changed: BTreeSet<u64>,
@@ -156,6 +162,7 @@ impl Alloc {
             spaces,
             pending: BTreeMap::new(),
             pending_at: BTreeMap::new(),
+            wipe: BTreeSet::new(),
             changed: BTreeSet::new(),
             logging: false,
             log: BTreeMap::new(),
@@ -294,6 +301,24 @@ impl Alloc {
         Ok(())
     }
 
+    /// [`Alloc::release`], and the extent is to be wiped (every copy zeroed) before it is made
+    /// free.
+    pub(crate) fn release_wipe(
+        &mut self,
+        addr: u64,
+        blocks: u16,
+        freed_in: u64,
+    ) -> Result<(), Error> {
+        self.release(addr, blocks, freed_in)?;
+        self.wipe.insert(addr);
+        Ok(())
+    }
+
+    /// Whether the pending extent at `addr` is to be wiped before it is made free.
+    pub(crate) fn wipes(&self, addr: u64) -> bool {
+        self.wipe.contains(&addr)
+    }
+
     /// Frees a pending extent for reuse. `Invalid` (a caller's bug) unless `addr..addr +
     /// blocks` is exactly one pending extent.
     pub(crate) fn make_free(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
@@ -305,6 +330,7 @@ impl Alloc {
         let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
         self.pending_at.remove(&addr);
         self.pending.remove(&(freed_in, addr));
+        self.wipe.remove(&addr);
         for b in off..off + n {
             space.put(b, false);
         }

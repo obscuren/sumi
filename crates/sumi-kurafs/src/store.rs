@@ -11,6 +11,8 @@
 //!   could be read at all, which is the disk's error.
 //! - [`Store::write_block`] writes one block at a pool block, outside the chunks: the labels
 //!   and the ring slots (Task 5).
+//! - [`Store::zero`] writes zeros over every copy of an extent: the wipe of a service volume's
+//!   released block (Task 6).
 //! - A store set read-only ([`Store::set_read_only`], a pool opened `ReadOnly`) never writes:
 //!   `write_new` and `write_block` are `ReadOnly`, and a read that finds a bad first copy
 //!   returns the good second one without rewriting the first.
@@ -121,6 +123,26 @@ impl<D: Disk> Store<D> {
     /// See [`Alloc::release`].
     pub(crate) fn release(&mut self, addr: u64, blocks: u16, freed_in: u64) -> Result<(), Error> {
         self.alloc.release(addr, blocks, freed_in)
+    }
+
+    /// See [`Alloc::release_wipe`].
+    pub(crate) fn release_wipe(
+        &mut self,
+        addr: u64,
+        blocks: u16,
+        freed_in: u64,
+    ) -> Result<(), Error> {
+        self.alloc.release_wipe(addr, blocks, freed_in)
+    }
+
+    /// Writes zeros over every copy of `addr..addr + blocks` (no flush): the wipe of a service
+    /// volume's block before it becomes free. `ReadOnly` on a read-only store.
+    pub(crate) fn zero(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let zeros = vec![0u8; usize::from(blocks) * BLOCK];
+        self.write_copies(addr, blocks, &zeros)
     }
 
     /// See [`Alloc::make_free`].

@@ -6,8 +6,9 @@
 //!            block in a META chunk (DUP): bytes page × 4096 .. of the chunk's allocation bitmap
 //!            (Task 3's layout, 1 = allocated, pending blocks 1), zero past the bitmap's end.
 //! TY_PENDING pool tree, obj = the commit the extents were freed in, off = 0, 1, ...:
-//!            extents of 12 bytes, addr u64, blocks u16, flags u16 (0 in v1; room for the wipe
-//!            flag of ruling R2), at most 85 to an item.
+//!            extents of 12 bytes, addr u64, blocks u16, flags u16, at most 85 to an item.
+//!            Flags: bit 0 PENDING_WIPE (a service volume's block: every copy is overwritten
+//!            with zeros, and that flushed, before it becomes free; Task 6). Other bits: Decode.
 //! TY_CHUNK   chunk tree, obj = chunk index, off 0 (32 bytes): 0 kind, 1 profile, 2..8 (0),
 //!            8..16 stripe 0, 16..24 stripe 1 (0 for SINGLE), 24..28 device of stripe 0,
 //!            28..32 device of stripe 1 (0 when unused).
@@ -27,6 +28,10 @@ use alloc::vec::Vec;
 pub(crate) const DEVICE_ID: u32 = 1;
 /// Bytes of one pending extent.
 pub(crate) const PENDING_EXTENT: usize = 12;
+/// A pending extent's flag: zero every copy before the extent becomes free.
+pub(crate) const PENDING_WIPE: u16 = 1;
+/// The pending flags v1 knows.
+const PENDING_FLAGS: u16 = PENDING_WIPE;
 /// The most extents one `TY_PENDING` item holds.
 pub(crate) const PENDING_PER_ITEM: usize = VALUE_MAX / PENDING_EXTENT;
 /// Bytes of a `TY_CHUNK` value.
@@ -107,31 +112,33 @@ pub(crate) fn decode_ptr(v: &[u8]) -> Result<BlockPtr, DamageKind> {
     Ok(p)
 }
 
-/// Pending extents as a `TY_PENDING` value (at most [`PENDING_PER_ITEM`] of them).
-pub(crate) fn encode_pending(extents: &[(u64, u16)]) -> Vec<u8> {
+/// Pending extents `(addr, blocks, flags)` as a `TY_PENDING` value (at most
+/// [`PENDING_PER_ITEM`] of them).
+pub(crate) fn encode_pending(extents: &[(u64, u16, u16)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(extents.len() * PENDING_EXTENT);
-    for &(addr, blocks) in extents {
+    for &(addr, blocks, flags) in extents {
         out.extend_from_slice(&addr.to_le_bytes());
         out.extend_from_slice(&blocks.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
     }
     out
 }
 
-/// A `TY_PENDING` value's extents. `Decode` for a length that is not whole extents, an empty
-/// list or a flag v1 does not know.
-pub(crate) fn decode_pending(v: &[u8]) -> Result<Vec<(u64, u16)>, DamageKind> {
+/// A `TY_PENDING` value's extents `(addr, blocks, flags)`. `Decode` for a length that is not
+/// whole extents, an empty list or a flag v1 does not know.
+pub(crate) fn decode_pending(v: &[u8]) -> Result<Vec<(u64, u16, u16)>, DamageKind> {
     let (extents, rest) = v.as_chunks::<PENDING_EXTENT>();
     if extents.is_empty() || !rest.is_empty() {
         return Err(DamageKind::Decode);
     }
     let mut out = Vec::with_capacity(extents.len());
     for &[a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, f0, f1] in extents {
-        if u16::from_le_bytes([f0, f1]) != 0 {
+        let flags = u16::from_le_bytes([f0, f1]);
+        if flags & !PENDING_FLAGS != 0 {
             return Err(DamageKind::Decode);
         }
         let addr = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
-        out.push((addr, u16::from_le_bytes([b0, b1])));
+        out.push((addr, u16::from_le_bytes([b0, b1]), flags));
     }
     Ok(out)
 }

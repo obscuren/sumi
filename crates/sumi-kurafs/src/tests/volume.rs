@@ -1,0 +1,468 @@
+//! Volumes (Task 6): names and ids across reopens, removal and the background freeing of a dead
+//! volume's tree, and the wipe of a service volume's released blocks. Pools of 64 MiB.
+
+use super::pool::{MIB, S, allocation_matches, copies, opts, verify_kept_roots};
+use crate::format::BlockPtr;
+use crate::pool::Pool;
+use crate::sim::SimDisk;
+use crate::{
+    BLOCK, Disk, Error, Mode, ObjId, ObjKind, Owner, ROOT_OBJ, Stat, VolId, VolumeInfo, VolumeKind,
+};
+use std::collections::BTreeSet;
+use std::format;
+use std::string::String;
+use std::vec::Vec;
+
+const POOL: u64 = 64 * MIB;
+
+pub(super) const ROOT: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o755,
+};
+
+fn reopen(p: Pool<SimDisk>) -> Pool<SimDisk> {
+    Pool::open(p.into_disk(), Mode::ReadWrite).unwrap()
+}
+
+/// Verifies every kept root of the pool's disk and that the allocator holds exactly what they
+/// need, then gives the pool back reopened.
+fn checked(p: Pool<SimDisk>, what: &str) -> Pool<SimDisk> {
+    let mut disk = p.into_disk();
+    let reached = verify_kept_roots(&mut disk);
+    let q = Pool::open(disk, Mode::ReadWrite).unwrap();
+    allocation_matches(&q, &reached, what);
+    q
+}
+
+fn name(i: u64) -> Vec<u8> {
+    format!("entry-{i:05}").into_bytes()
+}
+
+#[test]
+fn volumes_round_trip() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let jeff = Owner {
+        uid: 1000,
+        gid: 1000,
+        mode: 0o700,
+    };
+    let sys = p
+        .create_volume("sys", [1; 16], VolumeKind::Sealed, ROOT, S)
+        .unwrap();
+    let home = p
+        .create_volume("home/jeff", [2; 16], VolumeKind::File, jeff, 2 * S)
+        .unwrap();
+    let svc = p
+        .create_volume(
+            "service/accountd",
+            [3; 16],
+            VolumeKind::Service,
+            ROOT,
+            3 * S,
+        )
+        .unwrap();
+    assert!(sys != home && home != svc && sys != svc);
+    assert_eq!(
+        p.create_volume("home/jeff", [4; 16], VolumeKind::File, jeff, 4 * S),
+        Err(Error::Exists)
+    );
+    let long = "x".repeat(65);
+    for bad in [
+        "Home",
+        "/x",
+        "a//b",
+        "x/",
+        "",
+        "/",
+        "a b",
+        "caf\u{e9}",
+        "a\0",
+        &long,
+    ] {
+        assert_eq!(
+            p.create_volume(bad, [5; 16], VolumeKind::File, ROOT, 5 * S),
+            Err(Error::InvalidName),
+            "{bad:?}"
+        );
+    }
+    // 64 bytes of every allowed character is a name.
+    let edge = format!("a-b_c.d/{}", "z9".repeat(28));
+    assert_eq!(edge.len(), 64);
+    let edge_vol = p
+        .create_volume(&edge, [6; 16], VolumeKind::File, ROOT, 6 * S)
+        .unwrap();
+    // Refused calls leave the pool able to commit.
+    let c = p.commit(10 * S).unwrap();
+    assert_eq!(c, 1);
+
+    let info = |id, uuid, name: &str, kind| VolumeInfo {
+        id,
+        uuid,
+        name: String::from(name),
+        kind,
+        created_commit: c,
+    };
+    let want = std::vec![
+        info(sys, [1; 16], "sys", VolumeKind::Sealed),
+        info(home, [2; 16], "home/jeff", VolumeKind::File),
+        info(svc, [3; 16], "service/accountd", VolumeKind::Service),
+        info(edge_vol, [6; 16], &edge, VolumeKind::File),
+    ];
+    let mut p = checked(p, "after the first commit");
+    for _ in 0..2 {
+        assert_eq!(p.volumes().unwrap(), want);
+        assert_eq!(p.volume("home/jeff").unwrap(), Some(home));
+        assert_eq!(p.volume("service/accountd").unwrap(), Some(svc));
+        assert_eq!(p.volume("home").unwrap(), None);
+        assert_eq!(p.volume("Home"), Err(Error::InvalidName));
+        assert_eq!(
+            p.stat(home, ROOT_OBJ).unwrap(),
+            Stat {
+                kind: ObjKind::Dir,
+                size: 0,
+                nlink: 2,
+                uid: 1000,
+                gid: 1000,
+                mode: 0o700,
+                mtime_ns: 2 * S,
+                ctime_ns: 2 * S,
+                btime_ns: 2 * S,
+            }
+        );
+        assert_eq!(p.stat(sys, ROOT_OBJ).unwrap().mode, 0o755);
+        assert_eq!(
+            p.create_volume("sys", [7; 16], VolumeKind::File, ROOT, 7 * S),
+            Err(Error::Exists)
+        );
+        p.commit(20 * S).unwrap();
+        p = reopen(p);
+    }
+    // A volume made later is listed with the commit that made it.
+    let late = p
+        .create_volume("late", [8; 16], VolumeKind::File, ROOT, 30 * S)
+        .unwrap();
+    let c2 = p.commit(31 * S).unwrap();
+    let mut p = reopen(p);
+    let last = p.volumes().unwrap().pop().unwrap();
+    assert_eq!((last.id, last.created_commit), (late, c2));
+    assert!(late.0 > edge_vol.0);
+}
+
+/// The volume ids the pool holds as dead (removed, not yet freed).
+fn dead(p: &Pool<SimDisk>) -> Vec<VolId> {
+    p.dead_volumes()
+}
+
+/// `count` entries in `vol`'s root: every fourth a directory with one file in it.
+fn fill(p: &mut Pool<SimDisk>, vol: VolId, count: u64, now: u64) {
+    for i in 0..count {
+        let kind = if i % 4 == 0 {
+            ObjKind::Dir
+        } else {
+            ObjKind::File
+        };
+        let o = p.create(vol, ROOT_OBJ, &name(i), kind, ROOT, now).unwrap();
+        if kind == ObjKind::Dir {
+            p.create(vol, o, b"inner", ObjKind::File, ROOT, now)
+                .unwrap();
+        }
+    }
+}
+
+/// Idle commits `gap` seconds apart from `t`: returns the next time.
+fn idle(p: &mut Pool<SimDisk>, mut t: u64, count: u64, gap: u64) -> u64 {
+    for _ in 0..count {
+        p.commit(t).unwrap();
+        t += gap * S;
+    }
+    t
+}
+
+#[test]
+fn removed_volume_is_freed() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    // A steady state first: every commit releases about as much as it keeps.
+    let mut t = idle(&mut p, 10 * S, 80, 10);
+    let before = p.usage().free_blocks;
+
+    let v = p
+        .create_volume("doomed", [9; 16], VolumeKind::File, ROOT, t)
+        .unwrap();
+    fill(&mut p, v, 300, t);
+    p.commit(t).unwrap();
+    t += 10 * S;
+    let held = p.vol_blocks(v).unwrap();
+    assert!(held.len() > 10, "{} blocks", held.len());
+
+    p.remove_volume(v).unwrap();
+    assert_eq!(p.volume("doomed").unwrap(), None);
+    assert!(p.volumes().unwrap().iter().all(|i| i.id != v));
+    assert_eq!(p.stat(v, ROOT_OBJ), Err(Error::NotFound));
+    assert_eq!(p.remove_volume(v), Err(Error::NotFound));
+    assert_eq!(dead(&p), std::vec![v]);
+    // The name is free at once; the new volume gets a new id. Removed before any commit, it
+    // leaves nothing to free.
+    let again = p
+        .create_volume("doomed", [10; 16], VolumeKind::File, ROOT, t)
+        .unwrap();
+    assert!(again.0 > v.0);
+    assert_eq!(p.volume("doomed").unwrap(), Some(again));
+    p.remove_volume(again).unwrap();
+    assert_eq!(dead(&p), std::vec![v]);
+
+    // The commit that removes it frees nothing yet; the item is on disk.
+    p.commit(t).unwrap();
+    t += 10 * S;
+    let mut p = checked(p, "after the removal");
+    assert_eq!(dead(&p), std::vec![v]);
+    assert_eq!(p.volume("doomed").unwrap(), None);
+    assert_eq!(p.dead_blocks(v).unwrap().len(), held.len());
+
+    // The next commit releases every block (far fewer than VOLUME_FREE_PER_COMMIT) and drops
+    // the item.
+    p.commit(t).unwrap();
+    t += 10 * S;
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+    let mut p = checked(p, "after the release");
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+
+    idle(&mut p, t, 80, 10);
+    let p = checked(p, "after the wait");
+    let after = p.usage().free_blocks;
+    assert!(
+        after.abs_diff(before) <= 64,
+        "free blocks before the volume {before}, after it was freed {after}"
+    );
+}
+
+/// The blocks dead volume `v` still holds (0 once it is gone).
+fn left(p: &mut Pool<SimDisk>, v: VolId) -> u64 {
+    if dead(p).contains(&v) {
+        p.dead_blocks(v).unwrap().len() as u64
+    } else {
+        0
+    }
+}
+
+#[test]
+fn removed_volume_is_freed_in_steps() {
+    // Four blocks a commit (two leaves), one dead volume a commit. Volume `u` is removed first
+    // and walked for nine commits; then `v`, made before it (a lower id, so walked first), is
+    // removed too: `u`'s walk waits, its cursor kept on disk, until `v`'s is done, then goes on
+    // where it stopped. The walks outlast the release wait (64 commits, 300 s), so released
+    // blocks are reused while they go on; another volume churns to reuse them, and the pool is
+    // reopened (the cursors come back from disk) every 10 commits.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("first", [1; 16], VolumeKind::Service, ROOT, S)
+        .unwrap();
+    let u = p
+        .create_volume("second", [3; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let w = p
+        .create_volume("churn", [2; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    assert!(v.0 < u.0);
+    fill(&mut p, v, 1500, S);
+    fill(&mut p, u, 1500, S);
+    p.commit(10 * S).unwrap();
+    let held = p.vol_blocks(v).unwrap().len() + p.vol_blocks(u).unwrap().len();
+    assert!(held > 200, "{held} blocks");
+    p.remove_volume(u).unwrap();
+    p.commit(20 * S).unwrap();
+
+    let budget = 4;
+    let mut remaining = held as u64;
+    let mut c = 0u64;
+    while remaining > 0 {
+        c += 1;
+        assert!(c < 300, "the walk does not end");
+        p.set_free_budget(budget);
+        if c == 10 {
+            p.remove_volume(v).unwrap();
+        }
+        for i in 0..5 {
+            let n = format!("c{c}-{i}").into_bytes();
+            p.create(w, ROOT_OBJ, &n, ObjKind::File, ROOT, c * S)
+                .unwrap();
+        }
+        if c > 2 {
+            let n = format!("c{}-0", c - 2).into_bytes();
+            p.unlink(w, ROOT_OBJ, &n, c * S).unwrap();
+        }
+        p.commit((20 + 10 * c) * S).unwrap();
+        let live_v = if c < 10 {
+            p.vol_blocks(v).unwrap().len() as u64
+        } else {
+            left(&mut p, v)
+        };
+        let now = live_v + left(&mut p, u);
+        let freed = remaining
+            .checked_sub(now)
+            .unwrap_or_else(|| panic!("commit {c}: {now} blocks held, {remaining} before"));
+        assert!(
+            (1..=budget).contains(&freed),
+            "commit {c}: released {freed} blocks"
+        );
+        remaining = now;
+        if c.is_multiple_of(10) {
+            p = if c.is_multiple_of(30) {
+                checked(p, &format!("walk commit {c}"))
+            } else {
+                reopen(p)
+            };
+        }
+    }
+    assert!(c > 64, "the walk took only {c} commits");
+    let p = checked(p, "after the walk");
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+}
+
+#[test]
+fn a_damaged_dead_volume_is_still_freed() {
+    // A node of a dead volume's tree that no copy of reads is released without what is below
+    // it (that leaks, for Task 9's check to find): the pool goes on committing.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("bad", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    fill(&mut p, v, 300, S);
+    p.commit(10 * S).unwrap();
+    let blocks = p.vol_blocks(v).unwrap();
+    let interior: Vec<&BlockPtr> = blocks.iter().filter(|b| b.level > 0).collect();
+    assert_eq!(interior.len(), 1, "one interior node over the leaves");
+    let leaf = blocks.iter().find(|b| b.level == 0).unwrap();
+    for at in copies(&p, leaf) {
+        p.disk_mut().corrupt(at * BLOCK as u64 + 100, &[0xFF; 8]);
+    }
+    p.remove_volume(v).unwrap();
+    p.commit(20 * S).unwrap();
+    p.commit(30 * S).unwrap();
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+    let mut p = reopen(p);
+    p.commit(40 * S).unwrap();
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+}
+
+/// Runs the node-wipe scenario on a volume of `kind`; returns how many released blocks it
+/// checked.
+fn node_wipe(kind: VolumeKind) -> usize {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p.create_volume("vol", [1; 16], kind, ROOT, S).unwrap();
+    // 300 entries with 200-byte names: about a dozen to a leaf, some 25 leaves.
+    let long = |i: u64| format!("{i:05}-{}", "s".repeat(194)).into_bytes();
+    for i in 0..300 {
+        p.create(v, ROOT_OBJ, &long(i), ObjKind::File, ROOT, S)
+            .unwrap();
+    }
+    p.commit(10 * S).unwrap();
+    let old = p.vol_blocks(v).unwrap();
+    // Rewrite every leaf: unlink the even entries, rename the odd ones.
+    for i in 0..300 {
+        if i % 2 == 0 {
+            p.unlink(v, ROOT_OBJ, &long(i), 11 * S).unwrap();
+        } else {
+            let to = format!("r{i}").into_bytes();
+            p.rename(v, ROOT_OBJ, &long(i), ROOT_OBJ, &to, 11 * S)
+                .unwrap();
+        }
+    }
+    p.commit(20 * S).unwrap();
+    let new: BTreeSet<u64> = p.vol_blocks(v).unwrap().iter().map(|b| b.addr).collect();
+    // Each with where its copies are now: its chunk may be given back once it is empty.
+    let mut released: Vec<(BlockPtr, Vec<u64>)> = old
+        .into_iter()
+        .filter(|b| !new.contains(&b.addr))
+        .map(|b| (b, copies(&p, &b)))
+        .collect();
+    assert!(released.len() >= 20, "{} released", released.len());
+    let total = released.len();
+
+    let mut t = 30 * S;
+    for c in 0..120 {
+        if c == 30 {
+            // The wipe flags come back from disk.
+            p = reopen(p);
+            check_freed(&mut p, &mut released, kind);
+        }
+        p.commit(t).unwrap();
+        t += 10 * S;
+        check_freed(&mut p, &mut released, kind);
+        if released.is_empty() {
+            return total;
+        }
+    }
+    panic!("{} released blocks never became free", released.len());
+}
+
+/// For every block of `released` that is free now (just made free: nothing has been written
+/// since), checks each copy on the durable image: zeros for a service volume, the old bytes
+/// otherwise; drops the checked ones from `released`.
+fn check_freed(p: &mut Pool<SimDisk>, released: &mut Vec<(BlockPtr, Vec<u64>)>, kind: VolumeKind) {
+    let pending: BTreeSet<u64> = p.store.space().pending().keys().map(|&(_, a)| a).collect();
+    let mut left = Vec::new();
+    for (b, at_copies) in released.drain(..) {
+        if pending.contains(&b.addr) || is_allocated(p, b.addr) {
+            left.push((b, at_copies));
+            continue;
+        }
+        for &at in &at_copies {
+            let off = (at * BLOCK as u64) as usize;
+            let bytes = &p.store.disk().image()[off..off + BLOCK];
+            if kind == VolumeKind::Service {
+                assert!(
+                    bytes.iter().all(|&x| x == 0),
+                    "block {} (pool block {at}) was freed unwiped",
+                    b.addr
+                );
+            } else {
+                assert_eq!(
+                    blake3::hash(bytes).as_bytes(),
+                    &b.checksum,
+                    "block {} (pool block {at}) was written",
+                    b.addr
+                );
+            }
+        }
+    }
+    *released = left;
+}
+
+fn is_allocated<D: Disk>(p: &Pool<D>, addr: u64) -> bool {
+    let cb = p.store.chunks().chunk_blocks();
+    match p.store.space().bitmap(addr / cb) {
+        Some(bits) => {
+            let b = addr % cb;
+            bits[(b / 8) as usize] & (1 << (b % 8)) != 0
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn service_node_blocks_are_zeroed_on_release() {
+    let wiped = node_wipe(VolumeKind::Service);
+    let kept = node_wipe(VolumeKind::File);
+    assert!(wiped >= 20 && kept >= 20, "{wiped} {kept}");
+}
+
+#[test]
+fn objects_of_a_removed_volume_are_gone() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("v", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    p.remove_volume(v).unwrap();
+    assert_eq!(p.lookup(v, ROOT_OBJ, b"f"), Err(Error::NotFound));
+    assert_eq!(p.stat(v, f), Err(Error::NotFound));
+    assert_eq!(
+        p.create(v, ROOT_OBJ, b"g", ObjKind::File, ROOT, S),
+        Err(Error::NotFound)
+    );
+    assert_eq!(p.read_dir(v, ROOT_OBJ, 0, 10), Err(Error::NotFound));
+    let _: ObjId = f;
+    p.commit(2 * S).unwrap();
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+}
