@@ -189,7 +189,7 @@ format because they cannot be added later; 8 to 15 are behaviour.
 2. **Free-space records are a cache.** Which blocks are free is kept on disk for speed (per-chunk
    free-space trees or maps [builder]) but can always be recomputed by walking what is reachable;
    `kura check` does this and compares. Damage there costs time, never data.
-3. **Freed blocks wait** until both 64 commits **and** 5 minutes have passed before reuse, and the
+3. **Freed blocks wait** (amended: §23) until both 64 commits **and** 5 minutes have passed before reuse, and the
    superblock ring keeps the last 64 commit roots plus one root about every 30 s back to 5 minutes
    (an `fsync` storm can make 64 commits in seconds). So the rescue shell can open any kept root of
    the last ~5 minutes (`kura rewind`). ZFS defers only two commits, which makes its rewind mostly
@@ -706,18 +706,18 @@ And on the Mac: the power-cut tests and the fuzzing of §16 pass.
 
 ## 17. Invariants to add [proposal]
 New section "Kura (phase 10)", prefix **K**, written when built:
-- **K1** No block is overwritten in place while any kept commit root can reach it, except (a) the
+- **K1** (amended: §23) No block is overwritten in place while any kept commit root can reach it, except (a) the
   repair of §8.1, which writes into a bad copy exactly the bytes its parent's checksum names, and
   (b) purge's erasure, after it has dropped every kept root that reaches the block.
 - **K2** Every block is verified against the checksum in its parent before any use; a mismatch is
   an error, never data.
 - **K3** A commit is visible only after its blocks are flushed; the superblock slot is written
   after, and flushed before the commit is reported.
-- **K4** Freed blocks are not reused for 64 commits (floor 4 when nearly full, logged).
+- **K4** (amended: §23) Freed blocks are not reused for 64 commits (floor 4 when nearly full, logged).
 - **K5** `sys` is changed only through the update node.
 - **K6** In a normal boot, F1 holds on Kura word for word; no root exception; a snapshot's
   permissions are those of its time. (Rescue is the one place F1 does not apply, §8.3.)
-- **K7** Freeing operations always have room.
+- **K7** (amended: §23) Freeing operations always have room.
 - **K8** Nothing read from a disk makes `kurafsd` panic.
 - **K9** A service's own storage (`service/NAME`) is handed only to that service and bound in no
   namespace; in a normal boot no other process can name it.
@@ -873,3 +873,88 @@ macOS Time Machine (exclusions, holds while a backup runs).
 - **Where backups run:** a backup service with its own storage (`/var/private/backupd`), its
   targets' credentials in the keyring, its schedule beside the snapshot schedule.
 
+## 23. Changed by the stage 1 build
+
+What building stage 1 (the engine library, `crates/sumi-kurafs`) changed or settled in this spec.
+Each entry names its ruling; the rulings are in the stage 1 plan,
+docs/superpowers/plans/2026-12-12-sumi-phase10-stage1-kurafs-library.md, "Rulings made during the
+build". Where an entry and an earlier section differ, the entry holds.
+
+1. **The timed slots (R6, R11).** §5.2.3's "one root about every 30 s back to 5 minutes" is built
+   as: a timed slot at least 30 s after the newest timed root, written over the oldest timed
+   position only while fewer than 10 timed roots exist or the second-oldest is at least 300 s older
+   than the commit. So once the pool is 5 minutes old its oldest kept root always is too. The next
+   timed position is the one after the newest valid timed slot's; no count is stored.
+2. **The wait (R13).** A freed block waits at least 64 commits and at least 300 s of commit time,
+   counted from the last root that reaches it: blocks freed in commit `N` are released at
+   `(N − 1) + 64` at the earliest.
+3. **An unreadable slot position holds release (R12, R14).** A ring position that reads `Io` in both
+   rings counts as a kept root of commit 0 until a commit's slot overwrites it in both rings. Keep
+   shortening and a read-write rewind zero such positions too.
+4. **The value layouts** (little-endian; key `(obj, ty, off)`):
+   - `TY_SPACE` (pool tree, obj = chunk index, off = bitmap page): a 96-byte `BlockPtr` to one
+     `KIND_BITMAP` block in a META chunk, page `off` of the chunk's bitmap (1 = allocated, pending
+     blocks 1; zeros past its end).
+   - `TY_PENDING` (pool tree, obj = the commit the extents were freed in, off = sequence from 0):
+     extents of 12 bytes, `addr u64, blocks u16, flags u16`, at most 85 to an item; flags bit 0
+     `PENDING_WIPE` (zero every copy before the extent becomes free, §21.2), other bits are damage.
+   - `TY_CHUNK` (chunk tree, obj = chunk index, off 0, 32 bytes): `0` kind, `1` profile, `8..16`
+     stripe 0, `16..24` stripe 1 (0 for SINGLE), `24..28` device of stripe 0, `28..32` device of
+     stripe 1.
+   - `TY_DEVICE` (chunk tree, obj = device id, off 0, 24 bytes): uuid `[u8; 16]`, blocks `u64`. v1
+     has one device, id 1.
+   - `TY_VOLUME` (pool tree, obj = volume id from 1, off 0, 290 + L bytes): `0` L (1..=64), the
+     name, then from `o = 1 + L`: uuid (16), kind, root `BlockPtr`, created commit, next object id,
+     then limit, reserve, newest snapshot, flags (8 bytes each) and a 128-byte key slot, all 0 in
+     stage 1 and kept as read.
+   - `TY_VOLUME` obj 0 (8 bytes): the id the next volume gets; ids are never reused.
+   - `TY_VOLUME_NAME` (pool tree, obj 0, off = the name's cookie by the directory rule): volume id
+     `u64`, then the name.
+   - `TY_DEAD_VOLUME` (pool tree, obj = volume id, off 0, 128 bytes): `0` kind, `8..104` the tree's
+     root `BlockPtr` as last committed, `104..121` the freeing walk's cursor `Key`.
+   - `TY_DIR_ENTRY` (volume tree, obj = the directory, off = cookie, 10 + L bytes): object id `u64`,
+     kind, L (1..=255), the name.
+   - `TY_INODE` (volume tree, obj = object id, off 0, 85 bytes): kind, nlink, uid, gid, mode (`u32`
+     each, mode `0o7777`), size, mtime, ctime, btime (`u64` each, ns), key id `u32` (0), flags `u32`
+     (bit 0 `NO_BACKUP`, §22), 28 reserved bytes; no access time.
+   - `TY_INLINE` (volume tree, obj = the file, off 0): the file's bytes, at most 1 024, only in a
+     file with no extent.
+   - `TY_EXTENT` (volume tree, obj = the file, off = the extent's first byte, a multiple of 4 KiB,
+     or of 128 KiB for a BIG one): the data's 96-byte `BlockPtr` (1 block or 32).
+5. **Rewind numbering.** A commit is numbered one above the newest root the open found (one more
+   when that number's recent position holds the root the pool stands on). A read-write rewind zeroes
+   the newer roots' slots, so a pool reopened before its next commit numbers that commit one above
+   the root it stands on, and the numbers of the dropped roots are used again. A backup design (§22)
+   must not take a commit number alone as a root's identity: the number with its time, or a guid,
+   names it.
+6. **A forward clock jump.** The recorded time never goes back (`max(now, the newest root's time)`).
+   After a clock that jumped forward is set right, the recorded time stands still until real time
+   catches up: no timed slot is written, the oldest timed root stays, and release stalls (pressure,
+   R18, still shortens the keep).
+7. **R15.** A service volume's blocks written by a commit that never became durable (a power cut, a
+   failed commit) are free after the next open and are not zeroed. Accepted until encryption (v2,
+   §10.3); §21.2's wipe covers blocks that were released.
+8. **R16.** A 128 KiB window is written as one BIG extent only when all 32 of its pages are dirty;
+   otherwise its dirty pages go one block each.
+9. **R18.** §17's K4 "floor 4 when nearly full": a `Normal` reservation refused for lack of room of
+   a kind (metadata or data) while blocks of that kind are pending makes the next commit, once
+   durable, shorten the keep to 4 roots (logged). The refused call is `NoSpace` with nothing
+   changed; `kurafsd` commits and retries once.
+10. **R19 (K7's scope).** §17's K7 holds for `unlink`, `rename` over a name, `set_size` to 0 or to
+    an extent's edge, and `remove_volume`. Any other cut needs data blocks and may be `NoSpace` with
+    nothing changed when data room is gone.
+11. **R20, R21 (§5.2 item 2, §8.1).** Bitmap pages are a cache and never damage: one that does not
+    read is rebuilt (read-write) or its chunk left out of the comparison (read-only). A block whose
+    every copy failed with a disk error is `Unreadable`, not `Checksum`: a bad sector, not bad
+    bytes.
+12. **R22, R25 (the rebuild's limit, §17's K1).** A rebuild of free space treats the blocks below a
+    node whose every copy is bad (`Checksum`, `Decode`, `Tree`) as free: a pointer that cannot be
+    read cannot protect its block. Below a node or kept slot the disk could not read (`Unreadable`)
+    nothing is freed: `rebuild_space` refuses, and open holds each chunk it would have rebuilt fully
+    used until a later open can rebuild it. Open rebuilds only the chunks whose bitmap did not read.
+13. **R26 (after the durable slot, §5.3).** Once a commit's slot is durable, the steps after it (a
+    shortened keep, the release and its wipes) never make the commit or the pool fail, and an open
+    never fails for them. A step that does not go through is logged and tried again at the next
+    commit or open; a failed wipe keeps its extent pending, never freed unzeroed; a shortening that
+    did not reach the disk releases nothing. A pool that failed before its slot was durable answers
+    `Failed` to every call until it is reopened.
