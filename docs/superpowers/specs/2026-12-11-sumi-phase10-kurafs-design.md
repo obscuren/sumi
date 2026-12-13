@@ -1001,3 +1001,14 @@ build". Where an entry and an earlier section differ, the entry holds.
     earlier reading, which is after an open). So a clock that jumps forward and runs on is
     followed from the jump, and one that jumps back keeps the timed slots (30 s apart) and the
     300 s release going; the record never goes back.
+16. **Commits with only release work, and the bitmap writes a release leaves (stage 2, R32).**
+    A commit whose volume phase leaves the pool tree and the chunk tree clean, with no bitmap
+    rebuilt, writes only its slot, with no flush before it: the slot names the same roots as
+    the last durable one, and the SYSTEM chunks that chunk tree names. Numbers advance, timed
+    slots rotate and release moves on; the released lists' `TY_PENDING` deletions and the bitmap
+    rewrites wait for the next commit that writes a tree, so an idle pool that commits writes
+    two slot copies (four with a timed slot) and nothing else. Births are not checked against a
+    slot's commit. After each release, at a commit and at open, `pages(cb)` metadata blocks per
+    chunk whose bitmap the next commit rewrites are reserved quietly as `Freeing` (refused, the
+    margin carries them, as before), and the check allows for them. Open reserves its rebuild's
+    pages after its release, which may make the room.

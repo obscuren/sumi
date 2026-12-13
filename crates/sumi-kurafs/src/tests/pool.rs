@@ -3,10 +3,12 @@
 //! otherwise. The tests' items live in the pool tree under the test-only type `TY_TEST`.
 
 use super::check::clean;
+use crate::chunks::ChunkKind;
 use crate::format::{BlockPtr, Key, Slot};
 use crate::pool::{FormatOptions, Pool, RootInfo, TY_TEST};
 use crate::ring::{COPIES, Held, RECENT_SLOTS, RING_SLOTS, Ring, recent_pos, slot_block};
 use crate::sim::SimDisk;
+use crate::space::pending_key;
 use crate::{BLOCK, Disk, DiskError, Error, Event, Mode, OpenError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
@@ -524,6 +526,114 @@ fn freed_blocks_wait_for_64_commits() {
     for n in 1..=137 {
         assert!(released_at.contains_key(&n), "the list of {n} is pending");
     }
+}
+
+#[test]
+fn an_idle_commit_writes_only_its_slot() {
+    // R32. 30 items committed at 1 s, then 400 commits 1 s apart with no call between. Each
+    // writes only its slot: both copies of its recent position, and both of a timed one when one
+    // is due. Commit 1's list comes free at 330 s (freed_blocks_wait_for_the_kept_roots); its
+    // deletion and the bitmaps that release changes wait for the next commit that writes a tree,
+    // and nothing new goes pending meanwhile. The check stays clean throughout.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    rewrite_all(&mut p, &mut model, 1, 30);
+    assert_eq!(p.commit(S).unwrap(), 1);
+    let mut pending = p.usage().pending_blocks;
+    assert!(pending > 0, "commit 1 replaced commit 0's blocks");
+    for c in 2..=401u64 {
+        let w0 = p.disk_mut().writes();
+        assert_eq!(p.commit(c * S).unwrap(), c);
+        let timed = (RECENT_SLOTS..RING_SLOTS).any(|pos| {
+            (0..COPIES).any(|copy| p.ring.get(copy, pos).is_some_and(|h| h.commit == c))
+        });
+        let want = if timed { 4 } else { 2 };
+        assert_eq!(
+            p.disk_mut().writes() - w0,
+            want,
+            "commit {c} (timed: {timed})"
+        );
+        let now = p.usage().pending_blocks;
+        assert!(now <= pending, "commit {c}: pending {pending} -> {now}");
+        pending = now;
+        if (c - 1) % 100 == 0 {
+            clean(&mut p, &format!("commit {c}"));
+        }
+    }
+    assert_eq!(pending, 0, "commit 1's list never came free");
+    let list = |p: &mut Pool<SimDisk>| {
+        p.pool_tree
+            .get(&mut p.cache, &mut p.store, &pending_key(1, 0))
+            .unwrap()
+            .is_some()
+    };
+    assert!(
+        list(&mut p),
+        "the list's deletion waits for a commit that writes a tree"
+    );
+
+    // The disk holds commit 401, naming commit 1's trees: they read whole, and the open's own
+    // release lets go of commit 1's list again.
+    let mut q = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), 401);
+    assert_eq!(items(&mut q), model);
+    assert_eq!(q.usage().pending_blocks, 0);
+    clean(&mut q, "reopened at 401");
+    // The next commit that writes a tree takes the release's work with it: the list goes, and
+    // the bitmaps a reopen reads hold the blocks it let go of free (else they would leak).
+    q.test_put(tkey(1000), b"one more").unwrap();
+    model.insert(tkey(1000), b"one more".to_vec());
+    assert_eq!(q.commit(402 * S).unwrap(), 402);
+    assert!(!list(&mut q));
+    clean(&mut q, "one more commit");
+    assert_eq!(items(&mut q), model);
+    let reached = verify_kept_roots(q.disk_mut());
+    allocation_matches(&q, &reached, "one more commit");
+    let mut q = Pool::open(q.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(items(&mut q), model);
+    clean(&mut q, "one more commit, reopened");
+}
+
+#[test]
+fn an_idle_slot_names_the_chunk_trees_system_chunks() {
+    // R32. An idle commit's slot names the trees of the last commit that wrote one, so its
+    // SYSTEM chunks must be the ones that chunk tree names, not the chunk map's: a release may
+    // have given a SYSTEM chunk back since. A second SYSTEM chunk, made by hand, is named by
+    // commit 1's chunk tree and given back, empty, once nothing pending holds it; the idle
+    // commit after that must still open.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    rewrite_all(&mut p, &mut model, 1, 30);
+    p.store.space_mut().new_chunk(ChunkKind::System).unwrap();
+    assert_eq!(p.commit(S).unwrap(), 1);
+    let named = |p: &Pool<SimDisk>| {
+        p.named_chunks()
+            .filter(|c| c.kind == ChunkKind::System)
+            .count()
+    };
+    assert_eq!(named(&p), 2);
+    let mut c = 1u64;
+    while p.store.chunks().count(ChunkKind::System) == 2 {
+        c += 1;
+        assert!(c < 400, "neither SYSTEM chunk was given back");
+        assert_eq!(p.commit(c * S).unwrap(), c);
+    }
+    assert_eq!(named(&p), 2, "no commit wrote the chunk tree since");
+    c += 1;
+    assert_eq!(p.commit(c * S).unwrap(), c);
+    let mut q = Pool::open(p.into_disk(), Mode::ReadWrite)
+        .unwrap_or_else(|e| panic!("the idle commit {c}: {e:?}"));
+    assert_eq!(q.last_commit(), c);
+    assert_eq!(items(&mut q), model);
+    clean(&mut q, "reopened at the idle commit");
+    // The next commit that writes a tree drops the chunk's item.
+    q.test_put(tkey(1000), b"one more").unwrap();
+    model.insert(tkey(1000), b"one more".to_vec());
+    assert_eq!(q.commit((c + 1) * S).unwrap(), c + 1);
+    assert_eq!(named(&q), 1);
+    let mut q = Pool::open(q.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(items(&mut q), model);
+    clean(&mut q, "one more commit, reopened");
 }
 
 /// A disk whose reads of some pool blocks fail with `Io`; its writes to them too if `deaf`.

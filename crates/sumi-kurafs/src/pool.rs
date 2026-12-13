@@ -15,7 +15,14 @@
 //!    dirty pages written as extents or inline items (data.rs), each changed volume tree, its
 //!    `TY_VOLUME` item updated, then one step of a dead volume's walk), then the bitmaps of the
 //!    chunks whose allocation changed, then the chunk tree and the pool tree, again and again
-//!    until neither has anything left to write (below).
+//!    until neither has anything left to write (below). When the volume phase leaves the pool
+//!    tree and the chunk tree clean and no bitmap was rebuilt (`metadata_due`), the rest of
+//!    this step and step 2 are skipped: the volume phase wrote nothing, and the slot names the
+//!    same roots as the last durable one, flushed then (R32). The release's list deletions and
+//!    bitmap rewrites wait for the next commit that writes a tree; numbers still advance, timed
+//!    slots rotate and release moves on. Births are not checked against a slot's commit, so a
+//!    slot may name trees an earlier commit wrote; its SYSTEM chunks are the ones that chunk
+//!    tree names (`slot`), whatever chunks a release gave back since.
 //! 2. Flushes.
 //! 3. Writes the slot to both rings at position `N % 64`, ring A first, then to both at a timed
 //!    position when one is due (ring.rs). A copy the disk refuses (`Io`) keeps its old slot,
@@ -62,12 +69,13 @@
 //! A block released in commit `N` becomes free once no kept root (a slot that counts in either
 //! ring, ring.rs) has a commit below `N`. This is judged after a commit's slot is durable (it may
 //! have replaced the oldest root), and at open; the freed lists' `TY_PENDING` items go in the
-//! next commit (a list that still holds an extent, below, is written again with what it holds).
-//! Empty chunks are then given back. The ring keeps the 64 newest roots and timed roots reaching
-//! back at least five minutes (R11, ring.rs), so a block freed in commit N waits at least 300 s
-//! after N, and the last root that has it stays kept for 64 commits. A ring position that could
-//! not be read at open holds back every release until a commit's number falls on it (a recent
-//! position) or a commit writes it in both rings (a timed one) (R12).
+//! next commit that writes a tree (a list that still holds an extent, below, is written again
+//! with what it holds). Empty chunks are then given back. The ring keeps the 64 newest roots
+//! and timed roots reaching back at least five minutes (R11, ring.rs), so a block freed in
+//! commit N waits at least 300 s after N, and the last root that has it stays kept for 64
+//! commits. A ring position that could not be read at open holds back every release until a
+//! commit's number falls on it (a recent position) or a commit writes it in both rings (a timed
+//! one) (R12).
 //!
 //! **After the slot (R26).** The steps after a commit's slot is durable (a shortened keep, the
 //! release and its wipes) never fail the commit or the pool, and an open never fails for them
@@ -134,18 +142,21 @@
 //! A `write` of nothing and a `set_size` to the same size change nothing and reserve nothing.
 //! `COMMIT_RESERVE` (64) metadata blocks are reserved at all times, taken again as soon as a
 //! commit's root is durable, so a commit with only background work (a dead volume's walk) has
-//! room. A commit's writes (data extents, volume trees, bitmaps, pending lists, the chunk and
-//! pool trees) allocate as `Freeing`, drawing on what was reserved; then it gives back what it
-//! did not use. Each `TY_PENDING` value holds 85 extents, so a call reserves a block per 100;
-//! each newly dirty page becomes at most one `TY_EXTENT` item and lets go of at most one extent
-//! (129 bytes), and half-full leaves hold 15 of those.
+//! room. After each release (at a commit, and at open after its rebuild's reservation) the
+//! bitmap pages the next commit rewrites are reserved too, quietly as `Freeing` (R24):
+//! `pages(cb)` per chunk the allocator has as changed (`reserve_freed_pages`, `freed_pages`;
+//! refused, the margin carries them; R32). A commit's writes (data extents, volume trees,
+//! bitmaps, pending lists, the chunk and pool trees) allocate as `Freeing`, drawing on what was
+//! reserved; then it gives back what it did not use. Each `TY_PENDING` value holds 85 extents,
+//! so a call reserves a block per 100; each newly dirty page becomes at most one `TY_EXTENT`
+//! item and lets go of at most one extent (129 bytes), and half-full leaves hold 15 of those.
 //!
 //! **On `NoSpace`, commit and retry once.** That is the rule for kurafsd (and any caller): a
 //! call refused for room may fit after the next commit, which gives back what the calls since
 //! the last one reserved and, under pending pressure ("Pressure"), shortens the keep so the
 //! pending blocks come free. If the call is refused again right after a commit, the pool is
 //! full: the answer is `NoSpace` (ENOSPC) to the program. On the churn test of a nearly full
-//! pool, 214 of 224 refused calls went through on that retry (tests/space.rs).
+//! pool, 207 of 216 refused calls went through on that retry (tests/space.rs).
 //!
 //! **Limits.** On a completely full pool, a file whose extents need more metadata than the
 //! margin holds (more than about margin × 100 extents) cannot be freed in one commit; background
@@ -317,6 +328,9 @@ pub struct Pool<D: Disk> {
     /// reserved for the next commit's writes of them: not a change the check refuses to look
     /// past.
     pub(crate) space_rebuilt: Option<u64>,
+    /// The metadata blocks reserved after the last release for the bitmap pages the next commit
+    /// rewrites (`reserve_freed_pages`, R32); 0 when that reservation was refused.
+    pub(crate) freed_pages: u64,
     /// Read-only: the chunks whose bitmap did not read at open. They hold only what open marks,
     /// so the check leaves them out of its comparison (R20). Empty read-write (rebuilt, or held
     /// fully used: R25).
@@ -493,6 +507,7 @@ impl<D: Disk> Pool<D> {
             failed: false,
             shorten_due: false,
             space_rebuilt: None,
+            freed_pages: 0,
             unread_bitmaps: BTreeSet::new(),
             #[cfg(test)]
             fallbacks: 0,
@@ -584,6 +599,7 @@ impl<D: Disk> Pool<D> {
             failed: false,
             shorten_due: false,
             space_rebuilt: None,
+            freed_pages: 0,
             unread_bitmaps: BTreeSet::new(),
             #[cfg(test)]
             fallbacks: 0,
@@ -599,13 +615,18 @@ impl<D: Disk> Pool<D> {
             .newest()
             .map_or(chosen, |h| h.commit)
             .saturating_add(1);
-        if !unreadable.is_empty() && mode == Mode::ReadWrite {
+        let rebuilt = if !unreadable.is_empty() && mode == Mode::ReadWrite {
             let chunks = unreadable.into_iter().collect();
-            pool.rebuild_at_open(&chunks).map_err(open_err)?;
+            pool.rebuild_at_open(&chunks).map_err(open_err)?
         } else {
             pool.unread_bitmaps = unreadable.into_iter().collect();
-        }
+            None
+        };
         pool.release_kept().map_err(open_err)?;
+        // The next commit's bitmap writes are reserved once the release has made what room it
+        // makes (R32): the rebuilt chunks', then those of every chunk changed.
+        pool.reserve_rebuilt(rebuilt);
+        pool.reserve_freed_pages();
         Ok(pool)
     }
 
@@ -1055,19 +1076,23 @@ impl<D: Disk> Pool<D> {
     /// The commit protocol for the trees of commit `n` at `time`: an error only before its slot
     /// is durable. Returns the number that became durable.
     fn commit_as(&mut self, n: u64, time: u64) -> Result<u64, Error> {
-        match self.write_trees(n) {
+        let wrote = match self.write_trees(n) {
             Err(Error::NoSpace) => {
                 #[cfg(test)]
                 {
                     self.fallbacks = self.fallbacks.saturating_add(1);
                 }
                 self.shorten_keep()?;
-                self.write_trees(n)?;
+                self.write_trees(n)?
             }
             r => r?,
-        }
+        };
         self.store.space_mut().set_logging(false);
-        self.store.flush()?;
+        // With no metadata written the slot names the trees of a durable root, flushed then:
+        // nothing written since is anything it needs (`metadata_due`).
+        if wrote {
+            self.store.flush()?;
+        }
         let k = self.write_slot(n, time)?;
 
         // Commit k is durable: nothing from here on fails it, or the pool (R26).
@@ -1086,6 +1111,7 @@ impl<D: Disk> Pool<D> {
         self.dirty_chunks.clear();
         self.store.space_mut().clear_log();
         self.store.space_mut().reset_reserved();
+        self.freed_pages = 0;
         self.space_rebuilt = None;
         self.after_durable();
         Ok(k)
@@ -1153,27 +1179,61 @@ impl<D: Disk> Pool<D> {
 
     /// The steps after a commit's slot is durable (module header "Release", R26): the keep
     /// shortened when a call refused for room that pending blocks hold asks for it, once
-    /// ("Pressure", R18), or when the last shortening did not reach the disk; then the release.
-    /// None of them fails: a step that does not go through is recorded as an [`Event`] and
-    /// tried again at the next commit (or open). A gone disk ends them; the next call meets it.
+    /// ("Pressure", R18), or when the last shortening did not reach the disk; then the release;
+    /// then the reservation of the bitmap pages the next commit rewrites (R32). None of them
+    /// fails: a step that does not go through is recorded as an [`Event`] and tried again at
+    /// the next commit (or open). A gone disk ends the first two; the next call meets it.
     fn after_durable(&mut self) {
         let oldest = self.ring.oldest();
         let pressed = self.store.space_mut().take_pressure();
-        if pressed || self.shorten_due {
-            match self.shorten_keep() {
-                Ok(true) => {}
-                // A shortening that did not reach the disk releases nothing: the release goes
-                // only as far as it would have gone without it.
-                Ok(false) => {
-                    if let Some(oldest) = oldest {
-                        let _ = self.release_upto(oldest);
-                    }
-                    return;
-                }
-                Err(_) => return,
+        let shortened = if pressed || self.shorten_due {
+            self.shorten_keep()
+        } else {
+            Ok(true)
+        };
+        match shortened {
+            Ok(true) => {
+                let _ = self.release_kept();
             }
+            // A shortening that did not reach the disk releases nothing: the release goes only
+            // as far as it would have gone without it.
+            Ok(false) => {
+                if let Some(oldest) = oldest {
+                    let _ = self.release_upto(oldest);
+                }
+            }
+            Err(_) => {}
         }
-        let _ = self.release_kept();
+        self.reserve_freed_pages();
+    }
+
+    /// After a release (at a commit, and at open): reserves, quietly as `Freeing` (R24), the
+    /// metadata blocks for the bitmap pages the next commit rewrites, `pages(cb)` for every
+    /// chunk the allocator has as changed (R32). Those are the chunks the release made blocks
+    /// free in or gave back, and the ones the last metadata phase allocated in; a commit that
+    /// writes no tree leaves them for the next one, and this reserves for all of them again.
+    /// Refused, nothing is reserved and the margin carries them, as it did before. Read-only,
+    /// nothing is (no commit follows).
+    fn reserve_freed_pages(&mut self) {
+        if self.mode != Mode::ReadWrite {
+            return;
+        }
+        let chunks = self.store.space().changed().count() as u64;
+        let need = pages(self.store.chunks().chunk_blocks()).saturating_mul(chunks);
+        // What is reserved already counts (none after a commit: `reset_reserved`).
+        let more = Need {
+            meta: need.saturating_sub(self.freed_pages),
+            data: 0,
+        };
+        if more.meta > 0
+            && self
+                .store
+                .space_mut()
+                .reserve_quiet(more, Purpose::Freeing)
+                .is_ok()
+        {
+            self.freed_pages = need;
+        }
     }
 
     /// Sets aside `need` for the next commit (module header "Space"); `NoSpace`, with nothing
@@ -1183,12 +1243,14 @@ impl<D: Disk> Pool<D> {
         self.store.space_mut().reserve(need, purpose)
     }
 
-    /// The slot of commit `n` at `time`, once its trees are written.
+    /// The slot of commit `n` at `time`, once its trees are written. Its SYSTEM chunks are the
+    /// ones the chunk tree names (`chunk_items`), which open requires: after a metadata phase
+    /// that is the chunk map, and a commit that writes no tree names the trees of an earlier
+    /// one, while a release since may have given a chunk back (R32).
     fn slot(&self, n: u64, time: u64) -> Result<Slot, Error> {
         let bootstrap = self
-            .store
-            .chunks()
-            .iter()
+            .chunk_items
+            .values()
             .filter(|c| c.kind == ChunkKind::System)
             .map(|c| BootstrapChunk {
                 index: c.index,
@@ -1210,14 +1272,31 @@ impl<D: Disk> Pool<D> {
         })
     }
 
-    /// Step 1 of a commit: every dirty tree and bitmap written as commit `n`. On an error what
-    /// was written stays written and a second call goes on from it.
-    fn write_trees(&mut self, n: u64) -> Result<(), Error> {
+    /// Whether a commit has metadata to write, taken after its volume phase (R32): the pool tree
+    /// or the chunk tree is dirty, or bitmaps were rebuilt since the last commit. When not, the
+    /// commit writes only its slot, which names the same roots as the last durable one; the
+    /// release's list deletions and bitmap rewrites (and the bitmaps of the chunks the last
+    /// metadata phase allocated in) wait for the next commit that writes a tree. The volume
+    /// phase then wrote and released nothing: every data extent it writes goes into a volume
+    /// tree, every changed volume tree is written with its `TY_VOLUME` item put in the pool
+    /// tree, and a dead volume's walk puts or deletes its `TY_DEAD_VOLUME` item.
+    fn metadata_due(&self) -> bool {
+        self.pool_tree.is_dirty() || self.chunk_tree.is_dirty() || self.space_rebuilt.is_some()
+    }
+
+    /// Step 1 of a commit: every dirty tree and bitmap written as commit `n`. Returns whether it
+    /// wrote the metadata phase (`metadata_due`): when not, nothing was written. On an error
+    /// what was written stays written and a second call goes on from it (the metadata phase it
+    /// entered leaves a tree dirty, or the rebuilt bitmaps, so the second call enters it too).
+    fn write_trees(&mut self, n: u64) -> Result<bool, Error> {
         // The volume phase (volume.rs, with the file data of data.rs), before the log is on: what it
         // allocates belongs in this commit's bitmaps. On a retry it goes on from the first
         // attempt (and the dead volumes' walk is not run twice).
         self.store.space_mut().set_logging(false);
         self.write_volumes(n)?;
+        if !self.metadata_due() {
+            return Ok(false);
+        }
 
         // The metadata phase.
         self.store.space_mut().set_logging(true);
@@ -1229,7 +1308,7 @@ impl<D: Disk> Pool<D> {
             self.sync_chunk_items()?;
             self.sync_pending_items(n)?;
             if !self.chunk_tree.is_dirty() && !self.pool_tree.is_dirty() {
-                return Ok(());
+                return Ok(true);
             }
             let mut released = Vec::new();
             self.chunk_tree.write_dirty(
@@ -1620,6 +1699,16 @@ impl<D: Disk> Pool<D> {
         self.fallbacks
     }
 
+    /// The chunks the in-memory chunk tree's `TY_CHUNK` items name.
+    pub(crate) fn named_chunks(&self) -> impl Iterator<Item = &Chunk> {
+        self.chunk_items.values()
+    }
+
+    /// The metadata blocks reserved for the bitmap pages the next commit rewrites (R32).
+    pub(crate) fn freed_pages(&self) -> u64 {
+        self.freed_pages
+    }
+
     /// Raises the metadata pressure as a refused reservation would (R18): the next commit,
     /// once durable, shortens the keep.
     pub(crate) fn press(&mut self) {
@@ -1627,8 +1716,8 @@ impl<D: Disk> Pool<D> {
     }
 
     /// R7: flips block `addr`'s bit in its chunk's allocation bitmap in memory and marks the
-    /// chunk changed, so the next commit writes the lie with valid checksums. Returns the new
-    /// bit.
+    /// chunk changed, so the next commit that writes a tree (R32) writes the lie with valid
+    /// checksums. Returns the new bit.
     pub(crate) fn flip_bit(&mut self, addr: u64) -> Result<bool, Error> {
         self.store.space_mut().flip(addr)
     }

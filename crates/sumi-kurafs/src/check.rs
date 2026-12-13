@@ -6,8 +6,9 @@
 //! # What the check does
 //!
 //! [`Pool::check`] looks at the last commit: with changes not committed (dirty trees or pages,
-//! or reservations above the commit's own [`COMMIT_RESERVE`]) it is `Invalid` and does nothing.
-//! Then:
+//! or reservations above the commit's own [`COMMIT_RESERVE`], the rebuilt bitmaps' and the
+//! bitmap pages reserved after the last release, pool.rs "Space") it is `Invalid` and does
+//! nothing. Then:
 //!
 //! 1. **The roots.** The kept roots at or below the one the pool stands on, newest first: the
 //!    newest from the trees in memory, every older one's slot read again from the ring on the
@@ -90,8 +91,9 @@
 //! the bitmaps leave out), plus the pending lists replayed, less the lists released at open;
 //! after a commit it is what that commit and the ones before left. In both cases the lists
 //! released after a commit's second flush are free in it although their `TY_PENDING` items stay
-//! in the newest root until the next commit deletes them: that is why recomputed leaves out the
-//! released lists. An empty chunk given back holds nothing.
+//! in the newest root until the next commit that writes a tree deletes them (commits that write
+//! only their slot name the same trees, R32): that is why recomputed leaves out the released
+//! lists. An empty chunk given back holds nothing.
 //!
 //! Then, block by block over the chunks of the map:
 //! - allocated in recorded, not in recomputed: `leaked`;
@@ -141,7 +143,8 @@
 //! walks, the bitmap pages, the pending extents), and never gives a chunk back.
 //! [`Pool::rebuild_space`] rebuilds every chunk on demand. Either reserves (as `Freeing`) one
 //! metadata block per bitmap page the next commit rewrites; a rebuild that cannot is `NoSpace`
-//! with nothing changed, an open rebuilds anyway (decision 10). These
+//! with nothing changed, an open rebuilds anyway (decision 10), and reserves only after its
+//! release, which may make the room (`reserve_rebuilt`, R32). These
 //! reservations, and the check's for a page it writes again, never raise the pressure when
 //! refused (R24, alloc.rs `reserve_quiet`): a cache's writes may wait, kept roots may not go
 //! for them. Until that commit the newest root's bitmap pages are a cache nothing reads: the
@@ -904,29 +907,42 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Open's rebuild (read-write; `chunks`: those whose bitmap page did not read): only their
-    /// bitmaps are replaced, [`Event::SpaceRebuilt`] recorded, and the next commit's writes of
-    /// them reserved if they fit. When the walk met a block the disk could not read, what is
-    /// below it is not known: each of those chunks is held fully used instead
-    /// ([`Event::SpaceHeld`], R25, alloc.rs), and nothing is reserved (no commit writes them).
-    pub(crate) fn rebuild_at_open(&mut self, chunks: &BTreeSet<u64>) -> Result<(), Error> {
+    /// bitmaps are replaced and [`Event::SpaceRebuilt`] recorded. Returns what the next commit's
+    /// writes of them need, for [`Pool::reserve_rebuilt`] once the open's release has run (R32).
+    /// When the walk met a block the disk could not read, what is below it is not known: each
+    /// of those chunks is held fully used instead ([`Event::SpaceHeld`], R25, alloc.rs), and
+    /// nothing is needed (no commit writes them): `None`.
+    pub(crate) fn rebuild_at_open(
+        &mut self,
+        chunks: &BTreeSet<u64>,
+    ) -> Result<Option<Need>, Error> {
         let w = self.walk_all(false)?;
         if w.unreadable {
             for &chunk in chunks {
                 self.store.space_mut().hold(chunk);
                 self.events.push(Event::SpaceHeld { chunk });
             }
-            return Ok(());
+            return Ok(None);
         }
         self.replace_bits(&w, chunks)?;
         self.events.push(Event::SpaceRebuilt);
-        let need = self.rebuild_need(chunks.len());
+        Ok(Some(self.rebuild_need(chunks.len())))
+    }
+
+    /// Reserves, quietly as `Freeing` (R24), what open's rebuild needs for the next commit's
+    /// writes of the rebuilt bitmaps, and marks the bitmaps rebuilt (`space_rebuilt`): with the
+    /// blocks reserved, or 0 when they do not fit. Nothing for `None` (no rebuild, or chunks
+    /// held). Open runs it after its release, which may make the room (R32).
+    pub(crate) fn reserve_rebuilt(&mut self, need: Option<Need>) {
+        let Some(need) = need else {
+            return;
+        };
         let reserved = self
             .store
             .space_mut()
             .reserve_quiet(need, Purpose::Freeing)
             .is_ok();
         self.space_rebuilt = Some(if reserved { need.meta } else { 0 });
-        Ok(())
     }
 
     /// One metadata block per bitmap page of `chunks` chunks: what the next commit rewrites.
@@ -955,13 +971,17 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Changes since the last commit: dirty trees or pages, or reservations above the
-    /// commit's own (and the rebuilt bitmaps').
+    /// commit's own (and the rebuilt bitmaps', and the bitmap pages reserved after the last
+    /// release: R32).
     fn uncommitted(&self) -> bool {
         let r = self.store.space().reserved();
+        let own = COMMIT_RESERVE
+            .saturating_add(self.space_rebuilt.unwrap_or(0))
+            .saturating_add(self.freed_pages);
         self.chunk_tree.is_dirty()
             || self.pool_tree.is_dirty()
             || r.data > 0
-            || r.meta > COMMIT_RESERVE.saturating_add(self.space_rebuilt.unwrap_or(0))
+            || r.meta > own
             || self.vols.live.values().any(|v| {
                 v.dirty
                     || v.tree.is_dirty()

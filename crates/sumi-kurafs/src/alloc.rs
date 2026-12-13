@@ -931,6 +931,15 @@ impl Alloc {
         }
     }
 
+    /// The chunks changed since the last [`Alloc::take_changed`], as it will take them: those
+    /// whose bitmap the next commit's metadata phase writes (or deletes).
+    pub(crate) fn changed(&self) -> impl Iterator<Item = u64> + '_ {
+        self.changed
+            .iter()
+            .copied()
+            .filter(|i| !self.held.contains(i))
+    }
+
     /// The chunks changed since the last call: bit vectors that changed, chunks made, and
     /// chunks given back (no longer in the map). A chunk held is never one.
     pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {

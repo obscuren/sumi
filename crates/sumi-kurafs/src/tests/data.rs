@@ -4,7 +4,7 @@
 //! test says otherwise.
 
 use super::check::clean;
-use super::pool::{MIB, S, allocated, allocation_matches, copies, opts, verify_kept_roots};
+use super::pool::{MIB, S, allocated, allocation_matches, copies, opts, tkey, verify_kept_roots};
 use super::volume::ROOT;
 use crate::chunks::ChunkKind;
 use crate::format::BlockPtr;
@@ -841,13 +841,13 @@ fn a_wipe_that_fails_at_open_never_fails_it() {
 #[test]
 fn a_flush_that_fails_after_the_wipes_keeps_them_pending() {
     let (mut p, c, mut old, mut t) = released_service_data();
-    // Commits 10 s apart: the list of `c` comes due in commit (c - 1) + 64 (R13), whose third
-    // flush (after its trees, after its slot) is the wipes'.
+    // Commits 10 s apart: the list of `c` comes due in commit (c - 1) + 64 (R13). That commit
+    // writes no tree, only its slot (R32), so its second flush (after its slot) is the wipes'.
     let due = c - 1 + 64;
     loop {
         let n = p.next_commit().unwrap();
         if n == due {
-            p.disk_mut().fail_flush_after(2);
+            p.disk_mut().fail_flush_after(1);
         }
         assert_eq!(p.commit(t), Ok(n));
         t += 10 * S;
@@ -908,7 +908,7 @@ fn unheld(p: &Pool<SimDisk>) -> u64 {
 /// and the walk's commits.
 fn background_free(kind: VolumeKind, files: u64, blocks: u64) -> (u64, u64, u64) {
     let mut p = Pool::format(SimDisk::new(256 * MIB), &opts(0)).unwrap();
-    // A steady state first: every commit releases about as much as it keeps.
+    // Idle commits first: they write only their slots (R32), and nothing is pending after them.
     let mut t = idle(&mut p, 10 * S, 80, 10);
     let before = unheld(&p);
     let v = p.create_volume("doomed", [9; 16], kind, ROOT, t).unwrap();
@@ -949,14 +949,17 @@ fn background_free(kind: VolumeKind, files: u64, blocks: u64) -> (u64, u64, u64)
         left = now;
         check_freed(&p, &mut released, kind);
     }
-    // Two waits: the walk's blocks come free, which empties the DATA chunks; giving those back
-    // rewrites the chunk and pool trees, whose old nodes wait in their turn.
+    // The walk's blocks come free, which empties the DATA chunks, given back at once. The
+    // commits that follow write no tree (R32): the deletion of the walk's pending lists, and
+    // of the given-back chunks' items and bitmap pages, waits for one that does.
     for _ in 0..200 {
         p.commit(t).unwrap();
         t += 10 * S;
         check_freed(&p, &mut released, kind);
     }
     assert!(released.is_empty(), "{} extents still held", released.len());
+    p.test_put(tkey(1), b"after the wait").unwrap();
+    p.commit(t).unwrap();
     let p = checked_newest(p, "after the wait");
     (before, unheld(&p), walk)
 }
@@ -966,11 +969,9 @@ fn removed_volume_frees_in_the_background() {
     // 40 000 blocks of file data: at most 4 096 a commit, so ten commits or more; a file
     // volume's freed blocks keep their bytes. Afterwards the pool holds what it held before,
     // within 64 blocks (tree shapes may differ; the allocation is checked exact). Free plus
-    // pending is compared, not free alone: the pool tree grows a level while the walk's
-    // pending lists are long and keeps it (two leaves over a quarter full never merge), so each
-    // commit then replaces two of its nodes instead of one, and the 64 commits a released block
-    // waits hold some 128 blocks more (measured: free 63 870 before, 63 741 after; pending 126
-    // before, 253 after).
+    // pending is compared, not free alone: what the last commit replaced (the bitmap pages of
+    // the given-back chunks, the nodes that held the walk's pending lists) is pending (measured:
+    // free 63 998 before, nothing pending; free 63 898 and 98 pending after).
     let (before, after, walk) = background_free(VolumeKind::File, 10, 4000);
     assert!(walk >= 10, "{walk} commits");
     assert!(
