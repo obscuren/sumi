@@ -360,6 +360,50 @@ fn name_of(v: &[u8]) -> Option<&[u8]> {
         .filter(|n| (1..=VOLUME_NAME_MAX).contains(&n.len()))
 }
 
+/// A volume tree a root's pool tree names (Task 9's check): a live volume's, or a removed
+/// one's still being freed, which that root reaches from its cursor on.
+pub(crate) enum Named {
+    Live {
+        id: u64,
+        name: String,
+        root: BlockPtr,
+    },
+    Dead {
+        id: u64,
+        root: BlockPtr,
+        cursor: Key,
+    },
+}
+
+/// The volume tree a `TY_VOLUME` or `TY_DEAD_VOLUME` item names: `None` for the volume id
+/// counter (`TY_VOLUME` obj 0) and for every other item; `Decode` for one that does not decode
+/// (as [`Volumes::load`] would refuse it).
+pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind> {
+    let bad = DamageKind::Decode;
+    match k.ty {
+        TY_VOLUME if k.obj == 0 => Ok(None),
+        TY_VOLUME | TY_DEAD_VOLUME if k.off != 0 || tree_id(k.obj).is_err() => Err(bad),
+        TY_VOLUME => {
+            let vol = decode_volume(k.obj, v).ok_or(bad)?;
+            Ok(Some(Named::Live {
+                id: k.obj,
+                root: vol.disk_root.ok_or(bad)?,
+                name: vol.name,
+            }))
+        }
+        TY_DEAD_VOLUME if k.obj != 0 => {
+            let d = decode_dead(v).ok_or(bad)?;
+            Ok(Some(Named::Dead {
+                id: k.obj,
+                root: d.root,
+                cursor: d.cursor,
+            }))
+        }
+        TY_DEAD_VOLUME => Err(bad),
+        _ => Ok(None),
+    }
+}
+
 impl Volumes {
     /// The volumes from the pool tree's `TY_VOLUME` and `TY_DEAD_VOLUME` items (with the address
     /// of the leaf each came from). `Damaged(Decode)` for an item that does not decode.

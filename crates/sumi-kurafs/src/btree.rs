@@ -290,33 +290,69 @@ fn damaged(ptr: &BlockPtr, what: DamageKind) -> Error {
 }
 
 /// The pointer's own checks: a node of one block at the level its parent expects (a root's
-/// below `MAX_HEIGHT`).
-fn check_ptr(ptr: &BlockPtr, level: Option<u8>) -> Result<(), Error> {
+/// below `MAX_HEIGHT`), else `Tree`. (Task 9's check makes them too.)
+pub(crate) fn node_ptr_ok(ptr: &BlockPtr, level: Option<u8>) -> Result<(), DamageKind> {
     let level_ok = level.is_none_or(|l| ptr.level == l);
     if ptr.kind != KIND_NODE || ptr.blocks != 1 || !level_ok || usize::from(ptr.level) >= MAX_HEIGHT
     {
-        return Err(damaged(ptr, DamageKind::Tree));
+        return Err(DamageKind::Tree);
     }
     Ok(())
 }
 
-/// The node's keys lie within the bounds its parent gives it (they are ascending already).
-fn check_bounds(
-    node: &Node,
-    ptr: &BlockPtr,
-    lo: Option<Key>,
-    hi: Option<Key>,
-) -> Result<(), Error> {
+fn check_ptr(ptr: &BlockPtr, level: Option<u8>) -> Result<(), Error> {
+    node_ptr_ok(ptr, level).map_err(|what| damaged(ptr, what))
+}
+
+/// Whether the node's keys lie within the bounds its parent gives it (they are ascending
+/// already).
+fn within(node: &Node, lo: Option<Key>, hi: Option<Key>) -> bool {
     let (first, last) = match node {
         Node::Leaf { items, .. } => (items.first().map(|e| e.0), items.last().map(|e| e.0)),
         Node::Interior { items, .. } => (items.first().map(|e| e.0), items.last().map(|e| e.0)),
     };
     let below = matches!((first, lo), (Some(f), Some(lo)) if f < lo);
     let above = matches!((last, hi), (Some(l), Some(hi)) if l >= hi);
-    if below || above {
+    !below && !above
+}
+
+fn check_bounds(
+    node: &Node,
+    ptr: &BlockPtr,
+    lo: Option<Key>,
+    hi: Option<Key>,
+) -> Result<(), Error> {
+    if !within(node, lo, hi) {
         return Err(damaged(ptr, DamageKind::Tree));
     }
     Ok(())
+}
+
+/// The node in `bytes` (read from `ptr` and checked against its checksum) for tree `tree`, with
+/// the module header's checks after the read: the node magic (else `Decode`), the pointer's
+/// level and the tree's id in its header (else `Tree`), the decode (else its damage), the keys
+/// within `lo..hi` (else `Tree`). (Task 9's check makes them too.)
+pub(crate) fn decode_node(
+    bytes: &[u8],
+    ptr: &BlockPtr,
+    tree: u64,
+    lo: Option<Key>,
+    hi: Option<Key>,
+) -> Result<Node, DamageKind> {
+    let block: &[u8; BLOCK] = bytes.try_into().map_err(|_| DamageKind::Decode)?;
+    if block[0..4] != NODE_MAGIC {
+        return Err(DamageKind::Decode);
+    }
+    let mut owner = [0u8; 8];
+    owner.copy_from_slice(&block[8..16]);
+    if block[4] != ptr.level || u64::from_le_bytes(owner) != tree {
+        return Err(DamageKind::Tree);
+    }
+    let node = Node::decode(block, tree)?;
+    if !within(&node, lo, hi) {
+        return Err(DamageKind::Tree);
+    }
+    Ok(node)
 }
 
 /// Reads the node `ptr` names for tree `tree` from the disk, with every check of the module
@@ -329,21 +365,7 @@ fn read_node<D: Disk>(
 ) -> Result<Node, Error> {
     check_ptr(ptr, expect.level)?;
     let bytes = store.read(ptr)?;
-    let block: &[u8; BLOCK] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| damaged(ptr, DamageKind::Decode))?;
-    if block[0..4] != NODE_MAGIC {
-        return Err(damaged(ptr, DamageKind::Decode));
-    }
-    let mut owner = [0u8; 8];
-    owner.copy_from_slice(&block[8..16]);
-    if block[4] != ptr.level || u64::from_le_bytes(owner) != tree {
-        return Err(damaged(ptr, DamageKind::Tree));
-    }
-    let node = Node::decode(block, tree).map_err(|what| damaged(ptr, what))?;
-    check_bounds(&node, ptr, expect.lo, expect.hi)?;
-    Ok(node)
+    decode_node(&bytes, ptr, tree, expect.lo, expect.hi).map_err(|what| damaged(ptr, what))
 }
 
 /// The clean node `ptr` names: from the cache, or read, checked and cached.

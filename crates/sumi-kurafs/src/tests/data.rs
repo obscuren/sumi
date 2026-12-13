@@ -3,6 +3,7 @@
 //! service volume's wiped, a removed volume's freed in the background. Pools of 64 MiB unless a
 //! test says otherwise.
 
+use super::check::clean;
 use super::pool::{MIB, S, allocated, allocation_matches, copies, opts, verify_kept_roots};
 use super::volume::ROOT;
 use crate::chunks::ChunkKind;
@@ -433,7 +434,7 @@ fn check_files(p: &mut Pool<SimDisk>, m: &Files, what: &str) {
 /// `ops` random writes, cuts, growths, reads and unlinks on 20 files in two volumes (one a
 /// service volume), with offsets up to `max_off`; commits 10 s apart every 25 operations,
 /// a reopen every 10 commits and a full check every 40.
-fn model_run(ops: u64, seed: u64, max_off: u64) {
+pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
     let mut rng = Rng::new(seed);
     let mut p = Pool::format(SimDisk::new(512 * MIB), &opts(0)).unwrap();
     let vols = [
@@ -525,11 +526,13 @@ fn model_run(ops: u64, seed: u64, max_off: u64) {
             assert_eq!(p.overruns(), 0, "{what}: commit {commits}");
             t += 10 * S;
             commits += 1;
+            clean(&mut p, &format!("commit {commits}"));
             if commits.is_multiple_of(40) {
                 p = checked_newest(p, &format!("commit {commits}"));
                 check_files(&mut p, &m, &format!("commit {commits}"));
             } else if commits.is_multiple_of(10) {
                 p = reopen(p);
+                clean(&mut p, &format!("reopen at commit {commits}"));
                 check_files(&mut p, &m, &format!("reopen at commit {commits}"));
             }
         }

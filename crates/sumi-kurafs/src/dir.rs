@@ -146,7 +146,7 @@ fn encode_entry(obj: ObjId, kind: ObjKind, name: &[u8]) -> Vec<u8> {
 }
 
 /// An entry's object, kind and name; `None` for a value that does not decode.
-fn decode_entry(v: &[u8]) -> Option<(ObjId, ObjKind, &[u8])> {
+pub(crate) fn decode_entry(v: &[u8]) -> Option<(ObjId, ObjKind, &[u8])> {
     let mut a = [0u8; 8];
     a.copy_from_slice(v.get(0..8)?);
     let kind = obj_kind(*v.get(8)?)?;

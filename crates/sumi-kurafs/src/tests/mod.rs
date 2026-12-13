@@ -1,4 +1,5 @@
 mod btree;
+mod check;
 mod cut;
 mod data;
 mod dir;

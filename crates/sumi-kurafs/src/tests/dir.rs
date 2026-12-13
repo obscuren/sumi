@@ -1,6 +1,7 @@
 //! Objects and directories (Task 6): names, cookies, listings that resume while the directory
 //! changes, the rename rules, times, and a random run against a model. Pools of 64 MiB.
 
+use super::check::clean;
 use super::pool::{MIB, S, opts};
 use super::volume::ROOT;
 use crate::pool::Pool;
@@ -669,7 +670,7 @@ fn check_model(p: &mut Pool<SimDisk>, v: VolId, m: &Model, what: &str) {
     }
 }
 
-fn model_run(ops: u64, seed: u64) {
+pub(super) fn model_run(ops: u64, seed: u64) {
     let (mut p, v) = new_pool();
     let mut m = Model::new(MObj {
         kind: ObjKind::Dir,
@@ -811,14 +812,17 @@ fn model_run(ops: u64, seed: u64) {
         }
         if i % 50 == 49 {
             p.commit(now).unwrap();
+            clean(&mut p, &format!("op {i}"));
         }
         if i % 500 == 499 {
             p = reopen(p);
+            clean(&mut p, &format!("op {i}, reopened"));
             check_model(&mut p, v, &m, &format!("op {i}"));
         }
     }
     p.commit((20 + ops) * S).unwrap();
     let mut p = reopen(p);
+    clean(&mut p, "the end");
     check_model(&mut p, v, &m, "the end");
     // Every kind of operation both succeeded and was refused.
     for op in ["create", "unlink", "rename"] {

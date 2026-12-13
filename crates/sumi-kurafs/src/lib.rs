@@ -33,6 +33,7 @@ pub mod sim;
 #[path = "alloc.rs"]
 mod allocator;
 mod btree;
+mod check;
 mod chunks;
 mod data;
 mod dir;
@@ -46,6 +47,7 @@ mod volume;
 #[cfg(test)]
 mod tests;
 
+pub use check::{CheckReport, DamagedItem};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
 pub use object::Stat;

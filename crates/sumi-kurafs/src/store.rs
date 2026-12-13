@@ -92,9 +92,13 @@ impl<D: Disk> Store<D> {
         &self.disk
     }
 
-    #[cfg(test)]
+    // For the tests, and Task 9's check (it reads the ring of kept roots again).
     pub(crate) fn disk_mut(&mut self) -> &mut D {
         &mut self.disk
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub(crate) fn into_disk(self) -> D {
@@ -262,6 +266,83 @@ impl<D: Disk> Store<D> {
         }
     }
 
+    /// The check's read (Task 9): every copy of `ptr`'s blocks is read and checked against its
+    /// checksum, not only the first. A copy that does not check (a bad checksum, or a disk error
+    /// other than `Gone`) is bad; when another copy checks, every bad copy is rewritten with its
+    /// bytes (no flush), and [`Event::Repaired`] is recorded once if every rewrite went through;
+    /// a read-only store rewrites nothing. A `Gone` disk is the error; the damage is in
+    /// [`Copies`].
+    pub(crate) fn read_all(&mut self, ptr: &BlockPtr) -> Result<Copies, Error> {
+        if ptr.csum_alg != CSUM_BLAKE3 {
+            return Ok(Copies {
+                bytes: Err(DamageKind::Decode),
+                repaired: false,
+            });
+        }
+        let placed = match self.alloc.chunks().locate(ptr.addr, ptr.blocks) {
+            Ok(p) => p,
+            Err(what) => {
+                return Ok(Copies {
+                    bytes: Err(what),
+                    repaired: false,
+                });
+            }
+        };
+        let mut good: Option<Vec<u8>> = None;
+        let mut bad: Vec<u64> = Vec::new();
+        let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
+        for phys in placed.into_iter().flatten() {
+            let Some(off) = byte_offset(phys) else {
+                return Ok(Copies {
+                    bytes: Err(DamageKind::Decode),
+                    repaired: false,
+                });
+            };
+            match self.disk.read(off, &mut buf) {
+                Ok(()) if blake3::hash(&buf).as_bytes() == &ptr.checksum => {
+                    if good.is_none() {
+                        good = Some(buf.clone());
+                    }
+                }
+                Err(DiskError::Gone) => return Err(Error::Disk(DiskError::Gone)),
+                _ => bad.push(off),
+            }
+        }
+        let Some(bytes) = good else {
+            return Ok(Copies {
+                bytes: Err(DamageKind::Checksum),
+                repaired: false,
+            });
+        };
+        if bad.is_empty() {
+            return Ok(Copies {
+                bytes: Ok(bytes),
+                repaired: false,
+            });
+        }
+        if self.read_only {
+            return Ok(Copies {
+                bytes: Ok(bytes),
+                repaired: true,
+            });
+        }
+        let mut all = true;
+        for off in bad {
+            match self.disk.write(off, &bytes) {
+                Ok(()) => {}
+                Err(DiskError::Gone) => return Err(Error::Disk(DiskError::Gone)),
+                Err(_) => all = false,
+            }
+        }
+        if all {
+            self.events.push(Event::Repaired { addr: ptr.addr });
+        }
+        Ok(Copies {
+            bytes: Ok(bytes),
+            repaired: all,
+        })
+    }
+
     /// Rewrites copy 0 with `good`; records the repair if the write went through. A read-only
     /// store repairs nothing.
     fn repair(&mut self, first: Option<Option<u64>>, good: &[u8], addr: u64) {
@@ -284,6 +365,16 @@ impl<D: Disk> Store<D> {
     pub(crate) fn take_events(&mut self) -> Vec<Event> {
         core::mem::take(&mut self.events)
     }
+}
+
+/// What [`Store::read_all`] found.
+pub(crate) struct Copies {
+    /// The bytes if a copy checks; else how the block is bad: `Checksum` when no copy reads with
+    /// the right checksum (a copy the disk could not read counts as bad), `Decode` for a pointer
+    /// the map cannot place or with an unknown checksum algorithm.
+    pub(crate) bytes: Result<Vec<u8>, DamageKind>,
+    /// A copy was bad and another good: rewritten from it (in read-only mode only found).
+    pub(crate) repaired: bool,
 }
 
 /// The byte offset of pool block `phys`.

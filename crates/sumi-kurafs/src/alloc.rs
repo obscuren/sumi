@@ -595,8 +595,7 @@ impl Alloc {
 
     /// What is reserved for the next commit: [`COMMIT_RESERVE`] metadata blocks and what the
     /// calls since the last commit reserved.
-    // For the tests (the calls go through `reserve`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    // For the tests and Task 9's check (the calls go through `reserve`).
     pub(crate) fn reserved(&self) -> Need {
         self.reserved
     }
@@ -803,7 +802,6 @@ impl Alloc {
 
     /// Chunk `index`'s bit vector (`chunk_blocks / 8` bytes, layout in the module header).
     // For the tests, and Task 9's check.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bitmap(&self, index: u64) -> Option<&[u8]> {
         self.spaces.get(&index).map(|s| &s.bits[..])
     }
@@ -820,6 +818,52 @@ impl Alloc {
         space.bits.copy_from_slice(bits);
         space.used = bits.iter().map(|x| u64::from(x.count_ones())).sum();
         space.hint = 0;
+        Ok(())
+    }
+
+    /// Tests (R7): flips block `addr`'s bit and marks its chunk changed; returns the new bit.
+    /// `Invalid` for a block of no chunk or a pending one.
+    #[cfg(test)]
+    pub(crate) fn flip(&mut self, addr: u64) -> Result<bool, Error> {
+        let (index, off, _) = self.split(addr, 1)?;
+        if self.overlaps_pending(addr, 1) {
+            return Err(Error::Invalid);
+        }
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        let on = !space.get(off);
+        space.put(off, on);
+        space.used = if on {
+            space.used + 1
+        } else {
+            space.used.saturating_sub(1)
+        };
+        self.changed.insert(index);
+        Ok(on)
+    }
+
+    /// Replaces chunk `index`'s bit vector with `bits` (`chunk_blocks / 8` bytes) and every
+    /// pending block of the chunk, which stays pending: free space rebuilt from the trees (Task
+    /// 9). A change: the next commit writes the chunk's bitmap. `Invalid` for a chunk the map
+    /// does not hold or a wrong length.
+    pub(crate) fn replace_bits(&mut self, index: u64, bits: &[u8]) -> Result<(), Error> {
+        let cb = self.map.chunk_blocks();
+        let len = bitmap_bytes(cb);
+        let lo = index.checked_mul(cb).ok_or(Error::Invalid)?;
+        let hi = lo.checked_add(cb).ok_or(Error::Invalid)?;
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        if bits.len() != len {
+            return Err(Error::Invalid);
+        }
+        space.bits.copy_from_slice(bits);
+        for (&addr, &(blocks, _)) in self.pending_at.range(lo..hi) {
+            let off = addr - lo;
+            for b in off..off.saturating_add(u64::from(blocks)).min(cb) {
+                space.put(b, true);
+            }
+        }
+        space.used = space.bits.iter().map(|x| u64::from(x.count_ones())).sum();
+        space.hint = 0;
+        self.changed.insert(index);
         Ok(())
     }
 

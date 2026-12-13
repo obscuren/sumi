@@ -236,12 +236,12 @@ pub struct Pool<D: Disk> {
     pub(crate) pool_tree: Tree,
     /// The volumes, live and dead (volume.rs).
     pub(crate) vols: Volumes,
-    label: Label,
+    pub(crate) label: Label,
     mode: Mode,
     /// What the rings hold on disk.
-    ring: Ring,
+    pub(crate) ring: Ring,
     /// The newest durable root: what the trees were read from or last committed as.
-    last: u64,
+    pub(crate) last: u64,
     /// The time to record at least: no commit records an earlier one than a root it has seen.
     time: u64,
     /// The lowest number the next commit may take.
@@ -263,10 +263,14 @@ pub struct Pool<D: Disk> {
     /// Chunks whose bitmap the commit being written writes (or deletes).
     dirty_chunks: BTreeSet<u64>,
     failed: bool,
+    /// The bitmaps were rebuilt since the last commit (check.rs), with the metadata blocks
+    /// reserved for the next commit's writes of them: not a change the check refuses to look
+    /// past.
+    pub(crate) space_rebuilt: Option<u64>,
     /// Tests: commits that met `NoSpace` and took the last resort ("Pressure").
     #[cfg(test)]
     fallbacks: u64,
-    events: Vec<Event>,
+    pub(crate) events: Vec<Event>,
 }
 
 fn damaged(addr: u64, what: DamageKind) -> Error {
@@ -308,7 +312,7 @@ fn chunk_blocks_for(region: u64) -> u64 {
 }
 
 /// A tree's root pointer once it is written.
-fn written_root(tree: &Tree) -> Result<BlockPtr, Error> {
+pub(crate) fn written_root(tree: &Tree) -> Result<BlockPtr, Error> {
     match tree.root {
         NodeRef::Disk(p) => Ok(p),
         NodeRef::Dirty(_) => Err(Error::Invalid),
@@ -431,6 +435,7 @@ impl<D: Disk> Pool<D> {
             pend_synced: 0,
             dirty_chunks: BTreeSet::new(),
             failed: false,
+            space_rebuilt: None,
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -509,20 +514,27 @@ impl<D: Disk> Pool<D> {
             pend_synced: 0,
             dirty_chunks: BTreeSet::new(),
             failed: false,
+            space_rebuilt: None,
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
         };
-        pool.load(&slot).map_err(open_err)?;
+        let unreadable = pool.load(&slot).map_err(open_err)?;
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
+        }
+        if !unreadable.is_empty() && mode == Mode::ReadWrite {
+            pool.rebuild_at_open().map_err(open_err)?;
         }
         pool.release_kept().map_err(open_err)?;
         Ok(pool)
     }
 
     /// Rebuilds the chunk map and the allocation from the root `slot` names (module header).
-    fn load(&mut self, slot: &Slot) -> Result<(), Error> {
+    /// Returns the chunks whose bitmap did not read (`Damaged`, or the disk's `Io`: R9): they
+    /// hold only what this walk marks, the pending extents included (check.rs "Free space is
+    /// a cache").
+    fn load(&mut self, slot: &Slot) -> Result<Vec<u64>, Error> {
         let bad = |addr| damaged(addr, DamageKind::Decode);
         for b in &slot.bootstrap {
             let kind = ChunkKind::from_u8(b.kind).filter(|&k| k == ChunkKind::System);
@@ -626,7 +638,8 @@ impl<D: Disk> Pool<D> {
         }
         let indexes: Vec<u64> = self.store.chunks().iter().map(|c| c.index).collect();
         let len = bitmap_bytes(cb);
-        for index in indexes {
+        let mut unreadable = Vec::new();
+        'chunks: for index in indexes {
             let ptrs: Vec<BlockPtr> = (0..per_chunk)
                 .filter_map(|p| space.get(&(index, p)).copied())
                 .collect();
@@ -636,13 +649,23 @@ impl<D: Disk> Pool<D> {
             if ptrs.len() as u64 != per_chunk {
                 return Err(bad(first.addr));
             }
+            if let Some(p) = ptrs
+                .iter()
+                .find(|p| p.kind != KIND_BITMAP || p.blocks != 1 || p.level != 0)
+            {
+                return Err(bad(p.addr));
+            }
+            reached.extend_from_slice(&ptrs);
             let mut bits = Vec::with_capacity(ptrs.len() * BLOCK);
             for p in &ptrs {
-                if p.kind != KIND_BITMAP || p.blocks != 1 || p.level != 0 {
-                    return Err(bad(p.addr));
+                match self.store.read(p) {
+                    Ok(page) => bits.extend_from_slice(&page),
+                    Err(Error::Damaged(_) | Error::Disk(DiskError::Io)) => {
+                        unreadable.push(index);
+                        continue 'chunks;
+                    }
+                    Err(e) => return Err(e),
                 }
-                bits.extend_from_slice(&self.store.read(p)?);
-                reached.push(*p);
             }
             if bits
                 .get(len..)
@@ -662,6 +685,18 @@ impl<D: Disk> Pool<D> {
                 .mark_used(p.addr, p.blocks)
                 .map_err(|_| bad(p.addr))?;
         }
+        // A pending block is allocated, in a chunk whose bitmap did not read too (the replay
+        // below needs it so).
+        for (_, _, extents) in &lists {
+            for &(addr, blocks, _) in extents {
+                if unreadable.contains(&(addr / cb)) {
+                    self.store
+                        .space_mut()
+                        .mark_used(addr, blocks)
+                        .map_err(|_| bad(addr))?;
+                }
+            }
+        }
         for (freed_in, seq, extents) in lists {
             if freed_in > self.last {
                 return Err(bad(root));
@@ -676,7 +711,7 @@ impl<D: Disk> Pool<D> {
             }
             self.pend_items.entry(freed_in).or_default().push(seq);
         }
-        Ok(())
+        Ok(unreadable)
     }
 
     /// Zeroes every slot newer than `commit`, and every blind position (R14), in both rings and
@@ -867,6 +902,7 @@ impl<D: Disk> Pool<D> {
         self.dirty_chunks.clear();
         self.store.space_mut().clear_log();
         self.store.space_mut().reset_reserved();
+        self.space_rebuilt = None;
         // A call refused for room that pending blocks hold: the keep is shortened now, once
         // ("Pressure", R18).
         if self.store.space_mut().take_pressure() {
@@ -1132,7 +1168,11 @@ impl<D: Disk> Pool<D> {
                 self.freed_lists.insert(freed_in);
             }
         }
-        self.store.return_empty_chunks();
+        // Read-only, a chunk stays: one whose bitmap did not read may look empty (check.rs), and
+        // nothing is allocated anyway.
+        if self.mode == Mode::ReadWrite {
+            self.store.return_empty_chunks();
+        }
         Ok(())
     }
 
@@ -1222,6 +1262,13 @@ impl<D: Disk> Pool<D> {
     /// Commits that met `NoSpace` and shortened the keep as the last resort.
     pub(crate) fn fallbacks(&self) -> u64 {
         self.fallbacks
+    }
+
+    /// R7: flips block `addr`'s bit in its chunk's allocation bitmap in memory and marks the
+    /// chunk changed, so the next commit writes the lie with valid checksums. Returns the new
+    /// bit.
+    pub(crate) fn flip_bit(&mut self, addr: u64) -> Result<bool, Error> {
+        self.store.space_mut().flip(addr)
     }
 
     /// Every pointer the newest root reaches (both trees, the bitmap pages, the volume trees and

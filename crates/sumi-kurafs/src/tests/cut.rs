@@ -1,8 +1,9 @@
 //! Power cuts (K3, with K1 checked on every kept root): a cut between any two writes leaves the
 //! last commit that returned `Ok`, or the one in progress, never a mix; every kept root still
-//! reads whole; the allocator rebuilt at open holds exactly what the kept roots need; and the
-//! pool goes on committing without harming any of them. 32 MiB pools.
+//! reads whole; the allocator rebuilt at open holds exactly what the kept roots need (Task 9's
+//! check, clean); and the pool goes on committing without harming any of them. 32 MiB pools.
 
+use super::check::clean;
 use super::pool::{
     MIB, Model, S, allocation_matches, commits, items, opts, rewrite_all, tkey, verify_kept_roots,
 };
@@ -98,23 +99,23 @@ fn scenario<D: Disk>(p: &mut Pool<D>) -> Outcome {
     }
 }
 
-/// Reopens a cut disk: every kept root whole, the outcome's model, the allocator exactly what
-/// the kept roots need; then one more commit, after which every kept root is whole again.
+/// Reopens a cut disk: the outcome's model, and the check clean (every kept root whole, every
+/// copy; the allocator exactly what the kept roots and the pending lists need); then one more
+/// commit, after which the check is clean again, and after a reopen too.
 fn check_cut(disk: &mut SimDisk, out: &Outcome, what: &str, extra: bool) {
-    let reached = verify_kept_roots(disk);
     let mut q = Pool::open(&mut *disk, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
     out.check(&mut q, what);
-    allocation_matches(&q, &reached, what);
+    clean(&mut q, what);
     if !extra {
         return;
     }
     let last = q.last_commit();
     q.test_put(tkey(9999), b"after").unwrap();
     assert_eq!(q.commit(10_000 * S).unwrap(), last + 1, "{what}");
+    clean(&mut q, &format!("{what}, one commit on"));
     drop(q);
-    let reached = verify_kept_roots(disk);
-    let q = Pool::open(&mut *disk, Mode::ReadOnly).unwrap();
-    allocation_matches(&q, &reached, &format!("{what}, one commit on"));
+    let mut q = Pool::open(&mut *disk, Mode::ReadOnly).unwrap();
+    clean(&mut q, &format!("{what}, one commit on, reopened"));
 }
 
 fn fresh() -> Pool<SimDisk> {
@@ -159,6 +160,15 @@ fn cut_between_any_two_writes() {
     let total = scenario_writes();
     for k in 0..=total {
         cut_after(k, 5);
+    }
+}
+
+#[test]
+#[ignore = "every write, 40 power cuts each; run in release"]
+fn cut_between_any_two_writes_long() {
+    let total = scenario_writes();
+    for k in 0..=total {
+        cut_after(k, 40);
     }
 }
 
