@@ -98,6 +98,9 @@ pub(crate) struct ChunkMap {
     data_start: u64,
     data_end: u64,
     chunks: BTreeMap<u64, Chunk>,
+    /// Every stripe of every chunk: its first pool block to its chunk's index. No two stripes
+    /// overlap, so a new stripe need only be compared with its two neighbours.
+    pub(crate) stripes: BTreeMap<u64, u64>,
 }
 
 impl ChunkMap {
@@ -121,6 +124,7 @@ impl ChunkMap {
             data_start: DATA_START,
             data_end,
             chunks: BTreeMap::new(),
+            stripes: BTreeMap::new(),
         })
     }
 
@@ -187,15 +191,30 @@ impl ChunkMap {
             }
             mine.push((s, end));
         }
-        let others = self
-            .chunks
-            .values()
-            .flat_map(|c| c.used_stripes().iter().map(move |&s| (s, s + cb)));
+        // The chunk's own stripes must not overlap each other (all one length, so touching
+        // end to start is fine) ...
         for (i, &(a, b)) in mine.iter().enumerate() {
-            let earlier = mine.iter().take(i).copied();
-            if others.clone().chain(earlier).any(|(c, d)| a < d && c < b) {
+            if mine.iter().take(i).any(|&(c, d)| a < d && c < b) {
                 return Err(bad);
             }
+        }
+        // ... nor the index's: the last stripe starting at or before this one must end at or
+        // before its start, the first one after must start at or after its end. Nothing is
+        // added until every stripe has passed, so a refusal leaves the index as it was.
+        for &(a, b) in &mine {
+            if let Some((&c, _)) = self.stripes.range(..=a).next_back()
+                && c.checked_add(cb).ok_or(bad)? > a
+            {
+                return Err(bad);
+            }
+            if let Some((&c, _)) = self.stripes.range(a..).next()
+                && c < b
+            {
+                return Err(bad);
+            }
+        }
+        for &(a, _) in &mine {
+            self.stripes.insert(a, chunk.index);
         }
         self.chunks.insert(chunk.index, chunk);
         Ok(())
@@ -203,7 +222,11 @@ impl ChunkMap {
 
     /// Takes chunk `index` out of the map; its device room becomes free.
     pub(crate) fn remove(&mut self, index: u64) -> Option<Chunk> {
-        self.chunks.remove(&index)
+        let chunk = self.chunks.remove(&index)?;
+        for s in chunk.used_stripes() {
+            self.stripes.remove(s);
+        }
+        Some(chunk)
     }
 
     /// The physical pool block of each copy of the `blocks` logical blocks at `addr`
@@ -234,15 +257,9 @@ impl ChunkMap {
     /// complement of every chunk's stripes.
     pub(crate) fn free_extents(&self) -> Vec<(u64, u64)> {
         let cb = self.chunk_blocks;
-        let mut used: Vec<u64> = self
-            .chunks
-            .values()
-            .flat_map(|c| c.used_stripes().iter().copied())
-            .collect();
-        used.sort_unstable();
         let mut free = Vec::new();
         let mut at = self.data_start;
-        for s in used {
+        for &s in self.stripes.keys() {
             if s > at {
                 free.push((at, s));
             }

@@ -675,3 +675,83 @@ fn stripes_stay_chunk_aligned() {
     assert_eq!(s.chunks().count(Data), 59);
     assert_eq!(s.chunks().count(Meta), 2);
 }
+
+#[test]
+fn stripe_index_agrees_with_a_scan() {
+    const POOL: u64 = 1 << 22;
+    let data_end = POOL - 256;
+    let mut rng = Rng::new(11);
+    let mut m = ChunkMap::new(POOL, CB).unwrap();
+    // The oracle: the accepted chunks, and every rule checked by comparing every pair.
+    let mut held: Vec<Chunk> = Vec::new();
+    let used = |c: &Chunk| c.used_stripes().to_vec();
+    for step in 0..5_000 {
+        if !held.is_empty() && rng.below(3) == 0 {
+            let i = rng.below(held.len() as u64) as usize;
+            let gone = held.remove(i);
+            assert_eq!(m.remove(gone.index), Some(gone), "step {step}");
+        } else {
+            // Stripes in a narrow span so that overlaps are common: on the grid, off it by a
+            // few blocks, now and then outside the data region or the chunk's own twin.
+            let pick = |rng: &mut Rng| match rng.below(12) {
+                0 => rng.below(300),
+                1 => data_end - 200 + rng.below(300),
+                n if n < 6 => DATA_START + rng.below(40) * CB,
+                _ => DATA_START + rng.below(40) * CB + rng.below(9) * 32 - 128,
+            };
+            let kind = [System, Meta, Data][rng.below(3) as usize];
+            let (s0, s1) = (pick(&mut rng), pick(&mut rng));
+            let s1 = if rng.below(8) == 0 { s0 } else { s1 };
+            let index = if rng.below(10) == 0 {
+                rng.below(held.len() as u64 + 2)
+            } else {
+                held.iter().map(|c| c.index).max().unwrap_or(0) + 1 + rng.below(3)
+            };
+            let chunk = Chunk {
+                index,
+                kind,
+                profile: kind.profile(),
+                stripes: [s0, if kind == Data { 0 } else { s1 }],
+            };
+            let mine = used(&chunk);
+            let in_range = mine.iter().all(|&s| s >= DATA_START && s + CB <= data_end);
+            let all: Vec<u64> = held
+                .iter()
+                .flat_map(used)
+                .chain(mine.iter().copied())
+                .collect();
+            // Every pair among the held stripes and the new ones; the held pairs are known good.
+            let n_held = all.len() - mine.len();
+            let mut clash = false;
+            for (i, &a) in all.iter().enumerate() {
+                for (j, &b) in all.iter().enumerate().skip(i + 1) {
+                    if j >= n_held && a < b + CB && b < a + CB {
+                        clash = true;
+                    }
+                }
+            }
+            let ok = index != 0 && held.iter().all(|c| c.index != index) && in_range && !clash;
+            let got = m.insert(chunk);
+            assert_eq!(got.is_ok(), ok, "step {step}: {chunk:?}");
+            if ok {
+                held.push(chunk);
+            }
+        }
+        // The index holds exactly the stripes of the chunks held, whatever was refused.
+        let mut starts: Vec<u64> = held.iter().flat_map(used).collect();
+        assert_eq!(m.stripes.len(), starts.len(), "step {step}");
+        starts.sort_unstable();
+        let mut want = Vec::new();
+        let mut at = DATA_START;
+        for s in starts {
+            if s > at {
+                want.push((at, s));
+            }
+            at = at.max(s + CB);
+        }
+        if at < data_end {
+            want.push((at, data_end));
+        }
+        assert_eq!(m.free_extents(), want, "step {step}");
+    }
+}
