@@ -416,11 +416,19 @@ sumi-blit = { path = "../../crates/sumi-blit" }
 sumi-config = { path = "../../crates/sumi-config" }
 # `relro_write` reads its own RELRO run as the start code does (`sumi_elf::reloc::relro_pages`).
 sumi-elf = { path = "../../crates/sumi-elf" }
+# The Kura Filesystem library, for `kuratest` (phase 10 stage 2, Task C1).
+sumi-kurafs = { path = "../../crates/sumi-kurafs" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }
 
 [[bin]]
 name = "warner"
 path = "src/bin/warner.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "kuratest"
+path = "src/bin/kuratest.rs"
 test = false
 bench = false

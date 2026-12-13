@@ -9,7 +9,18 @@ license.workspace = true
 # `kurafsd` runs it on Sumi, xtask and the host tests run it on a `SimDisk`.
 
 [dependencies]
-# Block checksums (Task 2). The pure Rust implementation: no SIMD, no `std`.
-blake3 = { version = "=1.8.7", default-features = false, features = ["pure"] }
+# Block checksums (Task 2). The pure Rust implementation: no C or assembly, no `std`.
+# Sumi's programs build for the soft-float `x86_64-unknown-none`, where blake3's SIMD paths
+# must not be used: `pure` still compiles its SSE2, SSE4.1 and AVX2 intrinsics and picks one at
+# run time from CPUID, and the four `no_*` features make that choice the portable code always.
+# The portable code is used everywhere (the Mac is arm64, where those paths are not compiled
+# anyway).
+blake3 = { version = "=1.8.7", default-features = false, features = [
+    "pure",
+    "no_sse2",
+    "no_sse41",
+    "no_avx2",
+    "no_avx512",
+] }
 
 [dev-dependencies]

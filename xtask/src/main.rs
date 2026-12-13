@@ -297,6 +297,23 @@ fn boot_files(root: &Path, name: &str) -> Result<Files, String> {
     Ok(files)
 }
 
+/// As [`boot_files`], but the virtio disk is a new Kura disk ([`kura::make_image`]: a GPT
+/// whose Kura partition holds a pool with the system volumes), [`kura::KURA_DISK_BYTES`] long,
+/// in place of the `SUMI` disk (phase 10 stage 2, Task C1).
+fn kura_boot_files(root: &Path, name: &str) -> Result<Files, String> {
+    let dir = Path::new(BOOTS_DIR).join(name);
+    fs::create_dir_all(root.join(&dir))
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let files = Files::in_dir(&dir);
+    kura::make_image(
+        &root.join(&files.disk),
+        kura::KURA_DISK_BYTES,
+        true,
+        kura::now_ns(),
+    )?;
+    Ok(files)
+}
+
 /// A line a test boot's report prints.
 enum Message {
     /// To stdout.
@@ -900,6 +917,34 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 
 /// Seconds the services boot may take.
 const SERVICES_BOOT_TIMEOUT: u64 = 300;
+
+/// The Kura boot's script (phase 10 stage 2, Task C1): `kuratest` opens the pool on the Kura
+/// disk xtask made, through `/dev/blk0`.
+const KURA_BOOT: &[qemu::Step] = &[qemu::Step::Expect {
+    tag: "kuratest",
+    text: "pool opened at commit",
+}];
+
+/// Lines that fail the Kura boot at once (besides [`SERVICES_FAIL_ON`]).
+const KURA_BOOT_FAIL_ON: &[(&str, &str)] = &[("kuratest", "FAILED")];
+
+/// Boots the normal kernel with the Kura ramdisk (`image`: `user/testconf/kura.conf` and
+/// `kuratest`) with a new Kura disk ([`kura_boot_files`], replacing the `SUMI` disk of
+/// `place`), and checks [`KURA_BOOT`].
+fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<(), String> {
+    let files = kura_boot_files(place.root, name)?;
+    image::assemble(place.root, image, "", None, &files)?;
+    let cmd = qemu::headless_command(place.root, &files, qemu::CORES);
+    qemu::run_until(
+        cmd,
+        KURA_BOOT,
+        &fail_on(KURA_BOOT_FAIL_ON),
+        false,
+        Duration::from_secs(SERVICES_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )
+}
 
 /// The services boot's QEMU monitor socket (for `Step::Monitor`), in its boot directory.
 const MONITOR_SOCKET: &str = "mon.sock";
@@ -6793,6 +6838,7 @@ struct ServiceImages {
     services: image::Image,
     consoles: image::Image,
     login: image::Image,
+    kura: image::Image,
     doom: Option<(doom::Doom, image::Image)>,
 }
 
@@ -6804,6 +6850,7 @@ impl ServiceImages {
             services: image::compile(root, false, image::Ramdisk::Services)?,
             consoles: image::compile(root, false, image::Ramdisk::Consoles)?,
             login: image::compile(root, false, image::Ramdisk::Login)?,
+            kura: image::compile(root, false, image::Ramdisk::Kura)?,
             doom: doom_image(root)?,
         })
     }
@@ -6811,14 +6858,16 @@ impl ServiceImages {
 
 /// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
 /// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]), the
-/// fude boots ([`fude_boot_check`], from the login boot's image) and, if Doom is configured,
-/// the Doom boot ([`doom_boot_check`]) as test boots.
+/// fude boots ([`fude_boot_check`], from the login boot's image), the Kura boot
+/// ([`kura_boot_check`]) and, if Doom is configured, the Doom boot ([`doom_boot_check`]) as
+/// test boots.
 fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> Vec<BootTask<'a>> {
     let ServiceImages {
         normal,
         services,
         consoles,
         login,
+        kura,
         doom,
     } = images;
     let mut boots = vec![
@@ -6878,14 +6927,22 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
+    // Phase 10 stage 2, Task C1: Kura on Sumi, on a Kura disk of its own.
+    boots.push(boot(root, live, "kura".into(), move |_, place, o| {
+        match kura_boot_check(place, kura, "kura") {
+            Ok(()) => o.pass("xtask: kura boot passed".into()),
+            Err(e) => o.fail(format!("xtask: kura boot failed: {e}")),
+        }
+        Ok(())
+    }));
     if let Some((doom, image)) = doom {
         boots.push(doom_boot(root, live, doom, image));
     }
     boots
 }
 
-/// `cargo xtask test --boots`: only the normal, services, consoles, login and fude boots (at most
-/// `jobs` at once), for running them again and again (no host tests, no ktests).
+/// `cargo xtask test --boots`: only the normal, services, consoles, login, fude and Kura boots
+/// (at most `jobs` at once), for running them again and again (no host tests, no ktests).
 fn boots(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let started = Instant::now();
     let images = ServiceImages::compile(root)?;
