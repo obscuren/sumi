@@ -428,8 +428,9 @@ impl<D: Disk> Pool<D> {
         let mut st = Self::stage(vol, obj, inode.size);
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
-        self.reserve(Need::call(st.pages.len() as u64, 0), Purpose::Normal)?;
-        inode.size = inode.size.max(end);
+        let size = inode.size.max(end);
+        self.reserve(self.need(&st, size, 0), Purpose::Normal)?;
+        inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
         let r = self.apply(st, &inode, None, Some((offset, data)));
@@ -455,21 +456,20 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         }
         let mut st = Self::stage(vol, obj, inode.size);
-        let pages = |st: &Stage| st.pages.len() as u64;
         let cut = if size < inode.size {
             self.stage_inline(&mut st)?;
             self.stage_end(&mut st, size)?;
             // What it lets go of: the extents from the new end on, and the one holding the end.
             let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
             let past = self.count_extents(vol, obj, size)?;
-            let need = Need::call(pages(&st), past.saturating_add(held));
+            let need = self.need(&st, size, past.saturating_add(held));
             self.reserve(need, Purpose::Freeing)?;
             Some(size)
         } else {
             if size > INLINE_MAX as u64 {
                 self.stage_inline(&mut st)?;
             }
-            self.reserve(Need::call(pages(&st), 0), Purpose::Normal)?;
+            self.reserve(self.need(&st, size, 0), Purpose::Normal)?;
             None
         };
         inode.size = size;
@@ -497,6 +497,31 @@ impl<D: Disk> Pool<D> {
                 Some(next) if items.len() == 64 => at = extent_key(obj, next),
                 _ => return Ok(count),
             }
+        }
+    }
+
+    /// What a call reserves (pool.rs "Space") that leaves `st` staged and the file `size` bytes
+    /// long, letting go of `extents` extents. Data blocks only for pages that become blocks:
+    /// none while the file ends at most `INLINE_MAX` bytes long (page 0 becomes its inline item,
+    /// pages past the end are dropped); else every staged page (a cut past `INLINE_MAX` stages
+    /// only pages that stay: the one holding the end, or its BIG window), and page 0 when it was
+    /// dirty already while the file was inline (counted as no block then).
+    fn need(&self, st: &Stage, size: u64, extents: u64) -> Need {
+        let inline = INLINE_MAX as u64;
+        let staged = st.pages.len() as u64;
+        let blocks = if size <= inline {
+            0
+        } else if st.size <= inline
+            && !st.pages.contains_key(&0)
+            && self.is_dirty(st.vol, st.obj, 0)
+        {
+            staged.saturating_add(1)
+        } else {
+            staged
+        };
+        Need {
+            data: blocks,
+            ..Need::call(staged.max(blocks), extents)
         }
     }
 

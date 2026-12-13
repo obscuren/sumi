@@ -88,16 +88,18 @@
 //! `NoSpace` with nothing changed. The arithmetic and the margin are alloc.rs's
 //! ("Reservations"). Per call, in metadata blocks (`meta`) and data blocks (`data`), with
 //! `R` = `RESERVE_PER_OP` (36), `P` the pages the call newly dirties (a page dirty since the last
-//! commit counts nothing; a page inside a BIG extent brings its window: 32) and `E` the extents
-//! it lets go of in the commit:
+//! commit counts nothing; a page inside a BIG extent brings its window: 32), `B` the data blocks
+//! they become (0 when the file is left at most `INLINE_MAX` bytes long: its page 0 becomes the
+//! inline item; else P, and one more for a page 0 dirty since the file was inline; data.rs
+//! `need`) and `E` the extents it lets go of in the commit:
 //!
 //! - `create_volume`, `create`, `set_mode`, `set_owner`, `set_mtime`, `rename` to a free name:
 //!   `Normal`, meta R.
-//! - `write`, `set_size` to a larger size: `Normal`, meta R + ceil(P / 15), data P.
+//! - `write`, `set_size` to a larger size: `Normal`, meta R + ceil(max(P, B) / 15), data B.
 //! - `unlink`: `Freeing`, meta R + ceil(E / 100), E = the file's extents (0 for a directory).
 //! - `rename` over a name: `Freeing`, meta R + ceil(E / 100), E = the replaced file's extents (0
 //!   for a directory).
-//! - `set_size` to a smaller size: `Freeing`, meta R + ceil(P / 15) + ceil(E / 100), data P,
+//! - `set_size` to a smaller size: `Freeing`, meta R + ceil(P / 15) + ceil(E / 100), data B,
 //!   E = the extents from the new end on and the one holding it.
 //! - `remove_volume`: `Freeing`, meta R (its walk is a commit's background work).
 //!
@@ -122,10 +124,10 @@
 //! freeing of large files (an orphan list, like the dead-volume walk) is a follow-up for stage 5
 //! together with snapshot removal (spec §5.2 item 11). A cut inside an extent keeps the page
 //! holding the new end (a BIG extent: its whole window, data.rs), so it needs data blocks: where
-//! the data room is gone it is `NoSpace`, while an unlink, a rename over a name and a cut to a
-//! window's edge need metadata only. Dirty data is held in memory without bound: the library
-//! never commits by itself, kurafsd decides when (decision 8). The tests' raw tree access
-//! (`test_put`, `test_remove`) reserves nothing.
+//! the data room is gone it is `NoSpace`, while an unlink, a rename over a name, a cut to a
+//! window's edge and a cut to at most `INLINE_MAX` bytes need metadata only. Dirty data is held
+//! in memory without bound: the library never commits by itself, kurafsd decides when (decision
+//! 8). The tests' raw tree access (`test_put`, `test_remove`) reserves nothing.
 //!
 //! # Numbers
 //!

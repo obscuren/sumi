@@ -171,8 +171,14 @@ fn fill(
 fn full_pool_still_frees() {
     let mut t = S;
     let (mut p, v) = pool(&mut t);
+    // A file of 100 bytes: its inline item, no data block.
+    let tiny = p
+        .create(v, ROOT_OBJ, b"tiny", ObjKind::File, ROOT, t)
+        .unwrap();
+    p.write(v, tiny, 0, &body(8, 100), t).unwrap();
+    commit(&mut p, &mut t);
     // 128 KiB files until a write is refused, then empty ones until a create is: no normal call
-    // fits any more.
+    // fits any more, and the BIG files fill their DATA chunks to the last block.
     let files = fill(&mut p, v, "f", WINDOW, 8, &mut t);
     assert!(files.len() > 100, "{} files", files.len());
     fill(&mut p, v, "e", 0, 8, &mut t);
@@ -180,6 +186,11 @@ fn full_pool_still_frees() {
         p.create(v, ROOT_OBJ, b"more", ObjKind::File, ROOT, t),
         Err(Error::NoSpace)
     );
+    let (room, _) = p.store.space().room();
+    assert_eq!(room.unwrap().data, 0, "the data room is gone");
+
+    // The inline file's cut to nothing needs no data block (K7, R19).
+    p.set_size(v, tiny, 0, t).unwrap();
 
     // An unlink still goes through (K7), and so does its commit.
     let (name, gone, _) = files[files.len() / 2].clone();
@@ -202,6 +213,7 @@ fn full_pool_still_frees() {
         assert!(is_free(&p, e), "block {} is still held", e.addr);
     }
     let mut p = checked_newest(p, "after the wait");
+    assert!(contents(&mut p, v, tiny).is_empty());
     for (n, o, want) in files.iter().filter(|f| f.1 != gone) {
         assert!(
             contents(&mut p, v, *o) == *want,
@@ -568,6 +580,60 @@ fn data_reservations_count_new_pages() {
     assert_eq!(reserved(&p), need(COMMIT_RESERVE, 0));
 }
 
+#[test]
+fn inline_files_reserve_no_data_block() {
+    // A file that ends at most INLINE_MAX bytes long has its page 0 written as its inline item:
+    // a call that leaves it so reserves no data block, and page 0 is counted once the file
+    // grows past INLINE_MAX.
+    let mut t = S;
+    let (mut p, v) = pool(&mut t);
+    let tiny = p
+        .create(v, ROOT_OBJ, b"tiny", ObjKind::File, ROOT, t)
+        .unwrap();
+    p.write(v, tiny, 0, &body(1, 100), t).unwrap();
+    let three = p
+        .create(v, ROOT_OBJ, b"three", ObjKind::File, ROOT, t)
+        .unwrap();
+    p.write(v, three, 0, &body(2, 3 * PAGE), t).unwrap();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, t).unwrap();
+    commit(&mut p, &mut t);
+    let reserved = |p: &Pool<SimDisk>| p.store.space().reserved();
+    let mut want = need(COMMIT_RESERVE, 0);
+    assert_eq!(reserved(&p), want);
+    // An inline file cut to nothing: its page 0 (one metadata block), no data block.
+    p.set_size(v, tiny, 0, t).unwrap();
+    want.meta += RESERVE_PER_OP + 1;
+    assert_eq!(reserved(&p), want);
+    // A 3-page file cut to 100 bytes: page 0 is kept and becomes the inline item; it lets go of
+    // its three extents.
+    p.set_size(v, three, 100, t).unwrap();
+    want.meta += RESERVE_PER_OP + 1 + 1;
+    assert_eq!(reserved(&p), want);
+    // An empty file written and grown while inline.
+    p.write(v, f, 0, &body(3, 100), t).unwrap();
+    want.meta += RESERVE_PER_OP + 1;
+    assert_eq!(reserved(&p), want);
+    p.set_size(v, f, 1000, t).unwrap();
+    want.meta += RESERVE_PER_OP;
+    assert_eq!(reserved(&p), want);
+    // Past INLINE_MAX: page 1, and page 0, dirty since the file was inline, become blocks.
+    p.write(v, f, 5000, b"x", t).unwrap();
+    want.meta += RESERVE_PER_OP + 1;
+    want.data += 2;
+    assert_eq!(reserved(&p), want);
+    // The commit draws no more than that (the helper checks).
+    commit(&mut p, &mut t);
+    assert_eq!(extents(&mut p, v, f).len(), 2);
+    assert!(extents(&mut p, v, three).is_empty());
+    let mut p = checked_newest(p, "after the commit");
+    assert!(contents(&mut p, v, three) == body(2, 3 * PAGE)[..100]);
+    let mut grown = body(3, 100);
+    grown.resize(5001, 0);
+    grown[5000] = b'x';
+    assert!(contents(&mut p, v, f) == grown);
+    assert!(contents(&mut p, v, tiny).is_empty());
+}
+
 /// A file of `windows` windows of 31 one-block extents each (no window is ever whole).
 fn small_extents(p: &mut Pool<SimDisk>, v: VolId, name: &[u8], windows: u64, t: &mut u64) -> ObjId {
     let o = p
@@ -651,7 +717,13 @@ fn full_pool_takes_every_freeing_call() {
         p.write(other, o, 0, &body(i, 4 * WINDOW), t).unwrap();
         theirs.push(o);
     }
+    // A file of 100 bytes: its inline item, no data block.
+    let tiny = p
+        .create(v, ROOT_OBJ, b"tiny", ObjKind::File, ROOT, t)
+        .unwrap();
+    p.write(v, tiny, 0, &body(8, 100), t).unwrap();
     commit(&mut p, &mut t);
+    assert!(extents(&mut p, v, tiny).is_empty());
     let mut held: Vec<BlockPtr> = Vec::new();
     for &o in &theirs {
         held.extend(extents(&mut p, other, o));
@@ -663,28 +735,32 @@ fn full_pool_takes_every_freeing_call() {
 
     // Normal calls are refused.
     let (n0, o0) = file(0);
-    assert_eq!(p.set_mode(v, o0, 0o600, t), Err(Error::NoSpace));
     assert_eq!(
         p.rename(v, ROOT_OBJ, &n0, ROOT_OBJ, b"new", t),
         Err(Error::NoSpace)
     );
     assert_eq!(p.set_size(v, o0, 3 * WINDOW, t), Err(Error::NoSpace));
 
-    // Freeing calls go through, each with its commit: a cut to nothing, a cut on a window's
-    // edge, a rename over a file, a volume's removal. (A cut inside a BIG extent needs its
-    // window's data blocks: the limit in pool.rs "Space".)
+    // Freeing calls go through, all before one commit (whose keep a refused call may shorten,
+    // R18), each on a pool that refuses a normal call: a cut to nothing, a cut on a window's
+    // edge, a rename over a file, an inline file's cut to nothing, a volume's removal. (A cut
+    // inside a BIG extent needs its window's data blocks: the limit in pool.rs "Space".)
+    let full = |p: &mut Pool<SimDisk>| assert_eq!(p.set_mode(v, o0, 0o600, t), Err(Error::NoSpace));
     let (_, o1) = file(1);
     held.extend(extents(&mut p, v, o0));
+    full(&mut p);
     p.set_size(v, o0, 0, t).unwrap();
-    commit(&mut p, &mut t);
     held.push(extents(&mut p, v, o1)[1]);
+    full(&mut p);
     p.set_size(v, o1, WINDOW, t).unwrap();
-    commit(&mut p, &mut t);
     let (n2, _) = file(2);
     let (n3, o3) = file(3);
     held.extend(extents(&mut p, v, o3));
+    full(&mut p);
     p.rename(v, ROOT_OBJ, &n2, ROOT_OBJ, &n3, t).unwrap();
-    commit(&mut p, &mut t);
+    full(&mut p);
+    p.set_size(v, tiny, 0, t).unwrap();
+    full(&mut p);
     p.remove_volume(other).unwrap();
     commit(&mut p, &mut t);
 
@@ -698,6 +774,7 @@ fn full_pool_takes_every_freeing_call() {
     }
     let mut p = checked_newest(p, "after the wait");
     assert_eq!(contents(&mut p, v, o0), Vec::<u8>::new());
+    assert_eq!(contents(&mut p, v, tiny), Vec::<u8>::new());
     let mut want = files[1].2.clone();
     want.truncate(WINDOW as usize);
     assert!(contents(&mut p, v, o1) == want);
