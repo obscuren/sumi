@@ -371,8 +371,115 @@ Numbered after stage 1's R1–R28; rulings made during this build start at R35.
 
 ## Rulings made during the build
 
-(The controller adds them here, R35 onward.)
+The controller's rulings, R35 to R48, as the ledger recorded them (`.superpowers/sdd/2026-12-13-sumi-phase10-stage2-kura-disk/progress.md`, which is not in the repository). Each says what was decided, why, and what it costs if it is wrong. R29 to R34, made by this plan, are in "Rulings this plan makes" above. docs/invariants.md §16 and spec §23 name them.
+
+- **R35.** C1 and C2 show their RED with `cargo xtask test --boots` (the service boots, the new `kura` boot among them) and their green with one full `cargo xtask test`. *Why:* the plan's one full run per task would otherwise be two. *Cost:* a RED that the full run would also have shown; nothing lost.
+- **R36.** User programs follow the existing convention for lint: where xtask's build does not run clippy on `testprogs`, the C tasks run nothing extra. *Why:* the plan's "clippy for testprogs through xtask's build" assumed a check that may not exist. *Cost:* a lint warning in `kuratest` found later.
+- **R37.** A shortening that picks a counted timed copy whose twin at the same position holds an older valid slot (a stale copy) writes the newest root's slot over the picked copy instead of zeros. Rule X then keeps the stale copy out, and the position holds a root at or above the floor. If that write is refused, the picked copy stays and the shortening fails (both copies refusing is R30's class). The slot written is the last durable slot's bytes, kept in memory since its write or open (re-encoded only if the encoding names its position). The rotation continues after that position (R6). *Why:* zeroing the stale twin first fails at every shortening in the likely case (the stale copy sits on the refusing sector, so release stays pinned until the next lap); writing the slot succeeds with one bad sector, and also heals a stale copy revived by a torn or unreadable twin at the next shortening. *Cost:* the newest root also occupies one timed position until the next timed write, and the rotation's order shifts once.
+- **R38.** A stale copy revived through an unreadable or torn twin (a power cut tearing the one writable copy's slot, or that copy reading `Io` at open) is accepted as a bounded case: the next timed write at that position or the next shortening (R37) supersedes it, and K2 makes any read through it `Damaged`. One line goes into R30's text and the reviewer assumptions. *Why:* rule X depends on the twin; a format change (a timed table in every slot) is out of this stage. *Cost:* a revived stale root pins release for at most one lap and shows as `doubly_used` in a check meanwhile.
+- **R39.** The implementer's concern in A1 (a failed flush after an R37 write leaves the twin blind, so the stale root counts until the next timed write there) is in R38's class and is accepted. Superseding a blind timed copy with the newest slot instead of zeros goes to the minors. *Why:* it needs a disk fault beyond the refusing sector; bounded by one lap, with K2 as the backstop. *Cost:* release held for one lap after a failed flush.
+- **R40.** The review's finding on a read-write rewind is fixed, not accepted: in a rewind to `r`, a timed copy above `r` whose twin holds a stale slot at or below `r` is superseded with `r`'s slot (the slot the open stands on, `last_slot`) instead of zeroed, and the stale copy is left alone; only a refusal of that write fails the rewind (the two-sector case). *Why:* the spec's restore of history (v2 `kura restore`, read-write rewinds) must not die of one bad sector, the class item 91 removes; R37 already proved the mechanism. *Cost:* `r`'s root also sits at one timed position until the next timed write.
+- **R41.** `slot()` takes its bootstrap SYSTEM chunks from `chunk_items` (what the chunk tree names), not from the chunk map. *Why:* an idle slot names commit `j`'s chunk tree, so its bootstrap must map what that tree names, or `load` refuses the root (K3; `an_idle_slot_names_the_chunk_trees_system_chunks` showed `Damaged(Decode)`). After every metadata phase the two agree, so commits that write trees encode the same bytes. *Cost:* a slot's bootstrap may name an empty SYSTEM chunk already given back in memory; nothing the slot's trees reach lies in it, and the next commit that writes a tree drops it.
+- **R42.** A5's RED shown after the fact, by disabling each fix, is accepted. *Why:* it shows each test bites on the defect it names, the same evidence a test-first RED gives. *Cost:* a test that never failed for the right reason; the reviewer checked each (4 of 5 bite, `releasable_agrees_with_release` is a guard).
+- **R43.** `sim.rs` gets no `#![allow(clippy::indexing_slicing)]`. *Why:* clippy flags nothing there, an allow that suppresses nothing is clutter, and a future index there fails the build, which is wanted. *Cost:* none.
+- **R44.** B1's and C1's clippy gate is `cargo clippy -p xtask --offline --no-deps -- -D warnings`. *Why:* the failures without `--no-deps` are pre-existing lints in files these tasks do not touch (sumi-proto privilege.rs:213, xtask main.rs:7608). *Cost:* none for these tasks; the pre-existing lints wait for a toolchain pass.
+- **R45.** Later xtask tasks stage files by explicit path and format only their own files (rustfmt on the file, not `cargo fmt -p xtask`). *Why:* B1's `cargo fmt -p xtask` reformatted `image.rs`, `kibi.rs` and `std_toolchain.rs`, and the classifier denied the revert, so the three changes stay out of commits until the owner decides. *Cost:* none.
+- **R46.** C1 changes `xtask/src/image.rs`, so that file's stray formatting rides in C1's commit (R45); `kibi.rs` and `std_toolchain.rs` stay unstaged for the owner. *Why:* rustfmt on the file one edits. *Cost:* 10 lines of formatting in a feature commit.
+- **R47.** C1 is committed on a full run in which `linked_load_out_of_memory_sweep` failed once (frames charged 10 vs 11). *Why:* it is the known flake (the follow-ups: "fails now and then", since 7.6; 20/20 alone, again here) and C1 changes nothing it loads; D1's full runs are the suite's gate. *Cost:* a real loader regression found at D1 instead of now. (C2's full run passed, 513 s, no flake.)
+- **R48.** D1 is split: its docs (Step 1) are written before the final review; its three full runs and the `--ignored` run (Step 2) run once, on the final tree after the final review's fix wave, by the controller. *Why:* runs before the fix wave would gate a tree that then changes. *Cost:* none; the same runs, later.
 
 ## Minors left
 
-(Task D1 writes this list, as in stage 1.)
+Every review finding the ledger marked `minor (deferred)`, grouped by the task whose review found it. Line numbers are the ones the ledger recorded, and the code may have moved since. Items marked **FINAL REVIEW / owner** or **STAGE 3 FOLLOW-UP** were called out by the ledger; the others are for the final review's triage. The final review may fix some of them; the controller then strikes them here.
+
+### Task A1 (a ring sector that refuses writes)
+
+1. docs/invariants.md still named `zero_slots` (now `drop_slots`) at two *Where* lines. *(Fixed by D1.)*
+2. The `Event::ShortenFailed` doc (lib.rs:195–197) omits the R37 write and the failure "a root below the floor still counts".
+3. `cut_while_a_slot_is_refused` (tests/cut.rs:225–245) accepts a reopen at 3 after `Ok(5)`; add `if r == Ok(5) { assert_eq!(q.last_commit(), 5) }`.
+4. No test of both recent copies refusing while a timed slot is due (durable through the timed copy alone, pool.rs:1105–1121).
+5. volume.rs:484 `created: self.next_commit()?` stamps `n`, not the retried `k`; document it or stamp `k`.
+6. Two-fault doc lines are missing: a recent analog of R38 (the newest root's other copy reads `Io` at open), and a rewind whose blind-position zero is refused, which can later surface a dropped root above `r` (consider failing the rewind).
+7. DRY: the twin lookup and the K/X arithmetic repeat in `drop_newer` (pool.rs:816–822) and `shorten_keep` (pool.rs:1500–1504); add `Ring::twin` and `would_count`. Rename `drop_slots`' parameter `newest` to `supersede`. `last_slot.clone()` (pool.rs:862) allocates per call.
+8. Wording: pool.rs:24 "returns Ok(N)"; soak.rs:642 a manual wrap; the ring.rs header says "never zeroes the twin", which R39's blind twin contradicts.
+9. R39 itself: supersede a blind timed copy with the newest slot instead of zeros.
+10. A power cut that tears the R40 supersede write is R38's class; there is no cut test for it.
+
+### Task A2 (the recorded time)
+
+11. The commit doc line at pool.rs:1024 is unwrapped, and pool.rs:29–33 has a ragged break after "A cut".
+12. No test of the clock jumping ahead of `time` after a backward episode (now recorded exactly).
+
+### Task A3 (idle commits and bitmap reservations)
+
+13. No guard on `metadata_due`'s invariant (every volume-phase write or release dirties the pool tree); a cheap `|| !pend_new.is_empty()` would enforce it (pool.rs:1283).
+14. A double count at open and after `rebuild_space`: `space_rebuilt` and `freed_pages` both reserve over rebuilt chunks (pool.rs:1223).
+15. R18's fresh-start test (alloc.rs:637–642, `HELD` + need) ignores `freed_pages`; part of the churn change 214/224 → 207/216.
+16. The changed tests read `freed_pages` from the pool under test (space.rs:558, 584, 710, 745; check.rs:602, 706, 799, 960); it is pinned independently at space.rs:1183.
+17. "overruns unchanged" in `a_release_reserves_its_bitmap_writes` does not discriminate (the brief mandated it).
+18. No cut test aimed at an idle commit (for example between the ring copies after a SYSTEM give-back).
+19. K7's "Rebuilds" bullet does not list the release's quiet reservation (K4's text was updated).
+
+### Task A4 (the dead walk)
+
+20. `give_up` is one flag per drain (plan-mandated): in the give-up commit a transient `Io` on a path node or the root skips it at once (a leak only), so K8's "tried again at each commit, up to 8 per open" overstates for those. The fix is to pass the address to give up on.
+21. A node with one bad-checksum copy and one `Io` copy is skipped at once (store.rs:263–265 returns `Checksum`); a leak only.
+22. The listing half of item 88's test is weak alone after A3 (idle commits do not overwrite); `DeadSkipped` and `doubly_used` carry the proof.
+23. The `metadata_due` doc should say "nothing visited and the cursor unmoved".
+24. No test forces `NoSpace` during a stalled walk (the per-commit count is checked by reading only).
+
+### Task A5 (one decoder, one predicate, damaged ids)
+
+25. `releasable_agrees_with_release` is near-tautological now (a guard only).
+26. The release calls split twice (alloc.rs).
+27. The live-extent test never asserts that the check reports the skipped extent (`doubly_used` 1) before flipping back.
+28. `named_tree` still fails on `disk_root` None where `load` accepts it (unreachable for committed volumes).
+29. `DataSkipped` and `DeadSkipped` events are unbounded until `take_events` (a pre-existing pattern).
+30. **FINAL REVIEW / owner.** After a refused `create`, `next_obj` does not advance, so every later create in that volume refuses too (decision 42's "nothing changed"): a damaged counter blocks the volume's creates until repaired.
+31. K8's *Checked by*: the new names sit inside the R33 group (a doc pass).
+
+### Task A6 (the check's detectors)
+
+32. The `s.blocks != ptr.blocks` clause of `meet` (check.rs:451) is untested apart; add a 1-block against 2-block half.
+33. The pending item is inserted through `pool_tree.insert`; add a one-line note so nobody "fixes" it. The key (last+1, `TY_PENDING`, 1000) could collide in theory.
+34. K2's *Checked by* says "four detectors" and lists five tests.
+
+### Task A7 (the chunk map's index)
+
+35. `stripes` is `pub(crate)` only for a test's length; a `cfg(test)` `stripe_count()` would seal it.
+36. The test's arithmetic is unchecked (harmless); the predecessor's `checked_add` is untested (unreachable).
+
+### Task A8 (no slice indexing)
+
+37. crc32.rs:99–100 `unwrap_or(0)` is an unreachable fallback (its comment says so); a `[u32; 256]` lookup by a masked `u8` would be cleaner.
+38. gpt.rs:212 `entries` is a 16 KiB stack array now (fine hosted; a note for small stacks).
+39. Constant indexes on fixed arrays remain (format.rs:375–376, object.rs:357, space.rs:433); K8's text could say clippy accepts them, and K8's *Where* and *Checked by* do not yet name the deny.
+
+### Task B1 (`kura-image`, `kura-check`)
+
+40. A failure after the truncate leaves a half-made file that the next plain `kura-image` refuses (`--fresh` recovers); the error text could say so.
+41. An existing Kura disk of another size is kept silently.
+42. The test temp files leak on a failed assertion (pid-named); a drop guard would tidy them.
+43. **FINAL REVIEW / owner.** `cargo fmt -p xtask` (B1) left uncommitted formatting changes in `xtask/src/kibi.rs` and `xtask/src/std_toolchain.rs` (R45, R46); `image.rs`'s went into C1's commit. The owner decides whether to keep or revert them. Also pre-existing lints that R44's gate skips: sumi-proto privilege.rs:213 and xtask main.rs:7608.
+
+### Task C1 (`kuratest` opens a pool through virtio-blk)
+
+44. A missing bootstrap handle exits 2, not 1 (kuratest.rs:348–354); a missing `debug_log` is silent and the boot waits 300 s (the testprogs convention).
+45. The test lists leave out `Ramdisk::Kura` (accounts.rs:451–457; user.rs:1926, :1959); coverage only.
+46. The boot name is written twice; the Kura image could overwrite `place.files.disk` instead of a second write.
+47. **STAGE 3 FOLLOW-UP.** One shared VMO can mix a timed-out READ's late completion into a later WRITE; `kurafsd`'s adapter should re-attach or use a fresh object after a timeout (checksums make it `Damaged`, not wrong data).
+48. blake3 calls the `no_*` features "testing-only"; they are safe with the `=1.8.7` pin, and the Cargo.toml comment is to be re-checked on an upgrade.
+49. `rtc_now_ns` does not check `nanos < 1e9`.
+
+### Task C2 (two boots with a cut)
+
+50. `second_boot` misses a short read (it compares `got[..n]` and the stat size; add `n != want`); the host check covers it.
+51. `kura_disk_differences`' failure lines are never exercised (a host test with a wrong write would pin them).
+52. The owner and mode of `data` and `note` are unchecked (not asked).
+53. xtask's USAGE text for `--boots` is stale (it predates the stage and lists normal, services, consoles and login only).
+54. The uncommitted change stays in memory until a commit, so the cut tests the loss of that change and the last commit's intactness, not torn-write recovery (the host cut tests cover that); the constants `kuratest` and xtask share are duplicated.
+
+### Noted, not minors
+
+- The flaky `linked_load_out_of_memory_sweep` (R47) is the phase 7.6 follow-up's, not this stage's.
+- 54 items: 53 open, 1 fixed by D1 (item 1).

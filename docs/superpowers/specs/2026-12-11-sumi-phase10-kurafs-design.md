@@ -973,6 +973,12 @@ build". Where an entry and an earlier section differ, the entry holds.
     commit or open; a failed wipe keeps its extent pending, never freed unzeroed; a shortening that
     did not reach the disk releases nothing. A pool that failed before its slot was durable answers
     `Failed` to every call until it is reopened.
+**Changed by the stage 2 build.** Entries 14 to 18 are stage 2's (the library's fixes of Part A, and the
+Kura disk of the test boots); the stage 2 plan,
+docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md, holds their rulings (R29 and
+later, "Rulings this plan makes" and "Rulings made during the build"). Entries 1, 3 and 5 above
+carry stage 2's changes too, each marked. Where an entry and an earlier one differ, the later holds.
+
 14. **A ring sector that refuses writes (stage 2, R29, R30; the stage 2 plan,
     docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md).** A kept root is a valid
     slot that **counts**. Rule K: a slot at a recent position counts while its commit is within 64
@@ -1025,3 +1031,13 @@ build". Where an entry and an earlier section differ, the entry holds.
     hostile dead tree that names another file's extent frees it, and the check counts that
     extent in `doubly_used` while both trees reach it. The image's author already owned those
     bytes, and nothing panics or stops (K8).
+18. **The test boots' Kura disk is a disk of its own (stage 2, Parts B and C).** The 4 MiB `SUMI`
+    disk that every other boot keeps is unchanged: those boots check its exact layout, so no Kura
+    pool lives on it. The `kura` boot gets a separate 64 MiB Kura disk, written on the Mac by
+    `cargo xtask kura-image [--fresh]` (`target/sumi/kura.img`; an existing Kura disk is kept, any
+    other file is refused before it is touched) and checked by `cargo xtask kura-check [PATH]`
+    (the check, read-only; exit 1 unless clean). The boot runs `kuratest` twice on one disk, with a
+    cut between: boot 1 makes a volume, writes files, commits, makes one more change that it never
+    commits, and is killed; boot 2 opens the same disk at that commit, reads everything back,
+    checks, and commits again; the Mac then checks the disk and the files' bytes. When the shipped
+    system moves to a Kura disk is `kurafsd`'s decision, in stage 3.
