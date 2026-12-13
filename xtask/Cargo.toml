@@ -28,3 +28,6 @@ password-hash = { version = "0.5", features = ["getrandom"] }
 # the tests use.
 sumi-tz = { path = "../crates/sumi-tz" }
 sumi-config = { path = "../crates/sumi-config" }
+# The Kura disk (phase 10 stage 2 Task B1): made and checked on the Mac with the library the
+# system reads it with.
+sumi-kurafs = { path = "../crates/sumi-kurafs" }
