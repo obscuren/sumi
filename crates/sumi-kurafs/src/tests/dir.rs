@@ -372,6 +372,10 @@ fn collisions_get_distinct_cookies() {
     let mut objs = BTreeMap::new();
     for i in 0..256 {
         objs.insert(i, p.create(v, d, &name(i), ObjKind::File, ROOT, S).unwrap());
+        // Every call reserves metadata for the next commit (Task 8): commit now and then.
+        if i % 100 == 99 {
+            p.commit(S).unwrap();
+        }
     }
     let r = p.create(v, d, &name(256), ObjKind::File, ROOT, S);
     assert_eq!(r, Err(Error::NoSpace));
@@ -408,6 +412,9 @@ fn collisions_get_distinct_cookies() {
         .unwrap();
     for i in 0..256 {
         p.create(v, top, &name(i), ObjKind::File, ROOT, S).unwrap();
+        if i % 100 == 99 {
+            p.commit(4 * S).unwrap();
+        }
     }
     let page = p.read_dir(v, top, u64::MAX - 2, 10).unwrap();
     let got: Vec<u64> = page.entries.iter().map(|e| e.cookie).collect();
@@ -446,6 +453,10 @@ fn read_dir_resumes_while_changing() {
             n.clone(),
             p.create(v, d, &n, ObjKind::File, ROOT, S).unwrap(),
         );
+        // Every call reserves metadata for the next commit (Task 8): commit now and then.
+        if i % 100 == 99 {
+            p.commit(S).unwrap();
+        }
     }
     p.commit(2 * S).unwrap();
     let mut rng = Rng::new(6);
@@ -478,7 +489,7 @@ fn read_dir_resumes_while_changing() {
                 extra.push(to);
             }
         }
-        if pages.is_multiple_of(5) {
+        if pages.is_multiple_of(2) {
             p.commit((2 + pages) * S).unwrap();
         }
         if pages == 13 {

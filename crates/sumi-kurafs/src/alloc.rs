@@ -11,8 +11,42 @@
 //! chunks (pending ones count as allocated) + the data region's blocks no chunk uses. A
 //! [`Purpose::Normal`] allocation fails with `NoSpace` if it would leave `free` below
 //! [`margin_for`] the data region; making a DUP chunk for it costs its second copy too. A
-//! [`Purpose::Freeing`] allocation (the metadata of an unlink, a truncate, a volume removal)
-//! may go below the margin, so a full pool can always free.
+//! [`Purpose::Freeing`] allocation may go below the margin. A commit allocates with `Freeing`
+//! only: what it writes was reserved (below).
+//!
+//! # Reservations (Task 8, K7)
+//!
+//! Every mutating call reserves, before its first change, what the next commit may allocate
+//! for it ([`Alloc::reserve`], the rules per call in pool.rs "Space"); [`COMMIT_RESERVE`]
+//! metadata blocks are reserved at all times, for the commit's own writes. Reservations are
+//! kept by kind, as a [`Need`]: `meta` (blocks of META and SYSTEM chunks, DUP) and `data`
+//! (blocks of DATA chunks, SINGLE). A commit draws on them: `drawn` counts what it allocated
+//! (less what it freed at once), and once its root is durable everything is given back but the
+//! next commit's reserve ([`Alloc::reset_reserved`]). Every allocation is a commit's.
+//!
+//! Whether a reservation `r` (what is reserved, less what the commit being written has drawn)
+//! fits, in logical blocks, with `cb` the chunk size ([`Alloc::left`]):
+//! - `places` = the whole chunk places of the device room (free extents are on the chunk
+//!   grid); two fewer when the SYSTEM chunks have less than [`COMMIT_RESERVE`] free (the chunk
+//!   tree may need a new one);
+//! - `new_meta` = ceil((r.meta − free META blocks)⁺ / cb), `new_data` likewise for DATA: the
+//!   new chunks each kind needs;
+//! - a commit writes its data first, a DATA chunk takes one place but never the last two, and a
+//!   META chunk takes two (DUP), so
+//!   `meta room` = free META blocks + cb × floor((places − new_data) / 2) and
+//!   `data room` = free DATA blocks + cb × (places − max(2, 2 × new_meta))⁺;
+//! - `r` fits when each kind's room holds it. Free DATA blocks never count for metadata, nor
+//!   free META or SYSTEM blocks for data, and SYSTEM blocks not for metadata either (the chunk
+//!   tree's writes are counted as metadata all the same: the count errs on the safe side).
+//!
+//! A `Normal` reservation is refused if what is left of the room of a kind it needs would be
+//! under the margin; a `Freeing` one (an unlink, a cut, a rename over a name, a volume's
+//! removal) only if it does not fit at all. Refused: `NoSpace`, nothing changed.
+//!
+//! A whole window of file data is written as one BIG extent only if [`Alloc::big_fits`]: a
+//! DATA chunk has the run, or a new DATA chunk leaves room for what is still reserved. Else its
+//! pages go one block each (data.rs): fragmented DATA chunks never take a place the reserved
+//! metadata counts on.
 //!
 //! [`Alloc`] owns the [`ChunkMap`], so a chunk has a bit vector exactly while the map holds it.
 //!
@@ -31,14 +65,59 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Why blocks are allocated: `Freeing` may use the margin, `Normal` may not.
+/// Why blocks are reserved or allocated: `Freeing` may use the margin, `Normal` may not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Normal,
-    // Task 6 allocates with it (unlink, truncate, volume removal); the tests do now.
-    #[cfg_attr(not(test), allow(dead_code))]
     Freeing,
 }
+
+/// Metadata blocks every mutating call reserves.
+pub(crate) const RESERVE_PER_OP: u64 = 36;
+/// Metadata blocks held for the next commit's own writes, at all times.
+pub(crate) const COMMIT_RESERVE: u64 = 64;
+/// Extents let go per metadata block a call reserves for its pending lists (decision 6): a
+/// `TY_PENDING` value holds 85, and tree growth makes 100 a safe divisor.
+pub(crate) const EXTENTS_PER_META: u64 = 100;
+/// Newly dirty pages per metadata block a call reserves for them: each becomes at most one
+/// `TY_EXTENT` item (117 bytes with its head) and lets go of at most one extent (12 bytes of a
+/// pending list); leaves split about half full (2 032 bytes) hold 15 such pages.
+pub(crate) const PAGES_PER_META: u64 = 15;
+
+/// Blocks set aside for the next commit, by kind: metadata (META and SYSTEM chunks, DUP) and
+/// file data (DATA chunks, SINGLE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Need {
+    pub(crate) meta: u64,
+    pub(crate) data: u64,
+}
+
+impl Need {
+    /// What a call reserves that newly dirties `pages` pages and lets go of `extents` extents in
+    /// the commit: [`RESERVE_PER_OP`] metadata blocks, one more for every [`PAGES_PER_META`]
+    /// pages and every [`EXTENTS_PER_META`] extents (rounded up), and a data block per page.
+    pub(crate) fn call(pages: u64, extents: u64) -> Need {
+        Need {
+            meta: RESERVE_PER_OP
+                .saturating_add(pages.div_ceil(PAGES_PER_META))
+                .saturating_add(extents.div_ceil(EXTENTS_PER_META)),
+            data: pages,
+        }
+    }
+
+    fn plus(self, other: Need) -> Option<Need> {
+        Some(Need {
+            meta: self.meta.checked_add(other.meta)?,
+            data: self.data.checked_add(other.data)?,
+        })
+    }
+}
+
+/// What the commit holds at all times (decision 4).
+const HELD: Need = Need {
+    meta: COMMIT_RESERVE,
+    data: 0,
+};
 
 /// The margin, in blocks, for a data region of `data_region_blocks`:
 /// `max(64, min(3 % of the region, 1 << 20))`.
@@ -147,10 +226,29 @@ pub(crate) struct Alloc {
     /// The logged allocations still allocated, `addr -> blocks`: what the commit being written
     /// has allocated for its own metadata. [`Alloc::masked_bitmap`] leaves them out.
     log: BTreeMap<u64, u16>,
+    /// Blocks set aside for the next commit (module header): [`COMMIT_RESERVE`] at all times,
+    /// plus what each call since the last commit reserved.
+    reserved: Need,
+    /// Blocks allocated since the last commit (less those freed at once), by kind: what the
+    /// commit being written has drawn on `reserved`. Every allocation is a commit's.
+    drawn: Need,
+    /// Tests: the most `drawn` came to in the commit being written, and the commits whose
+    /// `drawn` went past what was reserved.
+    #[cfg(test)]
+    peak: Need,
+    #[cfg(test)]
+    overruns: u64,
+}
+
+/// The free blocks inside each kind's chunks.
+struct Free {
+    meta: u64,
+    data: u64,
+    system: u64,
 }
 
 impl Alloc {
-    /// Every chunk of `map` with nothing allocated.
+    /// Every chunk of `map` with nothing allocated, and the commit's reserve held.
     pub(crate) fn new(map: ChunkMap) -> Alloc {
         let cb = map.chunk_blocks();
         let spaces = map
@@ -166,6 +264,12 @@ impl Alloc {
             changed: BTreeSet::new(),
             logging: false,
             log: BTreeMap::new(),
+            reserved: HELD,
+            drawn: Need::default(),
+            #[cfg(test)]
+            peak: Need::default(),
+            #[cfg(test)]
+            overruns: 0,
         }
     }
 
@@ -244,7 +348,26 @@ impl Alloc {
         if self.logging {
             self.log.insert(addr, blocks);
         }
+        self.draw(kind, n, true);
         Ok(addr)
+    }
+
+    /// Counts `n` blocks of a `kind` chunk allocated (`taken`) or freed at once.
+    fn draw(&mut self, kind: ChunkKind, n: u64, taken: bool) {
+        let count = match kind {
+            ChunkKind::Data => &mut self.drawn.data,
+            ChunkKind::Meta | ChunkKind::System => &mut self.drawn.meta,
+        };
+        *count = if taken {
+            count.saturating_add(n)
+        } else {
+            count.saturating_sub(n)
+        };
+        #[cfg(test)]
+        {
+            self.peak.meta = self.peak.meta.max(self.drawn.meta);
+            self.peak.data = self.peak.data.max(self.drawn.data);
+        }
     }
 
     /// Takes back an allocation nothing points to yet (a write that failed).
@@ -262,8 +385,10 @@ impl Alloc {
                 space.put(b, false);
             }
             space.used = space.used.saturating_sub(n);
+            let kind = space.kind;
             self.changed.insert(index);
             self.unlog(addr, blocks);
+            self.draw(kind, n, false);
         }
     }
 
@@ -369,8 +494,10 @@ impl Alloc {
             space.put(b, false);
         }
         space.used = space.used.saturating_sub(n);
+        let kind = space.kind;
         self.changed.insert(index);
         self.unlog(addr, blocks);
+        self.draw(kind, n, false);
         Ok(())
     }
 
@@ -448,6 +575,127 @@ impl Alloc {
     /// The free blocks only `Freeing` allocations may take.
     pub(crate) fn margin(&self) -> u64 {
         margin_for(self.map.data_region_blocks())
+    }
+
+    /// What is reserved for the next commit: [`COMMIT_RESERVE`] metadata blocks and what the
+    /// calls since the last commit reserved.
+    // For the tests (the calls go through `reserve`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reserved(&self) -> Need {
+        self.reserved
+    }
+
+    /// Sets aside `need` for the next commit (module header "Reservations"): `NoSpace`, with
+    /// nothing changed, when it does not fit next to what is reserved already, or when a
+    /// `Normal` reservation would leave less than the margin of a kind it needs.
+    pub(crate) fn reserve(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
+        let total = self.reserved.plus(need).ok_or(Error::NoSpace)?;
+        let left = self
+            .left(self.outstanding(total), 0)
+            .ok_or(Error::NoSpace)?;
+        if purpose == Purpose::Normal {
+            let margin = self.margin();
+            if (need.meta > 0 && left.meta < margin) || (need.data > 0 && left.data < margin) {
+                return Err(Error::NoSpace);
+            }
+        }
+        self.reserved = total;
+        Ok(())
+    }
+
+    /// After a commit: every reservation it did not use is given back, and the next commit's
+    /// reserve is taken again.
+    pub(crate) fn reset_reserved(&mut self) {
+        #[cfg(test)]
+        {
+            if self.peak.meta > self.reserved.meta || self.peak.data > self.reserved.data {
+                self.overruns = self.overruns.saturating_add(1);
+            }
+            self.peak = Need::default();
+        }
+        self.reserved = HELD;
+        self.drawn = Need::default();
+    }
+
+    /// Tests: the commits that drew more blocks of a kind than was reserved for them.
+    #[cfg(test)]
+    pub(crate) fn overruns(&self) -> u64 {
+        self.overruns
+    }
+
+    /// Whether a data extent of `blocks` blocks may be allocated in the commit being written:
+    /// yes when a DATA chunk has the run; else only if a new DATA chunk can be placed and what
+    /// is still reserved (metadata above all) fits in the places left after it.
+    pub(crate) fn big_fits(&self, blocks: u16) -> bool {
+        let n = u64::from(blocks);
+        let cb = self.map.chunk_blocks();
+        let in_chunk = self
+            .spaces
+            .values()
+            .any(|s| s.kind == ChunkKind::Data && s.used + n <= cb && s.find(n, cb).is_some());
+        in_chunk
+            || (self.map.place(ChunkKind::Data).is_ok()
+                && self.left(self.outstanding(self.reserved), 1).is_some())
+    }
+
+    /// What of `r` the commit being written has not drawn yet.
+    fn outstanding(&self, r: Need) -> Need {
+        Need {
+            meta: r.meta.saturating_sub(self.drawn.meta),
+            data: r.data.saturating_sub(self.drawn.data),
+        }
+    }
+
+    /// The free blocks inside the chunks of each kind.
+    fn free_by_kind(&self) -> Free {
+        let cb = self.map.chunk_blocks();
+        let mut free = Free {
+            meta: 0,
+            data: 0,
+            system: 0,
+        };
+        for s in self.spaces.values() {
+            let f = cb.saturating_sub(s.used);
+            let count = match s.kind {
+                ChunkKind::Meta => &mut free.meta,
+                ChunkKind::Data => &mut free.data,
+                ChunkKind::System => &mut free.system,
+            };
+            *count = count.saturating_add(f);
+        }
+        free
+    }
+
+    /// What would be left of each kind's room with `r` set aside (module header
+    /// "Reservations"), with `made` chunk places already taken by new (empty) DATA chunks;
+    /// `None` when `r` does not fit.
+    fn left(&self, r: Need, made: u64) -> Option<Need> {
+        let cb = self.map.chunk_blocks();
+        let mut free = self.free_by_kind();
+        free.data = free.data.saturating_add(made.saturating_mul(cb));
+        let mut places: u64 = self
+            .map
+            .free_extents()
+            .iter()
+            .map(|&(a, b)| (b - a) / cb)
+            .sum();
+        places = places.checked_sub(made)?;
+        // A SYSTEM chunk without a commit's room in it may need a successor (two places).
+        if free.system < COMMIT_RESERVE {
+            places = places.saturating_sub(2);
+        }
+        let new_meta = r.meta.saturating_sub(free.meta).div_ceil(cb);
+        let new_data = r.data.saturating_sub(free.data).div_ceil(cb);
+        // A commit writes its data first, and a DATA chunk never takes the last two places;
+        // a META chunk takes two (DUP).
+        let meta_places = places.checked_sub(new_data)? / 2;
+        let data_places = places.saturating_sub(new_meta.saturating_mul(2).max(2));
+        let meta_room = free.meta.saturating_add(meta_places.saturating_mul(cb));
+        let data_room = free.data.saturating_add(data_places.saturating_mul(cb));
+        Some(Need {
+            meta: meta_room.checked_sub(r.meta)?,
+            data: data_room.checked_sub(r.data)?,
+        })
     }
 
     /// Blocks pending release.

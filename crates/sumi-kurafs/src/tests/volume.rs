@@ -154,9 +154,13 @@ fn dead(p: &Pool<SimDisk>) -> Vec<VolId> {
     p.dead_volumes()
 }
 
-/// `count` entries in `vol`'s root: every fourth a directory with one file in it.
+/// `count` entries in `vol`'s root: every fourth a directory with one file in it. A commit after
+/// every 100 (each call reserves metadata for the next commit: Task 8).
 fn fill(p: &mut Pool<SimDisk>, vol: VolId, count: u64, now: u64) {
     for i in 0..count {
+        if i % 100 == 99 {
+            p.commit(now).unwrap();
+        }
         let kind = if i % 4 == 0 {
             ObjKind::Dir
         } else {
@@ -355,6 +359,10 @@ fn node_wipe(kind: VolumeKind) -> usize {
     for i in 0..300 {
         p.create(v, ROOT_OBJ, &long(i), ObjKind::File, ROOT, S)
             .unwrap();
+        // Every call reserves metadata for the next commit (Task 8): commit now and then.
+        if i % 100 == 99 {
+            p.commit(S).unwrap();
+        }
     }
     p.commit(10 * S).unwrap();
     let old = p.vol_blocks(v).unwrap();
@@ -366,6 +374,9 @@ fn node_wipe(kind: VolumeKind) -> usize {
             let to = format!("r{i}").into_bytes();
             p.rename(v, ROOT_OBJ, &long(i), ROOT_OBJ, &to, 11 * S)
                 .unwrap();
+        }
+        if i % 100 == 99 {
+            p.commit(11 * S).unwrap();
         }
     }
     p.commit(20 * S).unwrap();

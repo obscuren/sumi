@@ -28,6 +28,7 @@
 //! Every call checks all it can refuse before it changes anything (decision 2), so a refused
 //! call leaves the pool as it was; an error after the first change fails the pool.
 
+use crate::allocator::{Need, Purpose};
 use crate::format::{Key, TY_DIR_ENTRY};
 use crate::object::{Inode, bad_obj, inode_key, obj_kind};
 use crate::pool::Pool;
@@ -303,6 +304,7 @@ impl<D: Disk> Pool<D> {
         parent.ctime = now_ns;
         let inode = Inode::new(kind, owner, nlink, now_ns);
         let obj = ObjId(obj);
+        self.reserve(Need::call(0, 0), Purpose::Normal)?;
         let r = self.create_in(
             vol,
             dir,
@@ -353,7 +355,7 @@ impl<D: Disk> Pool<D> {
             Error::NotFound => bad_obj(vol, found.obj),
             e => e,
         })?;
-        if target.kind == ObjKind::Dir {
+        let extents = if target.kind == ObjKind::Dir {
             if !self.is_empty_dir(vol, found.obj)? {
                 return Err(Error::NotEmpty);
             }
@@ -361,9 +363,13 @@ impl<D: Disk> Pool<D> {
                 .nlink
                 .checked_sub(1)
                 .ok_or_else(|| bad_obj(vol, dir))?;
-        }
+            0
+        } else {
+            self.count_extents(vol, found.obj, 0)?
+        };
         parent.mtime = now_ns;
         parent.ctime = now_ns;
+        self.reserve(Need::call(0, extents), Purpose::Freeing)?;
         let r = self.unlink_in(vol, dir, &parent, found);
         self.settled(r)
     }
@@ -416,6 +422,8 @@ impl<D: Disk> Pool<D> {
         }
         let (dst, free) = self.find(vol, to_dir, to_name)?;
         let mut dst_dir = false;
+        // A rename over a file frees it (and what it held); any other only adds.
+        let mut reserve = (Need::call(0, 0), Purpose::Normal);
         match dst {
             Some(d) if d.obj == src.obj => return Ok(()),
             Some(d) => {
@@ -427,7 +435,11 @@ impl<D: Disk> Pool<D> {
                     (true, true) if !self.is_empty_dir(vol, d.obj)? => {
                         return Err(Error::NotEmpty);
                     }
-                    _ => {}
+                    (true, true) => reserve.1 = Purpose::Freeing,
+                    (false, false) => {
+                        let extents = self.count_extents(vol, d.obj, 0)?;
+                        reserve = (Need::call(0, extents), Purpose::Freeing);
+                    }
                 }
             }
             None if free.is_none() => return Err(Error::NoSpace),
@@ -471,6 +483,7 @@ impl<D: Disk> Pool<D> {
             key,
             moved,
         };
+        self.reserve(reserve.0, reserve.1)?;
         let r = self.rename_in(vol, &plan, &parents, to_name);
         self.settled(r)
     }

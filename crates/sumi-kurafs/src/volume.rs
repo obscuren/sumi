@@ -46,6 +46,7 @@
 //! the file data of the extents in each leaf it visits (data.rs), and its budget counts their
 //! blocks: a leaf is weighed (1 + its extents' blocks) before it is visited.
 
+use crate::allocator::{Need, Purpose};
 use crate::btree::{Tree, drain};
 use crate::data::{Dirt, leaf_extents, weigh};
 use crate::dir::{bucket, scan_bucket};
@@ -431,6 +432,7 @@ impl<D: Disk> Pool<D> {
             tree: tree_id(id)?,
             created: self.next_commit()?,
         };
+        self.reserve(Need::call(0, 0), Purpose::Normal)?;
         let r = self.create_volume_in(name, uuid, kind, root, now_ns, &plan);
         self.settled(r.map(|()| VolId(id)))
     }
@@ -526,6 +528,8 @@ impl<D: Disk> Pool<D> {
             .filter(|&(_, id)| id == vol.0)
             .map(|(c, _)| c);
         let removed_in = self.next_commit()?;
+        // Its blocks are released by the walk, a commit's background work (COMMIT_RESERVE).
+        self.reserve(Need::call(0, 0), Purpose::Freeing)?;
         let r = self.remove_volume_in(vol.0, cookie, removed_in);
         self.settled(r)
     }
@@ -644,9 +648,13 @@ impl<D: Disk> Pool<D> {
         for id in ids {
             let mut released = Vec::new();
             let v = self.vols.live.get_mut(&id).ok_or(Error::Invalid)?;
-            let root = v
-                .tree
-                .write_dirty(&mut self.cache, &mut self.store, n, &mut released)?;
+            let root = v.tree.write_dirty(
+                &mut self.cache,
+                &mut self.store,
+                n,
+                &mut released,
+                Purpose::Freeing,
+            )?;
             v.disk_root = Some(root);
             v.dirty = false;
             let wipe = v.kind == VolumeKind::Service;

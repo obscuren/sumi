@@ -16,6 +16,7 @@
 //! it) sets its `ctime`; dir.rs sets a directory's `mtime` and `ctime` when its names change.
 //! The library never reads a clock: every time is the caller's `now_ns`, stored as given.
 
+use crate::allocator::{Need, Purpose};
 use crate::format::{Key, TY_INODE};
 use crate::pool::Pool;
 use crate::volume::in_vol;
@@ -277,6 +278,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<(), Error> {
         self.writable()?;
         let mut inode = self.inode(vol, obj)?;
+        self.reserve(Need::call(0, 0), Purpose::Normal)?;
         f(&mut inode);
         let r = self.put_inode(vol, obj, &inode);
         self.settled(r)

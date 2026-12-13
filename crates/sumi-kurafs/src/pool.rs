@@ -64,11 +64,52 @@
 //! opened `ReadOnly` frees it in memory unwritten; nothing reuses it there, and the pending item
 //! is still on disk for the next writable open.)
 //!
-//! **Pressure.** When a commit runs out of space (a `Normal` allocation fails), the pool zeroes
-//! every slot but the [`KEEP_FLOOR`] newest roots' in both rings, and every blind position (R14),
-//! flushes, releases what that allows, records `Event::KeepShortened { floor: 4 }` and tries once
-//! more: the second attempt goes on from the first (what it wrote stays written; the log still
-//! holds it). A blind copy whose zero write fails stays blind and keeps holding release.
+//! **Pressure.** The last resort, which reservations ("Space") keep an honest disk from
+//! reaching: when a commit runs out of space anyway (an allocation finds no room at all; a
+//! commit allocates as `Freeing`), the pool zeroes every slot but the [`KEEP_FLOOR`] newest
+//! roots' in both rings, and every blind position (R14), flushes, releases what that allows,
+//! records `Event::KeepShortened { floor: 4 }` and tries once more: the second attempt goes on
+//! from the first (what it wrote stays written; the log still holds it). A blind copy whose zero
+//! write fails stays blind and keeps holding release.
+//!
+//! # Space (Task 8, K7)
+//!
+//! Every mutating call reserves what the next commit may allocate for it, after it has checked
+//! everything else it could refuse and before its first change: a call that does not fit is
+//! `NoSpace` with nothing changed. The arithmetic and the margin are alloc.rs's
+//! ("Reservations"). Per call, in metadata blocks (`meta`) and data blocks (`data`), with
+//! `R` = `RESERVE_PER_OP` (36), `P` the pages the call newly dirties (a page dirty since the last
+//! commit counts nothing; a page inside a BIG extent brings its window: 32) and `E` the extents
+//! it lets go of in the commit:
+//!
+//! - `create_volume`, `create`, `set_mode`, `set_owner`, `set_mtime`, `rename` to a free name:
+//!   `Normal`, meta R.
+//! - `write`, `set_size` to a larger size: `Normal`, meta R + ceil(P / 15), data P.
+//! - `unlink`: `Freeing`, meta R + ceil(E / 100), E = the file's extents (0 for a directory).
+//! - `rename` over a name: `Freeing`, meta R + ceil(E / 100), E = the replaced file's extents (0
+//!   for a directory).
+//! - `set_size` to a smaller size: `Freeing`, meta R + ceil(P / 15) + ceil(E / 100), data P,
+//!   E = the extents from the new end on and the one holding it.
+//! - `remove_volume`: `Freeing`, meta R (its walk is a commit's background work).
+//!
+//! A `write` of nothing and a `set_size` to the same size change nothing and reserve nothing.
+//! `COMMIT_RESERVE` (64) metadata blocks are reserved at all times, taken again as soon as a
+//! commit's root is durable, so a commit with only background work (a dead volume's walk) has
+//! room. A commit's writes (data extents, volume trees, bitmaps, pending lists, the chunk and
+//! pool trees) allocate as `Freeing`, drawing on what was reserved; then it gives back what it
+//! did not use. Each `TY_PENDING` value holds 85 extents, so a call reserves a block per 100;
+//! each newly dirty page becomes at most one `TY_EXTENT` item and lets go of at most one extent
+//! (129 bytes), and half-full leaves hold 15 of those.
+//!
+//! **Limits.** On a completely full pool, a file whose extents need more metadata than the
+//! margin holds (more than about margin × 100 extents) cannot be freed in one commit; background
+//! freeing of large files (an orphan list, like the dead-volume walk) is a follow-up for stage 5
+//! together with snapshot removal (spec §5.2 item 11). A cut inside an extent keeps the page
+//! holding the new end (a BIG extent: its whole window, data.rs), so it needs data blocks: where
+//! the data room is gone it is `NoSpace`, while an unlink, a rename over a name and a cut to a
+//! window's edge need metadata only. Dirty data is held in memory without bound: the library
+//! never commits by itself, kurafsd decides when (decision 8). The tests' raw tree access
+//! (`test_put`, `test_remove`) reserves nothing.
 //!
 //! # Numbers
 //!
@@ -99,7 +140,7 @@
 //! that first change fails the pool (`settled`). A failed pool's disk holds the last commit
 //! that returned `Ok`, or the one that failed if its slot went through: the owner reopens it.
 
-use crate::allocator::Purpose;
+use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::format::{
@@ -794,7 +835,15 @@ impl<D: Disk> Pool<D> {
         self.pend_synced = 0;
         self.dirty_chunks.clear();
         self.store.space_mut().clear_log();
+        self.store.space_mut().reset_reserved();
         self.release_kept()
+    }
+
+    /// Sets aside `need` for the next commit (module header "Space"); `NoSpace`, with nothing
+    /// changed, when it does not fit. A call reserves after it has checked everything else it
+    /// could refuse, and before its first change.
+    pub(crate) fn reserve(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
+        self.store.space_mut().reserve(need, purpose)
     }
 
     /// The slot of commit `n` at `time`, once its trees are written.
@@ -846,11 +895,21 @@ impl<D: Disk> Pool<D> {
                 return Ok(());
             }
             let mut released = Vec::new();
-            self.chunk_tree
-                .write_dirty(&mut self.cache, &mut self.store, n, &mut released)?;
+            self.chunk_tree.write_dirty(
+                &mut self.cache,
+                &mut self.store,
+                n,
+                &mut released,
+                Purpose::Freeing,
+            )?;
             self.retire_all(&mut released, n)?;
-            self.pool_tree
-                .write_dirty(&mut self.cache, &mut self.store, n, &mut released)?;
+            self.pool_tree.write_dirty(
+                &mut self.cache,
+                &mut self.store,
+                n,
+                &mut released,
+                Purpose::Freeing,
+            )?;
             self.retire_all(&mut released, n)?;
         }
         Err(Error::Invalid)
@@ -915,7 +974,7 @@ impl<D: Disk> Pool<D> {
                             n,
                             0,
                             KIND_BITMAP,
-                            Purpose::Normal,
+                            Purpose::Freeing,
                         )?;
                         let old = self.pool_tree.insert(
                             &mut self.cache,
@@ -1117,6 +1176,11 @@ impl<D: Disk> Pool<D> {
 
     pub(crate) fn disk_mut(&mut self) -> &mut D {
         self.store.disk_mut()
+    }
+
+    /// Commits that drew more blocks of a kind than was reserved for them.
+    pub(crate) fn overruns(&self) -> u64 {
+        self.store.space().overruns()
     }
 
     /// Every pointer the newest root reaches (both trees, the bitmap pages, the volume trees and

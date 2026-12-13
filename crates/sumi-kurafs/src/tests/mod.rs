@@ -6,5 +6,6 @@ mod disk;
 mod format;
 mod gpt;
 mod pool;
+mod space;
 mod store;
 mod volume;

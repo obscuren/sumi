@@ -109,7 +109,7 @@ fn checked(p: Pool<SimDisk>, what: &str) -> Pool<SimDisk> {
 /// [`checked`] for pools holding much data: only the newest root is read (every copy of every
 /// block, file data included, against its checksum). Enough for the allocation: what only an
 /// older kept root reaches was released after it, so it is pending.
-fn checked_newest(p: Pool<SimDisk>, what: &str) -> Pool<SimDisk> {
+pub(super) fn checked_newest(p: Pool<SimDisk>, what: &str) -> Pool<SimDisk> {
     let mut disk = p.into_disk();
     let mut reached = BTreeSet::new();
     {
@@ -193,6 +193,11 @@ fn sequential_writes_make_big_extents() {
     let mut want = body(3, MIB);
     for (i, step) in want.chunks(BLOCK).enumerate() {
         p.write(v, f, i as u64 * PAGE, step, 2 * S).unwrap();
+        // A commit per window (each call reserves its metadata: Task 8): every window's 32
+        // pages are still dirty together when it is written.
+        if i % 32 == 31 {
+            p.commit(2 * S).unwrap();
+        }
     }
     p.commit(3 * S).unwrap();
     let eight: Vec<(u64, u16)> = (0..8).map(|w| (w * WINDOW, BIG)).collect();

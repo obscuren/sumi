@@ -186,7 +186,7 @@ fn matches_a_model() {
             commit += 1;
             let mut released = Vec::new();
             let root = t
-                .write_dirty(&mut c, &mut s, commit, &mut released)
+                .write_dirty(&mut c, &mut s, commit, &mut released, Purpose::Normal)
                 .unwrap();
             free_released(&mut s, &released, commit);
             s.flush().unwrap();
@@ -233,7 +233,7 @@ fn matches_a_model() {
     }
     let mut released = Vec::new();
     let root = t
-        .write_dirty(&mut c, &mut s, commit + 1, &mut released)
+        .write_dirty(&mut c, &mut s, commit + 1, &mut released, Purpose::Normal)
         .unwrap();
     free_released(&mut s, &released, commit + 1);
     assert_eq!(root.level, 0, "the root collapsed to a leaf");
@@ -311,7 +311,9 @@ fn cow_never_overwrites_written_nodes() {
             }
         }
         let mut released = Vec::new();
-        let root = t.write_dirty(&mut c, &mut s, round, &mut released).unwrap();
+        let root = t
+            .write_dirty(&mut c, &mut s, round, &mut released, Purpose::Normal)
+            .unwrap();
         s.flush().unwrap();
         // Each write of the round went to blocks no earlier write touched.
         for &(off, len) in &s.disk().writes[logged..] {
@@ -369,7 +371,9 @@ fn round_releases_the_replaced<D: Disk>(
     before: &BTreeMap<u64, BlockPtr>,
 ) -> (BlockPtr, usize) {
     let mut released = Vec::new();
-    let root = t.write_dirty(c, s, commit, &mut released).unwrap();
+    let root = t
+        .write_dirty(c, s, commit, &mut released, Purpose::Normal)
+        .unwrap();
     s.flush().unwrap();
     let after = pointers(t, c, s);
     let gone: BTreeMap<u64, BlockPtr> = before
@@ -491,13 +495,17 @@ fn a_shrinking_replace_rebalances() {
             .unwrap();
     }
     let mut released = Vec::new();
-    let root = t.write_dirty(&mut c, &mut s, 1, &mut released).unwrap();
+    let root = t
+        .write_dirty(&mut c, &mut s, 1, &mut released, Purpose::Normal)
+        .unwrap();
     assert_eq!(root.level, 1);
     // Both values of the left leaf shrink to nothing: it is under a quarter full, merges with
     // its neighbour, and the root, left with one child, gives way to it.
     t.insert(&mut c, &mut s, key(1, 0), b"").unwrap();
     t.insert(&mut c, &mut s, key(2, 0), b"").unwrap();
-    let root = t.write_dirty(&mut c, &mut s, 2, &mut released).unwrap();
+    let root = t
+        .write_dirty(&mut c, &mut s, 2, &mut released, Purpose::Normal)
+        .unwrap();
     let ns = nodes(&mut t, &mut c, &mut s);
     check_shape(VOL, &root, &ns);
     assert_eq!((root.level, ns.len()), (0, 1));
@@ -776,7 +784,8 @@ fn trees_write_to_their_chunk_kind() {
             t.insert(&mut c, &mut s, key(1, i), &[7; 200]).unwrap();
         }
         let mut released = Vec::new();
-        t.write_dirty(&mut c, &mut s, 1, &mut released).unwrap();
+        t.write_dirty(&mut c, &mut s, 1, &mut released, Purpose::Normal)
+            .unwrap();
         let ptrs = pointers(&mut t, &mut c, &mut s);
         assert!(ptrs.len() > 3);
         for p in ptrs.values() {
@@ -817,7 +826,7 @@ fn deep_tree(count: u64, seed: u64) -> usize {
         if (i + 1) % 2_000 == 0 || i + 1 == count {
             commit += 1;
             let mut released = Vec::new();
-            t.write_dirty(&mut c, &mut s, commit, &mut released)
+            t.write_dirty(&mut c, &mut s, commit, &mut released, Purpose::Normal)
                 .unwrap();
             free_released(&mut s, &released, commit);
             s.flush().unwrap();
@@ -825,7 +834,7 @@ fn deep_tree(count: u64, seed: u64) -> usize {
     }
     let mut released = Vec::new();
     let root = t
-        .write_dirty(&mut c, &mut s, commit + 1, &mut released)
+        .write_dirty(&mut c, &mut s, commit + 1, &mut released, Purpose::Normal)
         .unwrap();
     assert!(released.is_empty());
     let height = usize::from(root.level) + 1;

@@ -38,7 +38,9 @@
 //! - of at most `INLINE_MAX` bytes with page 0 dirty: page 0's first `size` bytes become its
 //!   `TY_INLINE` item, no data block;
 //! - otherwise each 128 KiB window with dirty pages: all 32 dirty, one BIG extent; else one
-//!   1-block extent per dirty page that starts inside the file.
+//!   1-block extent per dirty page that starts inside the file. (A whole window goes one block
+//!   a page too when its BIG extent would take a chunk place the reserved metadata needs:
+//!   `Alloc::big_fits`, pool.rs "Space".)
 //!
 //! A window's pages leave memory once its extent is in the tree, so a retried phase goes on
 //! where it stopped. The data blocks are allocated with the allocator's log off (pool.rs), so
@@ -66,7 +68,7 @@
 //! whose blocks the allocator does not hold as allocated, not pending, in a DATA chunk, is not
 //! released: it leaks (the check finds it), and the pool goes on.
 
-use crate::allocator::Purpose;
+use crate::allocator::{Need, Purpose};
 use crate::chunks::ChunkKind;
 use crate::format::{BlockPtr, KIND_DATA, Key, Node, TY_EXTENT, TY_INLINE};
 use crate::object::Inode;
@@ -426,6 +428,7 @@ impl<D: Disk> Pool<D> {
         let mut st = Self::stage(vol, obj, inode.size);
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
+        self.reserve(Need::call(st.pages.len() as u64, 0), Purpose::Normal)?;
         inode.size = inode.size.max(end);
         inode.mtime = now_ns;
         inode.ctime = now_ns;
@@ -452,14 +455,21 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         }
         let mut st = Self::stage(vol, obj, inode.size);
+        let pages = |st: &Stage| st.pages.len() as u64;
         let cut = if size < inode.size {
             self.stage_inline(&mut st)?;
             self.stage_end(&mut st, size)?;
+            // What it lets go of: the extents from the new end on, and the one holding the end.
+            let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
+            let past = self.count_extents(vol, obj, size)?;
+            let need = Need::call(pages(&st), past.saturating_add(held));
+            self.reserve(need, Purpose::Freeing)?;
             Some(size)
         } else {
             if size > INLINE_MAX as u64 {
                 self.stage_inline(&mut st)?;
             }
+            self.reserve(Need::call(pages(&st), 0), Purpose::Normal)?;
             None
         };
         inode.size = size;
@@ -467,6 +477,27 @@ impl<D: Disk> Pool<D> {
         inode.ctime = now_ns;
         let r = self.apply(st, &inode, cut, None);
         self.settled(r)
+    }
+
+    /// How many extents file `obj` has from file offset `from` on: what a call that removes
+    /// them lets go of in the commit (module header "Space" of pool.rs).
+    pub(crate) fn count_extents(
+        &mut self,
+        vol: VolId,
+        obj: ObjId,
+        from: u64,
+    ) -> Result<u64, Error> {
+        let end = extents_end(obj);
+        let mut at = extent_key(obj, from);
+        let mut count = 0u64;
+        loop {
+            let items = self.frange(vol, obj, &at, &end, 64)?;
+            count = count.saturating_add(items.len() as u64);
+            match items.last().and_then(|(k, _)| k.off.checked_add(1)) {
+                Some(next) if items.len() == 64 => at = extent_key(obj, next),
+                _ => return Ok(count),
+            }
+        }
     }
 
     fn stage(vol: VolId, obj: ObjId, size: u64) -> Stage {
@@ -699,7 +730,9 @@ impl<D: Disk> Pool<D> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if pages.len() == WINDOW_EXTENTS {
+            // A whole window is one BIG extent, unless its 32 blocks would take a chunk place the
+            // reserved metadata needs (pool.rs "Space"): then one block per page.
+            if pages.len() == WINDOW_EXTENTS && self.store.space().big_fits(BIG) {
                 let mut bytes = Vec::with_capacity(WINDOW as usize);
                 for i in &pages {
                     let page = self.dirt(vol, obj).and_then(|d| d.pages.get(i));
@@ -737,7 +770,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<(), Error> {
         let p = self
             .store
-            .write_new(ChunkKind::Data, bytes, n, 0, KIND_DATA, Purpose::Normal)?;
+            .write_new(ChunkKind::Data, bytes, n, 0, KIND_DATA, Purpose::Freeing)?;
         self.vput(vol, extent_key(obj, off), &encode_extent(&p))
     }
 

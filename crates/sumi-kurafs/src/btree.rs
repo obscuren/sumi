@@ -954,22 +954,24 @@ impl Tree {
         Ok(out)
     }
 
-    /// Writes every dirty node bottom-up as commit `commit` and returns the new root pointer;
-    /// pushes onto `released` the old pointer of every node replaced or dropped since the last
-    /// call, each once. With nothing dirty: the current root, nothing released. On an error the
-    /// nodes written so far stay written (their parents point at them) and their old pointers
-    /// wait for the next call.
+    /// Writes every dirty node bottom-up as commit `commit`, allocating with `purpose` (a
+    /// commit's writes draw on what the calls reserved: `Freeing`), and returns the new root
+    /// pointer; pushes onto `released` the old pointer of every node replaced or dropped since
+    /// the last call, each once. With nothing dirty: the current root, nothing released. On an
+    /// error the nodes written so far stay written (their parents point at them) and their old
+    /// pointers wait for the next call.
     pub(crate) fn write_dirty<D: Disk>(
         &mut self,
         cache: &mut NodeCache,
         store: &mut Store<D>,
         commit: u64,
         released: &mut Vec<BlockPtr>,
+        purpose: Purpose,
     ) -> Result<BlockPtr, Error> {
         let root = match self.root {
             NodeRef::Disk(ptr) => ptr,
             NodeRef::Dirty(i) => {
-                let ptr = self.write_node(cache, store, i, commit, 0)?;
+                let ptr = self.write_node(cache, store, i, commit, 0, purpose)?;
                 self.root = NodeRef::Disk(ptr);
                 ptr
             }
@@ -1248,6 +1250,7 @@ impl Tree {
         at: usize,
         commit: u64,
         depth: usize,
+        purpose: Purpose,
     ) -> Result<BlockPtr, Error> {
         if depth > MAX_HEIGHT {
             return Err(Error::Invalid);
@@ -1264,7 +1267,7 @@ impl Tree {
             let Some(NodeRef::Dirty(c)) = child else {
                 continue;
             };
-            let ptr = self.write_node(cache, store, c, commit, depth + 1)?;
+            let ptr = self.write_node(cache, store, c, commit, depth + 1, purpose)?;
             match cache.body_mut(at)? {
                 Body::Interior { items, .. } => {
                     items.get_mut(pos).ok_or(Error::Invalid)?.1 = NodeRef::Disk(ptr);
@@ -1279,14 +1282,7 @@ impl Tree {
         } else {
             ChunkKind::Meta
         };
-        let ptr = store.write_new(
-            kind,
-            &bytes,
-            commit,
-            node.level(),
-            KIND_NODE,
-            Purpose::Normal,
-        )?;
+        let ptr = store.write_new(kind, &bytes, commit, node.level(), KIND_NODE, purpose)?;
         let done = cache.take(at)?;
         self.freed.extend(done.old);
         cache.put_clean(ptr, self.id, node);
