@@ -1,12 +1,21 @@
-//! The Kura boot's test program (phase 10 stage 2, Task C1): the Kura Filesystem library on
-//! Sumi. It reads the clock (`/dev/rtc0`), then opens the pool on the disk xtask made: the
-//! partition the disk's GPT names as Kura's, read through `/dev/blk0` ([`BlkDisk`]), read-write.
-//! It logs `pool opened at commit <n>` and exits 0; on any failure it logs `FAILED: <what>` and
-//! exits 1.
+//! The Kura boot's test program (phase 10 stage 2, Tasks C1 and C2): the Kura Filesystem library
+//! on Sumi, over two boots on one disk. It reads the clock (`/dev/rtc0`), then opens the pool on
+//! the disk xtask made: the partition the disk's GPT names as Kura's, read through `/dev/blk0`
+//! ([`BlkDisk`]), read-write, and logs `pool opened at commit <n>`. Then:
+//! - with no volume `kuratest` (the first boot, [`first_boot`]): it makes the volume, `data`
+//!   and `note`, commits (`wrote commit <n>`), makes `uncommitted` without committing
+//!   (`uncommitted change made`) and waits for ever, never exiting, while xtask kills QEMU: the
+//!   cut;
+//! - with it (the second boot, [`second_boot`]): it reads `data` and `note` back, finds
+//!   `uncommitted` gone, runs the check, appends to `note`, commits (`read back passed, commit
+//!   <n>`) and exits 0.
+//!
+//! On any failure it logs `FAILED: <what>` and exits 1.
 //!
 //! Bootstrap: `debug_log`, `ns`.
 //!
-//! Exit codes: 0 the pool opened; 1 a step failed; 2 a bootstrap handle is missing.
+//! Exit codes: 0 the second boot read everything back; 1 a step failed; 2 a bootstrap handle is
+//! missing. The first boot does not exit.
 #![no_std]
 #![no_main]
 
@@ -14,10 +23,16 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::convert::Infallible;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_kurafs::gpt::{self, KURA_POOL_TYPE};
-use sumi_kurafs::{Disk, DiskError, Mode, Partition, Pool, SECTOR};
+use sumi_kurafs::{
+    Disk, DiskError, Mode, ObjId, ObjKind, Owner, Partition, Pool, ROOT_OBJ, SECTOR, VolId,
+    VolumeKind,
+};
 use sumi_proto::block::{self, AttachVmo, Attached, Flush, GetInfo, Info, Io};
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::rtc::{GetTime, Time};
@@ -25,8 +40,8 @@ use sumi_proto::{BAD_PATH, BUSY, OK, Status};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Handle, SIG_SIGNALED, bootstrap, call, clock_get, deadline_after, debug_format, debug_write,
-    handle_close, handle_duplicate, ns, rights, timer_create, timer_set, vmo_create, vmo_read,
-    vmo_write, wait_one,
+    handle_close, handle_duplicate, ns, random_get, rights, timer_create, timer_set, vmo_create,
+    vmo_read, vmo_write, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -342,6 +357,167 @@ fn rtc_now_ns() -> Result<u64, String> {
         .ok_or_else(|| "clock".to_string())
 }
 
+/// Its volume (plan "Fixed names and numbers").
+const VOLUME: &str = "kuratest";
+/// The length of its file `data`.
+const DATA_LEN: u64 = 200_000;
+/// Its file `note` after the first boot's commit.
+const NOTE_1: &str = "written on Sumi, boot 1\n";
+/// What the second boot appends to `note`.
+const NOTE_2: &str = "read back on Sumi, boot 2\n";
+/// The length of the file `uncommitted` (bytes of [`UNCOMMITTED_BYTE`]), never committed.
+const UNCOMMITTED_LEN: usize = 4096;
+const UNCOMMITTED_BYTE: u8 = 0xAB;
+/// The most of `note` read back (it is far shorter; a longer one differs anyway).
+const NOTE_MAX: u64 = 4096;
+/// The volume's root directory's owner.
+const ROOT_OWNER: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o755,
+};
+/// Each file's owner.
+const FILE_OWNER: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o644,
+};
+
+/// Byte `i` of the file `data`.
+fn pattern(i: u64) -> u8 {
+    (i.wrapping_mul(31) ^ (i >> 12)) as u8
+}
+
+type KuraPool = Pool<Partition<BlkDisk>>;
+
+/// Makes file `name` in `vol`'s root directory and writes `bytes` into it at 0, at `now`.
+fn create_file(
+    pool: &mut KuraPool,
+    vol: VolId,
+    name: &str,
+    bytes: &[u8],
+    now: u64,
+) -> Result<ObjId, String> {
+    let obj = pool
+        .create(
+            vol,
+            ROOT_OBJ,
+            name.as_bytes(),
+            ObjKind::File,
+            FILE_OWNER,
+            now,
+        )
+        .map_err(|e| format!("create {name}: {e:?}"))?;
+    let n = pool
+        .write(vol, obj, 0, bytes, now)
+        .map_err(|e| format!("write {name}: {e:?}"))?;
+    if n != bytes.len() {
+        return Err(format!("write {name}: {n} of {} bytes", bytes.len()));
+    }
+    Ok(obj)
+}
+
+/// The first boot (no volume yet): makes the volume, `data` and `note`, commits and logs
+/// `wrote commit <n>`; then makes `uncommitted` without committing, logs `uncommitted change
+/// made`, and waits for ever. It never commits again and never exits, so after the commit
+/// nothing can reach the disk but what that change writes (the library keeps it in memory
+/// until a commit: data.rs "Dirty data"), and QEMU is killed on that line: the cut. Returns
+/// only on a failure.
+fn first_boot(pool: &mut KuraPool, log: Handle) -> Result<Infallible, String> {
+    let now = rtc_now_ns()?;
+    let mut uuid = [0u8; 16];
+    random_get(&mut uuid).map_err(|e| format!("random: {e:?}"))?;
+    let vol = pool
+        .create_volume(VOLUME, uuid, VolumeKind::File, ROOT_OWNER, now)
+        .map_err(|e| format!("create volume {VOLUME}: {e:?}"))?;
+    let data: Vec<u8> = (0..DATA_LEN).map(pattern).collect();
+    create_file(pool, vol, "data", &data, now)?;
+    create_file(pool, vol, "note", NOTE_1.as_bytes(), now)?;
+    let n = pool
+        .commit(rtc_now_ns()?)
+        .map_err(|e| format!("commit: {e:?}"))?;
+    let _ = debug_format(log, format_args!("wrote commit {n}"));
+    let now = rtc_now_ns()?;
+    create_file(
+        pool,
+        vol,
+        "uncommitted",
+        &[UNCOMMITTED_BYTE; UNCOMMITTED_LEN],
+        now,
+    )?;
+    let _ = debug_format(log, format_args!("uncommitted change made"));
+    loop {
+        sleep(3600 * SECOND);
+    }
+}
+
+/// File `name` in `vol`'s root directory (`no file <name>` when there is none).
+fn find(pool: &mut KuraPool, vol: VolId, name: &str) -> Result<ObjId, String> {
+    pool.lookup(vol, ROOT_OBJ, name.as_bytes())
+        .map_err(|e| format!("lookup {name}: {e:?}"))?
+        .ok_or_else(|| format!("no file {name}"))
+}
+
+/// The second boot (the volume is there): reads `data` and `note` back, finds `uncommitted`
+/// gone, runs the check, appends [`NOTE_2`] to `note` and commits: the commit's number.
+fn second_boot(pool: &mut KuraPool, vol: VolId) -> Result<u64, String> {
+    let data = find(pool, vol, "data")?;
+    let size = pool
+        .stat(vol, data)
+        .map_err(|e| format!("stat data: {e:?}"))?
+        .size;
+    let want = usize::try_from(DATA_LEN).map_err(|_| "data length".to_string())?;
+    let mut got = vec![0u8; want];
+    let n = pool
+        .read(vol, data, 0, &mut got)
+        .map_err(|e| format!("read data: {e:?}"))?;
+    let differs = got
+        .get(..n)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .find(|&(i, &b)| b != pattern(i as u64))
+        .map(|(i, _)| i as u64);
+    // A shorter file differs where it ends, a longer one where `data` should.
+    if let Some(at) = differs.or_else(|| (size != DATA_LEN).then(|| size.min(DATA_LEN))) {
+        return Err(format!("data differs at {at}"));
+    }
+    let note = find(pool, vol, "note")?;
+    let size = pool
+        .stat(vol, note)
+        .map_err(|e| format!("stat note: {e:?}"))?
+        .size;
+    let mut text = vec![0u8; usize::try_from(size.min(NOTE_MAX)).unwrap_or(0)];
+    let n = pool
+        .read(vol, note, 0, &mut text)
+        .map_err(|e| format!("read note: {e:?}"))?;
+    text.truncate(n);
+    if text != NOTE_1.as_bytes() {
+        return Err(format!("note is {:?}", String::from_utf8_lossy(&text)));
+    }
+    if pool
+        .lookup(vol, ROOT_OBJ, b"uncommitted")
+        .map_err(|e| format!("lookup uncommitted: {e:?}"))?
+        .is_some()
+    {
+        return Err("uncommitted change survived".to_string());
+    }
+    match pool.check() {
+        Ok(report) if report.is_clean() => {}
+        Ok(report) => return Err(format!("check: {report:?}")),
+        Err(e) => return Err(format!("check: {e:?}")),
+    }
+    let now = rtc_now_ns()?;
+    let n = pool
+        .write(vol, note, NOTE_1.len() as u64, NOTE_2.as_bytes(), now)
+        .map_err(|e| format!("write note: {e:?}"))?;
+    if n != NOTE_2.len() {
+        return Err(format!("write note: {n} of {} bytes", NOTE_2.len()));
+    }
+    pool.commit(rtc_now_ns()?)
+        .map_err(|e| format!("commit: {e:?}"))
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -354,17 +530,33 @@ fn main() -> i64 {
     };
     VIEW.store(view.0, Ordering::Relaxed);
     let opened = (|| {
-        // The clock first: Task C2 stamps its commits with it; read once here so that a clock
-        // this program cannot use fails before the pool is opened.
+        // The clock first: read once here so that a clock this program cannot use fails
+        // before the pool is opened.
         rtc_now_ns()?;
         open_pool()
     })();
-    match opened {
-        Ok(pool) => {
-            let _ = debug_format(
-                log,
-                format_args!("pool opened at commit {}", pool.last_commit()),
-            );
+    let mut pool = match opened {
+        Ok(pool) => pool,
+        Err(what) => {
+            let _ = debug_format(log, format_args!("FAILED: {what}"));
+            return 1;
+        }
+    };
+    let _ = debug_format(
+        log,
+        format_args!("pool opened at commit {}", pool.last_commit()),
+    );
+    let ran = match pool.volume(VOLUME) {
+        Ok(None) => match first_boot(&mut pool, log) {
+            Ok(never) => match never {},
+            Err(what) => Err(what),
+        },
+        Ok(Some(vol)) => second_boot(&mut pool, vol),
+        Err(e) => Err(format!("volume {VOLUME}: {e:?}")),
+    };
+    match ran {
+        Ok(n) => {
+            let _ = debug_format(log, format_args!("read back passed, commit {n}"));
             0
         }
         Err(what) => {

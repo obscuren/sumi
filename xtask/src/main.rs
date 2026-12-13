@@ -918,32 +918,149 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 /// Seconds the services boot may take.
 const SERVICES_BOOT_TIMEOUT: u64 = 300;
 
-/// The Kura boot's script (phase 10 stage 2, Task C1): `kuratest` opens the pool on the Kura
-/// disk xtask made, through `/dev/blk0`.
-const KURA_BOOT: &[qemu::Step] = &[qemu::Step::Expect {
+/// The Kura boot's first boot (phase 10 stage 2, Task C2): on the new disk `kuratest` writes
+/// its volume and commits, then makes a change it never commits; QEMU is killed on that line
+/// ([`qemu::run_until`] kills it once the script is done): the cut.
+const KURA_BOOT_1: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "kuratest",
+        text: "wrote commit",
+    },
+    qemu::Step::Expect {
+        tag: "kuratest",
+        text: "uncommitted change made",
+    },
+];
+
+/// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]).
+const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[("kuratest", "FAILED")];
+
+/// The Kura boot's second boot, on the first boot's disk as the cut left it: `kuratest` reads
+/// everything back, finds the uncommitted change gone, and commits again.
+const KURA_BOOT_2: &[qemu::Step] = &[qemu::Step::Expect {
     tag: "kuratest",
-    text: "pool opened at commit",
+    text: "read back passed",
 }];
 
-/// Lines that fail the Kura boot at once (besides [`SERVICES_FAIL_ON`]).
-const KURA_BOOT_FAIL_ON: &[(&str, &str)] = &[("kuratest", "FAILED")];
+/// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a second
+/// boot that writes the volume again found no volume, so the first boot's commit was lost.
+const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] =
+    &[("kuratest", "FAILED"), ("kuratest", "wrote commit")];
 
-/// Boots the normal kernel with the Kura ramdisk (`image`: `user/testconf/kura.conf` and
-/// `kuratest`) with a new Kura disk ([`kura_boot_files`], replacing the `SUMI` disk of
-/// `place`), and checks [`KURA_BOOT`].
-fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<(), String> {
+/// What `kuratest` writes (plan "Fixed names and numbers"): its volume.
+const KURATEST_VOLUME: &str = "kuratest";
+/// The length of its file `data`.
+const KURATEST_DATA_LEN: u64 = 200_000;
+/// Its file `note` after the first boot's commit, and what the second boot appends.
+const KURATEST_NOTE_1: &str = "written on Sumi, boot 1\n";
+const KURATEST_NOTE_2: &str = "read back on Sumi, boot 2\n";
+
+/// Byte `i` of `kuratest`'s file `data`.
+fn kuratest_pattern(i: u64) -> u8 {
+    (i.wrapping_mul(31) ^ (i >> 12)) as u8
+}
+
+/// The Kura boot (phase 10 stage 2, Task C2): two boots of the normal kernel with the Kura
+/// ramdisk (`image`: `user/testconf/kura.conf` and `kuratest`) on one Kura disk. The first gets
+/// a new disk ([`kura_boot_files`], replacing the `SUMI` disk in `place`'s directory) and runs
+/// [`KURA_BOOT_1`] to the cut; the second boots from the same disk, untouched in between
+/// ([`image::assemble`] writes only the ESP and the firmware's variables), and runs
+/// [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once both are
+/// done the disk is checked on the Mac ([`kura_disk_differences`]). `Err` if a boot failed;
+/// else what differed on the disk, a line each (none: the boot passed).
+fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
+    // The one fresh image: neither boot below writes the disk file but QEMU.
     let files = kura_boot_files(place.root, name)?;
-    image::assemble(place.root, image, "", None, &files)?;
-    let cmd = qemu::headless_command(place.root, &files, qemu::CORES);
-    qemu::run_until(
-        cmd,
-        KURA_BOOT,
-        &fail_on(KURA_BOOT_FAIL_ON),
-        false,
-        Duration::from_secs(SERVICES_BOOT_TIMEOUT),
-        None,
-        &place.console,
-    )
+    let boots = [
+        ("boot 1 (write, cut)", KURA_BOOT_1, KURA_BOOT_1_FAIL_ON),
+        ("boot 2 (read back)", KURA_BOOT_2, KURA_BOOT_2_FAIL_ON),
+    ];
+    for (which, script, extra) in boots {
+        image::assemble(place.root, image, "", None, &files)?;
+        let cmd = qemu::headless_command(place.root, &files, qemu::CORES);
+        qemu::run_until(
+            cmd,
+            script,
+            &fail_on(extra),
+            false,
+            Duration::from_secs(SERVICES_BOOT_TIMEOUT),
+            None,
+            &place.console,
+        )
+        .map_err(|e| format!("{which}: {e}"))?;
+    }
+    Ok(kura_disk_differences(&place.root.join(&files.disk)))
+}
+
+/// What `kuratest`'s two boots should leave on the Kura disk at `path`, checked read-only on
+/// the Mac: the pool checks clean; volume [`KURATEST_VOLUME`] holds `data`, exactly
+/// [`KURATEST_DATA_LEN`] bytes of [`kuratest_pattern`], and `note`, exactly
+/// [`KURATEST_NOTE_1`] then [`KURATEST_NOTE_2`]; and no `uncommitted`. Each difference is a line.
+fn kura_disk_differences(path: &Path) -> Vec<String> {
+    use sumi_kurafs::{Mode, ROOT_OBJ};
+    let mut pool = match kura::open_pool(path, Mode::ReadOnly) {
+        Ok(pool) => pool,
+        Err(e) => return vec![e],
+    };
+    let mut differences = Vec::new();
+    match pool.check() {
+        Ok(report) if report.is_clean() => {}
+        Ok(report) => differences.push(format!("the check is not clean: {report:?}")),
+        Err(e) => differences.push(format!("the check failed: {e:?}")),
+    }
+    let vol = match pool.volume(KURATEST_VOLUME) {
+        Ok(Some(vol)) => vol,
+        Ok(None) => {
+            differences.push(format!("no volume {KURATEST_VOLUME}"));
+            return differences;
+        }
+        Err(e) => {
+            differences.push(format!("volume {KURATEST_VOLUME}: {e:?}"));
+            return differences;
+        }
+    };
+    // A file's whole contents (one byte past `len` asked for, to see a longer file).
+    let mut contents = |name: &str, len: usize| -> Result<Vec<u8>, String> {
+        let obj = match pool.lookup(vol, ROOT_OBJ, name.as_bytes()) {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return Err(format!("no file {name}")),
+            Err(e) => return Err(format!("lookup of {name}: {e:?}")),
+        };
+        let mut buf = vec![0u8; len + 1];
+        let n = pool
+            .read(vol, obj, 0, &mut buf)
+            .map_err(|e| format!("read of {name}: {e:?}"))?;
+        buf.truncate(n);
+        Ok(buf)
+    };
+    let want: Vec<u8> = (0..KURATEST_DATA_LEN).map(kuratest_pattern).collect();
+    match contents("data", want.len()) {
+        Ok(data) if data.len() != want.len() => differences.push(format!(
+            "data is {} bytes, not {KURATEST_DATA_LEN}",
+            data.len()
+        )),
+        Ok(data) => {
+            if let Some(at) = data.iter().zip(&want).position(|(a, b)| a != b) {
+                differences.push(format!("data differs at {at}"));
+            }
+        }
+        Err(e) => differences.push(e),
+    }
+    let note = format!("{KURATEST_NOTE_1}{KURATEST_NOTE_2}");
+    match contents("note", note.len()) {
+        Ok(got) if got == note.as_bytes() => {}
+        Ok(got) => differences.push(format!(
+            "note is {:?}, not {note:?}",
+            String::from_utf8_lossy(&got)
+        )),
+        Err(e) => differences.push(e),
+    }
+    match pool.lookup(vol, ROOT_OBJ, b"uncommitted") {
+        Ok(None) => {}
+        Ok(Some(_)) => differences.push("the uncommitted change survived the cut".into()),
+        Err(e) => differences.push(format!("lookup of uncommitted: {e:?}")),
+    }
+    differences
 }
 
 /// The services boot's QEMU monitor socket (for `Step::Monitor`), in its boot directory.
@@ -6927,10 +7044,18 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
-    // Phase 10 stage 2, Task C1: Kura on Sumi, on a Kura disk of its own.
+    // Phase 10 stage 2, Tasks C1 and C2: Kura on Sumi, on a Kura disk of its own; two boots
+    // with a cut between them, and the disk checked on the Mac.
     boots.push(boot(root, live, "kura".into(), move |_, place, o| {
         match kura_boot_check(place, kura, "kura") {
-            Ok(()) => o.pass("xtask: kura boot passed".into()),
+            Ok(differences) if differences.is_empty() => {
+                o.pass("xtask: kura boot passed (two boots, the disk checks on the Mac)".into())
+            }
+            Ok(differences) => {
+                for d in differences {
+                    o.fail(format!("xtask: kura boot: the disk after two boots: {d}"));
+                }
+            }
             Err(e) => o.fail(format!("xtask: kura boot failed: {e}")),
         }
         Ok(())
