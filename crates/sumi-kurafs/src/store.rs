@@ -102,14 +102,14 @@ impl<D: Disk> Store<D> {
     }
 
     /// See [`Alloc::new_chunk`].
-    // For the tests, and Task 7's file data.
+    // For the tests (file data is allocated through `write_new`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_chunk(&mut self, kind: ChunkKind) -> Result<u64, Error> {
         self.alloc.new_chunk(kind)
     }
 
     /// See [`Alloc::alloc`].
-    // For the tests, and Task 7's file data.
+    // For the tests (file data is allocated through `write_new`).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn alloc(
         &mut self,

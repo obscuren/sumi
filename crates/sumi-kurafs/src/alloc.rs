@@ -301,6 +301,19 @@ impl Alloc {
         Ok(())
     }
 
+    /// Whether [`Alloc::release`] would take `addr..addr + blocks`: one extent of a `kind`
+    /// chunk, every block allocated, none pending. (File data is released without being read;
+    /// a pointer that fails this is not released: Task 7.)
+    pub(crate) fn releasable(&self, kind: ChunkKind, addr: u64, blocks: u16) -> bool {
+        let Ok((index, off, n)) = self.split(addr, blocks) else {
+            return false;
+        };
+        self.spaces
+            .get(&index)
+            .is_some_and(|s| s.kind == kind && s.all(off, n, true))
+            && !self.overlaps_pending(addr, n)
+    }
+
     /// [`Alloc::release`], and the extent is to be wiped (every copy zeroed) before it is made
     /// free.
     pub(crate) fn release_wipe(

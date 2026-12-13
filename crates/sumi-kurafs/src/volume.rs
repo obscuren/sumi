@@ -25,11 +25,13 @@
 //! # The volume phase
 //!
 //! A commit writes the volume trees first, before the pool's own metadata (pool.rs
-//! `write_trees`), with the allocator's log off: what they allocate is in the commit's bitmaps,
-//! so open never walks a volume tree. Each changed volume's tree is written, its `TY_VOLUME`
-//! item updated with the new root, and every node it replaced retired under the commit (pending
-//! until no kept root needs it). A [`VolumeKind::Service`] volume's blocks are retired with the
-//! wipe flag (spec §21.2): every copy is zeroed, and that flushed, before the block becomes free.
+//! `write_trees`), with the allocator's log off: first the files' dirty pages go into the trees
+//! as extents or inline items (data.rs), then the trees are written; what they allocate is in
+//! the commit's bitmaps, so open never walks a volume tree. Each changed volume's tree is
+//! written, its `TY_VOLUME` item updated with the new root, and every node it replaced retired
+//! under the commit (pending until no kept root needs it). A [`VolumeKind::Service`] volume's
+//! blocks are retired with the wipe flag (spec §21.2): every copy is zeroed, and that flushed,
+//! before the block becomes free.
 //!
 //! # Removing a volume
 //!
@@ -40,10 +42,12 @@
 //! releasing at most [`VOLUME_FREE_PER_COMMIT`] blocks (a service volume's with the wipe flag),
 //! and saves the cursor; a node is released only after everything below it, so a resume after a
 //! reboot reads only blocks not released yet, however long the walk takes. When the root is
-//! released the item goes; the next dead volume waits for the next commit. (Task 7 releases the
-//! extents' data blocks in the same walk.)
+//! released the item goes; the next dead volume waits for the next commit. The walk also releases
+//! the file data of the extents in each leaf it visits (data.rs), and its budget counts their
+//! blocks: a leaf is weighed (1 + its extents' blocks) before it is visited.
 
 use crate::btree::{Tree, drain};
+use crate::data::{Dirt, leaf_extents, weigh};
 use crate::dir::{bucket, scan_bucket};
 use crate::format::{BlockPtr, Key, TY_DEAD_VOLUME, TY_VOLUME, TY_VOLUME_NAME, VOLUME_TREE_BASE};
 use crate::object::{Inode, inode_key};
@@ -115,6 +119,11 @@ pub(crate) struct Vol {
     pub(crate) disk_root: Option<BlockPtr>,
     /// The item changed since the last commit (`next_obj`).
     pub(crate) dirty: bool,
+    /// File data not written yet, by object id (data.rs).
+    pub(crate) data: BTreeMap<u64, Dirt>,
+    /// Data extents let go since the last commit, which releases them (data.rs). Every one is
+    /// in the root last committed, so a removed volume drops them: its walk releases them.
+    pub(crate) let_go: Vec<BlockPtr>,
     room: Room,
 }
 
@@ -297,6 +306,8 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
         tree: Tree::open(tree_id(id).ok()?, root),
         disk_root: Some(root),
         dirty: false,
+        data: BTreeMap::new(),
+        let_go: Vec::new(),
         room: Room {
             limit: rd64(v, o + 129)?,
             reserve: rd64(v, o + 137)?,
@@ -472,6 +483,8 @@ impl<D: Disk> Pool<D> {
                 tree,
                 disk_root: None,
                 dirty: true,
+                data: BTreeMap::new(),
+                let_go: Vec::new(),
                 room: Room::ZERO,
             },
         );
@@ -616,9 +629,11 @@ impl<D: Disk> Pool<D> {
             .map_err(|e| in_vol(e, vol, None))
     }
 
-    /// The volume phase of commit `n` (module header): every changed volume tree written, its
-    /// item updated, what it replaced retired; then the dead volumes' walk.
+    /// The volume phase of commit `n` (module header): the files' dirty data written into their
+    /// volume trees (data.rs), every changed volume tree written, its item updated, what it
+    /// replaced retired; then the dead volumes' walk.
     pub(crate) fn write_volumes(&mut self, n: u64) -> Result<(), Error> {
+        self.write_data(n)?;
         let ids: Vec<u64> = self
             .vols
             .live
@@ -657,6 +672,7 @@ impl<D: Disk> Pool<D> {
         let d = d.clone();
         let mut cursor = d.cursor;
         let mut visited: Vec<BlockPtr> = Vec::new();
+        let mut data: Vec<BlockPtr> = Vec::new();
         let budget = self.vols.budget();
         let done = drain(
             &mut self.store,
@@ -664,14 +680,19 @@ impl<D: Disk> Pool<D> {
             &d.root,
             &mut cursor,
             budget,
-            &mut |p, _| {
+            &weigh,
+            &mut |p, node| {
                 visited.push(*p);
+                data.extend(node.map(leaf_extents).unwrap_or_default());
                 Ok(())
             },
         )?;
         let wipe = d.kind == VolumeKind::Service;
         for p in visited {
             self.retire(p, n, wipe)?;
+        }
+        for p in data {
+            self.free_data(p, n, wipe)?;
         }
         if done {
             self.vols.dead.remove(&id);
@@ -724,8 +745,27 @@ impl<D: Disk> Pool<D> {
         Ok(out)
     }
 
-    /// Every node of dead volume `v`'s tree not released yet.
-    pub(crate) fn dead_blocks(&mut self, v: VolId) -> Result<Vec<BlockPtr>, Error> {
+    /// The file data extents of live volume `v`'s tree as last written.
+    pub(crate) fn vol_data(&mut self, v: VolId) -> Result<Vec<BlockPtr>, Error> {
+        let vol = self.vols.live.get_mut(&v.0).ok_or(Error::NotFound)?;
+        let mut out = Vec::new();
+        vol.tree.walk(
+            &mut self.cache,
+            &mut self.store,
+            &mut |_, node| match node {
+                Some(node) => {
+                    out.extend(leaf_extents(node));
+                    Ok(())
+                }
+                None => Err(Error::Invalid),
+            },
+        )?;
+        Ok(out)
+    }
+
+    /// Every node of dead volume `v`'s tree not released yet, and (with `data`) the file data
+    /// extents of its leaves.
+    fn dead_ptrs(&mut self, v: VolId, data: bool) -> Result<Vec<BlockPtr>, Error> {
         let d = self.vols.dead.get(&v.0).ok_or(Error::NotFound)?.clone();
         let mut cursor = d.cursor;
         let mut out = Vec::new();
@@ -735,25 +775,41 @@ impl<D: Disk> Pool<D> {
             &d.root,
             &mut cursor,
             u64::MAX,
+            &|_| 1,
             &mut |p, node| {
-                node.ok_or(Error::Invalid)?;
+                let node = node.ok_or(Error::Invalid)?;
                 out.push(*p);
+                if data {
+                    out.extend(leaf_extents(node));
+                }
                 Ok(())
             },
         )?;
         Ok(out)
     }
 
-    /// Every block the volumes reach: the live trees and what the dead ones hold still.
+    /// Every node of dead volume `v`'s tree not released yet.
+    pub(crate) fn dead_blocks(&mut self, v: VolId) -> Result<Vec<BlockPtr>, Error> {
+        self.dead_ptrs(v, false)
+    }
+
+    /// Everything dead volume `v` still holds: its nodes not released yet and their file data.
+    pub(crate) fn dead_held(&mut self, v: VolId) -> Result<Vec<BlockPtr>, Error> {
+        self.dead_ptrs(v, true)
+    }
+
+    /// Every block the volumes reach: the live trees with their file data, and what the dead
+    /// ones hold still.
     pub(crate) fn volume_blocks(&mut self) -> Result<Vec<BlockPtr>, Error> {
         let mut out = Vec::new();
         let live: Vec<u64> = self.vols.live.keys().copied().collect();
         for id in live {
             out.extend(self.vol_blocks(VolId(id))?);
+            out.extend(self.vol_data(VolId(id))?);
         }
         let dead: Vec<u64> = self.vols.dead.keys().copied().collect();
         for id in dead {
-            out.extend(self.dead_blocks(VolId(id))?);
+            out.extend(self.dead_held(VolId(id))?);
         }
         Ok(out)
     }

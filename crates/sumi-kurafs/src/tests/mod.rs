@@ -1,5 +1,6 @@
 mod btree;
 mod cut;
+mod data;
 mod dir;
 mod disk;
 mod format;

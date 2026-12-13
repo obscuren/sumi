@@ -11,10 +11,11 @@
 //! # A commit (K3)
 //!
 //! Commit `N` (numbered above every root it could meet; see "Numbers"):
-//! 1. Writes every dirty tree with `birth = N`: first the *volume phase* (volume.rs: each changed
-//!    volume tree, its `TY_VOLUME` item updated, then one step of a dead volume's walk; Task 7
-//!    adds file data), then the bitmaps of the chunks whose allocation changed, then the chunk
-//!    tree and the pool tree, again and again until neither has anything left to write (below).
+//! 1. Writes every dirty tree with `birth = N`: first the *volume phase* (volume.rs: the files'
+//!    dirty pages written as extents or inline items (data.rs), each changed volume tree, its
+//!    `TY_VOLUME` item updated, then one step of a dead volume's walk), then the bitmaps of the
+//!    chunks whose allocation changed, then the chunk tree and the pool tree, again and again
+//!    until neither has anything left to write (below).
 //! 2. Flushes.
 //! 3. Writes the slot to ring A, then ring B, at position `N % 64`, and when it is due (ring.rs)
 //!    at a timed position too.
@@ -826,7 +827,7 @@ impl<D: Disk> Pool<D> {
     /// Step 1 of a commit: every dirty tree and bitmap written as commit `n`. On an error what
     /// was written stays written and a second call goes on from it.
     fn write_trees(&mut self, n: u64) -> Result<(), Error> {
-        // The volume phase (volume.rs; Task 7: file data), before the log is on: what it
+        // The volume phase (volume.rs, with the file data of data.rs), before the log is on: what it
         // allocates belongs in this commit's bitmaps. On a retry it goes on from the first
         // attempt (and the dead volumes' walk is not run twice).
         self.store.space_mut().set_logging(false);

@@ -185,8 +185,10 @@ impl<D: Disk> Pool<D> {
         self.vput(vol, inode_key(obj), &inode.encode())
     }
 
-    /// Removes every item of object `obj` (its inode; Task 7: its data, which it releases).
+    /// Removes every item of object `obj`: its inode, and its data, which the next commit
+    /// releases (data.rs; its dirty pages are forgotten).
     pub(crate) fn remove_object(&mut self, vol: VolId, obj: ObjId) -> Result<(), Error> {
+        self.vol_mut(vol)?.data.remove(&obj.0);
         let from = Key {
             obj: obj.0,
             ty: 0,
@@ -209,8 +211,9 @@ impl<D: Disk> Pool<D> {
             if items.is_empty() {
                 return Ok(());
             }
-            for (k, _) in items {
+            for (k, v) in items {
                 self.vdel(vol, &k)?;
+                self.drop_item(vol, &k, &v)?;
             }
         }
     }

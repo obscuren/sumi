@@ -7,6 +7,8 @@
 //! - `chunks`, `alloc.rs` (`allocator`), `store`: the block store: the chunk map, allocation
 //!   with a freeing margin, metadata written twice, reads that verify and repair.
 //! - `btree`: the copy-on-write B-tree every tree of the pool is.
+//! - `pool`, `volume`, `object`, `dir`, `data`: commits and the ring of kept roots, volumes,
+//!   objects, directories and file data.
 //!
 //! This file also holds the types every layer shares.
 #![no_std]
@@ -32,6 +34,7 @@ pub mod sim;
 mod allocator;
 mod btree;
 mod chunks;
+mod data;
 mod dir;
 mod object;
 mod pool;
@@ -55,6 +58,12 @@ pub const BLOCK: usize = 4096;
 pub const SECTOR: usize = 512;
 /// The smallest pool: 32 MiB.
 pub const MIN_POOL_BYTES: u64 = 32 << 20;
+/// The largest file whose bytes live in its volume's tree (`TY_INLINE`) instead of extents.
+pub const INLINE_MAX: usize = 1024;
+/// The blocks of a big extent (128 KiB); the other extents are of one block.
+pub const BIG: u16 = 32;
+/// The largest file: 16 TiB.
+pub const MAX_FILE: u64 = 1 << 44;
 
 /// A volume's id (from 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
