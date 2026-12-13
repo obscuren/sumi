@@ -637,6 +637,7 @@ dependencies = [
  "sumi-blit",
  "sumi-config",
  "sumi-elf",
+ "sumi-kurafs",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -709,6 +710,7 @@ dependencies = [
  "sumi-config",
  "sumi-elf",
  "sumi-initrd",
+ "sumi-kurafs",
  "sumi-sysimg",
  "sumi-tz",
 ]

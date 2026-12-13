@@ -4,16 +4,18 @@
 //! chunk places of 256 blocks, a margin of 230 blocks. Commits 10 s apart, so blocks released in
 //! one are free again 64 commits later (64 × 10 s is past the five minutes).
 
+use super::check::clean;
 use super::data::checked_newest;
-use super::pool::{MIB, S, opts};
+use super::pool::{MIB, S, opts, tkey};
 use super::volume::ROOT;
 use crate::allocator::{Alloc, COMMIT_RESERVE, Kinds, Need, Purpose, RESERVE_PER_OP};
 use crate::chunks::{CHUNK_MAX, ChunkKind, ChunkMap};
 use crate::format::BlockPtr;
 use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
+use crate::space::pages;
 use crate::{BIG, BLOCK, Error, Event, Mode, ObjId, ObjKind, ROOT_OBJ, VolId, VolumeKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
 use std::vec;
@@ -496,7 +498,7 @@ fn commit_never_runs_out() {
 fn refused_calls_go_through_after_a_commit() {
     // kurafsd's rule (pool.rs "Space"): on NoSpace, commit and make the call once more. A call
     // refused for room that pending blocks hold makes that commit shorten the keep (R18), so
-    // the retry finds them free. Seed 1: 214 of 224 retries go through (without R18: 163 of
+    // the retry finds them free. Seed 1: 207 of 216 retries go through (without R18: 163 of
     // 521); the rest are refused again for room the pool does not have.
     let tally = churn(2_000, 1, true);
     let refused: u64 = tally.values().map(|c| c[1]).sum();
@@ -551,12 +553,14 @@ fn data_reservations_count_new_pages() {
     commit(&mut p, &mut t);
     assert_eq!(shape(&mut p, v, f), vec![(0, BIG)]);
     let reserved = |p: &Pool<SimDisk>| p.store.space().reserved();
-    // After a commit only the commit's own reserve is held.
-    assert_eq!(reserved(&p), need(COMMIT_RESERVE, 0));
+    // After a commit only the commit's own reserve is held, and the bitmap pages the next
+    // commit rewrites (R32).
+    let held = need(COMMIT_RESERVE + p.freed_pages(), 0);
+    assert_eq!(reserved(&p), held);
     // A byte inside the BIG extent: its window is read and kept whole, BIG data blocks (and one
     // metadata block for every 15 pages, ceil(32 / 15) = 3).
     p.write(v, f, 5000, b"x", t).unwrap();
-    let mut want = need(COMMIT_RESERVE + RESERVE_PER_OP + 3, 32);
+    let mut want = need(held.meta + RESERVE_PER_OP + 3, 32);
     assert_eq!(reserved(&p), want);
     // More in the same window: no data block more.
     p.write(v, f, 70_000, &[1; 3], t).unwrap();
@@ -577,7 +581,7 @@ fn data_reservations_count_new_pages() {
     assert_eq!(reserved(&p), want);
     // The commit gives back what it did not use.
     commit(&mut p, &mut t);
-    assert_eq!(reserved(&p), need(COMMIT_RESERVE, 0));
+    assert_eq!(reserved(&p), need(COMMIT_RESERVE + p.freed_pages(), 0));
 }
 
 #[test]
@@ -703,7 +707,7 @@ fn freeing_calls_reserve_their_pending_lists() {
     p.create(v, ROOT_OBJ, b"d", ObjKind::Dir, ROOT, t).unwrap();
     commit(&mut p, &mut t);
     let reserved = |p: &Pool<SimDisk>| p.store.space().reserved();
-    let mut want = need(COMMIT_RESERVE, 0);
+    let mut want = need(COMMIT_RESERVE + p.freed_pages(), 0);
     assert_eq!(reserved(&p), want);
     // An unlink: one metadata block more for every 100 extents it lets go (248: 3).
     assert_eq!(extents(&mut p, v, a).len(), 248);
@@ -738,7 +742,7 @@ fn freeing_calls_reserve_their_pending_lists() {
     want.meta += 3 * RESERVE_PER_OP;
     assert_eq!(reserved(&p), want);
     commit(&mut p, &mut t);
-    assert_eq!(reserved(&p), need(COMMIT_RESERVE, 0));
+    assert_eq!(reserved(&p), need(COMMIT_RESERVE + p.freed_pages(), 0));
 }
 
 #[test]
@@ -1026,6 +1030,9 @@ fn commits_draw_below_the_margin() {
     while a.chunks().count(ChunkKind::Meta) < 2 || free_in(a, ChunkKind::Meta) > 180 {
         a.alloc(ChunkKind::Meta, 1, Purpose::Freeing).unwrap();
     }
+    // A commit that writes a tree records them (one with nothing else to write writes only its
+    // slot, R32).
+    p.test_put(tkey(1), b"record").unwrap();
     p.commit(t).unwrap();
     t += STEP;
     let mut p = reopen(p);
@@ -1118,6 +1125,76 @@ fn refused_write_shortens_the_keep() {
     assert!(contents(&mut p, v, o) == data);
 }
 
+#[test]
+fn a_release_reserves_its_bitmap_writes() {
+    // R32 (item 57). One-block files over at least four DATA chunks; every 16th is cut to
+    // nothing in one commit (a cut reserves 37 metadata blocks: not all of them fit one commit),
+    // and two more commits follow, so that a keep shortened under pressure then releases the cut
+    // blocks with everything else pending. After the release the bitmap pages the next commit
+    // rewrites are reserved, quietly, as `Freeing`: one per page of each chunk whose bitmap
+    // changed since the last metadata phase (that phase's own blocks, and the release's).
+    let mut t = S;
+    let (mut p, v) = pool(&mut t);
+    let cb = p.store.chunks().chunk_blocks();
+    let per = pages(cb);
+    let data_chunks = |p: &Pool<SimDisk>| p.store.chunks().count(ChunkKind::Data);
+    let mut files = Vec::new();
+    while data_chunks(&p) < 4 {
+        for _ in 0..32 {
+            let i = files.len() as u64;
+            let name = format!("f{i:05}").into_bytes();
+            let o = p
+                .create(v, ROOT_OBJ, &name, ObjKind::File, ROOT, t)
+                .unwrap();
+            p.write(v, o, 0, &body(i, PAGE), t).unwrap();
+            files.push(o);
+        }
+        commit(&mut p, &mut t);
+    }
+    let mut cut_chunks = BTreeSet::new();
+    for &o in files.iter().step_by(16) {
+        let e = extents(&mut p, v, o);
+        assert_eq!(e.len(), 1, "a one-block file");
+        cut_chunks.insert(e[0].addr / cb);
+        p.set_size(v, o, 0, t).unwrap();
+    }
+    assert!(cut_chunks.len() >= 4, "{cut_chunks:?}");
+    commit(&mut p, &mut t);
+    commit(&mut p, &mut t);
+    commit(&mut p, &mut t);
+    let before: BTreeSet<u64> = p.store.space().changed().collect();
+    let pending: Vec<(u64, u64)> = p.store.space().pending().keys().copied().collect();
+    assert!(!pending.is_empty());
+
+    p.press();
+    let events = commit(&mut p, &mut t);
+    assert!(
+        events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    let still = p.store.space().pending();
+    let freed: BTreeSet<u64> = pending
+        .iter()
+        .filter(|k| !still.contains_key(k))
+        .map(|&(_, addr)| addr / cb)
+        .collect();
+    assert!(cut_chunks.is_subset(&freed), "{freed:?}");
+    let changed: BTreeSet<u64> = before.union(&freed).copied().collect();
+    assert_eq!(p.freed_pages(), per * changed.len() as u64, "{changed:?}");
+    assert_eq!(
+        p.store.space().reserved().meta,
+        COMMIT_RESERVE + p.freed_pages()
+    );
+    clean(&mut p, "after the release");
+
+    // The next commit writes those pages, and draws nothing it had not reserved (`commit`).
+    p.test_put(tkey(1), b"the next commit").unwrap();
+    commit(&mut p, &mut t);
+    clean(&mut p, "after the next commit");
+    let mut p = reopen(p);
+    clean(&mut p, "reopened");
+}
+
 /// The free blocks inside the chunks of `kind`.
 fn free_in(a: &Alloc, kind: ChunkKind) -> u64 {
     let cb = a.chunks().chunk_blocks();
@@ -1129,4 +1206,51 @@ fn free_in(a: &Alloc, kind: ChunkKind) -> u64 {
             cb - bits.iter().map(|x| u64::from(x.count_ones())).sum::<u64>()
         })
         .sum()
+}
+
+#[test]
+fn releasable_agrees_with_release() {
+    // The one predicate (item 87): `releasable` is true exactly when `release` succeeds on a
+    // copy, and the chunk's kind is the asked one.
+    let mut rng = Rng::new(7);
+    let mut a = alloc_32();
+    for _ in 0..4 {
+        a.new_chunk(ChunkKind::Data).unwrap();
+    }
+    let top = 7 * 256;
+    for _ in 0..2_000 {
+        let kind = [ChunkKind::Meta, ChunkKind::Data][rng.below(2) as usize];
+        match rng.below(3) {
+            0 => {
+                let _ = a.alloc(kind, 1 + rng.below(4) as u16, Purpose::Freeing);
+            }
+            1 => {
+                let _ = a.release(rng.below(top), 1 + rng.below(4) as u16, 5);
+            }
+            _ => {
+                let _ = a.free_now(rng.below(top), 1 + rng.below(4) as u16);
+            }
+        }
+    }
+    let (mut yes, mut no) = (0, 0);
+    for _ in 0..10_000 {
+        let addr = rng.below(top + 300);
+        let blocks = 1 + rng.below(6) as u16;
+        let ok = a.clone().release(addr, blocks, 9).is_ok();
+        let found = a.release_kind(addr, blocks);
+        assert_eq!(ok, found.is_some(), "{addr} {blocks}");
+        for kind in [ChunkKind::System, ChunkKind::Meta, ChunkKind::Data] {
+            assert_eq!(
+                a.releasable(kind, addr, blocks),
+                ok && found == Some(kind),
+                "{kind:?} {addr} {blocks}"
+            );
+        }
+        if ok {
+            yes += 1;
+        } else {
+            no += 1;
+        }
+    }
+    assert!(yes > 100 && no > 100, "{yes} {no}");
 }

@@ -408,26 +408,28 @@ Every review finding the ledger marked `minor (deferred)` or carried, grouped by
 
 ### Stage 2: before kurafsd mounts real or removable disks
 
-23. R27 stops a hostile tree with two pointers to one node from failing every commit, but the check's report of a block reached twice in one root is still untested (see 64).
-31. A forward jump of the clock freezes the recorded time and stalls release until the clock catches up or pressure comes (written in spec §23, not changed).
-35. With 10 timed roots, a backward jump of the clock stops timed writes until the clock catches up.
-40. A transient `Io` on a dead volume's node leaks the node's children for good, where the walk could retry it at the next commit.
-41. The dead walk's leak path is untested, since the test damages a leaf, not an interior node.
-42. `create` trusts `next_obj`, so a damaged counter overwrites an inode instead of answering `Damaged`.
-44. The `TY_VOLUME` item of obj 0 (the volume id counter, another layout) must be known to the kura tool and the check.
-47. `free_data` still skips extents `releasable` refuses without a word on the live path (the dead walk now records `DeadSkipped`).
-55. `kurafsd` must commit and retry once on `NoSpace`, and commit at least once per batch that `RESERVE_PER_OP` limits (about 190 `Normal` calls on 64 MiB).
-56. A commit with no changes rewrites about 4 metadata blocks, which are then held for 64 commits.
-57. Bitmap rewrites after a release, above all after an R18 shortening, are not reserved and rest on the margin.
-58. A retry can be refused while concurrent callers' reservations hold the room, with no pressure raised, which kurafsd must know.
-64. Four `doubly_used` detectors are verified by reading only: two pointers in one root, one address with two checksums in two roots, a block in two pending lists, and a block pending under `N` that a root at or after `N` reaches.
-65. Open's rebuild reserves before `release_kept`, so its reservation can fail where the release would have made room.
-70. The check's memory grows with the filesystem (every leaf cloned, one `seen` entry per extent), so small hardware needs a streaming check.
-85. `ChunkMap::insert` scans every chunk, so open is quadratic in the number of chunks (M-4).
-86. K8 does not cover slice indexing (about 260 sites): enable `clippy::indexing_slicing` for the decoders, or add a whole-pool fuzz target (M-5).
-87. `named_tree` repeats `Volumes::load`'s checks, `releasable` repeats `release`'s predicate, and `free_data` skips silently (M-6).
-88. A hostile dead tree that points at a live block of another tree still has that block released, since R27 skips only what cannot be released.
-91. A ring sector that refuses writes fails every commit whose recent slot lands on it, and a reopen numbers the next commit the same, so one bad ring sector blocks read-write use (found by the fix wave's re-review, outside its diff).
+Stage 2 (plan: docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md) fixed 17 of these 20 items, each marked below; 55 and 58 moved to stage 3, and 70 waits for small hardware.
+
+23. R27 stops a hostile tree with two pointers to one node from failing every commit, but the check's report of a block reached twice in one root is still untested (see 64). *(fixed in stage 2, Task A6)*
+31. A forward jump of the clock freezes the recorded time and stalls release until the clock catches up or pressure comes (written in spec §23, not changed). *(fixed in stage 2, Task A2)*
+35. With 10 timed roots, a backward jump of the clock stops timed writes until the clock catches up. *(fixed in stage 2, Task A2)*
+40. A transient `Io` on a dead volume's node leaks the node's children for good, where the walk could retry it at the next commit. *(fixed in stage 2, Task A4)*
+41. The dead walk's leak path is untested, since the test damages a leaf, not an interior node. *(fixed in stage 2, Task A4)*
+42. `create` trusts `next_obj`, so a damaged counter overwrites an inode instead of answering `Damaged`. *(fixed in stage 2, Task A5)*
+44. The `TY_VOLUME` item of obj 0 (the volume id counter, another layout) must be known to the kura tool and the check. *(fixed in stage 2, Task A5)*
+47. `free_data` still skips extents `releasable` refuses without a word on the live path (the dead walk now records `DeadSkipped`). *(fixed in stage 2, Task A5)*
+55. `kurafsd` must commit and retry once on `NoSpace`, and commit at least once per batch that `RESERVE_PER_OP` limits (about 190 `Normal` calls on 64 MiB). *(moved to stage 3)*
+56. A commit with no changes rewrites about 4 metadata blocks, which are then held for 64 commits. *(fixed in stage 2, Task A3)*
+57. Bitmap rewrites after a release, above all after an R18 shortening, are not reserved and rest on the margin. *(fixed in stage 2, Task A3)*
+58. A retry can be refused while concurrent callers' reservations hold the room, with no pressure raised, which kurafsd must know. *(moved to stage 3)*
+64. Four `doubly_used` detectors are verified by reading only: two pointers in one root, one address with two checksums in two roots, a block in two pending lists, and a block pending under `N` that a root at or after `N` reaches. *(fixed in stage 2, Task A6)*
+65. Open's rebuild reserves before `release_kept`, so its reservation can fail where the release would have made room. *(fixed in stage 2, Task A3)*
+70. The check's memory grows with the filesystem (every leaf cloned, one `seen` entry per extent), so small hardware needs a streaming check. *(waits for small hardware)*
+85. `ChunkMap::insert` scans every chunk, so open is quadratic in the number of chunks (M-4). *(fixed in stage 2, Task A7)*
+86. K8 does not cover slice indexing (about 260 sites): enable `clippy::indexing_slicing` for the decoders, or add a whole-pool fuzz target (M-5). *(fixed in stage 2, Task A8)*
+87. `named_tree` repeats `Volumes::load`'s checks, `releasable` repeats `release`'s predicate, and `free_data` skips silently (M-6). *(fixed in stage 2, Task A5)*
+88. A hostile dead tree that points at a live block of another tree still has that block released, since R27 skips only what cannot be released. *(fixed in stage 2, Task A4)*
+91. A ring sector that refuses writes fails every commit whose recent slot lands on it, and a reopen numbers the next commit the same, so one bad ring sector blocks read-write use (found by the fix wave's re-review, outside its diff). *(fixed in stage 2, Task A1)*
 
 ### Follow-ups
 

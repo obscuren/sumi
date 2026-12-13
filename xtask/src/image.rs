@@ -312,6 +312,9 @@ pub enum Ramdisk {
     /// ([`crate::doom::configured`]), and a local build only (invariant T6): the login image
     /// itself has no room for them.
     Doom,
+    /// The Kura boot's (phase 10 stage 2, Task C1): its test program, `kuratest`, and
+    /// `user/testconf/kura.conf`. Its boot's disk is a Kura disk (`kura_boot_files`).
+    Kura,
 }
 
 /// The configuration files the ramdisk holds: `(ramdisk path, source)`.
@@ -341,6 +344,10 @@ const LOGIN_CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/policy.conf", "user/testconf/policy.conf"),
 ];
 
+/// The files of [`CONFIG_FILES`] the Kura boot's ramdisk replaces (its `drivers.conf` is the
+/// shipped one, which starts `virtio-blk` and `rtc`).
+const KURA_CONFIG_FILES: &[(&str, &str)] = &[("etc/services.conf", "user/testconf/kura.conf")];
+
 /// The configuration files of `ramdisk`.
 fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
     let swaps = match ramdisk {
@@ -348,6 +355,7 @@ fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
         Ramdisk::Login | Ramdisk::Doom => LOGIN_CONFIG_FILES,
+        Ramdisk::Kura => KURA_CONFIG_FILES,
     };
     CONFIG_FILES
         .iter()
@@ -448,8 +456,7 @@ fn ramdisk(
             .map_err(|e| format!("ramdisk: directory {dir}: {e:?}"))?;
     }
     for (path, src) in files {
-        let mut data =
-            fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        let mut data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
         if path == "etc/console.conf" {
             data = resolve_console_conf(&data, || image_zone(root))
                 .map_err(|e| format!("{}: {e}", src.display()))?
@@ -830,9 +837,12 @@ mod tests {
         assert_eq!(syntax.len(), 52, "{syntax:?}");
         for lang in ["c", "rust", "bash", "markdown", "toml"] {
             let path = format!("share/kibi/syntax.d/{lang}.ini");
-            let e = image.find(&path).unwrap_or_else(|| panic!("{path}: {syntax:?}"));
+            let e = image
+                .find(&path)
+                .unwrap_or_else(|| panic!("{path}: {syntax:?}"));
             let ours = &bytes[e.offset as usize..][..e.len as usize];
-            let theirs = fs::read(root.join(format!("third_party/kibi/syntax.d/{lang}.ini"))).unwrap();
+            let theirs =
+                fs::read(root.join(format!("third_party/kibi/syntax.d/{lang}.ini"))).unwrap();
             assert_eq!(ours, &theirs[..], "{path}");
         }
     }
@@ -1059,6 +1069,7 @@ mod tests {
             (Ramdisk::Doom, false, true),
             (Ramdisk::Services, false, false),
             (Ramdisk::Consoles, false, false),
+            (Ramdisk::Kura, false, false),
             (Ramdisk::Normal, true, false),
             (Ramdisk::Login, true, false),
         ] {
@@ -1189,6 +1200,7 @@ mod tests {
             (Ramdisk::Login, true),
             (Ramdisk::Services, false),
             (Ramdisk::Consoles, false),
+            (Ramdisk::Kura, false),
         ] {
             let names = crate::user::bin_names(which);
             for name in ["cc", "tcc"] {
@@ -1403,6 +1415,16 @@ mod tests {
         );
         // The Doom boot's are the login boot's (ruling 75-L11).
         assert_eq!(config_files(Ramdisk::Doom), config_files(Ramdisk::Login));
+        // The Kura boot's: its own services, the shipped drivers (phase 10 stage 2, Task C1).
+        assert_eq!(
+            config_files(Ramdisk::Kura),
+            vec![
+                ("etc/services.conf", "user/testconf/kura.conf"),
+                ("etc/drivers.conf", "user/conf/drivers.conf"),
+                ("etc/console.conf", "user/conf/console.conf"),
+                ("etc/policy.conf", "user/conf/policy.conf"),
+            ]
+        );
         // Every source is there.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for which in [
@@ -1411,6 +1433,7 @@ mod tests {
             Ramdisk::Consoles,
             Ramdisk::Login,
             Ramdisk::Doom,
+            Ramdisk::Kura,
         ] {
             for (_, src) in config_files(which) {
                 assert!(root.join(src).is_file(), "{src}");

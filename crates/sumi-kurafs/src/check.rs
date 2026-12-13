@@ -6,14 +6,15 @@
 //! # What the check does
 //!
 //! [`Pool::check`] looks at the last commit: with changes not committed (dirty trees or pages,
-//! or reservations above the commit's own [`COMMIT_RESERVE`]) it is `Invalid` and does nothing.
-//! Then:
+//! or reservations above the commit's own [`COMMIT_RESERVE`], the rebuilt bitmaps' and the
+//! bitmap pages reserved after the last release, pool.rs "Space") it is `Invalid` and does
+//! nothing. Then:
 //!
 //! 1. **The roots.** The kept roots at or below the one the pool stands on, newest first: the
 //!    newest from the trees in memory, every older one's slot read again from the ring on the
 //!    disk (a kept root whose slot no longer reads is damage of the pool: `Unreadable` when
-//!    every ring copy holding it failed with `Io`, else `Checksum`; R25). A root newer than the
-//!    pool's (a read-only pool opened at an older root) is not looked at.
+//!    every ring copy that counts and holds it failed with `Io`, else `Checksum`; R25). A root
+//!    newer than the pool's (a read-only pool opened at an older root) is not looked at.
 //! 2. **Each root's trees**, newest first: the chunk tree, the pool tree, every bitmap page its
 //!    `TY_SPACE` items name (a cache: below), every volume tree its `TY_VOLUME` items name (not obj 0, the volume
 //!    id counter) with the file data of their `TY_EXTENT` items, and every removed volume's
@@ -90,8 +91,9 @@
 //! the bitmaps leave out), plus the pending lists replayed, less the lists released at open;
 //! after a commit it is what that commit and the ones before left. In both cases the lists
 //! released after a commit's second flush are free in it although their `TY_PENDING` items stay
-//! in the newest root until the next commit deletes them: that is why recomputed leaves out the
-//! released lists. An empty chunk given back holds nothing.
+//! in the newest root until the next commit that writes a tree deletes them (commits that write
+//! only their slot name the same trees, R32): that is why recomputed leaves out the released
+//! lists. An empty chunk given back holds nothing.
 //!
 //! Then, block by block over the chunks of the map:
 //! - allocated in recorded, not in recomputed: `leaked`;
@@ -141,7 +143,8 @@
 //! walks, the bitmap pages, the pending extents), and never gives a chunk back.
 //! [`Pool::rebuild_space`] rebuilds every chunk on demand. Either reserves (as `Freeing`) one
 //! metadata block per bitmap page the next commit rewrites; a rebuild that cannot is `NoSpace`
-//! with nothing changed, an open rebuilds anyway (decision 10). These
+//! with nothing changed, an open rebuilds anyway (decision 10), and reserves only after its
+//! release, which may make the room (`reserve_rebuilt`, R32). These
 //! reservations, and the check's for a page it writes again, never raise the pressure when
 //! refused (R24, alloc.rs `reserve_quiet`): a cache's writes may wait, kept roots may not go
 //! for them. Until that commit the newest root's bitmap pages are a cache nothing reads: the
@@ -904,29 +907,42 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Open's rebuild (read-write; `chunks`: those whose bitmap page did not read): only their
-    /// bitmaps are replaced, [`Event::SpaceRebuilt`] recorded, and the next commit's writes of
-    /// them reserved if they fit. When the walk met a block the disk could not read, what is
-    /// below it is not known: each of those chunks is held fully used instead
-    /// ([`Event::SpaceHeld`], R25, alloc.rs), and nothing is reserved (no commit writes them).
-    pub(crate) fn rebuild_at_open(&mut self, chunks: &BTreeSet<u64>) -> Result<(), Error> {
+    /// bitmaps are replaced and [`Event::SpaceRebuilt`] recorded. Returns what the next commit's
+    /// writes of them need, for [`Pool::reserve_rebuilt`] once the open's release has run (R32).
+    /// When the walk met a block the disk could not read, what is below it is not known: each
+    /// of those chunks is held fully used instead ([`Event::SpaceHeld`], R25, alloc.rs), and
+    /// nothing is needed (no commit writes them): `None`.
+    pub(crate) fn rebuild_at_open(
+        &mut self,
+        chunks: &BTreeSet<u64>,
+    ) -> Result<Option<Need>, Error> {
         let w = self.walk_all(false)?;
         if w.unreadable {
             for &chunk in chunks {
                 self.store.space_mut().hold(chunk);
                 self.events.push(Event::SpaceHeld { chunk });
             }
-            return Ok(());
+            return Ok(None);
         }
         self.replace_bits(&w, chunks)?;
         self.events.push(Event::SpaceRebuilt);
-        let need = self.rebuild_need(chunks.len());
+        Ok(Some(self.rebuild_need(chunks.len())))
+    }
+
+    /// Reserves, quietly as `Freeing` (R24), what open's rebuild needs for the next commit's
+    /// writes of the rebuilt bitmaps, and marks the bitmaps rebuilt (`space_rebuilt`): with the
+    /// blocks reserved, or 0 when they do not fit. Nothing for `None` (no rebuild, or chunks
+    /// held). Open runs it after its release, which may make the room (R32).
+    pub(crate) fn reserve_rebuilt(&mut self, need: Option<Need>) {
+        let Some(need) = need else {
+            return;
+        };
         let reserved = self
             .store
             .space_mut()
             .reserve_quiet(need, Purpose::Freeing)
             .is_ok();
         self.space_rebuilt = Some(if reserved { need.meta } else { 0 });
-        Ok(())
     }
 
     /// One metadata block per bitmap page of `chunks` chunks: what the next commit rewrites.
@@ -955,13 +971,17 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Changes since the last commit: dirty trees or pages, or reservations above the
-    /// commit's own (and the rebuilt bitmaps').
+    /// commit's own (and the rebuilt bitmaps', and the bitmap pages reserved after the last
+    /// release: R32).
     fn uncommitted(&self) -> bool {
         let r = self.store.space().reserved();
+        let own = COMMIT_RESERVE
+            .saturating_add(self.space_rebuilt.unwrap_or(0))
+            .saturating_add(self.freed_pages);
         self.chunk_tree.is_dirty()
             || self.pool_tree.is_dirty()
             || r.data > 0
-            || r.meta > COMMIT_RESERVE.saturating_add(self.space_rebuilt.unwrap_or(0))
+            || r.meta > own
             || self.vols.live.values().any(|v| {
                 v.dirty
                     || v.tree.is_dirty()
@@ -973,7 +993,7 @@ impl<D: Disk> Pool<D> {
 
     /// The kept roots at or below the pool's, newest first (module header, step 1), and the
     /// kept commits whose slot no longer reads, with how: `Unreadable` when every ring copy
-    /// that holds it failed with `Io`, else `Checksum` (R25).
+    /// that counts and holds it failed with `Io`, else `Checksum` (R25).
     fn roots(&mut self) -> Result<(Vec<Root>, Vec<Missing>), Error> {
         let mut out = vec![Root {
             commit: self.last,
@@ -1003,7 +1023,7 @@ impl<D: Disk> Pool<D> {
                         let mut io = true;
                         for copy in 0..COPIES {
                             for pos in 0..RING_SLOTS {
-                                if self.ring.get(copy, pos).is_some_and(|h| h.commit == c) {
+                                if self.ring.counted(copy, pos).is_some_and(|h| h.commit == c) {
                                     io &= found
                                         .unread
                                         .get(copy)
@@ -1051,5 +1071,127 @@ impl<D: Disk> Pool<D> {
             self.store.space().pending(),
         );
         Ok(w)
+    }
+}
+
+/// The four places the walk counts a block used twice (A6), on a `Walk` without a pool: a block
+/// another extent has (`mark`), two pointers to one block in one root or one address with two
+/// checksums (`meet`), a block in two pending lists, and a pending block a kept root reaches.
+#[cfg(test)]
+mod detectors {
+    use super::*;
+    use crate::chunks::{Chunk, ChunkKind};
+    use crate::format::{KIND_NODE, PROFILE_DUP};
+
+    /// A map of 256-block chunks holding META chunk 1 (pool blocks 256..512 in one stripe).
+    fn map() -> ChunkMap {
+        let mut m = ChunkMap::new(16_384, 256).unwrap();
+        m.insert(Chunk {
+            index: 1,
+            kind: ChunkKind::Meta,
+            profile: PROFILE_DUP,
+            stripes: [256, 8_192],
+        })
+        .unwrap();
+        m
+    }
+
+    /// A pointer to the block at logical address 300, whose checksum is `sum`.
+    fn ptr(sum: u8) -> BlockPtr {
+        BlockPtr {
+            addr: 300,
+            blocks: 1,
+            kind: KIND_NODE,
+            checksum: [sum; 32],
+            ..BlockPtr::NULL
+        }
+    }
+
+    fn walk(commit: u64, root: usize) -> Walk {
+        let mut w = Walk::new(256, false);
+        w.commit = commit;
+        w.root = root;
+        w
+    }
+
+    #[test]
+    fn two_pointers_in_one_root() {
+        let m = map();
+        let mut w = walk(9, 0);
+        assert!(matches!(w.meet(&m, &ptr(1), None), Meet::New));
+        assert_eq!(w.doubly, 0);
+        assert!(matches!(w.meet(&m, &ptr(1), None), Meet::Shared));
+        assert_eq!(w.doubly, 1);
+    }
+
+    #[test]
+    fn one_address_two_checksums() {
+        let m = map();
+        // A kept block written over: the older root's pointer says another checksum.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.root = 1;
+        w.commit = 8;
+        w.meet(&m, &ptr(2), None);
+        assert_eq!(w.doubly, 1);
+        // The same block in two roots is shared, as every kept block is.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.root = 1;
+        w.commit = 8;
+        w.meet(&m, &ptr(1), None);
+        assert_eq!(w.doubly, 0);
+    }
+
+    #[test]
+    fn a_block_in_two_pending_lists() {
+        let m = map();
+        let mut w = walk(9, 0);
+        w.pending(
+            &m,
+            &[(5, vec![(300, 1, 0)]), (6, vec![(300, 1, 0)])],
+            0,
+            &BTreeMap::new(),
+        );
+        assert_eq!(w.doubly, 1);
+    }
+
+    #[test]
+    fn pending_and_reached_at_or_after() {
+        let m = map();
+        // Met by commit 9's root, then released by commit 9: the root still reaches it.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.pending(&m, &[(9, vec![(300, 1, 0)])], 0, &BTreeMap::new());
+        assert_eq!(w.doubly, 1);
+        // Released by commit 10, after the last root that reached it: fine.
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        w.pending(&m, &[(10, vec![(300, 1, 0)])], 0, &BTreeMap::new());
+        assert_eq!(w.doubly, 0);
+    }
+
+    #[test]
+    fn an_extent_over_another() {
+        let m = map();
+        let mut w = walk(9, 0);
+        w.meet(&m, &ptr(1), None);
+        let over = BlockPtr {
+            addr: 299,
+            blocks: 2,
+            ..ptr(2)
+        };
+        assert!(matches!(w.meet(&m, &over, None), Meet::New));
+        assert_eq!(w.doubly, 1);
+        // The same outside every chunk of the map.
+        let mut w = walk(9, 0);
+        let at = |addr, blocks| BlockPtr {
+            addr,
+            blocks,
+            ..ptr(1)
+        };
+        w.meet(&m, &at(700, 1), None);
+        w.meet(&m, &at(699, 2), None);
+        assert_eq!(w.doubly, 1);
     }
 }

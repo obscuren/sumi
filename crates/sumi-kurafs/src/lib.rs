@@ -18,7 +18,13 @@
 #![no_std]
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        unsafe_code
+    )
 )]
 
 extern crate alloc;
@@ -192,14 +198,27 @@ pub enum Event {
     /// failed: it stays pending with its wipe flag (never freed unzeroed) and is tried again at
     /// the next commit or open (R26). `addr` is its first logical block.
     WipeFailed { addr: u64 },
-    /// Shortening the keep did not reach the disk (a slot's zero write, or the flush after the
-    /// zero writes, failed): it released nothing, and the next commit tries again (R26). Roots
-    /// whose slots did take the zeros are gone.
+    /// Shortening the keep did not go through: after the writes that are durable, a root below
+    /// the floor still counts, because a picked copy refused its write (the zeros, or the newest
+    /// root's slot written over a stale timed copy, R37) or the flush after the writes failed.
+    /// It released nothing, and the next commit tries again (R26). Roots whose slots did take
+    /// their writes are gone.
     ShortenFailed,
     /// The walk that frees a removed volume's tree met a pointer it could not release (the
     /// block is pending already, not allocated, in a chunk of the wrong kind, or reached a
-    /// second time): it skipped it and went on, so the walk always moves and commits keep
-    /// succeeding. If the block was the volume's it leaks, and the check reports it (R27).
+    /// second time), or a node that does not read as that tree's own (damaged, another tree's,
+    /// or still reading `Io` after 8 commits in this open): it skipped it (a node that does not
+    /// read with everything below it) and went on, so the walk ends and commits keep
+    /// succeeding. If the block was the volume's it leaks, and the check reports it (R27, R33).
     /// `addr` is its first logical block.
     DeadSkipped { addr: u64 },
+    /// A file's data extent `addr` (its first logical block) was let go but not released: the
+    /// allocator does not hold it as allocated, not pending, in a DATA chunk. It leaks, and the
+    /// check reports it; the commit goes on (R26).
+    DataSkipped { addr: u64 },
+    /// The disk refused (`Disk(Io)`) a commit's slot write to ring block `block`, a pool block:
+    /// that copy keeps its old slot. The commit is durable once one copy of one of its slots
+    /// is; when no copy took the write, it was written again under the next number, and after
+    /// 4 numbers the commit failed and the pool with it (R29).
+    SlotRefused { block: u64 },
 }

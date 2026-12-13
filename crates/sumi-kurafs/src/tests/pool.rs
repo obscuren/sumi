@@ -3,10 +3,12 @@
 //! otherwise. The tests' items live in the pool tree under the test-only type `TY_TEST`.
 
 use super::check::clean;
+use crate::chunks::ChunkKind;
 use crate::format::{BlockPtr, Key, Slot};
 use crate::pool::{FormatOptions, Pool, RootInfo, TY_TEST};
-use crate::ring::{COPIES, RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block};
+use crate::ring::{COPIES, Held, RECENT_SLOTS, RING_SLOTS, Ring, recent_pos, slot_block};
 use crate::sim::SimDisk;
+use crate::space::pending_key;
 use crate::{BLOCK, Disk, DiskError, Error, Event, Mode, OpenError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
@@ -258,10 +260,69 @@ fn clock_going_back_keeps_order() {
             "copy {copy}"
         );
     }
-    // After a reopen, a clock still behind records the newest time again.
+    // After a reopen, a clock still behind records the newest time again (it has no earlier
+    // reading to measure a step from).
     let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
-    assert_eq!(q.commit(10 * S).unwrap(), 4);
+    assert_eq!(q.commit(150 * S).unwrap(), 4);
     assert_eq!(q.kept_roots().last(), Some(&root(4, 200)));
+}
+
+#[test]
+fn a_forward_clock_jump_does_not_stall_release() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    let mut commit = |p: &mut Pool<SimDisk>, c: u64, at: u64| {
+        rewrite_all(p, &mut model, c, 4);
+        assert_eq!(p.commit(at * S).unwrap(), c);
+    };
+    for c in 1..=100 {
+        commit(&mut p, c, c);
+    }
+    commit(&mut p, 101, 1_000_000);
+    for c in 102..=600 {
+        commit(&mut p, c, c - 1);
+    }
+    let roots = p.kept_roots();
+    let late: Vec<_> = roots.iter().filter(|r| r.commit >= 102).collect();
+    assert!(late.len() >= 64, "{}", late.len());
+    for r in late {
+        assert_eq!(r.time_ns, (1_000_000 + r.commit - 102) * S, "{r:?}");
+    }
+    assert!(!p.take_events().contains(&Event::KeepShortened { floor: 4 }));
+    assert!(
+        pending_lists(&p).iter().all(|&f| f > 200),
+        "{:?}",
+        pending_lists(&p)
+    );
+}
+
+#[test]
+fn a_backward_clock_jump_keeps_timed_writes() {
+    let b = 100_000u64;
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(b * S)).unwrap();
+    for c in 1..=20u64 {
+        let at = if c <= 12 {
+            b + 40 * c
+        } else {
+            b - 86_400 + 40 * c
+        };
+        p.test_put(tkey(c), b"x").unwrap();
+        assert_eq!(p.commit(at * S).unwrap(), c);
+    }
+    let roots = p.kept_roots();
+    let time = |c: u64| roots.iter().find(|r| r.commit == c).unwrap().time_ns;
+    assert_eq!(time(13), (b + 480) * S);
+    for c in 14..=20 {
+        assert_eq!(time(c), (b + 480 + 40 * (c - 13)) * S, "commit {c}");
+    }
+    let mut disk = p.into_disk();
+    for c in 14..=20u64 {
+        for copy in 0..COPIES {
+            let pos = RECENT_SLOTS + ((c - 1) % 10) as usize;
+            let slot = read_slot(&mut disk, POOL_BLOCKS, copy, pos).unwrap();
+            assert_eq!(slot.commit, c, "commit {c} copy {copy}");
+        }
+    }
 }
 
 #[test]
@@ -467,6 +528,114 @@ fn freed_blocks_wait_for_64_commits() {
     }
 }
 
+#[test]
+fn an_idle_commit_writes_only_its_slot() {
+    // R32. 30 items committed at 1 s, then 400 commits 1 s apart with no call between. Each
+    // writes only its slot: both copies of its recent position, and both of a timed one when one
+    // is due. Commit 1's list comes free at 330 s (freed_blocks_wait_for_the_kept_roots); its
+    // deletion and the bitmaps that release changes wait for the next commit that writes a tree,
+    // and nothing new goes pending meanwhile. The check stays clean throughout.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    rewrite_all(&mut p, &mut model, 1, 30);
+    assert_eq!(p.commit(S).unwrap(), 1);
+    let mut pending = p.usage().pending_blocks;
+    assert!(pending > 0, "commit 1 replaced commit 0's blocks");
+    for c in 2..=401u64 {
+        let w0 = p.disk_mut().writes();
+        assert_eq!(p.commit(c * S).unwrap(), c);
+        let timed = (RECENT_SLOTS..RING_SLOTS).any(|pos| {
+            (0..COPIES).any(|copy| p.ring.get(copy, pos).is_some_and(|h| h.commit == c))
+        });
+        let want = if timed { 4 } else { 2 };
+        assert_eq!(
+            p.disk_mut().writes() - w0,
+            want,
+            "commit {c} (timed: {timed})"
+        );
+        let now = p.usage().pending_blocks;
+        assert!(now <= pending, "commit {c}: pending {pending} -> {now}");
+        pending = now;
+        if (c - 1) % 100 == 0 {
+            clean(&mut p, &format!("commit {c}"));
+        }
+    }
+    assert_eq!(pending, 0, "commit 1's list never came free");
+    let list = |p: &mut Pool<SimDisk>| {
+        p.pool_tree
+            .get(&mut p.cache, &mut p.store, &pending_key(1, 0))
+            .unwrap()
+            .is_some()
+    };
+    assert!(
+        list(&mut p),
+        "the list's deletion waits for a commit that writes a tree"
+    );
+
+    // The disk holds commit 401, naming commit 1's trees: they read whole, and the open's own
+    // release lets go of commit 1's list again.
+    let mut q = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), 401);
+    assert_eq!(items(&mut q), model);
+    assert_eq!(q.usage().pending_blocks, 0);
+    clean(&mut q, "reopened at 401");
+    // The next commit that writes a tree takes the release's work with it: the list goes, and
+    // the bitmaps a reopen reads hold the blocks it let go of free (else they would leak).
+    q.test_put(tkey(1000), b"one more").unwrap();
+    model.insert(tkey(1000), b"one more".to_vec());
+    assert_eq!(q.commit(402 * S).unwrap(), 402);
+    assert!(!list(&mut q));
+    clean(&mut q, "one more commit");
+    assert_eq!(items(&mut q), model);
+    let reached = verify_kept_roots(q.disk_mut());
+    allocation_matches(&q, &reached, "one more commit");
+    let mut q = Pool::open(q.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(items(&mut q), model);
+    clean(&mut q, "one more commit, reopened");
+}
+
+#[test]
+fn an_idle_slot_names_the_chunk_trees_system_chunks() {
+    // R32. An idle commit's slot names the trees of the last commit that wrote one, so its
+    // SYSTEM chunks must be the ones that chunk tree names, not the chunk map's: a release may
+    // have given a SYSTEM chunk back since. A second SYSTEM chunk, made by hand, is named by
+    // commit 1's chunk tree and given back, empty, once nothing pending holds it; the idle
+    // commit after that must still open.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    rewrite_all(&mut p, &mut model, 1, 30);
+    p.store.space_mut().new_chunk(ChunkKind::System).unwrap();
+    assert_eq!(p.commit(S).unwrap(), 1);
+    let named = |p: &Pool<SimDisk>| {
+        p.named_chunks()
+            .filter(|c| c.kind == ChunkKind::System)
+            .count()
+    };
+    assert_eq!(named(&p), 2);
+    let mut c = 1u64;
+    while p.store.chunks().count(ChunkKind::System) == 2 {
+        c += 1;
+        assert!(c < 400, "neither SYSTEM chunk was given back");
+        assert_eq!(p.commit(c * S).unwrap(), c);
+    }
+    assert_eq!(named(&p), 2, "no commit wrote the chunk tree since");
+    c += 1;
+    assert_eq!(p.commit(c * S).unwrap(), c);
+    let mut q = Pool::open(p.into_disk(), Mode::ReadWrite)
+        .unwrap_or_else(|e| panic!("the idle commit {c}: {e:?}"));
+    assert_eq!(q.last_commit(), c);
+    assert_eq!(items(&mut q), model);
+    clean(&mut q, "reopened at the idle commit");
+    // The next commit that writes a tree drops the chunk's item.
+    q.test_put(tkey(1000), b"one more").unwrap();
+    model.insert(tkey(1000), b"one more".to_vec());
+    assert_eq!(q.commit((c + 1) * S).unwrap(), c + 1);
+    assert_eq!(named(&q), 1);
+    let mut q = Pool::open(q.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(items(&mut q), model);
+    clean(&mut q, "one more commit, reopened");
+}
+
 /// A disk whose reads of some pool blocks fail with `Io`; its writes to them too if `deaf`.
 struct BlindDisk {
     inner: SimDisk,
@@ -516,15 +685,15 @@ fn an_unreadable_slot_holds_every_release() {
     // Recent position 46 holds commit 46; 110 is the next commit to write it.
     let pos = recent_pos(110);
     let n = POOL / BLOCK as u64;
-    // Opens with that position unreadable in `copies`, then commits 101..=115: the lists each
-    // commit freed.
+    // Opens with that position unreadable in `copies`, then commits `first..=last`: the lists
+    // each commit freed.
     let blind = |copies: &[usize], deaf: bool| BlindDisk {
         inner: SimDisk::from_image(image.clone()),
         blocks: copies.iter().map(|&c| slot_block(n, c, pos)).collect(),
         deaf,
     };
-    let commits = |q: &mut Pool<BlindDisk>, last: u64| -> Vec<usize> {
-        (101..=last)
+    let commits = |q: &mut Pool<BlindDisk>, first: u64, last: u64| -> Vec<usize> {
+        (first..=last)
             .map(|c| {
                 let before = pending_lists(q);
                 q.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
@@ -545,7 +714,7 @@ fn an_unreadable_slot_holds_every_release() {
     let run = |copies: &[usize]| -> Vec<usize> {
         let mut q = Pool::open(blind(copies, false), Mode::ReadWrite).unwrap();
         assert_eq!(q.last_commit(), 100);
-        commits(&mut q, 115)
+        commits(&mut q, 101, 115)
     };
     // Unreadable in one copy: judged by the other (it holds 46). One list a commit, as ever.
     assert_eq!(run(&[0]), vec![1; 15], "ring A unreadable");
@@ -560,19 +729,28 @@ fn an_unreadable_slot_holds_every_release() {
     assert_eq!(run(&[0, 1]), want, "both copies unreadable");
 
     // A rewind in ReadWrite zeroes the position in both copies (R14): it is no longer blind,
-    // and release goes on at once (one list a commit; 46 went with the zeroes, so 47's list goes
-    // a commit early, with 46's).
+    // and release goes on at once. The next commit is 100, on the position the rewind zeroed
+    // (it held the dropped 100), so no root leaves; then one list a commit (46 went with the
+    // zeroes, so 47's list goes a commit early, with 46's).
     let mut q = Pool::open_at(blind(&[0, 1], false), 99, Mode::ReadWrite).unwrap();
     assert!(zeroed(&q), "rewind");
     assert_eq!(
-        commits(&mut q, 115),
-        [1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1],
+        commits(&mut q, 100, 115),
+        [0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1],
         "rewind"
     );
     // If the position will not take the zeroes either, it stays blind and keeps holding.
     let mut q = Pool::open_at(blind(&[0, 1], true), 99, Mode::ReadWrite).unwrap();
     assert!(!zeroed(&q), "rewind, deaf");
-    assert_eq!(commits(&mut q, 109), [0; 9], "rewind, deaf");
+    assert_eq!(commits(&mut q, 100, 109), [0; 10], "rewind, deaf");
+    // Until a commit whose number falls on it is durable: 110 is refused there in both copies
+    // and lands as 111, and whatever the position hides is then more than 64 commits old
+    // (R12). The lists of 36..=48 go at once (48 is the oldest kept root).
+    let before = pending_lists(&q);
+    q.test_put(tkey(110 % 7), &110u64.to_le_bytes()).unwrap();
+    assert_eq!(q.commit(1100 * S), Ok(111), "rewind, deaf");
+    let gone: BTreeSet<u64> = before.difference(&pending_lists(&q)).copied().collect();
+    assert_eq!(gone, (36..=48).collect(), "rewind, deaf");
 }
 
 #[test]
@@ -680,27 +858,25 @@ fn rewind_to_a_kept_root() {
         );
     }
 
-    // A rewind in ReadWrite drops the newer roots; the next commit is numbered above them all.
+    // A rewind in ReadWrite drops the newer roots; the next commit is 41, a number a dropped
+    // root had.
     let mut q = Pool::open_at(&mut disk, 40, Mode::ReadWrite).unwrap();
     assert_eq!(commits(&q), (6..=40).collect::<Vec<_>>());
     assert_eq!(items(&mut q), models[40]);
     q.test_put(tkey(1000), b"after").unwrap();
-    assert_eq!(q.commit(1000 * S).unwrap(), 71);
+    assert_eq!(q.commit(1000 * S).unwrap(), 41);
     drop(q);
     let mut r = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
-    assert_eq!(r.last_commit(), 71);
+    assert_eq!(r.last_commit(), 41);
     let mut want = models[40].clone();
     want.insert(tkey(1000), b"after".to_vec());
     assert_eq!(items(&mut r), want);
-    // 71 took the recent position of 7 (and a timed position: fewer than ten timed roots were
-    // left, 6 to 36).
-    let mut kept: Vec<u64> = vec![6];
-    kept.extend(8..=40);
-    kept.push(71);
-    assert_eq!(commits(&r), kept);
+    // 41 took its zeroed recent position (and a timed position: fewer than ten timed roots
+    // were left, 6 to 36).
+    assert_eq!(commits(&r), (6..=41).collect::<Vec<_>>());
     drop(r);
     assert_eq!(
-        Pool::open_at(&mut disk, 41, Mode::ReadOnly).err(),
+        Pool::open_at(&mut disk, 42, Mode::ReadOnly).err(),
         Some(OpenError::NoSuchRoot)
     );
     let mut old = Pool::open_at(&mut disk, 40, Mode::ReadOnly).unwrap();
@@ -905,4 +1081,530 @@ fn a_failed_pool_answers_failed() {
     assert_eq!(p.last_commit(), 1);
     assert_eq!(commits(&p), vec![0, 1]);
     let _ = (p.usage(), p.take_events());
+}
+
+// A ring sector that refuses writes (R29, R30). Unless a test says otherwise: commits 1..=70 at
+// c s, commit c rewriting `tkey(c % 8)`, on a pool `p` and a twin `q` that makes the same calls
+// and meets no refusal.
+
+/// The value call `c` of the refusal tests writes.
+fn call_value(c: u64) -> Vec<u8> {
+    format!("call {c}").into_bytes()
+}
+
+/// Call `c` of the refusal tests: `tkey(c % 8)` rewritten.
+fn rewrite_one<D: Disk>(p: &mut Pool<D>, c: u64) {
+    p.test_put(tkey(c % 8), &call_value(c)).unwrap();
+}
+
+/// The items after calls `1..=c`.
+fn model_after(c: u64) -> Model {
+    (1..=c).map(|i| (tkey(i % 8), call_value(i))).collect()
+}
+
+/// Two pools after calls `1..=count`, call c committed at `c × gap` s.
+fn twins(count: u64, gap: u64) -> (Pool<SimDisk>, Pool<SimDisk>) {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut q = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    for c in 1..=count {
+        for x in [&mut p, &mut q] {
+            rewrite_one(x, c);
+            assert_eq!(x.commit(c * gap * S), Ok(c));
+        }
+    }
+    (p, q)
+}
+
+/// Makes the disk refuse every write to copy `copy` of ring position `pos`.
+fn refuse(p: &mut Pool<SimDisk>, copy: usize, pos: usize) -> u64 {
+    let block = slot_block(POOL_BLOCKS, copy, pos);
+    p.disk_mut().fail_writes(block * BLOCK as u64, BLOCK as u64);
+    block
+}
+
+/// The commit a ring copy holds on the disk.
+fn slot_commit<D: Disk>(disk: &mut D, copy: usize, pos: usize) -> Option<u64> {
+    read_slot(disk, POOL_BLOCKS, copy, pos).map(|s| s.commit)
+}
+
+/// The commits whose timed slots count (R29, rule X).
+fn timed_roots<D: Disk>(p: &Pool<D>) -> BTreeSet<u64> {
+    (0..COPIES)
+        .flat_map(|copy| (RECENT_SLOTS..RING_SLOTS).map(move |pos| (copy, pos)))
+        .filter_map(|(copy, pos)| p.ring.counted(copy, pos))
+        .map(|h| h.commit)
+        .collect()
+}
+
+#[test]
+fn the_counting_rules() {
+    let held = |commit| Some(Held { commit, time_ns: 0 });
+    let counted = |r: &Ring, copy, pos| r.counted(copy, pos).map(|h| h.commit);
+    // Rule K: a recent slot counts while its commit is within 64 of the newest valid slot's.
+    let mut r = Ring::new();
+    r.put(0, 7, held(7));
+    r.put(1, 7, held(71));
+    assert_eq!((counted(&r, 0, 7), counted(&r, 1, 7)), (None, Some(71)));
+    let mut r = Ring::new();
+    r.put(0, 7, held(7));
+    r.put(1, 7, held(7));
+    r.put(0, 8, held(72));
+    assert_eq!((counted(&r, 0, 7), counted(&r, 1, 7)), (None, None));
+    let mut r = Ring::new();
+    r.put(0, 7, held(7));
+    r.put(1, 7, held(7));
+    r.put(0, recent_pos(70), held(70));
+    assert_eq!((counted(&r, 0, 7), counted(&r, 1, 7)), (Some(7), Some(7)));
+    // Rule X: a timed slot counts unless the other copy holds a newer one at its position.
+    let t = RECENT_SLOTS + 1;
+    let mut r = Ring::new();
+    r.put(0, t, held(11));
+    r.put(1, t, held(21));
+    assert_eq!((counted(&r, 0, t), counted(&r, 1, t)), (None, Some(21)));
+    r.put(1, t, None);
+    assert_eq!((counted(&r, 0, t), counted(&r, 1, t)), (Some(11), None));
+    r.put(1, t, held(11));
+    assert_eq!((counted(&r, 0, t), counted(&r, 1, t)), (Some(11), Some(11)));
+}
+
+/// One copy of position 7 refuses: commit 71 lands in the other and nothing is skipped; the
+/// stale copy (commit 7) stops counting at once.
+fn one_copy_refusing(copy: usize) {
+    let (mut p, mut q) = twins(70, 1);
+    let at = refuse(&mut p, copy, 7);
+    rewrite_one(&mut p, 71);
+    rewrite_one(&mut q, 71);
+    assert_eq!(p.commit(71 * S), Ok(71));
+    assert_eq!(q.commit(71 * S), Ok(71));
+    assert_eq!(p.take_events(), vec![Event::SlotRefused { block: at }]);
+    assert!(!p.is_failed());
+    assert_eq!(slot_commit(p.disk_mut(), copy, 7), Some(7));
+    assert_eq!(commits(&p), commits(&q));
+    assert_eq!(
+        Pool::open_at(p.disk_mut(), 7, Mode::ReadOnly).err(),
+        Some(OpenError::NoSuchRoot)
+    );
+    clean(&mut p, "commit 71 refused in one copy");
+    let fresh = commits(&Pool::open(p.disk_mut(), Mode::ReadOnly).unwrap());
+    assert_eq!(fresh, commits(&p));
+    verify_kept_roots(p.disk_mut());
+    // 135 falls on position 7 again and is refused again.
+    for c in 72..=135 {
+        rewrite_one(&mut p, c);
+        rewrite_one(&mut q, c);
+        assert_eq!(p.commit(c * S), Ok(c));
+        assert_eq!(q.commit(c * S), Ok(c));
+        let want = if c == 135 {
+            vec![Event::SlotRefused { block: at }]
+        } else {
+            vec![]
+        };
+        assert_eq!(p.take_events(), want, "commit {c}");
+    }
+    assert_eq!(commits(&p), commits(&q));
+    assert_eq!(pending_lists(&p), pending_lists(&q));
+    let mut r = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(r.last_commit(), 135);
+    assert_eq!(commits(&r), commits(&q));
+    assert_eq!(items(&mut r), items(&mut q));
+}
+
+#[test]
+fn a_refusing_ring_a_sector_skips_nothing() {
+    one_copy_refusing(0);
+}
+
+#[test]
+fn a_refusing_ring_b_sector_skips_nothing() {
+    one_copy_refusing(1);
+}
+
+#[test]
+fn both_copies_refusing_skip_a_number() {
+    let (mut p, mut q) = twins(70, 1);
+    let at: Vec<u64> = (0..COPIES).map(|copy| refuse(&mut p, copy, 7)).collect();
+    rewrite_one(&mut p, 71);
+    rewrite_one(&mut q, 71);
+    // No copy of 71 lands (no timed slot is due at 71 s): the same trees go again as 72.
+    assert_eq!(p.commit(71 * S), Ok(72));
+    assert_eq!(q.commit(71 * S), Ok(71));
+    let refused: Vec<Event> = at
+        .iter()
+        .map(|&block| Event::SlotRefused { block })
+        .collect();
+    assert_eq!(p.take_events(), refused);
+    // 72 took position 8, so 8 left the ring with 71.
+    let mut want = commits(&q);
+    want.retain(|&c| c != 8 && c != 71);
+    want.push(72);
+    assert_eq!(commits(&p), want);
+    // The blocks the trees replaced stay pending under the trees' number.
+    assert!(pending_lists(&p).contains(&71));
+    assert_eq!(
+        Pool::open_at(p.disk_mut(), 71, Mode::ReadOnly).err(),
+        Some(OpenError::NoSuchRoot)
+    );
+    let mut r = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(r.last_commit(), 72);
+    assert_eq!(items(&mut r), model_after(71));
+    // The disk still refuses position 7: 135 is skipped too.
+    for (c, n) in (72..).zip((73..=150).filter(|n| n % 64 != 7)) {
+        rewrite_one(&mut r, c);
+        assert_eq!(r.commit(c * S), Ok(n), "call {c}");
+    }
+    clean(&mut r, "after the skipped numbers");
+}
+
+#[test]
+fn three_refusing_positions_skip_three_numbers() {
+    let (mut p, _) = twins(70, 1);
+    let mut refused = Vec::new();
+    for pos in 7..=9 {
+        for copy in 0..COPIES {
+            refused.push(Event::SlotRefused {
+                block: refuse(&mut p, copy, pos),
+            });
+        }
+    }
+    rewrite_one(&mut p, 71);
+    assert_eq!(p.commit(71 * S), Ok(74));
+    assert_eq!(p.take_events(), refused);
+    assert!(!p.is_failed());
+}
+
+#[test]
+fn four_refusing_positions_fail_the_pool() {
+    let (mut p, _) = twins(70, 1);
+    let mut refused = Vec::new();
+    for pos in 7..=10 {
+        for copy in 0..COPIES {
+            refused.push(Event::SlotRefused {
+                block: refuse(&mut p, copy, pos),
+            });
+        }
+    }
+    rewrite_one(&mut p, 71);
+    assert_eq!(p.commit(71 * S), Err(Error::Disk(DiskError::Io)));
+    assert_eq!(p.take_events(), refused);
+    assert!(p.is_failed());
+    assert_eq!(p.commit(72 * S), Err(Error::Failed));
+    let mut r = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(r.last_commit(), 70);
+    assert_eq!(items(&mut r), model_after(70));
+}
+
+#[test]
+fn a_timed_slot_refused_in_one_copy_drops_the_stale_one() {
+    // Commits 40 s apart: each writes a timed slot, commit c at 64 + c % 10.
+    let (mut p, mut q) = twins(20, 40);
+    let t = RECENT_SLOTS + 1;
+    let at = refuse(&mut p, 0, t);
+    rewrite_one(&mut p, 21);
+    rewrite_one(&mut q, 21);
+    assert_eq!(p.commit(21 * 40 * S), Ok(21));
+    assert_eq!(q.commit(21 * 40 * S), Ok(21));
+    assert_eq!(p.take_events(), vec![Event::SlotRefused { block: at }]);
+    assert_eq!(slot_commit(p.disk_mut(), 0, t), Some(11));
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(21));
+    // Ring A's 11 no longer counts as a timed root (11 is still kept by its recent slot).
+    assert!(!timed_roots(&p).contains(&11));
+    assert_eq!(timed_roots(&p), timed_roots(&q));
+    assert_eq!(commits(&p), commits(&q));
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert!(!timed_roots(&p).contains(&11));
+    assert_eq!(timed_roots(&p), timed_roots(&q));
+    assert_eq!(commits(&p), commits(&q));
+    // The next timed position is the one after 21's.
+    rewrite_one(&mut p, 22);
+    assert_eq!(p.commit(22 * 40 * S), Ok(22));
+    for copy in 0..COPIES {
+        assert_eq!(
+            slot_commit(p.disk_mut(), copy, t + 1),
+            Some(22),
+            "copy {copy}"
+        );
+    }
+}
+
+#[test]
+fn a_timed_position_refusing_in_both_copies_is_skipped() {
+    let (mut p, _) = twins(20, 40);
+    let t = RECENT_SLOTS + 1;
+    let refused: Vec<Event> = (0..COPIES)
+        .map(|copy| Event::SlotRefused {
+            block: refuse(&mut p, copy, t),
+        })
+        .collect();
+    rewrite_one(&mut p, 21);
+    assert_eq!(p.commit(21 * 40 * S), Ok(21));
+    assert_eq!(p.take_events(), refused);
+    // Its old root still counts (R30).
+    assert!(timed_roots(&p).contains(&11));
+    // 65 is skipped for the rest of the session.
+    let mut want: Vec<usize> = (66..=73).collect();
+    want.extend([64, 66, 67, 68]);
+    for (c, pos) in (22..=33).zip(want) {
+        rewrite_one(&mut p, c);
+        assert_eq!(p.commit(c * 40 * S), Ok(c));
+        assert!(p.take_events().is_empty(), "commit {c}");
+        for copy in 0..COPIES {
+            assert_eq!(slot_commit(p.disk_mut(), copy, pos), Some(c), "commit {c}");
+        }
+    }
+    for copy in 0..COPIES {
+        assert_eq!(slot_commit(p.disk_mut(), copy, t), Some(11));
+    }
+    // A reopen tries 65 again (commit 40's timed slot): refused again, and still Ok.
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    for c in 34..=40 {
+        rewrite_one(&mut p, c);
+        assert_eq!(p.commit(c * 40 * S), Ok(c));
+        let want = if c == 40 { refused.clone() } else { vec![] };
+        assert_eq!(p.take_events(), want, "commit {c}");
+    }
+    assert!(timed_roots(&p).contains(&11));
+}
+
+#[test]
+fn a_rewind_zeroes_the_stale_copies_first() {
+    let (mut p, _) = twins(70, 1);
+    refuse(&mut p, 0, 7);
+    rewrite_one(&mut p, 71);
+    assert_eq!(p.commit(71 * S), Ok(71));
+    let before = commits(&p);
+    let mut disk = p.into_disk();
+    // Ring A's 7 does not count, but would after a rewind to 40: it goes first, and it refuses.
+    assert_eq!(
+        Pool::open_at(&mut disk, 40, Mode::ReadWrite).err(),
+        Some(OpenError::Disk(DiskError::Io))
+    );
+    let q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), 71);
+    assert_eq!(commits(&q), before);
+    drop(q);
+    disk.heal_writes();
+    let mut q = Pool::open_at(&mut disk, 40, Mode::ReadWrite).unwrap();
+    assert_eq!(slot_commit(q.disk_mut(), 0, 7), None);
+    // The timed roots at or below 40: 0 and 30.
+    let mut want = vec![0];
+    want.extend(8..=40);
+    assert_eq!(commits(&q), want);
+    rewrite_one(&mut q, 72);
+    assert_eq!(q.commit(72 * S), Ok(41));
+}
+
+#[test]
+fn a_stale_copy_does_not_stop_a_shortening() {
+    // Ring A's position 7 refuses from commit 71 on, so its 7 is stale. A shortened keep picks
+    // only the copies that count: it goes through without it.
+    let (mut p, _) = twins(70, 1);
+    refuse(&mut p, 0, 7);
+    rewrite_one(&mut p, 71);
+    assert_eq!(p.commit(71 * S), Ok(71));
+    p.take_events();
+    p.press();
+    rewrite_one(&mut p, 72);
+    assert_eq!(p.commit(72 * S), Ok(72));
+    assert_eq!(p.take_events(), vec![Event::KeepShortened { floor: 4 }]);
+    assert_eq!(commits(&p), (69..=72).collect::<Vec<_>>());
+    assert_eq!(slot_commit(p.disk_mut(), 0, 7), Some(7));
+    clean(&mut p, "shortened past a stale copy");
+}
+
+// A stale timed copy and the shortening (R37, R38): commits 40 s apart, one ring's position 65
+// refusing from commit 21 on. Every tenth commit's timed slot lands in the other ring only, so
+// the refusing one keeps 11, which stops counting at once; by commit 79, 11 has left the recent
+// ring too and the blocks only it reached have been reused.
+
+/// The pool after commits 1..=79, copy `stale` of position 65 refusing from commit 21 on: it
+/// holds the stale 11, the other copy holds 71.
+fn stale_timed_copy(stale: usize) -> Pool<SimDisk> {
+    let (mut p, _) = twins(20, 40);
+    let t = RECENT_SLOTS + 1;
+    refuse(&mut p, stale, t);
+    for c in 21..=79 {
+        rewrite_one(&mut p, c);
+        assert_eq!(p.commit(c * 40 * S), Ok(c));
+    }
+    assert_eq!(slot_commit(p.disk_mut(), stale, t), Some(11));
+    assert_eq!(slot_commit(p.disk_mut(), 1 - stale, t), Some(71));
+    assert!(!commits(&p).contains(&11));
+    p.take_events();
+    p
+}
+
+#[test]
+fn a_shortening_supersedes_a_stale_timed_copy() {
+    let t = RECENT_SLOTS + 1;
+    for stale in 0..COPIES {
+        let what = |s: &str| format!("stale copy {stale}: {s}");
+        let twin = 1 - stale;
+        let mut p = stale_timed_copy(stale);
+        // The shortening picks the twin (71, below the floor 77): it writes the newest root's
+        // slot there instead of zeros, so the stale 11 stays out.
+        p.press();
+        rewrite_one(&mut p, 80);
+        assert_eq!(p.commit(80 * 40 * S), Ok(80));
+        let events = p.take_events();
+        assert_eq!(
+            events,
+            vec![Event::KeepShortened { floor: 4 }],
+            "{}",
+            what("")
+        );
+        assert_eq!(commits(&p), (77..=80).collect::<Vec<_>>(), "{}", what(""));
+        assert_eq!(
+            slot_commit(p.disk_mut(), stale, t),
+            Some(11),
+            "{}",
+            what("")
+        );
+        assert_eq!(slot_commit(p.disk_mut(), twin, t), Some(80), "{}", what(""));
+        let r = clean(&mut p, &what("after the shortening"));
+        assert_eq!(r.doubly_used, 0);
+        // The rotation goes on after 65 (80 also holds 64, its own timed slot).
+        rewrite_one(&mut p, 81);
+        assert_eq!(p.commit(81 * 40 * S), Ok(81));
+        p.take_events();
+        for copy in 0..COPIES {
+            let at = slot_commit(p.disk_mut(), copy, t + 1);
+            assert_eq!(at, Some(81), "{}", what(&format!("copy {copy}")));
+        }
+        let mut q = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+        assert!(!commits(&q).contains(&11), "{}", what("reopened"));
+        assert_eq!(
+            Pool::open_at(q.disk_mut(), 11, Mode::ReadOnly).err(),
+            Some(OpenError::NoSuchRoot)
+        );
+        clean(&mut q, &what("reopened"));
+    }
+}
+
+#[test]
+fn a_refused_supersede_keeps_the_stale_copy_out() {
+    let mut p = stale_timed_copy(0);
+    let t = RECENT_SLOTS + 1;
+    // B-65 refuses too: the shortening cannot write over it, so 71 stays and the shortening
+    // fails; ring A's 11 stays out.
+    refuse(&mut p, 1, t);
+    p.press();
+    rewrite_one(&mut p, 80);
+    assert_eq!(p.commit(80 * 40 * S), Ok(80));
+    assert_eq!(p.take_events(), vec![Event::ShortenFailed]);
+    assert_eq!(commits(&p), vec![71, 77, 78, 79, 80]);
+    assert_eq!(slot_commit(p.disk_mut(), 0, t), Some(11));
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(71));
+    clean(&mut p, "the supersede refused");
+    // Ring B takes writes again: the next commit (10 s on, no timed slot due) shortens again
+    // and supersedes 71.
+    p.disk_mut().heal_writes();
+    refuse(&mut p, 0, t);
+    rewrite_one(&mut p, 81);
+    assert_eq!(p.commit(80 * 40 * S + 10 * S), Ok(81));
+    assert_eq!(p.take_events(), vec![Event::KeepShortened { floor: 4 }]);
+    assert_eq!(commits(&p), (78..=81).collect::<Vec<_>>());
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(81));
+    clean(&mut p, "superseded at last");
+}
+
+#[test]
+fn a_lost_twin_brings_a_stale_copy_back_for_a_while() {
+    // R38: B-65 is torn (here: corrupted) after 11 went stale. At the next open ring A's 11
+    // counts again, though blocks only it reached were reused.
+    let mut disk = stale_timed_copy(0).into_disk();
+    let t = RECENT_SLOTS + 1;
+    disk.corrupt(slot_block(POOL_BLOCKS, 1, t) * BLOCK as u64 + 100, &[0xFF]);
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    assert!(commits(&p).contains(&11));
+    let r = p.check().unwrap();
+    assert!(r.doubly_used > 0, "{r:?}");
+    // A shortening cannot drop it while ring A refuses (B-65 holds no slot to write over, R37
+    // does not apply): it fails.
+    p.press();
+    rewrite_one(&mut p, 80);
+    assert_eq!(p.commit(80 * 40 * S), Ok(80));
+    assert_eq!(p.take_events(), vec![Event::ShortenFailed]);
+    assert!(commits(&p).contains(&11));
+    // The next timed write at 65 (commit 81) lands in ring B and supersedes it.
+    rewrite_one(&mut p, 81);
+    assert_eq!(p.commit(81 * 40 * S), Ok(81));
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(81));
+    assert!(!commits(&p).contains(&11));
+    clean(&mut p, "superseded by the timed write");
+    // A later shortening that picks B-65 writes the newest root over it: 11 never comes back.
+    for c in 82..=85 {
+        rewrite_one(&mut p, c);
+        assert_eq!(p.commit(c * 40 * S), Ok(c));
+    }
+    p.take_events();
+    p.press();
+    rewrite_one(&mut p, 86);
+    assert_eq!(p.commit(86 * 40 * S), Ok(86));
+    assert_eq!(p.take_events(), vec![Event::KeepShortened { floor: 4 }]);
+    assert_eq!(commits(&p), (83..=86).collect::<Vec<_>>());
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(86));
+    clean(&mut p, "shortened past the stale copy");
+}
+
+#[test]
+fn a_rewind_supersedes_a_stale_timed_copys_twin() {
+    // R40: ring A's 65 refuses and keeps the stale 11, ring B's holds 71. A rewind to any root
+    // in 16..71 would let 11 count again once 71 is gone, and A-65 cannot take zeros: the
+    // rewind writes its own root's slot over B-65 instead, and rule X keeps 11 out.
+    let t = RECENT_SLOTS + 1;
+    for r in [16, 40, 70] {
+        let mut disk = stale_timed_copy(0).into_disk();
+        let opened = Pool::open_at(&mut disk, r, Mode::ReadWrite);
+        assert!(opened.is_ok(), "rewind to {r}: {:?}", opened.as_ref().err());
+        let Ok(mut q) = opened else { return };
+        assert_eq!(slot_commit(q.disk_mut(), 0, t), Some(11), "r {r}");
+        assert_eq!(slot_commit(q.disk_mut(), 1, t), Some(r), "r {r}");
+        // The recent roots at or below r (16 on); the timed ones (70..=79) are above it, but
+        // for 70 itself.
+        assert_eq!(commits(&q), (16..=r).collect::<Vec<_>>(), "r {r}");
+        assert!(!timed_roots(&q).contains(&11), "r {r}");
+        clean(&mut q, &format!("rewound to {r}"));
+        // Numbered r + 1, and the timed rotation goes on after 65 (it holds r, the root the
+        // commit stands on).
+        rewrite_one(&mut q, 80);
+        assert_eq!(q.commit(80 * 40 * S), Ok(r + 1), "r {r}");
+        for copy in 0..COPIES {
+            assert_eq!(
+                slot_commit(q.disk_mut(), copy, t + 1),
+                Some(r + 1),
+                "r {r} copy {copy}"
+            );
+        }
+        drop(q);
+        let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+        assert_eq!(q.last_commit(), r + 1);
+        assert_eq!(
+            commits(&q),
+            (16..=r + 1).collect::<Vec<_>>(),
+            "r {r} reopened"
+        );
+        assert!(!timed_roots(&q).contains(&11), "r {r} reopened");
+        clean(&mut q, &format!("rewound to {r}, reopened"));
+    }
+}
+
+#[test]
+fn a_rewind_whose_supersede_is_refused_changes_nothing() {
+    // Both copies of 65 refuse: the rewind cannot keep 11 out, so it fails, and the pool still
+    // stands where it stood.
+    let t = RECENT_SLOTS + 1;
+    let mut p = stale_timed_copy(0);
+    refuse(&mut p, 1, t);
+    let before = commits(&p);
+    let mut disk = p.into_disk();
+    assert_eq!(
+        Pool::open_at(&mut disk, 40, Mode::ReadWrite).err(),
+        Some(OpenError::Disk(DiskError::Io))
+    );
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), 79);
+    assert_eq!(commits(&q), before);
+    assert_eq!(slot_commit(q.disk_mut(), 0, t), Some(11));
+    assert_eq!(slot_commit(q.disk_mut(), 1, t), Some(71));
+    clean(&mut q, "the rewind refused");
 }

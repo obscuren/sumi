@@ -2,9 +2,10 @@
 //! damage named by volume and path; the allocation compared with what the kept roots and the
 //! pending lists need; free space a cache that is rebuilt from the trees.
 
-use super::pool::{MIB, S, allocation_matches, copies, opts, verify_kept_roots};
+use super::pool::{MIB, S, allocation_matches, copies, opts, tkey, verify_kept_roots};
 use super::volume::ROOT;
 use crate::allocator::{COMMIT_RESERVE, Kinds, Need};
+use crate::chunks::ChunkKind;
 use crate::format::{BlockPtr, KIND_BITMAP, KIND_DATA, KIND_NODE, Key, Node, TY_INODE};
 use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
@@ -376,6 +377,40 @@ fn bottom_interior(p: &mut Pool<SimDisk>, tree: u64, ptrs: &[BlockPtr]) -> Vec<(
     best
 }
 
+/// A pending list that names a block a kept root still reaches (K2): the block would be freed
+/// and reused under a live tree. The check counts it in `doubly_used` and does not call it
+/// damage.
+#[test]
+fn a_pending_block_still_reached_is_doubly_used() {
+    use crate::format::TY_PENDING;
+    use crate::space::encode_pending;
+    let (mut p, v, _) = populated();
+    clean(&mut p, "before");
+    let leaf = p
+        .vol_blocks(v)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.level == 0)
+        .unwrap();
+    let last = p.last_commit();
+    let key = Key {
+        obj: last + 1,
+        ty: TY_PENDING,
+        off: 1000,
+    };
+    let list = encode_pending(&[(leaf.addr, 1, 0)]);
+    p.pool_tree
+        .insert(&mut p.cache, &mut p.store, key, &list)
+        .unwrap();
+    p.commit(1000 * S).unwrap();
+    let r = p.check().unwrap();
+    assert!(
+        r.doubly_used == 1 && r.damaged.is_empty(),
+        "{}",
+        summary(&r)
+    );
+}
+
 #[test]
 fn both_copies_bad_names_what_is_below() {
     let (mut p, v, files) = populated();
@@ -573,6 +608,9 @@ fn a_bitmap_lie_is_found() {
     // (lie, leaked, doubly used): a block in use shown free, then a free block shown used.
     for (addr, leaked, doubly) in [(data.addr, 0, 1), (free, 1, 0)] {
         p.flip_bit(addr).unwrap();
+        // A commit that writes a tree writes the lie (a commit with nothing else to write
+        // writes only its slot, R32).
+        p.test_put(tkey(addr), b"lie").unwrap();
         p.commit(t).unwrap();
         t += 10 * S;
         for round in 0..2 {
@@ -595,7 +633,7 @@ fn a_bitmap_lie_is_found() {
         p.rebuild_space().unwrap();
         assert_eq!(
             p.store.space().reserved().meta,
-            COMMIT_RESERVE + bitmap_pages(&p)
+            COMMIT_RESERVE + bitmap_pages(&p) + p.freed_pages()
         );
         clean(&mut p, "rebuilt, before the commit");
         p.commit(t).unwrap();
@@ -695,10 +733,11 @@ fn unreadable_bitmaps_are_rebuilt() {
 
     let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
-    // Only the chunk whose page did not read is rebuilt, and its pages rewritten (R25).
+    // Only the chunk whose page did not read is rebuilt, and its pages rewritten (R25); the
+    // pages of the chunks the open's release changed are reserved too (R32).
     assert_eq!(
         p.store.space().reserved().meta,
-        COMMIT_RESERVE + pages(p.store.chunks().chunk_blocks())
+        COMMIT_RESERVE + pages(p.store.chunks().chunk_blocks()) + p.freed_pages()
     );
     clean(&mut p, "rebuilt at open");
     p.commit(t).unwrap();
@@ -791,7 +830,7 @@ fn a_refused_rebuild_never_shortens_the_keep() {
     );
     assert_eq!(
         p.store.space().reserved().meta,
-        COMMIT_RESERVE,
+        COMMIT_RESERVE + p.freed_pages(),
         "nothing changed"
     );
     let events = commit(&mut p, &mut t);
@@ -820,6 +859,97 @@ fn a_refused_rebuild_never_shortens_the_keep() {
     let mut p = reopen(p, Mode::ReadWrite);
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
     assert_eq!(p.store.space().pressure(), Kinds::default(), "open");
+}
+
+/// R32 (item 65): open's rebuild reserves its bitmap writes after the open's release, which may
+/// be what makes room for them.
+#[test]
+fn open_rebuild_reserves_after_the_release() {
+    use super::pool::{Model, rewrite_all};
+    use super::space::{WINDOW, commit, fill, pool};
+    let mut t = S;
+    let (mut p, v) = pool(&mut t);
+    // a_refused_rebuild_never_shortens_the_keep's pool: full of data, a quarter of the files
+    // gone, then empty files, a commit each, until a call that needs metadata no longer fits.
+    let files = fill(&mut p, v, "f", WINDOW, 8, &mut t);
+    for (i, (n, _, _)) in files.iter().step_by(4).enumerate() {
+        p.unlink(v, ROOT_OBJ, n, t).unwrap();
+        if i % 4 == 3 {
+            commit(&mut p, &mut t);
+        }
+    }
+    commit(&mut p, &mut t);
+    for _ in 0..70 {
+        commit(&mut p, &mut t);
+    }
+    let call = Need::call(0, 0);
+    let mut made = 0u64;
+    loop {
+        let (room, margin) = p.store.space().room();
+        if room.unwrap().meta < call.meta + margin {
+            break;
+        }
+        made += 1;
+        assert!(made < 2_000, "the metadata room stays");
+        let n = format!("e{made:05}").into_bytes();
+        p.create(v, ROOT_OBJ, &n, ObjKind::File, ROOT, t).unwrap();
+        commit(&mut p, &mut t);
+    }
+    // Then commits that rewrite 40 test items each, whose replaced blocks stay pending, until
+    // the metadata room beside the commit's reserve is less than one chunk's bitmap pages.
+    let per = pages(p.store.chunks().chunk_blocks());
+    let mut model = Model::new();
+    let mut round = 0u64;
+    loop {
+        let (room, _) = p.store.space().room();
+        if room.is_none_or(|r| r.meta + p.freed_pages() < per) {
+            break;
+        }
+        round += 1;
+        assert!(round < 500, "the metadata room stays");
+        rewrite_all(&mut p, &mut model, round, 40);
+        commit(&mut p, &mut t);
+    }
+    assert!(p.store.space().pending_by_kind().meta > 0);
+    // A keep shortened under pressure: the disk keeps four roots, and the pending lists the
+    // shortening lets go of are still in the newest root, for the open's release.
+    p.press();
+    let events = commit(&mut p, &mut t);
+    assert!(
+        events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    // Both copies of a META chunk's bitmap page in the newest root go bad.
+    let meta: Vec<u64> = p
+        .store
+        .chunks()
+        .iter()
+        .filter(|c| c.kind == ChunkKind::Meta)
+        .map(|c| c.index)
+        .collect();
+    let page = meta
+        .into_iter()
+        .find_map(|i| {
+            p.pool_tree
+                .get(&mut p.cache, &mut p.store, &space_key(i, 0))
+                .unwrap()
+        })
+        .map(|item| decode_ptr(&item).unwrap())
+        .expect("a META chunk with a bitmap page");
+    for at in copies(&p, &page) {
+        smash(&mut p, at);
+    }
+
+    let mut p = reopen(p, Mode::ReadWrite);
+    assert!(p.take_events().contains(&Event::SpaceRebuilt));
+    assert_eq!(p.space_rebuilt, Some(per), "the rebuild's pages reserved");
+    assert_eq!(
+        p.store.space().reserved().meta,
+        COMMIT_RESERVE + per + p.freed_pages()
+    );
+    clean(&mut p, "rebuilt at open");
+    commit(&mut p, &mut t);
+    clean(&mut p, "one commit on");
 }
 
 /// The newest root's bitmap page of the chunk holding `o`'s first extent.
@@ -859,7 +989,10 @@ fn a_bitmap_page_gone_bad_is_no_damage() {
     }
     clean(&mut p, "the page gone bad");
     let per = pages(p.store.chunks().chunk_blocks());
-    assert_eq!(p.store.space().reserved().meta, COMMIT_RESERVE + per);
+    assert_eq!(
+        p.store.space().reserved().meta,
+        COMMIT_RESERVE + per + p.freed_pages()
+    );
     clean(&mut p, "the page gone bad, checked again");
     p.commit(2 * S).unwrap();
     assert_eq!(p.overruns(), 0);

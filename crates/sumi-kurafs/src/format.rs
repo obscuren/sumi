@@ -55,7 +55,8 @@ pub const TY_INODE: u8 = 1;
 pub const TY_DIR_ENTRY: u8 = 2;
 pub const TY_INLINE: u8 = 3;
 pub const TY_EXTENT: u8 = 4;
-/// Pool tree:
+/// Pool tree. `TY_VOLUME` obj = a volume's id, off 0: the volume; obj 0, off 0: an 8-byte
+/// little-endian counter, the id the next volume gets (any other length is damage):
 pub const TY_VOLUME: u8 = 16;
 pub const TY_VOLUME_NAME: u8 = 17;
 /// Reserved for stage 5; never written in stage 1.
@@ -350,8 +351,7 @@ impl Slot {
         for (i, c) in self.bootstrap.iter().enumerate() {
             let at = SLOT_BOOTSTRAP + i * BOOTSTRAP_REC;
             put(&mut b, at, &c.index.to_le_bytes());
-            b[at + 8] = c.kind;
-            b[at + 9] = c.profile;
+            put(&mut b, at + 8, &[c.kind, c.profile]);
             put(&mut b, at + 10, &c.stripes[0].to_le_bytes());
             put(&mut b, at + 18, &c.stripes[1].to_le_bytes());
         }
@@ -387,8 +387,8 @@ impl Slot {
             let at = SLOT_BOOTSTRAP + i * BOOTSTRAP_REC;
             bootstrap.push(BootstrapChunk {
                 index: rd64(b, at),
-                kind: b[at + 8],
-                profile: b[at + 9],
+                kind: b.get(at + 8).copied().ok_or(DamageKind::Decode)?,
+                profile: b.get(at + 9).copied().ok_or(DamageKind::Decode)?,
                 stripes: [rd64(b, at + 10), rd64(b, at + 18)],
             });
         }
@@ -396,7 +396,7 @@ impl Slot {
         for i in 0..nd {
             let at = SLOT_DEVICES + i * DEVICE_REC;
             let mut uuid = [0u8; 16];
-            uuid.copy_from_slice(&b[at + 4..at + 20]);
+            uuid.copy_from_slice(b.get(at + 4..at + 20).ok_or(DamageKind::Decode)?);
             devices.push(DeviceEntry {
                 id: rd32(b, at),
                 uuid,
@@ -435,7 +435,10 @@ pub enum Node {
 }
 
 fn ascending<T>(items: &[(Key, T)]) -> bool {
-    items.windows(2).all(|w| w[0].0 < w[1].0)
+    items.windows(2).all(|w| match w {
+        [a, b] => a.0 < b.0,
+        _ => true,
+    })
 }
 
 impl Node {
@@ -576,7 +579,10 @@ impl Node {
                 return Err(bad);
             }
             spans.sort_unstable();
-            if spans.windows(2).any(|w| w[0].1 > w[1].0) {
+            if spans.windows(2).any(|w| match w {
+                [a, b] => a.1 > b.0,
+                _ => false,
+            }) {
                 return Err(bad);
             }
             Ok(Node::Leaf { tree, birth, items })

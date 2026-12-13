@@ -68,6 +68,7 @@
 //! whose blocks the allocator does not hold as allocated, not pending, in a DATA chunk, is not
 //! released: it leaks (the check finds it), and the pool goes on.
 
+use crate::Event;
 use crate::allocator::{Need, Purpose};
 use crate::chunks::ChunkKind;
 use crate::format::{BlockPtr, KIND_DATA, Key, Node, TY_EXTENT, TY_INLINE};
@@ -707,13 +708,14 @@ impl<D: Disk> Pool<D> {
 
     /// Releases data extent `p` under `commit` (wiped when it comes free if `wipe`), unless the
     /// allocator does not hold it as allocated, not pending, in a DATA chunk: then it leaks
-    /// (module header).
+    /// with [`Event::DataSkipped`] (module header).
     pub(crate) fn free_data(&mut self, p: BlockPtr, commit: u64, wipe: bool) -> Result<(), Error> {
         if !self
             .store
             .space()
             .releasable(ChunkKind::Data, p.addr, p.blocks)
         {
+            self.events.push(Event::DataSkipped { addr: p.addr });
             return Ok(());
         }
         self.retire(p, commit, wipe)

@@ -26,6 +26,8 @@ enum In {
     /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
     /// (plan 7e: Fude).
     Sessions,
+    /// Only the Kura boot's (its test program; phase 10 stage 2, Task C1).
+    Kura,
 }
 
 impl In {
@@ -37,6 +39,7 @@ impl In {
             In::Consoles => ramdisk == Ramdisk::Consoles,
             In::Login => matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom),
             In::Sessions => matches!(ramdisk, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom),
+            In::Kura => ramdisk == Ramdisk::Kura,
         }
     }
 }
@@ -977,6 +980,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/keeper", In::Services)),
     },
+    // The Kura boot's test program (`user/testconf/kura.conf`; phase 10 stage 2, Task C1): it
+    // opens the Kura pool on the boot's disk.
+    Program {
+        package: "testprogs",
+        bin: "kuratest",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/kuratest", In::Kura)),
+    },
     // `std` programs (plan 7b).
     Program {
         package: "hello-std",
@@ -1248,7 +1260,7 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
     match ramdisk {
         Ramdisk::Doom => true,
         Ramdisk::Normal => local,
-        Ramdisk::Services | Ramdisk::Consoles | Ramdisk::Login => false,
+        Ramdisk::Services | Ramdisk::Consoles | Ramdisk::Login | Ramdisk::Kura => false,
     }
 }
 
@@ -1640,12 +1652,13 @@ fn build_stable(
 mod tests {
     use super::*;
 
-    const RAMDISKS: [Ramdisk; 5] = [
+    const RAMDISKS: [Ramdisk; 6] = [
         Ramdisk::Normal,
         Ramdisk::Services,
         Ramdisk::Consoles,
         Ramdisk::Login,
         Ramdisk::Doom,
+        Ramdisk::Kura,
     ];
 
     /// Plan 7e Task 5 (rulings H11, K14, L16), restated for phase 7.7 Task 4: each tool is a
@@ -1669,6 +1682,7 @@ mod tests {
                 Ramdisk::Services,
                 Ramdisk::Consoles,
                 Ramdisk::Login,
+                Ramdisk::Kura,
             ] {
                 assert_eq!(p.in_image(ramdisk), Some(path.as_str()), "{tool}");
                 assert_eq!(p.in_ramdisk(ramdisk), None, "{tool}");
@@ -1735,7 +1749,12 @@ mod tests {
             .to_owned();
         assert_eq!(third, "{ return 0 +; }");
         assert_eq!(test_sources(&root, Ramdisk::Doom).unwrap(), login);
-        for which in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+        for which in [
+            Ramdisk::Normal,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Kura,
+        ] {
             assert!(test_sources(&root, which).unwrap().is_empty(), "{which:?}");
         }
     }
@@ -1762,6 +1781,22 @@ mod tests {
         // The services boot's test programs are in no other ramdisk.
         assert!(!boot.contains(&"hello-std"), "{boot:?}");
         assert!(boot_bin_names(Ramdisk::Services).contains(&"hello-std"));
+        // The Kura boot's test program is in its ramdisk alone (phase 10 stage 2, Task C1).
+        let kura = boot_bin_names(Ramdisk::Kura);
+        assert!(
+            kura.contains(&"kuratest") && kura.contains(&"devd"),
+            "{kura:?}"
+        );
+        assert!(!kura.contains(&"selftest"), "{kura:?}");
+        for other in [
+            Ramdisk::Normal,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+            Ramdisk::Doom,
+        ] {
+            assert!(!boot_bin_names(other).contains(&"kuratest"), "{other:?}");
+        }
     }
 
     /// The names of the programs the `.conf` files of `user/conf` and `user/testconf` start
@@ -2032,7 +2067,12 @@ mod tests {
     fn doom_only_in_local_images() {
         assert!(doom_in(Ramdisk::Doom, false) && doom_in(Ramdisk::Doom, true));
         assert!(doom_in(Ramdisk::Normal, true) && !doom_in(Ramdisk::Normal, false));
-        for other in [Ramdisk::Services, Ramdisk::Consoles, Ramdisk::Login] {
+        for other in [
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+            Ramdisk::Kura,
+        ] {
             assert!(!doom_in(other, true) && !doom_in(other, false), "{other:?}");
         }
         for p in PROGRAMS {

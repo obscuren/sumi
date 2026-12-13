@@ -895,13 +895,19 @@ build". Where an entry and an earlier section differ, the entry holds.
    as: a timed slot at least 30 s after the newest timed root, written over the oldest timed
    position only while fewer than 10 timed roots exist or the second-oldest is at least 300 s older
    than the commit. So once the pool is 5 minutes old its oldest kept root always is too. The next
-   timed position is the one after the newest valid timed slot's; no count is stored.
+   timed position is the first after the newest counted timed slot's position that this session
+   has not found refusing writes in both copies; 64 when there is none; none when all ten refuse
+   (R6 as changed by stage 2, entry 14). No count is stored.
 2. **The wait (R13).** A freed block waits at least 64 commits and at least 300 s of commit time,
    counted from the last root that reaches it: blocks freed in commit `N` are released at
    `(N − 1) + 64` at the earliest.
 3. **An unreadable slot position holds release (R12, R14).** A ring position that reads `Io` in both
-   rings counts as a kept root of commit 0 until a commit's slot overwrites it in both rings. Keep
-   shortening and a read-write rewind zero such positions too.
+   rings counts as a kept root of commit 0. A recent one stops counting once a commit whose number
+   falls on it is durable; a timed one once a commit has written it in both rings. Keep shortening
+   and a read-write rewind zero such positions too; the rewind first zeroes every recent copy that
+   would count again once the slots above `r` are gone, and writes `r`'s slot over the twin of
+   every such timed copy (R40), and fails if one of those writes is refused (R12 and R14 as
+   changed by stage 2, entry 14).
 4. **The value layouts** (little-endian; key `(obj, ty, off)`):
    - `TY_SPACE` (pool tree, obj = chunk index, off = bitmap page): a 96-byte `BlockPtr` to one
      `KIND_BITMAP` block in a META chunk, page `off` of the chunk's bitmap (1 = allocated, pending
@@ -932,13 +938,13 @@ build". Where an entry and an earlier section differ, the entry holds.
      file with no extent.
    - `TY_EXTENT` (volume tree, obj = the file, off = the extent's first byte, a multiple of 4 KiB,
      or of 128 KiB for a BIG one): the data's 96-byte `BlockPtr` (1 block or 32).
-5. **Rewind numbering.** A commit is numbered one above the newest root the open found (one more
-   when that number's recent position holds the root the pool stands on). A read-write rewind zeroes
-   the newer roots' slots, so a pool reopened before its next commit numbers that commit one above
-   the root it stands on, and the numbers of the dropped roots are used again. A backup design (§22)
+5. **Rewind numbering.** After a read-write rewind to `r`, the next commit is `r + 1`, in session and
+   after a reopen alike; the numbers of the dropped roots are used again. A backup design (§22)
    must not take a commit number alone as a root's identity: the number with its time, or a guid,
    names it.
-6. **A forward clock jump.** The recorded time never goes back (`max(now, the newest root's time)`).
+6. **A forward clock jump.** *(Superseded by entry 15 in stage 2: the recorded time now follows
+   the clock's steps while it is behind, and no longer stands still. Stage 1's text follows.)*
+   The recorded time never goes back (`max(now, the newest root's time)`).
    After a clock that jumped forward is set right, the recorded time stands still until real time
    catches up: no timed slot is written, the oldest timed root stays, and release stalls (pressure,
    R18, still shortens the keep).
@@ -969,3 +975,73 @@ build". Where an entry and an earlier section differ, the entry holds.
     commit or open; a failed wipe keeps its extent pending, never freed unzeroed; a shortening that
     did not reach the disk releases nothing. A pool that failed before its slot was durable answers
     `Failed` to every call until it is reopened.
+**Changed by the stage 2 build.** Entries 14 to 18 are stage 2's (the library's fixes of Part A, and the
+Kura disk of the test boots); the stage 2 plan,
+docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md, holds their rulings (R29 and
+later, "Rulings this plan makes" and "Rulings made during the build"). Entries 1, 3, 5 and 6
+above carry stage 2's changes too, each marked. Where an entry and an earlier one differ, the later holds.
+
+14. **A ring sector that refuses writes (stage 2, R29, R30; the stage 2 plan,
+    docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md).** A kept root is a valid
+    slot that **counts**. Rule K: a slot at a recent position counts while its commit is within 64
+    of the newest valid slot's (an older one sits at a position a later commit wrote, so that copy
+    refused the write). Rule X: a slot at a timed position counts unless the other copy holds a
+    newer slot at that position. A commit is durable once one copy of one of its slots (recent or
+    timed) is written and flushed; each copy the disk refuses (`Io`) keeps its old slot and is
+    reported as `Event::SlotRefused { block }`. When no copy lands, the same trees are written
+    again under the same time and the next number; after 4 numbers the commit fails with
+    `Disk(Io)` and the pool with it, so a number may be skipped. Only `Io` is a refusal. A timed
+    position whose two copies both refuse is skipped by the timed cursor until the next open, and
+    its old root still counts: nothing freed after it is released, and a shortening cannot zero it
+    (`Event::ShortenFailed` at every commit) until the sectors take writes again (the
+    double-refusal limit, R30). A shortening picks only slots that count, and writes the newest
+    root's slot, not zeros, over a picked timed copy whose twin holds an older slot, so that
+    stale root never counts again (R37). A stale copy whose twin is lost (torn by a power cut,
+    or reading `Io` at open) counts again until the next timed write at its position; any read
+    through it is `Damaged` (R38). A read-write rewind first zeroes every recent copy that would
+    count again once the newer slots are gone, and keeps out every such timed copy by writing the
+    rewind's own root's slot over its twin (R40), so one refusing timed sector does not stop
+    rewinds. `open_at` of a root that does not count is `NoSuchRoot`.
+15. **The recorded time follows the clock's steps (stage 2, R31; amends R11's "commit time").**
+    A commit is recorded at `now` while `now` is not behind the newest root's time. While it is
+    behind, the commit is recorded at the newest root's time plus the clock's step forward since
+    this session's last commit (nothing when the clock went back, or when the session has no
+    earlier reading, which is after an open). So a clock that jumps forward and runs on is
+    followed from the jump, and one that jumps back keeps the timed slots (30 s apart) and the
+    300 s release going; the record never goes back.
+16. **Commits with only release work, and the bitmap writes a release leaves (stage 2, R32).**
+    A commit whose volume phase leaves the pool tree and the chunk tree clean, with no bitmap
+    rebuilt, writes only its slot, with no flush before it: the slot names the same roots as
+    the last durable one, and the SYSTEM chunks that chunk tree names. Numbers advance, timed
+    slots rotate and release moves on; the released lists' `TY_PENDING` deletions and the bitmap
+    rewrites wait for the next commit that writes a tree, so an idle pool that commits writes
+    two slot copies (four with a timed slot) and nothing else. Births are not checked against a
+    slot's commit. After each release, at a commit and at open, `pages(cb)` metadata blocks per
+    chunk whose bitmap the next commit rewrites are reserved quietly as `Freeing` (refused, the
+    margin carries them, as before), and the check allows for them. Open reserves its rebuild's
+    pages after its release, which may make the room.
+17. **The dead walk retries a node that reads `Io` and releases only its own nodes (stage 2, R33;
+    amends R27).** A removed volume's walk releases a node only when it reads as a node of that
+    volume's tree. One that does not (no copy checks, or it is another tree's node and fails
+    the tree-id check) is skipped with `Event::DeadSkipped`, never released, and what is below
+    it leaks for the check to report. A node that reads the disk's `Io` stops the walk before
+    it, the cursor not past it, and is tried again at each commit while the dead volumes after
+    it wait; after 8 commits stopped before it at the same cursor in one open (counted in
+    memory, so an open starts again) the next commit that meets it skips it as damage. Each node
+    counts its own tries: in the commit that gives one up, another node reading `Io` still stops
+    the walk. A step that stops with nothing
+    visited and its cursor unmoved writes nothing, so its commit writes only its slot (entry
+    16). File data a dead leaf names is released unread, as a data block records no owner: a
+    hostile dead tree that names another file's extent frees it, and the check counts that
+    extent in `doubly_used` while both trees reach it. The image's author already owned those
+    bytes, and nothing panics or stops (K8).
+18. **The test boots' Kura disk is a disk of its own (stage 2, Parts B and C).** The 4 MiB `SUMI`
+    disk that every other boot keeps is unchanged: those boots check its exact layout, so no Kura
+    pool lives on it. The `kura` boot gets a separate 64 MiB Kura disk, written on the Mac by
+    `cargo xtask kura-image [--fresh]` (`target/sumi/kura.img`; an existing Kura disk is kept, any
+    other file is refused before it is touched) and checked by `cargo xtask kura-check [PATH]`
+    (the check, read-only; exit 1 unless clean). The boot runs `kuratest` twice on one disk, with a
+    cut between: boot 1 makes a volume, writes files, commits, makes one more change that it never
+    commits, and is killed; boot 2 opens the same disk at that commit, reads everything back,
+    checks, and commits again; the Mac then checks the disk and the files' bytes. When the shipped
+    system moves to a Kura disk is `kurafsd`'s decision, in stage 3.

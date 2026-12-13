@@ -8,6 +8,7 @@ use super::pool::{
     MIB, Model, S, allocation_matches, commits, items, opts, rewrite_all, tkey, verify_kept_roots,
 };
 use crate::pool::Pool;
+use crate::ring::{COPIES, recent_pos, slot_block};
 use crate::sim::{Rng, SimDisk};
 use crate::{BLOCK, Disk, DiskError, Error, Event, Mode};
 use std::collections::BTreeSet;
@@ -50,32 +51,39 @@ impl Outcome {
     }
 }
 
-/// Six commits of 50 new items each; from the second on, each also removes 10 and rewrites 10
-/// of the commit before's. Stops at the first commit that fails (the disk is gone).
+/// The changes of the scenario's commit `c` on top of `ok`: 50 new items; from the second
+/// commit on, 10 of the commit before's removed and 10 rewritten. Returns the model with them.
+fn scenario_changes<D: Disk>(p: &mut Pool<D>, ok: &Model, c: u64) -> Model {
+    let mut next = ok.clone();
+    for i in 0..50u64 {
+        let k = tkey(c * 100 + i);
+        let v = vec![(c * 7 + i) as u8; 8 + ((c * 31 + i * 17) % 200) as usize];
+        p.test_put(k, &v).unwrap();
+        next.insert(k, v);
+    }
+    if c > 1 {
+        for i in 0..10u64 {
+            let k = tkey((c - 1) * 100 + i);
+            p.test_remove(&k).unwrap();
+            next.remove(&k);
+        }
+        for i in 10..20u64 {
+            let k = tkey((c - 1) * 100 + i);
+            let v = vec![0xEE; 300];
+            p.test_put(k, &v).unwrap();
+            next.insert(k, v);
+        }
+    }
+    next
+}
+
+/// Six commits of [`scenario_changes`], commit c at c × 10 s. Stops at the first commit that
+/// fails (the disk is gone).
 fn scenario<D: Disk>(p: &mut Pool<D>) -> Outcome {
     let mut ok = Model::new();
     let mut ok_commit = 0;
     for c in 1..=6u64 {
-        let mut next = ok.clone();
-        for i in 0..50u64 {
-            let k = tkey(c * 100 + i);
-            let v = vec![(c * 7 + i) as u8; 8 + ((c * 31 + i * 17) % 200) as usize];
-            p.test_put(k, &v).unwrap();
-            next.insert(k, v);
-        }
-        if c > 1 {
-            for i in 0..10u64 {
-                let k = tkey((c - 1) * 100 + i);
-                p.test_remove(&k).unwrap();
-                next.remove(&k);
-            }
-            for i in 10..20u64 {
-                let k = tkey((c - 1) * 100 + i);
-                let v = vec![0xEE; 300];
-                p.test_put(k, &v).unwrap();
-                next.insert(k, v);
-            }
-        }
+        let next = scenario_changes(p, &ok, c);
         match p.commit(c * 10 * S) {
             Ok(n) => {
                 assert_eq!(n, c);
@@ -180,6 +188,68 @@ fn cut_between_any_two_writes() {
     }
 }
 
+/// What [`refused_commit`] got to: the pool, the models after commit 3 and after commit 4's
+/// changes, the commit's result and the disk's writes before it.
+struct Refused {
+    p: Pool<SimDisk>,
+    ok: Model,
+    next: Model,
+    r: Result<u64, Error>,
+    w0: u64,
+}
+
+/// The scenario's commits 1..=3, then commit 4's changes with both copies of its recent
+/// position refusing writes and the disk gone after `k` of that commit's writes (if `Some`).
+fn refused_commit(k: Option<u64>) -> Refused {
+    let mut p = fresh();
+    let mut ok = Model::new();
+    for c in 1..=3u64 {
+        ok = scenario_changes(&mut p, &ok, c);
+        assert_eq!(p.commit(c * 10 * S), Ok(c));
+    }
+    let blocks = POOL / BLOCK as u64;
+    for copy in 0..COPIES {
+        let at = slot_block(blocks, copy, recent_pos(4)) * BLOCK as u64;
+        p.disk_mut().fail_writes(at, BLOCK as u64);
+    }
+    let next = scenario_changes(&mut p, &ok, 4);
+    if let Some(k) = k {
+        p.disk_mut().arm_cut_after(k);
+    }
+    let w0 = p.disk_mut().writes();
+    let r = p.commit(40 * S);
+    Refused { p, ok, next, r, w0 }
+}
+
+#[test]
+fn cut_while_a_slot_is_refused() {
+    // No copy of 4 lands (no timed slot is due at 40 s), so the commit retries as 5. A cut at
+    // any of its writes leaves 3 or 5, never 4, each whole (R23).
+    let mut run = refused_commit(None);
+    assert_eq!(run.r, Ok(5));
+    let total = run.p.disk_mut().writes() - run.w0;
+    for k in 0..=total {
+        let Refused { p, ok, next, r, .. } = refused_commit(Some(k));
+        let disk = p.into_disk();
+        for seed in 0..5 {
+            let what = format!("cut after {k} of {total} writes, seed {seed} ({r:?})");
+            let mut cut = disk.power_cut(&mut Rng::new(k * 1000 + seed + 1));
+            let mut q =
+                Pool::open(&mut cut, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            // A commit that returned 5 is durable: its retry flushed the slot before returning.
+            if r == Ok(5) {
+                assert_eq!(q.last_commit(), 5, "{what}");
+            }
+            match q.last_commit() {
+                3 => assert_eq!(items(&mut q), ok, "{what}"),
+                5 => assert_eq!(items(&mut q), next, "{what}"),
+                c => panic!("{what}: reopened at {c}"),
+            }
+            whole(&mut q, &what);
+        }
+    }
+}
+
 #[test]
 #[ignore = "every write, 40 power cuts each; run in release"]
 fn cut_between_any_two_writes_long() {
@@ -207,9 +277,9 @@ fn seventy_commits() -> (Vec<u8>, Vec<Model>) {
 #[test]
 fn a_rewind_to_the_oldest_root_survives_a_cut() {
     // Kept roots are 6 (timed) and 7..=70 (see rewind_to_a_kept_root); 7 is the oldest recent
-    // root, in no timed position. After a rewind to 7 the next number would be 71, whose recent
-    // position is 7's own; the pool takes 72, so a cut in that commit's slot writes cannot leave
-    // the pool without the root it was rewound to.
+    // root, in no timed position. After a rewind to 7 the next commit is 8, on the position
+    // the rewind zeroed (it held the dropped 8), never 7's own: a cut in that commit's slot
+    // writes cannot leave the pool without the root it was rewound to.
     let (image, models) = seventy_commits();
     let mut want = models[7].clone();
     want.insert(tkey(5000), b"after the rewind".to_vec());
@@ -227,9 +297,10 @@ fn a_rewind_to_the_oldest_root_survives_a_cut() {
         (r, q.disk_mut().writes() - w0)
     };
     let (r, total) = run(&mut SimDisk::from_image(image.clone()), None);
-    assert_eq!(r, Ok(72));
-    // The commit's last four writes are its slot (ring A recent and timed, then ring B); a cut
-    // between them is where a wrong number would lose every root, so it gets many power cuts.
+    assert_eq!(r, Ok(8));
+    // The commit's last four writes are its slot (the recent position in ring A and ring B,
+    // then the timed one); a cut between them is where a wrong number would lose every root, so
+    // it gets many power cuts.
     let slot_writes = total.saturating_sub(4)..total;
     for k in 0..=total {
         let mut disk = SimDisk::from_image(image.clone());
@@ -243,7 +314,7 @@ fn a_rewind_to_the_oldest_root_survives_a_cut() {
                 Pool::open(&mut cut, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             match q.last_commit() {
                 7 => assert_eq!(items(&mut q), models[7], "{what}"),
-                72 => assert_eq!(items(&mut q), want, "{what}"),
+                8 => assert_eq!(items(&mut q), want, "{what}"),
                 c => panic!("{what}: reopened at {c} ({r:?})"),
             }
             allocation_matches(&q, &reached, &what);
