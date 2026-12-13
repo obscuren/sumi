@@ -88,10 +88,12 @@
 //! `NoSpace` with nothing changed. The arithmetic and the margin are alloc.rs's
 //! ("Reservations"). Per call, in metadata blocks (`meta`) and data blocks (`data`), with
 //! `R` = `RESERVE_PER_OP` (36), `P` the pages the call newly dirties (a page dirty since the last
-//! commit counts nothing; a page inside a BIG extent brings its window: 32), `B` the data blocks
-//! they become (0 when the file is left at most `INLINE_MAX` bytes long: its page 0 becomes the
-//! inline item; else P, and one more for a page 0 dirty since the file was inline; data.rs
-//! `need`) and `E` the extents it lets go of in the commit:
+//! commit counts nothing; a page inside a BIG extent brings its window: 32), `B` those of them
+//! that stay dirty after the call (a cut drops the pages wholly past its end, but keeps a BIG
+//! window that holds it; data.rs `need`) and `E` the extents it lets go of in the commit. A
+//! commit writes at most one data block per dirty page (none for a file it writes inline), and
+//! each dirty page's block was reserved by the call that made it dirty, so it never writes more
+//! than was reserved:
 //!
 //! - `create_volume`, `create`, `set_mode`, `set_owner`, `set_mtime`, `rename` to a free name:
 //!   `Normal`, meta R.
@@ -125,7 +127,7 @@
 //! together with snapshot removal (spec §5.2 item 11). A cut inside an extent keeps the page
 //! holding the new end (a BIG extent: its whole window, data.rs), so it needs data blocks: where
 //! the data room is gone it is `NoSpace`, while an unlink, a rename over a name, a cut to a
-//! window's edge and a cut to at most `INLINE_MAX` bytes need metadata only. Dirty data is held
+//! window's edge and a cut to nothing (an inline file's too) need metadata only. Dirty data is held
 //! in memory without bound: the library never commits by itself, kurafsd decides when (decision
 //! 8). The tests' raw tree access (`test_put`, `test_remove`) reserves nothing.
 //!

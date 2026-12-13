@@ -125,21 +125,30 @@ impl Dirt {
     /// the end stay, zeroed), and every byte past it in what is left is zero.
     fn cut(&mut self, size: u64) {
         let end_window = size / WINDOW;
-        let keep = !size.is_multiple_of(WINDOW) && self.big.contains(&end_window);
+        let end_big = self.big.contains(&end_window);
+        let keep = !size.is_multiple_of(WINDOW) && end_big;
         self.big
             .retain(|&w| w < end_window || (keep && w == end_window));
-        let first_past = size.div_ceil(PAGE);
         let gone: Vec<u64> = self
             .pages
-            .range(first_past..)
+            .range(size.div_ceil(PAGE)..)
             .map(|(&i, _)| i)
-            .filter(|&i| !(keep && i / WINDOW_PAGES == end_window))
+            .filter(|&i| !stays(i, size, end_big))
             .collect();
         for i in gone {
             self.pages.remove(&i);
         }
         zero_from(&mut self.pages, size);
     }
+}
+
+/// Whether dirty page `i` stays when the file is cut at `size`, `end_big` telling whether the
+/// window holding `size` is a dirty BIG window: pages wholly past the end go, but the pages of
+/// a BIG window that holds the end stay (zeroed past it). [`Dirt::cut`] and a cut's reservation
+/// both go by it.
+fn stays(i: u64, size: u64, end_big: bool) -> bool {
+    i < size.div_ceil(PAGE)
+        || (end_big && !size.is_multiple_of(WINDOW) && i / WINDOW_PAGES == size / WINDOW)
 }
 
 /// Zeroes every byte at or past file offset `size` in `pages`.
@@ -429,7 +438,7 @@ impl<D: Disk> Pool<D> {
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
         let size = inode.size.max(end);
-        self.reserve(self.need(&st, size, 0), Purpose::Normal)?;
+        self.reserve(self.need(&st, None, 0), Purpose::Normal)?;
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
@@ -462,14 +471,14 @@ impl<D: Disk> Pool<D> {
             // What it lets go of: the extents from the new end on, and the one holding the end.
             let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
             let past = self.count_extents(vol, obj, size)?;
-            let need = self.need(&st, size, past.saturating_add(held));
+            let need = self.need(&st, Some(size), past.saturating_add(held));
             self.reserve(need, Purpose::Freeing)?;
             Some(size)
         } else {
             if size > INLINE_MAX as u64 {
                 self.stage_inline(&mut st)?;
             }
-            self.reserve(self.need(&st, size, 0), Purpose::Normal)?;
+            self.reserve(self.need(&st, None, 0), Purpose::Normal)?;
             None
         };
         inode.size = size;
@@ -500,28 +509,31 @@ impl<D: Disk> Pool<D> {
         }
     }
 
-    /// What a call reserves (pool.rs "Space") that leaves `st` staged and the file `size` bytes
-    /// long, letting go of `extents` extents. Data blocks only for pages that become blocks:
-    /// none while the file ends at most `INLINE_MAX` bytes long (page 0 becomes its inline item,
-    /// pages past the end are dropped); else every staged page (a cut past `INLINE_MAX` stages
-    /// only pages that stay: the one holding the end, or its BIG window), and page 0 when it was
-    /// dirty already while the file was inline (counted as no block then).
-    fn need(&self, st: &Stage, size: u64, extents: u64) -> Need {
-        let inline = INLINE_MAX as u64;
+    /// What a call reserves (pool.rs "Space") that leaves `st` staged, cuts the file at `cut`
+    /// if it is a cut, and lets go of `extents` extents: a data block for every staged page that
+    /// stays dirty after it. So every dirty page has had its block reserved since the call that
+    /// made it dirty (a page leaves the dirt only at the commit that writes it, or with a cut),
+    /// and a commit, which writes at most one block per dirty page (none for a file it writes
+    /// inline), never writes more than was reserved; what it does not use it gives back.
+    fn need(&self, st: &Stage, cut: Option<u64>, extents: u64) -> Need {
         let staged = st.pages.len() as u64;
-        let blocks = if size <= inline {
-            0
-        } else if st.size <= inline
-            && !st.pages.contains_key(&0)
-            && self.is_dirty(st.vol, st.obj, 0)
-        {
-            staged.saturating_add(1)
-        } else {
-            staged
+        let stay = match cut {
+            None => staged,
+            Some(size) => {
+                let w = size / WINDOW;
+                let end_big = st.big.contains(&w)
+                    || self
+                        .dirt(st.vol, st.obj)
+                        .is_some_and(|d| d.big.contains(&w));
+                st.pages
+                    .keys()
+                    .filter(|&&i| stays(i, size, end_big))
+                    .count() as u64
+            }
         };
         Need {
-            data: blocks,
-            ..Need::call(staged.max(blocks), extents)
+            data: stay,
+            ..Need::call(staged, extents)
         }
     }
 

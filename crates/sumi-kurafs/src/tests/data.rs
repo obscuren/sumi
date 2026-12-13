@@ -520,6 +520,9 @@ fn model_run(ops: u64, seed: u64, max_off: u64) {
         }
         if op % 25 == 24 {
             p.commit(t).unwrap();
+            // No commit draws more blocks of a kind (data blocks included) than the calls
+            // since the last one reserved.
+            assert_eq!(p.overruns(), 0, "{what}: commit {commits}");
             t += 10 * S;
             commits += 1;
             if commits.is_multiple_of(40) {
@@ -532,6 +535,7 @@ fn model_run(ops: u64, seed: u64, max_off: u64) {
         }
     }
     p.commit(t).unwrap();
+    assert_eq!(p.overruns(), 0, "the last commit");
     let mut p = checked_newest(p, "the end");
     check_files(&mut p, &m, "the end");
     // Each kind of operation ran often enough to matter.

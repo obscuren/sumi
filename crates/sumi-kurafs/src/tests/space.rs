@@ -581,57 +581,97 @@ fn data_reservations_count_new_pages() {
 }
 
 #[test]
-fn inline_files_reserve_no_data_block() {
-    // A file that ends at most INLINE_MAX bytes long has its page 0 written as its inline item:
-    // a call that leaves it so reserves no data block, and page 0 is counted once the file
-    // grows past INLINE_MAX.
+fn dirty_pages_are_reserved_once() {
+    // Every page a call makes dirty, and that stays dirty after it, has its data block reserved
+    // by that call: a commit writes at most one block per dirty page, so a later call that
+    // grows the file (past INLINE_MAX, over a BIG window kept dirty) needs none for it. Each
+    // sequence gets its own commit, which must draw no more than was reserved (the helper).
     let mut t = S;
     let (mut p, v) = pool(&mut t);
-    let tiny = p
-        .create(v, ROOT_OBJ, b"tiny", ObjKind::File, ROOT, t)
-        .unwrap();
-    p.write(v, tiny, 0, &body(1, 100), t).unwrap();
-    let three = p
-        .create(v, ROOT_OBJ, b"three", ObjKind::File, ROOT, t)
-        .unwrap();
-    p.write(v, three, 0, &body(2, 3 * PAGE), t).unwrap();
-    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, t).unwrap();
+    let mut m: BTreeMap<&str, (ObjId, Vec<u8>)> = BTreeMap::new();
+    for (i, (name, len)) in [
+        ("tiny", 100),
+        ("big", WINDOW),
+        ("big2", WINDOW),
+        ("three", 3 * PAGE),
+        ("two", 2 * WINDOW),
+        ("empty", 0),
+        ("fresh", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let o = p
+            .create(v, ROOT_OBJ, name.as_bytes(), ObjKind::File, ROOT, t)
+            .unwrap();
+        let bytes = body(i as u64, len);
+        p.write(v, o, 0, &bytes, t).unwrap();
+        m.insert(name, (o, bytes));
+    }
     commit(&mut p, &mut t);
-    let reserved = |p: &Pool<SimDisk>| p.store.space().reserved();
-    let mut want = need(COMMIT_RESERVE, 0);
-    assert_eq!(reserved(&p), want);
-    // An inline file cut to nothing: its page 0 (one metadata block), no data block.
-    p.set_size(v, tiny, 0, t).unwrap();
-    want.meta += RESERVE_PER_OP + 1;
-    assert_eq!(reserved(&p), want);
-    // A 3-page file cut to 100 bytes: page 0 is kept and becomes the inline item; it lets go of
-    // its three extents.
-    p.set_size(v, three, 100, t).unwrap();
-    want.meta += RESERVE_PER_OP + 1 + 1;
-    assert_eq!(reserved(&p), want);
-    // An empty file written and grown while inline.
-    p.write(v, f, 0, &body(3, 100), t).unwrap();
-    want.meta += RESERVE_PER_OP + 1;
-    assert_eq!(reserved(&p), want);
-    p.set_size(v, f, 1000, t).unwrap();
-    want.meta += RESERVE_PER_OP;
-    assert_eq!(reserved(&p), want);
-    // Past INLINE_MAX: page 1, and page 0, dirty since the file was inline, become blocks.
-    p.write(v, f, 5000, b"x", t).unwrap();
-    want.meta += RESERVE_PER_OP + 1;
-    want.data += 2;
-    assert_eq!(reserved(&p), want);
-    // The commit draws no more than that (the helper checks).
+    assert_eq!(shape(&mut p, v, m["big"].0), vec![(0, BIG)]);
+    let data = |p: &Pool<SimDisk>| p.store.space().reserved().data;
+    type Model<'a> = BTreeMap<&'a str, (ObjId, Vec<u8>)>;
+    let set_size = |p: &mut Pool<SimDisk>, m: &mut Model, n, to, t| {
+        let f = m.get_mut(n).unwrap();
+        p.set_size(v, f.0, to, t).unwrap();
+        f.1.resize(to as usize, 0);
+    };
+    let write = |p: &mut Pool<SimDisk>, m: &mut Model, n, off: u64, t| {
+        let f = m.get_mut(n).unwrap();
+        p.write(v, f.0, off, b"x", t).unwrap();
+        f.1.resize(f.1.len().max(off as usize + 1), 0);
+        f.1[off as usize] = b'x';
+    };
+
+    // An inline file cut to nothing: no data block (K7).
+    set_size(&mut p, &mut m, "tiny", 0, t);
+    assert_eq!(data(&p), 0);
     commit(&mut p, &mut t);
-    assert_eq!(extents(&mut p, v, f).len(), 2);
-    assert!(extents(&mut p, v, three).is_empty());
-    let mut p = checked_newest(p, "after the commit");
-    assert!(contents(&mut p, v, three) == body(2, 3 * PAGE)[..100]);
-    let mut grown = body(3, 100);
-    grown.resize(5001, 0);
-    grown[5000] = b'x';
-    assert!(contents(&mut p, v, f) == grown);
-    assert!(contents(&mut p, v, tiny).is_empty());
+    // A BIG window cut to at most INLINE_MAX bytes keeps its 32 pages dirty: their blocks are
+    // reserved by the cut, whatever comes after it (a grow, a write past INLINE_MAX).
+    set_size(&mut p, &mut m, "big", 100, t);
+    assert_eq!(data(&p), 32);
+    set_size(&mut p, &mut m, "big", MIB, t);
+    assert_eq!(data(&p), 32);
+    commit(&mut p, &mut t);
+    set_size(&mut p, &mut m, "big2", 100, t);
+    write(&mut p, &mut m, "big2", 5000, t);
+    // (Page 1 is one of the window's 32.)
+    assert_eq!(data(&p), 32);
+    commit(&mut p, &mut t);
+    // An empty file written inline, then past INLINE_MAX: page 0 was reserved by the first.
+    write(&mut p, &mut m, "empty", 50, t);
+    assert_eq!(data(&p), 1);
+    write(&mut p, &mut m, "empty", 5000, t);
+    assert_eq!(data(&p), 2);
+    commit(&mut p, &mut t);
+    // Written, cut to 100 bytes (its pages past the end go), grown again.
+    let f = m.get_mut("fresh").unwrap();
+    f.1 = body(9, 3 * PAGE);
+    p.write(v, f.0, 0, &f.1, t).unwrap();
+    assert_eq!(data(&p), 3);
+    set_size(&mut p, &mut m, "fresh", 100, t);
+    set_size(&mut p, &mut m, "fresh", 10_000, t);
+    assert_eq!(data(&p), 3);
+    commit(&mut p, &mut t);
+    // A 3-page file cut to 100 bytes: the page holding the end stays dirty, then grown.
+    set_size(&mut p, &mut m, "three", 100, t);
+    assert_eq!(data(&p), 1);
+    write(&mut p, &mut m, "three", 5000, t);
+    assert_eq!(data(&p), 2);
+    commit(&mut p, &mut t);
+    // A cut inside a BIG window past INLINE_MAX keeps that window, then grown.
+    set_size(&mut p, &mut m, "two", WINDOW + 100, t);
+    assert_eq!(data(&p), 32);
+    set_size(&mut p, &mut m, "two", 3 * WINDOW, t);
+    assert_eq!(data(&p), 32);
+    commit(&mut p, &mut t);
+
+    let mut p = checked_newest(p, "after the sequences");
+    for (n, (o, want)) in &m {
+        assert!(contents(&mut p, v, *o) == *want, "{n}");
+    }
 }
 
 /// A file of `windows` windows of 31 one-block extents each (no window is ever whole).
