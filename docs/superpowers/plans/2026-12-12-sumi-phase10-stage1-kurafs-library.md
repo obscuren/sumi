@@ -427,6 +427,7 @@ Every review finding the ledger marked `minor (deferred)` or carried, grouped by
 86. K8 does not cover slice indexing (about 260 sites): enable `clippy::indexing_slicing` for the decoders, or add a whole-pool fuzz target (M-5).
 87. `named_tree` repeats `Volumes::load`'s checks, `releasable` repeats `release`'s predicate, and `free_data` skips silently (M-6).
 88. A hostile dead tree that points at a live block of another tree still has that block released, since R27 skips only what cannot be released.
+91. A ring sector that refuses writes fails every commit whose recent slot lands on it, and a reopen numbers the next commit the same, so one bad ring sector blocks read-write use (found by the fix wave's re-review, outside its diff).
 
 ### Follow-ups
 
@@ -485,3 +486,10 @@ Every review finding the ledger marked `minor (deferred)` or carried, grouped by
 83. The soak duplicates `whole()` and `env_u64` from tests/cut.rs.
 89. The check still counts the blocks below an unreadable node as leaked (R25 suppresses that only for an unreadable kept slot).
 90. Nothing retries a held chunk's rebuild within a session but `rebuild_space`, so its due extents stay pending until then or the next open.
+92. `check()`'s doc still says a failed pool answers `Invalid`; it answers `Failed` (check.rs:820).
+93. `CheckReport`'s field docs are stale: `free_recorded` leaves out held chunks in read-write mode too, and `leaked` is forced to 0 under an unreadable kept slot (check.rs:195–201).
+94. Spec §23 item 9 says "a `Normal` reservation refused"; the code raises pressure for any non-quiet reservation under the fresh-start condition, as K4 now says.
+95. Due WIPE extents in a held chunk are zeroed and flushed again at every release, since the zero loop runs before the held skip (pool.rs:1296–1307).
+96. The doc of `dirty_blocks_counts_what_the_next_commit_writes` mentions a failed pool the test never makes (tests/data.rs:673).
+97. The soak's `stood` doc names only the wipe; a cut in a shortening's slot zeroing also stands (soak.rs:359).
+98. dir.rs:19 and the spec's four "(amended: §23)" lines run past 100 columns.
