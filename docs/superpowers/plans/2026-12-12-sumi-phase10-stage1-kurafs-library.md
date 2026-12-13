@@ -349,3 +349,97 @@ Five things a person will meet that no task's main tests aim at; each has its te
 - [ ] **Step 3: Write** `docs/invariants.md` § "Kura (phase 10)": K1, K2, K3, K4, K7 and K8 as spec §17 words them (K1 with its two exceptions), each self-contained with *Why*, *Where* (functions of this crate) and *Checked by* (the tests above, by name). K5, K6 and K9 are written by the stages that build them.
 - [ ] **Step 4: Write** the "Minors left" list (every Minor review finding not fixed) at this plan's end.
 - [ ] **Step 5: Commit** `test(kurafs): power-cut and damage soaks; invariants K1–K4, K7, K8`.
+
+## Minors left
+
+Every review finding the ledger (`.superpowers/sdd/2026-12-12-sumi-phase10-stage1-kurafs-library/progress.md`) marks `minor (deferred)`, `carry to kurafsd`, `carry to Task 9 / kura tool` or `carry to the close`, grouped by the task whose review found it. The list is for the final review to triage. Where a line number is given it is the one the ledger recorded at the time, and the code may have moved since. 72 items. Six of them are marked as done or partly covered by later work; they stay listed so the review can confirm each.
+
+**Task 1 (disk, GPT, simulated disk)**
+1. In `reads_see_the_cache_and_a_cut_disk_is_fresh` (tests/disk.rs), the disk is armed after `power_cut`, so "a cut disk comes back unarmed" is not tested.
+2. A comment in gpt.rs gives the entry table's cap as 128 KiB, but an entry size of up to 512 bytes makes it 512 KiB.
+3. `gpt::find` answers `Damaged`, not `NoGpt`, for a plain MBR disk; the doc line on `find` should say so, or the answer should change.
+4. The GPT header's `entries_lba` is not checked against `first_usable` (harmless).
+5. `SimDisk::new` maps a size over `usize` to a 0-byte disk (32-bit hosts only).
+6. `blake3` pulls `cc`, `shlex` and `find-msvc-tools` into Cargo.lock, although the `pure` feature compiles no C.
+7. `power_cut` in sim.rs does unchecked `usize` arithmetic; the values are range-checked at write time, which should be documented.
+
+**Task 2 (on-disk formats)**
+8. In format.rs, `rd16`, `rd32` and `rd64` return zeros, and `put` drops the write, when out of bounds (every call site is in bounds today); the readers are near-duplicates.
+9. `Node::encode` (interior nodes) and `Slot::encode` accept pointers that `BlockPtr::decode` would refuse (null, or `blocks` 0 or above 32).
+10. format.rs's items are `pub` where the plan said `pub(crate)` unless named in the Global Constraints. This includes the test-only `SLOT_BOOTSTRAP_COUNT` and `SLOT_DEVICE_COUNT`. The public surface is to be settled at the stage's close.
+11. In the fuzz of tests/format.rs, XOR mutations can cancel out (the same byte twice); the test should assert that the block changed.
+12. The fuzz's `check_node_valid` cannot re-check leaf value offsets (`node_structure_is_checked` covers them).
+13. `BlockPtr::is_null` means `addr == 0 && blocks == 0`, not "all zero"; document this, or compare with `NULL`.
+
+**Task 3 (the block store)**
+14. Store repairs always wrote to the disk, but a read-only open needed repairs made in memory only. Done in Task 5: `Store::set_read_only`.
+15. A DATA refusal is judged only at the chosen position. This is conservative, given the off-grid free extents loaded from disk.
+16. alloc.rs:167 maps an internal insert refusal to `NoSpace`, which hides a bug; `Invalid` would be clearer.
+17. The return-empty-chunks test in tests/store.rs ignores `second`; it should assert which META chunk went back.
+
+**Task 4 (the B-tree)**
+18. The height docs in btree.rs are off by one ("`MAX_HEIGHT` levels is never made" should say "exceed"); the test should be renamed to match.
+19. btree.rs's merge silently skips removing the parent entry if its guard fails, then takes the slot; it should return `Invalid` instead.
+20. The range edge cases (`max` 0, `from == to`, `from > to`, `to` an existing key) are hit only by chance; add deterministic asserts.
+21. No test fails `write_dirty` part way and retries (Task 5's cut test covers it).
+22. Carried to Task 9: btree.rs's `walk` reports a damaged node as `None` and loses its `DamageKind`. The check has its own walk, which names the kind; `walk` itself is unchanged.
+23. Carried to Task 9: a hostile image with two interior entries pointing at one block can make `released` hold the block twice. The check should report "block reached twice"; it does (`doubly_used`), but untested (item 64).
+
+**Task 5 (the pool, commits, the ring)**
+24. The cut test never cuts at a flush, since `arm_cut_after` cuts at writes only. `random_ops_with_power_cuts` now cuts a random number of writes after a given flush, which covers the moment just after one.
+25. There was no cut test in a steady state (overwriting a live recent or timed slot, reusing released blocks). `random_ops_with_power_cuts` now cuts at commits 66 to 75 as well as 2 to 39.
+26. No test checks that read-only mode writes nothing (copy 0 corrupted, zero writes asserted, no `Repaired`).
+27. pool.rs:736 checks the next commit number for overflow after the slot is durable; the check should come before step 1.
+28. pool.rs:540 accepts a DATA chunk with no `TY_SPACE` pages, treating its blocks as free; it should reject one.
+29. `changed()` fails the pool on every error but `TooBig`, so callers must validate first.
+30. A stale ring copy left by a cut holds back release. This is safe; open read-write could optionally rewrite stale copies.
+31. A forward jump of the clock freezes the recorded time and stalls release until pressure comes; the spec should have a line on it.
+32. The cut test's `_long` twin ignores `KURAFS_SEED`.
+33. `retire_value` and `open_err` report `Damaged { addr: 0 }`.
+34. `shorten_keep` pushes `KeepShortened` when a blind position exists, even if every zero write was refused.
+35. With 10 timed roots, a backward jump of the clock stops timed writes until the clock catches up (this widens R6's existing behaviour).
+36. Out of scope: an unreadable newest slot at open makes the pool stand on an older root, and R14's zeroing can then destroy that newest slot (it is treated as absent already).
+37. Carried to the close: record the `TY_SPACE`, `TY_PENDING`, `TY_CHUNK` and `TY_DEVICE` value layouts (space.rs) in the plan or the spec. Note for the backups of spec §22 that a rewind's dropped numbers may be reused. Word spec §5.2.3 as R11 has it.
+
+**Task 6 (volumes, objects, directories, the service wipe)**
+38. One failed zero write aborts the whole release and can block every read-write open (pool.rs:1025, the `?`). The failed extent should stay pending and the rest be freed.
+39. The rename cycle check costs as much as the moved subtree and scans files too; it could skip directories with `nlink` 2.
+40. A transient `Io` on a dead volume's node leaks the node's children for good; the walk should retry `Io` at the next commit.
+41. The leak path is untested: the test damages a leaf, not an interior node.
+42. `create` trusts `next_obj`, so a damaged counter overwrites an inode; it should check that the id is unused and answer `Damaged` if not.
+43. In rename, damage to from's `nlink` is labelled with `to_dir`. `nlink` overflow is `Invalid` in `create` but `Damaged` in `rename`.
+44. Carried to Task 9 and the kura tool: the `TY_VOLUME` item of obj 0 is the volume id counter, with another layout.
+45. The Task 6 report was inaccurate on the pool size, and the 257th rename's `NoSpace` is untested.
+46. No power-cut test crosses the wipe (a cut during `release_kept`'s zero writes). `random_ops_with_power_cuts` now cuts there too, on service volumes, but checks only the pool afterwards, not that the zeros landed.
+
+**Task 7 (file data)**
+47. `free_data` silently skips extents that `releasable` refuses, which hides double releases; count them under `cfg(test)` and assert 0, or record an event.
+48. A data `Decode` damage carries `addr` 0, because `vrange` hides the leaf's address.
+49. One undecodable item fails reads and writes of its whole 128 KiB window.
+50. A damaged inline value longer than the file's size, or extents past the size, survive a grow; they should be treated as `Damaged`.
+51. The cut sweep runs after the first change, so a damaged leaf there fails the pool.
+52. A damaged BIG extent at read-modify-write is untested (only a 1-block one is).
+53. The default model run is 3 000 operations (about 1 710 writes) against the plan's "3 000 writes"; the plan's count would fit.
+54. `releasable` duplicates `release`'s predicate, and `stage_end` duplicates `stage_write`'s sequence.
+
+**Task 8 (space and reservations)**
+55. Carried to kurafsd's stage: `kurafsd` must commit and retry once on `NoSpace` while reservations are outstanding, and commit at least once per batch that `RESERVE_PER_OP` limits (about 190 `Normal` calls on 64 MiB).
+56. A commit with no changes rewrites about 4 metadata blocks, which are then held for 64 commits; consider a no-op commit when nothing changed.
+57. Bitmap rewrites after a release, especially after an R18 shortening, are not reserved; they rest on the margin (about 1 600 blocks at 200 GiB). Either reserve `Freeing` for changed chunks × pages after `release_kept`, or test a larger geometry.
+58. The "fresh" check leaves a gap with concurrent callers: a retry is refused while the window's reservations hold the room, and no pressure is raised. This should be a note for kurafsd in pool.rs "Space".
+59. alloc.rs's header and alloc.rs:331 describe `Normal` allocations failing at the margin, which is now test-only.
+60. Metadata pressure counts SYSTEM pending blocks (`pending_in(Meta)`).
+61. `count_extents` reads every extent twice on `unlink` and on a rename over a name.
+62. The churn's `Op::Scratch` discards `p.write`'s result; it should assert `Ok` or `NoSpace`.
+63. No test sets the size to a window's edge on a data-full pool (the logic holds, per the re-review).
+
+**Task 9 (the check)**
+64. Four `doubly_used` detectors are untested: two pointers in one root; one address with different checksums in two roots; a block in two pending lists; a block pending under `N` that a root at or after `N` reaches. Their logic was verified by reading.
+65. Open's rebuild reserves before `release_kept` (pool.rs:532 and :536), so it can fail where the release would have made room.
+66. A missing kept slot is always `Checksum` (check.rs:937), even on a disk error; its blocks then count as leaked, and `rebuild_space` would free them.
+67. A bad copy whose read-write rewrite fails (other than `Gone`) is in neither `repaired` nor `damaged` (store.rs:346 and :354, check.rs:449).
+68. `space_rebuilt` means two things, and after `rewrite_pages` later checks skip every newest bitmap page (check.rs:935).
+69. Untested: `rebuild_space` answering `NoSpace`; open's rebuild reservation failing; `Disk(Gone)` on a bitmap page failing the open.
+70. Carried to kurafsd's stage: the check's memory grows with the filesystem (`TreeOut.leaves` clones every leaf, and `seen` has one entry per extent), so kurafsd on small hardware needs a streaming check.
+71. `unreadable_is_not_corrupt` has test leftovers: `fail_reads` after its last use (tests/check.rs:865), and `let _ = (files, files2)` (:874).
+72. tests/cut.rs's header has a comment line over 100 columns.
