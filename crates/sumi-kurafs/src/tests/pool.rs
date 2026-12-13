@@ -1,0 +1,908 @@
+//! The pool (Task 5): format, open, commit, the ring of kept roots, release, rewind and
+//! allocation pressure. Pools of 64 MiB (16 384 blocks, chunk_blocks 256) unless a test says
+//! otherwise. The tests' items live in the pool tree under the test-only type `TY_TEST`.
+
+use super::check::clean;
+use crate::format::{BlockPtr, Key, Slot};
+use crate::pool::{FormatOptions, Pool, RootInfo, TY_TEST};
+use crate::ring::{COPIES, RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block};
+use crate::sim::SimDisk;
+use crate::{BLOCK, Disk, DiskError, Error, Event, Mode, OpenError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::format;
+use std::ops::Range;
+use std::vec;
+use std::vec::Vec;
+
+pub(super) const S: u64 = 1_000_000_000;
+pub(super) const MIB: u64 = 1 << 20;
+const POOL: u64 = 64 * MIB;
+const POOL_BLOCKS: u64 = POOL / BLOCK as u64;
+
+/// The test items a commit holds.
+pub(super) type Model = BTreeMap<Key, Vec<u8>>;
+
+pub(super) fn opts(now_ns: u64) -> FormatOptions {
+    FormatOptions {
+        pool_uuid: [0x11; 16],
+        device_uuid: [0x22; 16],
+        now_ns,
+    }
+}
+
+pub(super) fn tkey(i: u64) -> Key {
+    Key {
+        obj: i,
+        ty: TY_TEST,
+        off: 0,
+    }
+}
+
+pub(super) fn commits<D: Disk>(p: &Pool<D>) -> Vec<u64> {
+    p.kept_roots().iter().map(|r| r.commit).collect()
+}
+
+pub(super) fn items<D: Disk>(p: &mut Pool<D>) -> Model {
+    p.test_items().unwrap().into_iter().collect()
+}
+
+/// The pool block where each copy of `ptr`'s extent starts.
+pub(super) fn copies<D: Disk>(p: &Pool<D>, ptr: &BlockPtr) -> Vec<u64> {
+    p.store
+        .chunks()
+        .locate(ptr.addr, ptr.blocks)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Opens every kept root of the pool on `disk` read-only and reads every block it reaches, both
+/// copies, against the checksum in its parent (Task 9's check takes this over). Returns the pool
+/// blocks the kept roots reach.
+pub(super) fn verify_kept_roots<D: Disk>(disk: &mut D) -> BTreeSet<u64> {
+    let kept =
+        commits(&Pool::open(&mut *disk, Mode::ReadOnly).unwrap_or_else(|e| panic!("open: {e:?}")));
+    let mut reached = BTreeSet::new();
+    for c in kept {
+        let mut p = Pool::open_at(&mut *disk, c, Mode::ReadOnly)
+            .unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        let ptrs = p.reachable().unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        for ptr in ptrs {
+            for at in copies(&p, &ptr) {
+                let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
+                p.store
+                    .disk_mut()
+                    .read(at * BLOCK as u64, &mut buf)
+                    .unwrap();
+                assert_eq!(
+                    blake3::hash(&buf).as_bytes(),
+                    &ptr.checksum,
+                    "root {c}: block {} (pool block {at})",
+                    ptr.addr
+                );
+                reached.extend(at..at + u64::from(ptr.blocks));
+            }
+        }
+    }
+    reached
+}
+
+/// The pool blocks the allocator holds: allocated (pending included), and pending.
+pub(super) fn allocated<D: Disk>(p: &Pool<D>) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let map = p.store.chunks();
+    let cb = map.chunk_blocks();
+    let mut used = BTreeSet::new();
+    for c in map.iter() {
+        let bits = p.store.space().bitmap(c.index).unwrap();
+        for b in 0..cb {
+            if bits[(b / 8) as usize] & (1 << (b % 8)) != 0 {
+                for &s in c.used_stripes() {
+                    used.insert(s + b);
+                }
+            }
+        }
+    }
+    let mut pending = BTreeSet::new();
+    for (&(_, addr), &blocks) in p.store.space().pending() {
+        for at in map.locate(addr, blocks).unwrap().into_iter().flatten() {
+            pending.extend(at..at + u64::from(blocks));
+        }
+    }
+    (used, pending)
+}
+
+/// The allocator holds exactly what the kept roots need: every block a kept root reaches is
+/// allocated (what K1 stands on), and every allocated block is reached or pending (no leak).
+pub(super) fn allocation_matches<D: Disk>(p: &Pool<D>, reached: &BTreeSet<u64>, what: &str) {
+    let (used, pending) = allocated(p);
+    let free: Vec<_> = reached.difference(&used).take(8).collect();
+    assert!(free.is_empty(), "{what}: reached but free: {free:?}");
+    let leaked: Vec<_> = used
+        .iter()
+        .filter(|b| !reached.contains(b) && !pending.contains(b))
+        .take(8)
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "{what}: allocated, reached by no kept root, not pending: {leaked:?}"
+    );
+}
+
+/// `image` with the pool blocks of each range zeroed.
+fn zeroed(image: &[u8], ranges: &[Range<u64>]) -> SimDisk {
+    let mut image = image.to_vec();
+    for r in ranges {
+        let (a, b) = (r.start as usize * BLOCK, r.end as usize * BLOCK);
+        image[a..b].fill(0);
+    }
+    SimDisk::from_image(image)
+}
+
+fn ring_range(copy: usize) -> Range<u64> {
+    slot_block(POOL_BLOCKS, copy, 0)..slot_block(POOL_BLOCKS, copy, RING_SLOTS - 1) + 1
+}
+
+fn read_slot<D: Disk>(disk: &mut D, pool_blocks: u64, copy: usize, pos: usize) -> Option<Slot> {
+    let mut buf = [0u8; BLOCK];
+    disk.read(slot_block(pool_blocks, copy, pos) * BLOCK as u64, &mut buf)
+        .unwrap();
+    Slot::decode(&buf).ok()
+}
+
+#[test]
+fn format_open_commit_reopen() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(1_000)).unwrap();
+    assert_eq!(p.last_commit(), 0);
+    let first = RootInfo {
+        commit: 0,
+        time_ns: 1_000,
+    };
+    assert_eq!(p.kept_roots(), vec![first]);
+    assert_eq!(p.usage().pool_blocks, POOL_BLOCKS);
+    p.test_put(tkey(1), b"one").unwrap();
+    assert_eq!(p.commit(2_000).unwrap(), 1);
+    assert_eq!(p.last_commit(), 1);
+    let roots = vec![
+        first,
+        RootInfo {
+            commit: 1,
+            time_ns: 2_000,
+        },
+    ];
+    assert_eq!(p.kept_roots(), roots);
+    let image = p.into_disk().image().to_vec();
+
+    let label_a = 0..1;
+    let label_b = POOL_BLOCKS - 1..POOL_BLOCKS;
+    let cases: [(&str, Vec<Range<u64>>); 6] = [
+        ("whole", vec![]),
+        ("label B zeroed", vec![label_b.clone()]),
+        ("ring B zeroed", vec![ring_range(1)]),
+        ("label A zeroed", vec![label_a.clone()]),
+        ("ring A zeroed", vec![ring_range(0)]),
+        (
+            "label A and ring B zeroed",
+            vec![label_a.clone(), ring_range(1)],
+        ),
+    ];
+    for (what, gone) in cases {
+        let mut disk = zeroed(&image, &gone);
+        let mut q =
+            Pool::open(&mut disk, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(q.last_commit(), 1, "{what}");
+        assert_eq!(q.kept_roots(), roots, "{what}");
+        assert_eq!(q.usage().pool_blocks, POOL_BLOCKS, "{what}");
+        assert_eq!(
+            q.test_get(&tkey(1)).unwrap().as_deref(),
+            Some(&b"one"[..]),
+            "{what}"
+        );
+        q.test_put(tkey(2), b"two").unwrap();
+        assert_eq!(q.commit(3_000).unwrap(), 2, "{what}");
+        drop(q);
+
+        let mut r = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+        assert_eq!(r.last_commit(), 2, "{what}");
+        let want: Model = [(tkey(1), b"one".to_vec()), (tkey(2), b"two".to_vec())].into();
+        assert_eq!(items(&mut r), want, "{what}");
+        assert_eq!(r.commit(4_000), Err(Error::ReadOnly), "{what}");
+        assert_eq!(r.test_put(tkey(3), b"x"), Err(Error::ReadOnly), "{what}");
+        drop(r);
+        let reached = verify_kept_roots(&mut disk);
+        let q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+        allocation_matches(&q, &reached, what);
+    }
+
+    let mut no_labels = zeroed(&image, &[label_a, label_b]);
+    let mut no_rings = zeroed(&image, &[ring_range(0), ring_range(1)]);
+    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+        assert_eq!(
+            Pool::open(&mut no_labels, mode).err(),
+            Some(OpenError::NotKura)
+        );
+        assert_eq!(
+            Pool::open(&mut no_rings, mode).err(),
+            Some(OpenError::NoSuchRoot)
+        );
+    }
+}
+
+#[test]
+fn clock_going_back_keeps_order() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    for (i, t) in [100u64, 50, 200].into_iter().enumerate() {
+        p.test_put(tkey(i as u64), b"x").unwrap();
+        assert_eq!(p.commit(t * S).unwrap(), i as u64 + 1);
+    }
+    let mut disk = p.into_disk();
+    let root = |commit, s| RootInfo {
+        commit,
+        time_ns: s * S,
+    };
+    let q = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    assert_eq!(
+        q.kept_roots(),
+        vec![root(0, 0), root(1, 100), root(2, 100), root(3, 200)]
+    );
+    drop(q);
+    // The timed slots go by the recorded time: 0 at 64; 1 (100 s, 30 s past 0 s) at 65; 2 is
+    // only 0 s past 1; 3 (200 s) at 66.
+    for copy in 0..COPIES {
+        let timed: Vec<Option<(u64, u64)>> = (RECENT_SLOTS..RING_SLOTS)
+            .map(|pos| read_slot(&mut disk, POOL_BLOCKS, copy, pos).map(|s| (s.commit, s.time_ns)))
+            .collect();
+        assert_eq!(
+            timed[..4],
+            [Some((0, 0)), Some((1, 100 * S)), Some((3, 200 * S)), None],
+            "copy {copy}"
+        );
+    }
+    // After a reopen, a clock still behind records the newest time again.
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.commit(10 * S).unwrap(), 4);
+    assert_eq!(q.kept_roots().last(), Some(&root(4, 200)));
+}
+
+#[test]
+fn truncated_and_grown_disks() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.test_put(tkey(1), b"kept").unwrap();
+    assert_eq!(p.commit(S).unwrap(), 1);
+    let image = p.into_disk().image().to_vec();
+    let block = BLOCK as u64;
+    for len in [
+        POOL / 2,
+        POOL - block,
+        POOL - 75 * block,
+        80 * block,
+        block,
+        512,
+        0,
+    ] {
+        for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+            match Pool::open(SimDisk::from_image(image[..len as usize].to_vec()), mode) {
+                Ok(_) => panic!("a {len}-byte image opened"),
+                Err(e) => assert!(
+                    matches!(e, OpenError::Damaged(_) | OpenError::NotKura),
+                    "{len} bytes: {e:?}"
+                ),
+            }
+        }
+    }
+
+    let mut grown = image.clone();
+    grown.resize((POOL + 16 * MIB) as usize, 0);
+    let mut disk = SimDisk::from_image(grown);
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.usage().pool_blocks, POOL_BLOCKS);
+    assert_eq!(q.test_get(&tkey(1)).unwrap().as_deref(), Some(&b"kept"[..]));
+    q.test_put(tkey(2), b"more").unwrap();
+    assert_eq!(q.commit(2 * S).unwrap(), 2);
+    drop(q);
+    let mut r = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+    assert_eq!(r.last_commit(), 2);
+    assert_eq!(r.usage().pool_blocks, POOL_BLOCKS);
+    assert_eq!(items(&mut r).len(), 2);
+    drop(r);
+    assert!(
+        disk.image()[POOL as usize..].iter().all(|&b| b == 0),
+        "nothing is written past the recorded pool"
+    );
+}
+
+/// `image` with every valid slot of commit `commit` (both copies, every position) changed by `f`.
+fn with_slot(image: &[u8], commit: u64, f: &dyn Fn(&mut Slot)) -> SimDisk {
+    let mut disk = SimDisk::from_image(image.to_vec());
+    let mut changed = 0;
+    for copy in 0..COPIES {
+        for pos in 0..RING_SLOTS {
+            if let Some(mut slot) = read_slot(&mut disk, POOL_BLOCKS, copy, pos)
+                && slot.commit == commit
+            {
+                f(&mut slot);
+                let at = slot_block(POOL_BLOCKS, copy, pos) * BLOCK as u64;
+                disk.write(at, &slot.encode().unwrap()).unwrap();
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed >= 2, "commit {commit} is in both rings");
+    disk.flush().unwrap();
+    disk
+}
+
+#[test]
+fn unknown_features() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.test_put(tkey(1), b"x").unwrap();
+    assert_eq!(p.commit(S).unwrap(), 1);
+    let image = p.into_disk().image().to_vec();
+    let unknown = 1u64 << 40;
+
+    let mut d = with_slot(&image, 1, &|s| s.incompat |= unknown);
+    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+        assert_eq!(
+            Pool::open(&mut d, mode).err(),
+            Some(OpenError::Unsupported),
+            "incompat, {mode:?}"
+        );
+    }
+
+    let mut d = with_slot(&image, 1, &|s| s.ro_compat |= unknown);
+    let mut q = Pool::open(&mut d, Mode::ReadOnly).unwrap();
+    assert_eq!(q.last_commit(), 1);
+    assert_eq!(items(&mut q).len(), 1);
+    drop(q);
+    assert_eq!(
+        Pool::open(&mut d, Mode::ReadWrite).err(),
+        Some(OpenError::Unsupported)
+    );
+
+    // An unknown compat bit is ignored, and kept by the next commit.
+    let mut d = with_slot(&image, 1, &|s| s.compat |= unknown);
+    let mut q = Pool::open(&mut d, Mode::ReadWrite).unwrap();
+    assert_eq!(q.commit(2 * S).unwrap(), 2);
+    drop(q);
+    let slot = read_slot(&mut d, POOL_BLOCKS, 1, 2).unwrap();
+    assert_eq!((slot.commit, slot.compat), (2, unknown));
+}
+
+/// A disk that logs the pool blocks each write covers.
+struct LogDisk {
+    inner: SimDisk,
+    writes: Vec<Range<u64>>,
+}
+
+impl Disk for LogDisk {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.inner.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        let b = BLOCK as u64;
+        self.writes
+            .push(off / b..(off + buf.len() as u64).div_ceil(b));
+        self.inner.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.inner.flush()
+    }
+}
+
+/// The commits that have pending lists.
+fn pending_lists<D: Disk>(p: &Pool<D>) -> BTreeSet<u64> {
+    p.store.space().pending().keys().map(|&(f, _)| f).collect()
+}
+
+/// `count` commits `gap` seconds apart (commit c at c × gap s), each changing one item, on a
+/// disk that logs its writes: no commit writes over a pending block or one the newest root
+/// reaches. Returns, per commit with a pending list, the commit after which the list was free;
+/// every kept root and the allocation are checked at the end.
+fn release_times(count: u64, gap: u64) -> BTreeMap<u64, u64> {
+    let disk = LogDisk {
+        inner: SimDisk::new(POOL),
+        writes: Vec::new(),
+    };
+    let mut p = Pool::format(disk, &opts(0)).unwrap();
+    let mut released_at: BTreeMap<u64, u64> = BTreeMap::new();
+    for c in 1..=count {
+        let mut protected = allocated(&p).1;
+        for ptr in p.reachable().unwrap() {
+            for at in copies(&p, &ptr) {
+                protected.extend(at..at + u64::from(ptr.blocks));
+            }
+        }
+        let before = pending_lists(&p);
+        p.disk_mut().writes.clear();
+        p.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
+        assert_eq!(p.commit(c * gap * S).unwrap(), c);
+        for range in p.disk_mut().writes.drain(..) {
+            let hit: Vec<u64> = range.filter(|b| protected.contains(b)).collect();
+            assert!(hit.is_empty(), "commit {c} wrote over pool blocks {hit:?}");
+        }
+        for f in before.difference(&pending_lists(&p)) {
+            released_at.insert(*f, c);
+        }
+    }
+    let reached = verify_kept_roots(p.disk_mut());
+    allocation_matches(
+        &p,
+        &reached,
+        &format!("after {count} commits {gap} s apart"),
+    );
+    released_at
+}
+
+#[test]
+fn freed_blocks_wait_for_the_kept_roots() {
+    // Commits 1 s apart: the timed roots govern (R11). A list of commit N goes at a commit at
+    // least 300 s after N, and at most two timed gaps later than that.
+    let released_at = release_times(500, 1);
+    // Commit 0 is the oldest timed root until 330 s, when the second oldest (30 s) is five
+    // minutes back.
+    assert_eq!(released_at.get(&1), Some(&330));
+    for (&n, &r) in &released_at {
+        assert!(r >= n + 300, "the list of {n} went at {r} s");
+        assert!(r <= n + 300 + 2 * 30, "the list of {n} went at {r} s");
+    }
+    for n in 1..=140 {
+        assert!(released_at.contains_key(&n), "the list of {n} is pending");
+    }
+}
+
+#[test]
+fn freed_blocks_wait_for_64_commits() {
+    // Commits 10 s apart: the 64 recent roots govern. The last root that has the blocks a commit
+    // N freed, N - 1, stays kept for 64 commits: its recent position is taken by N + 63, after
+    // which the list goes, never sooner (and 630 s after N).
+    let released_at = release_times(200, 10);
+    for (&n, &r) in &released_at {
+        assert_eq!(r, (n - 1) + 64, "the list of {n}");
+    }
+    for n in 1..=137 {
+        assert!(released_at.contains_key(&n), "the list of {n} is pending");
+    }
+}
+
+/// A disk whose reads of some pool blocks fail with `Io`; its writes to them too if `deaf`.
+struct BlindDisk {
+    inner: SimDisk,
+    blocks: Vec<u64>,
+    deaf: bool,
+}
+
+impl BlindDisk {
+    fn hits(&self, off: u64, len: usize) -> bool {
+        let b = BLOCK as u64;
+        let span = off / b..(off + len as u64).div_ceil(b);
+        self.blocks.iter().any(|x| span.contains(x))
+    }
+}
+
+impl Disk for BlindDisk {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        if self.hits(off, buf.len()) {
+            return Err(DiskError::Io);
+        }
+        self.inner.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        if self.deaf && self.hits(off, buf.len()) {
+            return Err(DiskError::Io);
+        }
+        self.inner.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn an_unreadable_slot_holds_every_release() {
+    // 100 commits 10 s apart: from then on, each commit c frees the list of c - 63 (see
+    // freed_blocks_wait_for_the_kept_roots).
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    for c in 1..=100u64 {
+        p.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
+        assert_eq!(p.commit(c * 10 * S).unwrap(), c);
+    }
+    let image = p.into_disk().image().to_vec();
+    // Recent position 46 holds commit 46; 110 is the next commit to write it.
+    let pos = recent_pos(110);
+    let n = POOL / BLOCK as u64;
+    // Opens with that position unreadable in `copies`, then commits 101..=115: the lists each
+    // commit freed.
+    let blind = |copies: &[usize], deaf: bool| BlindDisk {
+        inner: SimDisk::from_image(image.clone()),
+        blocks: copies.iter().map(|&c| slot_block(n, c, pos)).collect(),
+        deaf,
+    };
+    let commits = |q: &mut Pool<BlindDisk>, last: u64| -> Vec<usize> {
+        (101..=last)
+            .map(|c| {
+                let before = pending_lists(q);
+                q.test_put(tkey(c % 7), &c.to_le_bytes()).unwrap();
+                assert_eq!(q.commit(c * 10 * S).unwrap(), c);
+                before.difference(&pending_lists(q)).count()
+            })
+            .collect()
+    };
+    // Whether both copies of the position hold zeros on the disk.
+    let zeroed = |q: &Pool<BlindDisk>| {
+        (0..COPIES).all(|c| {
+            let at = slot_block(n, c, pos) as usize * BLOCK;
+            q.store.disk().inner.image()[at..at + BLOCK]
+                .iter()
+                .all(|&b| b == 0)
+        })
+    };
+    let run = |copies: &[usize]| -> Vec<usize> {
+        let mut q = Pool::open(blind(copies, false), Mode::ReadWrite).unwrap();
+        assert_eq!(q.last_commit(), 100);
+        commits(&mut q, 115)
+    };
+    // Unreadable in one copy: judged by the other (it holds 46). One list a commit, as ever.
+    assert_eq!(run(&[0]), vec![1; 15], "ring A unreadable");
+    assert_eq!(run(&[1]), vec![1; 15], "ring B unreadable");
+    // Unreadable in both: it may hold any root, so nothing goes until commit 110 has written it
+    // in both copies (R12). Then the lists of 37..=47 go at once (37's went after commit 100,
+    // but its items go in the next commit, so the open finds it pending again, and the open's
+    // own release is held too), and one a commit after that.
+    let mut want = vec![0; 9];
+    want.push(11);
+    want.extend([1; 5]);
+    assert_eq!(run(&[0, 1]), want, "both copies unreadable");
+
+    // A rewind in ReadWrite zeroes the position in both copies (R14): it is no longer blind,
+    // and release goes on at once (one list a commit; 46 went with the zeroes, so 47's list goes
+    // a commit early, with 46's).
+    let mut q = Pool::open_at(blind(&[0, 1], false), 99, Mode::ReadWrite).unwrap();
+    assert!(zeroed(&q), "rewind");
+    assert_eq!(
+        commits(&mut q, 115),
+        [1, 1, 1, 1, 1, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1],
+        "rewind"
+    );
+    // If the position will not take the zeroes either, it stays blind and keeps holding.
+    let mut q = Pool::open_at(blind(&[0, 1], true), 99, Mode::ReadWrite).unwrap();
+    assert!(!zeroed(&q), "rewind, deaf");
+    assert_eq!(commits(&mut q, 109), [0; 9], "rewind, deaf");
+}
+
+#[test]
+fn a_shortened_keep_zeroes_an_unreadable_slot() {
+    // pressure_shortens_the_keep's pool: 32 MiB, rounds of 900 items 1 s apart. The image and the
+    // model before the round that runs short, and that round's number.
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let mut model = Model::new();
+    let mut image = p.disk_mut().image().to_vec();
+    let mut short = None;
+    for c in 1..=40u64 {
+        let before = model.clone();
+        rewrite_all(&mut p, &mut model, c, 900);
+        assert_eq!(p.commit(c * S).unwrap(), c);
+        if p.take_events().contains(&Event::KeepShortened { floor: 4 }) {
+            short = Some((before, c));
+            break;
+        }
+        image = p.disk_mut().image().to_vec();
+    }
+    let (before, n) = short.expect("the pool never ran short");
+    assert!(n > 4 + 2, "commit {n}");
+    // Recent position 2 holds commit 2, older than the four roots the keep is shortened to.
+    let blocks = 32 * MIB / BLOCK as u64;
+    let at: Vec<usize> = (0..COPIES)
+        .map(|c| slot_block(blocks, c, 2) as usize * BLOCK)
+        .collect();
+    let slot2 = image[at[0]..at[0] + BLOCK].to_vec();
+    assert_eq!(
+        Slot::decode(&slot2.clone().try_into().unwrap())
+            .unwrap()
+            .commit,
+        2
+    );
+    // The round that runs short, with position 2 unreadable in both copies (writes to it failing
+    // too if `deaf`).
+    let round = |deaf: bool| {
+        let disk = BlindDisk {
+            inner: SimDisk::from_image(image.clone()),
+            blocks: at.iter().map(|&a| (a / BLOCK) as u64).collect(),
+            deaf,
+        };
+        let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+        assert_eq!(q.last_commit(), n - 1);
+        let held = pending_lists(&q);
+        let mut model = before.clone();
+        rewrite_all(&mut q, &mut model, n, 900);
+        let r = q.commit(n * S);
+        assert!(q.take_events().contains(&Event::KeepShortened { floor: 4 }));
+        (q, r, held, model)
+    };
+
+    // The shortened keep zeroes position 2 too (R14), so the release it needs goes through.
+    let (q, r, _, model) = round(false);
+    assert_eq!(r, Ok(n));
+    let mut disk = q.into_disk().inner;
+    for &a in &at {
+        assert!(disk.image()[a..a + BLOCK].iter().all(|&b| b == 0));
+    }
+    let reached = verify_kept_roots(&mut disk);
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), n);
+    assert_eq!(items(&mut q), model);
+    allocation_matches(&q, &reached, "after the shortened commit");
+
+    // If position 2 will not take the zeroes, it stays blind and holds every release: the
+    // commit still runs out of space, and nothing that was pending went.
+    let (q, r, held, _) = round(true);
+    assert_eq!(r, Err(Error::NoSpace));
+    assert!(held.is_subset(&pending_lists(&q)));
+    for &a in &at {
+        assert_eq!(q.store.disk().inner.image()[a..a + BLOCK], slot2[..]);
+    }
+}
+
+#[test]
+fn rewind_to_a_kept_root() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut models: Vec<Model> = vec![Model::new()];
+    for c in 1..=70u64 {
+        let v = format!("item {c}").into_bytes();
+        p.test_put(tkey(c), &v).unwrap();
+        assert_eq!(p.commit(5 * c * S).unwrap(), c);
+        let mut m = models[c as usize - 1].clone();
+        m.insert(tkey(c), v);
+        models.push(m);
+    }
+    let mut disk = p.into_disk();
+    // Recent roots 7..=70. Timed ones: 0, 6, 12, ..., 54 (every 30 s) fill the ten positions at
+    // 270 s; 66 (330 s) is the first with the second oldest (6, 30 s) five minutes back, and
+    // takes 0's position (R11). 6 is kept as a timed root.
+    let kept = commits(&Pool::open(&mut disk, Mode::ReadOnly).unwrap());
+    assert_eq!(kept, (6..=70).collect::<Vec<_>>());
+    for &c in &kept {
+        let mut q = Pool::open_at(&mut disk, c, Mode::ReadOnly)
+            .unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        assert_eq!(q.last_commit(), c);
+        assert_eq!(items(&mut q), models[c as usize], "root {c}");
+    }
+    for c in [0, 3, 5, 71, 500] {
+        assert_eq!(
+            Pool::open_at(&mut disk, c, Mode::ReadOnly).err(),
+            Some(OpenError::NoSuchRoot),
+            "root {c}"
+        );
+    }
+
+    // A rewind in ReadWrite drops the newer roots; the next commit is numbered above them all.
+    let mut q = Pool::open_at(&mut disk, 40, Mode::ReadWrite).unwrap();
+    assert_eq!(commits(&q), (6..=40).collect::<Vec<_>>());
+    assert_eq!(items(&mut q), models[40]);
+    q.test_put(tkey(1000), b"after").unwrap();
+    assert_eq!(q.commit(1000 * S).unwrap(), 71);
+    drop(q);
+    let mut r = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(r.last_commit(), 71);
+    let mut want = models[40].clone();
+    want.insert(tkey(1000), b"after".to_vec());
+    assert_eq!(items(&mut r), want);
+    // 71 took the recent position of 7 (and a timed position: fewer than ten timed roots were
+    // left, 6 to 36).
+    let mut kept: Vec<u64> = vec![6];
+    kept.extend(8..=40);
+    kept.push(71);
+    assert_eq!(commits(&r), kept);
+    drop(r);
+    assert_eq!(
+        Pool::open_at(&mut disk, 41, Mode::ReadOnly).err(),
+        Some(OpenError::NoSuchRoot)
+    );
+    let mut old = Pool::open_at(&mut disk, 40, Mode::ReadOnly).unwrap();
+    assert_eq!(items(&mut old), models[40]);
+    drop(old);
+    let reached = verify_kept_roots(&mut disk);
+    let q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    allocation_matches(&q, &reached, "after the rewind");
+}
+
+/// One round of the pressure tests: every one of `count` items gets a new 1 000-byte value.
+pub(super) fn rewrite_all<D: Disk>(p: &mut Pool<D>, model: &mut Model, round: u64, count: u64) {
+    for i in 0..count {
+        let v = vec![(round * 31 + i) as u8; 1000];
+        p.test_put(tkey(i), &v).unwrap();
+        model.insert(tkey(i), v);
+    }
+}
+
+#[test]
+fn pressure_shortens_the_keep() {
+    // A 32 MiB pool: 30 chunk places of 256 blocks, a margin of 230 blocks. 900 items of 1 000
+    // bytes take about 300 leaves; rewriting all of them leaves about 300 blocks pending per
+    // commit, which the 64 newest roots would keep: the pool runs short within a few commits.
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let mut model = Model::new();
+    let mut shortened = None;
+    for c in 1..=40u64 {
+        rewrite_all(&mut p, &mut model, c, 900);
+        assert_eq!(p.commit(c * S).unwrap(), c);
+        let events = p.take_events();
+        if events.contains(&Event::KeepShortened { floor: 4 }) {
+            shortened = Some(c);
+            break;
+        }
+        assert!(events.is_empty(), "commit {c}: {events:?}");
+    }
+    let n = shortened.expect("the pool never ran short");
+    assert!(n < 64, "commit {n}: no root was old enough to go by itself");
+    // The keep went down to the 4 newest roots (n - 4 ..= n - 1), then n was added.
+    assert_eq!(commits(&p), (n - 4..=n).collect::<Vec<_>>());
+    assert_eq!(items(&mut p), model);
+    // Reopened at n, the allocation is what the kept roots need: what the first attempt wrote
+    // and the second replaced is free on the disk too.
+    let reached = verify_kept_roots(p.disk_mut());
+    let q = Pool::open(p.disk_mut(), Mode::ReadOnly).unwrap();
+    assert_eq!(q.last_commit(), n);
+    allocation_matches(&q, &reached, "after the shortened commit");
+    drop(q);
+
+    // It goes on: another round commits (shortening again if it must).
+    rewrite_all(&mut p, &mut model, n + 1, 900);
+    assert_eq!(p.commit((n + 1) * S).unwrap(), n + 1);
+    let mut disk = p.into_disk();
+    let reached = verify_kept_roots(&mut disk);
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), n + 1);
+    assert_eq!(items(&mut q), model);
+    allocation_matches(&q, &reached, "after the shortened commits");
+    assert!(commits(&q).iter().all(|&c| c >= n - 4));
+}
+
+#[test]
+fn unreadable_slots_alone_shorten_the_keep() {
+    // A young 32 MiB pool: two rounds of 2 500 items (the second leaves the first's blocks
+    // pending under commit 2), then three small commits.
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let mut model = Model::new();
+    for c in 1..=2u64 {
+        rewrite_all(&mut p, &mut model, c, 2500);
+        assert_eq!(p.commit(c * S).unwrap(), c);
+    }
+    for c in 3..=5u64 {
+        p.test_put(tkey(100_000 + c), b"small").unwrap();
+        model.insert(tkey(100_000 + c), b"small".to_vec());
+        assert_eq!(p.commit(c * S).unwrap(), c);
+    }
+    assert!(p.take_events().is_empty());
+    let image = p.into_disk().image().to_vec();
+    // Opened with the slots of commits 0 (recent and timed) and 1 unreadable in both copies, the
+    // pool sees four roots, 2..=5: none older than the four a shortened keep holds. Round 6
+    // needs commit 2's list, which only the blind positions hold; the shortened keep zeroes them
+    // (R14) and the round commits.
+    let n = 32 * MIB / BLOCK as u64;
+    let blocks: Vec<u64> = [0, 1, RECENT_SLOTS]
+        .into_iter()
+        .flat_map(|pos| (0..COPIES).map(move |c| slot_block(n, c, pos)))
+        .collect();
+    let disk = BlindDisk {
+        inner: SimDisk::from_image(image),
+        blocks,
+        deaf: false,
+    };
+    let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+    assert_eq!(commits(&q), vec![2, 3, 4, 5]);
+    rewrite_all(&mut q, &mut model, 6, 2500);
+    assert_eq!(q.commit(6 * S), Ok(6));
+    assert!(q.take_events().contains(&Event::KeepShortened { floor: 4 }));
+    let mut disk = q.into_disk().inner;
+    // Positions 0 and 1 hold zeros; 64 holds commit 6, its timed slot (no timed root was left).
+    for c in 0..COPIES {
+        for pos in [0, 1] {
+            let at = slot_block(n, c, pos) as usize * BLOCK;
+            assert!(
+                disk.image()[at..at + BLOCK].iter().all(|&x| x == 0),
+                "{c} {pos}"
+            );
+        }
+        let timed = read_slot(&mut disk, n, c, RECENT_SLOTS).map(|s| s.commit);
+        assert_eq!(timed, Some(6));
+    }
+    let reached = verify_kept_roots(&mut disk);
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(q.last_commit(), 6);
+    assert_eq!(items(&mut q), model);
+    allocation_matches(&q, &reached, "after round 6");
+}
+
+/// R26 (I-3): a keep shortening whose slot zeroing does not reach the disk releases nothing
+/// (the old slots still on disk would point at reused blocks: a K1 break for a later
+/// `open_at`), does not fail the commit, and the next commit tries again.
+#[test]
+fn a_shortening_that_does_not_reach_the_disk_releases_nothing() {
+    // 20 commits 1 s apart, each rewriting the same items: every commit from 1 on leaves a
+    // pending list, none released yet (no root has left the ring).
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    for c in 1..=20u64 {
+        rewrite_all(&mut p, &mut model, c, 30);
+        assert_eq!(p.commit(c * S).unwrap(), c);
+    }
+    assert_eq!(commits(&p), (0..=20).collect::<Vec<_>>());
+    let held = pending_lists(&p);
+    assert_eq!(held, (1..=20).collect::<BTreeSet<_>>());
+    // Under pressure (R18) commit 21 shortens the keep to its four newest roots, 18..=21: the
+    // slots of 0..=17 are zeroed in both rings, but ring A's position of commit 5 refuses.
+    p.press();
+    let at = slot_block(POOL_BLOCKS, 0, recent_pos(5));
+    p.disk_mut().fail_writes(at * BLOCK as u64, BLOCK as u64);
+    rewrite_all(&mut p, &mut model, 21, 30);
+    assert_eq!(p.commit(21 * S), Ok(21));
+    assert!(!p.is_failed());
+    let events = p.take_events();
+    assert!(events.contains(&Event::ShortenFailed), "{events:?}");
+    assert!(
+        !events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    // Commit 5 is still kept (ring A holds it); the roots whose slots took the zeros in both
+    // rings are gone. Nothing was released, and every kept root still reads whole.
+    assert_eq!(commits(&p), vec![5, 18, 19, 20, 21]);
+    assert!(held.is_subset(&pending_lists(&p)));
+    clean(&mut p, "the shortening failed");
+    let reached = verify_kept_roots(p.disk_mut());
+    allocation_matches(&p, &reached, "the shortening failed");
+
+    // Writes work again: the next commit shortens the keep (tried again) and releases.
+    p.disk_mut().heal_writes();
+    rewrite_all(&mut p, &mut model, 22, 30);
+    assert_eq!(p.commit(22 * S), Ok(22));
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    assert_eq!(commits(&p), vec![19, 20, 21, 22]);
+    assert!(pending_lists(&p).iter().all(|&f| f > 19));
+    clean(&mut p, "shortened at last");
+    let mut disk = p.into_disk();
+    let reached = verify_kept_roots(&mut disk);
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(items(&mut q), model);
+    allocation_matches(&q, &reached, "shortened at last, reopened");
+}
+
+/// R26 (I-3): a failed pool says so. A call refused before it changed anything (`Invalid`)
+/// leaves the pool as it was; a commit that stopped part way fails it, and from then on every
+/// call answers `Failed` (not `Invalid`, a bad argument) and `is_failed` tells; the calls that
+/// cannot fail still answer.
+#[test]
+fn a_failed_pool_answers_failed() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.test_put(tkey(1), b"one").unwrap();
+    assert_eq!(p.commit(S), Ok(1));
+    let not_a_test_item = Key {
+        obj: 1,
+        ty: 0,
+        off: 0,
+    };
+    assert_eq!(p.test_put(not_a_test_item, b"x"), Err(Error::Invalid));
+    assert!(!p.is_failed());
+    p.test_put(tkey(2), b"two").unwrap();
+    // The disk is gone after one more write: the commit stops in its tree writes.
+    p.disk_mut().arm_cut_after(1);
+    assert_eq!(p.commit(2 * S), Err(Error::Disk(DiskError::Gone)));
+    assert!(p.is_failed());
+    assert_eq!(p.commit(3 * S), Err(Error::Failed));
+    assert_eq!(p.test_get(&tkey(1)), Err(Error::Failed));
+    assert_eq!(p.test_put(tkey(3), b"x"), Err(Error::Failed));
+    assert_eq!(p.check(), Err(Error::Failed));
+    assert_eq!(p.volumes(), Err(Error::Failed));
+    assert_eq!(p.last_commit(), 1);
+    assert_eq!(commits(&p), vec![0, 1]);
+    let _ = (p.usage(), p.take_events());
+}

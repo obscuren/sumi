@@ -17,7 +17,7 @@ Why: the owner found ink names for services "vague and arbitrary" ("Gaku has cra
 |---|---|---|---|
 | Shell | **Fude** (筆), command `fude` | brush | Fude |
 | Windowing system | **Kami** (紙) | paper | (not in menus) |
-| File system | **Kura** (蔵) | storehouse | (not in menus) |
+| File system | **Kura Filesystem**, KuraFS (蔵): crate `sumi-kurafs`, service `kurafsd`, tool `kura` (owner, 2026-12-11) | storehouse | (not in menus) |
 | Terminal app | **Suzuri** (硯) | inkstone | Terminal |
 
 Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file explorer) and Hanko (keyring and identity) were dropped: the file explorer is **Files**, the keyring will be **`keyringd`**.

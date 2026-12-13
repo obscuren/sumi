@@ -1,0 +1,963 @@
+//! Allocation (mounted as `allocator`): which logical blocks are in use, which wait to be
+//! released, and the margin that keeps freeing possible on a full pool.
+//!
+//! Per chunk an in-memory bit vector, one bit per block, bit `b` of byte `b / 8` (least
+//! significant first) for block `b` of the chunk: 1 = allocated. A chunk's vector is
+//! `chunk_blocks / 8` bytes, so a 4096-byte bitmap page covers 32 768 blocks. Blocks pending
+//! release (replaced in commit `freed_in`, still reachable from kept roots) stay 1 in the
+//! vector and are listed in the pending set until [`Alloc::make_free`] clears them.
+//!
+//! Free space (spec §6.3, Global Constraints "Space"): `free` = the unallocated blocks inside
+//! chunks (pending ones count as allocated) + the data region's blocks no chunk uses. A
+//! [`Purpose::Normal`] allocation fails with `NoSpace` if it would leave `free` below
+//! [`margin_for`] the data region; making a DUP chunk for it costs its second copy too. A
+//! [`Purpose::Freeing`] allocation may go below the margin. A commit allocates with `Freeing`
+//! only: what it writes was reserved (below).
+//!
+//! # Reservations (Task 8, K7)
+//!
+//! Every mutating call reserves, before its first change, what the next commit may allocate
+//! for it ([`Alloc::reserve`], the rules per call in pool.rs "Space"); [`COMMIT_RESERVE`]
+//! metadata blocks are reserved at all times, for the commit's own writes. Reservations are
+//! kept by kind, as a [`Need`]: `meta` (blocks of META and SYSTEM chunks, DUP) and `data`
+//! (blocks of DATA chunks, SINGLE). A commit draws on them: `drawn` counts what it allocated
+//! (less what it freed at once), and once its root is durable everything is given back but the
+//! next commit's reserve ([`Alloc::reset_reserved`]). Every allocation is a commit's.
+//!
+//! Whether a reservation `r` (what is reserved, less what the commit being written has drawn)
+//! fits, in logical blocks, with `cb` the chunk size ([`Alloc::left`]):
+//! - `places` = the whole chunk places of the device room (free extents are on the chunk
+//!   grid); two fewer when the SYSTEM chunks have less than [`COMMIT_RESERVE`] free (the chunk
+//!   tree may need a new one);
+//! - `new_meta` = ceil((r.meta − free META blocks)⁺ / cb), `new_data` likewise for DATA: the
+//!   new chunks each kind needs;
+//! - a commit writes its data first, a DATA chunk takes one place but never the last two, and a
+//!   META chunk takes two (DUP), so
+//!   `meta room` = free META blocks + cb × floor((places − new_data) / 2) and
+//!   `data room` = free DATA blocks + cb × (places − max(2, 2 × new_meta))⁺;
+//! - `r` fits when each kind's room holds it. Free DATA blocks never count for metadata, nor
+//!   free META or SYSTEM blocks for data, and SYSTEM blocks not for metadata either (the chunk
+//!   tree's writes are counted as metadata all the same: the count errs on the safe side).
+//!
+//! A `Normal` reservation is refused if what is left of the room of a kind it needs would be
+//! under the margin; a `Freeing` one (an unlink, a cut, a rename over a name, a volume's
+//! removal) only if it does not fit at all. Refused: `NoSpace`, nothing changed.
+//!
+//! A refusal also raises the **pressure** of each kind that is short of room even with nothing
+//! reserved but the next commit's reserve (what the calls since the last commit hold comes back
+//! at that commit by itself) and that has blocks pending release ([`Alloc::take_pressure`]): the
+//! next commit shortens the keep (pool.rs "Pressure", R18).
+//!
+//! A whole window of file data is written as one BIG extent only if [`Alloc::big_fits`]: a
+//! DATA chunk has the run, or a new DATA chunk leaves room for what is still reserved. Else its
+//! pages go one block each (data.rs): fragmented DATA chunks never take a place the reserved
+//! metadata counts on.
+//!
+//! [`Alloc`] owns the [`ChunkMap`], so a chunk has a bit vector exactly while the map holds it.
+//!
+//! For the pool's commit (Task 5, pool.rs "Free space on disk"): while logging is on, every
+//! allocation is logged; [`Alloc::masked_bitmap`] is a chunk's vector without the logged
+//! extents, [`Alloc::free_now`] frees a logged extent replaced before any root saw it, and
+//! [`Alloc::mark_used`] marks what an open finds reachable.
+//!
+//! A pending extent released with [`Alloc::release_wipe`] (a service volume's block, Task 6) is
+//! marked to be wiped: the pool zeroes every copy, and flushes, before it calls `make_free`.
+//!
+//! A chunk **held** ([`Alloc::hold`], R25: its bitmap did not read at open and the trees could
+//! not all be read to rebuild it) has every bit set: nothing is allocated from it, nothing is
+//! made free in it (its pending extents stay pending), and it is never a change, so no commit
+//! writes its bitmap (the page on disk stays the one that did not read, for a later open to
+//! read or rebuild). [`Alloc::replace_bits`] lets it go.
+
+use crate::chunks::{Chunk, ChunkKind, ChunkMap};
+use crate::format::{PROFILE_DUP, PTR_BLOCKS_MAX};
+use crate::{DamageKind, Error};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// Why blocks are reserved or allocated: `Freeing` may use the margin, `Normal` may not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Normal,
+    Freeing,
+}
+
+/// Metadata blocks every mutating call reserves.
+pub(crate) const RESERVE_PER_OP: u64 = 36;
+/// Metadata blocks held for the next commit's own writes, at all times.
+pub(crate) const COMMIT_RESERVE: u64 = 64;
+/// Extents let go per metadata block a call reserves for its pending lists (decision 6): a
+/// `TY_PENDING` value holds 85, and tree growth makes 100 a safe divisor.
+pub(crate) const EXTENTS_PER_META: u64 = 100;
+/// Newly dirty pages per metadata block a call reserves for them: each becomes at most one
+/// `TY_EXTENT` item (117 bytes with its head) and lets go of at most one extent (12 bytes of a
+/// pending list); leaves split about half full (2 032 bytes) hold 15 such pages.
+pub(crate) const PAGES_PER_META: u64 = 15;
+
+/// Blocks set aside for the next commit, by kind: metadata (META and SYSTEM chunks, DUP) and
+/// file data (DATA chunks, SINGLE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Need {
+    pub(crate) meta: u64,
+    pub(crate) data: u64,
+}
+
+impl Need {
+    /// What a call reserves that newly dirties `pages` pages and lets go of `extents` extents in
+    /// the commit: [`RESERVE_PER_OP`] metadata blocks, one more for every [`PAGES_PER_META`]
+    /// pages and every [`EXTENTS_PER_META`] extents (rounded up), and a data block per page.
+    pub(crate) fn call(pages: u64, extents: u64) -> Need {
+        Need {
+            meta: RESERVE_PER_OP
+                .saturating_add(pages.div_ceil(PAGES_PER_META))
+                .saturating_add(extents.div_ceil(EXTENTS_PER_META)),
+            data: pages,
+        }
+    }
+
+    fn plus(self, other: Need) -> Option<Need> {
+        Some(Need {
+            meta: self.meta.checked_add(other.meta)?,
+            data: self.data.checked_add(other.data)?,
+        })
+    }
+}
+
+/// What the commit holds at all times (decision 4).
+const HELD: Need = Need {
+    meta: COMMIT_RESERVE,
+    data: 0,
+};
+
+/// The margin, in blocks, for a data region of `data_region_blocks`:
+/// `max(64, min(3 % of the region, 1 << 20))`.
+pub(crate) fn margin_for(data_region_blocks: u64) -> u64 {
+    (data_region_blocks.saturating_mul(3) / 100).clamp(64, 1 << 20)
+}
+
+/// One chunk's allocation state.
+#[derive(Debug, Clone)]
+struct Space {
+    kind: ChunkKind,
+    /// 1 bit per block, 1 = allocated (pending included).
+    bits: Vec<u8>,
+    /// Set bits.
+    used: u64,
+    /// Blocks of this chunk in the pending set.
+    pending: u64,
+    /// Where the next search starts (just after the last allocation).
+    hint: u64,
+}
+
+impl Space {
+    fn new(kind: ChunkKind, chunk_blocks: u64) -> Space {
+        Space {
+            kind,
+            bits: vec![0; bitmap_bytes(chunk_blocks)],
+            used: 0,
+            pending: 0,
+            hint: 0,
+        }
+    }
+
+    fn get(&self, b: u64) -> bool {
+        self.bits
+            .get(byte(b))
+            .is_some_and(|&x| x & (1 << (b % 8)) != 0)
+    }
+
+    fn put(&mut self, b: u64, on: bool) {
+        if let Some(x) = self.bits.get_mut(byte(b)) {
+            if on {
+                *x |= 1 << (b % 8);
+            } else {
+                *x &= !(1 << (b % 8));
+            }
+        }
+    }
+
+    fn all(&self, off: u64, n: u64, on: bool) -> bool {
+        (off..off + n).all(|b| self.get(b) == on)
+    }
+
+    /// The first offset of a run of `n` clear bits below `end`, searched from `from`.
+    fn run_from(&self, from: u64, end: u64, n: u64) -> Option<u64> {
+        let mut start = from;
+        let mut b = from;
+        while b < end {
+            if b.is_multiple_of(8) && self.bits.get(byte(b)) == Some(&0xFF) {
+                b += 8;
+                start = b;
+                continue;
+            }
+            if self.get(b) {
+                start = b + 1;
+            } else if b + 1 - start == n {
+                return Some(start);
+            }
+            b += 1;
+        }
+        None
+    }
+
+    /// A run of `n` free blocks: from the hint on, else from the start.
+    fn find(&self, n: u64, chunk_blocks: u64) -> Option<u64> {
+        self.run_from(self.hint, chunk_blocks, n)
+            .or_else(|| self.run_from(0, chunk_blocks, n))
+    }
+}
+
+fn byte(b: u64) -> usize {
+    usize::try_from(b / 8).unwrap_or(usize::MAX)
+}
+
+fn bitmap_bytes(chunk_blocks: u64) -> usize {
+    usize::try_from(chunk_blocks / 8).unwrap_or(0)
+}
+
+/// The pool's chunks and the allocation state of each.
+#[derive(Debug, Clone)]
+pub(crate) struct Alloc {
+    map: ChunkMap,
+    spaces: BTreeMap<u64, Space>,
+    /// The pending set: `(freed_in, addr) -> blocks`.
+    pending: BTreeMap<(u64, u64), u16>,
+    /// The same extents by address: `addr -> (blocks, freed_in)`.
+    pending_at: BTreeMap<u64, (u16, u64)>,
+    /// The pending extents (by address) whose every copy is overwritten with zeros before they
+    /// are made free: a service volume's blocks (Task 6).
+    wipe: BTreeSet<u64>,
+    /// Chunks whose bit vector changed, or that were made or given back, since the last
+    /// [`Alloc::take_changed`].
+    changed: BTreeSet<u64>,
+    /// Chunks held fully used (module header, R25).
+    held: BTreeSet<u64>,
+    /// While on, every allocation is logged (the pool turns it on for a commit's metadata
+    /// phase: its bitmaps, pool tree and chunk tree).
+    logging: bool,
+    /// The logged allocations still allocated, `addr -> blocks`: what the commit being written
+    /// has allocated for its own metadata. [`Alloc::masked_bitmap`] leaves them out.
+    log: BTreeMap<u64, u16>,
+    /// Blocks set aside for the next commit (module header): [`COMMIT_RESERVE`] at all times,
+    /// plus what each call since the last commit reserved.
+    reserved: Need,
+    /// The kinds a refused reservation found short of room while blocks of that kind were
+    /// pending (R18): the next commit shortens the keep ([`Alloc::take_pressure`]).
+    pressure: Kinds,
+    /// Blocks allocated since the last commit (less those freed at once), by kind: what the
+    /// commit being written has drawn on `reserved`. Every allocation is a commit's.
+    drawn: Need,
+    /// Tests: the most `drawn` came to in the commit being written, and the commits whose
+    /// `drawn` went past what was reserved.
+    #[cfg(test)]
+    peak: Need,
+    #[cfg(test)]
+    overruns: u64,
+}
+
+/// A flag for each kind: metadata, data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Kinds {
+    pub(crate) meta: bool,
+    pub(crate) data: bool,
+}
+
+/// The free blocks inside each kind's chunks.
+struct Free {
+    meta: u64,
+    data: u64,
+    system: u64,
+}
+
+impl Alloc {
+    /// Every chunk of `map` with nothing allocated, and the commit's reserve held.
+    pub(crate) fn new(map: ChunkMap) -> Alloc {
+        let cb = map.chunk_blocks();
+        let spaces = map
+            .iter()
+            .map(|c| (c.index, Space::new(c.kind, cb)))
+            .collect();
+        Alloc {
+            map,
+            spaces,
+            pending: BTreeMap::new(),
+            pending_at: BTreeMap::new(),
+            wipe: BTreeSet::new(),
+            changed: BTreeSet::new(),
+            held: BTreeSet::new(),
+            logging: false,
+            log: BTreeMap::new(),
+            reserved: HELD,
+            pressure: Kinds::default(),
+            drawn: Need::default(),
+            #[cfg(test)]
+            peak: Need::default(),
+            #[cfg(test)]
+            overruns: 0,
+        }
+    }
+
+    pub(crate) fn chunks(&self) -> &ChunkMap {
+        &self.map
+    }
+
+    /// Adds a chunk read from disk (the chunk tree), with nothing allocated; `Decode` when the
+    /// map refuses it ([`ChunkMap::insert`]). Not a change: the chunk is already on disk.
+    pub(crate) fn add_chunk(&mut self, chunk: Chunk) -> Result<(), DamageKind> {
+        self.map.insert(chunk)?;
+        self.spaces
+            .insert(chunk.index, Space::new(chunk.kind, self.map.chunk_blocks()));
+        Ok(())
+    }
+
+    /// Makes a chunk of `kind` where [`ChunkMap::place`] puts it; returns its index. The
+    /// margin is the caller's ([`Alloc::alloc`] checks it).
+    pub(crate) fn new_chunk(&mut self, kind: ChunkKind) -> Result<u64, Error> {
+        let chunk = self.map.place(kind)?;
+        self.map.insert(chunk).map_err(|_| Error::NoSpace)?;
+        self.spaces
+            .insert(chunk.index, Space::new(kind, self.map.chunk_blocks()));
+        self.changed.insert(chunk.index);
+        Ok(chunk.index)
+    }
+
+    /// Allocates `blocks` (1..=32, else `Invalid`) contiguous blocks in a chunk of `kind`: the
+    /// first chunk with room, else a new one. `NoSpace` when there is no room, or when a
+    /// `Normal` allocation would leave less than the margin free.
+    pub(crate) fn alloc(
+        &mut self,
+        kind: ChunkKind,
+        blocks: u16,
+        purpose: Purpose,
+    ) -> Result<u64, Error> {
+        if blocks == 0 || blocks > PTR_BLOCKS_MAX {
+            return Err(Error::Invalid);
+        }
+        let n = u64::from(blocks);
+        let cb = self.map.chunk_blocks();
+        let floor = match purpose {
+            Purpose::Normal => self.margin(),
+            Purpose::Freeing => 0,
+        };
+        let free = self.free_blocks();
+        let found = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.kind == kind && s.used + n <= cb)
+            .find_map(|(&index, s)| s.find(n, cb).map(|off| (index, off)));
+        let (index, off) = match found {
+            Some(at) => {
+                if free.checked_sub(n).is_none_or(|left| left < floor) {
+                    return Err(Error::NoSpace);
+                }
+                at
+            }
+            None => {
+                // A DUP chunk takes its blocks twice from the device.
+                let extra = if kind.profile() == PROFILE_DUP { cb } else { 0 };
+                if free.checked_sub(n + extra).is_none_or(|left| left < floor) {
+                    return Err(Error::NoSpace);
+                }
+                (self.new_chunk(kind)?, 0)
+            }
+        };
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        for b in off..off + n {
+            space.put(b, true);
+        }
+        space.used += n;
+        space.hint = (off + n) % cb;
+        self.changed.insert(index);
+        let addr = index * cb + off;
+        if self.logging {
+            self.log.insert(addr, blocks);
+        }
+        self.draw(kind, n, true);
+        Ok(addr)
+    }
+
+    /// Counts `n` blocks of a `kind` chunk allocated (`taken`) or freed at once.
+    fn draw(&mut self, kind: ChunkKind, n: u64, taken: bool) {
+        let count = match kind {
+            ChunkKind::Data => &mut self.drawn.data,
+            ChunkKind::Meta | ChunkKind::System => &mut self.drawn.meta,
+        };
+        *count = if taken {
+            count.saturating_add(n)
+        } else {
+            count.saturating_sub(n)
+        };
+        #[cfg(test)]
+        {
+            self.peak.meta = self.peak.meta.max(self.drawn.meta);
+            self.peak.data = self.peak.data.max(self.drawn.data);
+        }
+    }
+
+    /// Takes back an allocation nothing points to yet (a write that failed).
+    pub(crate) fn undo_alloc(&mut self, addr: u64, blocks: u16) {
+        let Ok((index, off, n)) = self.split(addr, blocks) else {
+            return;
+        };
+        if self.overlaps_pending(addr, n) {
+            return;
+        }
+        if let Some(space) = self.spaces.get_mut(&index)
+            && space.all(off, n, true)
+        {
+            for b in off..off + n {
+                space.put(b, false);
+            }
+            space.used = space.used.saturating_sub(n);
+            let kind = space.kind;
+            self.changed.insert(index);
+            self.unlog(addr, blocks);
+            self.draw(kind, n, false);
+        }
+    }
+
+    /// Chunk index, offset and block count of an extent inside one chunk of the map.
+    fn split(&self, addr: u64, blocks: u16) -> Result<(u64, u64, u64), Error> {
+        self.map.locate(addr, blocks).map_err(|_| Error::Invalid)?;
+        let cb = self.map.chunk_blocks();
+        Ok((addr / cb, addr % cb, u64::from(blocks)))
+    }
+
+    /// Whether any of `addr..addr + n` is pending. Pending extents never overlap, so only the
+    /// last one starting before `addr + n` can.
+    fn overlaps_pending(&self, addr: u64, n: u64) -> bool {
+        let end = addr.saturating_add(n);
+        self.pending_at
+            .range(..end)
+            .next_back()
+            .is_some_and(|(&a, &(b, _))| a.saturating_add(u64::from(b)) > addr)
+    }
+
+    /// Marks an allocated extent pending: replaced in commit `freed_in`, still allocated until
+    /// [`Alloc::make_free`]. `Invalid` (a caller's bug) unless every block is allocated and
+    /// none is pending already.
+    pub(crate) fn release(&mut self, addr: u64, blocks: u16, freed_in: u64) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        let space = self.spaces.get(&index).ok_or(Error::Invalid)?;
+        if !space.all(off, n, true) || self.overlaps_pending(addr, n) {
+            return Err(Error::Invalid);
+        }
+        self.pending.insert((freed_in, addr), blocks);
+        self.pending_at.insert(addr, (blocks, freed_in));
+        if let Some(space) = self.spaces.get_mut(&index) {
+            space.pending += n;
+        }
+        Ok(())
+    }
+
+    /// Whether [`Alloc::release`] would take `addr..addr + blocks`: one extent of a `kind`
+    /// chunk, every block allocated, none pending. (File data is released without being read;
+    /// a pointer that fails this is not released: Task 7.)
+    pub(crate) fn releasable(&self, kind: ChunkKind, addr: u64, blocks: u16) -> bool {
+        let Ok((index, off, n)) = self.split(addr, blocks) else {
+            return false;
+        };
+        self.spaces
+            .get(&index)
+            .is_some_and(|s| s.kind == kind && s.all(off, n, true))
+            && !self.overlaps_pending(addr, n)
+    }
+
+    /// [`Alloc::release`], and the extent is to be wiped (every copy zeroed) before it is made
+    /// free.
+    pub(crate) fn release_wipe(
+        &mut self,
+        addr: u64,
+        blocks: u16,
+        freed_in: u64,
+    ) -> Result<(), Error> {
+        self.release(addr, blocks, freed_in)?;
+        self.wipe.insert(addr);
+        Ok(())
+    }
+
+    /// Whether the pending extent at `addr` is to be wiped before it is made free.
+    pub(crate) fn wipes(&self, addr: u64) -> bool {
+        self.wipe.contains(&addr)
+    }
+
+    /// Frees a pending extent for reuse. `Invalid` (a caller's bug) unless `addr..addr +
+    /// blocks` is exactly one pending extent, of a chunk not held (R25).
+    pub(crate) fn make_free(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        if self.held.contains(&index) {
+            return Err(Error::Invalid);
+        }
+        let freed_in = match self.pending_at.get(&addr) {
+            Some(&(b, freed_in)) if b == blocks => freed_in,
+            _ => return Err(Error::Invalid),
+        };
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        self.pending_at.remove(&addr);
+        self.pending.remove(&(freed_in, addr));
+        self.wipe.remove(&addr);
+        for b in off..off + n {
+            space.put(b, false);
+        }
+        space.used = space.used.saturating_sub(n);
+        space.pending = space.pending.saturating_sub(n);
+        self.changed.insert(index);
+        Ok(())
+    }
+
+    /// Frees an allocated extent that no root has seen: one the commit being written allocated
+    /// and has replaced already. `Invalid` (a caller's bug) unless every block is allocated and
+    /// none is pending.
+    pub(crate) fn free_now(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        if self.overlaps_pending(addr, n) {
+            return Err(Error::Invalid);
+        }
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        if !space.all(off, n, true) {
+            return Err(Error::Invalid);
+        }
+        for b in off..off + n {
+            space.put(b, false);
+        }
+        space.used = space.used.saturating_sub(n);
+        let kind = space.kind;
+        self.changed.insert(index);
+        self.unlog(addr, blocks);
+        self.draw(kind, n, false);
+        Ok(())
+    }
+
+    /// Marks an extent allocated: a block the newest root reaches, found when a pool is opened.
+    /// Blocks already allocated stay so; a chunk whose bit vector changes is a change. `Invalid`
+    /// for an extent the map cannot place.
+    pub(crate) fn mark_used(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
+        let (index, off, n) = self.split(addr, blocks)?;
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        let mut flipped = false;
+        for b in off..off + n {
+            if !space.get(b) {
+                space.put(b, true);
+                space.used += 1;
+                flipped = true;
+            }
+        }
+        if flipped {
+            self.changed.insert(index);
+        }
+        Ok(())
+    }
+
+    /// Turns the log of allocations on or off; what it holds stays.
+    pub(crate) fn set_logging(&mut self, on: bool) {
+        self.logging = on;
+    }
+
+    /// Forgets the logged allocations (the commit that made them is durable).
+    pub(crate) fn clear_log(&mut self) {
+        self.log.clear();
+    }
+
+    /// Whether exactly `addr..addr + blocks` is a logged allocation.
+    pub(crate) fn is_logged(&self, addr: u64, blocks: u16) -> bool {
+        self.log.get(&addr) == Some(&blocks)
+    }
+
+    fn unlog(&mut self, addr: u64, blocks: u16) {
+        if self.is_logged(addr, blocks) {
+            self.log.remove(&addr);
+        }
+    }
+
+    /// Chunk `index`'s bit vector without the logged allocations: the chunk's allocation as it
+    /// stood before the commit being written started on its own metadata.
+    pub(crate) fn masked_bitmap(&self, index: u64) -> Option<Vec<u8>> {
+        let space = self.spaces.get(&index)?;
+        let mut bits = space.bits.clone();
+        let cb = self.map.chunk_blocks();
+        let lo = index.checked_mul(cb)?;
+        let hi = lo.checked_add(cb)?;
+        for (&addr, &blocks) in self.log.range(lo..hi) {
+            let off = addr - lo;
+            for b in off..off.saturating_add(u64::from(blocks)).min(cb) {
+                if let Some(x) = bits.get_mut(byte(b)) {
+                    *x &= !(1 << (b % 8));
+                }
+            }
+        }
+        Some(bits)
+    }
+
+    /// Unallocated blocks inside chunks plus the data region's blocks no chunk uses.
+    pub(crate) fn free_blocks(&self) -> u64 {
+        let cb = self.map.chunk_blocks();
+        let in_chunks: u64 = self
+            .spaces
+            .values()
+            .map(|s| cb.saturating_sub(s.used))
+            .sum();
+        in_chunks + self.map.device_free()
+    }
+
+    /// The free blocks only `Freeing` allocations may take.
+    pub(crate) fn margin(&self) -> u64 {
+        margin_for(self.map.data_region_blocks())
+    }
+
+    /// What is reserved for the next commit: [`COMMIT_RESERVE`] metadata blocks and what the
+    /// calls since the last commit reserved.
+    // For the tests and Task 9's check (the calls go through `reserve`).
+    pub(crate) fn reserved(&self) -> Need {
+        self.reserved
+    }
+
+    /// Sets aside `need` for the next commit (module header "Reservations"): `NoSpace`, with
+    /// nothing changed, when it does not fit next to what is reserved already, or when a
+    /// `Normal` reservation would leave less than the margin of a kind it needs. A refusal that
+    /// the next commit's fresh start would not cure (the room itself is short, not taken by
+    /// this commit's other calls) raises the pressure of each short kind with pending blocks
+    /// (module header "Pressure").
+    pub(crate) fn reserve(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
+        self.reserve_as(need, purpose, true)
+    }
+
+    /// [`Alloc::reserve`] that never raises the pressure when refused: for the bitmaps the
+    /// check and the rebuilds rewrite, a cache whose writes may wait (R24); a refusal there
+    /// must not cost kept roots.
+    pub(crate) fn reserve_quiet(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
+        self.reserve_as(need, purpose, false)
+    }
+
+    fn reserve_as(&mut self, need: Need, purpose: Purpose, press: bool) -> Result<(), Error> {
+        let total = self.reserved.plus(need).ok_or(Error::NoSpace)?;
+        let short = self.short(self.outstanding(total), need, purpose);
+        if short.meta || short.data {
+            if press {
+                let fresh = HELD.plus(need).map_or(
+                    Kinds {
+                        meta: true,
+                        data: true,
+                    },
+                    |r| self.short(r, need, purpose),
+                );
+                self.pressure.meta |= fresh.meta && self.pending_in(ChunkKind::Meta) > 0;
+                self.pressure.data |= fresh.data && self.pending_in(ChunkKind::Data) > 0;
+            }
+            return Err(Error::NoSpace);
+        }
+        self.reserved = total;
+        Ok(())
+    }
+
+    /// The kinds whose room does not hold `r` (outstanding, the call's `need` included), or for
+    /// a `Normal` call would hold it with less than the margin left of a kind it needs.
+    fn short(&self, r: Need, need: Need, purpose: Purpose) -> Kinds {
+        let Some(room) = self.rooms(r, 0) else {
+            return Kinds {
+                meta: true,
+                data: true,
+            };
+        };
+        let margin = self.margin();
+        let floor = |needed: u64| {
+            if purpose == Purpose::Normal && needed > 0 {
+                margin
+            } else {
+                0
+            }
+        };
+        Kinds {
+            meta: room.meta < r.meta.saturating_add(floor(need.meta)),
+            data: room.data < r.data.saturating_add(floor(need.data)),
+        }
+    }
+
+    /// Whether a refused reservation raised the pressure since the last call (R18); clears it.
+    pub(crate) fn take_pressure(&mut self) -> bool {
+        let p = core::mem::take(&mut self.pressure);
+        p.meta || p.data
+    }
+
+    /// Tests: the pressure raised so far.
+    #[cfg(test)]
+    pub(crate) fn pressure(&self) -> Kinds {
+        self.pressure
+    }
+
+    /// Tests: raises the metadata pressure as a refused reservation would.
+    #[cfg(test)]
+    pub(crate) fn press(&mut self) {
+        self.pressure.meta = true;
+    }
+
+    /// Tests: each kind's room left beside what is reserved and not yet drawn (`None` when
+    /// that does not fit), and the margin.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> (Option<Need>, u64) {
+        (self.left(self.outstanding(self.reserved), 0), self.margin())
+    }
+
+    /// Tests: the blocks pending release, metadata (META and SYSTEM) and data.
+    #[cfg(test)]
+    pub(crate) fn pending_by_kind(&self) -> Need {
+        Need {
+            meta: self.pending_in(ChunkKind::Meta),
+            data: self.pending_in(ChunkKind::Data),
+        }
+    }
+
+    /// The pending blocks in chunks of `kind`'s class: metadata (META and SYSTEM) or DATA.
+    fn pending_in(&self, kind: ChunkKind) -> u64 {
+        let data = kind == ChunkKind::Data;
+        self.spaces
+            .values()
+            .filter(|s| (s.kind == ChunkKind::Data) == data)
+            .map(|s| s.pending)
+            .sum()
+    }
+
+    /// After a commit: every reservation it did not use is given back, and the next commit's
+    /// reserve is taken again.
+    pub(crate) fn reset_reserved(&mut self) {
+        #[cfg(test)]
+        {
+            if self.peak.meta > self.reserved.meta || self.peak.data > self.reserved.data {
+                self.overruns = self.overruns.saturating_add(1);
+            }
+            self.peak = Need::default();
+        }
+        self.reserved = HELD;
+        self.drawn = Need::default();
+    }
+
+    /// Tests: the commits that drew more blocks of a kind than was reserved for them.
+    #[cfg(test)]
+    pub(crate) fn overruns(&self) -> u64 {
+        self.overruns
+    }
+
+    /// Whether a data extent of `blocks` blocks may be allocated in the commit being written:
+    /// yes when a DATA chunk has the run; else only if a new DATA chunk can be placed and what
+    /// is still reserved (metadata above all) fits in the places left after it.
+    pub(crate) fn big_fits(&self, blocks: u16) -> bool {
+        let n = u64::from(blocks);
+        let cb = self.map.chunk_blocks();
+        let in_chunk = self
+            .spaces
+            .values()
+            .any(|s| s.kind == ChunkKind::Data && s.used + n <= cb && s.find(n, cb).is_some());
+        in_chunk
+            || (self.map.place(ChunkKind::Data).is_ok()
+                && self.left(self.outstanding(self.reserved), 1).is_some())
+    }
+
+    /// What of `r` the commit being written has not drawn yet.
+    fn outstanding(&self, r: Need) -> Need {
+        Need {
+            meta: r.meta.saturating_sub(self.drawn.meta),
+            data: r.data.saturating_sub(self.drawn.data),
+        }
+    }
+
+    /// The free blocks inside the chunks of each kind.
+    fn free_by_kind(&self) -> Free {
+        let cb = self.map.chunk_blocks();
+        let mut free = Free {
+            meta: 0,
+            data: 0,
+            system: 0,
+        };
+        for s in self.spaces.values() {
+            let f = cb.saturating_sub(s.used);
+            let count = match s.kind {
+                ChunkKind::Meta => &mut free.meta,
+                ChunkKind::Data => &mut free.data,
+                ChunkKind::System => &mut free.system,
+            };
+            *count = count.saturating_add(f);
+        }
+        free
+    }
+
+    /// What would be left of each kind's room with `r` set aside (module header
+    /// "Reservations"), with `made` chunk places already taken by new (empty) DATA chunks;
+    /// `None` when `r` does not fit.
+    fn left(&self, r: Need, made: u64) -> Option<Need> {
+        let room = self.rooms(r, made)?;
+        Some(Need {
+            meta: room.meta.checked_sub(r.meta)?,
+            data: room.data.checked_sub(r.data)?,
+        })
+    }
+
+    /// Each kind's room for `r` (module header "Reservations"), with `made` chunk places
+    /// already taken by new (empty) DATA chunks; `None` when there are not `made` places.
+    fn rooms(&self, r: Need, made: u64) -> Option<Need> {
+        let cb = self.map.chunk_blocks();
+        let mut free = self.free_by_kind();
+        free.data = free.data.saturating_add(made.saturating_mul(cb));
+        let mut places: u64 = self
+            .map
+            .free_extents()
+            .iter()
+            .map(|&(a, b)| (b - a) / cb)
+            .sum();
+        places = places.checked_sub(made)?;
+        // A SYSTEM chunk without a commit's room in it may need a successor (two places).
+        if free.system < COMMIT_RESERVE {
+            places = places.saturating_sub(2);
+        }
+        let new_meta = r.meta.saturating_sub(free.meta).div_ceil(cb);
+        let new_data = r.data.saturating_sub(free.data).div_ceil(cb);
+        // A commit writes its data first, and a DATA chunk never takes the last two places;
+        // a META chunk takes two (DUP). (Data needing more places than there are is short of
+        // room by itself.)
+        let meta_places = places.saturating_sub(new_data) / 2;
+        let data_places = places.saturating_sub(new_meta.saturating_mul(2).max(2));
+        Some(Need {
+            meta: free.meta.saturating_add(meta_places.saturating_mul(cb)),
+            data: free.data.saturating_add(data_places.saturating_mul(cb)),
+        })
+    }
+
+    /// Blocks pending release.
+    pub(crate) fn pending_blocks(&self) -> u64 {
+        self.spaces.values().map(|s| s.pending).sum()
+    }
+
+    /// The pending set, `(freed_in, addr) -> blocks`, ordered by commit.
+    pub(crate) fn pending(&self) -> &BTreeMap<(u64, u64), u16> {
+        &self.pending
+    }
+
+    /// Chunk `index`'s bit vector (`chunk_blocks / 8` bytes, layout in the module header).
+    // For the tests, and Task 9's check.
+    pub(crate) fn bitmap(&self, index: u64) -> Option<&[u8]> {
+        self.spaces.get(&index).map(|s| &s.bits[..])
+    }
+
+    /// Replaces chunk `index`'s bit vector with one read from disk. `Invalid` for a chunk the
+    /// map does not hold, a length other than `chunk_blocks / 8`, or a chunk with pending
+    /// blocks (load bitmaps before the pending lists). Not a change.
+    pub(crate) fn load_bitmap(&mut self, index: u64, bits: &[u8]) -> Result<(), Error> {
+        let len = bitmap_bytes(self.map.chunk_blocks());
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        if bits.len() != len || space.pending != 0 {
+            return Err(Error::Invalid);
+        }
+        space.bits.copy_from_slice(bits);
+        space.used = bits.iter().map(|x| u64::from(x.count_ones())).sum();
+        space.hint = 0;
+        Ok(())
+    }
+
+    /// Tests (R7): flips block `addr`'s bit and marks its chunk changed; returns the new bit.
+    /// `Invalid` for a block of no chunk or a pending one.
+    #[cfg(test)]
+    pub(crate) fn flip(&mut self, addr: u64) -> Result<bool, Error> {
+        let (index, off, _) = self.split(addr, 1)?;
+        if self.overlaps_pending(addr, 1) {
+            return Err(Error::Invalid);
+        }
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        let on = !space.get(off);
+        space.put(off, on);
+        space.used = if on {
+            space.used + 1
+        } else {
+            space.used.saturating_sub(1)
+        };
+        self.changed.insert(index);
+        Ok(on)
+    }
+
+    /// Replaces chunk `index`'s bit vector with `bits` (`chunk_blocks / 8` bytes) and every
+    /// pending block of the chunk, which stays pending: free space rebuilt from the trees (Task
+    /// 9). A change: the next commit writes the chunk's bitmap. `Invalid` for a chunk the map
+    /// does not hold or a wrong length.
+    pub(crate) fn replace_bits(&mut self, index: u64, bits: &[u8]) -> Result<(), Error> {
+        let cb = self.map.chunk_blocks();
+        let len = bitmap_bytes(cb);
+        let lo = index.checked_mul(cb).ok_or(Error::Invalid)?;
+        let hi = lo.checked_add(cb).ok_or(Error::Invalid)?;
+        let space = self.spaces.get_mut(&index).ok_or(Error::Invalid)?;
+        if bits.len() != len {
+            return Err(Error::Invalid);
+        }
+        space.bits.copy_from_slice(bits);
+        for (&addr, &(blocks, _)) in self.pending_at.range(lo..hi) {
+            let off = addr - lo;
+            for b in off..off.saturating_add(u64::from(blocks)).min(cb) {
+                space.put(b, true);
+            }
+        }
+        space.used = space.bits.iter().map(|x| u64::from(x.count_ones())).sum();
+        space.hint = 0;
+        self.held.remove(&index);
+        self.changed.insert(index);
+        Ok(())
+    }
+
+    /// Holds chunk `index` fully used (module header, R25): every bit set, its pending extents
+    /// still pending, and not a change. Nothing for a chunk the map does not hold.
+    pub(crate) fn hold(&mut self, index: u64) {
+        let Some(space) = self.spaces.get_mut(&index) else {
+            return;
+        };
+        space.bits.fill(0xFF);
+        space.used = space.bits.len() as u64 * 8;
+        space.hint = 0;
+        self.held.insert(index);
+        self.changed.remove(&index);
+    }
+
+    /// The chunks held fully used (R25).
+    pub(crate) fn held(&self) -> &BTreeSet<u64> {
+        &self.held
+    }
+
+    /// Whether block `addr` is in a chunk held fully used (R25).
+    pub(crate) fn is_held(&self, addr: u64) -> bool {
+        let cb = self.map.chunk_blocks();
+        cb != 0 && self.held.contains(&(addr / cb))
+    }
+
+    /// Marks chunk `index` changed, so the next commit writes its bitmap again (check.rs: a
+    /// page that no longer reads). Nothing for a chunk the map does not hold, or one held.
+    pub(crate) fn touch(&mut self, index: u64) {
+        if self.spaces.contains_key(&index) && !self.held.contains(&index) {
+            self.changed.insert(index);
+        }
+    }
+
+    /// The chunks changed since the last call: bit vectors that changed, chunks made, and
+    /// chunks given back (no longer in the map). A chunk held is never one.
+    pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
+        let mut changed = core::mem::take(&mut self.changed);
+        changed.retain(|i| !self.held.contains(i));
+        changed
+    }
+
+    /// Gives back every chunk with no allocated and no pending blocks, except the only META
+    /// chunk and the last SYSTEM chunk; their device room becomes free. Returns their indexes.
+    pub(crate) fn return_empty_chunks(&mut self) -> Vec<u64> {
+        let empty: Vec<(u64, ChunkKind)> = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.used == 0 && s.pending == 0)
+            .map(|(&index, s)| (index, s.kind))
+            .collect();
+        let mut out = Vec::new();
+        for (index, kind) in empty {
+            if kind != ChunkKind::Data && self.map.count(kind) <= 1 {
+                continue;
+            }
+            self.map.remove(index);
+            self.spaces.remove(&index);
+            self.changed.insert(index);
+            out.push(index);
+        }
+        out
+    }
+}

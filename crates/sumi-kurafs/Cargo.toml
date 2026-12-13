@@ -1,0 +1,15 @@
+[package]
+name = "sumi-kurafs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The Kura Filesystem's on-disk engine (phase 10, KuraFS spec): a copy-on-write B-tree store
+# over any `Disk`, checksummed with BLAKE3. `no_std` + `alloc`, no clock and no system calls:
+# `kurafsd` runs it on Sumi, xtask and the host tests run it on a `SimDisk`.
+
+[dependencies]
+# Block checksums (Task 2). The pure Rust implementation: no SIMD, no `std`.
+blake3 = { version = "=1.8.7", default-features = false, features = ["pure"] }
+
+[dev-dependencies]
