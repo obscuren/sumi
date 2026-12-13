@@ -102,6 +102,11 @@ pub(crate) struct Dirt {
 }
 
 impl Dirt {
+    /// Its dirty pages: blocks the next commit writes.
+    pub(crate) fn page_count(&self) -> u64 {
+        self.pages.len() as u64
+    }
+
     /// Copies `data` in at file offset `at` (its pages are there already: staged or dirty).
     fn put(&mut self, at: u64, data: &[u8]) {
         let mut done = 0usize;

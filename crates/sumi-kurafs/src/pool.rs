@@ -167,7 +167,8 @@
 //! `TooBig`, and a commit that fails with anything at all before its slot is durable (`NoSpace`
 //! after the shortened keep included), may leave half a change in memory: the pool is then
 //! **failed** ([`Pool::is_failed`]), and every later call but `into_disk`, `is_failed`,
-//! `kept_roots`, `last_commit`, `usage` and `take_events` is `Error::Failed` (R26).
+//! `kept_roots`, `last_commit`, `usage`, `dirty_blocks` and `take_events` is `Error::Failed`
+//! (R26).
 //! (`ReadOnly`, and `Invalid` for a call refused before it touched anything, leave the pool as
 //! it was.) The volume, object and directory calls check everything they can refuse before
 //! their first change, so a refusal leaves the pool as it was; any error after that first
@@ -177,6 +178,7 @@
 use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
+use crate::data::Dirt;
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
     Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING, TY_SPACE,
@@ -671,6 +673,18 @@ impl<D: Disk> Pool<D> {
                 .filter_map(|p| space.get(&(index, p)).copied())
                 .collect();
             let Some(first) = ptrs.first() else {
+                // A DATA chunk always has its pages: the volume phase that made it changed it,
+                // so that commit wrote them. One without is a chunk whose bitmap did not read
+                // (M-1, R20), not an empty one. (A META or SYSTEM chunk the last commit's own
+                // metadata made has none: the walk above covers it.)
+                if self
+                    .store
+                    .chunks()
+                    .get(index)
+                    .is_some_and(|c| c.kind == ChunkKind::Data)
+                {
+                    unreadable.push(index);
+                }
                 continue;
             };
             if ptrs.len() as u64 != per_chunk {
@@ -830,6 +844,22 @@ impl<D: Disk> Pool<D> {
     /// `Error::Failed`; the owner reopens the pool from its disk.
     pub fn is_failed(&self) -> bool {
         self.failed
+    }
+
+    /// What the calls since the last commit hold in memory for the next commit to write, in
+    /// blocks: every file's dirty data pages plus the dirty nodes of every tree (each written
+    /// as one new block; a DUP node takes two on the disk). 0 right after a commit and on a
+    /// read-only pool. For the owner to decide when to commit: the commit also writes the
+    /// bitmap pages and slot, which this does not count. Answers on a failed pool too.
+    pub fn dirty_blocks(&self) -> u64 {
+        let pages: u64 = self
+            .vols
+            .live
+            .values()
+            .flat_map(|v| v.data.values())
+            .map(Dirt::page_count)
+            .sum();
+        pages.saturating_add(self.cache.dirty_len() as u64)
     }
 
     /// The disk, for a reopen.

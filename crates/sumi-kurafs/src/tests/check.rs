@@ -1181,3 +1181,45 @@ fn an_unreadable_kept_slot_is_not_corrupt() {
     assert_eq!(p.rebuild_space(), Err(Error::Disk(crate::DiskError::Io)));
     assert_eq!(space_state(&p), before, "a refused rebuild changes nothing");
 }
+
+/// M-1: a DATA chunk with no `TY_SPACE` pages was read as all free (its data could be written
+/// over). It is a chunk whose bitmap did not read (R20): rebuilt by a read-write open, left out
+/// of the comparison read-only.
+#[test]
+fn a_data_chunk_without_pages_is_not_free() {
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("home", [8; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let o = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, o, 0, &body(1, 20 * PAGE), S).unwrap();
+    p.commit(S).unwrap();
+    let want = contents(&mut p, v, o).unwrap();
+    let cb = p.store.chunks().chunk_blocks();
+    let chunk = p.file_extents(v, o).unwrap()[0].1.addr / cb;
+    // The chunk's pages go from the pool tree (what a damaged or hostile tree may hold).
+    for pg in 0..pages(cb) {
+        p.pool_tree
+            .remove(&mut p.cache, &mut p.store, &space_key(chunk, pg))
+            .unwrap()
+            .unwrap();
+    }
+    p.commit(2 * S).unwrap();
+    let image = p.into_disk().image().to_vec();
+
+    let mut q = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadOnly).unwrap();
+    clean(&mut q, "read-only, a DATA chunk without pages");
+    assert_eq!(contents(&mut q, v, o).unwrap(), want);
+
+    let mut p = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
+    assert!(p.take_events().contains(&Event::SpaceRebuilt));
+    clean(&mut p, "a DATA chunk without pages, rebuilt");
+    let o2 = p.create(v, ROOT_OBJ, b"g", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, o2, 0, &body(2, 40 * PAGE), S).unwrap();
+    p.commit(3 * S).unwrap();
+    assert_eq!(contents(&mut p, v, o).unwrap(), want);
+    clean(&mut p, "written after the rebuild");
+    let mut p = reopen(p, Mode::ReadWrite);
+    assert!(!p.take_events().contains(&Event::SpaceRebuilt));
+    clean(&mut p, "reopened");
+}

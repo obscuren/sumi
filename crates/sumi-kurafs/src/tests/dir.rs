@@ -443,6 +443,16 @@ fn collisions_get_distinct_cookies() {
     p.commit(4 * S).unwrap();
 }
 
+/// M-2: `read_dir` with `max = 0` gave no entries and `next = Some(start)`, so a caller looping
+/// on `next` never ended. It is `Invalid`.
+#[test]
+fn read_dir_of_nothing_is_invalid() {
+    let (mut p, v) = new_pool();
+    p.create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, S).unwrap();
+    assert_eq!(p.read_dir(v, ROOT_OBJ, 0, 0), Err(Error::Invalid));
+    assert_eq!(p.read_dir(v, ROOT_OBJ, 0, 1).unwrap().entries.len(), 1);
+}
+
 #[test]
 fn read_dir_resumes_while_changing() {
     let (mut p, v) = new_pool();

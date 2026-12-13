@@ -15,8 +15,8 @@
 //! tests a hook makes every name hash to one value.
 //!
 //! **Listings.** `read_dir(start, max)` gives the entries with `cookie >= start` in cookie
-//! order, at most `max`, and `next` = the last one's cookie + 1 (`None` at the end, or past
-//! `u64::MAX`). So every entry present for a whole listing is returned exactly once, whatever
+//! order, at most `max` (at least 1: `max = 0` is `Invalid`, M-2), and `next` = the last one's
+//! cookie + 1 (`None` at the end, or past `u64::MAX`). So every entry present for a whole listing is returned exactly once, whatever
 //! is created or removed between pages. No `.` or `..`: only real entries.
 //!
 //! **Names:** 1..=255 bytes, without `/` or NUL, not `.`, `..` or `.versions` (any other bytes,
@@ -519,6 +519,9 @@ impl<D: Disk> Pool<D> {
         max: usize,
     ) -> Result<DirPage, Error> {
         self.usable()?;
+        if max == 0 {
+            return Err(Error::Invalid);
+        }
         self.dir_inode(vol, dir)?;
         let items = self.vrange(
             vol,

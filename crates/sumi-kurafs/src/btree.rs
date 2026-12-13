@@ -146,7 +146,6 @@ impl NodeCache {
     }
 
     /// Dirty nodes held, of every tree.
-    #[cfg(test)]
     pub(crate) fn dirty_len(&self) -> usize {
         self.slab.iter().filter(|d| d.is_some()).count()
     }

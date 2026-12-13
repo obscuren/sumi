@@ -4,6 +4,10 @@
 //! - [`disk`]: the [`Disk`] trait, its errors and [`Partition`].
 //! - [`sim`]: [`sim::SimDisk`], a disk that loses power, and its [`sim::Rng`].
 //! - [`gpt`]: finding and writing the GUID partition table.
+//! - [`format`]: the on-disk encodings (block pointers, keys, the label, commit slots, tree
+//!   nodes, the item types). They are public for the `kura` tool and for diagnostics that read
+//!   a pool's blocks, and are **not a stable API** (R28): they change with the format, and only
+//!   [`Pool`] and the types it takes and gives are the engine's interface.
 //! - `chunks`, `alloc.rs` (`allocator`), `store`: the block store: the chunk map, allocation
 //!   with a freeing margin, metadata written twice, reads that verify and repair.
 //! - `btree`: the copy-on-write B-tree every tree of the pool is.
@@ -23,6 +27,7 @@ extern crate std;
 
 pub mod crc32;
 pub mod disk;
+/// The on-disk encodings: public for the `kura` tool and diagnostics, not a stable API (R28).
 pub mod format;
 pub mod gpt;
 pub mod sim;

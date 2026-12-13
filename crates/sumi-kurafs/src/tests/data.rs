@@ -670,6 +670,34 @@ fn service_blocks_are_zeroed_on_release() {
 /// Extents with the pool blocks of their copies.
 type Placed = Vec<(BlockPtr, Vec<u64>)>;
 
+/// M-3: `dirty_blocks` counts what the next commit writes from memory: the dirty data pages
+/// plus the dirty tree nodes, 0 right after a commit, and it still answers on a failed pool.
+#[test]
+fn dirty_blocks_counts_what_the_next_commit_writes() {
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    assert_eq!(p.dirty_blocks(), 0);
+    let v = p
+        .create_volume("data", [7; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let o = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    assert!(p.dirty_blocks() > 0);
+    p.commit(S).unwrap();
+    assert_eq!(p.dirty_blocks(), 0);
+    // Five pages: five data pages, and the inode's leaf with the nodes above it.
+    p.write(v, o, 0, &body(1, 5 * PAGE), S).unwrap();
+    let d = p.dirty_blocks();
+    assert!(d > 5, "{d}");
+    // Five more pages of the same file: only the pages are new.
+    p.write(v, o, 10 * PAGE, &body(2, 5 * PAGE), S).unwrap();
+    assert_eq!(p.dirty_blocks(), d + 5);
+    p.commit(2 * S).unwrap();
+    assert_eq!(p.dirty_blocks(), 0);
+    // Read-only: nothing is ever dirty.
+    let mut q = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    assert_eq!(contents(&mut q, v, o).len() as u64, 15 * PAGE);
+    assert_eq!(q.dirty_blocks(), 0);
+}
+
 /// A service volume's file of 300 KiB (two big extents, 11 small ones) written over in commit
 /// `c`: its old extents are pending under `c`, to be wiped. Returns the pool, `c`, the old
 /// extents with their pool blocks (one each: DATA is SINGLE), and the next commit's time.
