@@ -267,6 +267,9 @@ pub struct Pool<D: Disk> {
     /// reserved for the next commit's writes of them: not a change the check refuses to look
     /// past.
     pub(crate) space_rebuilt: Option<u64>,
+    /// Read-only: the chunks whose bitmap did not read at open. They hold only what open marks,
+    /// so the check leaves them out of its comparison (R20). Empty read-write (rebuilt).
+    pub(crate) unread_bitmaps: BTreeSet<u64>,
     /// Tests: commits that met `NoSpace` and took the last resort ("Pressure").
     #[cfg(test)]
     fallbacks: u64,
@@ -436,6 +439,7 @@ impl<D: Disk> Pool<D> {
             dirty_chunks: BTreeSet::new(),
             failed: false,
             space_rebuilt: None,
+            unread_bitmaps: BTreeSet::new(),
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -515,6 +519,7 @@ impl<D: Disk> Pool<D> {
             dirty_chunks: BTreeSet::new(),
             failed: false,
             space_rebuilt: None,
+            unread_bitmaps: BTreeSet::new(),
             #[cfg(test)]
             fallbacks: 0,
             events: Vec::new(),
@@ -525,6 +530,8 @@ impl<D: Disk> Pool<D> {
         }
         if !unreadable.is_empty() && mode == Mode::ReadWrite {
             pool.rebuild_at_open().map_err(open_err)?;
+        } else {
+            pool.unread_bitmaps = unreadable.into_iter().collect();
         }
         pool.release_kept().map_err(open_err)?;
         Ok(pool)

@@ -127,6 +127,9 @@ pub enum DamageKind {
     Decode,
     /// The tree it belongs to is shaped wrongly (too deep, keys out of order, ...).
     Tree,
+    /// Every copy failed with a disk error (the disk could not read it); not corruption (R9).
+    /// The check reports it; a read answers `Error::Disk`.
+    Unreadable,
 }
 
 /// Why an operation on an open pool failed.

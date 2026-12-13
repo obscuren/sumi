@@ -7,6 +7,7 @@
 
 use crate::SECTOR;
 use crate::disk::{Disk, DiskError, check};
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -56,6 +57,9 @@ pub struct SimDisk {
     /// The number of writes after which the disk is gone, once armed.
     cut_at: Option<u64>,
     gone: bool,
+    /// Sectors (byte offsets) whose reads fail with [`DiskError::Io`] until they are written:
+    /// a bad spot the disk remaps on the next write. Empty unless a test sets it.
+    bad: BTreeSet<u64>,
 }
 
 impl SimDisk {
@@ -72,6 +76,7 @@ impl SimDisk {
             writes: 0,
             cut_at: None,
             gone: false,
+            bad: BTreeSet::new(),
         }
     }
 
@@ -146,6 +151,22 @@ impl SimDisk {
         }
     }
 
+    /// Tests: every read that touches a sector of `off..off + len` fails with
+    /// [`DiskError::Io`] until a write covers that sector.
+    #[cfg(test)]
+    pub fn fail_reads(&mut self, off: u64, len: u64) {
+        let first = off / SECTOR as u64;
+        let end = off.saturating_add(len).div_ceil(SECTOR as u64);
+        self.bad
+            .extend((first..end).map(|s| s.saturating_mul(SECTOR as u64)));
+    }
+
+    /// The sectors `at..at + len` touches.
+    fn sectors(at: usize, len: usize) -> core::ops::Range<u64> {
+        let first = (at / SECTOR) as u64 * SECTOR as u64;
+        first..at.saturating_add(len) as u64
+    }
+
     fn range(&self, off: u64, len: usize) -> Result<usize, DiskError> {
         if self.gone {
             return Err(DiskError::Gone);
@@ -162,6 +183,15 @@ impl Disk for SimDisk {
 
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
         let at = self.range(off, buf.len())?;
+        if !self.bad.is_empty()
+            && self
+                .bad
+                .range(Self::sectors(at, buf.len()))
+                .next()
+                .is_some()
+        {
+            return Err(DiskError::Io);
+        }
         let src = self
             .durable
             .get(at..at + buf.len())
@@ -190,6 +220,16 @@ impl Disk for SimDisk {
             return Err(DiskError::Gone);
         }
         self.writes += 1;
+        if !self.bad.is_empty() {
+            let hit: Vec<u64> = self
+                .bad
+                .range(Self::sectors(at, buf.len()))
+                .copied()
+                .collect();
+            for s in hit {
+                self.bad.remove(&s);
+            }
+        }
         self.cache.push((at, buf.to_vec()));
         Ok(())
     }

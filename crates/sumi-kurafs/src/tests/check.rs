@@ -674,10 +674,24 @@ fn unreadable_bitmaps_are_rebuilt() {
         .unwrap();
     let page = decode_ptr(&item).unwrap();
     assert_eq!(page.kind, KIND_BITMAP);
+    let whole = p.disk_mut().image().to_vec();
     for at in copies(&p, &page) {
         smash(&mut p, at);
     }
     let image = p.into_disk().image().to_vec();
+
+    // Both copies a disk error (R9) instead: the same rebuild.
+    let mut disk = SimDisk::from_image(whole);
+    let at = {
+        let q = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadOnly).unwrap();
+        copies(&q, &page)
+    };
+    for &a in &at {
+        disk.fail_reads(a * PAGE, PAGE);
+    }
+    let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+    assert!(q.take_events().contains(&Event::SpaceRebuilt));
+    clean(&mut q, "rebuilt at open, the page a disk error");
 
     let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
@@ -693,29 +707,169 @@ fn unreadable_bitmaps_are_rebuilt() {
         0,
         "the rebuilt bitmaps' commit drew more than reserved"
     );
-    // The bad page is no longer the newest root's, but the older kept roots still reach it:
-    // damage of the pool's own metadata until it is released, and nothing else.
+    // The bad page is no longer the newest root's; the older kept roots still reach it, and a
+    // bitmap page is a cache, never damage (R20): clean after every commit.
+    clean(&mut p, "one commit on");
     let mut p = reopen(p, Mode::ReadWrite);
     assert!(!p.take_events().contains(&Event::SpaceRebuilt));
-    let old_page = vec![DamagedItem {
-        volume: String::new(),
-        path: None,
-        obj: None,
-        what: DamageKind::Checksum,
-    }];
-    let r = p.check().unwrap();
-    assert_eq!(r.damaged, old_page, "{}", summary(&r));
-    assert!(r.leaked == 0 && r.doubly_used == 0 && r.free_recorded == r.free_recomputed);
-    for _ in 0..70 {
+    clean(&mut p, "one commit on, reopened");
+    for c in 0..70 {
         p.commit(t).unwrap();
         t += 10 * S;
+        if c < 5 || c % 10 == 9 {
+            clean(&mut p, &format!("{} commits on", c + 2));
+        }
     }
-    clean(&mut p, "the old page released");
 
-    // Read-only: it opens, with nothing marked allocated in that chunk, and every file reads.
+    // Read-only: it opens, with nothing marked allocated in that chunk, and every file reads;
+    // the check leaves that chunk out and names no damage (R20).
     let mut q = Pool::open(SimDisk::from_image(image), Mode::ReadOnly).unwrap();
     assert!(!q.take_events().contains(&Event::SpaceRebuilt));
+    clean(&mut q, "read-only, the page unreadable");
     for &o in &files {
         contents(&mut q, v, o).unwrap();
     }
+}
+
+/// The newest root's bitmap page of the chunk holding `o`'s first extent.
+fn data_bitmap_page(p: &mut Pool<SimDisk>, v: VolId, o: ObjId) -> BlockPtr {
+    let data = p.file_extents(v, o).unwrap()[0].1;
+    let chunk = data.addr / p.store.chunks().chunk_blocks();
+    let item = p
+        .pool_tree
+        .get(&mut p.cache, &mut p.store, &space_key(chunk, 0))
+        .unwrap()
+        .unwrap();
+    decode_ptr(&item).unwrap()
+}
+
+#[test]
+fn a_bitmap_page_gone_bad_is_no_damage() {
+    let mut p = Pool::format(SimDisk::new(32 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("home", [7; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let o = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, o, 0, &body(1, 3 * PAGE), S).unwrap();
+    p.commit(S).unwrap();
+    let page = data_bitmap_page(&mut p, v, o);
+
+    // Read-only, the page goes bad after the open: the bitmap in memory is right; no damage.
+    let image = p.disk_mut().image().to_vec();
+    let mut q = Pool::open(SimDisk::from_image(image), Mode::ReadOnly).unwrap();
+    for at in copies(&q, &page) {
+        q.disk_mut().corrupt(at * PAGE + 100, &[0x5A; 16]);
+    }
+    clean(&mut q, "read-only, the page gone bad");
+
+    // Read-write: no damage, and the next commit writes the page again.
+    for at in copies(&p, &page) {
+        smash(&mut p, at);
+    }
+    clean(&mut p, "the page gone bad");
+    let per = pages(p.store.chunks().chunk_blocks());
+    assert_eq!(p.store.space().reserved().meta, COMMIT_RESERVE + per);
+    clean(&mut p, "the page gone bad, checked again");
+    p.commit(2 * S).unwrap();
+    assert_eq!(p.overruns(), 0);
+    clean(&mut p, "one commit on");
+    let mut p = reopen(p, Mode::ReadWrite);
+    assert!(
+        !p.take_events().contains(&Event::SpaceRebuilt),
+        "the bad page was not written again"
+    );
+    clean(&mut p, "reopened");
+}
+
+#[test]
+fn unreadable_is_not_corrupt() {
+    let item = |path: &[u8], o: ObjId, what| DamagedItem {
+        volume: String::from("home"),
+        path: Some(path.to_vec()),
+        obj: Some(o),
+        what,
+    };
+    // A file's data block (one copy) the disk cannot read: `Unreadable`, not `Checksum`.
+    let (mut p, v, files) = populated();
+    let o = p
+        .create(v, ROOT_OBJ, b"big", ObjKind::File, ROOT, S)
+        .unwrap();
+    p.write(v, o, 0, &body(2, 3 * PAGE), S).unwrap();
+    p.commit(200 * S).unwrap();
+    let data = p.file_extents(v, o).unwrap()[0].1;
+    for at in copies(&p, &data) {
+        p.disk_mut()
+            .fail_reads(at * PAGE, PAGE * u64::from(data.blocks));
+    }
+    let r = p.check().unwrap();
+    assert_eq!(
+        r.damaged,
+        vec![item(b"big", o, DamageKind::Unreadable)],
+        "{}",
+        summary(&r)
+    );
+    assert!(r.leaked == 0 && r.doubly_used == 0, "{}", summary(&r));
+
+    // A volume-tree leaf: both copies a disk error: every item `Unreadable`; one copy a disk
+    // error and the other smashed: `Checksum` (a copy read, wrong).
+    let (mut p, v, _) = populated();
+    let leaf = p
+        .vol_blocks(v)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.level == 0)
+        .unwrap();
+    let at = copies(&p, &leaf);
+    let image = p.disk_mut().image().to_vec();
+    for &a in &at {
+        p.disk_mut().fail_reads(a * PAGE, PAGE);
+    }
+    let r = p.check().unwrap();
+    assert!(!r.damaged.is_empty(), "{}", summary(&r));
+    assert!(
+        r.damaged
+            .iter()
+            .all(|d| d.volume == "home" && d.what == DamageKind::Unreadable),
+        "{}",
+        summary(&r)
+    );
+    let unreadable = r.damaged.clone();
+    let mut p = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
+    smash(&mut p, at[1]);
+    p.disk_mut().fail_reads(at[0] * PAGE, PAGE);
+    let r = p.check().unwrap();
+    let checksum: Vec<DamagedItem> = unreadable
+        .iter()
+        .map(|d| DamagedItem {
+            what: DamageKind::Checksum,
+            ..d.clone()
+        })
+        .collect();
+    assert_eq!(r.damaged, checksum, "{}", summary(&r));
+
+    // One copy a disk error, the other good: repaired (the write clears the bad spot), and
+    // read-only listed without a write.
+    let (mut p, v, files2) = populated();
+    let leaf = p
+        .vol_blocks(v)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.level == 0)
+        .unwrap();
+    let at = copies(&p, &leaf);
+    p.disk_mut().fail_reads(at[0] * PAGE, PAGE);
+    let r = clean(&mut p, "one copy a disk error");
+    assert_eq!(r.repaired, vec![leaf.addr]);
+    let r = clean(&mut p, "repaired");
+    assert!(r.repaired.is_empty(), "{}", summary(&r));
+    p.disk_mut().fail_reads(at[1] * PAGE, PAGE);
+    p.take_events();
+    let image = p.disk_mut().image().to_vec();
+    let mut q = Pool::open(SimDisk::from_image(image), Mode::ReadOnly).unwrap();
+    q.disk_mut().fail_reads(at[1] * PAGE, PAGE);
+    let w0 = q.disk_mut().writes();
+    let r = clean(&mut q, "read-only, one copy a disk error");
+    assert_eq!(r.repaired, vec![leaf.addr]);
+    assert_eq!(q.disk_mut().writes(), w0);
+    let _ = (files, files2);
 }

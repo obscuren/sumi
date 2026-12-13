@@ -268,7 +268,8 @@ impl<D: Disk> Store<D> {
 
     /// The check's read (Task 9): every copy of `ptr`'s blocks is read and checked against its
     /// checksum, not only the first. A copy that does not check (a bad checksum, or a disk error
-    /// other than `Gone`) is bad; when another copy checks, every bad copy is rewritten with its
+    /// other than `Gone`) is bad; with no good copy the block is `Checksum` if a copy read wrong,
+    /// `Unreadable` if every copy was a disk error (R9); when another copy checks, every bad copy is rewritten with its
     /// bytes (no flush), and [`Event::Repaired`] is recorded once if every rewrite went through;
     /// a read-only store rewrites nothing. A `Gone` disk is the error; the damage is in
     /// [`Copies`].
@@ -290,6 +291,7 @@ impl<D: Disk> Store<D> {
         };
         let mut good: Option<Vec<u8>> = None;
         let mut bad: Vec<u64> = Vec::new();
+        let mut bad_sum = false;
         let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];
         for phys in placed.into_iter().flatten() {
             let Some(off) = byte_offset(phys) else {
@@ -305,12 +307,22 @@ impl<D: Disk> Store<D> {
                     }
                 }
                 Err(DiskError::Gone) => return Err(Error::Disk(DiskError::Gone)),
-                _ => bad.push(off),
+                Ok(()) => {
+                    bad_sum = true;
+                    bad.push(off);
+                }
+                Err(_) => bad.push(off),
             }
         }
         let Some(bytes) = good else {
+            // Every copy a disk error: not corruption (R9, R21).
+            let what = if bad_sum {
+                DamageKind::Checksum
+            } else {
+                DamageKind::Unreadable
+            };
             return Ok(Copies {
-                bytes: Err(DamageKind::Checksum),
+                bytes: Err(what),
                 repaired: false,
             });
         };
@@ -369,9 +381,9 @@ impl<D: Disk> Store<D> {
 
 /// What [`Store::read_all`] found.
 pub(crate) struct Copies {
-    /// The bytes if a copy checks; else how the block is bad: `Checksum` when no copy reads with
-    /// the right checksum (a copy the disk could not read counts as bad), `Decode` for a pointer
-    /// the map cannot place or with an unknown checksum algorithm.
+    /// The bytes if a copy checks; else how the block is bad: `Checksum` when a copy read with
+    /// the wrong checksum and none with the right one, `Unreadable` when every copy was a disk
+    /// error, `Decode` for a pointer the map cannot place or with an unknown checksum algorithm.
     pub(crate) bytes: Result<Vec<u8>, DamageKind>,
     /// A copy was bad and another good: rewritten from it (in read-only mode only found).
     pub(crate) repaired: bool,

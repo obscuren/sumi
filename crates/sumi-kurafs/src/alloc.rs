@@ -867,6 +867,14 @@ impl Alloc {
         Ok(())
     }
 
+    /// Marks chunk `index` changed, so the next commit writes its bitmap again (check.rs: a
+    /// page that no longer reads). Nothing for a chunk the map does not hold.
+    pub(crate) fn touch(&mut self, index: u64) {
+        if self.spaces.contains_key(&index) {
+            self.changed.insert(index);
+        }
+    }
+
     /// The chunks changed since the last call: bit vectors that changed, chunks made, and
     /// chunks given back (no longer in the map).
     pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
