@@ -3,10 +3,12 @@
 //! There are two copies of the ring: ring A at pool blocks `1..=74`, ring B at
 //! `n - 75 ..= n - 2` (`n` the pool's blocks, from the label). Each copy has 74 positions:
 //! - 0–63 hold the 64 most recent commits, commit `c` at position `c % 64`;
-//! - 64–73 hold up to 10 timed commits. A commit also goes to a timed position, the one after the
-//!   newest timed slot's (64 when there is none; ruling R6), when its time is at least
-//!   [`TIMED_EVERY_NS`] past the newest timed slot's and either fewer than 10 timed roots exist
-//!   or the second oldest of them is at least [`KEEP_MIN_NS`] older than the commit (ruling R11).
+//! - 64–73 hold up to 10 timed commits. A commit also goes to a timed position, the first after
+//!   the newest counted timed slot's that this session has not found refusing writes in both
+//!   copies (64 when there is none, none when all ten refuse; ruling R6), when its time is at
+//!   least [`TIMED_EVERY_NS`] past the newest timed slot's and either fewer than 10 timed roots
+//!   exist or the second oldest of them is at least [`KEEP_MIN_NS`] older than the commit
+//!   (ruling R11).
 //!   In the round order the position it takes holds the oldest timed root, and the one left
 //!   oldest is five minutes old: once the pool is five minutes old, so is its oldest kept root. A block freed in commit
 //!   N goes when no kept root is below N, so it waits at least 300 s after N, and with the 64
@@ -15,14 +17,28 @@
 //!   average.
 //!
 //! A slot is **valid** when it decodes (magic, checksum, counts, pointers) and, at a recent
-//! position, its commit belongs there. Every valid slot of either copy is a **kept root**. The two
-//! copies of a position can differ after a power cut in the middle of a slot write; both count.
+//! position, its commit belongs there. A valid slot **counts** unless a later write has passed it
+//! by, and the commits of the slots that count are the **kept roots** (ruling R29):
+//! - **Rule K.** A slot at a recent position counts while its commit is within 64 of the newest
+//!   valid slot's (`commit + 64 > newest`, newest taken over both copies and every position). An
+//!   older one sits at a position a later commit wrote, so that copy refused the write.
+//! - **Rule X.** A slot at a timed position counts unless the other copy holds a valid slot with
+//!   a higher commit at that position.
+//!
+//! The newest valid slot always counts. The two copies of a position can differ after a power
+//! cut in the middle of a slot write; both count while the rules let them. A copy the disk
+//! refused to write keeps its old slot, which then no longer counts. A timed position that
+//! refused in both copies is **deaf** for the rest of the session: the timed cursor skips it,
+//! and its old root still counts (R30).
 //!
 //! A position whose block reads fail with a disk error (not a bad slot) in **both** copies at
 //! open is **blind**: it may hold a root nobody could read, so it counts as a kept root of commit
-//! 0 and holds back every release, until commits have written that position in both copies
-//! (ruling R12), or a shortened keep or a rewind has zeroed it in both (R14; a copy that does not
-//! take the write stays blind). A position that reads in one copy is judged by that copy.
+//! 0 and holds back every release (ruling R12). A recent position stops being blind once a
+//! commit whose number falls on it is durable: whatever it hides is then more than 64 commits
+//! old, or a root newer than the one the pool opened at, which that open abandoned. A timed
+//! position stops being blind once a commit has written it in both copies. A shortened keep or a
+//! rewind zeroes blind positions too (R14; a copy that does not take the write stays blind). A
+//! position that reads in one copy is judged by that copy.
 //!
 //! [`Ring`] mirrors what each position of each copy holds on disk. The pool changes it only
 //! after the writes it describes are flushed, so a root it no longer lists is gone from the disk
@@ -47,6 +63,9 @@ pub(crate) const KEEP_MIN_NS: u64 = 300_000_000_000;
 pub(crate) const KEEP_FLOOR: usize = 4;
 /// The copies of the ring: A at the start of the pool, B at its end.
 pub(crate) const COPIES: usize = 2;
+/// The numbers one commit's slot may take: when no copy of an attempt takes its write, the same
+/// trees are written again under the next number, and after this many the commit fails (R29).
+pub(crate) const RING_ATTEMPTS: u64 = 4;
 
 /// The pool block of position `pos` of ring copy `copy` (0 = A, 1 = B) in a pool of
 /// `pool_blocks` blocks.
@@ -77,6 +96,9 @@ pub(crate) struct Ring {
     held: [[Option<Held>; RING_SLOTS]; COPIES],
     /// The copies of blind positions not written since the open that found them (R12).
     blind: [[bool; RING_SLOTS]; COPIES],
+    /// The timed positions (`pos - 64`) that refused writes in both copies this session (R6,
+    /// R30). Not on disk: an open tries them again.
+    deaf: [bool; TIMED_SLOTS],
 }
 
 impl Ring {
@@ -85,11 +107,48 @@ impl Ring {
         Ring {
             held: [[None; RING_SLOTS]; COPIES],
             blind: [[false; RING_SLOTS]; COPIES],
+            deaf: [false; TIMED_SLOTS],
         }
     }
 
     pub(crate) fn get(&self, copy: usize, pos: usize) -> Option<Held> {
         self.held.get(copy)?.get(pos).copied().flatten()
+    }
+
+    /// What copy `copy` of position `pos` holds if it counts (rules K and X, module header).
+    pub(crate) fn counted(&self, copy: usize, pos: usize) -> Option<Held> {
+        self.counts(copy, pos, self.newest()?.commit)
+    }
+
+    /// [`Ring::counted`] with the newest valid slot's commit already known.
+    fn counts(&self, copy: usize, pos: usize, newest: u64) -> Option<Held> {
+        let h = self.get(copy, pos)?;
+        let counts = if pos < RECENT_SLOTS {
+            h.commit.saturating_add(RECENT_SLOTS as u64) > newest
+        } else {
+            self.get((copy + 1) % COPIES, pos)
+                .is_none_or(|twin| twin.commit <= h.commit)
+        };
+        counts.then_some(h)
+    }
+
+    /// Every copy at positions `positions` that counts: `(copy, pos, what it holds)`.
+    pub(crate) fn counted_copies(
+        &self,
+        positions: core::ops::Range<usize>,
+    ) -> Vec<(usize, usize, Held)> {
+        let Some(newest) = self.newest() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for copy in 0..COPIES {
+            for pos in positions.clone() {
+                if let Some(h) = self.counts(copy, pos, newest.commit) {
+                    out.push((copy, pos, h));
+                }
+            }
+        }
+        out
     }
 
     /// Records what a copy of a position holds once it is written: whatever it held before,
@@ -114,6 +173,19 @@ impl Ring {
         }
     }
 
+    /// Recent position `pos` is no longer blind in either copy: a commit whose number falls on
+    /// it is durable (R12, module header). Timed positions are left as they are.
+    pub(crate) fn lapse_blind(&mut self, pos: usize) {
+        if pos >= RECENT_SLOTS {
+            return;
+        }
+        for copy in &mut self.blind {
+            if let Some(b) = copy.get_mut(pos) {
+                *b = false;
+            }
+        }
+    }
+
     /// Whether copy `copy` of position `pos` is blind and not written since (R12).
     pub(crate) fn is_blind(&self, copy: usize, pos: usize) -> bool {
         self.blind
@@ -127,25 +199,31 @@ impl Ring {
         self.blind.iter().flatten().any(|&b| b)
     }
 
+    /// Records that timed position `pos` refused writes in both copies: the timed cursor skips
+    /// it for the rest of the session (R6, R30).
+    pub(crate) fn make_deaf(&mut self, pos: usize) {
+        if let Some(d) = pos
+            .checked_sub(RECENT_SLOTS)
+            .and_then(|i| self.deaf.get_mut(i))
+        {
+            *d = true;
+        }
+    }
+
+    fn is_deaf(&self, pos: usize) -> bool {
+        pos.checked_sub(RECENT_SLOTS)
+            .and_then(|i| self.deaf.get(i))
+            .is_some_and(|&d| d)
+    }
+
     /// Whether either copy of position `pos` holds commit `commit`.
     pub(crate) fn holds(&self, pos: usize, commit: u64) -> bool {
         (0..COPIES).any(|c| self.get(c, pos).is_some_and(|h| h.commit == commit))
     }
 
-    /// The kept roots: every commit a valid slot holds, once, oldest first.
+    /// The kept roots: every commit a slot that counts holds, once, oldest first.
     pub(crate) fn kept(&self) -> Vec<Held> {
-        let mut by_commit: BTreeMap<u64, u64> = BTreeMap::new();
-        for copy in 0..COPIES {
-            for pos in 0..RING_SLOTS {
-                if let Some(h) = self.get(copy, pos) {
-                    by_commit.entry(h.commit).or_insert(h.time_ns);
-                }
-            }
-        }
-        by_commit
-            .into_iter()
-            .map(|(commit, time_ns)| Held { commit, time_ns })
-            .collect()
+        once_each(self.counted_copies(0..RING_SLOTS))
     }
 
     /// The oldest kept root's commit, for release: 0 while a position is blind (R12).
@@ -156,66 +234,71 @@ impl Ring {
         self.kept().first().map(|h| h.commit)
     }
 
-    /// The newest kept root.
+    /// The newest valid slot of either copy at any position. It always counts.
     pub(crate) fn newest(&self) -> Option<Held> {
-        self.kept().last().copied()
+        self.held
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .max_by_key(|h| h.commit)
     }
 
-    /// The newest timed slot (by commit) and its position.
+    /// The newest timed slot that counts (by commit) and its position.
     fn newest_timed(&self) -> Option<(usize, Held)> {
-        let mut best: Option<(usize, Held)> = None;
-        for copy in 0..COPIES {
-            for pos in RECENT_SLOTS..RING_SLOTS {
-                if let Some(h) = self.get(copy, pos)
-                    && best.is_none_or(|(_, b)| h.commit > b.commit)
-                {
-                    best = Some((pos, h));
-                }
-            }
-        }
-        best
+        self.counted_copies(RECENT_SLOTS..RING_SLOTS)
+            .into_iter()
+            .map(|(_, pos, h)| (pos, h))
+            .max_by_key(|(_, h)| h.commit)
     }
 
-    /// The timed roots: every commit a valid timed slot holds, once, oldest first.
+    /// The timed roots: every commit a timed slot that counts holds, once, oldest first.
     fn timed(&self) -> Vec<Held> {
-        let mut by_commit: BTreeMap<u64, u64> = BTreeMap::new();
-        for copy in 0..COPIES {
-            for pos in RECENT_SLOTS..RING_SLOTS {
-                if let Some(h) = self.get(copy, pos) {
-                    by_commit.entry(h.commit).or_insert(h.time_ns);
-                }
-            }
-        }
-        by_commit
-            .into_iter()
-            .map(|(commit, time_ns)| Held { commit, time_ns })
-            .collect()
+        once_each(self.counted_copies(RECENT_SLOTS..RING_SLOTS))
     }
 
     /// Where a commit recorded at `time_ns` also goes as a timed slot (R6, R11), or `None`: when
     /// the newest timed slot is less than [`TIMED_EVERY_NS`] older, or all ten timed roots are
-    /// needed to reach back [`KEEP_MIN_NS`] (the second oldest is less than that older).
+    /// needed to reach back [`KEEP_MIN_NS`] (the second oldest is less than that older), or every
+    /// timed position is deaf.
     pub(crate) fn timed_target(&self, time_ns: u64) -> Option<usize> {
-        let Some((pos, newest)) = self.newest_timed() else {
-            return Some(RECENT_SLOTS);
+        let first = match self.newest_timed() {
+            None => RECENT_SLOTS,
+            Some((pos, newest)) => {
+                if time_ns < newest.time_ns.saturating_add(TIMED_EVERY_NS) {
+                    return None;
+                }
+                let timed = self.timed();
+                if timed.len() >= TIMED_SLOTS
+                    && timed
+                        .get(1)
+                        .is_none_or(|h| h.time_ns.saturating_add(KEEP_MIN_NS) > time_ns)
+                {
+                    return None;
+                }
+                pos + 1
+            }
         };
-        if time_ns < newest.time_ns.saturating_add(TIMED_EVERY_NS) {
-            return None;
-        }
-        let timed = self.timed();
-        if timed.len() >= TIMED_SLOTS
-            && timed
-                .get(1)
-                .is_none_or(|h| h.time_ns.saturating_add(KEEP_MIN_NS) > time_ns)
-        {
-            return None;
-        }
-        Some(RECENT_SLOTS + (pos - RECENT_SLOTS + 1) % TIMED_SLOTS)
+        (0..TIMED_SLOTS)
+            .map(|i| RECENT_SLOTS + (first - RECENT_SLOTS + i) % TIMED_SLOTS)
+            .find(|&pos| !self.is_deaf(pos))
     }
 }
 
+/// The commits of `copies`, once each, oldest first.
+fn once_each(copies: Vec<(usize, usize, Held)>) -> Vec<Held> {
+    let mut by_commit: BTreeMap<u64, u64> = BTreeMap::new();
+    for (_, _, h) in copies {
+        by_commit.entry(h.commit).or_insert(h.time_ns);
+    }
+    by_commit
+        .into_iter()
+        .map(|(commit, time_ns)| Held { commit, time_ns })
+        .collect()
+}
+
 /// Both copies of the ring as read from a disk: what each position holds, and the decoded slot
-/// of every kept commit (the first valid copy found).
+/// of every kept root, from the first copy that counts (ring A first).
 pub(crate) struct Found {
     pub(crate) ring: Ring,
     pub(crate) slots: BTreeMap<u64, Slot>,
@@ -228,7 +311,7 @@ pub(crate) struct Found {
 /// other disk error ends the read.
 pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found, DiskError> {
     let mut ring = Ring::new();
-    let mut slots = BTreeMap::new();
+    let mut valid: Vec<(usize, usize, Slot)> = Vec::new();
     let mut buf = [0u8; BLOCK];
     let mut unread = [[false; RING_SLOTS]; COPIES];
     for copy in 0..COPIES {
@@ -260,7 +343,7 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
                     time_ns: slot.time_ns,
                 }),
             );
-            slots.entry(slot.commit).or_insert(slot);
+            valid.push((copy, pos, slot));
         }
     }
     let [a, b] = &unread;
@@ -270,6 +353,14 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
                 if let Some(x) = ring.blind.get_mut(copy).and_then(|c| c.get_mut(pos)) {
                     *x = true;
                 }
+            }
+        }
+    }
+    let mut slots = BTreeMap::new();
+    if let Some(newest) = ring.newest() {
+        for (copy, pos, slot) in valid {
+            if ring.counts(copy, pos, newest.commit).is_some() {
+                slots.entry(slot.commit).or_insert(slot);
             }
         }
     }

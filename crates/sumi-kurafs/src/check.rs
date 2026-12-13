@@ -12,8 +12,8 @@
 //! 1. **The roots.** The kept roots at or below the one the pool stands on, newest first: the
 //!    newest from the trees in memory, every older one's slot read again from the ring on the
 //!    disk (a kept root whose slot no longer reads is damage of the pool: `Unreadable` when
-//!    every ring copy holding it failed with `Io`, else `Checksum`; R25). A root newer than the
-//!    pool's (a read-only pool opened at an older root) is not looked at.
+//!    every ring copy that counts and holds it failed with `Io`, else `Checksum`; R25). A root
+//!    newer than the pool's (a read-only pool opened at an older root) is not looked at.
 //! 2. **Each root's trees**, newest first: the chunk tree, the pool tree, every bitmap page its
 //!    `TY_SPACE` items name (a cache: below), every volume tree its `TY_VOLUME` items name (not obj 0, the volume
 //!    id counter) with the file data of their `TY_EXTENT` items, and every removed volume's
@@ -973,7 +973,7 @@ impl<D: Disk> Pool<D> {
 
     /// The kept roots at or below the pool's, newest first (module header, step 1), and the
     /// kept commits whose slot no longer reads, with how: `Unreadable` when every ring copy
-    /// that holds it failed with `Io`, else `Checksum` (R25).
+    /// that counts and holds it failed with `Io`, else `Checksum` (R25).
     fn roots(&mut self) -> Result<(Vec<Root>, Vec<Missing>), Error> {
         let mut out = vec![Root {
             commit: self.last,
@@ -1003,7 +1003,7 @@ impl<D: Disk> Pool<D> {
                         let mut io = true;
                         for copy in 0..COPIES {
                             for pos in 0..RING_SLOTS {
-                                if self.ring.get(copy, pos).is_some_and(|h| h.commit == c) {
+                                if self.ring.counted(copy, pos).is_some_and(|h| h.commit == c) {
                                     io &= found
                                         .unread
                                         .get(copy)

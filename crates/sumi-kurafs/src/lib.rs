@@ -202,4 +202,9 @@ pub enum Event {
     /// succeeding. If the block was the volume's it leaks, and the check reports it (R27).
     /// `addr` is its first logical block.
     DeadSkipped { addr: u64 },
+    /// The disk refused (`Disk(Io)`) a commit's slot write to ring block `block`, a pool block:
+    /// that copy keeps its old slot. The commit is durable once one copy of one of its slots
+    /// is; when no copy took the write, it was written again under the next number, and after
+    /// 4 numbers the commit failed and the pool with it (R29).
+    SlotRefused { block: u64 },
 }

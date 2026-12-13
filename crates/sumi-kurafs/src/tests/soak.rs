@@ -637,8 +637,9 @@ impl Soak<'_> {
         if !self.armed && self.cut_at.first() == Some(&self.commits) {
             self.cut_at.remove(0);
             // The first cut at a write of this commit (or of the next, when this one writes
-            // fewer than the last). The second inside its slot writes (ring A's, then ring B's:
-            // one to three writes after its first flush), or one to three writes after its
+            // fewer than the last). The second inside its slot writes (the recent position in
+            // ring A and ring B, then a timed one: one to three writes after its first flush),
+            // or one to three writes after its
             // second flush (in the wipe of released service blocks, else in the next commit's
             // first writes).
             if self.cut_at.is_empty() {
