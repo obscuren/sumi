@@ -395,13 +395,13 @@ Every review finding the ledger marked `minor (deferred)`, grouped by the task w
 ### Task A1 (a ring sector that refuses writes)
 
 1. docs/invariants.md still named `zero_slots` (now `drop_slots`) at two *Where* lines. *(Fixed by D1.)*
-2. The `Event::ShortenFailed` doc (lib.rs:195–197) omits the R37 write and the failure "a root below the floor still counts".
-3. `cut_while_a_slot_is_refused` (tests/cut.rs:225–245) accepts a reopen at 3 after `Ok(5)`; add `if r == Ok(5) { assert_eq!(q.last_commit(), 5) }`.
+2. ~~The `Event::ShortenFailed` doc (lib.rs:195–197) omits the R37 write and the failure "a root below the floor still counts".~~ (fixed in the final review's fix wave)
+3. ~~`cut_while_a_slot_is_refused` (tests/cut.rs:225–245) accepts a reopen at 3 after `Ok(5)`; add `if r == Ok(5) { assert_eq!(q.last_commit(), 5) }`.~~ (fixed in the final review's fix wave)
 4. No test of both recent copies refusing while a timed slot is due (durable through the timed copy alone, pool.rs:1105–1121).
 5. volume.rs:484 `created: self.next_commit()?` stamps `n`, not the retried `k`; document it or stamp `k`.
 6. Two-fault doc lines are missing: a recent analog of R38 (the newest root's other copy reads `Io` at open), and a rewind whose blind-position zero is refused, which can later surface a dropped root above `r` (consider failing the rewind).
 7. DRY: the twin lookup and the K/X arithmetic repeat in `drop_newer` (pool.rs:816–822) and `shorten_keep` (pool.rs:1500–1504); add `Ring::twin` and `would_count`. Rename `drop_slots`' parameter `newest` to `supersede`. `last_slot.clone()` (pool.rs:862) allocates per call.
-8. Wording: pool.rs:24 "returns Ok(N)"; soak.rs:642 a manual wrap; the ring.rs header says "never zeroes the twin", which R39's blind twin contradicts.
+8. ~~Wording: pool.rs:24 "returns Ok(N)"; soak.rs:642 a manual wrap; the ring.rs header says "never zeroes the twin", which R39's blind twin contradicts.~~ (fixed in the final review's fix wave)
 9. R39 itself: supersede a blind timed copy with the newest slot instead of zeros.
 10. A power cut that tears the R40 supersede write is R38's class; there is no cut test for it.
 
@@ -412,17 +412,17 @@ Every review finding the ledger marked `minor (deferred)`, grouped by the task w
 
 ### Task A3 (idle commits and bitmap reservations)
 
-13. No guard on `metadata_due`'s invariant (every volume-phase write or release dirties the pool tree); a cheap `|| !pend_new.is_empty()` would enforce it (pool.rs:1283).
+13. ~~No guard on `metadata_due`'s invariant (every volume-phase write or release dirties the pool tree); a cheap `|| !pend_new.is_empty()` would enforce it (pool.rs:1283).~~ (fixed in the final review's fix wave)
 14. A double count at open and after `rebuild_space`: `space_rebuilt` and `freed_pages` both reserve over rebuilt chunks (pool.rs:1223).
 15. R18's fresh-start test (alloc.rs:637–642, `HELD` + need) ignores `freed_pages`; part of the churn change 214/224 → 207/216.
 16. The changed tests read `freed_pages` from the pool under test (space.rs:558, 584, 710, 745; check.rs:602, 706, 799, 960); it is pinned independently at space.rs:1183.
 17. "overruns unchanged" in `a_release_reserves_its_bitmap_writes` does not discriminate (the brief mandated it).
 18. No cut test aimed at an idle commit (for example between the ring copies after a SYSTEM give-back).
-19. K7's "Rebuilds" bullet does not list the release's quiet reservation (K4's text was updated).
+19. ~~K7's "Rebuilds" bullet does not list the release's quiet reservation (K4's text was updated).~~ (fixed in the final review's fix wave)
 
 ### Task A4 (the dead walk)
 
-20. `give_up` is one flag per drain (plan-mandated): in the give-up commit a transient `Io` on a path node or the root skips it at once (a leak only), so K8's "tried again at each commit, up to 8 per open" overstates for those. The fix is to pass the address to give up on.
+20. ~~`give_up` is one flag per drain (plan-mandated): in the give-up commit a transient `Io` on a path node or the root skips it at once (a leak only), so K8's "tried again at each commit, up to 8 per open" overstates for those. The fix is to pass the address to give up on.~~ (fixed in the final review's fix wave)
 21. A node with one bad-checksum copy and one `Io` copy is skipped at once (store.rs:263–265 returns `Checksum`); a leak only.
 22. The listing half of item 88's test is weak alone after A3 (idle commits do not overwrite); `DeadSkipped` and `doubly_used` carry the proof.
 23. The `metadata_due` doc should say "nothing visited and the cursor unmoved".
@@ -435,14 +435,14 @@ Every review finding the ledger marked `minor (deferred)`, grouped by the task w
 27. The live-extent test never asserts that the check reports the skipped extent (`doubly_used` 1) before flipping back.
 28. `named_tree` still fails on `disk_root` None where `load` accepts it (unreachable for committed volumes).
 29. `DataSkipped` and `DeadSkipped` events are unbounded until `take_events` (a pre-existing pattern).
-30. **FINAL REVIEW / owner.** After a refused `create`, `next_obj` does not advance, so every later create in that volume refuses too (decision 42's "nothing changed"): a damaged counter blocks the volume's creates until repaired.
+30. **FINAL REVIEW / owner.** After a refused `create`, `next_obj` does not advance, so every later create in that volume refuses too (decision 42's "nothing changed"): a damaged counter blocks the volume's creates until repaired. (carried to stage 3 as a rule)
 31. K8's *Checked by*: the new names sit inside the R33 group (a doc pass).
 
 ### Task A6 (the check's detectors)
 
 32. The `s.blocks != ptr.blocks` clause of `meet` (check.rs:451) is untested apart; add a 1-block against 2-block half.
 33. The pending item is inserted through `pool_tree.insert`; add a one-line note so nobody "fixes" it. The key (last+1, `TY_PENDING`, 1000) could collide in theory.
-34. K2's *Checked by* says "four detectors" and lists five tests.
+34. ~~K2's *Checked by* says "four detectors" and lists five tests.~~ (fixed in the final review's fix wave)
 
 ### Task A7 (the chunk map's index)
 
@@ -467,7 +467,7 @@ Every review finding the ledger marked `minor (deferred)`, grouped by the task w
 44. A missing bootstrap handle exits 2, not 1 (kuratest.rs:348–354); a missing `debug_log` is silent and the boot waits 300 s (the testprogs convention).
 45. The test lists leave out `Ramdisk::Kura` (accounts.rs:451–457; user.rs:1926, :1959); coverage only.
 46. The boot name is written twice; the Kura image could overwrite `place.files.disk` instead of a second write.
-47. **STAGE 3 FOLLOW-UP.** One shared VMO can mix a timed-out READ's late completion into a later WRITE; `kurafsd`'s adapter should re-attach or use a fresh object after a timeout (checksums make it `Damaged`, not wrong data).
+47. **STAGE 3 FOLLOW-UP.** One shared VMO can mix a timed-out READ's late completion into a later WRITE; `kurafsd`'s adapter should re-attach or use a fresh object after a timeout (checksums make it `Damaged`, not wrong data). (carried to stage 3 as a rule)
 48. blake3 calls the `no_*` features "testing-only"; they are safe with the `=1.8.7` pin, and the Cargo.toml comment is to be re-checked on an upgrade.
 49. `rtc_now_ns` does not check `nanos < 1e9`.
 
@@ -476,10 +476,19 @@ Every review finding the ledger marked `minor (deferred)`, grouped by the task w
 50. `second_boot` misses a short read (it compares `got[..n]` and the stat size; add `n != want`); the host check covers it.
 51. `kura_disk_differences`' failure lines are never exercised (a host test with a wrong write would pin them).
 52. The owner and mode of `data` and `note` are unchecked (not asked).
-53. xtask's USAGE text for `--boots` is stale (it predates the stage and lists normal, services, consoles and login only).
+53. ~~xtask's USAGE text for `--boots` is stale (it predates the stage and lists normal, services, consoles and login only).~~ (fixed in the final review's fix wave)
 54. The uncommitted change stays in memory until a commit, so the cut tests the loss of that change and the last commit's intactness, not torn-write recovery (the host cut tests cover that); the constants `kuratest` and xtask share are duplicated.
 
 ### Noted, not minors
 
 - The flaky `linked_load_out_of_memory_sweep` (R47) is the phase 7.6 follow-up's, not this stage's.
-- 54 items: 53 open, 1 fixed by D1 (item 1).
+- 54 items: 1 fixed by D1 (item 1); 8 fixed in the final review's fix wave (items 2, 3, 8, 13, 19, 20, 34 and 53); 2 carried to stage 3 as rules (items 30 and 47, below); 43 open.
+
+## Carried to stage 3
+
+Two rules from "Minors left", written as decisions for stage 3 to build.
+
+1. **A refused `create` must not wedge the volume (item 30).** On an occupied object id, `create` moves the volume's `next_obj` past the highest object in the volume tree (one lookup at the tree's end) and records an event; the call itself still refuses, as today. The check reports `next_obj <= max obj`, which today goes unreported. *Why:* today the counter does not advance after a refusal, so every later create in that volume refuses too. It can only be reached through a library bug or a hostile image, and nothing ships Kura before `kurafsd`, but a user would not accept a volume that can never create a file again.
+2. **`kurafsd`'s block adapter (item 47).**
+   - After a timed-out request it re-attaches the VMO, or uses a fresh one, so a late completion cannot mix into a later write.
+   - It maps a timeout, or a closed connection to the block service, to `DiskError::Gone`, not `Io`. *Why:* A1 reads `Io` as "this sector refused, try another number" and A4 as "retry later". A dead or restarted block service is neither, and a timed-out write may still land later, which A1's model excludes.

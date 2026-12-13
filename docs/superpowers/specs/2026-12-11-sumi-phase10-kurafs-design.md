@@ -942,7 +942,9 @@ build". Where an entry and an earlier section differ, the entry holds.
    after a reopen alike; the numbers of the dropped roots are used again. A backup design (§22)
    must not take a commit number alone as a root's identity: the number with its time, or a guid,
    names it.
-6. **A forward clock jump.** The recorded time never goes back (`max(now, the newest root's time)`).
+6. **A forward clock jump.** *(Superseded by entry 15 in stage 2: the recorded time now follows
+   the clock's steps while it is behind, and no longer stands still. Stage 1's text follows.)*
+   The recorded time never goes back (`max(now, the newest root's time)`).
    After a clock that jumped forward is set right, the recorded time stands still until real time
    catches up: no timed slot is written, the oldest timed root stays, and release stalls (pressure,
    R18, still shortens the keep).
@@ -976,8 +978,8 @@ build". Where an entry and an earlier section differ, the entry holds.
 **Changed by the stage 2 build.** Entries 14 to 18 are stage 2's (the library's fixes of Part A, and the
 Kura disk of the test boots); the stage 2 plan,
 docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md, holds their rulings (R29 and
-later, "Rulings this plan makes" and "Rulings made during the build"). Entries 1, 3 and 5 above
-carry stage 2's changes too, each marked. Where an entry and an earlier one differ, the later holds.
+later, "Rulings this plan makes" and "Rulings made during the build"). Entries 1, 3, 5 and 6
+above carry stage 2's changes too, each marked. Where an entry and an earlier one differ, the later holds.
 
 14. **A ring sector that refuses writes (stage 2, R29, R30; the stage 2 plan,
     docs/superpowers/plans/2026-12-13-sumi-phase10-stage2-kura-disk.md).** A kept root is a valid
@@ -1024,8 +1026,10 @@ carry stage 2's changes too, each marked. Where an entry and an earlier one diff
     the tree-id check) is skipped with `Event::DeadSkipped`, never released, and what is below
     it leaks for the check to report. A node that reads the disk's `Io` stops the walk before
     it, the cursor not past it, and is tried again at each commit while the dead volumes after
-    it wait; after 8 commits stopped at the same cursor in one open (counted in memory, so an
-    open starts again) the next commit skips it as damage. A step that stops with nothing
+    it wait; after 8 commits stopped before it at the same cursor in one open (counted in
+    memory, so an open starts again) the next commit that meets it skips it as damage. Each node
+    counts its own tries: in the commit that gives one up, another node reading `Io` still stops
+    the walk. A step that stops with nothing
     visited and its cursor unmoved writes nothing, so its commit writes only its slot (entry
     16). File data a dead leaf names is released unread, as a data block records no owner: a
     hostile dead tree that names another file's extent frees it, and the check counts that
