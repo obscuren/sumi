@@ -191,4 +191,10 @@ pub enum Event {
     /// zero writes, failed): it released nothing, and the next commit tries again (R26). Roots
     /// whose slots did take the zeros are gone.
     ShortenFailed,
+    /// The walk that frees a removed volume's tree met a pointer it could not release (the
+    /// block is pending already, not allocated, in a chunk of the wrong kind, or reached a
+    /// second time): it skipped it and went on, so the walk always moves and commits keep
+    /// succeeding. If the block was the volume's it leaks, and the check reports it (R27).
+    /// `addr` is its first logical block.
+    DeadSkipped { addr: u64 },
 }

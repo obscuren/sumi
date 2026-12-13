@@ -44,16 +44,23 @@
 //! reboot reads only blocks not released yet, however long the walk takes. When the root is
 //! released the item goes; the next dead volume waits for the next commit. The walk also releases
 //! the file data of the extents in each leaf it visits (data.rs), and its budget counts their
-//! blocks: a leaf is weighed (1 + its extents' blocks) before it is visited.
+//! blocks: a leaf is weighed (1 + its extents' blocks) before it is visited. A pointer it
+//! cannot release (the block is pending already, not allocated, in a chunk of the wrong kind,
+//! or reached a second time: a damaged or hostile tree) is skipped and recorded as
+//! `Event::DeadSkipped`, so the cursor always moves and every commit goes on (R27); what that
+//! leaves allocated leaks, for the check to report.
 
 use crate::allocator::{Need, Purpose};
 use crate::btree::{Tree, drain};
+use crate::chunks::ChunkKind;
 use crate::data::{Dirt, leaf_extents, weigh};
 use crate::dir::{bucket, scan_bucket};
 use crate::format::{BlockPtr, Key, TY_DEAD_VOLUME, TY_VOLUME, TY_VOLUME_NAME, VOLUME_TREE_BASE};
 use crate::object::{Inode, inode_key};
 use crate::pool::Pool;
-use crate::{Damage, DamageKind, Disk, Error, ObjId, ObjKind, Owner, ROOT_OBJ, VolId, VolumeKind};
+use crate::{
+    Damage, DamageKind, Disk, Error, Event, ObjId, ObjKind, Owner, ROOT_OBJ, VolId, VolumeKind,
+};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -712,7 +719,9 @@ impl<D: Disk> Pool<D> {
         self.free_dead(n)
     }
 
-    /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit.
+    /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit. A
+    /// pointer it cannot release (pending already, not allocated, in a chunk of the wrong kind,
+    /// reached twice) is skipped with [`Event::DeadSkipped`]: the cursor always moves (R27).
     fn free_dead(&mut self, n: u64) -> Result<(), Error> {
         if self.vols.walked == Some(n) {
             return Ok(());
@@ -740,11 +749,15 @@ impl<D: Disk> Pool<D> {
             },
         )?;
         let wipe = d.kind == VolumeKind::Service;
-        for p in visited {
-            self.retire(p, n, wipe)?;
-        }
-        for p in data {
-            self.free_data(p, n, wipe)?;
+        // What it cannot release is skipped, so the walk always moves (R27).
+        let nodes = visited.into_iter().map(|p| (p, ChunkKind::Meta));
+        for (p, kind) in nodes.chain(data.into_iter().map(|p| (p, ChunkKind::Data))) {
+            let space = self.store.space();
+            if space.releasable(kind, p.addr, p.blocks) && !space.is_logged(p.addr, p.blocks) {
+                self.retire(p, n, wipe)?;
+            } else {
+                self.events.push(Event::DeadSkipped { addr: p.addr });
+            }
         }
         if done {
             self.vols.dead.remove(&id);

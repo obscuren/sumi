@@ -349,6 +349,84 @@ fn a_damaged_dead_volume_is_still_freed() {
     assert_eq!(dead(&p), Vec::<VolId>::new());
 }
 
+/// R27 (I-4): a hostile dead tree whose root has two entries pointing at one leaf. Releasing
+/// that leaf twice is refused, which before R27 failed every commit for good (the cursor never
+/// moved). The walk skips what it cannot release (`DeadSkipped`) and goes on: commits keep
+/// succeeding, the walk finishes and the dead item goes; the check reports what leaked (the
+/// leaf the second entry stood for, and the old root).
+#[test]
+fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
+    use crate::btree::{Tree, decode_node};
+    use crate::chunks::ChunkKind;
+    use crate::format::{KIND_NODE, Node};
+    use crate::volume::tree_id;
+    use crate::{Event, allocator::Purpose};
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("twice", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    fill(&mut p, v, 300, S);
+    p.commit(10 * S).unwrap();
+    let tree = tree_id(v.0).unwrap();
+    let root = p.vols.live[&v.0].disk_root.unwrap();
+    let bytes = p.store.read(&root).unwrap();
+    let Ok(Node::Interior {
+        level, mut items, ..
+    }) = decode_node(&bytes, &root, tree, None, None)
+    else {
+        panic!("the root is one interior node over the leaves");
+    };
+    assert!(items.len() > 2);
+    let twice = items[0].1;
+    items[1].1 = twice;
+    let hostile = Node::Interior {
+        tree,
+        birth: 10,
+        level,
+        items,
+    };
+    let hostile = p
+        .store
+        .write_new(
+            ChunkKind::Meta,
+            &hostile.encode().unwrap(),
+            10,
+            level,
+            KIND_NODE,
+            Purpose::Normal,
+        )
+        .unwrap();
+    let vol = p.vols.live.get_mut(&v.0).unwrap();
+    vol.tree = Tree::open(tree, hostile);
+    vol.disk_root = Some(hostile);
+    p.remove_volume(v).unwrap();
+    p.commit(20 * S).unwrap();
+    assert_eq!(dead(&p), std::vec![v]);
+    p.take_events();
+    // The walk (one commit with the default budget): the second reach of the leaf is skipped.
+    let mut t = 30 * S;
+    for _ in 0..3 {
+        p.commit(t).unwrap();
+        t += 10 * S;
+    }
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DeadSkipped { addr: twice.addr }),
+        "{events:?}"
+    );
+    let mut p = reopen(p);
+    assert_eq!(dead(&p), Vec::<VolId>::new());
+    // Once the roots that held the volume are gone, the two blocks only they reached leak.
+    let t = idle(&mut p, t, 80, 10);
+    let r = p.check().unwrap();
+    assert!(
+        r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
+        "{r:?}"
+    );
+    p.commit(t).unwrap();
+}
+
 /// Runs the node-wipe scenario on a volume of `kind`; returns how many released blocks it
 /// checked.
 fn node_wipe(kind: VolumeKind) -> usize {
