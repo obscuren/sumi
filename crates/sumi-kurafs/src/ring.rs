@@ -103,6 +103,17 @@ impl Ring {
         }
     }
 
+    /// Records that copy `copy` of position `pos` may hold anything: a write to it went out but
+    /// the flush after it failed. It is blind (R12) until written again.
+    pub(crate) fn make_blind(&mut self, copy: usize, pos: usize) {
+        if let Some(at) = self.held.get_mut(copy).and_then(|c| c.get_mut(pos)) {
+            *at = None;
+        }
+        if let Some(b) = self.blind.get_mut(copy).and_then(|c| c.get_mut(pos)) {
+            *b = true;
+        }
+    }
+
     /// Whether copy `copy` of position `pos` is blind and not written since (R12).
     pub(crate) fn is_blind(&self, copy: usize, pos: usize) -> bool {
         self.blind

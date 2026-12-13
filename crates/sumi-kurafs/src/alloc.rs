@@ -673,6 +673,12 @@ impl Alloc {
         self.pressure
     }
 
+    /// Tests: raises the metadata pressure as a refused reservation would.
+    #[cfg(test)]
+    pub(crate) fn press(&mut self) {
+        self.pressure.meta = true;
+    }
+
     /// Tests: each kind's room left beside what is reserved and not yet drawn (`None` when
     /// that does not fit), and the margin.
     #[cfg(test)]

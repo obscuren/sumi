@@ -60,6 +60,12 @@ pub struct SimDisk {
     /// Sectors (byte offsets) whose reads fail with [`DiskError::Io`] until they are written:
     /// a bad spot the disk remaps on the next write. Empty unless a test sets it.
     bad: BTreeSet<u64>,
+    /// Sectors (byte offsets) whose writes fail with [`DiskError::Io`] (nothing is written)
+    /// until [`SimDisk::heal_writes`]. Empty unless a test sets it.
+    deaf: BTreeSet<u64>,
+    /// Flushes to let through before the next one fails with [`DiskError::Io`] (its writes stay
+    /// cached, for a later flush). `None` unless a test sets it.
+    flush_fails_after: Option<u64>,
 }
 
 impl SimDisk {
@@ -77,6 +83,8 @@ impl SimDisk {
             cut_at: None,
             gone: false,
             bad: BTreeSet::new(),
+            deaf: BTreeSet::new(),
+            flush_fails_after: None,
         }
     }
 
@@ -161,6 +169,30 @@ impl SimDisk {
             .extend((first..end).map(|s| s.saturating_mul(SECTOR as u64)));
     }
 
+    /// Tests: every write that touches a sector of `off..off + len` fails with
+    /// [`DiskError::Io`], writing nothing, until [`SimDisk::heal_writes`] (the write twin of
+    /// [`SimDisk::fail_reads`]).
+    #[cfg(test)]
+    pub fn fail_writes(&mut self, off: u64, len: u64) {
+        let first = off / SECTOR as u64;
+        let end = off.saturating_add(len).div_ceil(SECTOR as u64);
+        self.deaf
+            .extend((first..end).map(|s| s.saturating_mul(SECTOR as u64)));
+    }
+
+    /// Tests: writes go through again everywhere.
+    #[cfg(test)]
+    pub fn heal_writes(&mut self) {
+        self.deaf.clear();
+    }
+
+    /// Tests: lets `flushes` more flushes through; the next one fails with [`DiskError::Io`]
+    /// and keeps its writes cached (a later flush makes them durable); later ones work.
+    #[cfg(test)]
+    pub fn fail_flush_after(&mut self, flushes: u64) {
+        self.flush_fails_after = Some(flushes);
+    }
+
     /// The sectors `at..at + len` touches.
     fn sectors(at: usize, len: usize) -> core::ops::Range<u64> {
         let first = (at / SECTOR) as u64 * SECTOR as u64;
@@ -219,6 +251,15 @@ impl Disk for SimDisk {
             self.gone = true;
             return Err(DiskError::Gone);
         }
+        if !self.deaf.is_empty()
+            && self
+                .deaf
+                .range(Self::sectors(at, buf.len()))
+                .next()
+                .is_some()
+        {
+            return Err(DiskError::Io);
+        }
         self.writes += 1;
         if !self.bad.is_empty() {
             let hit: Vec<u64> = self
@@ -237,6 +278,14 @@ impl Disk for SimDisk {
     fn flush(&mut self) -> Result<(), DiskError> {
         if self.gone {
             return Err(DiskError::Gone);
+        }
+        match self.flush_fails_after {
+            Some(0) => {
+                self.flush_fails_after = None;
+                return Err(DiskError::Io);
+            }
+            Some(k) => self.flush_fails_after = Some(k - 1),
+            None => {}
         }
         for (start, data) in core::mem::take(&mut self.cache) {
             if let Some(dst) = self.durable.get_mut(start..start + data.len()) {

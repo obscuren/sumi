@@ -143,10 +143,12 @@ fn cut_after(k: u64, seeds: u64) {
     p.disk_mut().arm_cut_after(k);
     let out = scenario(&mut p);
     if out.in_progress.is_some() {
-        // A commit that failed part way fails the pool (decision 10): it only gives up its disk.
-        assert_eq!(p.commit(0), Err(Error::Invalid), "cut after {k} writes");
-        assert_eq!(p.test_put(tkey(1), b"x"), Err(Error::Invalid));
-        assert_eq!(p.test_get(&tkey(1)), Err(Error::Invalid));
+        // A commit that failed part way fails the pool (decision 10): it only gives up its disk,
+        // and every call says so (R26).
+        assert!(p.is_failed(), "cut after {k} writes");
+        assert_eq!(p.commit(0), Err(Error::Failed), "cut after {k} writes");
+        assert_eq!(p.test_put(tkey(1), b"x"), Err(Error::Failed));
+        assert_eq!(p.test_get(&tkey(1)), Err(Error::Failed));
         assert_eq!(p.last_commit(), out.ok_commit);
     }
     let disk = p.into_disk();

@@ -78,7 +78,8 @@
 //! leaf reached, the bitmap pages its `TY_SPACE` items name; plus every block of the newest
 //! root's `TY_PENDING` lists not released yet (a list of commit `N` is released when no kept
 //! root is below `N`: `N <= oldest kept`, 0 while a ring position is blind, as pool.rs
-//! releases them).
+//! releases them), and every extent of a released list the pool still holds pending (its wipe
+//! failed: it stays pending until the wipe goes through, R26).
 //!
 //! **Recorded** is the allocation state the pool works from: the in-memory allocator's bitmaps,
 //! pending blocks counted allocated. After an open that is the newest root's bitmap pages
@@ -722,9 +723,16 @@ impl Walk {
     }
 
     /// The newest root's pending lists (module header): each block pending once and reached by
-    /// no kept root at or after the commit that released it; those not released yet (`freed_in
-    /// > oldest`) are recomputed.
-    fn pending(&mut self, map: &ChunkMap, lists: &[List], oldest: u64) {
+    /// no kept root at or after the commit that released it; those not released yet
+    /// (`freed_in > oldest`, or still in the allocator's pending set `held`: a wipe that failed,
+    /// R26) are recomputed.
+    fn pending(
+        &mut self,
+        map: &ChunkMap,
+        lists: &[List],
+        oldest: u64,
+        held: &BTreeMap<(u64, u64), u16>,
+    ) {
         let mut at: BTreeMap<u64, u16> = BTreeMap::new();
         for (freed_in, extents) in lists {
             for &(addr, blocks, _) in extents {
@@ -739,7 +747,7 @@ impl Walk {
                         self.doubly += overlap(a, s.blocks, addr, end);
                     }
                 }
-                if *freed_in > oldest {
+                if *freed_in > oldest || held.contains_key(&(*freed_in, addr)) {
                     self.mark(map, addr, blocks);
                 }
             }
@@ -956,7 +964,12 @@ impl<D: Disk> Pool<D> {
             w.walk_root(&mut self.store, r, i, &mut lists)?;
         }
         let oldest = self.ring.oldest().unwrap_or(0);
-        w.pending(self.store.chunks(), &lists, oldest);
+        w.pending(
+            self.store.chunks(),
+            &lists,
+            oldest,
+            self.store.space().pending(),
+        );
         Ok(w)
     }
 }

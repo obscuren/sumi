@@ -12,7 +12,7 @@ use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
 use crate::volume::VOLUME_FREE_PER_COMMIT;
 use crate::{
-    BIG, BLOCK, Damage, DamageKind, Disk, Error, INLINE_MAX, MAX_FILE, Mode, ObjId, ObjKind,
+    BIG, BLOCK, Damage, DamageKind, Disk, Error, Event, INLINE_MAX, MAX_FILE, Mode, ObjId, ObjKind,
     ROOT_OBJ, VolId, VolumeKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -665,6 +665,188 @@ fn data_wipe(kind: VolumeKind) -> usize {
 fn service_blocks_are_zeroed_on_release() {
     assert_eq!(data_wipe(VolumeKind::Service), 39);
     assert_eq!(data_wipe(VolumeKind::File), 39);
+}
+
+/// Extents with the pool blocks of their copies.
+type Placed = Vec<(BlockPtr, Vec<u64>)>;
+
+/// A service volume's file of 300 KiB (two big extents, 11 small ones) written over in commit
+/// `c`: its old extents are pending under `c`, to be wiped. Returns the pool, `c`, the old
+/// extents with their pool blocks (one each: DATA is SINGLE), and the next commit's time.
+fn released_service_data() -> (Pool<SimDisk>, u64, Placed, u64) {
+    let (mut p, v) = pool(POOL, VolumeKind::Service);
+    let o = file(&mut p, v, "f", S);
+    p.write(v, o, 0, &body(1, 300 * KIB), S).unwrap();
+    p.commit(10 * S).unwrap();
+    let old: Placed = p
+        .file_extents(v, o)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.1, copies(&p, &e.1)))
+        .collect();
+    assert_eq!(old.len(), 13);
+    assert!(old.iter().all(|(_, at)| at.len() == 1));
+    p.write(v, o, 0, &body(2, 300 * KIB), 11 * S).unwrap();
+    let c = p.commit(20 * S).unwrap();
+    (p, c, old, 30 * S)
+}
+
+/// Commits 10 s apart from `*t` until every extent of `free` is no longer pending under `c`;
+/// every commit must go through. Returns the last commit's events.
+fn commit_until_free(
+    p: &mut Pool<SimDisk>,
+    c: u64,
+    free: &[(BlockPtr, Vec<u64>)],
+    t: &mut u64,
+) -> Vec<Event> {
+    for _ in 0..100 {
+        p.commit(*t).unwrap();
+        *t += 10 * S;
+        let events = p.take_events();
+        let pending = p.store.space().pending();
+        if free
+            .iter()
+            .all(|(b, _)| !pending.contains_key(&(c, b.addr)))
+        {
+            return events;
+        }
+    }
+    panic!("the list of {c} never came due");
+}
+
+/// Whether the extent's one copy still holds its old bytes on the durable image.
+fn unwiped(p: &Pool<SimDisk>, b: &BlockPtr, at: u64) -> bool {
+    let off = (at * PAGE) as usize;
+    let bytes = &p.store.disk().image()[off..off + usize::from(b.blocks) * BLOCK];
+    blake3::hash(bytes).as_bytes() == &b.checksum
+}
+
+/// R26 (I-1): the zero write of one released service extent fails when it comes due. The
+/// commit goes through and the pool stays usable; that extent stays pending with its wipe
+/// flag, its old bytes unwiped (never freed unzeroed), and its list holds it alone; the rest
+/// come free, zeroed. Every commit tries again; once the disk takes writes, one frees it zeroed.
+#[test]
+fn a_wipe_that_fails_at_commit_stays_pending() {
+    let (mut p, c, mut old, mut t) = released_service_data();
+    let (stuck, at) = old.pop().unwrap();
+    assert_eq!(stuck.blocks, 1);
+    p.disk_mut().fail_writes(at[0] * PAGE, PAGE);
+    let events = commit_until_free(&mut p, c, &old, &mut t);
+    assert!(!p.is_failed());
+    assert!(
+        events.contains(&Event::WipeFailed { addr: stuck.addr }),
+        "{events:?}"
+    );
+    assert_eq!(p.store.space().pending().get(&(c, stuck.addr)), Some(&1));
+    assert!(p.store.space().wipes(stuck.addr));
+    assert!(unwiped(&p, &stuck, at[0]));
+    check_freed(&p, &mut old, VolumeKind::Service);
+    assert!(old.is_empty(), "{} not freed", old.len());
+    clean(&mut p, "the wipe failed");
+
+    // Still refused: the next commit tries again, and its list now holds only that extent.
+    p.commit(t).unwrap();
+    t += 10 * S;
+    let events = p.take_events();
+    assert!(events.contains(&Event::WipeFailed { addr: stuck.addr }));
+    assert_eq!(p.store.space().pending().get(&(c, stuck.addr)), Some(&1));
+    assert!(unwiped(&p, &stuck, at[0]));
+    clean(&mut p, "the wipe failed twice");
+    let mut p = reopen(p);
+    clean(&mut p, "the wipe failed, reopened");
+    assert_eq!(p.store.space().pending().get(&(c, stuck.addr)), Some(&1));
+    assert!(p.store.space().wipes(stuck.addr));
+
+    // Writes work again: the next commit wipes it, then frees it.
+    p.disk_mut().heal_writes();
+    p.take_events();
+    p.commit(t).unwrap();
+    assert!(p.take_events().is_empty());
+    let mut left = vec![(stuck, at)];
+    check_freed(&p, &mut left, VolumeKind::Service);
+    assert!(left.is_empty(), "the stuck extent was not freed");
+    clean(&mut p, "wiped at last");
+    let mut p = reopen(p);
+    clean(&mut p, "wiped at last, reopened");
+}
+
+/// R26 (I-1): the same at open. The open finds the list of `c` pending again (released after
+/// the last commit, its items go in the next one) and releases it at once; one extent's zero
+/// write fails. The read-write open goes through, the extent stays pending; once the disk takes
+/// writes, a commit frees it zeroed.
+#[test]
+fn a_wipe_that_fails_at_open_never_fails_it() {
+    let (mut p, c, mut old, mut t) = released_service_data();
+    commit_until_free(&mut p, c, &old, &mut t);
+    let (stuck, at) = old.pop().unwrap();
+    let mut disk = p.into_disk();
+    disk.fail_writes(at[0] * PAGE, PAGE);
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::WipeFailed { addr: stuck.addr }),
+        "{events:?}"
+    );
+    assert!(!p.is_failed());
+    assert_eq!(p.store.space().pending().get(&(c, stuck.addr)), Some(&1));
+    assert!(p.store.space().wipes(stuck.addr));
+    clean(&mut p, "opened, the wipe failed");
+    p.commit(t).unwrap();
+    t += 10 * S;
+    assert!(
+        p.take_events()
+            .contains(&Event::WipeFailed { addr: stuck.addr })
+    );
+    clean(&mut p, "opened, the wipe failed, one commit on");
+
+    p.disk_mut().heal_writes();
+    p.commit(t).unwrap();
+    let mut left = vec![(stuck, at)];
+    check_freed(&p, &mut left, VolumeKind::Service);
+    assert!(left.is_empty(), "the stuck extent was not freed");
+    clean(&mut p, "wiped at last");
+}
+
+/// R26 (I-1): the flush after the wipes' zero writes fails. The commit goes through; every
+/// extent of that batch stays pending with its wipe flag (whether its zeros landed is not
+/// known); the next commit wipes them again and frees them.
+#[test]
+fn a_flush_that_fails_after_the_wipes_keeps_them_pending() {
+    let (mut p, c, mut old, mut t) = released_service_data();
+    // Commits 10 s apart: the list of `c` comes due in commit (c - 1) + 64 (R13), whose third
+    // flush (after its trees, after its slot) is the wipes'.
+    let due = c - 1 + 64;
+    loop {
+        let n = p.next_commit().unwrap();
+        if n == due {
+            p.disk_mut().fail_flush_after(2);
+        }
+        assert_eq!(p.commit(t), Ok(n));
+        t += 10 * S;
+        let events = p.take_events();
+        let pending = p.store.space().pending().clone();
+        if n < due {
+            assert!(old.iter().all(|(b, _)| pending.contains_key(&(c, b.addr))));
+            continue;
+        }
+        for (b, _) in &old {
+            assert!(
+                events.contains(&Event::WipeFailed { addr: b.addr }),
+                "{}: {events:?}",
+                b.addr
+            );
+            assert_eq!(pending.get(&(c, b.addr)), Some(&b.blocks));
+            assert!(p.store.space().wipes(b.addr));
+        }
+        break;
+    }
+    assert!(!p.is_failed());
+    clean(&mut p, "the wipes' flush failed");
+    p.commit(t).unwrap();
+    assert!(p.take_events().is_empty());
+    check_freed(&p, &mut old, VolumeKind::Service);
+    assert!(old.is_empty(), "{} not freed", old.len());
+    clean(&mut p, "wiped at last");
 }
 
 /// Idle commits `gap` seconds apart from `t`: returns the next time.

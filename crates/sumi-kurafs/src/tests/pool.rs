@@ -2,6 +2,7 @@
 //! allocation pressure. Pools of 64 MiB (16 384 blocks, chunk_blocks 256) unless a test says
 //! otherwise. The tests' items live in the pool tree under the test-only type `TY_TEST`.
 
+use super::check::clean;
 use crate::format::{BlockPtr, Key, Slot};
 use crate::pool::{FormatOptions, Pool, RootInfo, TY_TEST};
 use crate::ring::{COPIES, RECENT_SLOTS, RING_SLOTS, recent_pos, slot_block};
@@ -816,4 +817,92 @@ fn unreadable_slots_alone_shorten_the_keep() {
     assert_eq!(q.last_commit(), 6);
     assert_eq!(items(&mut q), model);
     allocation_matches(&q, &reached, "after round 6");
+}
+
+/// R26 (I-3): a keep shortening whose slot zeroing does not reach the disk releases nothing
+/// (the old slots still on disk would point at reused blocks: a K1 break for a later
+/// `open_at`), does not fail the commit, and the next commit tries again.
+#[test]
+fn a_shortening_that_does_not_reach_the_disk_releases_nothing() {
+    // 20 commits 1 s apart, each rewriting the same items: every commit from 1 on leaves a
+    // pending list, none released yet (no root has left the ring).
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut model = Model::new();
+    for c in 1..=20u64 {
+        rewrite_all(&mut p, &mut model, c, 30);
+        assert_eq!(p.commit(c * S).unwrap(), c);
+    }
+    assert_eq!(commits(&p), (0..=20).collect::<Vec<_>>());
+    let held = pending_lists(&p);
+    assert_eq!(held, (1..=20).collect::<BTreeSet<_>>());
+    // Under pressure (R18) commit 21 shortens the keep to its four newest roots, 18..=21: the
+    // slots of 0..=17 are zeroed in both rings, but ring A's position of commit 5 refuses.
+    p.press();
+    let at = slot_block(POOL_BLOCKS, 0, recent_pos(5));
+    p.disk_mut().fail_writes(at * BLOCK as u64, BLOCK as u64);
+    rewrite_all(&mut p, &mut model, 21, 30);
+    assert_eq!(p.commit(21 * S), Ok(21));
+    assert!(!p.is_failed());
+    let events = p.take_events();
+    assert!(events.contains(&Event::ShortenFailed), "{events:?}");
+    assert!(
+        !events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    // Commit 5 is still kept (ring A holds it); the roots whose slots took the zeros in both
+    // rings are gone. Nothing was released, and every kept root still reads whole.
+    assert_eq!(commits(&p), vec![5, 18, 19, 20, 21]);
+    assert!(held.is_subset(&pending_lists(&p)));
+    clean(&mut p, "the shortening failed");
+    let reached = verify_kept_roots(p.disk_mut());
+    allocation_matches(&p, &reached, "the shortening failed");
+
+    // Writes work again: the next commit shortens the keep (tried again) and releases.
+    p.disk_mut().heal_writes();
+    rewrite_all(&mut p, &mut model, 22, 30);
+    assert_eq!(p.commit(22 * S), Ok(22));
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    assert_eq!(commits(&p), vec![19, 20, 21, 22]);
+    assert!(pending_lists(&p).iter().all(|&f| f > 19));
+    clean(&mut p, "shortened at last");
+    let mut disk = p.into_disk();
+    let reached = verify_kept_roots(&mut disk);
+    let mut q = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+    assert_eq!(items(&mut q), model);
+    allocation_matches(&q, &reached, "shortened at last, reopened");
+}
+
+/// R26 (I-3): a failed pool says so. A call refused before it changed anything (`Invalid`)
+/// leaves the pool as it was; a commit that stopped part way fails it, and from then on every
+/// call answers `Failed` (not `Invalid`, a bad argument) and `is_failed` tells; the calls that
+/// cannot fail still answer.
+#[test]
+fn a_failed_pool_answers_failed() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.test_put(tkey(1), b"one").unwrap();
+    assert_eq!(p.commit(S), Ok(1));
+    let not_a_test_item = Key {
+        obj: 1,
+        ty: 0,
+        off: 0,
+    };
+    assert_eq!(p.test_put(not_a_test_item, b"x"), Err(Error::Invalid));
+    assert!(!p.is_failed());
+    p.test_put(tkey(2), b"two").unwrap();
+    // The disk is gone after one more write: the commit stops in its tree writes.
+    p.disk_mut().arm_cut_after(1);
+    assert_eq!(p.commit(2 * S), Err(Error::Disk(DiskError::Gone)));
+    assert!(p.is_failed());
+    assert_eq!(p.commit(3 * S), Err(Error::Failed));
+    assert_eq!(p.test_get(&tkey(1)), Err(Error::Failed));
+    assert_eq!(p.test_put(tkey(3), b"x"), Err(Error::Failed));
+    assert_eq!(p.check(), Err(Error::Failed));
+    assert_eq!(p.volumes(), Err(Error::Failed));
+    assert_eq!(p.last_commit(), 1);
+    assert_eq!(commits(&p), vec![0, 1]);
+    let _ = (p.usage(), p.take_events());
 }

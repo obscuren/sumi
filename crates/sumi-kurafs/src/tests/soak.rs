@@ -356,6 +356,9 @@ struct Tally {
     cuts: u64,
     /// Cuts after which the pool opened at the commit in progress.
     in_progress: u64,
+    /// Cuts after a commit's slot was durable that the commit returned `Ok` through (a cut in
+    /// its wipe of released service blocks: R26).
+    stood: u64,
     shortened: u64,
     reopens: u64,
     rewinds: u64,
@@ -372,6 +375,7 @@ impl Tally {
         self.commits += o.commits;
         self.cuts += o.cuts;
         self.in_progress += o.in_progress;
+        self.stood += o.stood;
         self.shortened += o.shortened;
         self.reopens += o.reopens;
         self.rewinds += o.rewinds;
@@ -670,6 +674,13 @@ impl Soak<'_> {
                 self.at.set((self.op, self.commits));
                 self.kept.insert(c, self.m.clone());
                 self.prune();
+                if self.p().disk_mut().gone {
+                    // The cut came after the slot was durable (in the wipe of released service
+                    // blocks): the commit stands (R26), and the disk is cut there.
+                    self.tally.stood += 1;
+                    self.cut(c, c);
+                    return true;
+                }
                 false
             }
             Err(e) => {
@@ -683,23 +694,29 @@ impl Soak<'_> {
         }
     }
 
-    /// The disk after a power cut in commit `n` (the pool stood on `ok`): it opens at `ok`, as
-    /// the model of `ok` has it, or at `n`, as the calls left the model (K3); a kept root picked
+    /// The disk after a power cut in commit `n` (the pool stood on `ok`; `ok == n` when the cut
+    /// came after `n`'s slot was durable and `n` returned `Ok`): it opens at `ok`, as the model
+    /// of `ok` has it, or at `n`, as the calls left the model (K3); a kept root picked
     /// at random reads as its commit did (K1); the check is clean with nothing repaired (R23).
     /// The run goes on with the reopened pool.
     fn cut(&mut self, ok: u64, n: u64) {
         self.armed = false;
         self.tally.cuts += 1;
         let mut p = self.p.take().unwrap();
-        // A commit that failed part way fails the pool (decision 10).
-        assert_eq!(p.commit(0), Err(Error::Invalid), "{}", self.what());
+        // A commit that failed part way fails the pool (decision 10), and every call says so
+        // (R26); one cut after its slot was durable returned `Ok` and failed nothing.
+        if ok == n {
+            assert!(!p.is_failed(), "{}", self.what());
+        } else {
+            assert_eq!(p.commit(0), Err(Error::Failed), "{}", self.what());
+        }
         let mut disk = p.into_disk().sim.power_cut(&mut self.rng);
         let what = format!("{}, cut in commit {n}", self.what());
         let roots: Vec<u64> = {
             let q = Pool::open(&mut disk, Mode::ReadOnly)
                 .unwrap_or_else(|e| panic!("{what}: open: {e:?}"));
             let last = q.last_commit();
-            if last == n {
+            if last == n && n != ok {
                 self.tally.in_progress += 1;
                 self.kept.insert(n, self.m.clone());
             } else {

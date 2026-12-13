@@ -147,6 +147,11 @@ pub enum Error {
     TooBig,
     Damaged(Damage),
     Disk(DiskError),
+    /// The pool failed: a change or a commit stopped part way and may have left half of it in
+    /// memory (pool.rs "Read-only, and a failed pool"). Every later call answers this; the owner
+    /// reopens the pool from its disk, which holds the last commit that returned `Ok` (or the
+    /// one that failed, if its slot went through). See [`Pool::is_failed`].
+    Failed,
 }
 
 /// Why a pool did not open.
@@ -171,4 +176,12 @@ pub enum Event {
     KeepShortened { floor: u32 },
     /// The space bitmaps were rebuilt from the trees.
     SpaceRebuilt,
+    /// A released extent of a service volume came due, but its zero write or the flush after it
+    /// failed: it stays pending with its wipe flag (never freed unzeroed) and is tried again at
+    /// the next commit or open (R26). `addr` is its first logical block.
+    WipeFailed { addr: u64 },
+    /// Shortening the keep did not reach the disk (a slot's zero write, or the flush after the
+    /// zero writes, failed): it released nothing, and the next commit tries again (R26). Roots
+    /// whose slots did take the zeros are gone.
+    ShortenFailed,
 }
