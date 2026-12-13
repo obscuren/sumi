@@ -695,9 +695,10 @@ fn unreadable_bitmaps_are_rebuilt() {
 
     let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
+    // Only the chunk whose page did not read is rebuilt, and its pages rewritten (R25).
     assert_eq!(
         p.store.space().reserved().meta,
-        COMMIT_RESERVE + bitmap_pages(&p)
+        COMMIT_RESERVE + pages(p.store.chunks().chunk_blocks())
     );
     clean(&mut p, "rebuilt at open");
     p.commit(t).unwrap();
@@ -962,4 +963,221 @@ fn unreadable_is_not_corrupt() {
     assert_eq!(r.repaired, vec![leaf.addr]);
     assert_eq!(q.disk_mut().writes(), w0);
     let _ = (files, files2);
+}
+
+/// The DATA chunks' bit vectors and the reservation: what a refused rebuild leaves as it was.
+fn space_state(p: &Pool<SimDisk>) -> (Vec<Vec<u8>>, Need) {
+    let s = p.store.space();
+    let bits = p
+        .store
+        .chunks()
+        .iter()
+        .map(|c| s.bitmap(c.index).unwrap().to_vec())
+        .collect();
+    (bits, s.reserved())
+}
+
+/// R25 (I-2; the final review's probe): a volume leaf the disk cannot read (both copies `Io`,
+/// often a passing fault) at an open that rebuilds a bitmap must not free the data below it.
+/// The open holds the chunk whose page did not read fully used instead (`SpaceHeld`): new data
+/// goes elsewhere, and once the disk reads again every block of the file is still its own.
+#[test]
+fn an_unreadable_leaf_never_frees_what_is_below_it() {
+    let mut p = Pool::format(SimDisk::new(64 * MIB), &opts(0)).unwrap();
+    let v = p
+        .create_volume("home", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let a = p.create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, S).unwrap();
+    for i in 0..300u64 {
+        p.write(v, a, i * 2 * PAGE, &body(i, PAGE), S).unwrap();
+        if i % 20 == 19 {
+            p.commit(S + i).unwrap();
+        }
+    }
+    p.commit(2 * S).unwrap();
+    let want = contents(&mut p, v, a).unwrap();
+    let w = p
+        .create_volume("other", [2; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    // The older roots that reach older copies of the leaves go: only the newest reaches them.
+    for c in 0..80u64 {
+        p.commit(10 * S + c * 10 * S).unwrap();
+    }
+    clean(&mut p, "before");
+    // A leaf of the volume tree holding more than ten of `a`'s extents.
+    let leaf = p
+        .vol_blocks(v)
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.level == 0)
+        .find(|b| {
+            let node = p.store.read(b).unwrap();
+            match crate::btree::decode_node(
+                &node,
+                b,
+                crate::volume::tree_id(v.0).unwrap(),
+                None,
+                None,
+            ) {
+                Ok(Node::Leaf { items, .. }) => {
+                    items
+                        .iter()
+                        .filter(|(k, _)| k.ty == crate::format::TY_EXTENT)
+                        .count()
+                        > 10
+                }
+                _ => false,
+            }
+        })
+        .unwrap();
+    let ext: Vec<BlockPtr> = p
+        .file_extents(v, a)
+        .unwrap()
+        .into_iter()
+        .map(|(_, e)| e)
+        .collect();
+    // The DATA chunk's bitmap page of the file's first extent.
+    let cb = p.store.chunks().chunk_blocks();
+    let chunk = ext[0].addr / cb;
+    let item = p
+        .pool_tree
+        .get(&mut p.cache, &mut p.store, &space_key(chunk, 0))
+        .unwrap()
+        .unwrap();
+    let page = decode_ptr(&item).unwrap();
+    let leaf_at = copies(&p, &leaf);
+    let page_at = copies(&p, &page);
+    let image = p.into_disk().image().to_vec();
+    let mut disk = SimDisk::from_image(image);
+    for &at in leaf_at.iter().chain(&page_at) {
+        disk.fail_reads(at * PAGE, PAGE);
+    }
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let events = p.take_events();
+    assert!(events.contains(&Event::SpaceHeld { chunk }), "{events:?}");
+    assert!(!events.contains(&Event::SpaceRebuilt), "{events:?}");
+    let bits = p.store.space().bitmap(chunk).unwrap().to_vec();
+    let free: Vec<u64> = ext
+        .iter()
+        .filter(|e| e.addr / cb == chunk)
+        .filter(|e| {
+            let off = e.addr % cb;
+            bits[(off / 8) as usize] & (1 << (off % 8)) == 0
+        })
+        .map(|e| e.addr)
+        .collect();
+    assert!(free.is_empty(), "freed below an unreadable leaf: {free:?}");
+    // The check names the leaf, and leaves the held chunk out of the comparison.
+    let r = p.check().unwrap();
+    assert!(
+        !r.damaged.is_empty()
+            && r.damaged.iter().all(|d| d.what == DamageKind::Unreadable)
+            && r.doubly_used == 0
+            && r.leaked == 0,
+        "{}",
+        summary(&r)
+    );
+    // New data, over many commits: none of it lands in the held chunk.
+    let b = p
+        .create(w, ROOT_OBJ, b"b", ObjKind::File, ROOT, 3000 * S)
+        .unwrap();
+    for i in 0..20u64 {
+        p.write(w, b, i * 30 * PAGE, &body(i, 30 * PAGE), 3000 * S)
+            .unwrap();
+        p.commit(3000 * S + i).unwrap();
+    }
+    assert!(
+        p.file_extents(w, b)
+            .unwrap()
+            .iter()
+            .all(|(_, e)| e.addr / cb != chunk)
+    );
+    assert_eq!(p.store.space().bitmap(chunk).unwrap(), &bits[..]);
+    let image = p.into_disk().image().to_vec();
+    // The disk reads again: the file is whole, and the pool clean.
+    let mut p = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
+    assert_eq!(contents(&mut p, v, a).unwrap(), want);
+    clean(&mut p, "the disk reads again");
+    let mut p = reopen(p, Mode::ReadWrite);
+    clean(&mut p, "reopened");
+}
+
+/// R25: what the disk cannot read is not known to be free. A rebuild on demand that meets a node
+/// it cannot read (every copy `Io`) refuses with `Disk(Io)`, nothing changed; once the disk
+/// reads again it rebuilds. A node that reads wrong in every copy (`Checksum`) is damage: the
+/// rebuild goes on, holding what is below it free (R22).
+#[test]
+fn a_rebuild_refuses_what_it_cannot_read() {
+    let (mut p, v, _) = populated();
+    let leaf = p
+        .vol_blocks(v)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.level == 0)
+        .unwrap();
+    let at = copies(&p, &leaf);
+    let image = p.disk_mut().image().to_vec();
+    for &a in &at {
+        p.disk_mut().fail_reads(a * PAGE, PAGE);
+    }
+    let before = space_state(&p);
+    assert_eq!(p.rebuild_space(), Err(Error::Disk(crate::DiskError::Io)));
+    assert!(!p.is_failed());
+    assert_eq!(space_state(&p), before, "a refused rebuild changes nothing");
+    assert!(p.take_events().is_empty());
+    let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
+    p.rebuild_space().unwrap();
+    clean(&mut p, "rebuilt, the disk reading again");
+    // Both copies smashed: damage, and the rebuild goes on.
+    let mut p = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
+    for &a in &at {
+        smash(&mut p, a);
+    }
+    p.rebuild_space().unwrap();
+}
+
+/// R25: a kept root whose slot the disk cannot read (both ring copies `Io`) is `Unreadable`, not
+/// `Checksum`: it is kept and cannot be walked, so nothing it may reach counts as leaked, and a
+/// rebuild on demand refuses (`Disk(Io)`), nothing changed.
+#[test]
+fn an_unreadable_kept_slot_is_not_corrupt() {
+    use crate::ring::{COPIES, RING_SLOTS, slot_block};
+    let (mut p, v, files) = populated();
+    // Older roots that reach blocks the newest does not.
+    let mut t = 300 * S;
+    for c in 0..3u64 {
+        for &(o, _) in files.iter().take(4) {
+            p.write(v, o, 0, &body(c + 50, 2 * PAGE), t).unwrap();
+        }
+        p.commit(t).unwrap();
+        t += S;
+    }
+    clean(&mut p, "before");
+    let kept = p.kept_roots();
+    let old = kept[kept.len() - 3].commit;
+    let n = p.label.pool_blocks;
+    for copy in 0..COPIES {
+        for pos in 0..RING_SLOTS {
+            if p.ring.get(copy, pos).is_some_and(|h| h.commit == old) {
+                p.disk_mut()
+                    .fail_reads(slot_block(n, copy, pos) * PAGE, PAGE);
+            }
+        }
+    }
+    let r = p.check().unwrap();
+    assert_eq!(
+        r.damaged,
+        vec![DamagedItem {
+            volume: String::new(),
+            path: None,
+            obj: None,
+            what: DamageKind::Unreadable,
+        }],
+        "{}",
+        summary(&r)
+    );
+    assert!(r.leaked == 0 && r.doubly_used == 0, "{}", summary(&r));
+    let before = space_state(&p);
+    assert_eq!(p.rebuild_space(), Err(Error::Disk(crate::DiskError::Io)));
+    assert_eq!(space_state(&p), before, "a refused rebuild changes nothing");
 }

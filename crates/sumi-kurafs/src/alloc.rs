@@ -62,6 +62,12 @@
 //!
 //! A pending extent released with [`Alloc::release_wipe`] (a service volume's block, Task 6) is
 //! marked to be wiped: the pool zeroes every copy, and flushes, before it calls `make_free`.
+//!
+//! A chunk **held** ([`Alloc::hold`], R25: its bitmap did not read at open and the trees could
+//! not all be read to rebuild it) has every bit set: nothing is allocated from it, nothing is
+//! made free in it (its pending extents stay pending), and it is never a change, so no commit
+//! writes its bitmap (the page on disk stays the one that did not read, for a later open to
+//! read or rebuild). [`Alloc::replace_bits`] lets it go.
 
 use crate::chunks::{Chunk, ChunkKind, ChunkMap};
 use crate::format::{PROFILE_DUP, PTR_BLOCKS_MAX};
@@ -225,6 +231,8 @@ pub(crate) struct Alloc {
     /// Chunks whose bit vector changed, or that were made or given back, since the last
     /// [`Alloc::take_changed`].
     changed: BTreeSet<u64>,
+    /// Chunks held fully used (module header, R25).
+    held: BTreeSet<u64>,
     /// While on, every allocation is logged (the pool turns it on for a commit's metadata
     /// phase: its bitmaps, pool tree and chunk tree).
     logging: bool,
@@ -277,6 +285,7 @@ impl Alloc {
             pending_at: BTreeMap::new(),
             wipe: BTreeSet::new(),
             changed: BTreeSet::new(),
+            held: BTreeSet::new(),
             logging: false,
             log: BTreeMap::new(),
             reserved: HELD,
@@ -474,9 +483,12 @@ impl Alloc {
     }
 
     /// Frees a pending extent for reuse. `Invalid` (a caller's bug) unless `addr..addr +
-    /// blocks` is exactly one pending extent.
+    /// blocks` is exactly one pending extent, of a chunk not held (R25).
     pub(crate) fn make_free(&mut self, addr: u64, blocks: u16) -> Result<(), Error> {
         let (index, off, n) = self.split(addr, blocks)?;
+        if self.held.contains(&index) {
+            return Err(Error::Invalid);
+        }
         let freed_in = match self.pending_at.get(&addr) {
             Some(&(b, freed_in)) if b == blocks => freed_in,
             _ => return Err(Error::Invalid),
@@ -882,22 +894,49 @@ impl Alloc {
         }
         space.used = space.bits.iter().map(|x| u64::from(x.count_ones())).sum();
         space.hint = 0;
+        self.held.remove(&index);
         self.changed.insert(index);
         Ok(())
     }
 
+    /// Holds chunk `index` fully used (module header, R25): every bit set, its pending extents
+    /// still pending, and not a change. Nothing for a chunk the map does not hold.
+    pub(crate) fn hold(&mut self, index: u64) {
+        let Some(space) = self.spaces.get_mut(&index) else {
+            return;
+        };
+        space.bits.fill(0xFF);
+        space.used = space.bits.len() as u64 * 8;
+        space.hint = 0;
+        self.held.insert(index);
+        self.changed.remove(&index);
+    }
+
+    /// The chunks held fully used (R25).
+    pub(crate) fn held(&self) -> &BTreeSet<u64> {
+        &self.held
+    }
+
+    /// Whether block `addr` is in a chunk held fully used (R25).
+    pub(crate) fn is_held(&self, addr: u64) -> bool {
+        let cb = self.map.chunk_blocks();
+        cb != 0 && self.held.contains(&(addr / cb))
+    }
+
     /// Marks chunk `index` changed, so the next commit writes its bitmap again (check.rs: a
-    /// page that no longer reads). Nothing for a chunk the map does not hold.
+    /// page that no longer reads). Nothing for a chunk the map does not hold, or one held.
     pub(crate) fn touch(&mut self, index: u64) {
-        if self.spaces.contains_key(&index) {
+        if self.spaces.contains_key(&index) && !self.held.contains(&index) {
             self.changed.insert(index);
         }
     }
 
     /// The chunks changed since the last call: bit vectors that changed, chunks made, and
-    /// chunks given back (no longer in the map).
+    /// chunks given back (no longer in the map). A chunk held is never one.
     pub(crate) fn take_changed(&mut self) -> BTreeSet<u64> {
-        core::mem::take(&mut self.changed)
+        let mut changed = core::mem::take(&mut self.changed);
+        changed.retain(|i| !self.held.contains(i));
+        changed
     }
 
     /// Gives back every chunk with no allocated and no pending blocks, except the only META

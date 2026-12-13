@@ -11,8 +11,9 @@
 //!
 //! 1. **The roots.** The kept roots at or below the one the pool stands on, newest first: the
 //!    newest from the trees in memory, every older one's slot read again from the ring on the
-//!    disk (a kept root whose slot no longer reads is damage of the pool, `Checksum`). A root
-//!    newer than the pool's (a read-only pool opened at an older root) is not looked at.
+//!    disk (a kept root whose slot no longer reads is damage of the pool: `Unreadable` when
+//!    every ring copy holding it failed with `Io`, else `Checksum`; R25). A root newer than the
+//!    pool's (a read-only pool opened at an older root) is not looked at.
 //! 2. **Each root's trees**, newest first: the chunk tree, the pool tree, every bitmap page its
 //!    `TY_SPACE` items name (a cache: below), every volume tree its `TY_VOLUME` items name (not obj 0, the volume
 //!    id counter) with the file data of their `TY_EXTENT` items, and every removed volume's
@@ -79,7 +80,7 @@
 //! root's `TY_PENDING` lists not released yet (a list of commit `N` is released when no kept
 //! root is below `N`: `N <= oldest kept`, 0 while a ring position is blind, as pool.rs
 //! releases them), and every extent of a released list the pool still holds pending (its wipe
-//! failed: it stays pending until the wipe goes through, R26).
+//! failed, R26, or its chunk is held, R25: it stays pending).
 //!
 //! **Recorded** is the allocation state the pool works from: the in-memory allocator's bitmaps,
 //! pending blocks counted allocated. After an open that is the newest root's bitmap pages
@@ -112,7 +113,11 @@
 //! free counts after every commit and every open.
 //!
 //! **Read-only, a chunk whose bitmap did not read at open** holds only what open marks (below):
-//! it is left out of `leaked`, `doubly_used`, `free_recorded` and `free_recomputed` (R20).
+//! it is left out of `leaked`, `doubly_used`, `free_recorded` and `free_recomputed` (R20). So is
+//! a chunk held fully used (below, R25).
+//!
+//! **A kept root whose slot the disk cannot read** is kept and cannot be walked: it may reach
+//! any block allocated, so none counts as `leaked` (R25).
 //!
 //! # Removed volumes and older roots
 //!
@@ -128,14 +133,15 @@
 //!
 //! # Free space is a cache
 //!
-//! The bitmaps can be rebuilt from the trees: every chunk's bits become the recomputed set (and
-//! every pending block, which stays pending). Open in read-write mode does it when a bitmap page
-//! does not read (`Damaged`, or the disk's `Io`; a gone disk fails the open: R9), records
-//! [`Event::SpaceRebuilt`], and the next commit writes every bitmap. A read-only open leaves that
-//! chunk with only what open marks (the trees it walks, the bitmap pages, the pending extents),
-//! and never gives a chunk back. [`Pool::rebuild_space`] rebuilds on demand. Either reserves (as
-//! `Freeing`) one metadata block per bitmap page the next commit rewrites; a rebuild that cannot
-//! is `NoSpace` with nothing changed, an open rebuilds anyway (decision 10). These
+//! The bitmaps can be rebuilt from the trees: a chunk's bits become the recomputed set (and
+//! every pending block, which stays pending). Open in read-write mode does it for the chunks
+//! whose bitmap page does not read (`Damaged`, or the disk's `Io`; a gone disk fails the open:
+//! R9), and only for them (R25): it records [`Event::SpaceRebuilt`], and the next commit writes
+//! their bitmaps. A read-only open leaves such a chunk with only what open marks (the trees it
+//! walks, the bitmap pages, the pending extents), and never gives a chunk back.
+//! [`Pool::rebuild_space`] rebuilds every chunk on demand. Either reserves (as `Freeing`) one
+//! metadata block per bitmap page the next commit rewrites; a rebuild that cannot is `NoSpace`
+//! with nothing changed, an open rebuilds anyway (decision 10). These
 //! reservations, and the check's for a page it writes again, never raise the pressure when
 //! refused (R24, alloc.rs `reserve_quiet`): a cache's writes may wait, kept roots may not go
 //! for them. Until that commit the newest root's bitmap pages are a cache nothing reads: the
@@ -144,7 +150,14 @@
 //! damage while they still reach it: the check is clean right after the open and after every
 //! commit.
 //!
-//! Blocks below a damaged node are not known: the rebuilt bitmaps hold them free.
+//! **The rebuild's limit (R22, R25).** Blocks below a node that is damage (`Checksum`, `Decode`
+//! or `Tree`) are not known: the rebuilt bitmaps hold them free. Blocks below a node, or a kept
+//! root's slot, that the disk could not read (`Unreadable`, every copy `Io`: often a passing
+//! fault) are not known either, and may well be live: such a walk frees nothing.
+//! `rebuild_space` refuses with `Disk(Io)`, nothing changed; open holds each chunk it would have
+//! rebuilt fully used ([`Event::SpaceHeld`], alloc.rs): nothing is allocated from it or freed
+//! into it, and no commit writes its page, until a later read-write open reads that page or
+//! rebuilds it from a walk that reads everything, or `rebuild_space` does.
 
 use crate::allocator::{COMMIT_RESERVE, Need, Purpose};
 use crate::btree::{decode_node, node_ptr_ok};
@@ -156,11 +169,11 @@ use crate::format::{
     TY_DEAD_VOLUME, TY_DIR_ENTRY, TY_EXTENT, TY_INODE, TY_PENDING, TY_SPACE, TY_VOLUME,
 };
 use crate::pool::{Pool, written_root};
-use crate::ring::read_ring;
+use crate::ring::{COPIES, RING_SLOTS, read_ring};
 use crate::space::{bitmap_bytes, decode_pending, decode_ptr, pages};
 use crate::store::Store;
 use crate::volume::{Named, named_tree, tree_id};
-use crate::{DamageKind, Disk, Error, Event, ObjId, ROOT_OBJ};
+use crate::{DamageKind, Disk, DiskError, Error, Event, ObjId, ROOT_OBJ};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -279,6 +292,9 @@ enum Meet {
 /// A pending list of the newest root: the commit it was freed in, its extents.
 type List = (u64, Vec<(u64, u16, u16)>);
 
+/// A kept commit whose slot no longer reads, and how (`Unreadable` or `Checksum`).
+type Missing = (u64, DamageKind);
+
 /// A [`DamagedItem`] as a set orders it: volume, path, object, damage.
 type ItemKey = (String, Option<Vec<u8>>, Option<u64>, u8);
 
@@ -320,6 +336,12 @@ struct Walk {
     stale_bitmaps: bool,
     /// The chunks whose newest bitmap page did not read: a cache, never damage (R20).
     bad_pages: BTreeSet<u64>,
+    /// A node of a tree, or a kept root's slot, the disk could not read (`Unreadable`): what is
+    /// below it is not known, so a rebuild may free nothing on this walk (R25).
+    unreadable: bool,
+    /// A kept root's slot the disk could not read: that root is kept and cannot be walked, so
+    /// nothing allocated counts as leaked (it may reach it) (R25).
+    blind_root: bool,
     /// The root being walked: its place in the walk (0 = newest) and its commit.
     root: usize,
     commit: u64,
@@ -345,6 +367,8 @@ impl Walk {
             read_data,
             stale_bitmaps: false,
             bad_pages: BTreeSet::new(),
+            unreadable: false,
+            blind_root: false,
             root: 0,
             commit: 0,
             data: false,
@@ -498,11 +522,15 @@ impl Walk {
                 if let Some(s) = self.seen.get_mut(&ptr.addr) {
                     s.bad = true;
                 }
+                let what = got.err().unwrap_or(DamageKind::Tree);
+                if what == DamageKind::Unreadable {
+                    self.unreadable = true;
+                }
                 if first {
                     out.hurt.push(Hurt {
                         lo: exp.lo,
                         hi: exp.hi,
-                        what: got.err().unwrap_or(DamageKind::Tree),
+                        what,
                     });
                 }
                 return Ok(());
@@ -724,14 +752,14 @@ impl Walk {
 
     /// The newest root's pending lists (module header): each block pending once and reached by
     /// no kept root at or after the commit that released it; those not released yet
-    /// (`freed_in > oldest`, or still in the allocator's pending set `held`: a wipe that failed,
-    /// R26) are recomputed.
+    /// (`freed_in > oldest`, or still in the allocator's pending set `still`: a wipe that
+    /// failed, R26, or a chunk held, R25) are recomputed.
     fn pending(
         &mut self,
         map: &ChunkMap,
         lists: &[List],
         oldest: u64,
-        held: &BTreeMap<(u64, u64), u16>,
+        still: &BTreeMap<(u64, u64), u16>,
     ) {
         let mut at: BTreeMap<u64, u16> = BTreeMap::new();
         for (freed_in, extents) in lists {
@@ -747,7 +775,7 @@ impl Walk {
                         self.doubly += overlap(a, s.blocks, addr, end);
                     }
                 }
-                if *freed_in > oldest || held.contains_key(&(*freed_in, addr)) {
+                if *freed_in > oldest || still.contains_key(&(*freed_in, addr)) {
                     self.mark(map, addr, blocks);
                 }
             }
@@ -775,6 +803,8 @@ impl Walk {
             let mut used = 0u64;
             for (i, &n) in new.iter().enumerate() {
                 let r = rec.get(i).copied().unwrap_or(0);
+                // A kept root that cannot be walked may reach every block allocated (R25).
+                let n = if self.blind_root { n | r } else { n };
                 leaked += u64::from((r & !n).count_ones());
                 doubly += u64::from((!r & n).count_ones());
                 used += u64::from(n.count_ones());
@@ -795,8 +825,9 @@ impl<D: Disk> Pool<D> {
             return Err(Error::Invalid);
         }
         let w = self.walk_all(true)?;
-        let (leaked, doubly, free_recomputed, free_recorded) =
-            w.compare(&self.store, &self.unread_bitmaps);
+        let mut skip = self.unread_bitmaps.clone();
+        skip.extend(self.store.space().held());
+        let (leaked, doubly, free_recomputed, free_recorded) = w.compare(&self.store, &skip);
         if !self.store.is_read_only() {
             if !w.repaired.is_empty() {
                 self.store.flush()?;
@@ -816,17 +847,23 @@ impl<D: Disk> Pool<D> {
 
     /// Replaces every bitmap with the one recomputed from the kept roots and the pending lists
     /// (module header "Free space is a cache"); the next commit writes them. `ReadOnly` in
-    /// read-only mode; `Invalid` on a failed pool or with changes not committed (the rebuild
-    /// reads the last commit, as the check does); `NoSpace` when the next commit's bitmap
-    /// writes cannot be reserved. Nothing is changed on an error but a gone disk's.
+    /// read-only mode; `Failed` on a failed pool; `Invalid` with changes not committed (the
+    /// rebuild reads the last commit, as the check does); `Disk(Io)` when the walk met a node or
+    /// a kept root's slot the disk could not read (what is below it is not known to be free,
+    /// R25); `NoSpace` when the next commit's bitmap writes cannot be reserved. Nothing is
+    /// changed on an error but a gone disk's.
     pub fn rebuild_space(&mut self) -> Result<(), Error> {
         self.writable()?;
         if self.uncommitted() {
             return Err(Error::Invalid);
         }
         let w = self.walk_all(false)?;
+        if w.unreadable {
+            return Err(Error::Disk(DiskError::Io));
+        }
+        let all: BTreeSet<u64> = self.store.chunks().iter().map(|c| c.index).collect();
         // What the check reserved for pages it found bad counts (`rewrite_pages`).
-        let need = self.rebuild_need().meta;
+        let need = self.rebuild_need(all.len()).meta;
         let have = self.space_rebuilt.unwrap_or(0);
         if need > have {
             let more = Need {
@@ -838,7 +875,7 @@ impl<D: Disk> Pool<D> {
                 .reserve_quiet(more, Purpose::Freeing)?;
             self.space_rebuilt = Some(need);
         }
-        let r = self.replace_bits(&w);
+        let r = self.replace_bits(&w, &all);
         self.settled(r)
     }
 
@@ -849,7 +886,9 @@ impl<D: Disk> Pool<D> {
     fn rewrite_pages(&mut self, chunks: &BTreeSet<u64>) {
         let per = pages(self.store.chunks().chunk_blocks());
         for &index in chunks {
-            let held = self.store.chunks().iter().any(|c| c.index == index);
+            // A chunk held fully used keeps its page as it is (R25, alloc.rs).
+            let held = self.store.chunks().iter().any(|c| c.index == index)
+                && !self.store.space().held().contains(&index);
             let need = Need { meta: per, data: 0 };
             if held
                 && self
@@ -864,13 +903,23 @@ impl<D: Disk> Pool<D> {
         }
     }
 
-    /// Open's rebuild (read-write, a bitmap page that did not read): every bitmap replaced,
-    /// [`Event::SpaceRebuilt`] recorded, the next commit's bitmap writes reserved if they fit.
-    pub(crate) fn rebuild_at_open(&mut self) -> Result<(), Error> {
+    /// Open's rebuild (read-write; `chunks`: those whose bitmap page did not read): only their
+    /// bitmaps are replaced, [`Event::SpaceRebuilt`] recorded, and the next commit's writes of
+    /// them reserved if they fit. When the walk met a block the disk could not read, what is
+    /// below it is not known: each of those chunks is held fully used instead
+    /// ([`Event::SpaceHeld`], R25, alloc.rs), and nothing is reserved (no commit writes them).
+    pub(crate) fn rebuild_at_open(&mut self, chunks: &BTreeSet<u64>) -> Result<(), Error> {
         let w = self.walk_all(false)?;
-        self.replace_bits(&w)?;
+        if w.unreadable {
+            for &chunk in chunks {
+                self.store.space_mut().hold(chunk);
+                self.events.push(Event::SpaceHeld { chunk });
+            }
+            return Ok(());
+        }
+        self.replace_bits(&w, chunks)?;
         self.events.push(Event::SpaceRebuilt);
-        let need = self.rebuild_need();
+        let need = self.rebuild_need(chunks.len());
         let reserved = self
             .store
             .space_mut()
@@ -880,18 +929,24 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    /// One metadata block per bitmap page of every chunk: what the next commit rewrites.
-    fn rebuild_need(&self) -> Need {
-        let chunks = self.store.chunks().iter().count() as u64;
+    /// One metadata block per bitmap page of `chunks` chunks: what the next commit rewrites.
+    fn rebuild_need(&self, chunks: usize) -> Need {
         Need {
-            meta: pages(self.store.chunks().chunk_blocks()).saturating_mul(chunks),
+            meta: pages(self.store.chunks().chunk_blocks()).saturating_mul(chunks as u64),
             data: 0,
         }
     }
 
-    fn replace_bits(&mut self, w: &Walk) -> Result<(), Error> {
+    /// Replaces the bitmaps of `chunks` (those the map holds) with the walk's recomputed bits.
+    fn replace_bits(&mut self, w: &Walk, chunks: &BTreeSet<u64>) -> Result<(), Error> {
         let zeros = vec![0u8; bitmap_bytes(self.store.chunks().chunk_blocks())];
-        let indexes: Vec<u64> = self.store.chunks().iter().map(|c| c.index).collect();
+        let indexes: Vec<u64> = self
+            .store
+            .chunks()
+            .iter()
+            .map(|c| c.index)
+            .filter(|i| chunks.contains(i))
+            .collect();
         for index in indexes {
             let bits = w.bits.get(&index).unwrap_or(&zeros);
             self.store.space_mut().replace_bits(index, bits)?;
@@ -917,8 +972,9 @@ impl<D: Disk> Pool<D> {
     }
 
     /// The kept roots at or below the pool's, newest first (module header, step 1), and the
-    /// kept commits whose slot no longer reads.
-    fn roots(&mut self) -> Result<(Vec<Root>, Vec<u64>), Error> {
+    /// kept commits whose slot no longer reads, with how: `Unreadable` when every ring copy
+    /// that holds it failed with `Io`, else `Checksum` (R25).
+    fn roots(&mut self) -> Result<(Vec<Root>, Vec<Missing>), Error> {
         let mut out = vec![Root {
             commit: self.last,
             chunk: written_root(&self.chunk_tree)?,
@@ -943,7 +999,27 @@ impl<D: Disk> Pool<D> {
                         chunk: s.chunk_root,
                         pool: s.pool_root,
                     }),
-                    None => missing.push(c),
+                    None => {
+                        let mut io = true;
+                        for copy in 0..COPIES {
+                            for pos in 0..RING_SLOTS {
+                                if self.ring.get(copy, pos).is_some_and(|h| h.commit == c) {
+                                    io &= found
+                                        .unread
+                                        .get(copy)
+                                        .and_then(|u| u.get(pos))
+                                        .copied()
+                                        .unwrap_or(false);
+                                }
+                            }
+                        }
+                        let what = if io {
+                            DamageKind::Unreadable
+                        } else {
+                            DamageKind::Checksum
+                        };
+                        missing.push((c, what));
+                    }
                 }
             }
         }
@@ -956,8 +1032,12 @@ impl<D: Disk> Pool<D> {
         let (roots, missing) = self.roots()?;
         let mut w = Walk::new(self.store.chunks().chunk_blocks(), read_data);
         w.stale_bitmaps = self.space_rebuilt.is_some();
-        if !missing.is_empty() {
-            w.pool_item(DamageKind::Checksum);
+        for &(_, what) in &missing {
+            w.pool_item(what);
+            if what == DamageKind::Unreadable {
+                w.unreadable = true;
+                w.blind_root = true;
+            }
         }
         let mut lists = Vec::new();
         for (i, r) in roots.iter().enumerate() {

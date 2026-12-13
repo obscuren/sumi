@@ -219,6 +219,8 @@ impl Ring {
 pub(crate) struct Found {
     pub(crate) ring: Ring,
     pub(crate) slots: BTreeMap<u64, Slot>,
+    /// The copies of each position whose read failed with `Io` (`unread[copy][pos]`).
+    pub(crate) unread: [[bool; RING_SLOTS]; COPIES],
 }
 
 /// Reads both copies of the ring of a pool of `pool_blocks` blocks. A slot that does not read
@@ -261,8 +263,8 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
             slots.entry(slot.commit).or_insert(slot);
         }
     }
-    let [a, b] = unread;
-    for (pos, (&a, &b)) in a.iter().zip(&b).enumerate() {
+    let [a, b] = &unread;
+    for (pos, (&a, &b)) in a.iter().zip(b).enumerate() {
         if a && b {
             for copy in 0..COPIES {
                 if let Some(x) = ring.blind.get_mut(copy).and_then(|c| c.get_mut(pos)) {
@@ -271,5 +273,9 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
             }
         }
     }
-    Ok(Found { ring, slots })
+    Ok(Found {
+        ring,
+        slots,
+        unread,
+    })
 }

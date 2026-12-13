@@ -174,8 +174,15 @@ pub enum Event {
     Repaired { addr: u64 },
     /// The ring of kept commits was shortened to `floor` entries to make space.
     KeepShortened { floor: u32 },
-    /// The space bitmaps were rebuilt from the trees.
+    /// The space bitmaps were rebuilt from the trees: on demand every chunk's, at a read-write
+    /// open the chunks whose bitmap page did not read (R25).
     SpaceRebuilt,
+    /// A read-write open could not rebuild chunk `chunk`'s bitmap (its page did not read) because
+    /// the walk met a block the disk could not read (`Unreadable`): what is below that block is
+    /// not known, so the chunk is held fully used instead. Nothing is allocated from it and
+    /// nothing freed into it (its pending extents stay pending) until a later read-write open
+    /// reads its page or rebuilds it from a clean walk, or [`Pool::rebuild_space`] does (R25).
+    SpaceHeld { chunk: u64 },
     /// A released extent of a service volume came due, but its zero write or the flush after it
     /// failed: it stays pending with its wipe flag (never freed unzeroed) and is tried again at
     /// the next commit or open (R26). `addr` is its first logical block.

@@ -284,7 +284,8 @@ pub struct Pool<D: Disk> {
     /// past.
     pub(crate) space_rebuilt: Option<u64>,
     /// Read-only: the chunks whose bitmap did not read at open. They hold only what open marks,
-    /// so the check leaves them out of its comparison (R20). Empty read-write (rebuilt).
+    /// so the check leaves them out of its comparison (R20). Empty read-write (rebuilt, or held
+    /// fully used: R25).
     pub(crate) unread_bitmaps: BTreeSet<u64>,
     /// Tests: commits that met `NoSpace` and took the last resort ("Pressure").
     #[cfg(test)]
@@ -547,7 +548,8 @@ impl<D: Disk> Pool<D> {
             pool.drop_newer(chosen).map_err(open_err)?;
         }
         if !unreadable.is_empty() && mode == Mode::ReadWrite {
-            pool.rebuild_at_open().map_err(open_err)?;
+            let chunks = unreadable.into_iter().collect();
+            pool.rebuild_at_open(&chunks).map_err(open_err)?;
         } else {
             pool.unread_bitmaps = unreadable.into_iter().collect();
         }
@@ -1285,9 +1287,12 @@ impl<D: Disk> Pool<D> {
             }
         }
         for (freed_in, addr, blocks) in due {
-            // `make_free` cannot refuse an extent of the pending set; one it did would stay
-            // pending, its list unchanged.
-            if stuck.contains(&addr) || self.store.make_free(addr, blocks).is_err() {
+            // An extent of a chunk held fully used stays pending (R25, alloc.rs). `make_free`
+            // refuses nothing else of the pending set; what it did refuse would stay pending.
+            if stuck.contains(&addr)
+                || self.store.space().is_held(addr)
+                || self.store.make_free(addr, blocks).is_err()
+            {
                 continue;
             }
             if self.pend_items.contains_key(&freed_in) {
