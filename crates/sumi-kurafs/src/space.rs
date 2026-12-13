@@ -57,8 +57,9 @@ pub(crate) fn page(bits: &[u8], page: u64) -> [u8; BLOCK] {
         .and_then(|p| p.checked_mul(BLOCK))
         .unwrap_or(usize::MAX);
     if let Some(src) = bits.get(from..) {
-        let n = src.len().min(BLOCK);
-        out[..n].copy_from_slice(&src[..n]);
+        for (o, s) in out.iter_mut().zip(src) {
+            *o = *s;
+        }
     }
     out
 }
@@ -170,21 +171,23 @@ pub(crate) fn decode_chunk(index: u64, v: &[u8]) -> Result<Chunk, DamageKind> {
     if v[1] != kind.profile() || v[2..8].iter().any(|&b| b != 0) {
         return Err(bad);
     }
-    let rd = |at: usize| {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(&v[at..at + 8]);
-        u64::from_le_bytes(a)
+    let rd = |at: usize| -> Result<u64, DamageKind> {
+        let a = v.get(at..at + 8).and_then(|s| <[u8; 8]>::try_from(s).ok());
+        a.map(u64::from_le_bytes).ok_or(bad)
     };
-    let dev = |at: usize| u32::from_le_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
+    let dev = |at: usize| -> Result<u32, DamageKind> {
+        let a = v.get(at..at + 4).and_then(|s| <[u8; 4]>::try_from(s).ok());
+        a.map(u32::from_le_bytes).ok_or(bad)
+    };
     let second = if v[1] == PROFILE_DUP { DEVICE_ID } else { 0 };
-    if dev(24) != DEVICE_ID || dev(28) != second {
+    if dev(24)? != DEVICE_ID || dev(28)? != second {
         return Err(bad);
     }
     Ok(Chunk {
         index,
         kind,
         profile: v[1],
-        stripes: [rd(8), rd(16)],
+        stripes: [rd(8)?, rd(16)?],
     })
 }
 

@@ -209,7 +209,7 @@ pub fn write_one(
     }
     let len = end - start;
 
-    let mut entries = vec![0u8; TABLE_BYTES];
+    let mut entries = [0u8; TABLE_BYTES];
     entries[0..16].copy_from_slice(ty);
     entries[16..32].copy_from_slice(&part_guid);
     entries[32..40].copy_from_slice(&(start / SECTOR64).to_le_bytes());
@@ -217,7 +217,7 @@ pub fn write_one(
     let entries_crc = crc32(&entries);
 
     let header = |my_lba: u64, other_lba: u64, entries_lba: u64| {
-        let mut h = vec![0u8; SECTOR];
+        let mut h = [0u8; SECTOR];
         h[0..8].copy_from_slice(SIGNATURE);
         h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
         h[12..16].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
@@ -237,7 +237,7 @@ pub fn write_one(
     let backup_lba = sectors - 1;
 
     // The protective MBR: one partition of type 0xEE covering the disk.
-    let mut mbr = vec![0u8; SECTOR];
+    let mut mbr = [0u8; SECTOR];
     mbr[446..450].copy_from_slice(&[0x00, 0x00, 0x02, 0x00]);
     mbr[450] = 0xEE;
     mbr[451..454].copy_from_slice(&[0xFF, 0xFF, 0xFF]);

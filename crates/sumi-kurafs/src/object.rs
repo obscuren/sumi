@@ -75,14 +75,14 @@ pub(crate) fn inode_key(obj: ObjId) -> Key {
     }
 }
 
-fn rd32(v: &[u8; INODE_VALUE], at: usize) -> u32 {
-    u32::from_le_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]])
+fn rd32(v: &[u8; INODE_VALUE], at: usize) -> Result<u32, DamageKind> {
+    let a = v.get(at..at + 4).and_then(|s| <[u8; 4]>::try_from(s).ok());
+    a.map(u32::from_le_bytes).ok_or(DamageKind::Decode)
 }
 
-fn rd64(v: &[u8; INODE_VALUE], at: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&v[at..at + 8]);
-    u64::from_le_bytes(a)
+fn rd64(v: &[u8; INODE_VALUE], at: usize) -> Result<u64, DamageKind> {
+    let a = v.get(at..at + 8).and_then(|s| <[u8; 8]>::try_from(s).ok());
+    a.map(u64::from_le_bytes).ok_or(DamageKind::Decode)
 }
 
 impl Inode {
@@ -125,7 +125,7 @@ impl Inode {
     pub(crate) fn decode(v: &[u8]) -> Result<Inode, DamageKind> {
         let v: &[u8; INODE_VALUE] = v.try_into().map_err(|_| DamageKind::Decode)?;
         let kind = obj_kind(v[0]).ok_or(DamageKind::Decode)?;
-        let mode = rd32(v, 13);
+        let mode = rd32(v, 13)?;
         if mode & !MODE_MASK != 0 {
             return Err(DamageKind::Decode);
         }
@@ -133,16 +133,16 @@ impl Inode {
         reserved.copy_from_slice(&v[57..]);
         Ok(Inode {
             kind,
-            nlink: rd32(v, 1),
-            uid: rd32(v, 5),
-            gid: rd32(v, 9),
+            nlink: rd32(v, 1)?,
+            uid: rd32(v, 5)?,
+            gid: rd32(v, 9)?,
             mode,
-            size: rd64(v, 17),
-            mtime: rd64(v, 25),
-            ctime: rd64(v, 33),
-            btime: rd64(v, 41),
-            key_id: rd32(v, 49),
-            flags: rd32(v, 53),
+            size: rd64(v, 17)?,
+            mtime: rd64(v, 25)?,
+            ctime: rd64(v, 33)?,
+            btime: rd64(v, 41)?,
+            key_id: rd32(v, 49)?,
+            flags: rd32(v, 53)?,
             reserved,
         })
     }

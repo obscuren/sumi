@@ -155,16 +155,14 @@ impl NodeCache {
     }
 
     fn add(&mut self, dirty: Dirty) -> usize {
-        match self.vacant.pop() {
-            Some(i) if i < self.slab.len() => {
-                self.slab[i] = Some(dirty);
-                i
-            }
-            _ => {
-                self.slab.push(Some(dirty));
-                self.slab.len() - 1
-            }
+        if let Some(i) = self.vacant.pop()
+            && let Some(slot) = self.slab.get_mut(i)
+        {
+            *slot = Some(dirty);
+            return i;
         }
+        self.slab.push(Some(dirty));
+        self.slab.len() - 1
     }
 
     fn dirty(&self, i: usize) -> Result<&Dirty, Error> {
