@@ -607,18 +607,31 @@ impl Alloc {
     /// this commit's other calls) raises the pressure of each short kind with pending blocks
     /// (module header "Pressure").
     pub(crate) fn reserve(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
+        self.reserve_as(need, purpose, true)
+    }
+
+    /// [`Alloc::reserve`] that never raises the pressure when refused: for the bitmaps the
+    /// check and the rebuilds rewrite, a cache whose writes may wait (R24); a refusal there
+    /// must not cost kept roots.
+    pub(crate) fn reserve_quiet(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
+        self.reserve_as(need, purpose, false)
+    }
+
+    fn reserve_as(&mut self, need: Need, purpose: Purpose, press: bool) -> Result<(), Error> {
         let total = self.reserved.plus(need).ok_or(Error::NoSpace)?;
         let short = self.short(self.outstanding(total), need, purpose);
         if short.meta || short.data {
-            let fresh = HELD.plus(need).map_or(
-                Kinds {
-                    meta: true,
-                    data: true,
-                },
-                |r| self.short(r, need, purpose),
-            );
-            self.pressure.meta |= fresh.meta && self.pending_in(ChunkKind::Meta) > 0;
-            self.pressure.data |= fresh.data && self.pending_in(ChunkKind::Data) > 0;
+            if press {
+                let fresh = HELD.plus(need).map_or(
+                    Kinds {
+                        meta: true,
+                        data: true,
+                    },
+                    |r| self.short(r, need, purpose),
+                );
+                self.pressure.meta |= fresh.meta && self.pending_in(ChunkKind::Meta) > 0;
+                self.pressure.data |= fresh.data && self.pending_in(ChunkKind::Data) > 0;
+            }
             return Err(Error::NoSpace);
         }
         self.reserved = total;

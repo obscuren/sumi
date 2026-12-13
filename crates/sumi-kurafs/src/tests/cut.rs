@@ -1,7 +1,7 @@
 //! Power cuts (K3, with K1 checked on every kept root): a cut between any two writes leaves the
 //! last commit that returned `Ok`, or the one in progress, never a mix; every kept root still
-//! reads whole; the allocator rebuilt at open holds exactly what the kept roots need (Task 9's
-//! check, clean); and the pool goes on committing without harming any of them. 32 MiB pools.
+//! reads whole, every copy, with nothing repaired (Task 9's check, R23); the allocator rebuilt at
+//! open holds exactly what the kept roots need (the check, clean); and the pool goes on committing without harming any of them. 32 MiB pools.
 
 use super::check::clean;
 use super::pool::{
@@ -99,23 +99,38 @@ fn scenario<D: Disk>(p: &mut Pool<D>) -> Outcome {
     }
 }
 
-/// Reopens a cut disk: the outcome's model, and the check clean (every kept root whole, every
-/// copy; the allocator exactly what the kept roots and the pending lists need); then one more
-/// commit, after which the check is clean again, and after a reopen too.
+/// The check clean and nothing repaired, by it or by any read since the pool opened: in an
+/// honest cut image every copy of every kept block is whole (K1, R23). A torn copy that the
+/// reads heal (store.rs `repair`) or the check rewrites is a K1 break all the same.
+fn whole<D: Disk>(q: &mut Pool<D>, what: &str) {
+    let r = clean(q, what);
+    assert!(r.repaired.is_empty(), "{what}: repaired {:?}", r.repaired);
+    let healed: Vec<Event> = q
+        .take_events()
+        .into_iter()
+        .filter(|e| matches!(e, Event::Repaired { .. }))
+        .collect();
+    assert!(healed.is_empty(), "{what}: {healed:?}");
+}
+
+/// Reopens a cut disk: the outcome's model, and the check clean with nothing repaired at the
+/// open, by the reads or by the check (every kept root whole, every copy; the allocator exactly
+/// what the kept roots and the pending lists need); then one more commit, after which the same
+/// holds, and after a reopen too.
 fn check_cut(disk: &mut SimDisk, out: &Outcome, what: &str, extra: bool) {
     let mut q = Pool::open(&mut *disk, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
     out.check(&mut q, what);
-    clean(&mut q, what);
+    whole(&mut q, what);
     if !extra {
         return;
     }
     let last = q.last_commit();
     q.test_put(tkey(9999), b"after").unwrap();
     assert_eq!(q.commit(10_000 * S).unwrap(), last + 1, "{what}");
-    clean(&mut q, &format!("{what}, one commit on"));
+    whole(&mut q, &format!("{what}, one commit on"));
     drop(q);
     let mut q = Pool::open(&mut *disk, Mode::ReadOnly).unwrap();
-    clean(&mut q, &format!("{what}, one commit on, reopened"));
+    whole(&mut q, &format!("{what}, one commit on, reopened"));
 }
 
 fn fresh() -> Pool<SimDisk> {

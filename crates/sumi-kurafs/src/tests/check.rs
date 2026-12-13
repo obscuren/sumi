@@ -4,7 +4,7 @@
 
 use super::pool::{MIB, S, allocation_matches, copies, opts, verify_kept_roots};
 use super::volume::ROOT;
-use crate::allocator::COMMIT_RESERVE;
+use crate::allocator::{COMMIT_RESERVE, Kinds, Need};
 use crate::format::{BlockPtr, KIND_BITMAP, KIND_DATA, KIND_NODE, Key, Node, TY_INODE};
 use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
@@ -729,6 +729,96 @@ fn unreadable_bitmaps_are_rebuilt() {
     for &o in &files {
         contents(&mut q, v, o).unwrap();
     }
+}
+
+/// R24: on a pool whose metadata room is nearly gone (pending blocks hold it), the reservations
+/// for rewritten bitmaps that do not fit (`rebuild_space`'s, the check's for a bad page, open's)
+/// raise no pressure: the next commit keeps every kept root.
+#[test]
+fn a_refused_rebuild_never_shortens_the_keep() {
+    use super::space::{WINDOW, commit, fill, pool};
+    let mut t = S;
+    let (mut p, v) = pool(&mut t);
+    // Full of data; a quarter of the files go; then empty files, a commit each, until a call
+    // that needs metadata no longer fits (refused_write_shortens_the_keep's pool).
+    let files = fill(&mut p, v, "f", WINDOW, 8, &mut t);
+    for (i, (n, _, _)) in files.iter().step_by(4).enumerate() {
+        p.unlink(v, ROOT_OBJ, n, t).unwrap();
+        if i % 4 == 3 {
+            commit(&mut p, &mut t);
+        }
+    }
+    commit(&mut p, &mut t);
+    for _ in 0..70 {
+        commit(&mut p, &mut t);
+    }
+    let call = Need::call(0, 0);
+    let mut made = 0u64;
+    loop {
+        let (room, margin) = p.store.space().room();
+        if room.unwrap().meta < call.meta + margin {
+            break;
+        }
+        made += 1;
+        assert!(made < 2_000, "the metadata room stays");
+        let n = format!("e{made:05}").into_bytes();
+        p.create(v, ROOT_OBJ, &n, ObjKind::File, ROOT, t).unwrap();
+        let events = commit(&mut p, &mut t);
+        assert!(!events.contains(&Event::KeepShortened { floor: 4 }));
+    }
+    // Rebuilds on demand, a commit each (every bitmap rewritten, the old pages pending), until
+    // one does not fit.
+    let mut rebuilds = 0u64;
+    loop {
+        match p.rebuild_space() {
+            Ok(()) => {
+                rebuilds += 1;
+                assert!(rebuilds < 500, "the rebuilds always fit");
+                let events = commit(&mut p, &mut t);
+                assert!(!events.contains(&Event::KeepShortened { floor: 4 }));
+            }
+            Err(Error::NoSpace) => break,
+            Err(e) => panic!("rebuild {rebuilds}: {e:?}"),
+        }
+    }
+    assert!(p.store.space().pending_by_kind().meta > 0);
+    let kept = p.kept_roots().len();
+    assert_eq!(
+        p.store.space().pressure(),
+        Kinds::default(),
+        "rebuild_space"
+    );
+    assert_eq!(
+        p.store.space().reserved().meta,
+        COMMIT_RESERVE,
+        "nothing changed"
+    );
+    let events = commit(&mut p, &mut t);
+    assert!(
+        !events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+    assert_eq!(p.kept_roots().len(), kept);
+
+    // The check's reservation for a bad page that does not fit: no damage, no pressure.
+    // The second file stays (every fourth from the first went) and has data.
+    let page = data_bitmap_page(&mut p, v, files[1].1);
+    for at in copies(&p, &page) {
+        smash(&mut p, at);
+    }
+    let r = p.check().unwrap();
+    assert!(r.damaged.is_empty(), "{}", summary(&r));
+    assert_eq!(p.store.space().pressure(), Kinds::default(), "the check");
+    let events = commit(&mut p, &mut t);
+    assert!(
+        !events.contains(&Event::KeepShortened { floor: 4 }),
+        "{events:?}"
+    );
+
+    // Open's rebuild reservation that does not fit: rebuilt anyway, no pressure.
+    let mut p = reopen(p, Mode::ReadWrite);
+    assert!(p.take_events().contains(&Event::SpaceRebuilt));
+    assert_eq!(p.store.space().pressure(), Kinds::default(), "open");
 }
 
 /// The newest root's bitmap page of the chunk holding `o`'s first extent.

@@ -21,7 +21,7 @@ use std::vec::Vec;
 
 const POOL: u64 = 32 * MIB;
 const PAGE: u64 = BLOCK as u64;
-const WINDOW: u64 = PAGE * BIG as u64;
+pub(super) const WINDOW: u64 = PAGE * BIG as u64;
 const STEP: u64 = 10 * S;
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -42,7 +42,7 @@ fn need(meta: u64, data: u64) -> Need {
 /// Commits at `*t`, then moves `*t` on by [`STEP`]; returns the commit's events. The commit
 /// must go through without meeting `NoSpace` (the last resort: a keep shortened under pressure
 /// is allowed) and without drawing more blocks of a kind than were reserved for it.
-fn commit(p: &mut Pool<SimDisk>, t: &mut u64) -> Vec<Event> {
+pub(super) fn commit(p: &mut Pool<SimDisk>, t: &mut u64) -> Vec<Event> {
     let at = *t / S;
     let r = p.commit(*t);
     assert!(r.is_ok(), "commit at {at} s: {r:?}");
@@ -57,7 +57,7 @@ fn commit(p: &mut Pool<SimDisk>, t: &mut u64) -> Vec<Event> {
 }
 
 /// A 32 MiB pool with one file volume, committed.
-fn pool(t: &mut u64) -> (Pool<SimDisk>, VolId) {
+pub(super) fn pool(t: &mut u64) -> (Pool<SimDisk>, VolId) {
     let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
     let v = p
         .create_volume("space", [5; 16], VolumeKind::File, ROOT, *t)
@@ -110,7 +110,7 @@ fn is_free(p: &Pool<SimDisk>, e: &BlockPtr) -> bool {
 }
 
 /// A file [`fill`] made: its name, object and bytes.
-type Made = (Vec<u8>, ObjId, Vec<u8>);
+pub(super) type Made = (Vec<u8>, ObjId, Vec<u8>);
 
 /// Fills the pool with files of `len` bytes (none written when 0) named `{prefix}{i}` in `v`,
 /// a commit after every `per` files, until a call is `NoSpace` right after a commit (one refused
@@ -118,7 +118,7 @@ type Made = (Vec<u8>, ObjId, Vec<u8>);
 /// Returns the files made: the last one empty if its write was the call refused. The refusal
 /// raises the pressure (R18) if pending blocks hold the room, so the next commit may shorten the
 /// keep and make room: a test asserts what a full pool refuses before that commit.
-fn fill(
+pub(super) fn fill(
     p: &mut Pool<SimDisk>,
     v: VolId,
     prefix: &str,

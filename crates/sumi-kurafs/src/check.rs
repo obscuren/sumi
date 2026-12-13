@@ -134,11 +134,14 @@
 //! chunk with only what open marks (the trees it walks, the bitmap pages, the pending extents),
 //! and never gives a chunk back. [`Pool::rebuild_space`] rebuilds on demand. Either reserves (as
 //! `Freeing`) one metadata block per bitmap page the next commit rewrites; a rebuild that cannot
-//! is `NoSpace` with nothing changed, an open rebuilds anyway (decision 10). Until that commit
-//! the newest root's bitmap pages are a cache nothing reads: the check reaches them and does
-//! not read them (a page that did not read is replaced, not repaired). Older roots' bitmap
-//! pages are never read, so the page that did not read is no damage while they still reach it:
-//! the check is clean right after the open and after every commit.
+//! is `NoSpace` with nothing changed, an open rebuilds anyway (decision 10). These
+//! reservations, and the check's for a page it writes again, never raise the pressure when
+//! refused (R24, alloc.rs `reserve_quiet`): a cache's writes may wait, kept roots may not go
+//! for them. Until that commit the newest root's bitmap pages are a cache nothing reads: the
+//! check reaches them and does not read them (a page that did not read is replaced, not
+//! repaired). Older roots' bitmap pages are never read, so the page that did not read is no
+//! damage while they still reach it: the check is clean right after the open and after every
+//! commit.
 //!
 //! Blocks below a damaged node are not known: the rebuilt bitmaps hold them free.
 
@@ -822,7 +825,9 @@ impl<D: Disk> Pool<D> {
                 meta: need - have,
                 data: 0,
             };
-            self.reserve(more, Purpose::Freeing)?;
+            self.store
+                .space_mut()
+                .reserve_quiet(more, Purpose::Freeing)?;
             self.space_rebuilt = Some(need);
         }
         let r = self.replace_bits(&w);
@@ -838,7 +843,13 @@ impl<D: Disk> Pool<D> {
         for &index in chunks {
             let held = self.store.chunks().iter().any(|c| c.index == index);
             let need = Need { meta: per, data: 0 };
-            if held && self.reserve(need, Purpose::Freeing).is_ok() {
+            if held
+                && self
+                    .store
+                    .space_mut()
+                    .reserve_quiet(need, Purpose::Freeing)
+                    .is_ok()
+            {
                 self.store.space_mut().touch(index);
                 self.space_rebuilt = Some(self.space_rebuilt.unwrap_or(0).saturating_add(per));
             }
@@ -852,7 +863,11 @@ impl<D: Disk> Pool<D> {
         self.replace_bits(&w)?;
         self.events.push(Event::SpaceRebuilt);
         let need = self.rebuild_need();
-        let reserved = self.reserve(need, Purpose::Freeing).is_ok();
+        let reserved = self
+            .store
+            .space_mut()
+            .reserve_quiet(need, Purpose::Freeing)
+            .is_ok();
         self.space_rebuilt = Some(if reserved { need.meta } else { 0 });
         Ok(())
     }
