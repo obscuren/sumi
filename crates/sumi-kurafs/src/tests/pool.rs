@@ -1241,3 +1241,138 @@ fn a_stale_copy_does_not_stop_a_shortening() {
     assert_eq!(slot_commit(p.disk_mut(), 0, 7), Some(7));
     clean(&mut p, "shortened past a stale copy");
 }
+
+// A stale timed copy and the shortening (R37, R38): commits 40 s apart, one ring's position 65
+// refusing from commit 21 on. Every tenth commit's timed slot lands in the other ring only, so
+// the refusing one keeps 11, which stops counting at once; by commit 79, 11 has left the recent
+// ring too and the blocks only it reached have been reused.
+
+/// The pool after commits 1..=79, copy `stale` of position 65 refusing from commit 21 on: it
+/// holds the stale 11, the other copy holds 71.
+fn stale_timed_copy(stale: usize) -> Pool<SimDisk> {
+    let (mut p, _) = twins(20, 40);
+    let t = RECENT_SLOTS + 1;
+    refuse(&mut p, stale, t);
+    for c in 21..=79 {
+        rewrite_one(&mut p, c);
+        assert_eq!(p.commit(c * 40 * S), Ok(c));
+    }
+    assert_eq!(slot_commit(p.disk_mut(), stale, t), Some(11));
+    assert_eq!(slot_commit(p.disk_mut(), 1 - stale, t), Some(71));
+    assert!(!commits(&p).contains(&11));
+    p.take_events();
+    p
+}
+
+#[test]
+fn a_shortening_supersedes_a_stale_timed_copy() {
+    let t = RECENT_SLOTS + 1;
+    for stale in 0..COPIES {
+        let what = |s: &str| format!("stale copy {stale}: {s}");
+        let twin = 1 - stale;
+        let mut p = stale_timed_copy(stale);
+        // The shortening picks the twin (71, below the floor 77): it writes the newest root's
+        // slot there instead of zeros, so the stale 11 stays out.
+        p.press();
+        rewrite_one(&mut p, 80);
+        assert_eq!(p.commit(80 * 40 * S), Ok(80));
+        let events = p.take_events();
+        assert_eq!(
+            events,
+            vec![Event::KeepShortened { floor: 4 }],
+            "{}",
+            what("")
+        );
+        assert_eq!(commits(&p), (77..=80).collect::<Vec<_>>(), "{}", what(""));
+        assert_eq!(
+            slot_commit(p.disk_mut(), stale, t),
+            Some(11),
+            "{}",
+            what("")
+        );
+        assert_eq!(slot_commit(p.disk_mut(), twin, t), Some(80), "{}", what(""));
+        let r = clean(&mut p, &what("after the shortening"));
+        assert_eq!(r.doubly_used, 0);
+        // The rotation goes on after 65 (80 also holds 64, its own timed slot).
+        rewrite_one(&mut p, 81);
+        assert_eq!(p.commit(81 * 40 * S), Ok(81));
+        p.take_events();
+        for copy in 0..COPIES {
+            let at = slot_commit(p.disk_mut(), copy, t + 1);
+            assert_eq!(at, Some(81), "{}", what(&format!("copy {copy}")));
+        }
+        let mut q = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+        assert!(!commits(&q).contains(&11), "{}", what("reopened"));
+        assert_eq!(
+            Pool::open_at(q.disk_mut(), 11, Mode::ReadOnly).err(),
+            Some(OpenError::NoSuchRoot)
+        );
+        clean(&mut q, &what("reopened"));
+    }
+}
+
+#[test]
+fn a_refused_supersede_keeps_the_stale_copy_out() {
+    let mut p = stale_timed_copy(0);
+    let t = RECENT_SLOTS + 1;
+    // B-65 refuses too: the shortening cannot write over it, so 71 stays and the shortening
+    // fails; ring A's 11 stays out.
+    refuse(&mut p, 1, t);
+    p.press();
+    rewrite_one(&mut p, 80);
+    assert_eq!(p.commit(80 * 40 * S), Ok(80));
+    assert_eq!(p.take_events(), vec![Event::ShortenFailed]);
+    assert_eq!(commits(&p), vec![71, 77, 78, 79, 80]);
+    assert_eq!(slot_commit(p.disk_mut(), 0, t), Some(11));
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(71));
+    clean(&mut p, "the supersede refused");
+    // Ring B takes writes again: the next commit (10 s on, no timed slot due) shortens again
+    // and supersedes 71.
+    p.disk_mut().heal_writes();
+    refuse(&mut p, 0, t);
+    rewrite_one(&mut p, 81);
+    assert_eq!(p.commit(80 * 40 * S + 10 * S), Ok(81));
+    assert_eq!(p.take_events(), vec![Event::KeepShortened { floor: 4 }]);
+    assert_eq!(commits(&p), (78..=81).collect::<Vec<_>>());
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(81));
+    clean(&mut p, "superseded at last");
+}
+
+#[test]
+fn a_lost_twin_brings_a_stale_copy_back_for_a_while() {
+    // R38: B-65 is torn (here: corrupted) after 11 went stale. At the next open ring A's 11
+    // counts again, though blocks only it reached were reused.
+    let mut disk = stale_timed_copy(0).into_disk();
+    let t = RECENT_SLOTS + 1;
+    disk.corrupt(slot_block(POOL_BLOCKS, 1, t) * BLOCK as u64 + 100, &[0xFF]);
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    assert!(commits(&p).contains(&11));
+    let r = p.check().unwrap();
+    assert!(r.doubly_used > 0, "{r:?}");
+    // A shortening cannot drop it while ring A refuses (B-65 holds no slot to write over, R37
+    // does not apply): it fails.
+    p.press();
+    rewrite_one(&mut p, 80);
+    assert_eq!(p.commit(80 * 40 * S), Ok(80));
+    assert_eq!(p.take_events(), vec![Event::ShortenFailed]);
+    assert!(commits(&p).contains(&11));
+    // The next timed write at 65 (commit 81) lands in ring B and supersedes it.
+    rewrite_one(&mut p, 81);
+    assert_eq!(p.commit(81 * 40 * S), Ok(81));
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(81));
+    assert!(!commits(&p).contains(&11));
+    clean(&mut p, "superseded by the timed write");
+    // A later shortening that picks B-65 writes the newest root over it: 11 never comes back.
+    for c in 82..=85 {
+        rewrite_one(&mut p, c);
+        assert_eq!(p.commit(c * 40 * S), Ok(c));
+    }
+    p.take_events();
+    p.press();
+    rewrite_one(&mut p, 86);
+    assert_eq!(p.commit(86 * 40 * S), Ok(86));
+    assert_eq!(p.take_events(), vec![Event::KeepShortened { floor: 4 }]);
+    assert_eq!(commits(&p), (83..=86).collect::<Vec<_>>());
+    assert_eq!(slot_commit(p.disk_mut(), 1, t), Some(86));
+    clean(&mut p, "shortened past the stale copy");
+}

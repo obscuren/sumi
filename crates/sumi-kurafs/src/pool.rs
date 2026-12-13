@@ -88,7 +88,10 @@
 //! for a later `open_at`): `Event::ShortenFailed`, and the next commit shortens again; the ring
 //! forgets only the copies whose zeros are durable, and after a failed flush the copies written
 //! are blind. A refused recent copy stops counting within 64 commits, a refused timed one at
-//! the next timed write to its position. It happens in two places:
+//! the next timed write to its position. A picked timed copy whose twin holds an older slot (a
+//! stale copy a refused write left) gets the newest root's slot instead of zeros: zeros would
+//! let the stale root count again, though the pool has reused its blocks (R37). It happens in
+//! two places:
 //!
 //! - Under pending pressure (R18). A call refused for room of a kind (metadata or data) that
 //!   blocks of that kind pending release hold raises that kind's pressure (alloc.rs
@@ -212,6 +215,7 @@ use crate::volume::Volumes;
 use crate::{
     BLOCK, Damage, DamageKind, Disk, DiskError, Error, Event, MIN_POOL_BYTES, Mode, OpenError,
 };
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
@@ -275,6 +279,10 @@ pub struct Pool<D: Disk> {
     pub(crate) ring: Ring,
     /// The newest durable root: what the trees were read from or last committed as.
     pub(crate) last: u64,
+    /// The slot of `last` as written (from `write_slot`, or encoded at open), and what the ring
+    /// records for it: a shortening writes it over a stale timed copy's twin (R37). The slot
+    /// names no position or copy, so the same bytes serve anywhere in the ring.
+    last_slot: Option<(Held, Box<[u8; BLOCK]>)>,
     /// The time to record at least: no commit records an earlier one than a root it has seen.
     time: u64,
     /// The lowest number the next commit may take.
@@ -462,6 +470,7 @@ impl<D: Disk> Pool<D> {
             mode: Mode::ReadWrite,
             ring: Ring::new(),
             last: 0,
+            last_slot: None,
             time: opts.now_ns,
             next: 0,
             compat: 0,
@@ -544,6 +553,13 @@ impl<D: Disk> Pool<D> {
             mode,
             ring: found.ring,
             last: chosen,
+            last_slot: slot.encode().ok().map(|bytes| {
+                let held = Held {
+                    commit: slot.commit,
+                    time_ns: slot.time_ns,
+                };
+                (held, Box::new(bytes))
+            }),
             time,
             // Set below, once the rewind has dropped the newer roots.
             next: 0,
@@ -809,7 +825,7 @@ impl<D: Disk> Pool<D> {
                 }
             }
         }
-        if !stale.is_empty() && !self.zero_slots(&stale, false)? {
+        if !stale.is_empty() && !self.drop_slots(&stale, &[], false)? {
             return Err(Error::Disk(DiskError::Io));
         }
         let mut newer = Vec::new();
@@ -820,47 +836,65 @@ impl<D: Disk> Pool<D> {
                 }
             }
         }
-        if self.zero_slots(&newer, true)? {
+        if self.drop_slots(&newer, &[], true)? {
             Ok(())
         } else {
             Err(Error::Disk(DiskError::Io))
         }
     }
 
-    /// Zeroes the ring copies `picked` (`(copy, pos)`), and with `blind` every blind position
-    /// (R14), flushes, and forgets the copies whose zeros are durable. Returns whether every
-    /// picked copy took its zeros and the flush went through. A copy whose write fails keeps
-    /// what it held: a picked one still holds its root (the ring says so), a blind one stays
-    /// blind and keeps holding release. When the flush fails, what the written copies hold is
-    /// not known: they become blind (R12) until zeroed again. Only a gone disk is an error.
-    fn zero_slots(&mut self, picked: &[(usize, usize)], blind: bool) -> Result<bool, Error> {
+    /// Drops the ring copies `zero` (`(copy, pos)`) by zeroing them and the copies `newest` by
+    /// writing the newest root's slot over them (R37), zeroes every blind position too with
+    /// `blind` (R14), flushes, and records in the ring what is durable. Returns whether every
+    /// copy of `zero` and `newest` took its write and the flush went through. A copy whose
+    /// write fails keeps what it held: a picked one still holds its root (the ring says so), a
+    /// blind one stays blind and keeps holding release. When the flush fails, what the written
+    /// copies hold is not known: they become blind (R12) until written again. Only a gone disk
+    /// is an error.
+    fn drop_slots(
+        &mut self,
+        zero: &[(usize, usize)],
+        newest: &[(usize, usize)],
+        blind: bool,
+    ) -> Result<bool, Error> {
         let n = self.label.pool_blocks;
-        let zero = [0u8; BLOCK];
-        let mut gone = Vec::new();
+        let zeros = [0u8; BLOCK];
+        let last = self.last_slot.clone();
+        let mut written: Vec<(usize, usize, Option<Held>)> = Vec::new();
         let mut all = true;
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
-                let is_picked = picked.contains(&(copy, pos));
-                if !is_picked && !(blind && self.ring.is_blind(copy, pos)) {
+                let over = newest.contains(&(copy, pos));
+                let picked = over || zero.contains(&(copy, pos));
+                if !picked && !(blind && self.ring.is_blind(copy, pos)) {
                     continue;
                 }
-                match self.store.write_block(slot_block(n, copy, pos), &zero) {
-                    Ok(()) => gone.push((copy, pos)),
+                let (bytes, held) = match (over, &last) {
+                    (false, _) => (&zeros, None),
+                    (true, Some((h, b))) => (&**b, Some(*h)),
+                    // No slot to write (open could not encode it): the copy stays.
+                    (true, None) => {
+                        all = false;
+                        continue;
+                    }
+                };
+                match self.store.write_block(slot_block(n, copy, pos), bytes) {
+                    Ok(()) => written.push((copy, pos, held)),
                     Err(Error::Disk(DiskError::Gone)) => return Err(Error::Disk(DiskError::Gone)),
-                    Err(_) => all &= !is_picked,
+                    Err(_) => all &= !picked,
                 }
             }
         }
         match self.store.flush() {
             Ok(()) => {
-                for (copy, pos) in gone {
-                    self.ring.put(copy, pos, None);
+                for (copy, pos, held) in written {
+                    self.ring.put(copy, pos, held);
                 }
                 Ok(all)
             }
             Err(Error::Disk(DiskError::Gone)) => Err(Error::Disk(DiskError::Gone)),
             Err(_) => {
-                for (copy, pos) in gone {
+                for (copy, pos, _) in written {
                     self.ring.make_blind(copy, pos);
                 }
                 Ok(false)
@@ -1070,13 +1104,14 @@ impl<D: Disk> Pool<D> {
             }
             if !landed.is_empty() {
                 self.store.flush()?;
-                let held = Some(Held {
+                let held = Held {
                     commit: k,
                     time_ns: time,
-                });
+                };
                 for (copy, pos) in landed {
-                    self.ring.put(copy, pos, held);
+                    self.ring.put(copy, pos, Some(held));
                 }
+                self.last_slot = Some((held, Box::new(bytes)));
                 for m in n..=k {
                     self.ring.lapse_blind(recent_pos(m));
                 }
@@ -1436,10 +1471,14 @@ impl<D: Disk> Pool<D> {
     /// Allocation pressure: drops every kept root but the [`KEEP_FLOOR`] newest, and every
     /// blind position (R14), from both rings (durably), then frees what that allows. Only the
     /// copies that count are picked: a stale one (a refused write left it, R29) holds no root.
-    /// Returns whether it went through: when, after the zeros that are durable, a root below
-    /// the floor still counts (a picked copy did not take its zeros, or the flush failed) it
-    /// releases nothing, records [`Event::ShortenFailed`] and leaves the next commit to try
-    /// again (R26); the roots whose slots did take them are gone. Only a gone disk is an error.
+    /// A picked timed copy whose twin holds an older valid slot (a stale copy) gets the newest
+    /// root's slot instead of zeros, so rule X keeps the stale copy out and the position holds a
+    /// root at or above the floor (R37); zeros would let the stale root count again, with blocks
+    /// the pool has reused. Returns whether it went through: when, after the writes that are
+    /// durable, a root below the floor still counts (a picked copy did not take its write, or
+    /// the flush failed) it releases nothing, records [`Event::ShortenFailed`] and leaves the
+    /// next commit to try again (R26); the roots whose slots did take them are gone. Only a gone
+    /// disk is an error.
     fn shorten_keep(&mut self) -> Result<bool, Error> {
         let kept = self.ring.kept();
         let floor = kept
@@ -1452,16 +1491,26 @@ impl<D: Disk> Pool<D> {
             self.shorten_due = false;
             return Ok(true);
         }
-        let picked: Vec<(usize, usize)> = self
-            .ring
-            .counted_copies(0..RING_SLOTS)
-            .into_iter()
-            .filter(|&(_, _, h)| floor.is_some_and(|f| h.commit < f))
-            .map(|(copy, pos, _)| (copy, pos))
-            .collect();
-        let zeroed = self.zero_slots(&picked, true)?;
+        let mut zero = Vec::new();
+        let mut newest = Vec::new();
+        for (copy, pos, h) in self.ring.counted_copies(0..RING_SLOTS) {
+            if !floor.is_some_and(|f| h.commit < f) {
+                continue;
+            }
+            let stale_twin = pos >= RECENT_SLOTS
+                && self
+                    .ring
+                    .get((copy + 1) % COPIES, pos)
+                    .is_some_and(|twin| twin.commit < h.commit);
+            if stale_twin {
+                newest.push((copy, pos));
+            } else {
+                zero.push((copy, pos));
+            }
+        }
+        let dropped = self.drop_slots(&zero, &newest, true)?;
         let below = floor.is_some_and(|f| self.ring.kept().first().is_some_and(|h| h.commit < f));
-        if !zeroed || below {
+        if !dropped || below {
             self.shorten_due = true;
             self.events.push(Event::ShortenFailed);
             return Ok(false);

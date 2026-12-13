@@ -985,6 +985,10 @@ build". Where an entry and an earlier section differ, the entry holds.
     position whose two copies both refuse is skipped by the timed cursor until the next open, and
     its old root still counts: nothing freed after it is released, and a shortening cannot zero it
     (`Event::ShortenFailed` at every commit) until the sectors take writes again (the
-    double-refusal limit, R30). A shortening picks only slots that count; a read-write rewind
-    first zeroes every copy that would count again once the newer slots are gone. `open_at` of a
-    root that does not count is `NoSuchRoot`.
+    double-refusal limit, R30). A shortening picks only slots that count, and writes the newest
+    root's slot, not zeros, over a picked timed copy whose twin holds an older slot, so that
+    stale root never counts again (R37). A stale copy whose twin is lost (torn by a power cut,
+    or reading `Io` at open) counts again until the next timed write at its position; any read
+    through it is `Damaged` (R38). A read-write rewind first zeroes every copy that would count
+    again once the newer slots are gone. `open_at` of a root that does not count is
+    `NoSuchRoot`.

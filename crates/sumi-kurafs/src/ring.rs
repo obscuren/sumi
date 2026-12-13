@@ -29,7 +29,10 @@
 //! cut in the middle of a slot write; both count while the rules let them. A copy the disk
 //! refused to write keeps its old slot, which then no longer counts. A timed position that
 //! refused in both copies is **deaf** for the rest of the session: the timed cursor skips it,
-//! and its old root still counts (R30).
+//! and its old root still counts (R30). A shortening never zeroes the twin that keeps a stale
+//! timed copy out: it writes the newest root's slot there (R37), and the rotation goes on after
+//! that position. A stale copy whose twin is lost (torn by a power cut, or reading `Io` at open)
+//! counts again until the next timed write at its position (R38).
 //!
 //! A position whose block reads fail with a disk error (not a bad slot) in **both** copies at
 //! open is **blind**: it may hold a root nobody could read, so it counts as a kept root of commit
@@ -99,6 +102,10 @@ pub(crate) struct Ring {
     /// The timed positions (`pos - 64`) that refused writes in both copies this session (R6,
     /// R30). Not on disk: an open tries them again.
     deaf: [bool; TIMED_SLOTS],
+    /// The timed position this session wrote a slot to last. When the newest timed root sits at
+    /// several timed positions (a shortening wrote it over a stale copy's twin, R37), the
+    /// rotation goes on after this one. Not on disk: after an open, ties go by scan order.
+    cursor: Option<usize>,
 }
 
 impl Ring {
@@ -108,6 +115,7 @@ impl Ring {
             held: [[None; RING_SLOTS]; COPIES],
             blind: [[false; RING_SLOTS]; COPIES],
             deaf: [false; TIMED_SLOTS],
+            cursor: None,
         }
     }
 
@@ -156,6 +164,9 @@ impl Ring {
     pub(crate) fn put(&mut self, copy: usize, pos: usize, held: Option<Held>) {
         if let Some(at) = self.held.get_mut(copy).and_then(|c| c.get_mut(pos)) {
             *at = held;
+            if held.is_some() && pos >= RECENT_SLOTS {
+                self.cursor = Some(pos);
+            }
         }
         if let Some(b) = self.blind.get_mut(copy).and_then(|c| c.get_mut(pos)) {
             *b = false;
@@ -244,9 +255,18 @@ impl Ring {
             .max_by_key(|h| h.commit)
     }
 
-    /// The newest timed slot that counts (by commit) and its position.
+    /// The newest timed slot that counts (by commit) and its position: of several positions
+    /// holding it, the one this session wrote last (R37), else the last in scan order.
     fn newest_timed(&self) -> Option<(usize, Held)> {
-        self.counted_copies(RECENT_SLOTS..RING_SLOTS)
+        let copies = self.counted_copies(RECENT_SLOTS..RING_SLOTS);
+        let (_, _, newest) = copies.iter().copied().max_by_key(|&(_, _, h)| h.commit)?;
+        let at_cursor = copies
+            .iter()
+            .find(|&&(_, pos, h)| Some(pos) == self.cursor && h.commit == newest.commit);
+        if let Some(&(_, pos, h)) = at_cursor {
+            return Some((pos, h));
+        }
+        copies
             .into_iter()
             .map(|(_, pos, h)| (pos, h))
             .max_by_key(|(_, h)| h.commit)
@@ -356,6 +376,8 @@ pub(crate) fn read_ring<D: Disk>(disk: &mut D, pool_blocks: u64) -> Result<Found
             }
         }
     }
+    // What this read put is no write of this session's.
+    ring.cursor = None;
     let mut slots = BTreeMap::new();
     if let Some(newest) = ring.newest() {
         for (copy, pos, slot) in valid {
