@@ -6,7 +6,10 @@ use super::pool::{MIB, S, opts};
 use super::volume::ROOT;
 use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
-use crate::{DirEntry, Error, Mode, ObjId, ObjKind, Owner, ROOT_OBJ, Stat, VolId, VolumeKind};
+use crate::{
+    Damage, DamageKind, DirEntry, Error, Mode, ObjId, ObjKind, Owner, ROOT_OBJ, Stat, VolId,
+    VolumeKind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::vec;
@@ -847,4 +850,36 @@ pub(super) fn model_run(ops: u64, seed: u64) {
 #[test]
 fn tree_matches_a_model() {
     model_run(5_000, env_u64("KURAFS_SEED", 1));
+}
+
+#[test]
+fn create_refuses_an_object_id_in_use() {
+    // A volume whose `next_obj` names an object that exists (a damaged or hostile item): `create`
+    // looks before it puts and changes nothing (item 42).
+    let (mut p, v) = new_pool();
+    let a = p
+        .create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, 2 * S)
+        .unwrap();
+    let b = p
+        .create(v, ROOT_OBJ, b"b", ObjKind::File, ROOT, 2 * S)
+        .unwrap();
+    assert_eq!((a, b), (ObjId(2), ObjId(3)));
+    p.vol_mut(v).unwrap().next_obj = 2;
+    let reserved = p.store.space().reserved();
+    assert_eq!(
+        p.create(v, ROOT_OBJ, b"c", ObjKind::File, ROOT, 3 * S),
+        Err(Error::Damaged(Damage {
+            addr: 0,
+            what: DamageKind::Tree,
+            vol: Some(v),
+            obj: Some(ObjId(2)),
+        }))
+    );
+    assert_eq!(p.lookup(v, ROOT_OBJ, b"a").unwrap(), Some(a));
+    assert_eq!(p.lookup(v, ROOT_OBJ, b"c").unwrap(), None);
+    assert_eq!(p.read(v, a, 0, &mut [0; 4]), Ok(0));
+    assert_eq!(p.store.space().reserved(), reserved);
+    p.vol_mut(v).unwrap().next_obj = 4;
+    p.commit(4 * S).unwrap();
+    clean(&mut p, "after the refusal");
 }

@@ -6,11 +6,13 @@ use crate::format::BlockPtr;
 use crate::pool::Pool;
 use crate::sim::SimDisk;
 use crate::{
-    BLOCK, Disk, Error, Mode, ObjId, ObjKind, Owner, ROOT_OBJ, Stat, VolId, VolumeInfo, VolumeKind,
+    BLOCK, DamageKind, DamagedItem, Disk, Error, Mode, ObjId, ObjKind, Owner, ROOT_OBJ, Stat,
+    VolId, VolumeInfo, VolumeKind,
 };
 use std::collections::BTreeSet;
 use std::format;
 use std::string::String;
+use std::vec;
 use std::vec::Vec;
 
 const POOL: u64 = 64 * MIB;
@@ -832,4 +834,88 @@ fn objects_of_a_removed_volume_are_gone() {
     let _: ObjId = f;
     p.commit(2 * S).unwrap();
     assert_eq!(dead(&p), Vec::<VolId>::new());
+}
+
+#[test]
+fn a_bad_volume_id_counter_is_named_by_the_check() {
+    use crate::format::{Key, TY_VOLUME};
+    // The counter (`TY_VOLUME` obj 0) is 8 bytes. A 7-byte one in an older root is named by the
+    // check, which decodes it as `Volumes::load` does (items 44, 87); the newest root is right
+    // again, so a read-write open succeeds.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.create_volume("v", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let mut t = 10 * S;
+    p.commit(t).unwrap();
+    let key = Key {
+        obj: 0,
+        ty: TY_VOLUME,
+        off: 0,
+    };
+    let good = p.test_get(&key).unwrap().unwrap();
+    assert_eq!(good.len(), 8);
+    p.test_put(key, &good[..7]).unwrap();
+    t += 10 * S;
+    p.commit(t).unwrap();
+    p.test_put(key, &good).unwrap();
+    t += 10 * S;
+    p.commit(t).unwrap();
+    let r = p.check().unwrap();
+    assert_eq!(
+        r.damaged,
+        vec![DamagedItem {
+            volume: String::new(),
+            path: None,
+            obj: None,
+            what: DamageKind::Decode,
+        }]
+    );
+    let _ = reopen(p);
+}
+
+#[test]
+fn named_tree_agrees_with_load() {
+    use crate::format::{Key, TY_DEAD_VOLUME, TY_VOLUME};
+    use crate::volume::{Volumes, named_tree};
+    // A real live value and dead value to cut up.
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("v", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    p.commit(2 * S).unwrap();
+    let get =
+        |p: &mut Pool<SimDisk>, ty, obj| p.test_read(&Key { obj, ty, off: 0 }).unwrap().unwrap();
+    let live = get(&mut p, TY_VOLUME, v.0);
+    let counter = get(&mut p, TY_VOLUME, 0);
+    p.remove_volume(v).unwrap();
+    p.commit(3 * S).unwrap();
+    let dead_v = get(&mut p, TY_DEAD_VOLUME, v.0);
+    let key = |ty, obj, off| Key { obj, ty, off };
+    let mut seven = counter.clone();
+    seven.truncate(7);
+    let mut nine = counter.clone();
+    nine.push(0);
+    let mut cases: Vec<(Key, Vec<u8>)> = vec![
+        (key(TY_VOLUME, 0, 0), counter.clone()),
+        (key(TY_VOLUME, 0, 0), seven),
+        (key(TY_VOLUME, 0, 0), nine),
+        (key(TY_VOLUME, 0, 1), counter),
+        (key(TY_VOLUME, v.0, 0), live.clone()),
+        (key(TY_VOLUME, v.0, 0), live[..live.len() - 1].to_vec()),
+        (key(TY_VOLUME, v.0, 1), live.clone()),
+        (key(TY_VOLUME, u64::MAX, 0), live.clone()),
+        (key(TY_DEAD_VOLUME, v.0, 0), dead_v.clone()),
+        (
+            key(TY_DEAD_VOLUME, v.0, 0),
+            dead_v[..dead_v.len() - 1].to_vec(),
+        ),
+        (key(TY_DEAD_VOLUME, 0, 0), dead_v.clone()),
+        (key(TY_DEAD_VOLUME, u64::MAX, 0), dead_v),
+    ];
+    cases.push((key(TY_VOLUME, 5, 0), Vec::new()));
+    for (k, val) in cases {
+        let named = named_tree(&k, &val).is_err();
+        let loaded = Volumes::load(&[(k, val.clone(), 0)]).is_err();
+        assert_eq!(named, loaded, "{k:?} ({} bytes)", val.len());
+    }
 }

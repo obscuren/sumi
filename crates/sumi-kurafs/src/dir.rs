@@ -32,7 +32,7 @@ use crate::allocator::{Need, Purpose};
 use crate::format::{Key, TY_DIR_ENTRY};
 use crate::object::{Inode, bad_obj, inode_key, obj_kind};
 use crate::pool::Pool;
-use crate::{DamageKind, Disk, Error, ObjId, ObjKind, Owner, VolId};
+use crate::{Damage, DamageKind, Disk, Error, ObjId, ObjKind, Owner, VolId};
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -222,6 +222,17 @@ impl<D: Disk> Pool<D> {
         Ok((found, scan.free))
     }
 
+    /// Whether volume `vol`'s tree holds any item of object `obj` (decision 42).
+    fn object_has_items(&mut self, vol: VolId, obj: u64) -> Result<bool, Error> {
+        let from = Key { obj, ty: 0, off: 0 };
+        let to = Key {
+            obj: obj.checked_add(1).ok_or(Error::NoSpace)?,
+            ty: 0,
+            off: 0,
+        };
+        Ok(!self.vrange(vol, &from, &to, 1)?.is_empty())
+    }
+
     /// Whether directory `dir` has no entries.
     fn is_empty_dir(&mut self, vol: VolId, dir: ObjId) -> Result<bool, Error> {
         let first = self.vrange(vol, &entry_key(dir, 0), &entries_end(dir), 1)?;
@@ -294,6 +305,14 @@ impl<D: Disk> Pool<D> {
         let cookie = free.ok_or(Error::NoSpace)?;
         let obj = self.vol(vol)?.next_obj;
         let next = obj.checked_add(1).ok_or(Error::NoSpace)?;
+        if self.object_has_items(vol, obj)? {
+            return Err(Error::Damaged(Damage {
+                addr: 0,
+                what: DamageKind::Tree,
+                vol: Some(vol),
+                obj: Some(ObjId(obj)),
+            }));
+        }
         let nlink = if kind == ObjKind::Dir {
             parent.nlink = parent.nlink.checked_add(1).ok_or(Error::Invalid)?;
             2

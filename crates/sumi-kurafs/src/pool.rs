@@ -1634,11 +1634,12 @@ impl<D: Disk> Pool<D> {
     }
 }
 
-/// Raw access to the pool tree for the tests (decision 11), restricted to [`TY_TEST`] items.
+/// Raw access to the pool tree for the tests (decision 11), restricted to [`TY_TEST`] items and
+/// the volume id counter's `TY_VOLUME` item (obj 0).
 #[cfg(test)]
 impl<D: Disk> Pool<D> {
     fn test_key(key: &Key) -> Result<(), Error> {
-        if key.ty == TY_TEST {
+        if key.ty == TY_TEST || (key.ty == TY_VOLUME && key.obj == 0 && key.off == 0) {
             Ok(())
         } else {
             Err(Error::Invalid)
@@ -1657,6 +1658,12 @@ impl<D: Disk> Pool<D> {
     pub(crate) fn test_get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
         self.usable()?;
         Self::test_key(key)?;
+        self.pool_tree.get(&mut self.cache, &mut self.store, key)
+    }
+
+    /// Any item of the pool tree, read (no restriction: reading changes nothing).
+    pub(crate) fn test_read(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        self.usable()?;
         self.pool_tree.get(&mut self.cache, &mut self.store, key)
     }
 

@@ -1035,3 +1035,36 @@ fn removed_volume_releases_its_data_once() {
         dead_hold_unreleased(&mut p, "after the walk");
     }
 }
+
+#[test]
+fn a_live_extent_that_cannot_be_released_is_reported() {
+    // A file's extent the allocator does not hold as allocated (its bit flipped) is not released
+    // when the file lets it go: `DataSkipped`, the commit goes on, and the check is clean (item 47).
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("v", [1; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    // A second file keeps the DATA chunk in use when the first lets go.
+    let g = p.create(v, ROOT_OBJ, b"g", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, g, 0, &body(4, PAGE), S).unwrap();
+    p.write(v, f, 0, &body(3, PAGE), S).unwrap();
+    p.commit(2 * S).unwrap();
+    let ext = p.file_extents(v, f).unwrap()[0].1;
+    assert_eq!(ext.blocks, 1);
+    p.flip_bit(ext.addr).unwrap();
+    p.take_events();
+    p.set_size(v, f, 0, 3 * S).unwrap();
+    p.commit(4 * S).unwrap();
+    let events = p.take_events();
+    assert!(
+        events.contains(&Event::DataSkipped { addr: ext.addr }),
+        "{events:?}"
+    );
+    // Put the bit back (the older roots still need the block, and nothing released it), and the
+    // check agrees with the pool.
+    p.flip_bit(ext.addr).unwrap();
+    p.test_put(tkey(1), b"x").unwrap();
+    p.commit(5 * S).unwrap();
+    clean(&mut p, "after the skip");
+}

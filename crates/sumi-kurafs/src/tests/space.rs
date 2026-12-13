@@ -1207,3 +1207,50 @@ fn free_in(a: &Alloc, kind: ChunkKind) -> u64 {
         })
         .sum()
 }
+
+#[test]
+fn releasable_agrees_with_release() {
+    // The one predicate (item 87): `releasable` is true exactly when `release` succeeds on a
+    // copy, and the chunk's kind is the asked one.
+    let mut rng = Rng::new(7);
+    let mut a = alloc_32();
+    for _ in 0..4 {
+        a.new_chunk(ChunkKind::Data).unwrap();
+    }
+    let top = 7 * 256;
+    for _ in 0..2_000 {
+        let kind = [ChunkKind::Meta, ChunkKind::Data][rng.below(2) as usize];
+        match rng.below(3) {
+            0 => {
+                let _ = a.alloc(kind, 1 + rng.below(4) as u16, Purpose::Freeing);
+            }
+            1 => {
+                let _ = a.release(rng.below(top), 1 + rng.below(4) as u16, 5);
+            }
+            _ => {
+                let _ = a.free_now(rng.below(top), 1 + rng.below(4) as u16);
+            }
+        }
+    }
+    let (mut yes, mut no) = (0, 0);
+    for _ in 0..10_000 {
+        let addr = rng.below(top + 300);
+        let blocks = 1 + rng.below(6) as u16;
+        let ok = a.clone().release(addr, blocks, 9).is_ok();
+        let found = a.release_kind(addr, blocks);
+        assert_eq!(ok, found.is_some(), "{addr} {blocks}");
+        for kind in [ChunkKind::System, ChunkKind::Meta, ChunkKind::Data] {
+            assert_eq!(
+                a.releasable(kind, addr, blocks),
+                ok && found == Some(kind),
+                "{kind:?} {addr} {blocks}"
+            );
+        }
+        if ok {
+            yes += 1;
+        } else {
+            no += 1;
+        }
+    }
+    assert!(yes > 100 && no > 100, "{yes} {no}");
+}

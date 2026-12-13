@@ -55,7 +55,8 @@ pub const TY_INODE: u8 = 1;
 pub const TY_DIR_ENTRY: u8 = 2;
 pub const TY_INLINE: u8 = 3;
 pub const TY_EXTENT: u8 = 4;
-/// Pool tree:
+/// Pool tree. `TY_VOLUME` obj = a volume's id, off 0: the volume; obj 0, off 0: an 8-byte
+/// little-endian counter, the id the next volume gets (any other length is damage):
 pub const TY_VOLUME: u8 = 16;
 pub const TY_VOLUME_NAME: u8 = 17;
 /// Reserved for stage 5; never written in stage 1.

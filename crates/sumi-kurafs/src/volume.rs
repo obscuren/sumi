@@ -15,6 +15,7 @@
 //!                 (limit .. key_slot: the later stages' room, kept as read.)
 //! TY_VOLUME       pool tree, obj 0 (no volume has id 0), off 0 (8 bytes): the id the next
 //!                 volume gets. Volume ids are never reused in a pool: this counter only grows.
+//!                 (`decode_volume_item` is the one decoder of these items.)
 //! TY_VOLUME_NAME  pool tree, obj 0, off = the cookie of the name (dir.rs's rule, `h` from the
 //!                 volume name): 0..8 volume id, 8.. the name (1..=64 bytes).
 //! TY_DEAD_VOLUME  pool tree, obj = volume id, off 0 (128 bytes): 0 kind, 1..8 (0),
@@ -400,33 +401,58 @@ pub(crate) enum Named {
     },
 }
 
+/// A pool-tree item that belongs to the volume table (what [`decode_volume_item`] returns).
+#[allow(clippy::large_enum_variant)] // a transient value, decoded and consumed at once
+pub(crate) enum VolumeItem {
+    /// `TY_VOLUME` obj 0: the id the next volume gets.
+    Counter(u64),
+    /// `TY_VOLUME`, obj = the volume id.
+    Live(Vol),
+    /// `TY_DEAD_VOLUME`, obj = the volume id.
+    Dead(Dead),
+}
+
+/// The one decoder of the volume table's items, for [`Volumes::load`] and [`named_tree`]: `None`
+/// for every other item type; `Decode` for an item with `off != 0`, a counter that is not 8
+/// bytes, a dead item with obj 0, a value that does not decode, or a volume id whose tree id
+/// overflows.
+pub(crate) fn decode_volume_item(k: &Key, v: &[u8]) -> Result<Option<VolumeItem>, DamageKind> {
+    let bad = DamageKind::Decode;
+    if k.ty != TY_VOLUME && k.ty != TY_DEAD_VOLUME {
+        return Ok(None);
+    }
+    if k.off != 0 {
+        return Err(bad);
+    }
+    tree_id(k.obj).map_err(|_| bad)?;
+    k.obj.checked_add(1).ok_or(bad)?;
+    Ok(Some(match k.ty {
+        TY_VOLUME if k.obj == 0 => {
+            VolumeItem::Counter(rd64(v, 0).filter(|_| v.len() == 8).ok_or(bad)?)
+        }
+        TY_VOLUME => VolumeItem::Live(decode_volume(k.obj, v).ok_or(bad)?),
+        _ if k.obj == 0 => return Err(bad),
+        _ => VolumeItem::Dead(decode_dead(v).ok_or(bad)?),
+    }))
+}
+
 /// The volume tree a `TY_VOLUME` or `TY_DEAD_VOLUME` item names: `None` for the volume id
 /// counter (`TY_VOLUME` obj 0) and for every other item; `Decode` for one that does not decode
-/// (as [`Volumes::load`] would refuse it).
+/// ([`decode_volume_item`], as [`Volumes::load`] would refuse it).
 pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind> {
-    let bad = DamageKind::Decode;
-    match k.ty {
-        TY_VOLUME if k.obj == 0 => Ok(None),
-        TY_VOLUME | TY_DEAD_VOLUME if k.off != 0 || tree_id(k.obj).is_err() => Err(bad),
-        TY_VOLUME => {
-            let vol = decode_volume(k.obj, v).ok_or(bad)?;
-            Ok(Some(Named::Live {
-                id: k.obj,
-                root: vol.disk_root.ok_or(bad)?,
-                name: vol.name,
-            }))
-        }
-        TY_DEAD_VOLUME if k.obj != 0 => {
-            let d = decode_dead(v).ok_or(bad)?;
-            Ok(Some(Named::Dead {
-                id: k.obj,
-                root: d.root,
-                cursor: d.cursor,
-            }))
-        }
-        TY_DEAD_VOLUME => Err(bad),
-        _ => Ok(None),
-    }
+    Ok(match decode_volume_item(k, v)? {
+        Some(VolumeItem::Live(vol)) => Some(Named::Live {
+            id: k.obj,
+            root: vol.disk_root.ok_or(DamageKind::Decode)?,
+            name: vol.name,
+        }),
+        Some(VolumeItem::Dead(d)) => Some(Named::Dead {
+            id: k.obj,
+            root: d.root,
+            cursor: d.cursor,
+        }),
+        Some(VolumeItem::Counter(_)) | None => None,
+    })
 }
 
 impl Volumes {
@@ -437,26 +463,20 @@ impl Volumes {
         let mut next = 1u64;
         for (k, v, addr) in items {
             let id = k.obj;
-            let fail = || bad(*addr, id);
-            if k.off != 0 {
-                return Err(fail());
-            }
-            let above = id.checked_add(1).ok_or_else(fail)?;
-            match k.ty {
-                TY_VOLUME if id == 0 => {
-                    next = next.max(rd64(v, 0).filter(|_| v.len() == 8).ok_or_else(fail)?);
-                }
-                TY_VOLUME => {
-                    let vol = decode_volume(id, v).ok_or_else(fail)?;
+            let item = decode_volume_item(k, v)
+                .ok()
+                .flatten()
+                .ok_or_else(|| bad(*addr, id))?;
+            match item {
+                VolumeItem::Counter(n) => next = next.max(n),
+                VolumeItem::Live(vol) => {
                     vols.live.insert(id, vol);
-                    next = next.max(above);
+                    next = next.max(id.saturating_add(1));
                 }
-                TY_DEAD_VOLUME if id != 0 => {
-                    tree_id(id).map_err(|_| fail())?;
-                    vols.dead.insert(id, decode_dead(v).ok_or_else(fail)?);
-                    next = next.max(above);
+                VolumeItem::Dead(d) => {
+                    vols.dead.insert(id, d);
+                    next = next.max(id.saturating_add(1));
                 }
-                _ => return Err(fail()),
             }
         }
         if let Some(&id) = vols.live.keys().find(|id| vols.dead.contains_key(id)) {

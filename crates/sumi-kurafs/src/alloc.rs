@@ -438,11 +438,9 @@ impl Alloc {
     /// [`Alloc::make_free`]. `Invalid` (a caller's bug) unless every block is allocated and
     /// none is pending already.
     pub(crate) fn release(&mut self, addr: u64, blocks: u16, freed_in: u64) -> Result<(), Error> {
-        let (index, off, n) = self.split(addr, blocks)?;
-        let space = self.spaces.get(&index).ok_or(Error::Invalid)?;
-        if !space.all(off, n, true) || self.overlaps_pending(addr, n) {
-            return Err(Error::Invalid);
-        }
+        let (index, ..) = self.split(addr, blocks)?;
+        self.release_kind(addr, blocks).ok_or(Error::Invalid)?;
+        let (_, _, n) = self.split(addr, blocks)?;
         self.pending.insert((freed_in, addr), blocks);
         self.pending_at.insert(addr, (blocks, freed_in));
         if let Some(space) = self.spaces.get_mut(&index) {
@@ -451,17 +449,20 @@ impl Alloc {
         Ok(())
     }
 
-    /// Whether [`Alloc::release`] would take `addr..addr + blocks`: one extent of a `kind`
-    /// chunk, every block allocated, none pending. (File data is released without being read;
-    /// a pointer that fails this is not released: Task 7.)
+    /// The one predicate of [`Alloc::release`]: the kind of the chunk that holds
+    /// `addr..addr + blocks` if it is one extent of one chunk, every block allocated and none
+    /// pending; `None` if `release` would refuse it.
+    pub(crate) fn release_kind(&self, addr: u64, blocks: u16) -> Option<ChunkKind> {
+        let (index, off, n) = self.split(addr, blocks).ok()?;
+        let s = self.spaces.get(&index)?;
+        (s.all(off, n, true) && !self.overlaps_pending(addr, n)).then_some(s.kind)
+    }
+
+    /// Whether [`Alloc::release`] would take `addr..addr + blocks` out of a `kind` chunk
+    /// ([`Alloc::release_kind`]). File data is released without being read; a pointer that
+    /// fails this is not released.
     pub(crate) fn releasable(&self, kind: ChunkKind, addr: u64, blocks: u16) -> bool {
-        let Ok((index, off, n)) = self.split(addr, blocks) else {
-            return false;
-        };
-        self.spaces
-            .get(&index)
-            .is_some_and(|s| s.kind == kind && s.all(off, n, true))
-            && !self.overlaps_pending(addr, n)
+        self.release_kind(addr, blocks) == Some(kind)
     }
 
     /// [`Alloc::release`], and the extent is to be wiped (every copy zeroed) before it is made

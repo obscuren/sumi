@@ -204,6 +204,10 @@ pub enum Event {
     /// succeeding. If the block was the volume's it leaks, and the check reports it (R27, R33).
     /// `addr` is its first logical block.
     DeadSkipped { addr: u64 },
+    /// A file's data extent `addr` (its first logical block) was let go but not released: the
+    /// allocator does not hold it as allocated, not pending, in a DATA chunk. It leaks, and the
+    /// check reports it; the commit goes on (R26).
+    DataSkipped { addr: u64 },
     /// The disk refused (`Disk(Io)`) a commit's slot write to ring block `block`, a pool block:
     /// that copy keeps its old slot. The commit is durable once one copy of one of its slots
     /// is; when no copy took the write, it was written again under the next number, and after
