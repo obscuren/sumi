@@ -1,17 +1,13 @@
-//! `ramfsd`, files in RAM (consoles spec §14.3; plan 7d Task 3): `/tmp` and `/home`, whose
-//! tree, rules and limits are `sumi-ramfs`'s (host-tested). Its job pays for every page.
+//! `ramfsd`, files in RAM (consoles spec §14.3; plan 7d Task 3): `/tmp`, whose tree, rules and
+//! limits are `sumi-ramfs`'s (host-tested). Its job pays for every page. The homes, and their
+//! node `/admin/homes`, are `kurafsd`'s since phase 10 stage 3 (Task 10).
 //!
-//! 1. Makes `/tmp` (root's, mode `1777`) and `/home` (root's, `0755`); reads the wall clock
-//!    once (`/dev/rtc0`, waited for up to 2 s: the times it gives files; without it, times from
-//!    1970); and reads the accounts from `/boot/etc/passwd`, the file `accountd` loads (final
-//!    review M5, I2: no lookups, so nothing waits on `accountd` and no uid is missed however
-//!    far apart they are): `root` and every person (uid 1000 and up,
-//!    `sumi_accounts::files::with_homes`). Each gets `/home/<name>`, its own, mode `0700`,
-//!    with `.config/fude/init` from `/boot/share/skel/` if that is there. It logs
-//!    `N homes; 64 MiB and at most 43662 files per user` at the full cap (the most nodes a
+//! 1. Makes `/tmp` (root's, mode `1777`) and reads the wall clock once (`/dev/rtc0`, waited
+//!    for up to 2 s: the times it gives files; without it, times from 1970). It logs
+//!    `/tmp: 64 MiB and at most 43662 files per user` at the full cap (the most nodes a
 //!    quarter holds, below spec §23's 65 536: task 3 re-review N3; the login boot's smaller
 //!    cap gives `61 MiB and at most 41615`).
-//! 2. Serves the nodes `tmp` and `home` its supervisor publishes (`NODE` opens on `outgoing`).
+//! 2. Serves the node `tmp` its supervisor publishes (`NODE` opens on `outgoing`).
 //!    The namespace service forwards each client's open on such a node connection with the
 //!    client's stamp, which is trusted there (plan 7d Task 1); the connection it makes acts as
 //!    that stamp's uid, gid and groups for every request on it, and so does every connection
@@ -43,7 +39,7 @@
 //!
 //! **Snapshots** (phase 7.8 Task 5; spec §5.3, invariants F1, F2, J13). `ramfsd` is granted
 //! the code authority (`code_authority`: `CODE`, with which it freezes a memory object into
-//! code; the one service that holds it, ruling 78-D2). A `GetSnapshot` on a file connection
+//! code; with `kurafsd`, the services that hold it, ruling 78-D2 and phase 10 stage 3). A `GetSnapshot` on a file connection
 //! is answered only if the connection may read (`ACCESS_DENIED` otherwise), and only if its
 //! identity has **execute** permission on the file by F1's one rule, the owner's bits for the
 //! owner, else the group's, else the others' (`sumi_ramfs::Fs::snapshot_allowed`; no uid is
@@ -65,20 +61,6 @@
 //! 0, never given again), `service_id` a random number drawn at start, so no file here is
 //! taken for one of another server's.
 //!
-//! **Homes made and removed while it runs** (phase 7.6 spec §5.2; rulings 76-D10, 76-C2,
-//! 76-C8 I5 and I6; invariants F1, F2, N10). Its supervisor also publishes the node `admin`
-//! (`admin:/admin/homes`), which only `privd`'s view keeps. An open of `""` on it is a homes
-//! connection, which answers `MAKE_HOME` and `REMOVE_HOME` ([`sumi_proto::homes`]) and nothing
-//! else. Holding the connection is the authority: no request on it is checked against a uid
-//! (N10), and no other road makes or removes a home. `MAKE_HOME` makes `/home/NAME` for the
-//! uid and gid with the skeleton (`sumi_ramfs::Fs::make_home`): `EXISTS` if the name is there,
-//! and, unless `again`, if the uid owns any node (I6). `REMOVE_HOME` checks and removes in one
-//! step (`sumi_ramfs::Fs::remove_home`): `NOT_FOUND`, `ACCESS_DENIED` for another owner,
-//! `NOT_EMPTY` without `recursive` unless the home holds only the skeleton, byte for byte (I5).
-//! The skeleton's bytes are read once, at start, and kept: the skeleton a home is made with is
-//! the one it is compared with. Each logs one line (`made /home/bob for uid 1003`, `removed
-//! /home/bob`, or the refusal).
-//!
 //! Exit codes: 1 a bootstrap handle is missing; 3 no port or server; 4 the port failed.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,7 +73,6 @@ use sumi_proto::file::{
     SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
 use sumi_proto::{
     BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
 };
@@ -99,7 +80,6 @@ use sumi_ramfs::{
     Fs, Ino, Limits, Room, Who, cap_from_args, heap_room, needs_heap_room, probe_room,
 };
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
-use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
     port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write,
@@ -108,15 +88,6 @@ use sumi_rt::{
 const SECOND: u64 = 1_000_000_000;
 /// How long the wall clock may take to appear (devd binds `/dev/rtc0` as it starts).
 const RTC_WAIT_NS: u64 = 2 * SECOND;
-/// The accounts (the file `accountd` loads too).
-const PASSWD: &str = "/boot/etc/passwd";
-/// Where a new home's start files come from, and the one it copies.
-const SKEL: &str = "/boot/share/skel";
-const SKEL_FILES: &[&str] = &[".config/fude/init"];
-/// The most bytes of a start file copied.
-const SKEL_MAX: u64 = 1 << 20;
-/// The node the homes connection is opened on (`admin:/admin/homes`).
-const ADMIN_NODE: &str = "admin";
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -128,11 +99,8 @@ fn close(handles: &[Handle]) {
 struct Conn {
     ino: Ino,
     who: Who,
-    /// A node connection (`tmp`, `home`, `admin`): only opens.
+    /// A node connection (`tmp`): only opens.
     node: bool,
-    /// The `admin` node's connection, or a homes connection opened on it (phase 7.6): no
-    /// tree behind it.
-    homes: bool,
     kind: u32,
     read: bool,
     write: bool,
@@ -141,11 +109,8 @@ struct Conn {
 struct Ramfsd {
     log: Handle,
     fs: Fs,
-    /// The roots: `tmp` and `home`.
-    roots: [(&'static str, Ino); 2],
-    /// The skeleton's files, read at start (`(path below a home, bytes)`): what `MAKE_HOME`
-    /// puts in a home and `REMOVE_HOME` compares with (phase 7.6, ruling 76-C8 I5).
-    skel: Vec<(&'static str, Vec<u8>)>,
+    /// The root: `tmp`.
+    tmp: Ino,
     conns: BTreeMap<u64, Conn>,
     /// The owners whose limit was logged.
     warned: BTreeSet<u32>,
@@ -266,53 +231,6 @@ impl Ramfsd {
             file::STAT => self.stat(ino, header, msg),
             _ => Reply::status(header, UNSUPPORTED),
         }
-    }
-
-    /// A homes connection's request (phase 7.6; see the crate docs): decided by holding the
-    /// connection, never by a uid (N10).
-    fn homes_request(&mut self, header: &Header, msg: &[u8]) -> Reply {
-        let home = self.roots[1].1;
-        // Taken out while `fs` changes, put back below.
-        let owned = std::mem::take(&mut self.skel);
-        let skel: Vec<(&str, &[u8])> = owned.iter().map(|(p, b)| (*p, &b[..])).collect();
-        let t = now();
-        let done = match header.ordinal {
-            MAKE_HOME => MakeHome::decode(msg).map(|m| {
-                let made = self
-                    .fs
-                    .make_home(home, m.name, m.uid, m.gid, &skel, m.again, t)
-                    .map(drop);
-                match made {
-                    Ok(()) => self.say(format_args!("made /home/{} for uid {}", m.name, m.uid)),
-                    Err(s) => self.say(format_args!(
-                        "/home/{} for uid {}: {}",
-                        m.name,
-                        m.uid,
-                        StatusName(s)
-                    )),
-                }
-                if made == Err(NO_SPACE) {
-                    self.out_of_room(m.uid);
-                }
-                made
-            }),
-            REMOVE_HOME => RemoveHome::decode(msg).map(|m| {
-                let removed = self
-                    .fs
-                    .remove_home(home, m.name, m.uid, m.recursive, &skel, t);
-                match removed {
-                    Ok(()) => self.say(format_args!("removed /home/{}", m.name)),
-                    Err(s) => {
-                        self.say(format_args!("removing /home/{}: {}", m.name, StatusName(s)))
-                    }
-                }
-                removed
-            }),
-            _ => Err(UNSUPPORTED),
-        };
-        drop(skel);
-        self.skel = owned;
-        status(header, done.and_then(|r| r))
     }
 
     fn stat(&self, ino: Ino, header: &Header, msg: &[u8]) -> Reply {
@@ -472,8 +390,7 @@ impl Ramfsd {
 }
 
 impl Handler for Ramfsd {
-    /// Every flag: it writes, makes and cuts files (and `/admin/homes`, the node `privd`
-    /// makes and removes homes on, is a service that ignores them; phase 7.6 Task 7).
+    /// Every flag: it writes, makes and cuts files.
     fn open_flags(&self) -> u32 {
         dir::OPEN_FLAGS
     }
@@ -483,33 +400,14 @@ impl Handler for Ramfsd {
             // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
             None => {
                 let supervisor = open.flags == NODE && open.on_behalf_of.is_none();
-                if supervisor && open.path == ADMIN_NODE {
-                    self.conns.insert(open.conn, homes_conn(true));
-                    return Ok(kind::SERVICE);
+                if !supervisor || open.path != "tmp" {
+                    return Err(NOT_FOUND);
                 }
-                let root = self.roots.iter().find(|(name, _)| *name == open.path);
-                match root {
-                    Some(&(_, ino)) if supervisor => (ino, Who::nobody(), true),
-                    _ => return Err(NOT_FOUND),
-                }
+                (self.tmp, Who::nobody(), true)
             }
             // `NODE` never gets here (`Admission` refuses it on an accepted connection).
             Some(from) => {
                 let base = self.conns.get(&from).ok_or(NOT_FOUND)?;
-                // The homes node: only an open of `""` on it, a homes connection (phase 7.6).
-                if base.homes {
-                    if !base.node || !open.path.is_empty() {
-                        return Err(NOT_FOUND);
-                    }
-                    // A service that writes no file: the write flags it ignores are refused
-                    // (phase 7.6 Task 7, review m7).
-                    if let Some(status) = dir::open_refused(open.flags, 0) {
-                        return Err(status);
-                    }
-                    heap_room()?;
-                    self.conns.insert(open.conn, homes_conn(false));
-                    return Ok(kind::SERVICE);
-                }
                 if base.kind != kind::DIR {
                     return Err(NOT_DIR);
                 }
@@ -527,7 +425,6 @@ impl Handler for Ramfsd {
                     ino,
                     who,
                     node: true,
-                    homes: false,
                     kind: kind::DIR,
                     read: false,
                     write: false,
@@ -548,7 +445,6 @@ impl Handler for Ramfsd {
                 ino: opened.ino,
                 who,
                 node: false,
-                homes: false,
                 kind: opened.kind,
                 read: opened.read,
                 write: opened.write,
@@ -589,18 +485,6 @@ impl Handler for Ramfsd {
                 close(handles);
             }
             Reply::status(&header, s)
-        } else if c.homes && !c.node {
-            // A home's nodes grow the heap: `MAKE_HOME` is probed first. `REMOVE_HOME` only
-            // gives back, so it is served at the cap too.
-            let room = if header.ordinal == MAKE_HOME {
-                heap_room()
-            } else {
-                Ok(())
-            };
-            match room {
-                Ok(()) => self.homes_request(&header, msg),
-                Err(s) => Reply::status(&header, s),
-            }
         } else if c.node {
             Reply::status(&header, UNSUPPORTED)
         } else if c.kind == kind::DIR {
@@ -636,53 +520,6 @@ fn read_clock(log: Handle) {
     let _ = SystemTime::now();
 }
 
-/// The accounts that get a home: `root` and every person of [`PASSWD`]
-/// (`sumi_accounts::files::with_homes`); none (and logged) if it cannot be read.
-fn accounts(log: Handle) -> Vec<(String, u32, u32)> {
-    let users = std::fs::read_to_string(PASSWD)
-        .map_err(|e| format!("{e}"))
-        .and_then(|text| {
-            sumi_accounts::files::parse_passwd(&text)
-                .map_err(|l| format!("line {}: {}", l.line, l.why))
-        });
-    match users {
-        Ok(users) => sumi_accounts::files::with_homes(&users)
-            .map(|u| (u.name.clone(), u.uid, u.gid))
-            .collect(),
-        Err(why) => {
-            let _ = debug_format(log, format_args!("{PASSWD}: {why}: no homes"));
-            Vec::new()
-        }
-    }
-}
-
-/// The start files of a new home, read once: `(path below the home, bytes)`.
-fn skel_files() -> Vec<(&'static str, Vec<u8>)> {
-    let mut out = Vec::new();
-    for &rel in SKEL_FILES {
-        let path = format!("{SKEL}/{rel}");
-        let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= SKEL_MAX);
-        if small && let Ok(bytes) = std::fs::read(&path) {
-            out.push((rel, bytes));
-        }
-    }
-    out
-}
-
-/// A connection to the homes node (`node`), or a homes connection opened on it: no tree, no
-/// identity (phase 7.6: holding it is the authority, N10).
-fn homes_conn(node: bool) -> Conn {
-    Conn {
-        ino: 0,
-        who: Who::nobody(),
-        node,
-        homes: true,
-        kind: kind::SERVICE,
-        read: false,
-        write: false,
-    }
-}
-
 fn main() -> ExitCode {
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
@@ -708,32 +545,15 @@ fn main() -> ExitCode {
     let mut fs = Fs::new(limits);
     read_clock(log);
     let t = now();
-    // Two roots: nothing is there yet, so they are made.
-    let (Ok(tmp), Ok(home)) = (fs.make_root(0, 0, 0o1777, t), fs.make_root(0, 0, 0o755, t)) else {
-        let _ = debug_write(log, "cannot make /tmp and /home");
+    // The root: nothing is there yet, so it is made.
+    let Ok(tmp) = fs.make_root(0, 0, 0o1777, t) else {
+        let _ = debug_write(log, "cannot make /tmp");
         return ExitCode::from(3);
     };
-    let skel = skel_files();
-    let mut homes = 0;
-    {
-        let skel: Vec<(&str, &[u8])> = skel.iter().map(|(p, b)| (*p, &b[..])).collect();
-        for user in accounts(log) {
-            let (name, uid, gid) = &user;
-            // At start every account's home is made, whoever owns nodes already (root owns
-            // the roots): `again`.
-            match fs.make_home(home, name, *uid, *gid, &skel, true, now()) {
-                Ok(_) => homes += 1,
-                Err(s) => {
-                    let _ =
-                        debug_format(log, format_args!("no home for {name}: {}", StatusName(s)));
-                }
-            }
-        }
-    }
     let _ = debug_format(
         log,
         format_args!(
-            "{homes} homes; {} MiB and at most {} files per user",
+            "/tmp: {} MiB and at most {} files per user",
             limits.user_bytes >> 20,
             limits.user_nodes_reachable()
         ),
@@ -743,15 +563,14 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     };
     let Ok(mut server) = Server::new(port, outgoing) else {
-        let _ = debug_write(log, "cannot serve /tmp and /home");
+        let _ = debug_write(log, "cannot serve /tmp");
         return ExitCode::from(3);
     };
     server.set_log(log);
     let mut r = Ramfsd {
         log,
         fs,
-        roots: [("tmp", tmp), ("home", home)],
-        skel,
+        tmp,
         conns: BTreeMap::new(),
         warned: BTreeSet::new(),
         service_id: sumi_rt::file::service_id(),

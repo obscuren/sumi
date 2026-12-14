@@ -642,15 +642,26 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "sysfsd",
         text: "serving ",
     },
-    // Files in RAM (plan 7d Task 3): a home for root, the one account.
+    // The homes on Kura (phase 10 stage 3, Task 10): the pool on the boot's Kura disk, and a
+    // home for root, the one account, made in it.
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
+    },
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "1 homes (1 made)",
+    },
+    // Files in RAM (plan 7d Task 3): `/tmp` alone since phase 10 stage 3.
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "1 homes; 64 MiB and at most 43662 files per user",
+        text: "/tmp: 64 MiB and at most 43662 files per user",
     },
     qemu::Step::Seen {
         tag: "devdemo",
         text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
     },
+    LOGIN_PROMPT,
     qemu::Step::Seen {
         tag: "devdemo",
         text: "echo replied",
@@ -668,6 +679,51 @@ const FIRMWARE_FB: &str = "1280x800";
 
 /// `dispd`'s line for claiming the screen in [`FIRMWARE_FB`] (a host test checks they agree).
 const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
+
+/// The normal image's login prompt: console 1 hands its session to `logind`, whose dialogue
+/// shows the prompt there once the console is in front. (`dispd` logs the `login` mark only in
+/// test images, `test_log_frames`, so the normal image has no line of the prompt itself.)
+const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
+    tag: "console1",
+    text: "session handed to /admin/login",
+};
+
+/// The no-pool boot's script (phase 10 stage 3, Task 10; ruling R49): the normal image on a
+/// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool), where `kurafsd` serves a pool in
+/// RAM instead, makes root's home in it, and the system comes up to the login prompt as on a
+/// Kura disk.
+const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    BLK_BOUND,
+    BLK_UP,
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "no pool on blk0 (",
+    },
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "1 homes (1 made)",
+    },
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "1 users, 2 groups",
+    },
+    qemu::Step::Seen {
+        tag: "ramfsd",
+        text: "/tmp: 64 MiB and at most 43662 files per user",
+    },
+    LOGIN_PROMPT,
+];
+
+/// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): a pool found on
+/// the disk of zeros, and `kurafsd` stopping on a disk error.
+const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafsd", "pool on blk0 at commit"),
+    ("kurafsd", "stopping"),
+];
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
@@ -709,6 +765,33 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
         qemu::headless_command(place.root, &place.files, qemu::CORES),
         NORMAL_BOOT,
         &fail_on(NORMAL_BOOT_FAIL_ON),
+        false,
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )
+}
+
+/// Makes the boot's disk at `path` [`kura::KURA_DISK_BYTES`] of zeros (sparse): no GPT, no
+/// pool, for [`NORMAL_NOPOOL_BOOT`].
+fn zero_disk(path: &Path) -> Result<(), String> {
+    let file =
+        fs::File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.set_len(kura::KURA_DISK_BYTES)
+        .map_err(|e| format!("cannot size {}: {e}", path.display()))
+}
+
+/// Boots the normal kernel and ramdisk (`image`) in `place` on a disk of zeros and checks
+/// [`NORMAL_NOPOOL_BOOT`].
+fn normal_nopool_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    zero_disk(&place.root.join(&place.files.disk))?;
+    image::assemble(place.root, image, "", None, &place.files)?;
+    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
+    fail.extend(NORMAL_NOPOOL_FAIL_ON);
+    qemu::run_until(
+        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        NORMAL_NOPOOL_BOOT,
+        &fail,
         false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         None,
@@ -1586,7 +1669,7 @@ const DOOM_ROOT_FRAMES_FLOOR: u64 = 90_600;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
-/// boots log in, [`FUDE_BOOTS`]), `ramfsd` makes their homes, and
+/// boots log in, [`FUDE_BOOTS`]), `kurafsd` makes their homes (`ramfsd` serves `/tmp`), and
 /// `verifytest` checks `test`'s password right (uid 1000) and wrong (`AccessDenied`) on the
 /// verify connection and finds the hash file nowhere under `/boot` (invariant A1). The
 /// fixture's password appears in no line of the boot (A1, ruling T4-I1).
@@ -1656,10 +1739,15 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "sysfsd",
         text: "serving ",
     },
-    // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24).
+    // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24),
+    // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "4 homes (4 made)",
+    },
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "4 homes; 61 MiB and at most 41615 files per user",
+        text: "/tmp: 61 MiB and at most 41615 files per user",
     },
     // Plan 7d Task 2: the verify connection, and the hash file hidden.
     qemu::Step::Seen {
@@ -2384,7 +2472,9 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
-    ("ramfsd", "no home for"),
+    ("kurafsd", "no homes"),
+    ("kurafsd", "no pool on blk0"),
+    ("init", "kurafsd crashed"),
     ("dispd", "does not match"),
     ("dispd", "panicked"),
     ("dispd", "cannot read its buffer"),
@@ -2568,8 +2658,12 @@ const FUDE_LOGIN: &[qemu::Step] = &[
         text: "4 users, 5 groups",
     },
     qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "4 homes (4 made)",
+    },
+    qemu::Step::Seen {
         tag: "ramfsd",
-        text: "4 homes; 61 MiB and at most 41615 files per user",
+        text: "/tmp: 61 MiB and at most 41615 files per user",
     },
     qemu::Step::Expect {
         tag: "dispd",
@@ -6507,7 +6601,9 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
-    ("ramfsd", "no home for"),
+    ("kurafsd", "no homes"),
+    ("kurafsd", "no pool on blk0"),
+    ("init", "kurafsd crashed"),
     ("dispd", "does not match"),
     ("dispd", "panicked"),
     ("dispd", "cannot read its buffer"),
@@ -7039,7 +7135,8 @@ impl ServiceImages {
     }
 }
 
-/// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
+/// The normal boot check ([`normal_boot_check`]), the no-pool boot
+/// ([`normal_nopool_boot_check`]), the services boot ([`services_boot_check`]),
 /// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]), the
 /// fude boots ([`fude_boot_check`], from the login boot's image), the Kura boot
 /// ([`kura_boot_check`]) and, if Doom is configured, the Doom boot ([`doom_boot_check`]) as
@@ -7058,6 +7155,14 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             match normal_boot_check(place, normal) {
                 Ok(()) => o.pass("xtask: normal boot check passed".into()),
                 Err(e) => o.fail(format!("xtask: normal boot check failed: {e}")),
+            }
+            Ok(())
+        }),
+        // Phase 10 stage 3, Task 10: the normal image on a disk with no Kura pool.
+        boot(root, live, "normal-nopool".into(), move |_, place, o| {
+            match normal_nopool_boot_check(place, normal) {
+                Ok(()) => o.pass("xtask: normal-nopool boot check passed".into()),
+                Err(e) => o.fail(format!("xtask: normal-nopool boot check failed: {e}")),
             }
             Ok(())
         }),
@@ -7982,6 +8087,57 @@ mod tests {
         ));
         assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
         assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
+    }
+
+    /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
+    /// root's home there, with `/tmp` in `ramfsd`; the no-pool boot, on a disk of zeros, finds
+    /// none, serves a pool in RAM with root's home, and still reaches the normal boot's login
+    /// prompt; a pool found there fails it.
+    #[test]
+    fn homes_are_on_kura_with_or_without_a_pool() {
+        let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
+            steps.iter().any(
+                |s| matches!(s, qemu::Step::Seen { tag: g, text: t } if *g == tag && *t == text),
+            )
+        };
+        assert!(seen(NORMAL_BOOT, "kurafsd", "pool on blk0 at commit"));
+        assert!(seen(NORMAL_BOOT, "kurafsd", "1 homes (1 made)"));
+        let tmp = "/tmp: 64 MiB and at most 43662 files per user";
+        assert!(seen(NORMAL_BOOT, "ramfsd", tmp));
+        assert!(seen(
+            NORMAL_BOOT,
+            "console1",
+            "session handed to /admin/login"
+        ));
+        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
+        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "1 homes (1 made)"));
+        let prompt = "session handed to /admin/login";
+        assert!(seen(NORMAL_NOPOOL_BOOT, "console1", prompt));
+        assert!(!seen(
+            NORMAL_NOPOOL_BOOT,
+            "kurafsd",
+            "pool on blk0 at commit"
+        ));
+        assert!(NORMAL_NOPOOL_FAIL_ON.contains(&("kurafsd", "pool on blk0 at commit")));
+        let tmp = "/tmp: 61 MiB and at most 41615 files per user";
+        for steps in [LOGIN_BOOT, FUDE_LOGIN] {
+            assert!(seen(steps, "kurafsd", "4 homes (4 made)"));
+            assert!(seen(steps, "ramfsd", tmp));
+        }
+    }
+
+    /// The no-pool boot's disk: [`kura::KURA_DISK_BYTES`] of zeros, whatever was there.
+    #[test]
+    fn zero_disk_is_all_zeros() {
+        let dir = std::env::temp_dir().join(format!("sumi-zero-disk-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.img");
+        fs::write(&path, b"EFI PART and more").unwrap();
+        zero_disk(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, kura::KURA_DISK_BYTES);
+        assert!(bytes.iter().all(|&b| b == 0));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

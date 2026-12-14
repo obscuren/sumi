@@ -40,6 +40,10 @@ pub mod session_view;
 pub const ROOT: &str = "init";
 /// The one node that may hold [`Grant::ProcessList`] (spec §5.4).
 pub const PROCESS_LIST_HOLDER: &str = "privd";
+/// The nodes that may hold [`Grant::CodeAuthority`] (phase 10 stage 3, Task 10): the file
+/// services that make snapshots of files with their execute bit, `ramfsd` for `/tmp` and
+/// `kurafsd` for the homes.
+pub const CODE_AUTHORITY_HOLDERS: &[&str] = &["ramfsd", "kurafsd"];
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
 pub const NAMESPACE: &str = "nsd";
 /// Where programs come from: a node's `program` lies below it.
@@ -167,8 +171,8 @@ pub enum Grant {
     /// memory object into code (`vmo_freeze`: nobody writes it again, and the new handle
     /// maps executable), named `code_authority` in its bootstrap, with
     /// `CODE_AUTHORITY_RIGHTS`. It decides who may make code of bytes someone wrote, so it
-    /// goes to the file service that makes snapshots and to nothing else (`init`'s direct
-    /// children only).
+    /// goes to the file services that make snapshots, [`CODE_AUTHORITY_HOLDERS`], and to
+    /// nothing else (a node of any other name is refused; `init`'s direct children only).
     CodeAuthority,
     /// The process list (phase 7.6, spec §5.4): a `READ`-only duplicate of the root job
     /// (`PROCESS_LIST_RIGHTS`: list and describe, transfer; never `MANAGE`, `SPAWN` or
@@ -873,7 +877,8 @@ impl Config {
     /// - `parent` is `init` or a supervisor defined earlier;
     /// - a service has a `program`, and every `program` lies below `/boot`;
     /// - `grants` other than `job` and `app` only for `init`'s direct children (`app` needs
-    ///   `job` in the same list, checked as it is parsed);
+    ///   `job` in the same list, checked as it is parsed); `process_list` only for
+    ///   [`PROCESS_LIST_HOLDER`], `code_authority` only for [`CODE_AUTHORITY_HOLDERS`];
     /// - no reserve above the same node's cap of its kind (when both are exact, or both
     ///   shares), and no exact kernel-bytes cap below [`JOB_KERNEL_BYTES_MIN`];
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
@@ -925,6 +930,20 @@ impl Config {
                     format!(
                         "grant {} is only for {PROCESS_LIST_HOLDER}",
                         Grant::ProcessList.word()
+                    ),
+                );
+            }
+            // The code authority makes code of bytes someone wrote: only the file services
+            // that snapshot files with their execute bit (phase 10 stage 3, Task 10).
+            if node.grants.contains(&Grant::CodeAuthority)
+                && !CODE_AUTHORITY_HOLDERS.contains(&node.name.as_str())
+            {
+                return error(
+                    node.at(node.key_lines.grants),
+                    format!(
+                        "grant {} is only for {}",
+                        Grant::CodeAuthority.word(),
+                        CODE_AUTHORITY_HOLDERS.join(" and ")
                     ),
                 );
             }

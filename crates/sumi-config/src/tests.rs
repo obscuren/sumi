@@ -783,28 +783,50 @@ fn system_image_only_for_inits_children() {
     }
 }
 
-/// `code_authority` (phase 7.8 Task 3): the code authority, with which a holder freezes a
-/// memory object into code (`vmo_freeze`), goes only to `init`'s direct children, as the
-/// other authorities and `system_image` do. In the shipped and the login configuration it goes
-/// to exactly one service, `ramfsd`, which freezes snapshots of files with their execute bit
-/// (Task 5, ruling 78-D2); the other test configurations have no `ramfsd` and grant it to none.
+/// `code_authority` (phase 7.8 Task 3; phase 10 stage 3 Task 10): the code authority, with
+/// which a holder freezes a memory object into code (`vmo_freeze`), goes only to `init`'s
+/// direct children, as the other authorities and `system_image` do, and only to the file
+/// services that make snapshots, [`CODE_AUTHORITY_HOLDERS`] (`ramfsd` for `/tmp`, `kurafsd`
+/// for the homes): a node of any other name is refused. In the shipped and the login
+/// configuration exactly those two hold it, and the Kura boot's `kurafsd`; the other test
+/// configurations grant it to none.
 #[test]
-fn code_authority_only_for_inits_children() {
-    let config =
-        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority\n")
-            .unwrap();
-    assert_eq!(config.nodes[0].grants, [Grant::CodeAuthority]);
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = code_authority\n";
+fn code_authority_only_for_its_holders() {
+    assert_eq!(CODE_AUTHORITY_HOLDERS, ["ramfsd", "kurafsd"]);
+    for name in CODE_AUTHORITY_HOLDERS {
+        let config = load(&format!(
+            "[service {name}]\nparent = init\nprogram = /boot/bin/{name}\ngrants = code_authority\n"
+        ))
+        .unwrap();
+        assert_eq!(config.nodes[0].grants, [Grant::CodeAuthority]);
+    }
+    fails(
+        load(
+            "[service other]\nparent = init\nprogram = /boot/bin/other\ngrants = code_authority\n",
+        ),
+        4,
+        "grant code_authority is only for ramfsd and kurafsd",
+    );
+    fails(
+        load(
+            "[service other]\nparent = init\nprogram = /boot/bin/other\ngrants = job code_authority\n",
+        ),
+        4,
+        "grant code_authority is only for ramfsd and kurafsd",
+    );
+    let child =
+        "[service ramfsd]\nparent = s\nprogram = /boot/bin/ramfsd\ngrants = code_authority\n";
     fails(
         load(&under_supervisor("", child)),
         8,
         "grant code_authority is only for init's direct children",
     );
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job code_authority\n";
+    let child =
+        "[service kurafsd]\nparent = s\nprogram = /boot/bin/kurafsd\ngrants = job code_authority\n";
     fails(load(&under_supervisor("", child)), 8, "code_authority");
     fails(
         load(
-            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority code_authority\n",
+            "[service ramfsd]\nparent = init\nprogram = /boot/bin/ramfsd\ngrants = code_authority code_authority\n",
         ),
         4,
         "duplicate grant code_authority",
@@ -813,7 +835,7 @@ fn code_authority_only_for_inits_children() {
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
-            &["ramfsd"][..],
+            &["kurafsd", "ramfsd"][..],
         ),
         (
             "testconf/services.conf",
@@ -828,7 +850,12 @@ fn code_authority_only_for_inits_children() {
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
-            &["ramfsd"],
+            &["kurafsd", "ramfsd"],
+        ),
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+            &["kurafsd"],
         ),
     ] {
         let config = load(text).unwrap();
@@ -907,7 +934,7 @@ fn process_list_only_for_privd() {
 #[test]
 fn code_authority_grant_round_trips() {
     let config = load(
-        "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job code_authority system_image\n",
+        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\ngrants = job code_authority system_image\n",
     )
     .unwrap();
     assert_eq!(
@@ -1240,8 +1267,9 @@ fn shipped_configs_load() {
             "devd",
             "dispd",
             "logscreen",
-            "accountd",
             "sysfsd",
+            "kurafsd",
+            "accountd",
             "ramfsd",
             "logind",
             "privd",
@@ -1530,8 +1558,9 @@ fn accountd_is_configured() {
             "devd",
             "dispd",
             "logscreen",
-            "accountd",
             "sysfsd",
+            "kurafsd",
+            "accountd",
             "ramfsd",
             "logind",
             "privd",
@@ -1577,11 +1606,11 @@ fn accountd_is_configured() {
 }
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
-/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
-/// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
-/// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
-/// it publishes `/tmp` and `/home`, and since phase 7.6 its homes node `/admin/homes`. Its one
-/// grant is the code authority (phase 7.8 Task 5).
+/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` and
+/// `/dev` whole for the wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits
+/// on `accountd`). Since phase 10 stage 3 (Task 10) it publishes `/tmp` alone, and only it
+/// does: the homes and their node `/admin/homes` are `kurafsd`'s. Its one grant is the code
+/// authority (phase 7.8 Task 5): a program in `/tmp` runs from its snapshot.
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1594,14 +1623,7 @@ fn ramfsd_is_configured() {
         // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
         assert_eq!(r.grants, [Grant::CodeAuthority]);
         assert_eq!(r.ns, ["/boot", "/dev"]);
-        assert_eq!(
-            r.publish,
-            [
-                ("tmp".to_string(), "/tmp".to_string()),
-                ("home".to_string(), "/home".to_string()),
-                ("admin".to_string(), "/admin/homes".to_string())
-            ]
-        );
+        assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
         // configuration's is the whole of `CAP_FRAMES`.
         let cap = sumi_ramfs::cap_from_args(r.args.iter().map(String::as_str)).unwrap();
@@ -1622,14 +1644,61 @@ fn ramfsd_is_configured() {
         let publishers: Vec<&str> = config
             .nodes
             .iter()
-            .filter(|n| {
-                n.publish
-                    .iter()
-                    .any(|(_, p)| inside(p, "/tmp") || inside(p, "/home"))
-            })
+            .filter(|n| n.publish.iter().any(|(_, p)| inside(p, "/tmp")))
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(publishers, ["ramfsd"]);
+    }
+}
+
+/// `kurafsd` (phase 10 stage 3, Task 10), the same in the normal and the login configs: the
+/// homes (one Kura volume each), `/etc` and `/var` from the Kura pool on `/dev/blk0` (or in
+/// RAM without one), and the homes node `/admin/homes`, whose path and protocol stayed as
+/// `ramfsd` had them (`privd`'s view and code unchanged). It holds the code authority (a
+/// program copied into `~` runs from its snapshot), restarts always, keeps its reserve across
+/// restarts, and starts after `devd` (`/dev/blk0`) and `sysfsd`, before `accountd` and
+/// `ramfsd` (decision C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly
+/// `/tmp`. Until Task 11 serves it, the storage node is not published.
+#[test]
+fn kurafsd_is_configured() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let k = config.nodes.iter().find(|n| n.name == "kurafsd").unwrap();
+        assert_eq!(k.parent.as_deref(), Some(ROOT));
+        assert_eq!(k.program.as_deref(), Some("/boot/bin/kurafsd"));
+        assert!(k.args.is_empty());
+        assert_eq!(k.restart, Restart::Always);
+        assert!(k.keep_reserve);
+        assert_eq!(k.grants, [Grant::CodeAuthority]);
+        assert_eq!(k.ns, ["/boot", "/dev"]);
+        assert_eq!(
+            k.publish,
+            [
+                ("home".to_string(), "/home".to_string()),
+                ("etc".to_string(), "/etc".to_string()),
+                ("var".to_string(), "/var".to_string()),
+                ("admin".to_string(), "/admin/homes".to_string())
+            ]
+        );
+        assert_eq!(k.limits.frames, Some(Amount::Exact(32768)));
+        assert_eq!(k.limits.max_priority, Some(16));
+        assert_eq!(k.limits.reserve_frames, Some(Amount::Exact(2048)));
+        assert_eq!(k.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("devd") < at("kurafsd") && at("sysfsd") < at("kurafsd"));
+        assert!(at("kurafsd") < at("accountd") && at("accountd") < at("ramfsd"));
+        let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
+        assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
+        for path in ["/home", "/etc", "/var"] {
+            let publishers: Vec<&str> = config
+                .nodes
+                .iter()
+                .filter(|n| n.publish.iter().any(|(_, p)| inside(p, path)))
+                .map(|n| n.name.as_str())
+                .collect();
+            assert_eq!(publishers, ["kurafsd"], "{path}");
+        }
     }
 }
 
@@ -1967,9 +2036,10 @@ fn admin_devices_only_in_privds_view() {
     assert_eq!(holders, ["tests", "adminprobe", "selftest"]);
 }
 
-/// `ramfsd`'s homes node (phase 7.6 spec §5.2, invariant F1): in both configurations that run
-/// `ramfsd`, `privd`'s view keeps `/admin/homes` and no other view keeps it (nor `/admin` or
-/// `/`), and only `ramfsd` publishes it; no other configuration publishes or keeps it.
+/// The homes node (phase 7.6 spec §5.2, invariant F1; `kurafsd`'s since phase 10 stage 3, Task
+/// 10, at the same path): in the shipped and the login configurations, `privd`'s view keeps
+/// `/admin/homes` and no other view keeps it (nor `/admin` or `/`), and only `kurafsd`
+/// publishes it; no other configuration publishes or keeps it.
 #[test]
 fn admin_homes_only_in_privds_view() {
     const HOMES: &str = "/admin/homes";
@@ -1995,10 +2065,10 @@ fn admin_homes_only_in_privds_view() {
                     .map(|(node, _)| (n.name.as_str(), node.as_str()))
             })
             .collect();
-        assert_eq!(publishers, [("ramfsd", "admin")]);
-        // `ramfsd` comes before `privd`, whose view keeps its node.
+        assert_eq!(publishers, [("kurafsd", "admin")]);
+        // `kurafsd` comes before `privd`, whose view keeps its node.
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("ramfsd") < at("privd"));
+        assert!(at("kurafsd") < at("privd"));
     }
     for text in [
         include_str!("../../../user/testconf/services.conf"),

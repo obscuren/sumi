@@ -13,8 +13,9 @@ owner's request ("we need to begin standardising those rules"), during the Kura 
 
 Markers: [decided] the owner's decision; [proposal] the designer's, open to correction. "Phase 10"
 means the Kura Filesystem (spec `superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md`); until
-it is built, `/sys` is the system image (`sysfsd`), `/home` is in RAM (`ramfsd`), and the paths that
-need Kura do not exist yet.
+it is built, `/sys` is the system image (`sysfsd`) and the paths that need Kura do not exist yet;
+`/home`, `/etc` and `/var` are `kurafsd`'s since phase 10 stage 3 (in RAM on a disk without a
+Kura pool).
 
 ## The system and software
 
@@ -47,7 +48,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
-| `/home` | the homes, one per person (root's, `0755`) | (its entries are volumes) | `kurafsd` (today `ramfsd`) | 7d, phase 10 [decided] |
+| `/home` | the homes, one per person (root's, `0755`) | (its entries are volumes) | `kurafsd` | 7d, phase 10 [decided] |
 | `/home/NAME` | a person's files (`0700`) | that person (F1) | Kura volume `home/NAME` | phase 10 [decided] |
 | `~/applications` | a person's own graphical programs, in their launcher and Files | that person | (their home) | phase 10 [decided] |
 | `~/.config` | a person's settings (`~/.config/fude/init`, `~/.config/sumi/…`) | that person | (their home) | 7e, desktop design |
