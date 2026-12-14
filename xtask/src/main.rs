@@ -858,6 +858,11 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "selftest",
         text: "boot_copies_are_frozen passed",
     },
+    // Stage 3: a connection to the disk opened without `WRITE` cannot write.
+    qemu::Step::Seen {
+        tag: "selftest",
+        text: "disk_write_needs_write_flag passed",
+    },
     // Review Focus 3: the disk driver restarted in mid-I/O serves again.
     qemu::Step::Seen {
         tag: "selftest",

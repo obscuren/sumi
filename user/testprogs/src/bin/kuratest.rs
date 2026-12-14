@@ -34,6 +34,7 @@ use sumi_kurafs::{
     VolumeKind,
 };
 use sumi_proto::block::{self, AttachVmo, Attached, Flush, GetInfo, Info, Io};
+use sumi_proto::dir;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::rtc::{GetTime, Time};
 use sumi_proto::{BAD_PATH, BUSY, OK, Status};
@@ -273,7 +274,7 @@ fn get_info(conn: Handle) -> Result<Info, String> {
 fn open_disk() -> Result<BlkDisk, String> {
     let end = deadline_after(DEVICE_NS);
     let conn = loop {
-        match ns::open_wait(view(), "/dev/blk0", 0, end) {
+        match ns::open_wait(view(), "/dev/blk0", dir::WRITE, end) {
             Ok((conn, _)) => break conn,
             Err(BUSY) if clock_get() < end => sleep(10 * MS),
             Err(s) => return Err(format!("open /dev/blk0: {}", st(s))),

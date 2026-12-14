@@ -94,6 +94,8 @@
 //!    from another app (each supervised service is an app of its own).
 //! 9. `disk_read`: sector 7 reads `SUMI` and 7.
 //! 10. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
+//!     `disk_write_needs_write_flag`: the same write on a connection opened without `WRITE` is
+//!     `AccessDenied`, and a read on it is `OK`.
 //! 11. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
 //!     connection (more than the queue holds at once) all complete with the disk's bytes;
 //!     with 8 connections open a ninth open is `BUSY`.
@@ -1369,8 +1371,13 @@ impl Blk {
     /// has not yet seen a connection this program just closed) and attaches a new object of
     /// `bytes` bytes.
     fn open(env: &Env, bytes: usize, end: u64) -> Result<Blk, String> {
+        Blk::open_with(env, bytes, end, 0)
+    }
+
+    /// As [`Blk::open`], with the open's `flags` (`dir::WRITE` to write).
+    fn open_with(env: &Env, bytes: usize, end: u64, flags: u32) -> Result<Blk, String> {
         let conn = loop {
-            match ns::open_wait(env.view, "/dev/blk0", 0, end) {
+            match ns::open_wait(env.view, "/dev/blk0", flags, end) {
                 Ok((conn, _)) => break conn,
                 Err(BUSY) if clock_get() < end => sleep(10 * MS),
                 Err(s) => return Err(format!("open /dev/blk0: {}", st(s))),
@@ -1576,7 +1583,7 @@ fn disk_read(env: &Env) -> Result<(), String> {
 }
 
 fn disk_write_flush(env: &Env) -> Result<(), String> {
-    let blk = Blk::open(env, 2 * PAGE, deadline())?;
+    let blk = Blk::open_with(env, 2 * PAGE, deadline(), dir::WRITE)?;
     let pattern: Vec<u8> = (0..SECTOR).map(|i| (i * 13 + 5) as u8).collect();
     vmo_write(blk.vmo, 0, &pattern).map_err(|e| format!("vmo_write: {e:?}"))?;
     let status = blk.io(block::WRITE, 0, WRITE_SECTOR, 1)?;
@@ -1593,6 +1600,21 @@ fn disk_write_flush(env: &Env) -> Result<(), String> {
     let back = blk.bytes(PAGE as u64, SECTOR)?;
     ensure(back == pattern, || {
         format!("sector 100 reads back {:x?}", &back[..8])
+    })
+}
+
+/// An open of `/dev/blk0` without `WRITE`: a write to sector 100 is `AccessDenied`, a read
+/// still works.
+fn disk_write_needs_write_flag(env: &Env) -> Result<(), String> {
+    let blk = Blk::open(env, PAGE, deadline())?;
+    let status = blk.io(block::WRITE, 0, WRITE_SECTOR, 1)?;
+    let denied = from_error(Error::AccessDenied);
+    ensure(status == denied, || {
+        format!("write without WRITE: {}, not AccessDenied", st(status))
+    })?;
+    let status = blk.io(block::READ, 0, WRITE_SECTOR, 1)?;
+    ensure(status == OK, || {
+        format!("read without WRITE: {}", st(status))
     })
 }
 
@@ -2480,7 +2502,7 @@ fn main() -> i64 {
         app,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 29] = [
+    let checks: [(&str, Check); 30] = [
         ("boot_listing", boot_listing),
         ("boot_copies_are_frozen", boot_copies_are_frozen),
         ("narrowing", narrowing),
@@ -2500,6 +2522,7 @@ fn main() -> i64 {
         ("drivers_in_devd_app", drivers_in_devd_app),
         ("disk_read", disk_read),
         ("disk_write_flush", disk_write_flush),
+        ("disk_write_needs_write_flag", disk_write_needs_write_flag),
         ("disk_rules", disk_rules),
         ("blk_driver_restart_mid_io", blk_driver_restart_mid_io),
         ("input", input),
