@@ -28,6 +28,16 @@ const FADT_FLAGS: usize = 112;
 /// a FADT shorter than `FADT_RESET_VALUE + 1` has neither.
 const FADT_RESET_REG: usize = 116;
 const FADT_RESET_VALUE: usize = 128;
+/// The FADT's `DSDT` (`u32`), `SMI_CMD` (`u32`), `ACPI_ENABLE` (`u8`), `PM1a_CNT_BLK` and
+/// `PM1b_CNT_BLK` (`u32`s), `X_DSDT` (`u64`), `X_PM1a_CNT_BLK` and `X_PM1b_CNT_BLK` (GASes).
+const FADT_DSDT: usize = 40;
+const FADT_SMI_CMD: usize = 48;
+const FADT_ACPI_ENABLE: usize = 52;
+const FADT_PM1A_CNT: usize = 64;
+const FADT_PM1B_CNT: usize = 68;
+const FADT_X_DSDT: usize = 140;
+const FADT_X_PM1A_CNT: usize = 172;
+const FADT_X_PM1B_CNT: usize = 184;
 /// The FADT flag saying the reset register is supported.
 const RESET_REG_SUP: u32 = 1 << 10;
 /// Generic address structure address spaces.
@@ -216,6 +226,19 @@ pub struct ResetRegister {
     pub value: u8,
 }
 
+/// What the kernel needs to power off through ACPI S5: where the PM1 control blocks are (I/O
+/// ports), how to switch the chipset to ACPI mode, and where the DSDT (holding `\_S5`) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepControl {
+    pub pm1a_cnt: u16,
+    pub pm1b_cnt: Option<u16>,
+    /// The SMI command port; 0 if the FADT has none (the machine is in ACPI mode already).
+    pub smi_cmd: u16,
+    pub acpi_enable: u8,
+    /// The DSDT's physical address.
+    pub dsdt: u64,
+}
+
 /// A checked FADT: whole, with its checksum, and at least ACPI 1.0's length.
 #[derive(Clone, Copy, Debug)]
 pub struct Fadt<'a> {
@@ -248,6 +271,89 @@ impl Fadt<'_> {
             value,
         })
     }
+
+    /// A PM1 control block: the extended GAS if the FADT is long enough and it names a
+    /// non-zero I/O port, else the 32-bit field if that is a non-zero port. `None` if neither.
+    fn pm1_block(&self, x: usize, legacy: usize) -> Option<u16> {
+        if self.table.get(x) == Some(&SPACE_IO)
+            && let Some(port) = u64_at(self.table, x + 4).and_then(|a| u16::try_from(a).ok())
+            && port != 0
+        {
+            return Some(port);
+        }
+        u16::try_from(u32_at(self.table, legacy)?)
+            .ok()
+            .filter(|&p| p != 0)
+    }
+
+    /// The PM1 control blocks, SMI command port and DSDT address, preferring the extended
+    /// (`X_`) fields where the FADT has them and they are non-zero. `None` without a PM1a
+    /// control block in I/O space.
+    pub fn sleep_control(&self) -> Option<SleepControl> {
+        let pm1a_cnt = self.pm1_block(FADT_X_PM1A_CNT, FADT_PM1A_CNT)?;
+        let pm1b_cnt = self.pm1_block(FADT_X_PM1B_CNT, FADT_PM1B_CNT);
+        let smi_cmd = u16::try_from(u32_at(self.table, FADT_SMI_CMD)?).unwrap_or(0);
+        let acpi_enable = *self.table.get(FADT_ACPI_ENABLE)?;
+        let dsdt = match u64_at(self.table, FADT_X_DSDT) {
+            Some(x) if x != 0 => x,
+            _ => u64::from(u32_at(self.table, FADT_DSDT)?),
+        };
+        Some(SleepControl {
+            pm1a_cnt,
+            pm1b_cnt,
+            smi_cmd,
+            acpi_enable,
+            dsdt,
+        })
+    }
+}
+
+/// The `\_S5` sleep type in a DSDT's AML: `(SLP_TYPa, SLP_TYPb)` from the first
+/// `Name(_S5_, Package(n) { a, b, … })` whose first two elements are small integers
+/// (`ZeroOp`, `OneOp` or `BytePrefix n`). `None` if there is none, or it is malformed or cut
+/// short. This is a byte scan, not an AML interpreter: it never panics on any input.
+pub fn find_s5(aml: &[u8]) -> Option<(u8, u8)> {
+    const NAME_OP: u8 = 0x08;
+    const PACKAGE_OP: u8 = 0x12;
+    let mut from = 0;
+    while let Some(rest) = aml.get(from..) {
+        let hit = rest.windows(4).position(|w| w == b"_S5_")?;
+        let at = from + hit;
+        from = at + 1;
+        let before = |n: usize| at.checked_sub(n).and_then(|i| aml.get(i)).copied();
+        let named = before(1) == Some(NAME_OP)
+            || (matches!(before(1), Some(0x5C | 0x5E)) && before(2) == Some(NAME_OP));
+        if !named || aml.get(at + 4) != Some(&PACKAGE_OP) {
+            continue;
+        }
+        // PkgLength: the lead byte's top two bits count the bytes after it.
+        let Some(lead) = aml.get(at + 5) else {
+            continue;
+        };
+        let mut i = at + 6 + usize::from(lead >> 6);
+        let Some(&count) = aml.get(i) else { continue };
+        i += 1;
+        if count < 2 {
+            continue;
+        }
+        let value = |i: &mut usize| -> Option<u8> {
+            let v = match *aml.get(*i)? {
+                0x00 => 0,
+                0x01 => 1,
+                0x0A => {
+                    *i += 1;
+                    *aml.get(*i)?
+                }
+                _ => return None,
+            };
+            *i += 1;
+            Some(v)
+        };
+        if let (Some(a), Some(b)) = (value(&mut i), value(&mut i)) {
+            return Some((a, b));
+        }
+    }
+    None
 }
 
 /// The table with `signature` that the root table (named by the RSDP) lists, whole and
@@ -676,6 +782,209 @@ mod tests {
         let mut mem = image_with_fadt(true);
         mem[FACP + 200] ^= 1;
         assert_eq!(fadt(&mem).err(), Some(AcpiError::BadChecksum));
+    }
+
+    /// Sets FADT bytes at `at` (an offset in the whole table) in the test image.
+    fn poke(mem: &mut [u8], at: usize, bytes: &[u8]) {
+        mem[FACP + at..FACP + at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// A GAS: space, 8 bits, offset 0, byte access, `address`.
+    fn gas(space: u8, address: u64) -> [u8; 12] {
+        let mut g = [0u8; 12];
+        g[..4].copy_from_slice(&[space, 8, 0, 1]);
+        g[4..].copy_from_slice(&address.to_le_bytes());
+        g
+    }
+
+    /// The image with the FADT's 32-bit power fields set (and the X fields zero).
+    fn image_with_power() -> Vec<u8> {
+        let mut mem = image_with_fadt(true);
+        poke(&mut mem, 40, &0x7FE0_1000u32.to_le_bytes());
+        poke(&mut mem, 48, &0xB2u32.to_le_bytes());
+        poke(&mut mem, 52, &[2]);
+        poke(&mut mem, 64, &0x604u32.to_le_bytes());
+        poke(&mut mem, 68, &0u32.to_le_bytes());
+        fix_all(&mut mem);
+        mem
+    }
+
+    #[test]
+    fn sleep_control_32bit() {
+        let mem = image_with_power();
+        assert_eq!(
+            fadt(&mem).expect("a FADT").sleep_control(),
+            Some(SleepControl {
+                pm1a_cnt: 0x604,
+                pm1b_cnt: None,
+                smi_cmd: 0xB2,
+                acpi_enable: 2,
+                dsdt: 0x7FE0_1000
+            })
+        );
+        // A PM1b block, and no PM1a block at all.
+        let mut mem = image_with_power();
+        poke(&mut mem, 68, &0x608u32.to_le_bytes());
+        fix_all(&mut mem);
+        let c = fadt(&mem)
+            .expect("a FADT")
+            .sleep_control()
+            .expect("control");
+        assert_eq!(c.pm1b_cnt, Some(0x608));
+        poke(&mut mem, 64, &0u32.to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(fadt(&mem).expect("a FADT").sleep_control(), None);
+        // A port past 16 bits is no port.
+        poke(&mut mem, 64, &0x1_0604u32.to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(fadt(&mem).expect("a FADT").sleep_control(), None);
+    }
+
+    #[test]
+    fn sleep_control_prefers_x_fields() {
+        let mut mem = image_with_power();
+        poke(&mut mem, 172, &gas(1, 0x1004));
+        poke(&mut mem, 184, &gas(1, 0x1008));
+        poke(&mut mem, 140, &0x1_2345_6000u64.to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(
+            fadt(&mem).expect("a FADT").sleep_control(),
+            Some(SleepControl {
+                pm1a_cnt: 0x1004,
+                pm1b_cnt: Some(0x1008),
+                smi_cmd: 0xB2,
+                acpi_enable: 2,
+                dsdt: 0x1_2345_6000
+            })
+        );
+        // Zero X fields fall back to the 32-bit ones.
+        let mut mem = image_with_power();
+        poke(&mut mem, 172, &gas(1, 0));
+        fix_all(&mut mem);
+        let c = fadt(&mem)
+            .expect("a FADT")
+            .sleep_control()
+            .expect("control");
+        assert_eq!((c.pm1a_cnt, c.dsdt), (0x604, 0x7FE0_1000));
+        // A memory-space X_PM1a with a zero 32-bit field: none.
+        let mut mem = image_with_power();
+        poke(&mut mem, 64, &0u32.to_le_bytes());
+        poke(&mut mem, 172, &gas(0, 0xFED0_0000));
+        fix_all(&mut mem);
+        assert_eq!(fadt(&mem).expect("a FADT").sleep_control(), None);
+    }
+
+    #[test]
+    fn sleep_control_short_fadt() {
+        let mut mem = image_with_power();
+        // X fields present in the bytes, but the FADT claims only 116.
+        poke(&mut mem, 172, &gas(1, 0x1004));
+        poke(&mut mem, 140, &0x1_2345_6000u64.to_le_bytes());
+        mem[FACP + 4..FACP + 8].copy_from_slice(&116u32.to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(
+            fadt(&mem).expect("a FADT").sleep_control(),
+            Some(SleepControl {
+                pm1a_cnt: 0x604,
+                pm1b_cnt: None,
+                smi_cmd: 0xB2,
+                acpi_enable: 2,
+                dsdt: 0x7FE0_1000
+            })
+        );
+    }
+
+    const S5_ZEROS: [u8; 12] = [
+        0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x06, 0x04, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn s5_found() {
+        assert_eq!(find_s5(&S5_ZEROS), Some((0, 0)));
+        let fives = [
+            0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x0A, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00,
+        ];
+        assert_eq!(find_s5(&fives), Some((5, 5)));
+        let one = [
+            0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x07, 0x04, 0x01, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(find_s5(&one), Some((1, 0)));
+        for prefix in [0x5Cu8, 0x5E] {
+            let mut t = std::vec![0x10, 0x20, 0x08, prefix];
+            t.extend_from_slice(&S5_ZEROS[1..]);
+            t.insert(0, 0x99);
+            assert_eq!(find_s5(&t), Some((0, 0)), "prefix {prefix:#x}");
+            let mut t = std::vec![0x08, prefix];
+            t.extend_from_slice(&fives[1..]);
+            assert_eq!(find_s5(&t), Some((5, 5)));
+        }
+        // A two-byte PkgLength.
+        let two = [
+            0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x41, 0x06, 0x04, 0x01, 0x01, 0x00, 0x00,
+        ];
+        assert_eq!(find_s5(&two), Some((1, 1)));
+        // After other bytes, and after a false hit.
+        let mut t = std::vec![
+            0x5F, 0x53, 0x35, 0x5F, 0x00, 0x08, 0x5F, 0x53, 0x35, 0x5F, 0x0A
+        ];
+        t.extend_from_slice(&S5_ZEROS);
+        assert_eq!(find_s5(&t), Some((0, 0)));
+    }
+
+    #[test]
+    fn s5_not_found() {
+        assert_eq!(find_s5(&[]), None);
+        assert_eq!(find_s5(&[0u8; 64]), None);
+        // `_S5_` without a Name op before it.
+        assert_eq!(find_s5(&S5_ZEROS[1..]), None);
+        // Not followed by a Package op.
+        let mut t = S5_ZEROS;
+        t[5] = 0x13;
+        assert_eq!(find_s5(&t), None);
+        // `Ones` is refused, and so is an unknown op.
+        for bad in [0xFFu8, 0x0B] {
+            let mut t = S5_ZEROS;
+            t[8] = bad;
+            assert_eq!(find_s5(&t), None, "{bad:#x}");
+        }
+        // Cut short before the second value ends.
+        for len in 0..10 {
+            assert_eq!(find_s5(&S5_ZEROS[..len]), None, "len {len}");
+        }
+        // Fewer than two elements.
+        let mut t = S5_ZEROS;
+        t[7] = 1;
+        assert_eq!(find_s5(&t), None);
+    }
+
+    #[test]
+    fn s5_never_panics() {
+        for len in 0..=S5_ZEROS.len() {
+            let _ = find_s5(&S5_ZEROS[..len]);
+        }
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut found = 0;
+        for i in 0..10_000 {
+            let mut t = [0u8; 64];
+            for b in &mut t {
+                *b = (next() >> 24) as u8;
+            }
+            // Every other table gets a plausible S5 at a random place, with random bytes after.
+            if i % 2 == 0 {
+                let at = (next() % 50) as usize;
+                t[at..at + 6].copy_from_slice(&[0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12]);
+            }
+            if find_s5(&t).is_some() {
+                found += 1;
+            }
+        }
+        assert!(found > 0);
     }
 
     #[test]
