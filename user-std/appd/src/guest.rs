@@ -1,0 +1,172 @@
+//! An instance owns one killable job and a fresh channel. All partial
+//! spawn paths tear down the job. No program search occurs after review.
+use appd::{Owner, Session, Ticket};
+use std::os::sumi::{
+    handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+    process::{ChildExt, CommandExt},
+};
+use std::process::{Child, Command, Stdio};
+use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
+use sumi_bundle::guest::Program;
+use sumi_proto::app::{Instance, Packet, SIZE};
+use sumi_rt::{
+    Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
+    channel_read, channel_write, clock_get, handle_duplicate, job_create, job_kill, job_list,
+    job_usage, port_create, port_wait, process_info, wait_async, wait_one,
+};
+pub fn own(h: Handle) -> OwnedHandle {
+    // SAFETY: only called on a fresh handle from a successful syscall.
+    unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+pub fn raw(h: &OwnedHandle) -> Handle {
+    Handle(h.as_raw_handle())
+}
+struct Job(OwnedHandle);
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = job_kill(raw(&self.0));
+    }
+}
+pub type Broker = Session<Option<OwnedHandle>>;
+pub struct ChildJob {
+    job: Job,
+    child: Child,
+    port: OwnedHandle,
+    channel: OwnedHandle,
+    pub instance: Instance,
+    pub owner: Owner,
+}
+impl ChildJob {
+    pub fn start(
+        parent: Handle,
+        program: Program,
+        name: &str,
+        view: OwnedHandle,
+        window: Option<OwnedHandle>,
+        ticket: Ticket,
+        broker: &mut Broker,
+    ) -> Result<Self, Error> {
+        let context = ticket.startup.ok_or(Error::Invalid)?;
+        let limits = JobLimits {
+            frames: if window.is_some() { 5632 } else { 768 },
+            kernel_bytes: 4 << 20,
+            processes: 1,
+            threads: 2,
+            max_priority: 16,
+            ..JobLimits::UNLIMITED
+        };
+        let job = Job(own(job_create(parent, &limits, JOB_NEW_APP)?));
+        let j = raw(&job.0);
+        let (local, remote) = channel_create()?;
+        let (channel, peer) = (own(local), own(remote));
+        let (image, len) = program.into_parts();
+        let mut cmd = Command::new(name);
+        cmd.frozen_program(image, len)
+            .current_dir("/")
+            .env_clear()
+            .session(None)
+            .terminal(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .handle("ns", view)
+            .handle("application", peer)
+            .job(own(handle_duplicate(j, JOB_RIGHTS)?));
+        if let Some(w) = window {
+            cmd.handle("window", w);
+        }
+        let child = cmd.spawn().map_err(|_| Error::Invalid)?;
+        let port = own(port_create()?);
+        let proc = Handle(child.process());
+        wait_async(proc, SIG_EXITED, raw(&port), 1)?;
+        let mut pids = [0; 2];
+        if job_list(j, &mut pids)? != 1 {
+            return Err(Error::Invalid);
+        }
+        let p = process_info(j, pids[0])?;
+        if p.pid != pids[0]
+            || p.state != PROCESS_RUNNING
+            || !matches!(wait_one(proc, SIG_EXITED, 0), Err(Error::TimedOut))
+        {
+            return Err(Error::Invalid);
+        }
+        let owner = Owner {
+            pid: p.pid,
+            app: p.app,
+            uid: p.uid,
+        };
+        let this = Self {
+            job,
+            child,
+            port,
+            channel,
+            instance: ticket.instance,
+            owner,
+        };
+        broker
+            .bind(ticket.instance, owner)
+            .map_err(|_| Error::AccessDenied)?;
+        this.send(context, None)?;
+        Ok(this)
+    }
+    fn send(&self, p: Packet, transfer: Option<OwnedHandle>) -> Result<(), Error> {
+        let mut bytes = [0; SIZE];
+        p.encode(&mut bytes).map_err(|_| Error::Invalid)?;
+        if p.handles() != usize::from(transfer.is_some()) {
+            return Err(Error::Invalid);
+        }
+        let h = raw(&self.channel);
+        if let Some(t) = transfer {
+            channel_write(h, &bytes, &[raw(&t)])?;
+            let _ = t.into_raw_handle();
+            Ok(())
+        } else {
+            channel_write(h, &bytes, &[])
+        }
+    }
+    pub fn deliver(&self, broker: &mut Broker) -> Result<bool, Error> {
+        if let Some((p, t)) = broker.next(self.instance, clock_get()) {
+            self.send(p, t)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+    pub fn receive(&self, broker: &mut Broker, until: u64) -> Result<(), Error> {
+        let h = raw(&self.channel);
+        let port = raw(&self.port);
+        wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, 2)?;
+        // A reply already queued when the process exits is still authoritative.
+        let _ = port_wait(port, until)?;
+        let mut b = [0; SIZE];
+        let mut info = MsgInfo::default();
+        channel_read(h, &mut b, &mut [], &mut info)?;
+        let p = Packet::decode(&b[..info.bytes as usize], 0).map_err(|_| Error::Invalid)?;
+        broker
+            .receive(self.instance, &info.stamp, p, clock_get())
+            .map_err(|_| Error::AccessDenied)
+    }
+    pub fn frames(&self) -> Result<u64, Error> {
+        Ok(job_usage(raw(&self.job.0))?.frames)
+    }
+    pub fn finish(mut self, broker: &mut Broker, until: u64) -> Result<(), Error> {
+        broker.retire(self.instance);
+        wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
+        if !self.child.wait().map_err(|_| Error::Invalid)?.success() {
+            return Err(Error::Invalid);
+        }
+        drop(self.child);
+        drop(self.channel);
+        drop(self.port);
+        loop {
+            let u = job_usage(raw(&self.job.0))?;
+            if u.frames == 0 && u.kernel_bytes == 0 && u.threads == 0 && u.processes == 0 {
+                return Ok(());
+            }
+            if clock_get() >= until {
+                return Err(Error::TimedOut);
+            }
+            std::thread::yield_now();
+        }
+    }
+}

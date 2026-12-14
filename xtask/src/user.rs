@@ -235,6 +235,13 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Boot, "bin/windowd", In::Desktop)),
     },
     Program {
+        package: "appd",
+        bin: "appd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/appd", In::Desktop)),
+    },
+    Program {
         package: "windowtest",
         bin: "windowtest",
         toolchain: Toolchain::Std,
@@ -1719,7 +1726,7 @@ mod tests {
     #[test]
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {
-            for binary in ["windowd", "windowtest", "windowprobe"] {
+            for binary in ["windowd", "windowtest", "windowprobe", "appd"] {
                 assert_eq!(
                     boot_bin_names(disk).contains(&binary),
                     disk == Ramdisk::Desktop,

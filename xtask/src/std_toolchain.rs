@@ -371,7 +371,7 @@ pub fn build(
 ) -> Result<PathBuf, String> {
     let mut cmd = cargo_build(root, toolchain);
     if image == crate::image::Ramdisk::Desktop && packages.contains(&("windowd", "windowd")) {
-        cmd.args(["--features", "windowd/desktop-tests,dispd/desktop-tests"]);
+        cmd.args(["--features", "windowd/desktop-tests,dispd/desktop-tests,appd/desktop-tests"]);
     }
     let mut names: Vec<&str> = packages.iter().map(|&(p, _)| p).collect();
     names.sort_unstable();

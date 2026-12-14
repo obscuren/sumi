@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+desktop-tests = []
+
 [dependencies]
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-bundle = { path = "../sumi-bundle" }

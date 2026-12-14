@@ -330,6 +330,10 @@ pub(super) fn check(
                 tag: "windowtest",
                 text: "controller ready",
             },
+            Await {
+                tag: "appd",
+                text: "bundle replacement and both entry points passed",
+            },
         ]);
         for (start, ready, images, drags) in [
             (
@@ -724,6 +728,7 @@ pub(super) fn check(
             ("windowd", "desktop stopped"),
             ("init", "cannot start windowd"),
             ("windowtest", "controller stopped"),
+            ("appd", "bundle check failed"),
         ]),
         false,
         Duration::from_secs(timeout),

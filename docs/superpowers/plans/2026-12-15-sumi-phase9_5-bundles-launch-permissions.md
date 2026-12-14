@@ -101,6 +101,17 @@ with the updated Sumi standard library. The console-only control boot
 passed. Registration over a real channel, replacement at spawn and job
 cleanup still require guest evidence in B2.
 
+**B2 checkpoint.** The 1280 × 800 desktop boot passed through console
+return. The test issuer built a real Notes.app in a private directory on
+the disposable RAM filesystem. After replacing the executable on disk,
+both the delegate launch and explicit-loop login reached Ready on the
+verified object. Each job received its specific request and one queued
+Reopen, reported 50 resident frames at readiness and drained to zero.
+Both were windowless. The fixture has no installed-app or login role.
+The configuration and xtask suites passed 83 and 207 tests. The test
+launcher and broker now share the previous 8,192-frame budget as two
+independent limits of 6,400 and 1,792. Exercise window admission next.
+
 ## C. Quiet consent
 
 1. [ ] Test grants by user, verified code, operation, scope and instance.

@@ -1759,8 +1759,12 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
             if node.name == "windowtest" {
                 assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window"]);
                 // Shared launcher ceiling across both application jobs and the controller.
-                assert_eq!(exact(node.limits.frames), 8192);
+                assert_eq!(exact(node.limits.frames), 6400);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
+            } else if node.name == "appd" {
+                assert!(live);
+                assert_eq!(node.ns, ["/boot", "/tmp"]);
+                assert_eq!(exact(node.limits.frames), 1792);
             } else {
                 for keep in &node.ns {
                     assert!(!matches!(
@@ -3074,7 +3078,7 @@ fn consoles_fit_the_memory() {
             + cap("dispd")
             + cap("devd")
             + if name == "desktop.conf" {
-                cap("windowd") + cap("windowtest")
+                cap("windowd") + cap("windowtest") + cap("appd")
             } else {
                 0
             };

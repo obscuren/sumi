@@ -1,9 +1,21 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! The child owns all content. There is no framebuffer or display handle here.
+#[cfg(target_os = "sumi")]
+mod bundle;
 #[cfg(not(target_os = "sumi"))]
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
+    if std::os::sumi::startup::names()
+        .iter()
+        .any(|s| s == "application")
+    {
+        return if bundle::run().is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
