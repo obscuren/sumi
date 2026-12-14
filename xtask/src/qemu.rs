@@ -205,7 +205,8 @@ pub fn command_allowing_reset(root: &Path, files: &Files, cores: u32) -> Command
     cmd
 }
 
-/// The shared virtio disk's image, relative to the workspace root (see `main::write_disk`).
+/// The shared virtio disk's image, relative to the workspace root (`screenshot` makes a new
+/// Kura disk there; `run` keeps one of its own, `kura::RUN_DISK`).
 pub const DISK_IMAGE: &str = "target/sumi/disk.img";
 
 /// Boots headless with a QEMU monitor, waits `after` seconds, saves a PNG screendump of the

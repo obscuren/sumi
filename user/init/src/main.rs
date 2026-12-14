@@ -36,7 +36,11 @@
 //!    nothing from it.
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
 //!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
-//!    restart timer.
+//!    restart timer. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
+//!    volume from `kurafsd`'s storage node, which `init` opens once in its own view and keeps
+//!    (`Ctx::storage`). While a start waits for `kurafsd` (at most
+//!    `supervise::STORAGE_WAIT_NS` each time) `init` goes on serving `/boot`, which `kurafsd`
+//!    reads as it starts ([`serve_until`]); every other packet waits for the loop.
 //! 7. Watches the whole machine's use (phase 7.8 Task 1, pre-flight A7): every
 //!    [`USAGE_LOOK_NS`] it reads the root job's usage and cap, and logs
 //!    `root job uses <u> of its <l> frames, <f> free` the first time and whenever the usage
@@ -51,9 +55,10 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 
 use sumi_bootfs::{NodeId, Response, Tree, status_reply};
 use sumi_config::{BOOT, INIT_RESERVE_FRAMES, INIT_RESERVE_KERNEL_BYTES, ROOT};
@@ -63,18 +68,21 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, PROCESS_LIST_RIGHTS, Packet, SIG_EXITED,
-    WAIT_FOREVER, bootstrap, channel_create, clock_get, debug_format, debug_write, file,
-    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, port_create,
-    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
-    wait_async,
+    SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, channel_create, clock_get,
+    debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_info,
+    job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm, vmo_create,
+    vmo_freeze, vmo_read, vmo_write, wait_async,
 };
+use sumi_supervise::{AfterPacket, after_packet};
 
 const PAGE: u64 = 4096;
 /// The largest ramdisk `init` maps (1 GiB).
 const INITRD_MAX: usize = 1 << 30;
-/// `nsd`'s exit is watched under this key; the children from [`CHILDREN_KEY`] up, and the
-/// `/boot` server from `serve::KEY_BASE` up.
+/// `nsd`'s exit is watched under this key; a start's wait for a child ([`serve_until`]) under
+/// [`WAIT_KEY`]; the children from [`CHILDREN_KEY`] up, and the `/boot` server from
+/// `serve::KEY_BASE` up.
 const NSD_KEY: u64 = 1;
+const WAIT_KEY: u64 = 2;
 const CHILDREN_KEY: u64 = 0x100;
 /// The namespace service's job (spec §11.5): its caps and its reserve both from `sumi-ns`,
 /// where a host test checks the reserve against the caps (`nsd_reserve_covers_its_budgets`).
@@ -441,6 +449,44 @@ fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
     }
 }
 
+/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until `h` is readable or its peer
+/// closed, or until `deadline_ns` (`TimedOut`), serving `/boot` meanwhile: the child a start
+/// waits for (`kurafsd`, answering a storage step) may be reading `/boot` as it starts, and
+/// without this both would wait until the deadline. Every other packet is held, in order, for
+/// the loop, which takes them before it waits again. A packet of an earlier wait that timed out
+/// may end this one early; its caller looks at `h` again. The deadline holds under steady
+/// `/boot` traffic (`port_wait` answers a queued packet even past it): once the clock is at or
+/// past it, the packet in hand is served or held and the wait ends `TimedOut`
+/// ([`after_packet`]).
+fn serve_until(
+    port: Handle,
+    serving: &RefCell<(Server, Boot<'_>)>,
+    held: &RefCell<VecDeque<Packet>>,
+    h: Handle,
+    deadline_ns: u64,
+) -> Result<(), Error> {
+    wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, WAIT_KEY)?;
+    loop {
+        let packet = port_wait(port, deadline_ns)?;
+        let next = after_packet(packet.key == WAIT_KEY, clock_get(), deadline_ns);
+        if next == AfterPacket::Done {
+            return Ok(());
+        }
+        {
+            let mut serving = serving.borrow_mut();
+            let (server, handler) = &mut *serving;
+            if server.owns(packet.key) {
+                server.dispatch(&packet, handler);
+            } else {
+                held.borrow_mut().push_back(packet);
+            }
+        }
+        if next == AfterPacket::ServeThenTimedOut {
+            return Err(Error::TimedOut);
+        }
+    }
+}
+
 /// The namespace service ended: every view is gone and nothing can rebuild them (§11.7).
 /// Logs it, kills `system` and waits forever, so the boot log stays readable.
 fn nsd_ended(log: Handle, nsd: Handle, system: Handle, port: Handle) -> ! {
@@ -526,11 +572,15 @@ fn main() -> i64 {
         return 3;
     };
     server.set_log(log);
-    let mut handler = Boot {
+    let handler = Boot {
         tree: &tree,
         conns: BTreeMap::new(),
         code: code_authority,
     };
+    // The `/boot` server, used by the loop and by a start's wait ([`serve_until`]), never both
+    // at once; and the packets such a wait held for the loop.
+    let serving = RefCell::new((server, handler));
+    let held = RefCell::new(VecDeque::new());
 
     let nsd = match start_nsd(
         &tree,
@@ -554,6 +604,7 @@ fn main() -> i64 {
     let nodes = config(&tree, log);
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
+    let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);
     let ctx = Ctx {
         log,
         job: system,
@@ -571,6 +622,8 @@ fn main() -> i64 {
         process_list,
         elf: Some(&elf),
         private: Some(&private),
+        storage: Cell::new(None),
+        wait: Some(&wait),
     };
     let mut children = match Children::new(nodes, false, CHILDREN_KEY) {
         Ok(c) => c,
@@ -586,7 +639,9 @@ fn main() -> i64 {
     let mut usage = UsageWatch::new(root);
     loop {
         usage.look(log);
-        let packet: Packet = match port_wait(port, usage.next) {
+        // What a start's wait held first, in order.
+        let next = held.borrow_mut().pop_front();
+        let packet: Packet = match next.map_or_else(|| port_wait(port, usage.next), Ok) {
             Ok(p) => p,
             // Time to look at the root job's usage again (at the loop's top).
             Err(Error::TimedOut) => continue,
@@ -597,8 +652,13 @@ fn main() -> i64 {
                 return 4;
             }
         };
-        if server.owns(packet.key) {
-            server.dispatch(&packet, &mut handler);
+        let boots = serving.borrow().0.owns(packet.key);
+        if boots {
+            let mut serving = serving.borrow_mut();
+            let (server, handler) = &mut *serving;
+            server.dispatch(&packet, handler);
+        } else if packet.key == WAIT_KEY {
+            // A wait's watch that fired after its wait ended: nothing to do.
         } else if packet.key == NSD_KEY {
             nsd_ended(log, nsd, system, port);
         } else if children.owns(packet.key) {

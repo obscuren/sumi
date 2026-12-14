@@ -10,7 +10,7 @@ use std::vec;
 use std::vec::Vec;
 
 use sumi_abi::{Error, Stamp};
-use sumi_proto::dir::{NODE, Open};
+use sumi_proto::dir::{self, NODE, Open};
 use sumi_proto::header::HEADER_LEN;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, from_error, kind};
 
@@ -18,7 +18,7 @@ use crate::CONNECTIONS_PER_APP;
 use crate::admission::{Admission, is_trusted_node, node_publication, serve_failure, trusted};
 use crate::server::{Next, Op};
 
-use super::handler::{open_msg, stamp, stamp_in};
+use super::handler::{open_msg, open_msg_mode, stamp, stamp_in};
 
 const NSD: u64 = 10;
 const CLIENT: u64 = 20;
@@ -50,6 +50,19 @@ fn admit_trusting(
         Ok(kind::FILE)
     });
     (result.map(|(open, _)| open.app), seen.get())
+}
+
+#[test]
+fn an_admitted_open_keeps_its_mode() {
+    let mut a = Admission::new();
+    let msg = open_msg_mode(dir::CREATE | dir::WRITE, 0o600, "new", None);
+    let seen = Cell::new(0);
+    let result = a.open(&msg, 1, false, false, &stamp(CLIENT), |open| {
+        seen.set(open.mode);
+        Ok(kind::FILE)
+    });
+    assert_eq!(result.map(|(open, _)| open.mode), Ok(0o600));
+    assert_eq!(seen.get(), 0o600);
 }
 
 #[test]
@@ -221,6 +234,37 @@ fn the_per_app_cap_refuses_the_65th() {
     a.closed(33);
     assert_eq!(a.count(33), CONNECTIONS_PER_APP - 1);
     assert_eq!(admit(&mut a, &msg, true, &stamp(NSD)).0, Ok(33));
+}
+
+/// A service may allow more than [`CONNECTIONS_PER_APP`] (phase 10 stage 3, item 7: `kurafsd`
+/// allows 256): 256 opens of one app are admitted, the 257th is refused with the cap's status
+/// before the handler is asked, and another app is still admitted.
+#[test]
+fn a_cap_of_256() {
+    let mut a = Admission::with_cap(256);
+    let msg = open_msg(0, "note", Some(stamp(33)));
+    for _ in 0..256 {
+        assert_eq!(admit(&mut a, &msg, true, &stamp(NSD)).0, Ok(33));
+    }
+    assert_eq!(a.count(33), 256);
+    let (app, seen) = admit(&mut a, &msg, true, &stamp(NSD));
+    assert_eq!((app, seen), (Err(from_error(Error::NoMemory)), None));
+    assert_eq!(admit(&mut a, &msg, false, &stamp(CLIENT)).0, Ok(CLIENT));
+}
+
+/// `Admission::new` keeps [`CONNECTIONS_PER_APP`] (64): `ramfsd` and every other service are
+/// unchanged.
+#[test]
+fn new_keeps_64() {
+    for mut a in [Admission::new(), Admission::default()] {
+        let msg = open_msg(0, "hello", None);
+        for _ in 0..64 {
+            assert_eq!(admit(&mut a, &msg, false, &stamp(CLIENT)).0, Ok(CLIENT));
+        }
+        let refused = admit(&mut a, &msg, false, &stamp(CLIENT)).0;
+        assert_eq!(refused, Err(from_error(Error::NoMemory)));
+        assert_eq!(a.count(CLIENT), CONNECTIONS_PER_APP);
+    }
 }
 
 /// Hardening §4.6: the allowance is the app's, not each process's. Two processes of app 7

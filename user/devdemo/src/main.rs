@@ -2,8 +2,8 @@
 //! `ns = /dev /svc/echo`. It shows the phase's services working together:
 //!
 //! 1. Opens `/dev/blk0` with `open_wait` for up to 10 s (the driver may still be coming up),
-//!    sends `GetInfo`, then reads sector 0 into an attached memory object and logs
-//!    `blk0: 8192 sectors, sector 0 "SUMI…"`. Its connection is closed after.
+//!    sends `GetInfo`, then reads sector 1 into an attached memory object and logs
+//!    `blk0: 131072 sectors, sector 1 "EFI PART"`. Its connection is closed after.
 //! 2. Calls `/svc/echo` with `ping` and logs `echo replied "ping"`.
 //! 3. Exits with 0.
 //!
@@ -87,9 +87,9 @@ fn status_of(reply: &[u8]) -> Status {
     Header::decode(reply).map_or_else(|s| s, |h| h.status)
 }
 
-/// The disk on `conn`: its sector count, and the first 4 bytes of sector 0 (read by DMA into
+/// The disk on `conn`: its sector count, and the first 8 bytes of sector 1 (read by DMA into
 /// a memory object attached for it, which is detached when it is closed).
-fn disk(conn: Handle) -> Result<(u64, [u8; 4]), String> {
+fn disk(conn: Handle) -> Result<(u64, [u8; 8]), String> {
     let mut msg = [0u8; 64];
     let mut reply = [0u8; 64];
     let n = GetInfo.encode(&mut msg).map_err(st)?;
@@ -119,15 +119,15 @@ fn disk(conn: Handle) -> Result<(u64, [u8; 4]), String> {
         let io = Io {
             id,
             offset: 0,
-            sector: 0,
+            sector: 1,
             count: 1,
         };
         let n = io.encode(block::READ, &mut msg).map_err(st)?;
         let status = status_of(request(conn, &mut msg[..n], &[], &mut reply)?);
         if status != OK {
-            return Err(format!("read sector 0: {}", st(status)));
+            return Err(format!("read sector 1: {}", st(status)));
         }
-        let mut head = [0u8; 4];
+        let mut head = [0u8; 8];
         vmo_read(vmo, 0, &mut head).map_err(|e| format!("vmo_read: {e:?}"))?;
         Ok((info.sectors, head))
     })();
@@ -162,11 +162,11 @@ fn main() -> i64 {
             Ok((sectors, head)) => {
                 let text: String = head
                     .iter()
-                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
+                    .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
                     .collect();
                 debug_format(
                     log,
-                    format_args!("blk0: {sectors} sectors, sector 0 \"{text}…\""),
+                    format_args!("blk0: {sectors} sectors, sector 1 \"{text}\""),
                 )
             }
             Err(e) => debug_format(log, format_args!("blk0: {e}")),

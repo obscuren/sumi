@@ -84,18 +84,21 @@
 //!    `ACCESS_DENIED`, and `List` still shows `i8042` running with its pid unchanged; the
 //!    control node is not reachable through the listing mount (`/svc/devices/admin` is
 //!    `NOT_FOUND`).
-//! 8. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
-//!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
+//! 8. `disk_info` (the disk is `/dev/blk0`, the 64 MiB Kura disk xtask writes): `GetInfo` is
+//!    131072 sectors of 512 bytes, not read-only.
 //!
 //!    8a. `drivers_in_devd_app` (the task 6 ruling: `devd` starts its drivers without
 //!    `JOB_NEW_APP`, since it holds no `APP`): the stamp on `/dev/blk0`'s `GetInfo` reply
 //!    (the `virtio-blk` driver, the pid `List` shows) has the app of the stamp on
 //!    `/svc/devices`' `List` reply (`devd`), from another pid; `/svc/echo`'s reply is
 //!    from another app (each supervised service is an app of its own).
-//! 9. `disk_read`: sector 7 reads `SUMI` and 7.
+//! 9. `disk_read`: sector 1 reads `EFI PART` (the GPT header).
 //! 10. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
+//!     `disk_write_needs_write_flag`: the same write on a connection opened without `WRITE` is
+//!     `AccessDenied`, and a read on it is `OK`.
 //! 11. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
-//!     connection (more than the queue holds at once) all complete with the disk's bytes;
+//!     connection (more than the queue holds at once) all complete with the bytes a one-by-one
+//!     read of the same sectors gave;
 //!     with 8 connections open a ninth open is `BUSY`.
 //! 12. `blk_driver_restart_mid_io` (Review Focus 3): 16 reads of 64 KiB sent without
 //!     waiting on each of 8 connections, then `Restart { name: "virtio-blk" }` on
@@ -246,8 +249,8 @@ const RESTART_NS: u64 = 10 * SECOND;
 /// How many times `blk_driver_restart_mid_io` restarts the disk driver at most: until a kill
 /// cuts off a read (under the driver's `max_restarts`, 5).
 const RESTART_ATTEMPTS: usize = 3;
-/// The virtio disk xtask writes: 8192 sectors, sector `n` starting with `SUMI` and `n`.
-const DISK_SECTORS: u64 = 8192;
+/// The virtio disk xtask writes: a Kura disk of 64 MiB, 131072 sectors.
+const DISK_SECTORS: u64 = 131_072;
 const SECTOR: usize = 512;
 /// One 64 KiB read (the most one request moves), in sectors.
 const IO_SECTORS: u32 = 128;
@@ -1369,8 +1372,13 @@ impl Blk {
     /// has not yet seen a connection this program just closed) and attaches a new object of
     /// `bytes` bytes.
     fn open(env: &Env, bytes: usize, end: u64) -> Result<Blk, String> {
+        Blk::open_with(env, bytes, end, 0)
+    }
+
+    /// As [`Blk::open`], with the open's `flags` (`dir::WRITE` to write).
+    fn open_with(env: &Env, bytes: usize, end: u64, flags: u32) -> Result<Blk, String> {
         let conn = loop {
-            match ns::open_wait(env.view, "/dev/blk0", 0, end) {
+            match ns::open_wait(env.view, "/dev/blk0", flags, end) {
                 Ok((conn, _)) => break conn,
                 Err(BUSY) if clock_get() < end => sleep(10 * MS),
                 Err(s) => return Err(format!("open /dev/blk0: {}", st(s))),
@@ -1471,19 +1479,19 @@ fn attach(conn: Handle, vmo: Handle) -> Result<u32, String> {
     }
 }
 
-/// Whether `bytes` (read from sector `first` on) are the disk's own: each sector starts with
-/// `SUMI` and its number, and the rest is zero.
-fn disk_bytes(first: u64, bytes: &[u8]) -> Result<(), String> {
-    for (i, sector) in bytes.chunks(SECTOR).enumerate() {
-        let n = first + i as u64;
-        let mut want = [0u8; SECTOR];
-        want[..4].copy_from_slice(b"SUMI");
-        want[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-        ensure(sector == &want[..sector.len()], || {
-            format!("sector {n} reads {:x?}", &sector[..8.min(sector.len())])
-        })?;
+/// The disk's bytes from sector `first` on, `READS_IN_FLIGHT` times 64 KiB of them, read one
+/// request at a time: what the reads in flight must also give (the disk is a Kura disk, whose
+/// bytes the test does not know).
+fn disk_reference(env: &Env, first: u64) -> Result<Vec<u8>, String> {
+    let blk = Blk::open(env, IO_BYTES, deadline())?;
+    let mut want = Vec::new();
+    for i in 0..READS_IN_FLIGHT {
+        let sector = first + (i * IO_SECTORS as usize) as u64;
+        let status = blk.io(block::READ, 0, sector, IO_SECTORS)?;
+        ensure(status == OK, || format!("read sector {sector}: {}", st(status)))?;
+        want.extend(blk.bytes(0, IO_BYTES)?);
     }
-    Ok(())
+    Ok(want)
 }
 
 fn disk_info(env: &Env) -> Result<(), String> {
@@ -1566,17 +1574,14 @@ fn drivers_in_devd_app(env: &Env) -> Result<(), String> {
 
 fn disk_read(env: &Env) -> Result<(), String> {
     let blk = Blk::open(env, PAGE, deadline())?;
-    let status = blk.io(block::READ, 0, 7, 1)?;
-    ensure(status == OK, || format!("read sector 7: {}", st(status)))?;
+    let status = blk.io(block::READ, 0, 1, 1)?;
+    ensure(status == OK, || format!("read sector 1: {}", st(status)))?;
     let bytes = blk.bytes(0, 8)?;
-    ensure(
-        bytes[..4] == *b"SUMI" && bytes[4..8] == 7u32.to_le_bytes(),
-        || format!("sector 7 reads {bytes:x?}"),
-    )
+    ensure(bytes == *b"EFI PART", || format!("sector 1 reads {bytes:x?}"))
 }
 
 fn disk_write_flush(env: &Env) -> Result<(), String> {
-    let blk = Blk::open(env, 2 * PAGE, deadline())?;
+    let blk = Blk::open_with(env, 2 * PAGE, deadline(), dir::WRITE)?;
     let pattern: Vec<u8> = (0..SECTOR).map(|i| (i * 13 + 5) as u8).collect();
     vmo_write(blk.vmo, 0, &pattern).map_err(|e| format!("vmo_write: {e:?}"))?;
     let status = blk.io(block::WRITE, 0, WRITE_SECTOR, 1)?;
@@ -1593,6 +1598,21 @@ fn disk_write_flush(env: &Env) -> Result<(), String> {
     let back = blk.bytes(PAGE as u64, SECTOR)?;
     ensure(back == pattern, || {
         format!("sector 100 reads back {:x?}", &back[..8])
+    })
+}
+
+/// An open of `/dev/blk0` without `WRITE`: a write to sector 100 is `AccessDenied`, a read
+/// still works.
+fn disk_write_needs_write_flag(env: &Env) -> Result<(), String> {
+    let blk = Blk::open(env, PAGE, deadline())?;
+    let status = blk.io(block::WRITE, 0, WRITE_SECTOR, 1)?;
+    let denied = from_error(Error::AccessDenied);
+    ensure(status == denied, || {
+        format!("write without WRITE: {}, not AccessDenied", st(status))
+    })?;
+    let status = blk.io(block::READ, 0, WRITE_SECTOR, 1)?;
+    ensure(status == OK, || {
+        format!("read without WRITE: {}", st(status))
     })
 }
 
@@ -1642,11 +1662,13 @@ fn next_reply(conn: Handle, end: u64) -> Result<Option<Header>, String> {
     }
 }
 
-/// Whether read `i` of [`send_reads`] (from sector `first`) landed in `blk`'s object.
-fn check_read(blk: &Blk, first: u64, i: usize) -> Result<(), String> {
+/// Whether read `i` of [`send_reads`] landed in `blk`'s object as `want` (the
+/// [`disk_reference`] of its first sector) has it.
+fn check_read(blk: &Blk, want: &[u8], i: usize) -> Result<(), String> {
     let bytes = blk.bytes((i * IO_BYTES) as u64, IO_BYTES)?;
-    disk_bytes(first + i as u64 * u64::from(IO_SECTORS), &bytes)
-        .map_err(|e| format!("read {i}: {e}"))
+    ensure(bytes == want[i * IO_BYTES..(i + 1) * IO_BYTES], || {
+        format!("read {i} differs from the reference read")
+    })
 }
 
 fn disk_rules(env: &Env) -> Result<(), String> {
@@ -1659,6 +1681,7 @@ fn disk_rules(env: &Env) -> Result<(), String> {
     })?;
     // 16 reads of 64 KiB in flight on one connection: more than the queue holds at once.
     let first = 1024;
+    let want = disk_reference(env, first)?;
     send_reads(&blk, first)?;
     let mut seen = Vec::new();
     while seen.len() < READS_IN_FLIGHT {
@@ -1673,7 +1696,7 @@ fn disk_rules(env: &Env) -> Result<(), String> {
         seen.push(i);
     }
     for i in 0..READS_IN_FLIGHT {
-        check_read(&blk, first, i)?;
+        check_read(&blk, &want, i)?;
     }
     drop(blk);
     // With 8 connections open, a ninth is BUSY.
@@ -1740,6 +1763,13 @@ fn blk_driver_restart_mid_io(env: &Env) -> Result<(), String> {
 /// connection closes first; the restarted driver then serves again.
 fn restart_mid_io(env: &Env, ctl: Handle) -> Result<usize, String> {
     let first = 4096;
+    let want = disk_reference(env, first)?;
+    let sector7 = {
+        let blk = Blk::open(env, PAGE, deadline())?;
+        let status = blk.io(block::READ, 0, 7, 1)?;
+        ensure(status == OK, || format!("read sector 7: {}", st(status)))?;
+        blk.bytes(0, SECTOR)?
+    };
     let mut blks = Vec::new();
     for _ in 0..BLK_MAX_CLIENTS {
         blks.push(Blk::open(env, READS_IN_FLIGHT * IO_BYTES, deadline())?);
@@ -1768,7 +1798,7 @@ fn restart_mid_io(env: &Env, ctl: Handle) -> Result<usize, String> {
             ensure(header.status == OK, || {
                 format!("connection {c}: read {i}: {}", st(header.status))
             })?;
-            check_read(blk, first, i).map_err(|e| format!("connection {c}: {e}"))?;
+            check_read(blk, &want, i).map_err(|e| format!("connection {c}: {e}"))?;
             seen.push(i);
         }
         done += seen.len();
@@ -1780,7 +1810,9 @@ fn restart_mid_io(env: &Env, ctl: Handle) -> Result<usize, String> {
     ensure(status == OK, || {
         format!("read sector 7 after the restart: {}", st(status))
     })?;
-    disk_bytes(7, &blk.bytes(0, SECTOR)?)?;
+    ensure(blk.bytes(0, SECTOR)? == sector7, || {
+        "sector 7 reads differently after the restart".to_string()
+    })?;
     Ok(BLK_MAX_CLIENTS * READS_IN_FLIGHT - done)
 }
 
@@ -2480,7 +2512,7 @@ fn main() -> i64 {
         app,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 29] = [
+    let checks: [(&str, Check); 30] = [
         ("boot_listing", boot_listing),
         ("boot_copies_are_frozen", boot_copies_are_frozen),
         ("narrowing", narrowing),
@@ -2500,6 +2532,7 @@ fn main() -> i64 {
         ("drivers_in_devd_app", drivers_in_devd_app),
         ("disk_read", disk_read),
         ("disk_write_flush", disk_write_flush),
+        ("disk_write_needs_write_flag", disk_write_needs_write_flag),
         ("disk_rules", disk_rules),
         ("blk_driver_restart_mid_io", blk_driver_restart_mid_io),
         ("input", input),

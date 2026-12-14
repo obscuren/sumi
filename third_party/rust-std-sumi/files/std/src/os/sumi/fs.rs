@@ -80,6 +80,22 @@ impl DirBuilderExt for fs::DirBuilder {
     }
 }
 
+/// Sumi's additions to [`fs::OpenOptions`].
+pub impl(self) trait OpenOptionsExt {
+    /// The mode of a file that `create` or `create_new` makes (`0o644` unless set; Sumi's
+    /// `std` has no umask). It is sent with the open, so the file never exists with another
+    /// mode. The server keeps only the permission bits (`0o777`), and ignores it for a file
+    /// that is there already.
+    fn mode(&mut self, mode: u32) -> &mut Self;
+}
+
+impl OpenOptionsExt for fs::OpenOptions {
+    fn mode(&mut self, mode: u32) -> &mut fs::OpenOptions {
+        self.as_inner_mut().mode(mode);
+        self
+    }
+}
+
 /// Sumi's additions to [`fs::File`] (phase 7.6).
 pub impl(self) trait FileExt {
     /// Sets the file's time of the last change to the time now, as its server tells it

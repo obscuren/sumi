@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 
 use sumi_blk::{Blk, Disk, MAX_OBJECT_BYTES, QUEUE_SIZE, Release, SECTOR, negotiate};
 use sumi_proto::device::{BARS, BarKind, Bus, DeviceInfo};
+use sumi_proto::dir;
 use sumi_proto::{Status, from_error};
 use sumi_rt::driver::{
     Dma, Irq, Mmio, VirtioCommon, holds_no_namespace, raise_priority, take_device,
@@ -308,6 +309,11 @@ impl Driver<'_> {
 }
 
 impl Handler for Driver<'_> {
+    /// `WRITE` is honoured: [`Blk`] refuses writes on a client not opened with it.
+    fn open_flags(&self) -> u32 {
+        dir::NODE | dir::DIRECTORY | dir::WRITE
+    }
+
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
         self.blk.open(open.from, open.conn, open.path, open.flags)
     }

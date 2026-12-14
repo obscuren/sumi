@@ -82,9 +82,27 @@ pub fn open_flags(path: &str, flags: u32) -> io::Result<(OwnedHandle, u32)> {
     open_until(path, flags, WAIT_FOREVER)
 }
 
+/// [`open_flags`] with the `mode` a `CREATE` gives the file (`std::fs::OpenOptions`'s).
+pub fn open_flags_mode(path: &str, flags: u32, mode: u16) -> io::Result<(OwnedHandle, u32)> {
+    open_mode_until(path, flags, mode, WAIT_FOREVER)
+}
+
 /// [`open_flags`] giving up (`TimedOut`) once the monotonic clock reaches `deadline`
 /// ([`WAIT_FOREVER`]: never). Only the PAL's own clock read uses a deadline (ruling H20).
 pub(crate) fn open_until(path: &str, flags: u32, deadline: u64) -> io::Result<(OwnedHandle, u32)> {
+    open_mode_until(path, flags, CREATE_MODE, deadline)
+}
+
+/// The mode of a file an open makes unless `OpenOptionsExt::mode` says otherwise: what every
+/// program has seen from the servers (Sumi's `std` has no umask).
+pub(crate) const CREATE_MODE: u16 = 0o644;
+
+fn open_mode_until(
+    path: &str,
+    flags: u32,
+    mode: u16,
+    deadline: u64,
+) -> io::Result<(OwnedHandle, u32)> {
     let Some(root) = startup::std_handle(startup::NS) else {
         return Err(io::const_error!(
             io::ErrorKind::NotFound,
@@ -93,6 +111,7 @@ pub(crate) fn open_until(path: &str, flags: u32, deadline: u64) -> io::Result<(O
     };
     let open = Open {
         flags,
+        mode,
         path,
         on_behalf_of: None,
     };
@@ -482,10 +501,10 @@ pub(crate) fn read_at(
 /// in the server's order.
 pub(crate) fn read_dir(conn: Handle) -> io::Result<Vec<(Vec<u8>, u32)>> {
     let mut entries = Vec::new();
-    let mut reply = vec![0u8; HEADER_LEN + 6 + READ_DIR_MAX];
+    let mut reply = vec![0u8; HEADER_LEN + 10 + READ_DIR_MAX];
     let mut cursor = 0;
     for _ in 0..READ_DIR_ROUNDS {
-        let mut request = [0u8; HEADER_LEN + 4];
+        let mut request = [0u8; HEADER_LEN + 8];
         let n = ReadDir { cursor }
             .encode(&mut request)
             .map_err(status_error)?;
@@ -518,7 +537,7 @@ const NO_MEMORY: Status = from_error(Error::NoMemory);
 /// ruling K5): `NOT_FOUND` → `NotFound`, `NOT_DIR` → `NotADirectory`, `BAD_PATH` →
 /// `InvalidInput`, access denied (the kernel's `AccessDenied` passed through) →
 /// `PermissionDenied`, `UNSUPPORTED` → `Unsupported`, `BUSY` → `ResourceBusy`, `NO_SPACE` →
-/// `StorageFull`, `EXISTS` → `AlreadyExists`, `NOT_EMPTY` → `DirectoryNotEmpty`, the
+/// `StorageFull`, `EXISTS` → `AlreadyExists`, `CROSS_DEVICE` → `CrossesDevices`, `NOT_EMPTY` → `DirectoryNotEmpty`, the
 /// kernel's `Invalid` → `InvalidInput`, `TimedOut` → `TimedOut`, `PeerClosed` → `BrokenPipe`,
 /// `NoMemory` → `OutOfMemory`, `not enough memory` (phase 7.6: the words a kernel `NoMemory`
 /// reads as too, `error.rs`); every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`,
@@ -536,6 +555,9 @@ pub fn status_error(status: Status) -> io::Error {
         sumi_proto::BUSY => io::const_error!(ResourceBusy, "the resource has its one user already"),
         sumi_proto::NO_SPACE => io::const_error!(StorageFull, "no room left (for this user)"),
         sumi_proto::EXISTS => io::const_error!(AlreadyExists, "something is there already"),
+        sumi_proto::CROSS_DEVICE => {
+            io::const_error!(CrossesDevices, "the paths are on different volumes")
+        }
         sumi_proto::NOT_EMPTY => io::const_error!(DirectoryNotEmpty, "the directory is not empty"),
         ACCESS_DENIED => io::const_error!(PermissionDenied, "access denied"),
         INVALID => io::const_error!(InvalidInput, "a request the server refuses as invalid"),

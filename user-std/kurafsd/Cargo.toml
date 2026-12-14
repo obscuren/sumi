@@ -1,0 +1,37 @@
+[package]
+name = "kurafsd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The Kura Filesystem service (phase 10 stage 3): serves `/home`, `/etc` and `/var` from the
+# Kura pool on `/dev/blk0` (or, with no pool there, one in RAM, lost at every start). The tree,
+# the rule F1, homes and the commit policy are `sumi-kurafs-serve`'s (host-tested); this binary
+# holds the wire, the block adapter (`blk.rs`, host-tested with a fake driver), the memory
+# disk, the clock and the commit timer.
+
+[[bin]]
+name = "kurafsd"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-kurafs = { path = "../../crates/sumi-kurafs" }
+sumi-kurafs-serve = { path = "../../crates/sumi-kurafs-serve" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-ramfs = { path = "../../crates/sumi-ramfs" }
+
+# The system calls and the namespace client: only on Sumi (the block adapter is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# The open allowance's measurement (`open.rs`'s host test) goes through the server's admission.
+[dev-dependencies]
+sumi-ns = { path = "../../crates/sumi-ns" }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

@@ -1,0 +1,494 @@
+//! The wire: the requests on each connection ([`Kurafsd`], the `sumi_rt::serve::Handler`).
+//! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
+//! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules.
+
+use std::collections::BTreeMap;
+
+use sumi_kurafs_serve::{Fs, Node, STORAGE_PREFIX, SkelEntry};
+use sumi_proto::dir::{self, Entry, Mkdir, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
+use sumi_proto::file::{
+    self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SET_TIMES_NOW, SetSize,
+    SetTimes, Stat, StatReply, Sync, Write, WriteReply,
+};
+use sumi_proto::header::{HEADER_LEN, Header, set_txid};
+use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
+use sumi_proto::storage::{OPEN_STORAGE, OpenStorage};
+use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
+use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
+use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
+use sumi_rt::supervise::StatusName;
+use sumi_rt::{
+    Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze, vmo_write,
+};
+
+use crate::open::{At, Conn, OpenArgs, storage_node};
+use crate::{PoolDisk, now};
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+/// The service's state between requests.
+pub struct Kurafsd {
+    pub log: Handle,
+    pub fs: Fs<PoolDisk>,
+    /// The skeleton a new home gets, read once at start: what `REMOVE_HOME` compares with.
+    pub skel: Vec<SkelEntry>,
+    pub conns: BTreeMap<u64, Conn>,
+    /// The code authority (snapshots); none: `GET_SNAPSHOT` is `UNSUPPORTED`.
+    pub code: Option<Handle>,
+    /// The `SYNC`s waiting for the commit after the drain, and their headers.
+    pub syncs: Vec<(u64, Header)>,
+    /// The storage ends an `OPEN_STORAGE` opened, waiting for the server to adopt them
+    /// ([`Kurafsd::adopt_storage`], right after the request's packet).
+    pub adopting: Vec<Adopting>,
+}
+
+/// A storage end to serve (Task 11): the storage connection `conn` and the request's
+/// `header` it answers, the end, the service's name and its volume's root.
+pub struct Adopting {
+    conn: u64,
+    header: Header,
+    end: Handle,
+    name: String,
+    node: Node,
+}
+
+/// A whole reply with the request's `txid`: `len` bytes at most, written by `encode`; a status
+/// reply if it does not encode.
+fn reply_with(
+    header: &Header,
+    len: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> Reply {
+    let mut bytes = vec![0u8; len];
+    match encode(&mut bytes) {
+        Ok(n) => {
+            bytes.truncate(n);
+            let _ = set_txid(&mut bytes, header.txid);
+            Reply {
+                bytes,
+                handles: Vec::new(),
+            }
+        }
+        Err(status) => Reply::status(header, status),
+    }
+}
+
+fn status(header: &Header, result: Result<(), Status>) -> Reply {
+    Reply::status(header, result.err().unwrap_or(OK))
+}
+
+fn denied() -> Status {
+    from_error(Error::AccessDenied)
+}
+
+impl Kurafsd {
+    fn say(&self, args: std::fmt::Arguments) {
+        let _ = debug_format(self.log, args);
+    }
+
+    /// A directory connection's request; every change goes through `with_room`.
+    fn dir_request(&mut self, node: Node, who: &Who, header: &Header, msg: &[u8]) -> Reply {
+        let t = now();
+        let fs = &mut self.fs;
+        match header.ordinal {
+            dir::READ_DIR => match ReadDir::decode(msg) {
+                Ok(r) => match fs.read_dir(node, who, r.cursor, dir::READ_DIR_MAX) {
+                    Ok((names, next_cursor)) => {
+                        let reply = ReadDirReply {
+                            next_cursor,
+                            entries: names
+                                .iter()
+                                .map(|(name, kind)| Entry {
+                                    kind: *kind,
+                                    name: name.as_str(),
+                                })
+                                .collect(),
+                        };
+                        reply_with(header, HEADER_LEN + 10 + dir::READ_DIR_MAX, |b| {
+                            reply.encode(b)
+                        })
+                    }
+                    Err(s) => Reply::status(header, s),
+                },
+                Err(s) => Reply::status(header, s),
+            },
+            dir::MKDIR => status(
+                header,
+                Mkdir::decode(msg).and_then(|m| {
+                    fs.with_room(t, |fs| fs.mkdir(node, m.path, m.mode, who, t))
+                        .map(drop)
+                }),
+            ),
+            dir::UNLINK => status(
+                header,
+                Unlink::decode(msg)
+                    .and_then(|m| fs.with_room(t, |fs| fs.unlink(node, m.path, who, t))),
+            ),
+            dir::RENAME => status(
+                header,
+                Rename::decode(msg)
+                    .and_then(|m| fs.with_room(t, |fs| fs.rename(node, m.from, m.to, who, t))),
+            ),
+            dir::SET_MODE => status(
+                header,
+                SetMode::decode(msg)
+                    .and_then(|m| fs.with_room(t, |fs| fs.set_mode(node, m.path, m.mode, who, t))),
+            ),
+            file::STAT => self.stat(node, header, msg),
+            _ => Reply::status(header, UNSUPPORTED),
+        }
+    }
+
+    /// A homes connection's request (phase 7.6): decided by holding the connection, never by a
+    /// uid (N10). Each logs one line.
+    fn homes_request(&mut self, header: &Header, msg: &[u8]) -> Reply {
+        let t = now();
+        let done = match header.ordinal {
+            MAKE_HOME => MakeHome::decode(msg).map(|m| {
+                let (fs, skel) = (&mut self.fs, &self.skel);
+                let made =
+                    fs.with_room(t, |fs| fs.make_home(m.name, m.uid, m.gid, skel, m.again, t));
+                match made {
+                    Ok(()) => self.say(format_args!("made /home/{} for uid {}", m.name, m.uid)),
+                    Err(s) => self.say(format_args!(
+                        "/home/{} for uid {}: {}",
+                        m.name,
+                        m.uid,
+                        StatusName(s)
+                    )),
+                }
+                made
+            }),
+            REMOVE_HOME => RemoveHome::decode(msg).map(|m| {
+                let (fs, skel) = (&mut self.fs, &self.skel);
+                let removed =
+                    fs.with_room(t, |fs| fs.remove_home(m.name, m.uid, m.recursive, skel, t));
+                match removed {
+                    Ok(()) => self.say(format_args!("removed /home/{}", m.name)),
+                    Err(s) => {
+                        self.say(format_args!("removing /home/{}: {}", m.name, StatusName(s)))
+                    }
+                }
+                removed
+            }),
+            _ => Err(UNSUPPORTED),
+        };
+        status(header, done.and_then(|r| r))
+    }
+
+    /// A storage connection's request (Task 11): `OPEN_STORAGE` with its one handle (closed on
+    /// any refusal), anything else `UNSUPPORTED`. Holding the connection is the authority
+    /// (N10). The volume `service/NAME` is made only if it is missing, a change through
+    /// `with_room`; opening one that is there changes nothing (no commit comes of it). The end
+    /// then waits in `adopting` for [`Kurafsd::adopt_storage`], which answers (`None` here).
+    fn storage_request(
+        &mut self,
+        conn: u64,
+        header: &Header,
+        msg: &[u8],
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        if header.ordinal != OPEN_STORAGE {
+            close(handles);
+            return Some(Reply::status(header, UNSUPPORTED));
+        }
+        let (request, end) = match (OpenStorage::decode(msg), handles) {
+            (Ok(request), &[end]) => (request, end),
+            (Err(s), _) => {
+                close(handles);
+                return Some(Reply::status(header, s));
+            }
+            (Ok(_), _) => {
+                close(handles);
+                return Some(Reply::status(header, BAD_MESSAGE));
+            }
+        };
+        let t = now();
+        let name = request.name;
+        let volume = format!("{STORAGE_PREFIX}{name}");
+        let there = matches!(self.fs.pool_mut().volume(&volume), Ok(Some(_)));
+        let opened = if there {
+            self.fs.open_storage(name, t)
+        } else {
+            self.fs.with_room(t, |fs| fs.open_storage(name, t))
+        };
+        match opened {
+            Ok(node) => {
+                self.adopting.push(Adopting {
+                    conn,
+                    header: *header,
+                    end,
+                    name: name.to_string(),
+                    node,
+                });
+                None
+            }
+            Err(s) => {
+                close(&[end]);
+                self.say(format_args!("storage for {name}: {}", StatusName(s)));
+                Some(Reply::status(header, s))
+            }
+        }
+    }
+
+    /// Serves the storage ends the last packet's request opened (Task 11), each as a node
+    /// connection on its volume's root (`Server::adopt_node`, counted for the storage
+    /// connection's app: `init`'s), and answers each request: `storage for {name} opened`, or
+    /// the adoption's status with the end closed.
+    pub fn adopt_storage(&mut self, server: &mut Server) {
+        for a in std::mem::take(&mut self.adopting) {
+            let key = server.next_key();
+            let status = match server.adopt_node(a.end, a.conn) {
+                Ok(()) => {
+                    self.conns.insert(key, storage_node(a.node));
+                    self.say(format_args!("storage for {} opened", a.name));
+                    OK
+                }
+                Err(s) => {
+                    close(&[a.end]);
+                    self.say(format_args!("storage for {}: {}", a.name, StatusName(s)));
+                    s
+                }
+            };
+            server.send_reply(a.conn, Reply::status(&a.header, status), self);
+        }
+    }
+
+    fn stat(&mut self, node: Node, header: &Header, msg: &[u8]) -> Reply {
+        match Stat::decode(msg).and_then(|_| self.fs.stat(node)) {
+            Ok(st) => reply_with(header, StatReply::LEN, |b| {
+                StatReply {
+                    size: st.size,
+                    kind: st.kind,
+                    uid: st.uid,
+                    gid: st.gid,
+                    mode: st.mode,
+                    mtime_ns: st.mtime_ns,
+                    file_id: st.file_id,
+                    service_id: st.service_id,
+                }
+                .encode(b)
+            }),
+            Err(s) => Reply::status(header, s),
+        }
+    }
+
+    /// A file connection's request (`None`: a `SYNC`, answered after the drain's commit).
+    fn file_request(&mut self, conn: u64, c: &Conn, header: &Header, msg: &[u8]) -> Option<Reply> {
+        let Conn {
+            at: At::Tree(node), ..
+        } = *c
+        else {
+            return Some(Reply::status(header, UNSUPPORTED));
+        };
+        let t = now();
+        let fs = &mut self.fs;
+        Some(match header.ordinal {
+            file::STAT => self.stat(node, header, msg),
+            file::READ => match Read::decode(msg) {
+                Ok(_) if !c.read => Reply::status(header, denied()),
+                Ok(r) => match fs.read(node, r.offset, (r.len as usize).min(READ_MAX)) {
+                    Ok(data) => reply_with(header, HEADER_LEN + 4 + data.len(), |b| {
+                        ReadReply { bytes: &data }.encode(b)
+                    }),
+                    Err(s) => Reply::status(header, s),
+                },
+                Err(s) => Reply::status(header, s),
+            },
+            file::WRITE => match Write::decode(msg) {
+                Ok(_) if !c.write => Reply::status(header, denied()),
+                Ok(w) => match fs.with_room(t, |fs| fs.write(node, w.offset, w.bytes, t)) {
+                    // At most WRITE_MAX (32 KiB): fits.
+                    Ok(n) => reply_with(header, HEADER_LEN + 4, |b| {
+                        WriteReply { written: n as u32 }.encode(b)
+                    }),
+                    Err(s) => Reply::status(header, s),
+                },
+                Err(s) => Reply::status(header, s),
+            },
+            file::SET_SIZE => match SetSize::decode(msg) {
+                Ok(_) if !c.write => Reply::status(header, denied()),
+                Ok(s) => status(header, fs.with_room(t, |fs| fs.set_size(node, s.size, t))),
+                Err(s) => Reply::status(header, s),
+            },
+            // Linux's rule (`Fs::set_mtime`, invariant F1).
+            file::SET_TIMES => status(
+                header,
+                SetTimes::decode(msg).and_then(|st| {
+                    let when = (st.mtime_ns != SET_TIMES_NOW).then_some(st.mtime_ns);
+                    fs.with_room(t, |fs| fs.set_mtime(node, &c.who, when, c.write, t))
+                }),
+            ),
+            file::SYNC => match Sync::decode(msg) {
+                Ok(_) => {
+                    self.syncs.push((conn, *header));
+                    return None;
+                }
+                Err(s) => Reply::status(header, s),
+            },
+            _ => Reply::status(header, UNSUPPORTED),
+        })
+    }
+
+    /// A file connection's `GetSnapshot` with its `handles` (which must be exactly the quota;
+    /// closed either way), as `ramfsd`'s: a copy into a new memory object the asker's quota
+    /// pays for, frozen with the code authority, only with execute permission. Kura has no
+    /// per-user quota yet, so nothing is charged to the file's owner.
+    fn snapshot(&mut self, c: &Conn, header: &Header, msg: &[u8], handles: &[Handle]) -> Reply {
+        let quota = match (self.code, GetSnapshot::decode(msg), handles) {
+            (None, _, _) => Err(UNSUPPORTED),
+            (_, Err(s), _) => Err(s),
+            (Some(code), Ok(_), &[quota]) => Ok((code, quota)),
+            _ => Err(BAD_MESSAGE),
+        };
+        let made = match quota {
+            Ok((code, quota)) => {
+                let made = self.make_snapshot(c, code, quota);
+                close(&[quota]);
+                made
+            }
+            Err(s) => {
+                close(handles);
+                Err(s)
+            }
+        };
+        let (object, size) = match made {
+            Ok(made) => made,
+            Err(s) => return Reply::status(header, s),
+        };
+        let mut reply = reply_with(header, HEADER_LEN + 8, |b| {
+            GetSnapshotReply { size }.encode(b)
+        });
+        match object {
+            Some(object) if reply.bytes.len() == HEADER_LEN + 8 => reply.handles.push(object),
+            Some(object) => close(&[object]),
+            None => {}
+        }
+        reply
+    }
+
+    /// The snapshot of the file `c` reaches, made against `quota` and frozen with `code`, and
+    /// the file's size: `None` for an empty file. The quota stays the caller's to close.
+    fn make_snapshot(
+        &mut self,
+        c: &Conn,
+        code: Handle,
+        quota: Handle,
+    ) -> Result<(Option<Handle>, u64), Status> {
+        let At::Tree(node) = c.at else {
+            return Err(UNSUPPORTED);
+        };
+        if !c.read {
+            return Err(denied());
+        }
+        let size = self.fs.snapshot_allowed(node, &c.who)?;
+        if size == 0 {
+            return Ok((None, 0));
+        }
+        let pages = size.div_ceil(PAGE as u64) * PAGE as u64;
+        let vmo = vmo_create_charged(quota, pages).map_err(|e| match e {
+            Error::NoMemory => NO_SPACE,
+            e => from_error(e),
+        })?;
+        let frozen = self
+            .fill(node, vmo, size)
+            .and_then(|()| vmo_freeze(code, vmo).map_err(from_error));
+        close(&[vmo]);
+        frozen.map(|frozen| (Some(frozen), size))
+    }
+
+    /// Writes the `size` bytes of the file `node` into `vmo` from its start, in pieces of at
+    /// most `READ_MAX`; what lies after them stays the zeros the object was born with.
+    fn fill(&mut self, node: Node, vmo: Handle, size: u64) -> Result<(), Status> {
+        let mut at = 0;
+        while at < size {
+            let piece = self.fs.read(node, at, READ_MAX)?;
+            if piece.is_empty() {
+                break;
+            }
+            vmo_write(vmo, at, &piece).map_err(from_error)?;
+            at += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+impl Handler for Kurafsd {
+    /// Every flag: it writes, makes and cuts files (the homes node ignores them).
+    fn open_flags(&self) -> u32 {
+        dir::OPEN_FLAGS
+    }
+
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        let args = OpenArgs {
+            from: open.from,
+            conn: open.conn,
+            path: open.path,
+            flags: open.flags,
+            mode: open.mode,
+            on_behalf_of: open.on_behalf_of,
+        };
+        crate::open::open(&mut self.fs, &mut self.conns, &args, now)
+    }
+
+    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+        let header = match Header::decode(msg) {
+            Ok(h) => h,
+            Err(_) => {
+                close(handles);
+                return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+            }
+        };
+        // Taken out while it is served, so the tree can be changed; put back after.
+        let Some(c) = self.conns.remove(&conn) else {
+            close(handles);
+            return None;
+        };
+        let tree = matches!(c.at, At::Tree(_));
+        // Only a file's `GetSnapshot` carries a handle (its quota), and a storage connection's
+        // requests theirs (`OPEN_STORAGE`'s end); any other request's are closed unread.
+        let snapshot = tree && c.kind == kind::FILE && header.ordinal == file::GET_SNAPSHOT;
+        let storage = c.at == At::Storage;
+        if !snapshot && !storage {
+            close(handles);
+        }
+        // Requests that may grow the heap find room first (a heap that cannot grow answers
+        // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
+        let probed = match c.at {
+            At::Tree(_) if needs_heap_room(c.kind, header.ordinal) => heap_room(),
+            At::Homes if header.ordinal == MAKE_HOME => heap_room(),
+            At::Storage if header.ordinal == OPEN_STORAGE => heap_room(),
+            _ => Ok(()),
+        };
+        let reply = match (probed, c.at) {
+            (Err(s), _) => {
+                if snapshot || storage {
+                    close(handles);
+                }
+                Some(Reply::status(&header, s))
+            }
+            (Ok(()), At::Homes) => Some(self.homes_request(&header, msg)),
+            (Ok(()), At::Storage) => self.storage_request(conn, &header, msg, handles),
+            (Ok(()), At::TreeNode(_) | At::AdminNode | At::StorageNode) => {
+                Some(Reply::status(&header, UNSUPPORTED))
+            }
+            (Ok(()), At::Tree(node)) if c.kind == kind::DIR => {
+                Some(self.dir_request(node, &c.who, &header, msg))
+            }
+            (Ok(()), At::Tree(_)) if snapshot => Some(self.snapshot(&c, &header, msg, handles)),
+            (Ok(()), At::Tree(_)) => self.file_request(conn, &c, &header, msg),
+        };
+        self.conns.insert(conn, c);
+        reply
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.conns.remove(&conn);
+        // A sync whose connection went needs no answer.
+        self.syncs.retain(|&(c, _)| c != conn);
+    }
+}

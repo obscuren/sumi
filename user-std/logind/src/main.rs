@@ -184,6 +184,7 @@ mod program {
                         channel_create().map_err(|e| format!("channel: {e:?}"))?;
                     let open = Open {
                         flags: 0,
+                        mode: 0,
                         path: self.path,
                         on_behalf_of: None,
                     };
@@ -709,9 +710,9 @@ mod program {
             job,
             slots: Vec::new(),
             authority,
-            zone: logind::dialogue::session_zone(
-                std::fs::read(sumi_config::console::PATH).map_err(|e| e.to_string()),
-            ),
+            zone: logind::dialogue::session_zone(sumi_config::console::read_conf(|path| {
+                std::fs::read(path).map_err(|e| e.to_string())
+            })),
             password_idle_ns: logind::dialogue::idle_from_args(
                 std::env::args()
                     .skip(1)

@@ -204,6 +204,9 @@ pub struct CheckReport {
     pub leaked: u64,
     /// Blocks needed and free, or needed twice.
     pub doubly_used: u64,
+    /// Live volumes whose `next_obj` is at or below their highest object: the next create would
+    /// meet an object in use (item 30).
+    pub next_obj_behind: u64,
 }
 
 impl CheckReport {
@@ -212,6 +215,7 @@ impl CheckReport {
         self.damaged.is_empty()
             && self.leaked == 0
             && self.doubly_used == 0
+            && self.next_obj_behind == 0
             && self.free_recorded == self.free_recomputed
     }
 }
@@ -837,6 +841,15 @@ impl<D: Disk> Pool<D> {
             }
             self.rewrite_pages(&w.bad_pages);
         }
+        let mut next_obj_behind = 0u64;
+        for v in self.vols.live.values_mut() {
+            // A tree that does not read is named by the walk; here it counts as not behind.
+            if let Ok(Some(k)) = v.tree.last_key(&mut self.cache, &mut self.store)
+                && k.obj >= v.next_obj
+            {
+                next_obj_behind += 1;
+            }
+        }
         Ok(CheckReport {
             blocks_verified: w.verified,
             repaired: w.repaired.iter().copied().collect(),
@@ -845,6 +858,7 @@ impl<D: Disk> Pool<D> {
             free_recomputed,
             leaked,
             doubly_used: doubly.saturating_add(w.doubly),
+            next_obj_behind,
         })
     }
 

@@ -312,8 +312,8 @@ pub enum Ramdisk {
     /// ([`crate::doom::configured`]), and a local build only (invariant T6): the login image
     /// itself has no room for them.
     Doom,
-    /// The Kura boot's (phase 10 stage 2, Task C1): its test program, `kuratest`, and
-    /// `user/testconf/kura.conf`. Its boot's disk is a Kura disk (`kura_boot_files`).
+    /// The Kura boot's (phase 10 stage 2, Task C1; stage 3, Task 8): `kurafsd`, its test
+    /// client `kurafstest`, and `user/testconf/kura.conf`. Its boot's disk is a Kura disk.
     Kura,
 }
 
@@ -529,6 +529,47 @@ pub struct Image {
     initrd: Vec<u8>,
     /// The system image ([`sysimage`]), the second boot module.
     sysimg: Vec<u8>,
+    /// What a new Kura disk booted with it is seeded with ([`seed_of`] its ramdisk).
+    seed: crate::kura::Seed,
+}
+
+impl Image {
+    /// What a new Kura disk booted with this image is seeded with (phase 10 stage 3, decision
+    /// C6): its ramdisk's accounts files and `console.conf`.
+    pub fn seed(&self) -> &crate::kura::Seed {
+        &self.seed
+    }
+}
+
+/// The seed of a Kura disk for the ramdisk `initrd` (phase 10 stage 3, decision C6): its
+/// `etc/passwd`, `etc/group`, hash file and `etc/console.conf`, byte for byte, so the disk's
+/// record is the image's.
+pub fn seed_of(initrd: &[u8]) -> Result<crate::kura::Seed, String> {
+    let archive = sumi_initrd::Archive::new(initrd);
+    let file = |path: &str| {
+        archive
+            .find(path)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| format!("the ramdisk has no {path}"))
+    };
+    let text = |path: &str| {
+        String::from_utf8(file(path)?).map_err(|_| format!("the ramdisk's {path} is not UTF-8"))
+    };
+    Ok(crate::kura::Seed {
+        accounts: crate::accounts::Files {
+            passwd: text("etc/passwd")?,
+            group: text("etc/group")?,
+            hashes: text(crate::accounts::HASHES)?,
+        },
+        console_conf: file("etc/console.conf")?,
+    })
+}
+
+/// The seed of the normal image `cargo xtask build` makes (the owner's accounts, if
+/// `conf/accounts.local` is there), without building it: for `cargo xtask kura-image`.
+pub fn normal_seed(root: &Path) -> Result<crate::kura::Seed, String> {
+    let made = made_files(root, crate::accounts::source(Ramdisk::Normal, true))?;
+    seed_of(&ramdisk(root, &[], Ramdisk::Normal, &made)?)
 }
 
 /// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs,
@@ -613,9 +654,11 @@ fn compile_with(
     let made = made_files(root, accounts)?;
     let mut made_sys = made_sys_files(root)?;
     made_sys.extend(crate::user::test_sources(root, which)?);
+    let initrd = ramdisk(root, &programs, which, &made)?;
     Ok(Image {
         kernel,
-        initrd: ramdisk(root, &programs, which, &made)?,
+        seed: seed_of(&initrd)?,
+        initrd,
         sysimg: sysimage(
             &sys_programs,
             &made_sys,
@@ -736,8 +779,9 @@ pub fn assemble(
 /// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`. For `cargo xtask build`,
 /// `run` and `screenshot`: the normal image holds the owner's accounts
 /// (`conf/accounts.local`) if that file is there, and Doom with the owner's WAD if Doom is
-/// configured (ruling 75-L11: a local image, so Doom can be played; invariant T6).
-pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<(), String> {
+/// configured (ruling 75-L11: a local image, so Doom can be played; invariant T6). The image,
+/// for the seed of a new disk ([`Image::seed`]).
+pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<Image, String> {
     let doom = if crate::user::doom_in(which, true) {
         let doom = crate::doom::configured(root, crate::doom::conf_var()?.as_deref())?;
         if doom.is_none() {
@@ -754,7 +798,8 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<
         crate::accounts::source(which, true),
         doom.as_ref(),
     )?;
-    assemble(root, &image, cmdline, None, &Files::shared())
+    assemble(root, &image, cmdline, None, &Files::shared())?;
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -787,6 +832,28 @@ mod tests {
             archive.find("private/accountd/hashes"),
             Some(&b"root:\n"[..])
         );
+    }
+
+    /// Phase 10 stage 3, decision C6: a disk's seed is the image's own files, read from its
+    /// ramdisk: the accounts files xtask made for it and its `console.conf` as resolved.
+    #[test]
+    fn the_seed_is_the_images_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let bytes = ramdisk(&root, &[], Ramdisk::Login, &made).unwrap();
+        let seed = seed_of(&bytes).unwrap();
+        let made = |path: &str| made.iter().find(|(p, _)| p == path).unwrap().1.clone();
+        assert!(seed.accounts.passwd.as_bytes() == made("etc/passwd"));
+        assert!(seed.accounts.group.as_bytes() == made("etc/group"));
+        assert!(seed.accounts.hashes.as_bytes() == made(crate::accounts::HASHES));
+        let conf = fs::read(root.join("user/testconf/console.conf")).unwrap();
+        assert_eq!(seed.console_conf, conf);
+        let archive = sumi_initrd::Archive::new(&bytes);
+        assert_eq!(
+            archive.find("etc/console.conf"),
+            Some(&seed.console_conf[..])
+        );
+        assert!(seed_of(&[0u8; 4096]).err().unwrap().contains("no etc/passwd"));
     }
 
     /// A scratch folder for the tests of the image's files.

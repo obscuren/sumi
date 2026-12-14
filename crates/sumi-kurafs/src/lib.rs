@@ -221,4 +221,7 @@ pub enum Event {
     /// is; when no copy took the write, it was written again under the next number, and after
     /// 4 numbers the commit failed and the pool with it (R29).
     SlotRefused { block: u64 },
+    /// A `create` found an item at volume `vol`'s `next_obj` (`from`) and refused: the counter
+    /// moved to `to`, one past the highest object, so the next create goes through (item 30).
+    NextObjMoved { vol: u64, from: u64, to: u64 },
 }

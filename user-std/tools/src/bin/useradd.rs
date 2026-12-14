@@ -58,7 +58,7 @@ mod sumi {
     use sumi_rt::handle_close;
     use tools::account;
     use tools::platform::{Lookup, Names};
-    use tools::system::{NEW_USER_SHELL, PERSISTENCE, add_refusal, home_of};
+    use tools::system::{NEW_USER_SHELL, add_refusal, home_of};
 
     pub fn run(name: &str, full_name: &str) -> ExitCode {
         let mut names = Names::new();
@@ -132,7 +132,6 @@ mod sumi {
             "useradd: added {name} (uid {}); set a password with passwd {name}",
             added.user.uid
         );
-        println!("{PERSISTENCE}");
         ExitCode::SUCCESS
     }
 }

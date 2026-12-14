@@ -64,9 +64,7 @@ mod sumi {
     use sumi_rt::{Error, handle_close};
     use tools::account;
     use tools::platform::{Lookup, Names};
-    use tools::system::{
-        PERSISTENCE, current_groups, groups_after, system_refusal, too_many_groups,
-    };
+    use tools::system::{current_groups, groups_after, system_refusal, too_many_groups};
 
     pub fn run(name: &str, given: &[&str], append: bool) -> ExitCode {
         let mut names = Names::new();
@@ -154,7 +152,6 @@ mod sumi {
                         list.join(", ")
                     }
                 );
-                println!("{PERSISTENCE}");
                 ExitCode::SUCCESS
             }
             NOT_FOUND => {

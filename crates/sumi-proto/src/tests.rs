@@ -290,6 +290,7 @@ fn open_flags_refused_unless_honoured() {
     let mut buf = [0u8; 64];
     let n = dir::Open {
         flags: dir::NODE,
+        mode: 0,
         path: "abc",
         on_behalf_of: None,
     }
@@ -383,6 +384,7 @@ fn every_message_has_its_ordinal() {
     assert_eq!(
         one(&|b| Open {
             flags: 0,
+            mode: 0,
             path: "",
             on_behalf_of: None
         }
@@ -536,6 +538,7 @@ fn dir_open() {
         Open,
         Open {
             flags: 0,
+            mode: 0,
             path: "",
             on_behalf_of: None
         }
@@ -545,6 +548,7 @@ fn dir_open() {
         Open,
         Open {
             flags: dir::NODE,
+            mode: 0,
             path: "svc/echo",
             on_behalf_of: Some(stamp())
         }
@@ -555,6 +559,7 @@ fn dir_open() {
         Open,
         Open {
             flags: 0,
+            mode: 0,
             path: long.as_str(),
             on_behalf_of: None
         }
@@ -567,6 +572,7 @@ fn dir_open() {
         Open,
         Open {
             flags: 0,
+            mode: 0,
             path: "/a",
             on_behalf_of: Some(all_groups)
         }
@@ -576,6 +582,7 @@ fn dir_open() {
     assert_eq!(
         Open {
             flags: 64,
+            mode: 0,
             path: "a",
             on_behalf_of: None
         }
@@ -586,6 +593,7 @@ fn dir_open() {
     assert_eq!(
         Open {
             flags: 0,
+            mode: 0,
             path: too_long.as_str(),
             on_behalf_of: None
         }
@@ -597,6 +605,7 @@ fn dir_open() {
     assert_eq!(
         Open {
             flags: 0,
+            mode: 0,
             path: "a",
             on_behalf_of: Some(bad)
         }
@@ -605,6 +614,7 @@ fn dir_open() {
     );
     let n = Open {
         flags: dir::NODE,
+        mode: 0,
         path: "abc",
         on_behalf_of: None,
     }
@@ -631,6 +641,7 @@ fn dir_open_carries_the_app() {
     client.app = 0xfedc_ba98_7654_3210;
     let open = Open {
         flags: 0,
+        mode: 0,
         path: "svc/echo",
         on_behalf_of: Some(client),
     };
@@ -660,6 +671,7 @@ fn dir_open_encoded_len() {
             for flags in [0, dir::NODE] {
                 let open = Open {
                     flags,
+                    mode: 0o644,
                     path: p.as_str(),
                     on_behalf_of,
                 };
@@ -710,9 +722,68 @@ fn dir_on_open() {
 }
 
 #[test]
+fn open_carries_its_mode() {
+    let mut buf = [0u8; 64];
+    let open = Open {
+        flags: dir::CREATE,
+        mode: 0o600,
+        path: "a",
+        on_behalf_of: None,
+    };
+    let n = open.encode(&mut buf).expect("encodes");
+    assert_eq!(n, open.encoded_len());
+    assert_eq!(Open::decode(&buf[..n]).expect("decodes").mode, 0o600);
+    // A mode above `MODE_BITS` is `BAD_MESSAGE`, on encode and on decode.
+    let too_big = Open {
+        mode: 0o10000,
+        ..open
+    };
+    assert_eq!(too_big.encode(&mut buf), Err(BAD_MESSAGE));
+    // The mode is a `u16` after the flags: set bit 12 on the wire.
+    let mut wire = buf[..n].to_vec();
+    wire[HEADER_LEN + 4 + 1] |= 0x10;
+    assert_eq!(Open::decode(&wire), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn read_dir_cursor_is_u64() {
+    check_message!(70, ReadDir, ReadDir { cursor: 1 << 40 });
+    check_message!(
+        71,
+        ReadDirReply,
+        ReadDirReply {
+            next_cursor: u64::MAX,
+            entries: vec![]
+        }
+    );
+}
+
+#[test]
+fn cross_device_is_its_own_status() {
+    assert_eq!(crate::CROSS_DEVICE, -112);
+    let others = [
+        crate::OK,
+        crate::NOT_FOUND,
+        crate::NOT_DIR,
+        crate::UNSUPPORTED,
+        crate::UNAVAILABLE,
+        crate::BAD_PATH,
+        crate::IO,
+        crate::BAD_MESSAGE,
+        crate::BUSY,
+        crate::NO_SPACE,
+        crate::EXISTS,
+        crate::NOT_EMPTY,
+        crate::CANCELLED,
+    ];
+    assert!(others.iter().all(|&s| s != crate::CROSS_DEVICE));
+    assert_eq!(dir::CREATE_MODE_BITS, 0o777);
+}
+
+#[test]
 fn dir_read_dir() {
     check_message!(7, ReadDir, ReadDir { cursor: 0 });
-    check_message!(8, ReadDir, ReadDir { cursor: u32::MAX });
+    check_message!(8, ReadDir, ReadDir { cursor: u64::MAX });
     check_message!(
         9,
         ReadDirReply,
@@ -1076,6 +1147,7 @@ fn file_and_dir_writes() {
         Open,
         Open {
             flags: dir::OPEN_FLAGS & !dir::NODE,
+            mode: 0,
             path: "a/b",
             on_behalf_of: Some(stamp())
         }
@@ -1220,6 +1292,7 @@ fn file_and_dir_writes() {
     // Every open flag is known; the next bit is not.
     let n = Open {
         flags: dir::OPEN_FLAGS,
+        mode: 0,
         path: "a",
         on_behalf_of: None,
     }
@@ -4050,4 +4123,44 @@ fn prompt_messages() {
         }
     );
     assert!(!shown.contains("secret") && shown.contains('6'), "{shown}");
+}
+
+/// The storage protocol (phase 10 stage 3, Task 11): `OpenStorage { name }` round-trips for
+/// names of `[a-z0-9-]{1,32}`, carries one handle (the new node connection's server end), and
+/// is a bare-status request of its own ordinal. Any other name (`/` in it, upper case, a dot,
+/// empty, too long) is `BAD_MESSAGE` both ways.
+#[test]
+fn open_storage_round_trips() {
+    use crate::storage::{self, OPEN_STORAGE, OpenStorage};
+    assert_eq!(OPEN_STORAGE, 0x1100);
+    assert_eq!(OpenStorage::HANDLES, 1);
+    let longest = "a".repeat(storage::NAME_MAX);
+    for (seed, name) in [
+        (1200, "accountd"),
+        (1201, "x"),
+        (1202, "a-0"),
+        (1203, &*longest),
+    ] {
+        check_message!(seed, OpenStorage, OpenStorage { name });
+    }
+    assert_eq!(storage::NAME_MAX, 32);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let too_long = "a".repeat(storage::NAME_MAX + 1);
+    for bad in [
+        "a/b", "/a", "a/", "Acc", "a.b", ".", "..", "", "a b", "a_b", &too_long,
+    ] {
+        assert_eq!(
+            OpenStorage { name: bad }.encode(&mut buf),
+            Err(BAD_MESSAGE),
+            "{bad:?}"
+        );
+    }
+    // Decoded too: `a/b` put in place of `abc` by hand (same length).
+    let n = OpenStorage { name: "abc" }.encode(&mut buf).unwrap();
+    assert_eq!(n, HEADER_LEN + 1 + 3);
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(OPEN_STORAGE)));
+    buf[HEADER_LEN + 1..n].copy_from_slice(b"a/b");
+    assert_eq!(OpenStorage::decode(&buf[..n]), Err(BAD_MESSAGE));
+    buf[HEADER_LEN + 1..n].copy_from_slice(b"aBc");
+    assert_eq!(OpenStorage::decode(&buf[..n]), Err(BAD_MESSAGE));
 }

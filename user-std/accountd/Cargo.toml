@@ -11,14 +11,25 @@ publish = false
 # /admin/accounts/admin. Its logic (the files, the hashes, the rate limit) is `sumi-accounts`,
 # host-tested; this binary serves it on Sumi.
 
+#
+# Since phase 10 stage 3 (Task 12) it keeps the record in its own Kura storage (`store.rs`,
+# host-tested on a temporary directory); the program itself is built only for Sumi.
+
 [[bin]]
 name = "accountd"
 path = "src/main.rs"
-test = false
 bench = false
 
 [dependencies]
 sumi-accounts = { path = "../../crates/sumi-accounts" }
+
+# The system calls, the protocol and the server: only on Sumi (`store.rs` is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

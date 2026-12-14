@@ -133,12 +133,10 @@
 //!
 //! **Modes** (phase 7.8 Task 6, ruling 78-D14). The process has a `umask`, `0o022` at start;
 //! `umask(mask)` sets the mask's `0o777` bits and answers the old one. A file `open` creates
-//! (`O_CREAT`) gets `mode & 0o777 & !umask`: it is created exclusively first, and when that
-//! made it the mode is set with the server's `SetMode` on the directory that holds it; if the
-//! file was there (and `O_EXCL` was not asked) it is opened as before and its mode is not
-//! touched. So a new file is the server's `0o644` for the moment between the two. A server
-//! that keeps no modes keeps its own; any other refusal of the mode removes the new file and
-//! fails the `open`. `mkdir` passes its mode to the server as it is (no `umask`). `chmod`
+//! (`O_CREAT`) gets `mode & 0o777 & !umask`, sent in the `Open` that makes it (phase 10: the
+//! server makes the file with that mode, so it never stands with another); if the file was
+//! there (and `O_EXCL` was not asked) it is opened as before and its mode is not touched. A
+//! server that keeps no modes keeps its own. `mkdir` passes its mode to the server as it is (no `umask`). `chmod`
 //! sends `SetMode` with the mode's `0o7777` bits (only the owner may: the server decides).
 //! `fchmod` is not answered. `readlink` is `EINVAL` for a path that exists (there are no
 //! links) and the open's error (`ENOENT`) for one that does not, so musl's `realpath`
@@ -362,10 +360,6 @@ const COPY_CHUNK: u64 = 32 * 1024;
 const UMASK_AT_START: u32 = 0o022;
 /// The permission bits of a mode (`open` and `umask` keep no others).
 const PERMISSIONS: u32 = 0o777;
-/// How many times `open` with `O_CREAT` tries its exclusive create when the file it found
-/// there is gone at its second open (Task 6's review, m1): a bound, not a number anything
-/// depends on.
-const CREATE_TRIES: u32 = 4;
 /// What [`Fd::Interrupt`] reads for each Ctrl+C: the byte the key makes.
 const CTRL_C: u8 = 0x03;
 
@@ -380,7 +374,15 @@ pub trait Os: Space {
     fn stream_write(&mut self, h: Handle, buf: &[u8]) -> Result<usize, Errno>;
     /// Opens `path`, on `road`, with `dir::Open` flags: the connection and the node's kind.
     /// On [`Road::Sys`] with no `sys` handle: `EACCES`.
-    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), Errno>;
+    /// `mode` is the mode of a file `dir::CREATE` makes (the server keeps its permission bits);
+    /// 0 for an open that does not create.
+    fn open(
+        &mut self,
+        road: Road,
+        path: &str,
+        flags: u32,
+        mode: u16,
+    ) -> Result<(Handle, u32), Errno>;
     /// One `Read` at `offset` of the file `conn`: how many bytes (0 at its end).
     fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno>;
     /// One `Write` at `offset` of the file `conn`: how many bytes it took.
@@ -828,7 +830,7 @@ impl<O: Os> Posix<O> {
                     return unsafe { put(a[1], &null_stat()) }.map(|()| 0);
                 }
                 let (road, to) = self.road(&path)?;
-                let (conn, kind) = self.os.open(road, to, 0)?;
+                let (conn, kind) = self.os.open(road, to, 0, 0)?;
                 let stat = self.node_stat(conn, kind);
                 self.os.close(conn);
                 unsafe { put(a[1], &kstat(kind, &stat?)) }.map(|()| 0)
@@ -915,7 +917,7 @@ impl<O: Os> Posix<O> {
                     return Ok(0);
                 }
                 let (road, to) = self.road(&path)?;
-                let (conn, _) = self.os.open(road, to, 0)?;
+                let (conn, _) = self.os.open(road, to, 0, 0)?;
                 self.os.close(conn);
                 Ok(0)
             }
@@ -990,14 +992,14 @@ impl<O: Os> Posix<O> {
                     return Err(EINVAL);
                 }
                 let (road, to) = self.road(&path)?;
-                let (conn, _) = self.os.open(road, to, 0)?;
+                let (conn, _) = self.os.open(road, to, 0, 0)?;
                 self.os.close(conn);
                 Err(EINVAL)
             }
             nr::UNLINK => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
                 let (road, to) = self.road(&path)?;
-                let (conn, kind) = self.os.open(road, to, 0)?;
+                let (conn, kind) = self.os.open(road, to, 0, 0)?;
                 self.os.close(conn);
                 if kind == kind::DIR {
                     return Err(EISDIR);
@@ -1276,15 +1278,9 @@ impl<O: Os> Posix<O> {
     }
 
     /// `open` of the program's `path` with Linux's `flags` and, for a file it creates, `mode`
-    /// (phase 7.8 Task 6, ruling 78-D14): with `O_CREAT` the file is first created
-    /// exclusively, and if that made it, its mode is set to `mode`'s permission bits less the
-    /// `umask` ([`Os::set_mode`]); if it was there already (and `O_EXCL` was not asked) it is
-    /// opened without `CREATE`, its mode untouched, and if it was removed in between the
-    /// exclusive create is tried again (at most [`CREATE_TRIES`] times in all, then
-    /// `ENOENT`). A server that keeps no modes (`ENOTSUP`) keeps its own; any other refusal
-    /// of the mode removes the new file again and fails the open. So a file this call makes
-    /// stands with a wider mode than was asked for only between its create and its
-    /// `SetMode` (the server's `0644`: ruling 78-D14's cost).
+    /// (phase 7.8 Task 6, ruling 78-D14; phase 10 stage 3 Task 1): with `O_CREAT` the one
+    /// `Open` carries `mode`'s permission bits less the `umask`, so the file is made with them
+    /// (a file that is there already keeps its own mode, and `O_EXCL` makes that `EEXIST`).
     fn open(&mut self, path: &str, flags: u64, mode: u32) -> Result<i64, Errno> {
         let path = self.resolve(path)?;
         let access = flags & O_ACCMODE;
@@ -1315,31 +1311,16 @@ impl<O: Os> Posix<O> {
             open |= dir::DIRECTORY;
         }
         let (road, to) = self.road(&path)?;
-        let (conn, kind) = if creates {
-            // The second open carries no `CREATE`: a file removed since the exclusive create
-            // found it is not made anew with the server's mode, but created exclusively
-            // again (a bounded number of times), so it gets its mode too.
-            let mut tries = CREATE_TRIES;
-            loop {
-                match self.os.open(road, to, open | dir::EXCLUSIVE) {
-                    Ok((conn, kind)) => {
-                        let mode = mode & PERMISSIONS & !self.umask;
-                        self.created(road, to, conn, mode)?;
-                        break (conn, kind);
-                    }
-                    Err(EEXIST) if flags & O_EXCL == 0 => {
-                        match self.os.open(road, to, open & !dir::CREATE) {
-                            Ok(opened) => break opened,
-                            Err(ENOENT) if tries > 1 => tries -= 1,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+        // At most 0o777: fits.
+        let create_mode = if creates {
+            (mode & PERMISSIONS & !self.umask) as u16
         } else {
-            self.os.open(road, to, open)?
+            0
         };
+        if creates && flags & O_EXCL != 0 {
+            open |= dir::EXCLUSIVE;
+        }
+        let (conn, kind) = self.os.open(road, to, open, create_mode)?;
         let is_dir = kind == kind::DIR;
         let refused = if is_dir && writable {
             Some(EISDIR)
@@ -1361,25 +1342,6 @@ impl<O: Os> Posix<O> {
             Ok(n) => Ok(i64::from(n)),
             Err(e) => {
                 self.os.close(conn);
-                Err(e)
-            }
-        }
-    }
-
-    /// Gives the file `open` has just made at `to` (on `road`; its connection `conn`) its
-    /// `mode`. A server that keeps no modes (`ENOTSUP`) is let be; on any other error the
-    /// file is removed again (as far as the server lets it) and `conn` closed.
-    fn created(&mut self, road: Road, to: &str, conn: Handle, mode: u32) -> Result<(), Errno> {
-        // An exclusive create made a node, so `to` names one below a directory.
-        let Some((dir, name)) = split(to) else {
-            return Ok(());
-        };
-        // At most 0o777: fits.
-        match self.os.set_mode(road, dir, name, mode as u16) {
-            Ok(()) | Err(ENOTSUP) => Ok(()),
-            Err(e) => {
-                self.os.close(conn);
-                let _ = self.os.unlink(road, dir, name);
                 Err(e)
             }
         }

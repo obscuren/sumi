@@ -147,9 +147,19 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
-            let files = Files::shared();
-            write_disk(&root.join(&files.disk), false)?;
+            let image = image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
+            // The kept disk, in the main checkout: locked until QEMU exits; a new one is
+            // seeded with the image's accounts (decision C6).
+            let main = kura::main_checkout(&root)?;
+            let _disk_lock = kura::lock_run_disk(&main)?;
+            let (disk, message) = kura::keep_run_disk(&main, kura::now_ns(), image.seed())?;
+            if let Some(message) = message {
+                eprintln!("{message}");
+            }
+            let files = Files {
+                disk,
+                ..Files::shared()
+            };
             let success = qemu::run(&root, &files, headless, timeout)?;
             Ok(if success {
                 ExitCode::SUCCESS
@@ -206,36 +216,17 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     }
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
-    image::build(&root, "", false, image::Ramdisk::Normal)?;
-    write_disk(&root.join(qemu::DISK_IMAGE), false)?;
+    let image = image::build(&root, "", false, image::Ramdisk::Normal)?;
+    kura::make_image(
+        &root.join(qemu::DISK_IMAGE),
+        kura::KURA_DISK_BYTES,
+        true,
+        kura::now_ns(),
+        image.seed(),
+    )?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
-}
-
-/// The virtio disk's size: 4 MiB, 8192 sectors.
-const DISK_BYTES: usize = 4 << 20;
-/// A disk sector.
-const SECTOR: usize = 512;
-
-/// The virtio disk's contents: sector `n` begins with `SUMI` and `n` as a little-endian `u32`,
-/// and the rest is zero.
-fn disk_image() -> Vec<u8> {
-    let mut disk = vec![0u8; DISK_BYTES];
-    for (n, sector) in disk.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
-        sector[..4].copy_from_slice(b"SUMI");
-        sector[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-    }
-    disk
-}
-
-/// Writes the virtio disk's image at `path`: afresh if `fresh` (before every test boot), else
-/// only if it is missing (`run` keeps what an earlier run wrote to [`qemu::DISK_IMAGE`]).
-fn write_disk(path: &Path, fresh: bool) -> Result<(), String> {
-    if !fresh && path.exists() {
-        return Ok(());
-    }
-    fs::write(path, disk_image()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Seconds each test boot may take (QEMU under TCG is slow).
@@ -287,20 +278,10 @@ fn boot_name(prefix: &str, test: &str) -> String {
 }
 
 /// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
-/// with a fresh virtio disk.
-fn boot_files(root: &Path, name: &str) -> Result<Files, String> {
-    let dir = Path::new(BOOTS_DIR).join(name);
-    fs::create_dir_all(root.join(&dir))
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let files = Files::in_dir(&dir);
-    write_disk(&root.join(&files.disk), true)?;
-    Ok(files)
-}
-
-/// As [`boot_files`], but the virtio disk is a new Kura disk ([`kura::make_image`]: a GPT
-/// whose Kura partition holds a pool with the system volumes), [`kura::KURA_DISK_BYTES`] long,
-/// in place of the `SUMI` disk (phase 10 stage 2, Task C1).
-fn kura_boot_files(root: &Path, name: &str) -> Result<Files, String> {
+/// with a fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition
+/// holds a pool with the system volumes, seeded with `image`'s accounts and `console.conf`,
+/// decision C6), [`kura::KURA_DISK_BYTES`] long.
+fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
     let dir = Path::new(BOOTS_DIR).join(name);
     fs::create_dir_all(root.join(&dir))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -310,6 +291,7 @@ fn kura_boot_files(root: &Path, name: &str) -> Result<Files, String> {
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
+        image.seed(),
     )?;
     Ok(files)
 }
@@ -388,10 +370,17 @@ impl<'a, F> Check<'a> for F where
 {
 }
 
-/// A test boot named `name`: `check` boots it in its [`Place`] and records its result in the
-/// outcome. An error from `check` (the files, QEMU not starting) fails the boot with that
-/// error. The serial output is echoed as it comes if `live`, else kept for the report.
-fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> BootTask<'a> {
+/// A test boot named `name` of `image` (its disk is seeded with that image's accounts:
+/// [`boot_files`]): `check` boots it in its [`Place`] and records its result in the outcome.
+/// An error from `check` (the files, QEMU not starting) fails the boot with that error. The
+/// serial output is echoed as it comes if `live`, else kept for the report.
+fn boot<'a>(
+    root: &'a Path,
+    live: bool,
+    name: String,
+    image: &'a image::Image,
+    check: impl Check<'a>,
+) -> BootTask<'a> {
     Box::new(move |spawner| {
         let started = Instant::now();
         let console = if live {
@@ -407,7 +396,7 @@ fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> 
             ok: true,
             placed: None,
         };
-        let result = boot_files(root, &outcome.name).and_then(|files| {
+        let result = boot_files(root, &outcome.name, image).and_then(|files| {
             let place = Place {
                 root,
                 files,
@@ -593,7 +582,7 @@ const BLK_BOUND: qemu::Step = qemu::Step::Seen {
 };
 const BLK_UP: qemu::Step = qemu::Step::Seen {
     tag: "virtio-blk",
-    text: "blk0: 8192 sectors of 512 bytes",
+    text: "blk0: 131072 sectors of 512 bytes",
 };
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -654,25 +643,37 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: "attached 12",
     },
     // The accounts service (plan 7d Task 2): root alone, as `cargo xtask test` never reads the
-    // owner's accounts (ruling K10).
+    // owner's accounts (ruling K10), from its storage on the boot's Kura disk, which xtask
+    // seeded with the image's record (phase 10 stage 3, decision C6).
     qemu::Step::Seen {
         tag: "accountd",
-        text: "1 users, 2 groups",
+        text: "1 users, 2 groups (from storage)",
     },
     // The system image's file service (phase 7.7 Task 3): `/sys`, and `/bin`.
     qemu::Step::Seen {
         tag: "sysfsd",
         text: "serving ",
     },
-    // Files in RAM (plan 7d Task 3): a home for root, the one account.
+    // The homes on Kura (phase 10 stage 3, Task 10): the pool on the boot's Kura disk, and a
+    // home for root, the one account, made in it.
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
+    },
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "1 homes (1 made)",
+    },
+    // Files in RAM (plan 7d Task 3): `/tmp` alone since phase 10 stage 3.
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "1 homes; 64 MiB and at most 43662 files per user",
+        text: "/tmp: 64 MiB and at most 43662 files per user",
     },
     qemu::Step::Seen {
         tag: "devdemo",
-        text: "blk0: 8192 sectors",
+        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
     },
+    LOGIN_PROMPT,
     qemu::Step::Seen {
         tag: "devdemo",
         text: "echo replied",
@@ -690,6 +691,52 @@ const FIRMWARE_FB: &str = "1280x800";
 
 /// `dispd`'s line for claiming the screen in [`FIRMWARE_FB`] (a host test checks they agree).
 const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
+
+/// The normal image's login prompt: console 1 hands its session to `logind`, whose dialogue
+/// shows the prompt there once the console is in front. (`dispd` logs the `login` mark only in
+/// test images, `test_log_frames`, so the normal image has no line of the prompt itself.)
+const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
+    tag: "console1",
+    text: "session handed to /admin/login",
+};
+
+/// The no-pool boot's script (phase 10 stage 3, Task 10; ruling R49): the normal image on a
+/// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool), where `kurafsd` serves a pool in
+/// RAM instead, makes root's home in it, and the system comes up to the login prompt as on a
+/// Kura disk.
+const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    BLK_BOUND,
+    BLK_UP,
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "no pool on blk0 (",
+    },
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "1 homes (1 made)",
+    },
+    // An empty storage in the pool in RAM: `/boot`'s record, saved there (decision C5).
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "1 users, 2 groups (from /boot, written to storage)",
+    },
+    qemu::Step::Seen {
+        tag: "ramfsd",
+        text: "/tmp: 64 MiB and at most 43662 files per user",
+    },
+    LOGIN_PROMPT,
+];
+
+/// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): a pool found on
+/// the disk of zeros, and `kurafsd` stopping on a disk error.
+const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafsd", "pool on blk0 at commit"),
+    ("kurafsd", "stopping"),
+];
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
@@ -738,6 +785,33 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
     )
 }
 
+/// Makes the boot's disk at `path` [`kura::KURA_DISK_BYTES`] of zeros (sparse): no GPT, no
+/// pool, for [`NORMAL_NOPOOL_BOOT`].
+fn zero_disk(path: &Path) -> Result<(), String> {
+    let file =
+        fs::File::create(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    file.set_len(kura::KURA_DISK_BYTES)
+        .map_err(|e| format!("cannot size {}: {e}", path.display()))
+}
+
+/// Boots the normal kernel and ramdisk (`image`) in `place` on a disk of zeros and checks
+/// [`NORMAL_NOPOOL_BOOT`].
+fn normal_nopool_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    zero_disk(&place.root.join(&place.files.disk))?;
+    image::assemble(place.root, image, "", None, &place.files)?;
+    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
+    fail.extend(NORMAL_NOPOOL_FAIL_ON);
+    qemu::run_until(
+        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        NORMAL_NOPOOL_BOOT,
+        &fail,
+        false,
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )
+}
+
 /// The services boot's script (spec §15.3): `selftest`'s checks pass, and `init` gives up on
 /// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any order.
 /// The escalation is checked end to end (spec §12.4, final review I2): `flaky` gives up on
@@ -760,6 +834,16 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
         text: "namespace up",
+    },
+    // `crashy` has `keep_reserve` (spec §21 item 8): its held job is made at its first start,
+    // once, whatever its restarts.
+    qemu::Step::Expect {
+        tag: "init",
+        text: "crashy: reserve held across restarts",
+    },
+    qemu::Step::Forbid {
+        tag: "init",
+        text: "crashy: reserve held across restarts",
     },
     qemu::Step::Seen {
         tag: "init",
@@ -858,6 +942,11 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "selftest",
         text: "boot_copies_are_frozen passed",
     },
+    // Stage 3: a connection to the disk opened without `WRITE` cannot write.
+    qemu::Step::Seen {
+        tag: "selftest",
+        text: "disk_write_needs_write_flag passed",
+    },
     // Review Focus 3: the disk driver restarted in mid-I/O serves again.
     qemu::Step::Seen {
         tag: "selftest",
@@ -918,59 +1007,159 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 /// Seconds the services boot may take.
 const SERVICES_BOOT_TIMEOUT: u64 = 300;
 
-/// The Kura boot's first boot (phase 10 stage 2, Task C2): on the new disk `kuratest` writes
-/// its volume and commits, then makes a change it never commits; QEMU is killed on that line
-/// ([`qemu::run_until`] kills it once the script is done): the cut.
+/// The Kura boot's first boot (phase 10 stage 3, Task 8; stage 2's Task C2 before it): on the
+/// new disk `kurafsd` opens the pool and makes root's home, and opens `kurafstest`'s own storage
+/// for `init` (Task 11); `kurafstest` writes and syncs its files in its home, then a file in
+/// its storage, and finds nothing else of `/var` in its view; then it makes a change it never
+/// syncs; QEMU is killed on that line ([`qemu::run_until`] kills it once the script is done):
+/// the cut.
 const KURA_BOOT_1: &[qemu::Step] = &[
     qemu::Step::Expect {
-        tag: "kuratest",
-        text: "wrote commit",
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
     },
     qemu::Step::Expect {
-        tag: "kuratest",
+        tag: "kurafsd",
+        text: "1 homes (1 made)",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "storage for kurafstest opened",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "wrote and synced",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage written",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage alone",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
         text: "uncommitted change made",
     },
 ];
 
-/// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]).
-const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[("kuratest", "FAILED")];
+/// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]): a failed
+/// step or start of `kurafstest` (its storage steps are `init`'s); a pool served from RAM, a
+/// failed commit or any end of `kurafsd`; and its test exit, which is never armed on a disk's
+/// first boot (ruling R62).
+const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafstest", "FAILED"),
+    ("init", "cannot start kurafstest"),
+    ("kurafsd", "no pool on blk0"),
+    ("kurafsd", " failed: "),
+    ("kurafsd", "stopping after commit"),
+    ("init", "kurafsd crashed"),
+    ("init", "kurafsd ended"),
+];
 
-/// The Kura boot's second boot, on the first boot's disk as the cut left it: `kuratest` reads
-/// everything back, finds the uncommitted change gone, and commits again.
-const KURA_BOOT_2: &[qemu::Step] = &[qemu::Step::Expect {
-    tag: "kuratest",
-    text: "read back passed",
-}];
+/// The Kura boot's second boot, on the first boot's disk as the cut left it: `kurafsd` opens
+/// the pool again with root's home there, and `kurafstest`'s storage (Task 11); `kurafstest`
+/// reads everything back and finds the uncommitted change gone, and reads its storage file
+/// back, through its view and through its start handle `storage` (before the test stop below,
+/// which ends that handle's connection: never racing the restart); it appends to `note` on a file it holds open and syncs, after
+/// which `kurafsd` stops (its test argument, ruling R62) and is started again, once; the held
+/// file answers an error, and a new open finds the append. `init` held `kurafsd`'s reserve once
+/// (plan item 8): its restart takes no new one. Then the open allowance (plan item 7):
+/// `kurafstest` holds 256 opens of `note`, the 257th is refused, and once it has closed them
+/// all one more open works (`257th refused` comes only then).
+const KURA_BOOT_2: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "init",
+        text: "kurafsd: reserve held across restarts",
+    },
+    qemu::Step::Forbid {
+        tag: "init",
+        text: "kurafsd: reserve held across restarts",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "1 homes (0 made)",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "storage for kurafstest opened",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "read back passed",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage read back",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage handle agrees",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "stopping after commit",
+    },
+    qemu::Step::Forbid {
+        tag: "kurafsd",
+        text: "stopping after commit",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "restart_seen",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "opens held 256",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "257th refused",
+    },
+];
 
-/// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a second
-/// boot that writes the volume again found no volume, so the first boot's commit was lost.
-const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] =
-    &[("kuratest", "FAILED"), ("kuratest", "wrote commit")];
+/// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a failed
+/// step or start of `kurafstest`; a pool served from RAM, a failed commit or a crash of
+/// `kurafsd`; and files written again, which means the first boot's commit was lost.
+const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafstest", "FAILED"),
+    ("init", "cannot start kurafstest"),
+    ("kurafstest", "wrote and synced"),
+    ("kurafsd", "no pool on blk0"),
+    ("kurafsd", " failed: "),
+    ("init", "kurafsd crashed"),
+];
 
-/// What `kuratest` writes (plan "Fixed names and numbers"): its volume.
-const KURATEST_VOLUME: &str = "kuratest";
-/// The length of its file `data`.
-const KURATEST_DATA_LEN: u64 = 200_000;
-/// Its file `note` after the first boot's commit, and what the second boot appends.
-const KURATEST_NOTE_1: &str = "written on Sumi, boot 1\n";
-const KURATEST_NOTE_2: &str = "read back on Sumi, boot 2\n";
+/// What `kurafstest` writes (plan Task 8): the home it writes in (root's: the volume
+/// `home/root`).
+const KURAFSTEST_VOLUME: &str = "home/root";
+/// The length of its file `data` (stage 2's).
+const KURAFSTEST_DATA_LEN: u64 = 200_000;
+/// Its file `note` after the first boot's sync, and what the second boot appends.
+const KURAFSTEST_NOTE_1: &str = "written on Sumi, boot 1\n";
+const KURAFSTEST_NOTE_2: &str = "read back on Sumi, boot 2\n";
 
-/// Byte `i` of `kuratest`'s file `data`.
-fn kuratest_pattern(i: u64) -> u8 {
+/// Byte `i` of `kurafstest`'s file `data` (stage 2's pattern).
+fn kurafstest_pattern(i: u64) -> u8 {
     (i.wrapping_mul(31) ^ (i >> 12)) as u8
 }
 
-/// The Kura boot (phase 10 stage 2, Task C2): two boots of the normal kernel with the Kura
-/// ramdisk (`image`: `user/testconf/kura.conf` and `kuratest`) on one Kura disk. The first gets
-/// a new disk ([`kura_boot_files`], replacing the `SUMI` disk in `place`'s directory) and runs
-/// [`KURA_BOOT_1`] to the cut; the second boots from the same disk, untouched in between
-/// ([`image::assemble`] writes only the ESP and the firmware's variables), and runs
-/// [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once both are
-/// done the disk is checked on the Mac ([`kura_disk_differences`]). `Err` if a boot failed;
-/// else what differed on the disk, a line each (none: the boot passed).
+/// The Kura boot (phase 10 stage 3, Task 8; stage 2's Task C2 before it): two boots of the
+/// normal kernel with the Kura ramdisk (`image`: `user/testconf/kura.conf`, `kurafsd` and
+/// `kurafstest`) on one Kura disk. The first gets a new disk ([`boot_files`], in `place`'s
+/// directory) and runs [`KURA_BOOT_1`] to the cut; the second boots from the same disk,
+/// untouched in between ([`image::assemble`] writes only the ESP and the firmware's variables),
+/// and runs [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once
+/// both are done the disk is checked on the Mac ([`kura_disk_differences`]). `Err` if a boot
+/// failed; else what differed on the disk, a line each (none: the boot passed).
 fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
     // The one fresh image: neither boot below writes the disk file but QEMU.
-    let files = kura_boot_files(place.root, name)?;
+    let files = boot_files(place.root, name, image)?;
     let boots = [
         ("boot 1 (write, cut)", KURA_BOOT_1, KURA_BOOT_1_FAIL_ON),
         ("boot 2 (read back)", KURA_BOOT_2, KURA_BOOT_2_FAIL_ON),
@@ -992,30 +1181,34 @@ fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Ve
     Ok(kura_disk_differences(&place.root.join(&files.disk)))
 }
 
-/// What `kuratest`'s two boots should leave on the Kura disk at `path`, checked read-only on
-/// the Mac: the pool checks clean; volume [`KURATEST_VOLUME`] holds `data`, exactly
-/// [`KURATEST_DATA_LEN`] bytes of [`kuratest_pattern`], and `note`, exactly
-/// [`KURATEST_NOTE_1`] then [`KURATEST_NOTE_2`]; and no `uncommitted`. Each difference is a line.
+/// What `kurafstest`'s two boots should leave on the Kura disk at `path`, checked read-only on
+/// the Mac: the pool checks clean ([`kura::check_image`]); volume [`KURAFSTEST_VOLUME`] holds
+/// `data`, exactly [`KURAFSTEST_DATA_LEN`] bytes of [`kurafstest_pattern`], and `note`,
+/// exactly [`KURAFSTEST_NOTE_1`] then [`KURAFSTEST_NOTE_2`]; and no `uncommitted`. Each
+/// difference is a line.
 fn kura_disk_differences(path: &Path) -> Vec<String> {
     use sumi_kurafs::{Mode, ROOT_OBJ};
-    let mut pool = match kura::open_pool(path, Mode::ReadOnly) {
-        Ok(pool) => pool,
-        Err(e) => return vec![e],
-    };
     let mut differences = Vec::new();
-    match pool.check() {
+    match kura::check_image(path) {
         Ok(report) if report.is_clean() => {}
         Ok(report) => differences.push(format!("the check is not clean: {report:?}")),
-        Err(e) => differences.push(format!("the check failed: {e:?}")),
+        Err(e) => differences.push(format!("the check failed: {e}")),
     }
-    let vol = match pool.volume(KURATEST_VOLUME) {
+    let mut pool = match kura::open_pool(path, Mode::ReadOnly) {
+        Ok(pool) => pool,
+        Err(e) => {
+            differences.push(e.to_string());
+            return differences;
+        }
+    };
+    let vol = match pool.volume(KURAFSTEST_VOLUME) {
         Ok(Some(vol)) => vol,
         Ok(None) => {
-            differences.push(format!("no volume {KURATEST_VOLUME}"));
+            differences.push(format!("no volume {KURAFSTEST_VOLUME}"));
             return differences;
         }
         Err(e) => {
-            differences.push(format!("volume {KURATEST_VOLUME}: {e:?}"));
+            differences.push(format!("volume {KURAFSTEST_VOLUME}: {e:?}"));
             return differences;
         }
     };
@@ -1033,10 +1226,10 @@ fn kura_disk_differences(path: &Path) -> Vec<String> {
         buf.truncate(n);
         Ok(buf)
     };
-    let want: Vec<u8> = (0..KURATEST_DATA_LEN).map(kuratest_pattern).collect();
+    let want: Vec<u8> = (0..KURAFSTEST_DATA_LEN).map(kurafstest_pattern).collect();
     match contents("data", want.len()) {
         Ok(data) if data.len() != want.len() => differences.push(format!(
-            "data is {} bytes, not {KURATEST_DATA_LEN}",
+            "data is {} bytes, not {KURAFSTEST_DATA_LEN}",
             data.len()
         )),
         Ok(data) => {
@@ -1046,7 +1239,7 @@ fn kura_disk_differences(path: &Path) -> Vec<String> {
         }
         Err(e) => differences.push(e),
     }
-    let note = format!("{KURATEST_NOTE_1}{KURATEST_NOTE_2}");
+    let note = format!("{KURAFSTEST_NOTE_1}{KURAFSTEST_NOTE_2}");
     match contents("note", note.len()) {
         Ok(got) if got == note.as_bytes() => {}
         Ok(got) => differences.push(format!(
@@ -1520,7 +1713,7 @@ const DOOM_ROOT_FRAMES_FLOOR: u64 = 90_600;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
-/// boots log in, [`FUDE_BOOTS`]), `ramfsd` makes their homes, and
+/// boots log in, [`FUDE_BOOTS`]), `kurafsd` makes their homes (`ramfsd` serves `/tmp`), and
 /// `verifytest` checks `test`'s password right (uid 1000) and wrong (`AccessDenied`) on the
 /// verify connection and finds the hash file nowhere under `/boot` (invariant A1). The
 /// fixture's password appears in no line of the boot (A1, ruling T4-I1).
@@ -1582,7 +1775,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "4 users, 5 groups",
+        text: "4 users, 5 groups (from storage)",
     },
     // Phase 7.7 Task 3: the system image's file service, which the sessions' views keep
     // (`/sys`, `/bin`).
@@ -1590,10 +1783,15 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "sysfsd",
         text: "serving ",
     },
-    // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24).
+    // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24),
+    // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "4 homes (4 made)",
+    },
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "4 homes; 61 MiB and at most 41615 files per user",
+        text: "/tmp: 61 MiB and at most 41615 files per user",
     },
     // Plan 7d Task 2: the verify connection, and the hash file hidden.
     qemu::Step::Seen {
@@ -2017,7 +2215,7 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "4 users, 5 groups",
+        text: "4 users, 5 groups (from storage)",
     },
     qemu::Step::Expect {
         tag: "dispd",
@@ -2318,7 +2516,9 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
-    ("ramfsd", "no home for"),
+    ("kurafsd", "no homes"),
+    ("kurafsd", "no pool on blk0"),
+    ("init", "kurafsd crashed"),
     ("dispd", "does not match"),
     ("dispd", "panicked"),
     ("dispd", "cannot read its buffer"),
@@ -2499,11 +2699,15 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "4 users, 5 groups",
+        text: "4 users, 5 groups (from storage)",
+    },
+    qemu::Step::Seen {
+        tag: "kurafsd",
+        text: "4 homes (4 made)",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "4 homes; 61 MiB and at most 41615 files per user",
+        text: "/tmp: 61 MiB and at most 41615 files per user",
     },
     qemu::Step::Expect {
         tag: "dispd",
@@ -3969,6 +4173,189 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
     },
 ];
 
+/// The `login-persist` boot's first boot's command lines (phase 10 stage 3, Task 14): as
+/// `shelltest`, an admin, in Fude on console 2 ([`FUDE_LOGIN`]): `useradd carol` (the box, then
+/// the password), a file `~/keep`, the time zone changed in `/etc/console.conf` (`sudo cp`, a
+/// box), and `/var/private` seen there and empty from a root program's view (K9). Then
+/// [`FUDE_LOGOUT`] and a wait of one commit interval of `kurafsd` ([`LOGIN_PERSIST_WAIT_MS`]);
+/// `accountd` syncs its own changes, `~/keep` waits for that commit.
+/// [`login_persist_boot_check`] kills QEMU after that, so the second boot starts from the disk
+/// a cut leaves.
+const LOGIN_PERSIST_1: &[qemu::Step] = &[
+    qemu::Step::Type("useradd carol > /tmp/u-p1.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.add carol for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u-p1.out: useradd: added carol (uid 1003); set a password with passwd carol",
+    },
+    // A file in the home, which `kurafsd` commits within its interval.
+    qemu::Step::Type("echo kept > ~/keep; echo done > /tmp/p0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p0.out: done",
+    },
+    // The time zone: a whole `console.conf` of one line, written as root (`sudo cp`, a box).
+    qemu::Step::Type(
+        "printf 'timezone = EST5EDT,M3.2.0,M11.1.0\\n' > /tmp/cc; sudo cp /tmp/cc /etc/console.conf; echo $? > /tmp/p2.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root cp for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p2.out: 0",
+    },
+    // K9: `/var/private` in a root program's view is there and holds no service's storage:
+    // `p3.out` is the count of what `ls -a` lists (hidden names too) only when it ran, so only
+    // an empty listing meets `p3.out: 0` (n entries give `p3.out: n`; a missing directory or a
+    // refused `sudo`, `p3.out: ls-failed`).
+    qemu::Step::Type(
+        "sudo ls -a /var/private > /tmp/p3.ls && cat /tmp/p3.ls | wc -l > /tmp/p3.out || echo ls-failed > /tmp/p3.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root ls for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p3.out: 0",
+    },
+];
+
+/// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`])
+/// and the Kura boot's, a failed commit or an end of `kurafsd`.
+fn login_persist_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = fail_on(FUDE_BOOT_FAIL_ON);
+    fail.push(("kurafsd", " failed: "));
+    fail.push(("init", "kurafsd ended"));
+    fail
+}
+
+/// Milliseconds the first boot of `login-persist` waits after the session ends before its
+/// QEMU is killed: a little over `kurafsd`'s commit interval (5 s), so that `~/keep` is on the
+/// disk.
+const LOGIN_PERSIST_WAIT_MS: u64 = 6000;
+
+/// The `login-persist` boot's second boot's command lines, on the first boot's disk: what
+/// the first boot made is there. Run after [`FUDE_LOGIN`] with its two lines on the accounts
+/// and the homes changed ([`login_persist_boot_script`]).
+const LOGIN_PERSIST_2: &[qemu::Step] = &[
+    // `id` takes no operand, and `ls -ld /home/carol` is refused to anyone but carol: the
+    // accounts' public copy in `/etc` (written from `accountd`'s record, read from its storage)
+    // holds the user the first boot added, the smallest free uid.
+    qemu::Step::Type("cat /etc/passwd > /tmp/p4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p4.out: carol:1003:1003:",
+    },
+    qemu::Step::Type("cat ~/keep > /tmp/p5.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p5.out: kept",
+    },
+    qemu::Step::Type("echo $TZ > /tmp/p6.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p6.out: EST5EDT,M3.2.0,M11.1.0",
+    },
+    qemu::Step::Type("ls /home > /tmp/p7.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p7.out: carol",
+    },
+];
+
+/// The `login-persist` boot's script for boot `second` (false: the first): [`FUDE_LOGIN`],
+/// whose lines on the accounts and homes are the second boot's (five users, six groups, five
+/// homes, none made), the boot's command lines and [`FUDE_LOGOUT`]; the first boot's then
+/// waits [`LOGIN_PERSIST_WAIT_MS`] and ends on a harmless monitor command, which holds the
+/// script open until the wait is over.
+fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
+    let login = FUDE_LOGIN.iter().map(|step| match (*step, second) {
+        (
+            qemu::Step::Seen {
+                tag: "accountd",
+                text: "4 users, 5 groups (from storage)",
+            },
+            true,
+        ) => qemu::Step::Seen {
+            tag: "accountd",
+            text: "5 users, 6 groups (from storage)",
+        },
+        (
+            qemu::Step::Seen {
+                tag: "kurafsd",
+                text: "4 homes (4 made)",
+            },
+            true,
+        ) => qemu::Step::Seen {
+            tag: "kurafsd",
+            text: "5 homes (0 made)",
+        },
+        (step, _) => step,
+    });
+    let lines = if second {
+        LOGIN_PERSIST_2
+    } else {
+        LOGIN_PERSIST_1
+    };
+    let mut script: Vec<qemu::Step> = login.chain(lines.iter().copied()).collect();
+    script.extend_from_slice(FUDE_LOGOUT);
+    if !second {
+        script.push(qemu::Step::Pause(LOGIN_PERSIST_WAIT_MS));
+        script.push(qemu::Step::Monitor("info status"));
+    }
+    script
+}
+
+/// The `login-persist` boot (phase 10 stage 3, Task 14): two boots of the login image on one
+/// Kura disk (`place`'s, made new for the first). The first adds `carol`, writes `~/keep` and
+/// changes the time zone ([`LOGIN_PERSIST_1`]) and is killed after `kurafsd`'s commit; the
+/// second finds the account (`accountd` reads it from its storage), the home, its file and
+/// the time zone in a new session ([`LOGIN_PERSIST_2`]). Then the disk is checked on the Mac
+/// ([`kura::check_image`]).
+fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let fail = login_persist_fail_on();
+    for (which, second) in [
+        ("boot 1 (change, cut)", false),
+        ("boot 2 (read back)", true),
+    ] {
+        monitored_login_boot(
+            place,
+            image,
+            &login_persist_boot_script(second),
+            &fail,
+            FUDE_BOOT_TIMEOUT,
+        )
+        .map_err(|e| format!("{which}: {e}"))?;
+    }
+    let disk = place.root.join(&place.files.disk);
+    match kura::check_image(&disk) {
+        Ok(report) if report.is_clean() => Ok(()),
+        Ok(report) => Err(format!("the disk check is not clean: {report:?}")),
+        Err(e) => Err(format!("the disk check failed: {e}")),
+    }
+}
+
 /// The `login-accounts` boot's command lines (phase 7.6 Task 2c, as `login-admin`; named so in
 /// Task 8, which gave that name to the privilege cases, [`LOGIN_ADMIN_BOOT`]; spec §5.2,
 /// pre-flight A2, A3, A4, A5, A6, A19; ruling 76-A1): the account tools on Sumi, through
@@ -4011,6 +4398,27 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
         tag: "checker",
         text: "a0.out: /tmp",
     },
+    // e1, e2 (phase 10 stage 3, Task 13): a session's view keeps `/etc` and `/var`, kurafsd's:
+    // the accounts' public copy (`test`, uid 1000), and `/var`'s three directories, `private`
+    // empty (each service's storage is a volume of its own, added only to that service's view).
+    qemu::Step::Type("cat /etc/passwd > /tmp/e1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e1.out: test:1000:1000:",
+    },
+    qemu::Step::Type("ls /var > /tmp/e2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e2.out: log",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e2.out: private",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e2.out: state",
+    },
     // u1: `useradd bob`: the box (`prompt on 2`, then `shelltest`'s password), `privd`'s outcome
     // line, the tool's own lines. The box's words are host-tested (`Wanted::words`; pre-flight A4).
     qemu::Step::Type("useradd bob > /tmp/u1.out\n"),
@@ -4026,10 +4434,6 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "u1.out: useradd: added bob (uid 1003); set a password with passwd bob",
-    },
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "u1.out: (until the next start: accounts are kept in memory until Kura)",
     },
     // u2: `passwd bob`: a box, then the new password twice (echo off, no checker line shows it).
     qemu::Step::Type("passwd bob > /tmp/u2.out\n"),
@@ -6441,7 +6845,9 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
-    ("ramfsd", "no home for"),
+    ("kurafsd", "no homes"),
+    ("kurafsd", "no pool on blk0"),
+    ("init", "kurafsd crashed"),
     ("dispd", "does not match"),
     ("dispd", "panicked"),
     ("dispd", "cannot read its buffer"),
@@ -6739,7 +7145,7 @@ fn doom_boot<'a>(
     doom: &'a doom::Doom,
     image: &'a image::Image,
 ) -> BootTask<'a> {
-    boot(root, live, "doom".into(), move |_, place, o| {
+    boot(root, live, "doom".into(), image, move |_, place, o| {
         match doom_boot_check(place, image, doom) {
             Ok(summary) => o.pass(format!("xtask: doom boot passed ({summary})")),
             Err(e) => o.fail(format!("xtask: doom boot failed: {e}")),
@@ -6926,21 +7332,28 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
         qemu::Step::Type("exit\n"),
     ]);
     script.extend(FUDE_LOGOUT);
+    let image = &image;
     let ok = run_boots(
         1,
-        vec![boot(root, true, "fude-eye".into(), move |_, place, o| {
-            match monitored_login_boot(
-                place,
-                &image,
-                &script,
-                &fail_on(FUDE_BOOT_FAIL_ON),
-                FUDE_BOOT_TIMEOUT,
-            ) {
-                Ok(()) => o.pass("xtask: fude-eye done".into()),
-                Err(e) => o.fail(format!("xtask: fude-eye failed: {e}")),
-            }
-            Ok(())
-        })],
+        vec![boot(
+            root,
+            true,
+            "fude-eye".into(),
+            image,
+            move |_, place, o| {
+                match monitored_login_boot(
+                    place,
+                    image,
+                    &script,
+                    &fail_on(FUDE_BOOT_FAIL_ON),
+                    FUDE_BOOT_TIMEOUT,
+                ) {
+                    Ok(()) => o.pass("xtask: fude-eye done".into()),
+                    Err(e) => o.fail(format!("xtask: fude-eye failed: {e}")),
+                }
+                Ok(())
+            },
+        )],
     );
     Ok(if ok {
         ExitCode::SUCCESS
@@ -6973,7 +7386,8 @@ impl ServiceImages {
     }
 }
 
-/// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
+/// The normal boot check ([`normal_boot_check`]), the no-pool boot
+/// ([`normal_nopool_boot_check`]), the services boot ([`services_boot_check`]),
 /// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]), the
 /// fude boots ([`fude_boot_check`], from the login boot's image), the Kura boot
 /// ([`kura_boot_check`]) and, if Doom is configured, the Doom boot ([`doom_boot_check`]) as
@@ -6988,28 +7402,54 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         doom,
     } = images;
     let mut boots = vec![
-        boot(root, live, "normal".into(), move |_, place, o| {
+        boot(root, live, "normal".into(), normal, move |_, place, o| {
             match normal_boot_check(place, normal) {
                 Ok(()) => o.pass("xtask: normal boot check passed".into()),
                 Err(e) => o.fail(format!("xtask: normal boot check failed: {e}")),
             }
             Ok(())
         }),
-        boot(root, live, "services".into(), move |_, place, o| {
-            match services_boot_check(place, services) {
-                Ok(()) => o.pass("xtask: services boot passed".into()),
-                Err(e) => o.fail(format!("xtask: services boot failed: {e}")),
-            }
-            Ok(())
-        }),
-        boot(root, live, "consoles".into(), move |_, place, o| {
-            match consoles_boot_check(place, consoles) {
-                Ok(()) => o.pass("xtask: consoles boot passed".into()),
-                Err(e) => o.fail(format!("xtask: consoles boot failed: {e}")),
-            }
-            Ok(())
-        }),
-        boot(root, live, "login".into(), move |_, place, o| {
+        // Phase 10 stage 3, Task 10: the normal image on a disk with no Kura pool.
+        boot(
+            root,
+            live,
+            "normal-nopool".into(),
+            normal,
+            move |_, place, o| {
+                match normal_nopool_boot_check(place, normal) {
+                    Ok(()) => o.pass("xtask: normal-nopool boot check passed".into()),
+                    Err(e) => o.fail(format!("xtask: normal-nopool boot check failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        boot(
+            root,
+            live,
+            "services".into(),
+            services,
+            move |_, place, o| {
+                match services_boot_check(place, services) {
+                    Ok(()) => o.pass("xtask: services boot passed".into()),
+                    Err(e) => o.fail(format!("xtask: services boot failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        boot(
+            root,
+            live,
+            "consoles".into(),
+            consoles,
+            move |_, place, o| {
+                match consoles_boot_check(place, consoles) {
+                    Ok(()) => o.pass("xtask: consoles boot passed".into()),
+                    Err(e) => o.fail(format!("xtask: consoles boot failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        boot(root, live, "login".into(), login, move |_, place, o| {
             match login_boot_check(place, login) {
                 Ok(()) => o.pass("xtask: login boot passed".into()),
                 Err(e) => o.fail(format!("xtask: login boot failed: {e}")),
@@ -7017,16 +7457,22 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }),
         // Phase 7.6 Task 8: the login boot's privilege cases, in a boot of their own.
-        boot(root, live, "login-admin".into(), move |_, place, o| {
-            match login_admin_boot_check(place, login) {
-                Ok(()) => o.pass("xtask: login-admin boot passed".into()),
-                Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
-            }
-            Ok(())
-        }),
+        boot(
+            root,
+            live,
+            "login-admin".into(),
+            login,
+            move |_, place, o| {
+                match login_admin_boot_check(place, login) {
+                    Ok(()) => o.pass("xtask: login-admin boot passed".into()),
+                    Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
     ];
     for (name, lines) in FUDE_BOOTS {
-        boots.push(boot(root, live, name.into(), move |_, place, o| {
+        boots.push(boot(root, live, name.into(), login, move |_, place, o| {
             match fude_boot_check(place, login, lines) {
                 Ok(()) => o.pass(format!("xtask: {name} boot passed")),
                 Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
@@ -7036,7 +7482,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
     }
     // Phase 7.6 Task 2c: the account tools, in boots of their own beside the fude boots.
     for (name, lines) in LOGIN_FUDE_BOOTS {
-        boots.push(boot(root, live, name.into(), move |_, place, o| {
+        boots.push(boot(root, live, name.into(), login, move |_, place, o| {
             match fude_boot_check(place, login, lines) {
                 Ok(()) => o.pass(format!("xtask: {name} boot passed")),
                 Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
@@ -7044,9 +7490,25 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
+    // Phase 10 stage 3, Task 14: an account, a home file and the time zone across a reboot.
+    boots.push(boot(
+        root,
+        live,
+        "login-persist".into(),
+        login,
+        move |_, place, o| {
+            match login_persist_boot_check(place, login) {
+                Ok(()) => {
+                    o.pass("xtask: login-persist boot passed (two boots, the disk checks)".into())
+                }
+                Err(e) => o.fail(format!("xtask: login-persist boot failed: {e}")),
+            }
+            Ok(())
+        },
+    ));
     // Phase 10 stage 2, Tasks C1 and C2: Kura on Sumi, on a Kura disk of its own; two boots
     // with a cut between them, and the disk checked on the Mac.
-    boots.push(boot(root, live, "kura".into(), move |_, place, o| {
+    boots.push(boot(root, live, "kura".into(), kura, move |_, place, o| {
         match kura_boot_check(place, kura, "kura") {
             Ok(differences) if differences.is_empty() => {
                 o.pass("xtask: kura boot passed (two boots, the disk checks on the Mac)".into())
@@ -7388,7 +7850,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let live = jobs == 1;
 
     let mut tasks = service_boots(root, live, &images);
-    tasks.push(boot(root, live, "ktests".into(), move |spawner, place, o| {
+    tasks.push(boot(root, live, "ktests".into(), kt, move |spawner, place, o| {
         // The kernel lists the `should_panic` tests before it runs any: each one's boot is
         // added as soon as its line comes, to run beside this one.
         let mut add = |line: &str| {
@@ -7419,63 +7881,82 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         }
         Ok(())
     }));
-    tasks.push(boot(root, live, "blit-cost".into(), move |_, place, o| {
-        let cmdline = format!("ktest={BLIT_COST_TEST}");
-        let status = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        match check_blit_cost_boot(&status.output) {
-            Ok(line) => o.pass(format!("xtask: blit_cost {line}")),
-            Err(e) => o.fail(format!("xtask: copy-cost boot: {e}")),
-        }
-        o.ok &= status.success;
-        Ok(())
-    }));
-    tasks.push(boot(root, live, "sip-off".into(), move |_, place, o| {
-        let cmdline = format!("sumi.sip=off ktest={SIP_OFF_TEST}");
-        let sip_off = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        let passed = check_sip_off_boot(&sip_off.output)
-            .inspect_err(|e| o.note(format!("xtask: SIP-off boot: {e}")))
-            .is_ok();
-        o.ok &= sip_off.success && passed;
-        Ok(())
-    }));
-    tasks.push(boot(root, live, "ap-fail".into(), move |_, place, o| {
-        let cmdline = format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}");
-        let ap_fail = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        let passed = check_ap_fail_boot(&ap_fail.output)
-            .inspect_err(|e| o.note(format!("xtask: failed-AP boot: {e}")))
-            .is_ok();
-        o.ok &= ap_fail.success && passed;
-        Ok(())
-    }));
+    tasks.push(boot(
+        root,
+        live,
+        "blit-cost".into(),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("ktest={BLIT_COST_TEST}");
+            let status = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            match check_blit_cost_boot(&status.output) {
+                Ok(line) => o.pass(format!("xtask: blit_cost {line}")),
+                Err(e) => o.fail(format!("xtask: copy-cost boot: {e}")),
+            }
+            o.ok &= status.success;
+            Ok(())
+        },
+    ));
+    tasks.push(boot(
+        root,
+        live,
+        "sip-off".into(),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("sumi.sip=off ktest={SIP_OFF_TEST}");
+            let sip_off = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            let passed = check_sip_off_boot(&sip_off.output)
+                .inspect_err(|e| o.note(format!("xtask: SIP-off boot: {e}")))
+                .is_ok();
+            o.ok &= sip_off.success && passed;
+            Ok(())
+        },
+    ));
+    tasks.push(boot(
+        root,
+        live,
+        "ap-fail".into(),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}");
+            let ap_fail = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            let passed = check_ap_fail_boot(&ap_fail.output)
+                .inspect_err(|e| o.note(format!("xtask: failed-AP boot: {e}")))
+                .is_ok();
+            o.ok &= ap_fail.success && passed;
+            Ok(())
+        },
+    ));
     for (mode, hold) in [("hold", true), ("late", false)] {
         tasks.push(boot(
             root,
             live,
             format!("ap-panic-{mode}"),
+            kt,
             move |_, place, o| {
                 let cmdline = format!("{AP_PANIC_FLAG}={mode}");
                 let status = boot_ap_panic(place, kt, &cmdline)?;
@@ -7486,7 +7967,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
             },
         ));
     }
-    tasks.push(boot(root, live, "smp1".into(), move |_, place, o| {
+    tasks.push(boot(root, live, "smp1".into(), kt, move |_, place, o| {
         let cmdline = format!("ktest={SMP1_TEST}");
         let smp1 = boot_ktest(place, kt, &cmdline, 1, TEST_TIMEOUT, o, &mut |_| {})?;
         let passed = check_alone(&smp1.output, SMP1_TEST)
@@ -7508,7 +7989,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
             PANIC_REBOOT_BOOT,
         ),
     ] {
-        tasks.push(boot(root, live, name.into(), move |_, place, o| {
+        tasks.push(boot(root, live, name.into(), kt, move |_, place, o| {
             match panic_page_boot(place, kt, &cmdline, script) {
                 Ok(()) => o.pass(format!("xtask: {name} boot passed")),
                 Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
@@ -7586,26 +8067,32 @@ fn should_panic_boot<'a>(
     kt: &'a image::Image,
     name: String,
 ) -> BootTask<'a> {
-    boot(root, live, boot_name("panic", &name), move |_, place, o| {
-        let cmdline = format!("ktest={name}");
-        let status = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        let passed = panicked_as_expected(&status.output, &name);
-        if status.success && !passed {
-            o.note(format!(
-                "xtask: `{name}` exited successfully but did not report passing"
-            ));
-        }
-        o.ok &= status.success && passed;
-        Ok(())
-    })
+    boot(
+        root,
+        live,
+        boot_name("panic", &name),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("ktest={name}");
+            let status = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            let passed = panicked_as_expected(&status.output, &name);
+            if status.success && !passed {
+                o.note(format!(
+                    "xtask: `{name}` exited successfully but did not report passing"
+                ));
+            }
+            o.ok &= status.success && passed;
+            Ok(())
+        },
+    )
 }
 
 /// Checks the full boot's `ktest: <n> passed` summary line: `n` must be positive and equal the
@@ -7704,20 +8191,26 @@ fn ktest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     if runs != 1 {
         cmdline.push_str(&format!(" {REPEAT_WORD}={runs}"));
     }
-    let task = boot(&root, true, boot_name("ktest", &name), |_, place, o| {
-        let timeout = repeat_timeout(runs);
-        let status = boot_ktest(place, &image, &cmdline, cores, timeout, o, &mut |_| {})?;
-        let passed = check_repeat(&status.output, &name, runs)
-            .inspect_err(|e| o.note(format!("xtask: {e}")))
-            .is_ok();
-        o.ok &= status.success && passed;
-        if o.ok && runs == 1 {
-            o.pass(format!("xtask: {name} passed"));
-        } else if o.ok {
-            o.pass(format!("xtask: {name} passed {runs} times"));
-        }
-        Ok(())
-    });
+    let task = boot(
+        &root,
+        true,
+        boot_name("ktest", &name),
+        &image,
+        |_, place, o| {
+            let timeout = repeat_timeout(runs);
+            let status = boot_ktest(place, &image, &cmdline, cores, timeout, o, &mut |_| {})?;
+            let passed = check_repeat(&status.output, &name, runs)
+                .inspect_err(|e| o.note(format!("xtask: {e}")))
+                .is_ok();
+            o.ok &= status.success && passed;
+            if o.ok && runs == 1 {
+                o.pass(format!("xtask: {name} passed"));
+            } else if o.ok {
+                o.pass(format!("xtask: {name} passed {runs} times"));
+            }
+            Ok(())
+        },
+    );
     Ok(if run_boots(1, vec![task]) {
         ExitCode::SUCCESS
     } else {
@@ -7904,15 +8397,69 @@ mod tests {
         "ktest: should_panic_count 0\ntest a::one ... ok\ntest a::two ... ok\nktest: 2 passed\n";
 
     #[test]
-    fn disk_sectors_are_numbered() {
-        let disk = disk_image();
-        assert_eq!(disk.len(), 8192 * SECTOR);
-        for n in [0usize, 7, 100, 8191] {
-            let sector = &disk[n * SECTOR..(n + 1) * SECTOR];
-            assert_eq!(&sector[..4], b"SUMI");
-            assert_eq!(sector[4..8], (n as u32).to_le_bytes());
-            assert!(sector[8..].iter().all(|&b| b == 0));
+    fn boots_expect_the_kura_disk() {
+        let seen = |steps: &[qemu::Step], text: &str| {
+            steps
+                .iter()
+                .any(|s| matches!(s, qemu::Step::Seen { text: t, .. } if *t == text))
+        };
+        assert!(seen(
+            NORMAL_BOOT,
+            "blk0: 131072 sectors, sector 1 \"EFI PART\""
+        ));
+        assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
+        assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
+    }
+
+    /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
+    /// root's home there, with `/tmp` in `ramfsd`; the no-pool boot, on a disk of zeros, finds
+    /// none, serves a pool in RAM with root's home, and still reaches the normal boot's login
+    /// prompt; a pool found there fails it.
+    #[test]
+    fn homes_are_on_kura_with_or_without_a_pool() {
+        let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
+            steps.iter().any(
+                |s| matches!(s, qemu::Step::Seen { tag: g, text: t } if *g == tag && *t == text),
+            )
+        };
+        assert!(seen(NORMAL_BOOT, "kurafsd", "pool on blk0 at commit"));
+        assert!(seen(NORMAL_BOOT, "kurafsd", "1 homes (1 made)"));
+        let tmp = "/tmp: 64 MiB and at most 43662 files per user";
+        assert!(seen(NORMAL_BOOT, "ramfsd", tmp));
+        assert!(seen(
+            NORMAL_BOOT,
+            "console1",
+            "session handed to /admin/login"
+        ));
+        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
+        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "1 homes (1 made)"));
+        let prompt = "session handed to /admin/login";
+        assert!(seen(NORMAL_NOPOOL_BOOT, "console1", prompt));
+        assert!(!seen(
+            NORMAL_NOPOOL_BOOT,
+            "kurafsd",
+            "pool on blk0 at commit"
+        ));
+        assert!(NORMAL_NOPOOL_FAIL_ON.contains(&("kurafsd", "pool on blk0 at commit")));
+        let tmp = "/tmp: 61 MiB and at most 41615 files per user";
+        for steps in [LOGIN_BOOT, FUDE_LOGIN] {
+            assert!(seen(steps, "kurafsd", "4 homes (4 made)"));
+            assert!(seen(steps, "ramfsd", tmp));
         }
+    }
+
+    /// The no-pool boot's disk: [`kura::KURA_DISK_BYTES`] of zeros, whatever was there.
+    #[test]
+    fn zero_disk_is_all_zeros() {
+        let dir = std::env::temp_dir().join(format!("sumi-zero-disk-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.img");
+        fs::write(&path, b"EFI PART and more").unwrap();
+        zero_disk(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len() as u64, kura::KURA_DISK_BYTES);
+        assert!(bytes.iter().all(|&b| b == 0));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -8925,6 +9472,34 @@ mod tests {
     /// The steps of `lines` as text, to compare scripts by.
     fn steps_text(steps: &[qemu::Step]) -> Vec<String> {
         steps.iter().map(|step| format!("{step:?}")).collect()
+    }
+
+    /// Phase 10 stage 3 Task 14: the `login-persist` boots' scripts differ in the lines on the
+    /// accounts and homes only: the second boot sees five users, six groups and five homes
+    /// (none made), the first the fixture's four and five (all made).
+    #[test]
+    fn login_persist_scripts_differ_in_the_seen_lines() {
+        let first = steps_text(&login_persist_boot_script(false));
+        let second = steps_text(&login_persist_boot_script(true));
+        let has = |script: &[String], text: &str| script.iter().any(|s| s.contains(text));
+        for text in ["5 users, 6 groups (from storage)", "5 homes (0 made)"] {
+            assert!(has(&second, text) && !has(&first, text), "{text}");
+        }
+        for text in ["4 users, 5 groups (from storage)", "4 homes (4 made)"] {
+            assert!(has(&first, text) && !has(&second, text), "{text}");
+        }
+        // Boot 1 waits a commit interval and ends on a monitor command; boot 2 does not.
+        assert!(has(&first, "Pause(6000)") && !has(&second, "Pause(6000)"));
+        let fail = login_persist_fail_on();
+        assert!(fail.contains(&("kurafsd", " failed: ")));
+        assert!(fail.contains(&("init", "kurafsd ended")));
+        // K9's step proves `/var/private` is there and empty (the final review's D): `p3.out`
+        // is `0` only when `ls -a` ran and listed nothing; a missing directory or a refused
+        // `sudo` writes `ls-failed`.
+        let k9 = "sudo ls -a /var/private > /tmp/p3.ls && cat /tmp/p3.ls | wc -l > /tmp/p3.out \
+                  || echo ls-failed > /tmp/p3.out";
+        assert!(has(&first, k9) && !has(&second, k9));
+        assert!(has(&first, "p3.out: 0"));
     }
 
     /// Whether `step` forbids the kill line (`Some(false)`), allows it (`Some(true)`), or

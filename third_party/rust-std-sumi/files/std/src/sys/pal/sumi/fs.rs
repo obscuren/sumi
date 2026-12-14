@@ -19,10 +19,10 @@
 //! - **Directory changes** (`create_dir`, `remove_file`, `remove_dir`, `set_permissions`) open
 //!   the directory that holds the path and name the last component; `rename` opens the
 //!   deepest directory holding both paths, so both must be on one server: across servers (a
-//!   directory of the namespace service's, which answers `UNSUPPORTED`) it is
-//!   `CrossesDevices`, as across mounts on Unix. `remove_file` of a directory is
+//!   directory of the namespace service's, which answers `UNSUPPORTED`, or two volumes of one
+//!   server, which answer `CROSS_DEVICE`) it is `CrossesDevices`, as across mounts on Unix. `remove_file` of a directory is
 //!   `IsADirectory`, `remove_dir` of a file `NotADirectory`. New directories are `0o755` unless
-//!   `DirBuilderExt::mode` says otherwise; new files `0o644` (the server's). No umask.
+//!   `DirBuilderExt::mode` says otherwise; new files `0o644` unless `OpenOptionsExt::mode` says otherwise (sent with the open). No umask.
 //! - `read_dir` reads the whole listing when it opens the directory (a page of at most 8 KiB
 //!   per `ReadDir`).
 //! - `canonicalize` is the lexical resolution (`sumi_proto::path::join_normalised`): Sumi has no
@@ -110,6 +110,8 @@ pub struct OpenOptions {
     truncate: bool,
     create: bool,
     create_new: bool,
+    /// The mode of a file `create` makes (`OpenOptionsExt::mode`).
+    mode: u32,
 }
 
 /// What `File::set_times` sets: the modification time, if one was given. Sumi keeps no access
@@ -307,6 +309,7 @@ impl OpenOptions {
             truncate: false,
             create: false,
             create_new: false,
+            mode: u32::from(ns::CREATE_MODE),
         }
     }
 
@@ -330,6 +333,11 @@ impl OpenOptions {
     }
     pub fn nofollow(&mut self, nofollow: bool) {
         self.nofollow = nofollow;
+    }
+    /// The mode of a file that `create` makes (`0o644` unless set); the server keeps the
+    /// permission bits (`0o777`) of it.
+    pub fn mode(&mut self, mode: u32) {
+        self.mode = mode;
     }
 
     /// The `Open` flags, or `InvalidInput` for what Unix refuses (see the module docs).
@@ -387,7 +395,9 @@ impl File {
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
         let flags = opts.flags()?;
         let resolved = ns::resolve(path.as_os_str().as_bytes())?;
-        let (conn, kind) = ns::open_flags(&resolved, flags)?;
+        // At most `MODE_BITS`: fits. The server keeps the permission bits of it.
+        let mode = (opts.mode & u32::from(MODE_BITS)) as u16;
+        let (conn, kind) = ns::open_flags_mode(&resolved, flags, mode)?;
         let mut file = File::from_conn(conn, kind);
         file.path = Some(resolved);
         file.writable = flags & WRITE != 0;

@@ -129,16 +129,12 @@ struct Fake {
     reads: u32,
     /// The `dir::Open` flags of every [`Os::open`], in order.
     open_flags: Vec<u32>,
+    /// The `dir::Open` mode of every [`Os::open`], in order.
+    open_modes: Vec<u16>,
     /// Every mode set ([`Os::set_mode`]): the node's path, and the mode.
     chmods: Vec<(String, u16)>,
     /// What [`Os::set_mode`] answers instead of working.
     refuse_set_mode: Option<i32>,
-    /// Files another process removes the moment an exclusive create finds them there (the
-    /// race between `open`'s exclusive create and its second open: Task 6's review, m1).
-    vanish_on_exists: Vec<String>,
-    /// A file that is always there for an exclusive create and never there for any other
-    /// open (another process making and removing it without end).
-    flicker: Option<String>,
 }
 
 impl Fake {
@@ -316,26 +312,22 @@ impl Os for Fake {
         Ok(n)
     }
 
-    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), i32> {
+    fn open(
+        &mut self,
+        road: Road,
+        path: &str,
+        flags: u32,
+        mode: u16,
+    ) -> Result<(Handle, u32), i32> {
         use sumi_proto::dir::{CREATE, EXCLUSIVE, TRUNCATE};
         self.open_flags.push(flags);
+        self.open_modes.push(mode);
         let path = &self.key(road, path, "")?;
         let path = path.as_str();
-        if self.flicker.as_deref() == Some(path) {
-            return Err(if flags & EXCLUSIVE != 0 {
-                EEXIST
-            } else {
-                ENOENT
-            });
-        }
         let kind = if self.dirs.iter().any(|d| d == path) {
             kind::DIR
         } else if self.files.contains_key(path) {
             if flags & CREATE != 0 && flags & EXCLUSIVE != 0 {
-                if let Some(at) = self.vanish_on_exists.iter().position(|p| p == path) {
-                    self.vanish_on_exists.remove(at);
-                    self.files.remove(path);
-                }
                 return Err(EEXIST);
             }
             if flags & TRUNCATE != 0 {
@@ -3283,7 +3275,7 @@ fn secure_maps_code_only_from_sys() {
     // A descriptor the starter handed in (a file as stdin, say) was not opened through
     // `sys`, even when it is the image's own file on the image's own server: the rule goes
     // by how this process came by the descriptor, never by what the file says it is.
-    let (conn, _) = p.os_mut().open(Road::Sys, "lib/libgreet.so", 0).unwrap();
+    let (conn, _) = p.os_mut().open(Road::Sys, "lib/libgreet.so", 0, 0).unwrap();
     let handed = p
         .fds()
         .insert(Fd::File(File::new(conn, true, false, false)))
@@ -3331,27 +3323,27 @@ fn path_call(p: &mut Posix<Fake>, n: i64, path: &str, rest: &[u64]) -> i64 {
     call(p, n, &args)
 }
 
-/// Ruling 78-D14: a file `open` creates gets the mode asked for less the `umask` (022 at
-/// start), by an exclusive create and then the server's `SetMode`. Only the permission
-/// bits count: set-uid, set-gid and sticky are dropped. TCC's 0777 becomes 0755.
+/// A file `open` creates gets the mode asked for less the `umask` (022 at start), sent in the
+/// create itself: one `Open`, no `SetMode` afterwards (phase 10 stage 3 Task 1; ruling
+/// 78-D14's two-step window is gone). Only the permission bits count: set-uid, set-gid and
+/// sticky are dropped. TCC's 0777 becomes 0755.
 #[test]
 fn open_creates_with_mode_and_umask() {
-    use sumi_proto::dir::{CREATE, EXCLUSIVE, TRUNCATE, WRITE};
+    use sumi_proto::dir::{CREATE, TRUNCATE, WRITE};
     let mut p = posix();
-    let flags = p.os().open_flags.len();
+    let before = p.os().open_flags.len();
     let fd = open_mode(&mut p, "a.out", O_WRONLY | O_CREAT | O_TRUNC, 0o777);
     assert_eq!(fd, 3);
-    // One open, exclusive: it made the file.
-    assert_eq!(
-        p.os().open_flags[flags..],
-        [WRITE | CREATE | EXCLUSIVE | TRUNCATE]
-    );
-    assert_eq!(p.os().chmods, [("/tmp/a.out".to_string(), 0o755)]);
+    // One open, which made the file with its mode.
+    assert_eq!(p.os().open_flags[before..], [WRITE | CREATE | TRUNCATE]);
+    assert_eq!(p.os().open_modes[before..], [0o755]);
+    assert!(p.os().chmods.is_empty());
     let text = b"#!";
     assert_eq!(call(&mut p, nr::WRITE, &[3, ptr(&text[0]), 2]), 2);
     assert_eq!(p.os().files["/tmp/a.out"], text);
     // A mask of the process's own; `openat` takes its mode as the fourth argument.
     assert_eq!(call(&mut p, nr::UMASK, &[0o077]), 0o022);
+    let before = p.os().open_modes.len();
     let path = CString::new("/tmp/private").unwrap();
     assert!(
         call(
@@ -3366,96 +3358,53 @@ fn open_creates_with_mode_and_umask() {
         ) >= 0
     );
     assert!(open_mode(&mut p, "script", O_WRONLY | O_CREAT, 0o4777) >= 0);
-    assert_eq!(
-        p.os().chmods[1..],
-        [
-            ("/tmp/private".to_string(), 0o600),
-            ("/tmp/script".to_string(), 0o700)
-        ]
-    );
-    // Nothing made: no mode set.
+    assert_eq!(p.os().open_modes[before..], [0o600, 0o700]);
+    // Nothing made: the server's answer, and no mode set.
     assert_eq!(
         open_mode(&mut p, "/tmp/none/x", O_WRONLY | O_CREAT, 0o777),
         err(ENOENT)
     );
-    assert_eq!(p.os().chmods.len(), 3);
-    // The server refusing the mode: the file it made is taken away again and the open
-    // fails, its connection closed (the file never stands with a mode nobody asked for).
-    p.os_mut().refuse_set_mode = Some(EACCES);
-    let closed = p.os().closed.len();
-    assert_eq!(
-        open_mode(&mut p, "refused", O_WRONLY | O_CREAT, 0o700),
-        err(EACCES)
-    );
-    assert!(!p.os().files.contains_key("/tmp/refused"));
-    assert_eq!(p.os().closed.len(), closed + 1);
-    // A server with no modes (`UNSUPPORTED`) keeps its own: the open goes on.
-    p.os_mut().refuse_set_mode = Some(ENOTSUP);
-    assert!(open_mode(&mut p, "plain", O_WRONLY | O_CREAT, 0o700) >= 0);
-    assert!(p.os().files.contains_key("/tmp/plain"));
+    assert!(p.os().chmods.is_empty());
 }
 
-/// Ruling 78-D14, as POSIX says: `O_CREAT` on a file that is there opens it as before and
-/// leaves its mode alone; with `O_EXCL` it is `EEXIST`. No mode is set either way.
+/// An exclusive create sends the mode in the one open: `0o640` under the default `umask`,
+/// `0o600` under `077`, and no `SetMode` (the window Review Focus 1 names).
 #[test]
-fn open_existing_leaves_the_mode() {
+fn open_sends_the_mode_in_the_create() {
     use sumi_proto::dir::{CREATE, EXCLUSIVE, WRITE};
     let mut p = posix();
-    let flags = p.os().open_flags.len();
+    let before = p.os().open_flags.len();
+    assert!(open_mode(&mut p, "first", O_CREAT | O_EXCL | O_WRONLY, 0o640) >= 0);
+    assert_eq!(p.os().open_flags[before..], [WRITE | CREATE | EXCLUSIVE]);
+    assert_eq!(p.os().open_modes[before..], [0o640]);
+    assert!(p.os().chmods.is_empty());
+    assert_eq!(call(&mut p, nr::UMASK, &[0o077]), 0o022);
+    let before = p.os().open_flags.len();
+    assert!(open_mode(&mut p, "second", O_CREAT | O_EXCL | O_WRONLY, 0o640) >= 0);
+    assert_eq!(p.os().open_flags[before..], [WRITE | CREATE | EXCLUSIVE]);
+    assert_eq!(p.os().open_modes[before..], [0o600]);
+    assert!(p.os().chmods.is_empty());
+}
+
+/// As POSIX says: `O_CREAT` on a file that is there opens it as before (the server leaves its
+/// mode alone); with `O_EXCL` it is `EEXIST`. No mode is set either way.
+#[test]
+fn open_existing_leaves_the_mode() {
+    use sumi_proto::dir::{CREATE, WRITE};
+    let mut p = posix();
+    let before = p.os().open_flags.len();
     assert!(open_mode(&mut p, COPY, O_WRONLY | O_CREAT, 0o777) >= 0);
-    // The exclusive create found it; then the open as before, but without `CREATE`: a file
-    // removed in between is not made anew with the server's mode (Task 6's review, m1).
-    assert_eq!(
-        p.os().open_flags[flags..],
-        [WRITE | CREATE | EXCLUSIVE, WRITE]
-    );
+    assert_eq!(p.os().open_flags[before..], [WRITE | CREATE]);
     assert_eq!(p.os().files[COPY], library());
     assert_eq!(
         open_mode(&mut p, COPY, O_RDWR | O_CREAT | O_EXCL, 0o777),
         err(EEXIST)
     );
-    // Without `O_CREAT` nothing is created and nothing exclusive asked.
-    let flags = p.os().open_flags.len();
+    // Without `O_CREAT` nothing is created.
+    let before = p.os().open_flags.len();
     assert!(open_mode(&mut p, COPY, O_RDWR, 0o777) >= 0);
-    assert_eq!(p.os().open_flags[flags..], [WRITE]);
+    assert_eq!(p.os().open_flags[before..], [WRITE]);
     assert!(p.os().chmods.is_empty());
-}
-
-/// Task 6's review, m1: a file that is there when the exclusive create looks and gone when
-/// `open` opens it (another process removed it in between) is not made anew by that second
-/// open, which carries no `CREATE` and finds nothing: the exclusive create is tried again and
-/// the file it makes gets the mode asked for less the `umask`, never the server's `0644`. The
-/// tries are bounded: a file that keeps coming and going ends the open with `ENOENT`.
-#[test]
-fn open_retries_a_create_raced_by_a_remove() {
-    use sumi_proto::dir::{CREATE, EXCLUSIVE, WRITE};
-    let mut p = posix();
-    let path = "/tmp/raced";
-    p.os_mut().files.insert(path.into(), b"old".to_vec());
-    p.os_mut().vanish_on_exists.push(path.into());
-    let flags = p.os().open_flags.len();
-    assert!(open_mode(&mut p, path, O_WRONLY | O_CREAT, 0o600) >= 0);
-    assert_eq!(
-        p.os().open_flags[flags..],
-        [
-            WRITE | CREATE | EXCLUSIVE,
-            WRITE,
-            WRITE | CREATE | EXCLUSIVE
-        ]
-    );
-    assert_eq!(p.os().chmods, [(path.to_string(), 0o600)]);
-    assert_eq!(p.os().files[path], b"");
-    // There at every exclusive create and gone at every second open: given up after a few
-    // tries, nothing made.
-    p.os_mut().flicker = Some(path.into());
-    let flags = p.os().open_flags.len();
-    assert_eq!(
-        open_mode(&mut p, path, O_WRONLY | O_CREAT, 0o600),
-        err(ENOENT)
-    );
-    let tries = p.os().open_flags.len() - flags;
-    assert!((2..=8).contains(&tries), "{tries} opens");
-    assert_eq!(p.os().chmods.len(), 1);
 }
 
 /// `chmod(path, mode)` is the server's `SetMode` on the directory that holds the path, with

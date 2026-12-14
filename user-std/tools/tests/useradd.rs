@@ -4,7 +4,7 @@
 
 mod common;
 use common::{Dir, run};
-use tools::system::{PERSISTENCE, add_refusal};
+use tools::system::add_refusal;
 
 const USERADD: &str = env!("CARGO_BIN_EXE_useradd");
 
@@ -13,7 +13,7 @@ fn useradd_help_and_usage() {
     common::help_and_usage(USERADD, "useradd");
     let d = Dir::new();
     let help = common::ok(USERADD, &d, &["--help"], "");
-    assert!(help.contains(PERSISTENCE), "{help}");
+    assert!(!help.contains("until Kura"), "{help}");
     assert!(help.contains("usermod -aG"), "{help}");
 }
 

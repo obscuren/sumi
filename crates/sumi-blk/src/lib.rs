@@ -166,6 +166,8 @@ impl<T> Attachment<T> {
 #[derive(Debug)]
 struct Client<T> {
     open: bool,
+    /// Opened with `dir::WRITE`: may send `WRITE`.
+    writable: bool,
     attached: BTreeMap<u32, Attachment<T>>,
     next_id: u32,
     in_flight: usize,
@@ -335,7 +337,8 @@ impl<'a, T> Blk<'a, T> {
     ///   `UNAVAILABLE` on a connection it does not know.
     /// - `NODE` makes a node connection, and only on `outgoing` (`ACCESS_DENIED` elsewhere;
     ///   the serving helper's admission refuses it first).
-    /// - Otherwise the open makes a client: `BUSY` while there are [`BLK_MAX_CLIENTS`].
+    /// - Otherwise the open makes a client: `BUSY` while there are [`BLK_MAX_CLIENTS`]. The
+    ///   client may write only if `flags` has `dir::WRITE`.
     pub fn open(
         &mut self,
         from: Option<u64>,
@@ -368,6 +371,7 @@ impl<'a, T> Blk<'a, T> {
             conn,
             Client {
                 open: true,
+                writable: flags & dir::WRITE != 0,
                 attached: BTreeMap::new(),
                 next_id: 1,
                 in_flight: 0,
@@ -560,7 +564,8 @@ impl<'a, T> Blk<'a, T> {
     /// - `Invalid`: 0 or more than [`MAX_SECTORS_PER_IO`] sectors; an object not attached;
     ///   an `offset` not a multiple of 512, or `offset + count × 512` past the object; sectors
     ///   past the disk.
-    /// - `AccessDenied`: a write to a read-only disk.
+    /// - `AccessDenied`: a write to a read-only disk, or from a client not opened with
+    ///   `dir::WRITE`.
     /// - `IO`: a request whose chain cannot fit the device's queue even when it is empty (a
     ///   device that offered a tiny queue).
     fn submit_io(&mut self, conn: u64, header: Header, io: Io) -> Option<Status> {
@@ -590,7 +595,7 @@ impl<'a, T> Blk<'a, T> {
         if !io.offset.is_multiple_of(SECTOR) || !inside || !on_disk {
             return Some(invalid);
         }
-        if op == Op::Write && disk.read_only {
+        if op == Op::Write && (disk.read_only || !client.writable) {
             return Some(from_error(Error::AccessDenied));
         }
         let req = Req {

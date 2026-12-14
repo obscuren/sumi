@@ -6,8 +6,8 @@ use crate::format::BlockPtr;
 use crate::pool::Pool;
 use crate::sim::SimDisk;
 use crate::{
-    BLOCK, DamageKind, DamagedItem, Disk, Error, Mode, ObjId, ObjKind, Owner, ROOT_OBJ, Stat,
-    VolId, VolumeInfo, VolumeKind,
+    BLOCK, DamageKind, DamagedItem, Disk, Error, Event, Mode, ObjId, ObjKind, Owner, ROOT_OBJ,
+    Stat, VolId, VolumeInfo, VolumeKind,
 };
 use std::collections::BTreeSet;
 use std::format;
@@ -992,4 +992,69 @@ fn named_tree_agrees_with_load() {
         let loaded = Volumes::load(&[(k, val.clone(), 0)]).is_err();
         assert_eq!(named, loaded, "{k:?} ({} bytes)", val.len());
     }
+}
+
+/// A pool with volume `v` holding objects 2 and 3, committed.
+fn two_files() -> (Pool<SimDisk>, VolId) {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let v = p
+        .create_volume("home/test", [7; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    for (i, n) in [b"a", b"b"].into_iter().enumerate() {
+        let now = (2 + i as u64) * S;
+        p.create(v, ROOT_OBJ, n, ObjKind::File, ROOT, now).unwrap();
+    }
+    p.commit(4 * S).unwrap();
+    (p, v)
+}
+
+#[test]
+fn a_refused_create_moves_next_obj() {
+    // An item sits at `next_obj` (as in the occupied-id test of stage 2): the create is refused,
+    // the counter moves past the highest object, the next create works and the check is clean
+    // (item 30).
+    let (mut p, v) = two_files();
+    p.vol_mut(v).unwrap().next_obj = 2;
+    let _ = p.take_events();
+    assert_eq!(
+        p.create(v, ROOT_OBJ, b"c", ObjKind::File, ROOT, 5 * S),
+        Err(Error::Damaged(crate::Damage {
+            addr: 0,
+            what: DamageKind::Tree,
+            vol: Some(v),
+            obj: Some(ObjId(2)),
+        }))
+    );
+    assert_eq!(
+        p.take_events(),
+        vec![Event::NextObjMoved {
+            vol: v.0,
+            from: 2,
+            to: 4
+        }]
+    );
+    assert_eq!(
+        p.create(v, ROOT_OBJ, b"c", ObjKind::File, ROOT, 6 * S),
+        Ok(ObjId(4))
+    );
+    p.commit(7 * S).unwrap();
+    assert!(p.check().unwrap().is_clean());
+    let mut p = reopen(p);
+    assert_eq!(
+        p.create(v, ROOT_OBJ, b"d", ObjKind::File, ROOT, 8 * S),
+        Ok(ObjId(5))
+    );
+}
+
+#[test]
+fn check_reports_next_obj_behind() {
+    let (mut p, v) = two_files();
+    assert_eq!(p.check().unwrap().next_obj_behind, 0);
+    let vol = p.vol_mut(v).unwrap();
+    vol.next_obj = 3;
+    vol.dirty = true;
+    p.commit(5 * S).unwrap();
+    let r = p.check().unwrap();
+    assert_eq!(r.next_obj_behind, 1);
+    assert!(!r.is_clean());
 }

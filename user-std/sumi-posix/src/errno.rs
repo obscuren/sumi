@@ -92,7 +92,7 @@ pub const fn from_error(e: Error) -> Errno {
 /// The errno of a protocol status (`sumi_proto`'s, or a kernel error's passed through), as
 /// `std` on Sumi maps them to `io::ErrorKind`s: `NOT_FOUND` → `ENOENT`, `NOT_DIR` →
 /// `ENOTDIR`, `BAD_PATH` → `EINVAL`, `UNSUPPORTED` → `ENOTSUP` (a rename across servers is
-/// `EXDEV`: the caller says so), `BUSY` → `EBUSY`, `NO_SPACE` → `ENOSPC`, `EXISTS` →
+/// `EXDEV`: the caller says so), `CROSS_DEVICE` → `EXDEV`, `BUSY` → `EBUSY`, `NO_SPACE` → `ENOSPC`, `EXISTS` →
 /// `EEXIST`, `NOT_EMPTY` → `ENOTEMPTY`, `CANCELLED` → `ECANCELED`, a kernel error as
 /// [`from_error`]; anything else (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`, an unknown status) `EIO`.
 pub fn from_status(status: Status) -> Errno {
@@ -105,6 +105,7 @@ pub fn from_status(status: Status) -> Errno {
         sumi_proto::NO_SPACE => ENOSPC,
         sumi_proto::EXISTS => EEXIST,
         sumi_proto::NOT_EMPTY => ENOTEMPTY,
+        sumi_proto::CROSS_DEVICE => EXDEV,
         sumi_proto::CANCELLED => ECANCELED,
         s => match Error::from_code(i64::from(s)) {
             Some(e) => from_error(e),

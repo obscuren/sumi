@@ -1,0 +1,18 @@
+[package]
+name = "kurafstest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The Kura boot's test client (phase 10 stage 3, Task 8): `std` files on `kurafsd` over two
+# boots on one disk, and `kurafsd`'s restart. It replaces stage 2's `kuratest`.
+
+[[bin]]
+name = "kurafstest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

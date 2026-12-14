@@ -201,8 +201,9 @@ fn supervisor_view_keeps_boot_once() {
     assert_eq!(config.nodes[0].view_keeps(), ["/svc", "/boot"]);
     let config = load(&under_supervisor("", "")).unwrap();
     assert_eq!(config.nodes[0].view_keeps(), ["/boot"]);
-    // `/` already covers `/boot`: adding it would nest two keep paths.
-    let config = load(&under_supervisor("ns = /", "")).unwrap();
+    // `/` already covers `/boot`: adding it would nest two keep paths. (Parsed only: `check`
+    // refuses a view that keeps `/`, which holds the storage node.)
+    let config = parse(&under_supervisor("ns = /", "")).unwrap();
     assert_eq!(config.nodes[0].view_keeps(), ["/"]);
     // A service gets nothing it did not ask for.
     let config = load("[service a]\nparent = init\nprogram = /boot/bin/a\n").unwrap();
@@ -318,6 +319,60 @@ fn reserve_items_parse() {
     ] {
         fails(parse(&format!("[service a]\nlimits = {item}\n")), 2, why);
     }
+}
+
+#[test]
+fn keep_reserve_parses_and_needs_a_reserve() {
+    let text = "[service a]\nkeep_reserve = yes\nlimits = reserve_frames:512\n";
+    assert!(parse(text).unwrap().nodes[0].keep_reserve);
+    let text = "[service a]\nkeep_reserve = yes\nlimits = reserve_kernel_bytes:1M\n";
+    assert!(parse(text).unwrap().nodes[0].keep_reserve);
+    let text = "[service a]\nkeep_reserve = no\nlimits = reserve_frames:512\n";
+    assert!(!parse(text).unwrap().nodes[0].keep_reserve);
+    assert!(!parse("[service a]\n").unwrap().nodes[0].keep_reserve);
+    // A reserve to keep is needed, and a supervisor has none of its own to keep.
+    let need = "keep_reserve needs reserve_frames or reserve_kernel_bytes";
+    fails(parse("[service a]\nkeep_reserve = yes\n"), 2, need);
+    fails(
+        parse("[service a]\nkeep_reserve = yes\nlimits = frames:100\n"),
+        2,
+        need,
+    );
+    fails(
+        parse("[supervisor s]\nkeep_reserve = yes\nlimits = reserve_frames:512\n"),
+        2,
+        "not allowed in a supervisor",
+    );
+    fails(
+        parse("[service a]\nkeep_reserve = maybe\nlimits = reserve_frames:512\n"),
+        2,
+        "bad keep_reserve \"maybe\" (yes or no)",
+    );
+}
+
+#[test]
+fn held_and_instance_split_the_reserve() {
+    let config = parse("[service a]\nlimits = frames:8192 reserve_frames:1024\n").unwrap();
+    let in_force = JobLimits::UNLIMITED;
+    let (held, instance) = config.nodes[0]
+        .limits
+        .held_and_instance(&in_force, Some(50));
+    assert_eq!(held.frames, 8192);
+    assert_eq!(held.reserve_frames, 1024);
+    assert_eq!(instance.frames, 8192);
+    assert_eq!(instance.reserve_frames, 0);
+    // Everything else is the same, and the kernel-bytes reserve goes the same way.
+    let config = parse("[service a]\nlimits = frames:8192 reserve_kernel_bytes:1M\n").unwrap();
+    let (held, instance) = config.nodes[0].limits.held_and_instance(&in_force, None);
+    assert_eq!(held.reserve_kernel_bytes, 1 << 20);
+    assert_eq!(instance.reserve_kernel_bytes, 0);
+    assert_eq!(
+        JobLimits {
+            reserve_kernel_bytes: 0,
+            ..held
+        },
+        instance
+    );
 }
 
 #[test]
@@ -729,28 +784,50 @@ fn system_image_only_for_inits_children() {
     }
 }
 
-/// `code_authority` (phase 7.8 Task 3): the code authority, with which a holder freezes a
-/// memory object into code (`vmo_freeze`), goes only to `init`'s direct children, as the
-/// other authorities and `system_image` do. In the shipped and the login configuration it goes
-/// to exactly one service, `ramfsd`, which freezes snapshots of files with their execute bit
-/// (Task 5, ruling 78-D2); the other test configurations have no `ramfsd` and grant it to none.
+/// `code_authority` (phase 7.8 Task 3; phase 10 stage 3 Task 10): the code authority, with
+/// which a holder freezes a memory object into code (`vmo_freeze`), goes only to `init`'s
+/// direct children, as the other authorities and `system_image` do, and only to the file
+/// services that make snapshots, [`CODE_AUTHORITY_HOLDERS`] (`ramfsd` for `/tmp`, `kurafsd`
+/// for the homes): a node of any other name is refused. In the shipped and the login
+/// configuration exactly those two hold it, and the Kura boot's `kurafsd`; the other test
+/// configurations grant it to none.
 #[test]
-fn code_authority_only_for_inits_children() {
-    let config =
-        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority\n")
-            .unwrap();
-    assert_eq!(config.nodes[0].grants, [Grant::CodeAuthority]);
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = code_authority\n";
+fn code_authority_only_for_its_holders() {
+    assert_eq!(CODE_AUTHORITY_HOLDERS, ["ramfsd", "kurafsd"]);
+    for name in CODE_AUTHORITY_HOLDERS {
+        let config = load(&format!(
+            "[service {name}]\nparent = init\nprogram = /boot/bin/{name}\ngrants = code_authority\n"
+        ))
+        .unwrap();
+        assert_eq!(config.nodes[0].grants, [Grant::CodeAuthority]);
+    }
+    fails(
+        load(
+            "[service other]\nparent = init\nprogram = /boot/bin/other\ngrants = code_authority\n",
+        ),
+        4,
+        "grant code_authority is only for ramfsd and kurafsd",
+    );
+    fails(
+        load(
+            "[service other]\nparent = init\nprogram = /boot/bin/other\ngrants = job code_authority\n",
+        ),
+        4,
+        "grant code_authority is only for ramfsd and kurafsd",
+    );
+    let child =
+        "[service ramfsd]\nparent = s\nprogram = /boot/bin/ramfsd\ngrants = code_authority\n";
     fails(
         load(&under_supervisor("", child)),
         8,
         "grant code_authority is only for init's direct children",
     );
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job code_authority\n";
+    let child =
+        "[service kurafsd]\nparent = s\nprogram = /boot/bin/kurafsd\ngrants = job code_authority\n";
     fails(load(&under_supervisor("", child)), 8, "code_authority");
     fails(
         load(
-            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = code_authority code_authority\n",
+            "[service ramfsd]\nparent = init\nprogram = /boot/bin/ramfsd\ngrants = code_authority code_authority\n",
         ),
         4,
         "duplicate grant code_authority",
@@ -759,7 +836,7 @@ fn code_authority_only_for_inits_children() {
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
-            &["ramfsd"][..],
+            &["kurafsd", "ramfsd"][..],
         ),
         (
             "testconf/services.conf",
@@ -774,7 +851,12 @@ fn code_authority_only_for_inits_children() {
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
-            &["ramfsd"],
+            &["kurafsd", "ramfsd"],
+        ),
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+            &["kurafsd"],
         ),
     ] {
         let config = load(text).unwrap();
@@ -853,7 +935,7 @@ fn process_list_only_for_privd() {
 #[test]
 fn code_authority_grant_round_trips() {
     let config = load(
-        "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job code_authority system_image\n",
+        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\ngrants = job code_authority system_image\n",
     )
     .unwrap();
     assert_eq!(
@@ -1186,8 +1268,9 @@ fn shipped_configs_load() {
             "devd",
             "dispd",
             "logscreen",
-            "accountd",
             "sysfsd",
+            "kurafsd",
+            "accountd",
             "ramfsd",
             "logind",
             "privd",
@@ -1448,7 +1531,9 @@ fn accountd_is_configured() {
         assert_eq!(a.program.as_deref(), Some("/boot/bin/accountd"));
         assert_eq!(a.restart, Restart::Always);
         assert_eq!(a.grants, [Grant::Private]);
-        assert_eq!(a.ns, ["/boot"]);
+        // Its own volume and `/etc` (phase 10 stage 3, Task 11; used from Task 12 on).
+        assert_eq!(a.ns, ["/boot", "/etc"]);
+        assert_eq!(a.storage, Some(Storage::Own));
         assert_eq!(
             a.publish,
             [
@@ -1476,8 +1561,9 @@ fn accountd_is_configured() {
             "devd",
             "dispd",
             "logscreen",
-            "accountd",
             "sysfsd",
+            "kurafsd",
+            "accountd",
             "ramfsd",
             "logind",
             "privd",
@@ -1523,11 +1609,11 @@ fn accountd_is_configured() {
 }
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
-/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
-/// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
-/// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
-/// it publishes `/tmp` and `/home`, and since phase 7.6 its homes node `/admin/homes`. Its one
-/// grant is the code authority (phase 7.8 Task 5).
+/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` and
+/// `/dev` whole for the wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits
+/// on `accountd`). Since phase 10 stage 3 (Task 10) it publishes `/tmp` alone, and only it
+/// does: the homes and their node `/admin/homes` are `kurafsd`'s. Its one grant is the code
+/// authority (phase 7.8 Task 5): a program in `/tmp` runs from its snapshot.
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1540,14 +1626,7 @@ fn ramfsd_is_configured() {
         // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
         assert_eq!(r.grants, [Grant::CodeAuthority]);
         assert_eq!(r.ns, ["/boot", "/dev"]);
-        assert_eq!(
-            r.publish,
-            [
-                ("tmp".to_string(), "/tmp".to_string()),
-                ("home".to_string(), "/home".to_string()),
-                ("admin".to_string(), "/admin/homes".to_string())
-            ]
-        );
+        assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
         // configuration's is the whole of `CAP_FRAMES`.
         let cap = sumi_ramfs::cap_from_args(r.args.iter().map(String::as_str)).unwrap();
@@ -1568,14 +1647,62 @@ fn ramfsd_is_configured() {
         let publishers: Vec<&str> = config
             .nodes
             .iter()
-            .filter(|n| {
-                n.publish
-                    .iter()
-                    .any(|(_, p)| inside(p, "/tmp") || inside(p, "/home"))
-            })
+            .filter(|n| n.publish.iter().any(|(_, p)| inside(p, "/tmp")))
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(publishers, ["ramfsd"]);
+    }
+}
+
+/// `kurafsd` (phase 10 stage 3, Task 10), the same in the normal and the login configs: the
+/// homes (one Kura volume each), `/etc` and `/var` from the Kura pool on `/dev/blk0` (or in
+/// RAM without one), and the homes node `/admin/homes`, whose path and protocol stayed as
+/// `ramfsd` had them (`privd`'s view and code unchanged). It holds the code authority (a
+/// program copied into `~` runs from its snapshot), restarts always, keeps its reserve across
+/// restarts, and starts after `devd` (`/dev/blk0`) and `sysfsd`, before `accountd` and
+/// `ramfsd` (decision C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly
+/// `/tmp`. Since Task 11 it publishes the storage node, `storage:/admin/kurafs-storage`.
+#[test]
+fn kurafsd_is_configured() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let k = config.nodes.iter().find(|n| n.name == "kurafsd").unwrap();
+        assert_eq!(k.parent.as_deref(), Some(ROOT));
+        assert_eq!(k.program.as_deref(), Some("/boot/bin/kurafsd"));
+        assert!(k.args.is_empty());
+        assert_eq!(k.restart, Restart::Always);
+        assert!(k.keep_reserve);
+        assert_eq!(k.grants, [Grant::CodeAuthority]);
+        assert_eq!(k.ns, ["/boot", "/dev"]);
+        assert_eq!(
+            k.publish,
+            [
+                ("home".to_string(), "/home".to_string()),
+                ("etc".to_string(), "/etc".to_string()),
+                ("var".to_string(), "/var".to_string()),
+                ("admin".to_string(), "/admin/homes".to_string()),
+                ("storage".to_string(), STORAGE_NODE.to_string())
+            ]
+        );
+        assert_eq!(k.limits.frames, Some(Amount::Exact(32768)));
+        assert_eq!(k.limits.max_priority, Some(16));
+        assert_eq!(k.limits.reserve_frames, Some(Amount::Exact(2048)));
+        assert_eq!(k.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("devd") < at("kurafsd") && at("sysfsd") < at("kurafsd"));
+        assert!(at("kurafsd") < at("accountd") && at("accountd") < at("ramfsd"));
+        let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
+        assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
+        for path in ["/home", "/etc", "/var"] {
+            let publishers: Vec<&str> = config
+                .nodes
+                .iter()
+                .filter(|n| n.publish.iter().any(|(_, p)| inside(p, path)))
+                .map(|n| n.name.as_str())
+                .collect();
+            assert_eq!(publishers, ["kurafsd"], "{path}");
+        }
     }
 }
 
@@ -1913,9 +2040,10 @@ fn admin_devices_only_in_privds_view() {
     assert_eq!(holders, ["tests", "adminprobe", "selftest"]);
 }
 
-/// `ramfsd`'s homes node (phase 7.6 spec §5.2, invariant F1): in both configurations that run
-/// `ramfsd`, `privd`'s view keeps `/admin/homes` and no other view keeps it (nor `/admin` or
-/// `/`), and only `ramfsd` publishes it; no other configuration publishes or keeps it.
+/// The homes node (phase 7.6 spec §5.2, invariant F1; `kurafsd`'s since phase 10 stage 3, Task
+/// 10, at the same path): in the shipped and the login configurations, `privd`'s view keeps
+/// `/admin/homes` and no other view keeps it (nor `/admin` or `/`), and only `kurafsd`
+/// publishes it; no other configuration publishes or keeps it.
 #[test]
 fn admin_homes_only_in_privds_view() {
     const HOMES: &str = "/admin/homes";
@@ -1941,10 +2069,10 @@ fn admin_homes_only_in_privds_view() {
                     .map(|(node, _)| (n.name.as_str(), node.as_str()))
             })
             .collect();
-        assert_eq!(publishers, [("ramfsd", "admin")]);
-        // `ramfsd` comes before `privd`, whose view keeps its node.
+        assert_eq!(publishers, [("kurafsd", "admin")]);
+        // `kurafsd` comes before `privd`, whose view keeps its node.
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("ramfsd") < at("privd"));
+        assert!(at("kurafsd") < at("privd"));
     }
     for text in [
         include_str!("../../../user/testconf/services.conf"),
@@ -1988,6 +2116,8 @@ fn logind_is_configured() {
                 "/svc",
                 "/tmp",
                 "/home",
+                "/etc",
+                "/var",
                 "/dev",
                 "/admin/accounts/verify",
                 "/admin/display/marks"
@@ -2038,6 +2168,8 @@ fn privd_is_configured() {
                 "/svc",
                 "/tmp",
                 "/home",
+                "/etc",
+                "/var",
                 "/dev",
                 "/admin/devices",
                 "/admin/accounts",
@@ -2461,6 +2593,30 @@ fn random_texts_never_panic() {
     assert!(parsed > 500, "only {parsed} texts parsed");
 }
 
+/// Phase 10 stage 3 (Task 13): the settings are read from `/etc/console.conf` first, and from
+/// the image's `/boot/etc/console.conf` when that cannot be read.
+#[test]
+fn read_conf_prefers_etc() {
+    use crate::console::{ETC_PATH, PATH, read_conf};
+    assert_eq!(
+        (ETC_PATH, PATH),
+        ("/etc/console.conf", "/boot/etc/console.conf")
+    );
+    let both = |p: &str| match p {
+        ETC_PATH => Ok(b"hostname = etc\n".to_vec()),
+        PATH => Ok(b"hostname = boot\n".to_vec()),
+        _ => Err("no".to_string()),
+    };
+    assert_eq!(read_conf(both), Ok(b"hostname = etc\n".to_vec()));
+    let boot_only = |p: &str| match p {
+        PATH => Ok(b"hostname = boot\n".to_vec()),
+        _ => Err(format!("{p}: not found")),
+    };
+    assert_eq!(read_conf(boot_only), Ok(b"hostname = boot\n".to_vec()));
+    let neither = |p: &str| Err(format!("{p}: not found"));
+    assert_eq!(read_conf(neither), Err(format!("{PATH}: not found")));
+}
+
 /// The console settings file (`/boot/etc/console.conf`, plan 7c ruling H22): every key, the
 /// defaults, and the files the ramdisks carry.
 #[test]
@@ -2866,7 +3022,16 @@ fn session_keeps_sys_and_bin() {
     let (bare, missing) = keeps(|_| Vec::new());
     assert_eq!(
         bare,
-        ["/boot", "/sys", "/bin", "/svc/accounts", "/tmp", "/home"]
+        [
+            "/boot",
+            "/sys",
+            "/bin",
+            "/svc/accounts",
+            "/tmp",
+            "/home",
+            "/etc",
+            "/var"
+        ]
     );
     assert_eq!(
         missing,
@@ -2906,6 +3071,32 @@ fn session_keeps_sys_and_bin() {
     }
 }
 
+/// Phase 10 stage 3 (Task 13, decision C8): a session keeps `/etc` and `/var` (`kurafsd`'s)
+/// whatever else is bound, neither is optional, and both are in `logind`'s and `privd`'s views
+/// in the shipped and login configurations (`session_keeps_sys_and_bin` and
+/// `privd_view_covers_the_session_keep_list` check the rest of the list).
+#[test]
+fn session_keeps_etc_and_var() {
+    use session_view::{KEEP, OPTIONAL, keeps};
+    for path in ["/etc", "/var"] {
+        assert!(KEEP.contains(&path), "{path}");
+        assert!(!OPTIONAL.iter().any(|&(_, _, p)| p == path), "{path}");
+        assert!(keeps(|_| Vec::new()).0.contains(&path), "{path}");
+    }
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+    ] {
+        let config = parse(text).unwrap();
+        for name in ["logind", "privd"] {
+            let node = config.nodes.iter().find(|n| n.name == name).unwrap();
+            for path in ["/etc", "/var"] {
+                assert!(node.ns.iter().any(|p| p == path), "{name}: {:?}", node.ns);
+            }
+        }
+    }
+}
+
 /// Phase 7.6 Task 1 (spec §5.1, ruling 76-D1): `privd` derives the view of every program it
 /// starts as root from its own view with the session keep list, so its own view must hold
 /// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` and
@@ -2934,4 +3125,119 @@ fn privd_view_covers_the_session_keep_list() {
             );
         }
     }
+}
+
+/// The storage publisher every storage test starts with (lines 1–4): a service below `init`
+/// that publishes `storage:` at [`STORAGE_NODE`].
+const STORAGE_PUBLISHER: &str = "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\n\
+                                 publish = storage:/admin/kurafs-storage\n";
+
+/// Service storage (phase 10 stage 3, Task 11, decision C2): `storage = own` parses to
+/// [`Storage::Own`], and only `init`'s direct children take it; a service below a supervisor
+/// is refused at its `storage` line, and supervisors and drivers do not take the key at all.
+#[test]
+fn storage_only_for_inits_children() {
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = own\n"
+    );
+    let config = load(&text).unwrap();
+    assert_eq!(config.nodes[1].storage, Some(Storage::Own));
+    assert_eq!(config.nodes[0].storage, None);
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[supervisor s]\nparent = init\n\n\
+         [service a]\nparent = s\nprogram = /boot/bin/a\nstorage = own\n"
+    );
+    fails(
+        load(&text),
+        12,
+        "storage is only for init's direct children",
+    );
+    fails(
+        parse("[supervisor s]\nparent = init\nstorage = own\n"),
+        3,
+        "key \"storage\" is not allowed in a supervisor",
+    );
+    fails(
+        parse("[driver d]\nmatch = isa:d\nprogram = /boot/bin/d\nstorage = own\n"),
+        4,
+        "key \"storage\" is not allowed in a driver",
+    );
+}
+
+/// C2: a node with `storage` needs an earlier node that publishes the node `storage` at
+/// [`STORAGE_NODE`]: none, a later one, another node name there, or `storage:` elsewhere is
+/// refused.
+#[test]
+fn storage_needs_a_storage_publisher() {
+    let user = "[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = own\n";
+    let need = "storage needs an earlier node that publishes storage:/admin/kurafs-storage";
+    fails(load(user), 4, need);
+    fails(load(&format!("{user}\n{STORAGE_PUBLISHER}")), 4, need);
+    let other = "[service k]\nparent = init\nprogram = /boot/bin/k\n\
+                 publish = admin:/admin/kurafs-storage\n";
+    fails(load(&format!("{other}\n{user}")), 9, need);
+    let elsewhere = "[service k]\nparent = init\nprogram = /boot/bin/k\n\
+                     publish = storage:/admin/storage\n";
+    fails(load(&format!("{elsewhere}\n{user}")), 9, need);
+    assert!(load(&format!("{STORAGE_PUBLISHER}\n{user}")).is_ok());
+}
+
+/// C2: `storage` takes `own` and nothing else (a size such as `own 16M` is not built).
+#[test]
+fn storage_takes_only_own() {
+    for bad in ["own 16M", "shared", "own own", "yes", "Own"] {
+        let text = format!("[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = {bad}\n");
+        fails(parse(&text), 4, &format!("bad storage \"{bad}\" (own)"));
+    }
+    let text = "[service a]\nstorage = own\nstorage = own\n";
+    fails(parse(text), 3, "duplicate key \"storage\"");
+}
+
+/// C2: no node's view keeps [`STORAGE_NODE`], `/admin` (above it) or `/`, whether or not any
+/// node publishes it, and whatever the node is: only `init`'s view reaches the storage node.
+#[test]
+fn nobody_keeps_the_storage_node() {
+    for keep in ["/admin", "/", "/admin/kurafs-storage"] {
+        let text = format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\nns = {keep}\n"
+        );
+        fails(load(&text), 9, "holds /admin/kurafs-storage");
+        let text =
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /boot {keep}\n");
+        fails(load(&text), 4, "holds /admin/kurafs-storage");
+        let text = format!("[supervisor s]\nparent = init\nns = {keep}\n");
+        fails(load(&text), 3, "holds /admin/kurafs-storage");
+    }
+    // Beside it is fine.
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+         ns = /admin/homes /admin/kurafs\n"
+    );
+    assert!(load(&text).is_ok());
+}
+
+/// C2: a node with `storage` keeps neither `/var` nor a path inside it: the add at
+/// `/var/private/NAME` would be inside a kept path, which Derive refuses (`BAD_PATH`). A node
+/// without `storage` may keep them.
+#[test]
+fn storage_and_var_do_not_mix() {
+    for keep in ["/var", "/var/log", "/var/private", "/var/private/a"] {
+        let text = format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+             storage = own\nns = /boot {keep}\n"
+        );
+        fails(load(&text), 10, "storage and an ns path in /var");
+        let text = format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+             ns = /boot {keep}\n"
+        );
+        assert!(load(&text).is_ok(), "{keep}");
+    }
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+         storage = own\nns = /boot /etc /varx\n"
+    );
+    assert!(load(&text).is_ok());
+    assert_eq!(STORAGE_VIEW_PREFIX, "/var/private/");
+    assert_eq!(STORAGE_NODE, "/admin/kurafs-storage");
 }

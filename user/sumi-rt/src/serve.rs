@@ -9,13 +9,14 @@
 //!   `/`), a malformed open is answered `BAD_MESSAGE`, and the handler decides.
 //!   `on_behalf_of` reaches the handler only for opens that arrived on `outgoing`, or on a node
 //!   connection accepted from a `NODE` open on `outgoing` (the server keeps their keys,
-//!   [`is_trusted_node`]; plan 7d Task 1): the other end of each only the namespace service
-//!   holds ([`trusted`]). Anywhere else any client could have written it.
+//!   [`is_trusted_node`]; plan 7d Task 1) or adopted with [`Server::adopt_node`] (phase 10
+//!   stage 3, Task 11): the other end of each only the namespace service holds ([`trusted`]).
+//!   Anywhere else any client could have written it.
 //! - **Caps** (spec §10.2, hardening §4.6): at most [`CONNECTIONS_PER_APP`] connections per
-//!   client app (the app of the trusted `on_behalf_of`, of the stamp elsewhere; connections the
-//!   program hands the server with [`Server::adopt`] count too); beyond that `NoMemory`. So the
-//!   opens `nsd` forwards on a node connection (`/admin/devices`' control connections) count
-//!   for each opener's app.
+//!   client app, or the allowance given to [`Server::with_allowance`] (the app of the trusted
+//!   `on_behalf_of`, of the stamp elsewhere; connections the program hands the server with
+//!   [`Server::adopt`] count too); beyond that `NoMemory`. So the opens `nsd` forwards on a
+//!   node connection (`/admin/devices`' control connections) count for each opener's app.
 //! - **Shedding** (spec §7.4): a connection whose reply write fails (`ShouldWait`: the
 //!   client's queue is full; `NoMemory`: its job cannot pay; or its peer is gone) is closed
 //!   and the handler told.
@@ -38,7 +39,7 @@ use alloc::vec::Vec;
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::dir::{self, OnOpen};
 use sumi_proto::header::Header;
-use sumi_proto::{OK, Status};
+use sumi_proto::{OK, Status, from_error};
 
 pub use sumi_ns::admission::{Admission, is_trusted_node, serve_failure, trusted};
 pub use sumi_ns::server::{Next, Op};
@@ -80,6 +81,9 @@ pub struct OpenRequest<'a> {
     /// (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`) reach the handler only if it honours them
     /// ([`Handler::open_flags`]): the [`Server`] refuses the rest with `ACCESS_DENIED`.
     pub flags: u32,
+    /// The mode of a file that `dir::CREATE` makes (at most `sumi_proto::MODE_BITS`; a server
+    /// keeps `dir::CREATE_MODE_BITS` of it); not read without `CREATE`.
+    pub mode: u16,
     /// The client the namespace service forwarded it for; only for opens on `outgoing` or on a
     /// node connection accepted from `outgoing` ([`trusted`]).
     pub on_behalf_of: Option<&'a Stamp>,
@@ -155,7 +159,8 @@ pub struct Server {
     outgoing: Option<Handle>,
     conns: BTreeMap<u64, Conn>,
     /// The keys of the node connections accepted from `NODE` opens on `outgoing`
-    /// ([`is_trusted_node`]), whose opens' `on_behalf_of` is trusted ([`trusted`]).
+    /// ([`is_trusted_node`]) or adopted with [`Server::adopt_node`], whose opens'
+    /// `on_behalf_of` is trusted ([`trusted`]).
     node_conns: BTreeSet<u64>,
     admission: Admission,
     next: u64,
@@ -175,15 +180,22 @@ fn close_all(handles: &[Handle]) {
 }
 
 impl Server {
-    /// A server for `outgoing`, watched on `port` (which the program owns and may share).
+    /// A server for `outgoing`, watched on `port` (which the program owns and may share),
+    /// allowing [`CONNECTIONS_PER_APP`] connections per app.
     pub fn new(port: Handle, outgoing: Handle) -> Result<Server, Error> {
+        Server::with_allowance(port, outgoing, CONNECTIONS_PER_APP)
+    }
+
+    /// [`Server::new`] allowing `per_app` connections per app instead (phase 10 stage 3, item
+    /// 7: `kurafsd` allows 256, its cost per connection measured).
+    pub fn with_allowance(port: Handle, outgoing: Handle, per_app: usize) -> Result<Server, Error> {
         wait_async(outgoing, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_BASE)?;
         Ok(Server {
             port,
             outgoing: Some(outgoing),
             conns: BTreeMap::new(),
             node_conns: BTreeSet::new(),
-            admission: Admission::new(),
+            admission: Admission::with_cap(per_app),
             next: KEY_BASE + 1,
             buf: vec![0u8; MSG_MAX_BYTES],
             stalled: BTreeSet::new(),
@@ -210,8 +222,8 @@ impl Server {
     /// Serves `end`, the server end of a connection the program made itself (no `Open` came
     /// for it), as an accepted connection counted for `app` like an admitted open; returns its
     /// key, which the handler sees in its requests. `NoMemory` if `app` is at its cap
-    /// ([`CONNECTIONS_PER_APP`]), or the error of watching it; on an error `end` is the
-    /// caller's still, and nothing is counted.
+    /// ([`CONNECTIONS_PER_APP`], or the server's allowance), or the error of watching it; on an
+    /// error `end` is the caller's still, and nothing is counted.
     pub fn adopt(&mut self, end: Handle, app: u64) -> Result<u64, Error> {
         if !self.admission.adopt(app) {
             return Err(Error::NoMemory);
@@ -224,6 +236,39 @@ impl Server {
         self.next += 1;
         self.conns.insert(conn, Conn { end, app });
         Ok(conn)
+    }
+
+    /// The key the next connection the server serves gets: an admitted open's
+    /// ([`OpenRequest::conn`]), or the one [`Server::adopt_node`] serves its end under, so that
+    /// the handler can make its entry for it.
+    pub fn next_key(&self) -> u64 {
+        self.next
+    }
+
+    /// Serves `end`, the server end of a node connection that came in a request on the
+    /// accepted connection `key` (phase 10 stage 3, Task 11: `kurafsd`'s storage), as a node
+    /// connection accepted from a `NODE` open on `outgoing` is served: the opens on it reach
+    /// the handler with their `on_behalf_of` ([`trusted`]), from the key [`Server::next_key`]
+    /// gave just before this call. It counts for `key`'s app, as [`Server::adopt`] counts.
+    ///
+    /// Trusting those stamps is the caller's decision, and safe only when nothing but the
+    /// namespace service can write on the end's client end: `kurafsd` adopts only the ends
+    /// `init` sends on its storage node, which only `init`'s view keeps (`sumi-config`), and
+    /// `init` gives each client end to the namespace service as a view's `add` (Derive),
+    /// keeping nothing of it. `NODE` opens stay `outgoing`'s alone (ruling K1).
+    ///
+    /// On an error `end` is the caller's still and nothing is counted: `PeerClosed`'s status
+    /// if `key` is no connection of the server's (its client is gone), `NoMemory`'s if its
+    /// app is at its cap, or the error of watching `end`.
+    pub fn adopt_node(&mut self, end: Handle, key: u64) -> Result<(), Status> {
+        let app = self
+            .conns
+            .get(&key)
+            .map(|c| c.app)
+            .ok_or(from_error(Error::PeerClosed))?;
+        let conn = self.adopt(end, app).map_err(from_error)?;
+        self.node_conns.insert(conn);
+        Ok(())
     }
 
     /// Writes an event (a whole message, no handles) on the accepted connection `conn`
@@ -429,6 +474,7 @@ impl Server {
                     conn,
                     path: open.path,
                     flags: open.flags,
+                    mode: open.mode,
                     on_behalf_of: open.on_behalf_of.as_ref(),
                 })
             },

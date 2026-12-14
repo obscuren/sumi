@@ -181,7 +181,8 @@ pub fn zone_of(tz: Option<&str>, conf: Result<Vec<u8>, String>) -> sumi_tz::Rule
     }
 }
 
-/// [`zone_of`] for this process: its `TZ`, and `/boot/etc/console.conf`.
+/// [`zone_of`] for this process: its `TZ`, and `/etc/console.conf` (`/boot/etc`'s if that
+/// cannot be read).
 #[must_use]
 pub fn local_zone() -> sumi_tz::Rule {
     let tz = std::env::var("TZ").ok();
@@ -189,7 +190,7 @@ pub fn local_zone() -> sumi_tz::Rule {
     let conf = if tz.is_some() {
         Err(String::new())
     } else {
-        std::fs::read(sumi_config::console::PATH).map_err(|e| e.to_string())
+        sumi_config::console::read_conf(|path| std::fs::read(path).map_err(|e| e.to_string()))
     };
     zone_of(tz.as_deref(), conf)
 }
@@ -281,10 +282,6 @@ pub fn chmod_mode(spec: &str, old: u16) -> Result<u16, String> {
     }
     Ok(mode)
 }
-
-/// The last line of every account tool and a sentence of its `--help` (phase 7.6 spec §5.2):
-/// the accounts are in memory only until Kura keeps them.
-pub const PERSISTENCE: &str = "(until the next start: accounts are kept in memory until Kura)";
 
 /// The home `privd` gives every user it adds (`privd::home_of`; the grant checks it).
 #[must_use]

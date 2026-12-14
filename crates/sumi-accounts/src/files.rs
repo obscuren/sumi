@@ -1,12 +1,14 @@
 //! The accounts files (consoles spec §16.2): `etc/passwd` (`name:uid:gid:full name:home:shell`)
 //! and `etc/group` (`name:gid:member,member`), readable by anyone under `/boot`, and the hash
-//! file (`name:phc`), `accountd`'s private file. One record per line; blank lines and lines
-//! starting with `#` are skipped. A file that breaks a rule is refused whole, with the number
-//! of the first line that breaks it ([`Line`]).
+//! file (`name:phc`), `accountd`'s private file, and since phase 10 stage 3 the retired numbers
+//! (`retired`, one per line), which `accountd` keeps in its storage beside the other three. One
+//! record per line; blank lines and lines starting with `#` are skipped. A file that breaks a
+//! rule is refused whole, with the number of the first line that breaks it ([`Line`]).
 //!
-//! The parsers read text that only xtask writes, but nothing here leans on that: no input
-//! panics, every loop is bounded by the lines and fields it consumes, and the counts are
-//! capped ([`USERS_MAX`], [`GROUPS_MAX`], [`MEMBERS_MAX`]).
+//! The parsers read text that only xtask and `accountd` write, but nothing here leans on that:
+//! no input panics, every loop is bounded by the lines and fields it consumes, and the counts
+//! are capped ([`USERS_MAX`], [`GROUPS_MAX`], [`MEMBERS_MAX`], and the retired numbers by the
+//! persons' range).
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -301,6 +303,35 @@ pub fn write_hashes<S: AsRef<str>>(hashes: &[(String, S)]) -> String {
         out.push(':');
         out.push_str(phc.as_ref());
         out.push('\n');
+    }
+    out
+}
+
+/// The retired numbers' file (phase 10 stage 3, decision C5; `accountd`'s storage `retired`):
+/// the uids and gids never given again ([`crate::Accounts::retired`]), one decimal number per
+/// line, ascending. Refused: a line that is no number, or not above the one before.
+pub fn parse_retired(text: &str) -> Result<BTreeSet<u32>, Line> {
+    let mut set = BTreeSet::new();
+    let mut last: Option<u32> = None;
+    // Each number is in a person's range: at most this many.
+    let max = (crate::NOBODY - crate::FIRST_PERSON) as usize;
+    for (line, record) in records(text, max)? {
+        let at = |why| Line { line, why };
+        let n = id(record).ok_or(at("bad number"))?;
+        if last.is_some_and(|l| n <= l) {
+            return Err(at("not ascending"));
+        }
+        last = Some(n);
+        set.insert(n);
+    }
+    Ok(set)
+}
+
+/// `set` as the retired numbers' file holds it ([`parse_retired`]).
+pub fn write_retired(set: &BTreeSet<u32>) -> String {
+    let mut out = String::new();
+    for n in set {
+        out.push_str(&alloc::format!("{n}\n"));
     }
     out
 }

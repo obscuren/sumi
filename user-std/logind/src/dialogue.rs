@@ -117,10 +117,10 @@ impl Account {
     }
 }
 
-/// The zone every session's `TZ` carries: the `timezone` of `/boot/etc/console.conf` if the
-/// file reads and the value is a rule, else UTC (`UTC0`). `read` is the file's bytes, or why
-/// they could not be read (`dispd` and `consoled` log the file's problems; `logind` takes the
-/// zone alone).
+/// The zone every session's `TZ` carries: the `timezone` of `/etc/console.conf` (the image's
+/// `/boot/etc/console.conf` if that cannot be read) if the file reads and the value is a rule,
+/// else UTC (`UTC0`). `read` is the file's bytes, or why they could not be read (`dispd` and
+/// `consoled` log the file's problems; `logind` takes the zone alone).
 pub fn session_zone(read: Result<Vec<u8>, String>) -> sumi_tz::Rule {
     sumi_config::console::load(read).0.timezone
 }

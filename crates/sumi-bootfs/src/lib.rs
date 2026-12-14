@@ -569,13 +569,15 @@ impl<'a> Tree<'a> {
     /// The `ReadDir` reply for the directory `id` from `cursor` (the number of entries already
     /// listed): as many entries as fit in [`dir::READ_DIR_MAX`] bytes, and the next cursor (0
     /// once the last entry is listed).
-    fn read_dir(&self, id: NodeId, header: &Header, cursor: u32) -> Vec<u8> {
+    fn read_dir(&self, id: NodeId, header: &Header, cursor: u64) -> Vec<u8> {
         let Some(Body::Dir(children)) = self.nodes.get(id.0).map(|n| &n.body) else {
             return status_reply(header, UNSUPPORTED);
         };
+        // A cursor past `usize` is past the end.
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
         let mut entries = Vec::new();
         let mut bytes = 0;
-        for (name, &child) in children.iter().skip(cursor as usize) {
+        for (name, &child) in children.iter().skip(start) {
             let size = dir::ENTRY_OVERHEAD + name.len();
             if bytes + size > dir::READ_DIR_MAX {
                 break;
@@ -586,17 +588,17 @@ impl<'a> Tree<'a> {
                 name,
             });
         }
-        let listed = (cursor as usize).saturating_add(entries.len());
+        let listed = start.saturating_add(entries.len());
         let next_cursor = if listed >= children.len() {
             0
         } else {
-            u32::try_from(listed).unwrap_or(0)
+            listed as u64
         };
         let reply = ReadDirReply {
             next_cursor,
             entries,
         };
-        reply_with(header, HEADER_LEN + 6 + bytes, |b| reply.encode(b))
+        reply_with(header, HEADER_LEN + 10 + bytes, |b| reply.encode(b))
     }
 }
 

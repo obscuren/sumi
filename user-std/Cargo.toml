@@ -20,6 +20,8 @@ members = [
     "fakelogin",
     "filler",
     "hello-std",
+    "kurafsd",
+    "kurafstest",
     "logind",
     "privd",
     "ramfsd",
@@ -40,9 +42,11 @@ members = [
     "verifytest",
 ]
 default-members = [
+    "accountd",
     "consoled",
     "dispd",
     "elfcheck",
+    "kurafsd",
     "logind",
     "privd",
     "sumi-args",

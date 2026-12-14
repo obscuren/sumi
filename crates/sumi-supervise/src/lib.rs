@@ -19,6 +19,8 @@
 //!   caller then exits with [`EXIT_ESCALATE`], and nothing more happens. Otherwise (the root,
 //!   the device manager) it answers [`Action::GiveUp`] and the other children carry on.
 //!
+//! - **Serving waits:** [`after_packet`] ends a wait that serves meanwhile at its deadline,
+//!   whatever keeps arriving (`init`'s storage steps, phase 10 stage 3).
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
 //!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
 //!
@@ -32,6 +34,32 @@ extern crate std;
 
 use alloc::vec::Vec;
 pub use sumi_config::Restart;
+
+/// What a wait that serves meanwhile (`init`'s, while a start waits for `kurafsd`: phase 10
+/// stage 3, Task 11) does with a packet it took off its port ([`after_packet`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterPacket {
+    /// It is the awaited channel's: the wait is over (the caller reads the channel).
+    Done,
+    /// Another: serve it (or hold it for the loop) and wait on.
+    Serve,
+    /// Another, at or past the deadline: serve it (or hold it) all the same, it is off the
+    /// port, then end the wait with `TimedOut`. A port answers a queued packet even past the
+    /// deadline, so without this steady traffic would keep the wait going for ever.
+    ServeThenTimedOut,
+}
+
+/// What to do with a packet a serving wait took at `now` (monotonic), waiting until
+/// `deadline`: see [`AfterPacket`]. `awaited` says whether it is the awaited channel's.
+pub fn after_packet(awaited: bool, now: u64, deadline: u64) -> AfterPacket {
+    if awaited {
+        AfterPacket::Done
+    } else if now >= deadline {
+        AfterPacket::ServeThenTimedOut
+    } else {
+        AfterPacket::Serve
+    }
+}
 
 /// The exit code of a supervisor that escalates (§12.4): its own supervisor sees a crash.
 pub const EXIT_ESCALATE: i64 = 3;

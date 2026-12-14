@@ -1,6 +1,6 @@
 //! Files in RAM (consoles spec §14.3, §23; plan 7d Task 3): the tree `ramfsd` serves as `/tmp`
-//! and `/home`, with Unix owners, groups and modes, and the limits that keep one user from
-//! filling it. `no_std` + `alloc`, no system calls: `ramfsd` wires it to its connections, and
+//! (the homes are `kurafsd`'s since phase 10 stage 3), with Unix owners, groups and modes, and
+//! the limits that keep one user from filling it. `no_std` + `alloc`, no system calls: `ramfsd` wires it to its connections, and
 //! everything here is host-tested.
 //!
 //! - **Nodes** ([`Inode`]): directories (names to nodes) and files (a size and the 4 KiB
@@ -11,17 +11,18 @@
 //!   gone gets `NOT_FOUND`, never another node. (Unlike Unix, a file removed while open is gone
 //!   at once: its pages come back to its owner at once.)
 //! - **Who asks** ([`Who`]): each connection acts as one identity for everything sent on it
-//!   ([`Who::for_open`], ruling T3-I1): a connection opened on a node connection (`tmp`,
-//!   `home`) as the trusted stamp `nsd` forwarded with the open (`nobody`, [`NOBODY`], without
+//!   ([`Who::for_open`], ruling T3-I1): a connection opened on a node connection (`tmp`)
+//!   as the trusted stamp `nsd` forwarded with the open (`nobody`, [`NOBODY`], without
 //!   one); a connection opened on any other directory connection as that connection's own
 //!   identity. So a held directory connection is a capability of its opener's, and only a
 //!   connection that never had a stamped identity acts as `nobody`.
-//! - **The rules** ([`check`], invariant F1): the owner's bits for the owner, else the group's
-//!   bits for a member of the node's group, else the others' bits. Root is not special (N10):
-//!   no uid is compared with 0 anywhere. Walking a path needs search (`x`) on each directory
-//!   walked through; making, removing or renaming a name needs write and search on its
-//!   directory, and in a sticky directory (`/tmp`, mode `1777`) only the name's owner or the
-//!   directory's owner removes or renames it ([`STICKY`]); only a node's owner sets its mode.
+//! - **The rules** ([`check`], through [`check_mode`], which `kurafsd` asks too; invariant
+//!   F1): the owner's bits for the owner, else the group's bits for a member of the node's
+//!   group, else the others' bits. Root is not special (N10): no uid is compared with 0
+//!   anywhere. Walking a path needs search (`x`) on each directory walked through; making,
+//!   removing or renaming a name needs write and search on its directory, and in a sticky
+//!   directory (`/tmp`, mode `1777`) only the name's owner or the directory's owner removes or
+//!   renames it ([`STICKY`]); only a node's owner sets its mode.
 //!   Opening a file needs read (or write, for [`dir::WRITE`]); opening a directory needs read
 //!   or search, listing it read.
 //! - **Limits** ([`Limits`], invariant F2, spec §23; ruling T3-I2): each owner may hold at most
@@ -69,7 +70,8 @@ use sumi_proto::{
 pub const PAGE: usize = 4096;
 /// The uid (and gid) a request without a trusted stamp acts as.
 pub const NOBODY: u32 = 65_534;
-/// The mode of a file an open makes (`dir::CREATE`): `rw-r--r--`.
+/// The mode of a file the server makes itself (a home's files; `Open` carries its own mode):
+/// `rw-r--r--`.
 pub const CREATE_MODE: u16 = 0o644;
 /// The sticky bit: in a directory that has it, only a name's owner or the directory's owner
 /// removes or renames the name.
@@ -77,9 +79,10 @@ pub const STICKY: u16 = 0o1000;
 /// The mode bits a node keeps (`rwx` three times and [`STICKY`]); other bits of a request are
 /// dropped.
 pub const KEPT_MODE: u16 = 0o1777;
-/// The mode of a home (phase 7.6: [`Fs::make_home`]): its owner's alone.
+/// The mode of a home (phase 7.6; `sumi_kurafs_serve`'s homes since phase 10 stage 3): its
+/// owner's alone.
 pub const HOME_MODE: u16 = 0o700;
-/// The mode of the directories [`Fs::make_home`] makes in a home for the skeleton's files.
+/// The mode of the directories made in a new home for the skeleton's files.
 pub const SKEL_DIR_MODE: u16 = 0o755;
 /// The largest file, in bytes.
 pub const MAX_FILE_SIZE: u64 = 1 << 40;
@@ -98,8 +101,8 @@ pub const MIN_CAP_FRAMES: u64 = 16_384;
 /// `the_cap_holds_the_worst_case`).
 pub const RESERVE_FRAMES: u64 = 1024;
 /// What `ramfsd` holds before any user's file, at the most: its program (about 300 KiB), its
-/// stacks, `std`'s and the server's buffers, the connection table and the homes' nodes (an
-/// estimate with room to spare; its homes are also charged to their owners).
+/// stacks, `std`'s and the server's buffers and the connection table (an estimate with room
+/// to spare).
 pub const START_BYTES: u64 = 3 << 20;
 /// The block [`heap_room`] asks for: more than one request can make the heap hold besides its
 /// pages (a read's data and its reply, 32 KiB each; a node, its name and the index nodes a
@@ -393,17 +396,24 @@ impl Inode {
 }
 
 /// Whether `uid`, a member of `groups`, has every right in `want` (bits of [`want`]) on
-/// `inode` (invariant F1): the owner's bits if `uid` owns it, else the group's if `groups`
-/// holds its group, else the others'. No uid is special.
+/// `inode` (invariant F1): [`check_mode`] on its owner, group and mode.
 pub fn check(uid: u32, groups: &[u32], inode: &Inode, want: u16) -> bool {
-    let shift = if uid == inode.uid {
+    check_mode(uid, groups, inode.uid, inode.gid, inode.mode, want)
+}
+
+/// Whether `uid`, a member of `groups`, has every right in `want` (bits of [`want`]) on a
+/// node owned by `owner` and `group` with `mode` (invariant F1): the owner's bits if `uid` is
+/// `owner`, else the group's if `groups` holds `group`, else the others'. No uid is special.
+/// The one rule: `ramfsd` ([`check`]) and `kurafsd` (`sumi-kurafs-serve`) both ask it.
+pub fn check_mode(uid: u32, groups: &[u32], owner: u32, group: u32, mode: u16, want: u16) -> bool {
+    let shift = if uid == owner {
         6
-    } else if groups.contains(&inode.gid) {
+    } else if groups.contains(&group) {
         3
     } else {
         0
     };
-    let have = (inode.mode >> shift) & 0o7;
+    let have = (mode >> shift) & 0o7;
     have & want == want
 }
 
@@ -567,7 +577,7 @@ impl Fs {
         }
     }
 
-    /// A new root directory (`/tmp`, `/home`), owned by `uid` and `gid`, with `mode`.
+    /// A new root directory (`/tmp`), owned by `uid` and `gid`, with `mode`.
     pub fn make_root(&mut self, uid: u32, gid: u32, mode: u16, now: u64) -> Result<Ino, Status> {
         self.room_for_node(uid, "")?;
         let node = Fs::new_node(uid, gid, mode, now, Body::Dir(BTreeMap::new()));
@@ -575,7 +585,7 @@ impl Fs {
     }
 
     /// Makes the directory `name` in `parent` for `uid` and `gid` with `mode`, without asking
-    /// whether anyone may (the service's own setup: the homes). `EXISTS` if the name is taken.
+    /// whether anyone may (the service's own setup). `EXISTS` if the name is taken.
     pub fn make_dir_as(
         &mut self,
         parent: Ino,
@@ -681,12 +691,15 @@ impl Fs {
     }
 
     /// Opens `path` below `from` with the `Open` `flags` for `who` (see the crate docs and
-    /// `sumi_proto::dir`'s flags): what it reached and what the connection may do.
+    /// `sumi_proto::dir`'s flags): what it reached and what the connection may do. A file that
+    /// `CREATE` makes gets `mode` (its [`dir::CREATE_MODE_BITS`] only); without `CREATE` the
+    /// mode is not read.
     pub fn open(
         &mut self,
         from: Ino,
         path: &str,
         flags: u32,
+        mode: u16,
         who: &Who,
         now: u64,
     ) -> Result<Opened, Status> {
@@ -710,7 +723,8 @@ impl Fs {
                         pages: BTreeMap::new(),
                     };
                     self.room_for_node(who.uid, name)?;
-                    let node = Fs::new_node(who.uid, who.gid(), CREATE_MODE, now, body);
+                    let node =
+                        Fs::new_node(who.uid, who.gid(), mode & dir::CREATE_MODE_BITS, now, body);
                     self.add(Some((dir, name)), node)
                 }
                 Err(e) => return Err(e),
@@ -1129,9 +1143,9 @@ impl Fs {
         &self,
         ino: Ino,
         who: &Who,
-        cursor: u32,
+        cursor: u64,
         max_bytes: usize,
-    ) -> Result<(Vec<(String, u32)>, u32), Status> {
+    ) -> Result<(Vec<(String, u32)>, u64), Status> {
         let node = self.nodes.get(&ino).ok_or(NOT_FOUND)?;
         let Body::Dir(entries) = &node.body else {
             return Err(NOT_DIR);
@@ -1141,7 +1155,9 @@ impl Fs {
         }
         let mut out = Vec::new();
         let mut bytes = 0;
-        for (name, child) in entries.iter().skip(cursor as usize) {
+        // A cursor past `usize` is past the end.
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+        for (name, child) in entries.iter().skip(start) {
             let size = dir::ENTRY_OVERHEAD + name.len();
             if bytes + size > max_bytes {
                 break;
@@ -1150,214 +1166,12 @@ impl Fs {
             let k = self.nodes.get(child).map_or(kind::FILE, Inode::kind);
             out.push((name.clone(), k));
         }
-        let listed = (cursor as usize).saturating_add(out.len());
+        let listed = start.saturating_add(out.len());
         let next = if listed >= entries.len() {
             0
         } else {
-            u32::try_from(listed).unwrap_or(0)
+            listed as u64
         };
         Ok((out, next))
-    }
-
-    /// Whether `uid` owns any node (phase 7.6, ruling 76-C8 I6): what F2 counts for it,
-    /// exactly (the tests recount it node by node).
-    pub fn owns_any(&self, uid: u32) -> bool {
-        self.usage(uid).inodes > 0
-    }
-
-    /// The entry `name` of the directory `dir`, without asking whether anyone may.
-    fn entry(&self, dir: Ino, name: &str) -> Result<Option<Ino>, Status> {
-        match self.nodes.get(&dir).map(|n| &n.body) {
-            Some(Body::Dir(entries)) => Ok(entries.get(name).copied()),
-            Some(Body::File { .. }) => Err(NOT_DIR),
-            None => Err(NOT_FOUND),
-        }
-    }
-
-    /// Makes `name`'s home in `home` (the root `/home`) for `uid` and `gid` (phase 7.6 spec
-    /// §5.2, `MAKE_HOME`; at start, every account's): the directory, mode [`HOME_MODE`], and
-    /// the skeleton's files `skel` (`(path below the home, bytes)`), in directories of mode
-    /// [`SKEL_DIR_MODE`], every node the new owner's, so its quarter pays for them (F2).
-    ///
-    /// `EXISTS` if the name is taken, and also, unless `again`, if `uid` owns any node already
-    /// ([`Fs::owns_any`]; ruling 76-C8 I6: files left by an earlier holder of the uid are never
-    /// handed to a new user; `again` is for `privd`'s rollback, and for `ramfsd`'s own start,
-    /// where root owns the roots). A home that cannot be finished (`NO_SPACE`) is taken away
-    /// again: all or nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn make_home(
-        &mut self,
-        home: Ino,
-        name: &str,
-        uid: u32,
-        gid: u32,
-        skel: &[(&str, &[u8])],
-        again: bool,
-        now: u64,
-    ) -> Result<Ino, Status> {
-        path::check_name(name).map_err(|_| BAD_PATH)?;
-        if self.entry(home, name)?.is_some() || (!again && self.owns_any(uid)) {
-            return Err(EXISTS);
-        }
-        let dir = self.make_dir_as(home, name, uid, gid, HOME_MODE, now)?;
-        if let Err(s) = self.fill_home(dir, uid, gid, skel, now) {
-            let _ = self.remove_tree(dir);
-            return Err(s);
-        }
-        Ok(dir)
-    }
-
-    /// The skeleton's files in the new home `dir` ([`Fs::make_home`]).
-    fn fill_home(
-        &mut self,
-        dir: Ino,
-        uid: u32,
-        gid: u32,
-        skel: &[(&str, &[u8])],
-        now: u64,
-    ) -> Result<(), Status> {
-        for &(rel, bytes) in skel {
-            let mut at = dir;
-            let mut parts = rel.split('/').peekable();
-            while let Some(part) = parts.next() {
-                if parts.peek().is_some() {
-                    at = match self.entry(at, part)? {
-                        Some(ino) => ino,
-                        None => self.make_dir_as(at, part, uid, gid, SKEL_DIR_MODE, now)?,
-                    };
-                } else {
-                    let file = self.make_file_as(at, part, uid, gid, CREATE_MODE, now)?;
-                    self.write(file, 0, bytes, now)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes `name`'s home from `home` (the root `/home`) in one step (phase 7.6 spec §5.2,
-    /// `REMOVE_HOME`; rulings 76-C2, 76-C8 I5), its nodes' charges given back: `NOT_FOUND` if
-    /// there is no such entry, `ACCESS_DENIED` if its owner is not `uid`, `NOT_DIR` for a file;
-    /// without `recursive`, `NOT_EMPTY` unless it holds only the skeleton
-    /// ([`Fs::is_skeleton_only`]). A refusal changes nothing.
-    pub fn remove_home(
-        &mut self,
-        home: Ino,
-        name: &str,
-        uid: u32,
-        recursive: bool,
-        skel: &[(&str, &[u8])],
-        now: u64,
-    ) -> Result<(), Status> {
-        path::check_name(name).map_err(|_| BAD_PATH)?;
-        let ino = self.entry(home, name)?.ok_or(NOT_FOUND)?;
-        let node = self.nodes.get(&ino).ok_or(NOT_FOUND)?;
-        if node.uid != uid {
-            return Err(denied());
-        }
-        if !node.is_dir() {
-            return Err(NOT_DIR);
-        }
-        if !recursive && !self.is_skeleton_only(ino, skel) {
-            return Err(NOT_EMPTY);
-        }
-        self.remove_tree(ino)?;
-        if let Some(h) = self.nodes.get_mut(&home) {
-            h.mtime_ns = now;
-        }
-        Ok(())
-    }
-
-    /// Whether the directory `ino` holds only the skeleton `skel` (`(path below it, bytes)`):
-    /// every directory in it is one of the skeleton's paths' directories, every file one of
-    /// its files, byte for byte (phase 7.6 spec §5.2, ruling 76-C8 I5: what a user who never
-    /// changed anything has, so a plain `userdel` removes it). Some of the skeleton may be
-    /// gone. A file is `false`. The walk uses a stack of its own, never recursion, and goes
-    /// only into the skeleton's directories, so its depth is the skeleton's.
-    pub fn is_skeleton_only(&self, ino: Ino, skel: &[(&str, &[u8])]) -> bool {
-        let is_dir_of_skel = |rel: &str| {
-            skel.iter().any(|(path, _)| {
-                path.strip_prefix(rel)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
-        };
-        let mut stack: Vec<(Ino, String)> = Vec::new();
-        stack.push((ino, String::new()));
-        while let Some((dir, rel)) = stack.pop() {
-            let Some(Body::Dir(entries)) = self.nodes.get(&dir).map(|n| &n.body) else {
-                return false;
-            };
-            for (name, &child) in entries {
-                let path = if rel.is_empty() {
-                    name.clone()
-                } else {
-                    alloc::format!("{rel}/{name}")
-                };
-                match self.nodes.get(&child).map(|n| &n.body) {
-                    Some(Body::Dir(_)) if is_dir_of_skel(&path) => stack.push((child, path)),
-                    Some(Body::File { .. }) => {
-                        let same = skel
-                            .iter()
-                            .find(|(p, _)| *p == path)
-                            .is_some_and(|(_, bytes)| self.file_is(child, bytes));
-                        if !same {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-        }
-        true
-    }
-
-    /// Whether the file `ino` holds exactly `bytes`.
-    fn file_is(&self, ino: Ino, bytes: &[u8]) -> bool {
-        if self.stat(ino).map(|s| s.size) != Ok(bytes.len() as u64) {
-            return false;
-        }
-        let mut page = [0u8; PAGE];
-        bytes.chunks(PAGE).enumerate().all(|(i, want)| {
-            let at = (i * PAGE) as u64;
-            self.read(ino, at, &mut page[..want.len()]) == Ok(want.len())
-                && &page[..want.len()] == want
-        })
-    }
-
-    /// Removes the node `ino` and everything below it, each node's pages, node and name given
-    /// back to its owner (phase 7.6 spec §5.2, ruling 76-C8 I5): with a stack of its own, never
-    /// recursion, so a deep tree cannot fault the service. Its directory's time is left as it
-    /// was. `NOT_FOUND` if it is gone; a root is `Invalid`.
-    pub fn remove_tree(&mut self, ino: Ino) -> Result<(), Status> {
-        let parent = self.nodes.get(&ino).ok_or(NOT_FOUND)?.parent;
-        if parent == ino {
-            return Err(invalid());
-        }
-        let name = match self.nodes.get_mut(&parent).map(|n| &mut n.body) {
-            Some(Body::Dir(entries)) => {
-                let name = entries
-                    .iter()
-                    .find(|&(_, &child)| child == ino)
-                    .map(|(name, _)| name.clone());
-                if let Some(name) = &name {
-                    entries.remove(name);
-                }
-                name.unwrap_or_default()
-            }
-            _ => String::new(),
-        };
-        let mut stack: Vec<(Ino, String)> = Vec::new();
-        stack.push((ino, name));
-        while let Some((at, name)) = stack.pop() {
-            if let Some(Inode {
-                body: Body::Dir(entries),
-                ..
-            }) = self.nodes.get_mut(&at)
-            {
-                let below = core::mem::take(entries);
-                stack.extend(below.into_iter().map(|(name, child)| (child, name)));
-            }
-            self.free(at, &name);
-        }
-        Ok(())
     }
 }

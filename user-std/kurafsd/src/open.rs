@@ -1,0 +1,468 @@
+//! The open path of the wire, host-compiled (phase 10 stage 3, item 7): what each connection
+//! reaches and as whom ([`Conn`]), and how an open makes one ([`open`]). `conn.rs`, which
+//! compiles only for Sumi, calls [`open`] from its `Handler::open`; on the host a test
+//! measures the heap one open connection costs `kurafsd` (`connection_cost_is_measured`).
+//!
+//! **The open allowance** (item 7): `kurafsd` serves [`OPENS_PER_APP`] connections per client
+//! app (`ramfsd` keeps `CONNECTIONS_PER_APP`, 64). One connection costs at most
+//! [`CONN_COST_MAX`] bytes of heap: its [`Conn`], the server's entry for it and its admission
+//! count, measured by the test. So 64 apps at the full allowance stay within a quarter of
+//! `kurafsd`'s frames cap (`frames:32768` in its configuration; checked below at compile
+//! time). The kernel memory of each connection's channel is its creator's, not `kurafsd`'s.
+
+use std::collections::BTreeMap;
+
+use sumi_abi::Stamp;
+use sumi_kurafs::Disk;
+use sumi_kurafs_serve::{Fs, Node};
+use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
+use sumi_proto::{NOT_DIR, NOT_FOUND, Status, kind};
+use sumi_ramfs::{Who, heap_room};
+
+/// The connections one client app may hold on `kurafsd` (item 7; the owner's floor).
+pub const OPENS_PER_APP: usize = 256;
+/// The most heap one open connection may cost `kurafsd`, in bytes (the measurement's bound).
+pub const CONN_COST_MAX: usize = 2048;
+
+// 64 apps at the full allowance stay within a quarter of `kurafsd`'s frames cap (32768
+// frames of 4096 bytes).
+const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
+
+/// The node the homes connection is opened on (`admin:/admin/homes`).
+const ADMIN_NODE: &str = "admin";
+/// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
+const STORAGE_NODE: &str = "storage";
+/// The nodes of the tree its supervisor publishes: `/home` and the volumes `etc` and `var`.
+const TREE_NODES: [&str; 3] = ["home", "etc", "var"];
+
+/// Where a connection is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// A node connection of the tree (`home`, `etc`, `var`): only opens, below this node.
+    TreeNode(Node),
+    /// The `admin` node: only opens of `""`, which are homes connections.
+    AdminNode,
+    /// A homes connection (phase 7.6): `MAKE_HOME` and `REMOVE_HOME`, no tree behind it.
+    Homes,
+    /// The `storage` node (Task 11): only opens of `""`, which are storage connections.
+    StorageNode,
+    /// A storage connection (Task 11): `OPEN_STORAGE` only, no tree behind it. Only `init`'s
+    /// view keeps the node (`sumi-config`), and holding it is the authority (N10).
+    Storage,
+    /// A directory or file of the tree.
+    Tree(Node),
+}
+
+/// What a connection reaches, and as whom.
+pub struct Conn {
+    pub at: At,
+    pub who: Who,
+    /// `kind::DIR`, `kind::FILE` or `kind::SERVICE`.
+    pub kind: u32,
+    /// The opener may read the file, or write it (`Opened`): the tree does not check these
+    /// again on each request, so the wire does.
+    pub read: bool,
+    pub write: bool,
+}
+
+impl Conn {
+    /// A connection that reaches no file: a node or a homes connection.
+    fn bare(at: At, kind: u32) -> Conn {
+        Conn {
+            at,
+            who: Who::nobody(),
+            kind,
+            read: false,
+            write: false,
+        }
+    }
+}
+
+/// What `kurafsd` serves a storage end as once its server adopted it (`Server::adopt_node`,
+/// Task 11): a tree node connection on the volume's root `node`, as the published `home`,
+/// `etc` and `var` are, so the opens on it act as the stamp `nsd` forwarded with each.
+pub fn storage_node(node: Node) -> Conn {
+    Conn::bare(At::TreeNode(node), kind::DIR)
+}
+
+/// An open the server admitted (`sumi_rt::serve::OpenRequest`'s fields; that type compiles
+/// only for Sumi).
+pub struct OpenArgs<'a> {
+    /// The connection it arrived on, or `None` for `outgoing`.
+    pub from: Option<u64>,
+    /// The key the new connection gets if it is accepted.
+    pub conn: u64,
+    pub path: &'a str,
+    pub flags: u32,
+    pub mode: u16,
+    /// The client the namespace service forwarded it for (trusted).
+    pub on_behalf_of: Option<&'a Stamp>,
+}
+
+/// The node a tree node connection's name reaches (`NOT_FOUND` for any other name).
+fn tree_node<D: Disk>(fs: &mut Fs<D>, name: &str) -> Result<Node, Status> {
+    match name {
+        "home" => Ok(Node::Homes),
+        _ if TREE_NODES.contains(&name) => fs.volume_root(name),
+        _ => Err(NOT_FOUND),
+    }
+}
+
+/// The handler's open (see the crate docs): `Ok(kind)` and the new connection in `conns`
+/// under `open.conn`, or why not. `now` gives the time a file it makes or cuts gets.
+pub fn open<D: Disk>(
+    fs: &mut Fs<D>,
+    conns: &mut BTreeMap<u64, Conn>,
+    open: &OpenArgs<'_>,
+    now: impl FnOnce() -> u64,
+) -> Result<u32, Status> {
+    let (from, who) = match open.from {
+        // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
+        None => {
+            if open.flags != NODE || open.on_behalf_of.is_some() {
+                return Err(NOT_FOUND);
+            }
+            let conn = match open.path {
+                ADMIN_NODE => Conn::bare(At::AdminNode, kind::SERVICE),
+                STORAGE_NODE => Conn::bare(At::StorageNode, kind::SERVICE),
+                name => Conn::bare(At::TreeNode(tree_node(fs, name)?), kind::DIR),
+            };
+            heap_room()?;
+            let kind = conn.kind;
+            conns.insert(open.conn, conn);
+            return Ok(kind);
+        }
+        // `NODE` never gets here (`Admission` refuses it on an accepted connection).
+        Some(from) => {
+            let base = conns.get(&from).ok_or(NOT_FOUND)?;
+            match base.at {
+                // The homes node and the storage node: only an open of `""` on each, a homes
+                // or a storage connection; the write flags a service that writes no file
+                // ignores are refused.
+                node @ (At::AdminNode | At::StorageNode) => {
+                    if !open.path.is_empty() {
+                        return Err(NOT_FOUND);
+                    }
+                    if let Some(status) = dir::open_refused(open.flags, 0) {
+                        return Err(status);
+                    }
+                    heap_room()?;
+                    let at = if node == At::AdminNode {
+                        At::Homes
+                    } else {
+                        At::Storage
+                    };
+                    conns.insert(open.conn, Conn::bare(at, kind::SERVICE));
+                    return Ok(kind::SERVICE);
+                }
+                At::Homes | At::Storage => return Err(NOT_FOUND),
+                _ if base.kind != kind::DIR => return Err(NOT_DIR),
+                At::TreeNode(node) => (node, Who::for_open(&base.who, true, open.on_behalf_of)),
+                At::Tree(node) => (node, Who::for_open(&base.who, false, open.on_behalf_of)),
+            }
+        }
+    };
+    // The connection's entry (here and in the server) comes from a block given back.
+    heap_room()?;
+    let t = now();
+    let (path, flags, mode) = (open.path, open.flags, open.mode);
+    // An open that may make or cut a file is a change (items 55 and 58).
+    let opened = if flags & (CREATE | TRUNCATE) != 0 {
+        fs.with_room(t, |fs| fs.open(from, path, flags, mode, &who, t))
+    } else {
+        fs.open(from, path, flags, mode, &who, t)
+    }?;
+    conns.insert(
+        open.conn,
+        Conn {
+            at: At::Tree(opened.node),
+            who,
+            kind: opened.kind,
+            read: opened.read,
+            write: opened.write,
+        },
+    );
+    Ok(opened.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use sumi_abi::{Error, Handle, MAX_GROUPS, Stamp};
+    use sumi_kurafs::sim::SimDisk;
+    use sumi_kurafs::{FormatOptions, Owner, Pool, VolumeKind};
+    use sumi_kurafs_serve::{Fs, Node};
+    use sumi_ns::admission::Admission;
+    use sumi_proto::dir::{self, CREATE, NODE, WRITE};
+    use sumi_proto::{from_error, kind};
+    use sumi_ramfs::Who;
+
+    use super::*;
+
+    /// A global allocator that counts, on the threads that ask it to, the bytes held: what is
+    /// allocated less what is freed (other tests run on other threads at the same time).
+    struct Counting;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static HELD: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn count(delta: isize) {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = HELD.try_with(|held| held.set(held.get() + delta));
+            }
+        });
+    }
+
+    // SAFETY: every call is passed to `System` unchanged; counting allocates nothing.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                count(layout.size() as isize);
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.dealloc(p, layout) };
+            count(-(layout.size() as isize));
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            // SAFETY: the caller's contract, passed on.
+            let q = unsafe { System.realloc(p, layout, size) };
+            if !q.is_null() {
+                count(size as isize - layout.size() as isize);
+            }
+            q
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// What `sumi_rt::serve::Server` keeps for each connection it serves (its private `Conn`
+    /// in `user/sumi-rt/src/serve.rs`: the server end and the app it counts for), in a
+    /// `BTreeMap` by key as there. The server compiles only for Sumi, so this stands in for it.
+    #[allow(dead_code)]
+    struct ServerEntry {
+        end: Handle,
+        app: u64,
+    }
+
+    const NOW: u64 = 1_700_000_000_000_000_000;
+    /// The supervisor's app, `nsd`'s and the client's.
+    const SUPERVISOR: u64 = 3;
+    const NSD: u64 = 4;
+    const CLIENT: u64 = 33;
+
+    fn stamp(app: u64, uid: u32, ngroups: u32) -> Stamp {
+        Stamp {
+            pid: app,
+            app,
+            uid,
+            gid: uid,
+            ngroups,
+            groups: [7; MAX_GROUPS],
+        }
+    }
+
+    fn open_msg(flags: u32, path: &str, on_behalf_of: Option<Stamp>) -> Vec<u8> {
+        let open = dir::Open {
+            flags,
+            mode: 0,
+            path,
+            on_behalf_of,
+        };
+        let mut bytes = vec![0u8; open.encoded_len()];
+        let n = open.encode(&mut bytes).unwrap();
+        bytes.truncate(n);
+        bytes
+    }
+
+    /// A fresh pool with root's home, `home/root` (root's, 0700), holding the file `note`.
+    fn fs() -> Fs<SimDisk> {
+        let opts = FormatOptions {
+            pool_uuid: [1; 16],
+            device_uuid: [2; 16],
+            now_ns: NOW,
+        };
+        let mut pool = Pool::format(SimDisk::new(64 << 20), &opts).unwrap();
+        let owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o700,
+        };
+        pool.create_volume("home/root", [3; 16], VolumeKind::File, owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        let mut fs = Fs::new(pool, [1; 16]);
+        let root = Who::new(0, 0, &[]);
+        fs.open(Node::Homes, "root/note", WRITE | CREATE, 0o644, &root, NOW)
+            .unwrap();
+        fs.pool_mut().commit(NOW).unwrap();
+        fs
+    }
+
+    /// An open on `conns`' connection `from` (`None`: `outgoing`).
+    fn open_on(
+        fs: &mut Fs<SimDisk>,
+        conns: &mut BTreeMap<u64, Conn>,
+        from: Option<u64>,
+        conn: u64,
+        path: &str,
+        flags: u32,
+        on_behalf_of: Option<&Stamp>,
+    ) -> Result<u32, Status> {
+        let args = OpenArgs {
+            from,
+            conn,
+            path,
+            flags,
+            mode: 0o600,
+            on_behalf_of,
+        };
+        open(fs, conns, &args, || NOW)
+    }
+
+    /// Task 11: the node `storage` (a `NODE` open on `outgoing`) takes only opens of `""`
+    /// without write flags, each a storage connection, on which nothing opens. A storage end
+    /// served as [`storage_node`] is a tree node connection on the volume's root: an open on it
+    /// acts as the stamp `nsd` forwarded (root may make a file in the root's `0700` volume),
+    /// and as `nobody` without one (refused).
+    #[test]
+    fn storage_node_opens() {
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let root = stamp(CLIENT, 0, 0);
+        let got = open_on(&mut fs, &mut conns, None, 1, "storage", NODE, None);
+        assert_eq!(got, Ok(kind::SERVICE));
+        assert_eq!(conns[&1].at, At::StorageNode);
+        let got = open_on(&mut fs, &mut conns, Some(1), 2, "", 0, Some(&root));
+        assert_eq!(got, Ok(kind::SERVICE));
+        assert_eq!(conns[&2].at, At::Storage);
+        for (path, flags) in [("x", 0), ("", WRITE)] {
+            let got = open_on(&mut fs, &mut conns, Some(1), 3, path, flags, Some(&root));
+            assert!(got.is_err(), "{path:?} {flags:#x}");
+        }
+        let got = open_on(&mut fs, &mut conns, Some(2), 3, "", 0, Some(&root));
+        assert_eq!(got, Err(NOT_FOUND));
+        assert!(!conns.contains_key(&3));
+        let node = fs.open_storage("svc", NOW).unwrap();
+        conns.insert(4, storage_node(node));
+        assert_eq!(
+            (conns[&4].at, conns[&4].kind),
+            (At::TreeNode(node), kind::DIR)
+        );
+        let got = open_on(
+            &mut fs,
+            &mut conns,
+            Some(4),
+            5,
+            "x",
+            WRITE | CREATE,
+            Some(&root),
+        );
+        assert_eq!(got, Ok(kind::FILE));
+        assert_eq!(conns[&5].who.uid, 0);
+        let got = open_on(&mut fs, &mut conns, Some(4), 6, "y", WRITE | CREATE, None);
+        assert_eq!(got, Err(from_error(Error::AccessDenied)));
+        let got = open_on(&mut fs, &mut conns, Some(4), 6, "", 0, Some(&root));
+        assert_eq!(got, Ok(kind::DIR));
+    }
+
+    /// Item 7: the heap one open connection costs `kurafsd`, measured with a counting
+    /// allocator. [`OPENS_PER_APP`] opens of root's `note` as `kurafstest` makes them (`nsd`
+    /// forwards each on the `home` node connection, for a client with every group a stamp
+    /// carries), each through the admission and the handler's own [`open`], and the server's
+    /// entry for it. The growth over those opens, per open, is at most [`CONN_COST_MAX`]; the
+    /// next open is refused by the allowance.
+    #[test]
+    fn connection_cost_is_measured() {
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let mut admission = Admission::with_cap(OPENS_PER_APP);
+        let mut server = BTreeMap::new();
+        // The supervisor's `NODE` open of `home` on `outgoing`, before the count.
+        let node = open_msg(NODE, "home", None);
+        let supervisor = stamp(SUPERVISOR, 0, 0);
+        let (home, home_kind) = admission
+            .open(&node, 1, true, true, &supervisor, |a| {
+                let args = OpenArgs {
+                    from: None,
+                    conn: 1,
+                    path: a.path,
+                    flags: a.flags,
+                    mode: a.mode,
+                    on_behalf_of: a.on_behalf_of.as_ref(),
+                };
+                open(&mut fs, &mut conns, &args, || NOW)
+            })
+            .unwrap();
+        assert_eq!(home_kind, kind::DIR);
+        server.insert(
+            1u64,
+            ServerEntry {
+                end: Handle(1),
+                app: home.app,
+            },
+        );
+        let msg = open_msg(0, "root/note", Some(stamp(CLIENT, 0, MAX_GROUPS as u32)));
+        let nsd = stamp(NSD, 0, 0);
+        let mut admit = |key: u64, fs: &mut Fs<SimDisk>, conns: &mut BTreeMap<u64, Conn>| {
+            admission.open(&msg, 1, false, true, &nsd, |a| {
+                let args = OpenArgs {
+                    from: Some(1),
+                    conn: key,
+                    path: a.path,
+                    flags: a.flags,
+                    mode: a.mode,
+                    on_behalf_of: a.on_behalf_of.as_ref(),
+                };
+                open(fs, conns, &args, || NOW)
+            })
+        };
+
+        COUNTING.with(|on| on.set(true));
+        for i in 0..OPENS_PER_APP as u64 {
+            let key = 2 + i;
+            let (opened, opened_kind) = admit(key, &mut fs, &mut conns).unwrap();
+            assert_eq!((opened.app, opened_kind), (CLIENT, kind::FILE));
+            server.insert(
+                key,
+                ServerEntry {
+                    end: Handle(key),
+                    app: opened.app,
+                },
+            );
+        }
+        COUNTING.with(|on| on.set(false));
+        let held = HELD.with(Cell::get);
+
+        let refused = admit(9999, &mut fs, &mut conns).map(|_| ());
+        assert_eq!(refused, Err(from_error(Error::NoMemory)));
+        assert_eq!(conns.len(), 1 + OPENS_PER_APP);
+        let c = &conns[&2];
+        assert!(matches!(c.at, At::Tree(_)) && c.read && !c.write);
+        // The client's identity, every group of its stamp with it.
+        assert_eq!(c.who.groups.len(), 1 + MAX_GROUPS);
+        assert_eq!(c.kind, kind::FILE);
+        let per_conn = held / OPENS_PER_APP as isize;
+        println!(
+            "kurafsd: {held} bytes of heap for {OPENS_PER_APP} open connections: {per_conn} each"
+        );
+        assert!(held > 0, "nothing was counted");
+        assert!(
+            per_conn as usize <= CONN_COST_MAX,
+            "{per_conn} bytes per connection, more than {CONN_COST_MAX}"
+        );
+    }
+}

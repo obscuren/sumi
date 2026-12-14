@@ -543,8 +543,7 @@ pub const SUDO: sumi_args::Spec = sumi_args::Spec {
 pub const USERADD: sumi_args::Spec = sumi_args::Spec {
     name: "useradd",
     about: "Add the user NAME, with no password and no groups (privd asks for your password; \
-            passwd sets theirs, usermod -aG adds groups).\n\
-            (until the next start: accounts are kept in memory until Kura)",
+            passwd sets theirs, usermod -aG adds groups).",
     flags: &[sumi_args::Flag {
         short: Some('c'),
         long: "comment",
@@ -559,8 +558,7 @@ pub const USERADD: sumi_args::Spec = sumi_args::Spec {
 pub const USERDEL: sumi_args::Spec = sumi_args::Spec {
     name: "userdel",
     about: "Remove the user NAME (privd asks for your password). Refused while NAME is logged \
-            in, and while the home holds more than the skeleton unless -r.\n\
-            (until the next start: accounts are kept in memory until Kura)",
+            in, and while the home holds more than the skeleton unless -r.",
     flags: &[sumi_args::Flag {
         short: Some('r'),
         long: "remove",
@@ -576,8 +574,7 @@ pub const USERMOD: sumi_args::Spec = sumi_args::Spec {
     name: "usermod",
     about: "Set the groups of the user NAME (privd asks for your password): -G replaces them \
             with GROUPS (comma separated, empty for none), -aG adds GROUPS to them; at most 16 \
-            groups, the primary group included.\n\
-            (until the next start: accounts are kept in memory until Kura)",
+            groups, the primary group included.",
     flags: &[
         sumi_args::Flag {
             short: Some('G'),

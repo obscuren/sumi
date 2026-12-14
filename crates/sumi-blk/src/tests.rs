@@ -292,9 +292,16 @@ impl Rig {
         })
     }
 
+    /// A client opened for writing.
     fn client(&mut self) -> u64 {
         let node = self.node;
-        self.open(Some(node), "", 0).expect("a client")
+        self.open(Some(node), "", dir::WRITE).expect("a client")
+    }
+
+    /// A client opened without `WRITE`.
+    fn reader(&mut self) -> u64 {
+        let node = self.node;
+        self.open(Some(node), "", 0).expect("a reader")
     }
 
     fn txid(&mut self) -> u32 {
@@ -699,6 +706,51 @@ fn write_then_flush_then_read_back() {
 }
 
 #[test]
+fn writes_need_a_write_open() {
+    let mut rig = Rig::disk();
+    let denied = Some(from_error(Error::AccessDenied));
+    let r = rig.reader();
+    let (_, id) = rig.attach(r, 1);
+    assert_eq!(
+        rig.io(r, WRITE, io(id, 0, 100, 1)).1.map(|h| h.status),
+        denied
+    );
+    assert_eq!(rig.io(r, READ, io(id, 0, 100, 1)).1, None);
+    let info = encode_msg(|b| GetInfo.encode(b));
+    assert_eq!(rig.send(r, info, vec![]).unwrap().status, OK);
+    let flush = encode_msg(|b| Flush.encode(b));
+    assert_eq!(rig.send(r, flush, vec![]), None);
+    rig.run(false);
+    // The read and the flush; the refused write never reached the device.
+    assert_eq!(rig.take_replies().len(), 2);
+    assert_eq!(rig.dev.flushes, 1);
+    let w = rig.client();
+    let (_, id) = rig.attach(w, 1);
+    let (t, refused) = rig.io(w, WRITE, io(id, 0, 100, 1));
+    assert_eq!(refused, None);
+    rig.run(false);
+    assert_eq!(rig.take_replies(), [(w, t, OK)]);
+}
+
+#[test]
+fn eight_readers_and_one_writer() {
+    let mut rig = Rig::disk();
+    let denied = Some(from_error(Error::AccessDenied));
+    let mut clients = Vec::new();
+    for i in 0..BLK_MAX_CLIENTS {
+        let c = if i == 3 { rig.client() } else { rig.reader() };
+        let (_, id) = rig.attach(c, 1);
+        clients.push((c, id, i == 3));
+    }
+    for &(c, id, writable) in &clients {
+        let got = rig.io(c, WRITE, io(id, 0, 100, 1)).1.map(|h| h.status);
+        assert_eq!(got, if writable { None } else { denied });
+    }
+    rig.run(false);
+    assert_eq!(rig.take_replies().len(), 1);
+}
+
+#[test]
 fn sixteen_64k_reads_wait_in_the_fifo() {
     let mut rig = Rig::disk();
     let c = rig.client();
@@ -921,7 +973,7 @@ fn random_traffic_never_panics_and_releases_everything() {
         match rng.below(12) {
             0 => {
                 let node = rig.node;
-                if let Ok(c) = rig.open(Some(node), "", 0) {
+                if let Ok(c) = rig.open(Some(node), "", dir::WRITE) {
                     clients.push(c);
                 }
             }

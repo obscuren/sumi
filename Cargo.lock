@@ -267,6 +267,7 @@ dependencies = [
  "sumi-ns",
  "sumi-proto",
  "sumi-rt",
+ "sumi-supervise",
  "sumi-sysimg",
 ]
 
@@ -508,6 +509,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-kurafs-serve"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-accounts",
+ "sumi-kurafs",
+ "sumi-proto",
+ "sumi-ramfs",
+]
+
+[[package]]
 name = "sumi-ns"
 version = "0.1.0"
 dependencies = [
@@ -637,7 +649,6 @@ dependencies = [
  "sumi-blit",
  "sumi-config",
  "sumi-elf",
- "sumi-kurafs",
  "sumi-proto",
  "sumi-rt",
 ]

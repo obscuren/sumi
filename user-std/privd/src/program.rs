@@ -50,8 +50,9 @@ const CALL_NS: u64 = 5 * SECOND;
 /// How long `accountd` may take to check a password: its rate limit may delay a check by up
 /// to 30 s, and the check itself comes after (task 5 review M6).
 const VERIFY_NS: u64 = 60 * SECOND;
-/// How long `ramfsd` may take to make or remove a home (`-r` of a full quarter: some 43 000
-/// nodes).
+/// How long `kurafsd` may take to make or remove a home. The 60 s was sized when `ramfsd` held
+/// the homes (`-r` of a full quarter: some 43 000 nodes); removing a Kura volume is one call,
+/// with the freeing walk left to later commits, but nobody has measured it: measure it again.
 const HOMES_NS: u64 = 60 * SECOND;
 /// How long the admin box may wait for the user before it counts as cancelled.
 const PROMPT_NS: u64 = 120 * SECOND;
@@ -81,7 +82,7 @@ const VERIFY_PATH: &str = "/admin/accounts/verify";
 const ADMIN_ACCOUNTS_PATH: &str = "/admin/accounts/admin";
 const DEVICES_PATH: &str = "/admin/devices";
 const SESSIONS_PATH: &str = "/admin/sessions";
-/// `ramfsd`'s homes node (phase 7.6 spec §5.2), in `privd`'s view alone (F1).
+/// `kurafsd`'s homes node (phase 7.6 spec §5.2), in `privd`'s view alone (F1).
 const HOMES_PATH: &str = "/admin/homes";
 const PROMPT_PATH: &str = "/admin/display/prompt";
 
@@ -371,9 +372,9 @@ impl Shared {
     /// and the image's shell if `accountd` has no such account or does not answer.
     fn root_account(&self) -> RootAccount {
         // The system's zone, for the `TZ` of a root program whose asker's is no rule.
-        let zone = sumi_config::console::load(
-            std::fs::read(sumi_config::console::PATH).map_err(|e| e.to_string()),
-        )
+        let zone = sumi_config::console::load(sumi_config::console::read_conf(|path| {
+            std::fs::read(path).map_err(|e| e.to_string())
+        }))
         .0
         .timezone;
         let looked_up = encode(|b| LookupUid { uid: 0 }.encode(b)).and_then(|mut req| {
@@ -622,7 +623,7 @@ impl Shared {
         }
     }
 
-    /// Sends `request` (`MAKE_HOME` or `REMOVE_HOME`) to `ramfsd`'s homes node: its status
+    /// Sends `request` (`MAKE_HOME` or `REMOVE_HOME`) to `kurafsd`'s homes node: its status
     /// (`UNAVAILABLE`, said, if it cannot be asked).
     fn homes(&self, mut request: Vec<u8>) -> Status {
         let mut reply = vec![0u8; REPLY_MAX];

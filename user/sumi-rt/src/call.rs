@@ -94,6 +94,27 @@ pub(crate) fn wait_reply(
     reply_handles: &mut [Handle],
     deadline_ns: u64,
 ) -> Result<MsgInfo, Error> {
+    wait_reply_with(
+        ch,
+        txid,
+        reply,
+        reply_handles,
+        deadline_ns,
+        |h, deadline| wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline).map(drop),
+    )
+}
+
+/// [`wait_reply`], each wait `wait(ch, deadline_ns)`'s, which may return early (the channel is
+/// read again): a supervisor that serves something itself while it waits
+/// (`supervise::Ctx::wait`) passes its own.
+pub(crate) fn wait_reply_with(
+    ch: Handle,
+    txid: u32,
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline_ns: u64,
+    wait: impl Fn(Handle, u64) -> Result<(), Error>,
+) -> Result<MsgInfo, Error> {
     loop {
         let mut info = MsgInfo::default();
         match channel_read(ch, reply, reply_handles, &mut info) {
@@ -106,9 +127,7 @@ pub(crate) fn wait_reply(
                 close_all(&reply_handles[..count]);
                 check_deadline(deadline_ns)?;
             }
-            Err(Error::ShouldWait) => {
-                wait_one(ch, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)?;
-            }
+            Err(Error::ShouldWait) => wait(ch, deadline_ns)?,
             Err(Error::Invalid)
                 if info.bytes as usize > reply.len()
                     || info.handles as usize > reply_handles.len() =>

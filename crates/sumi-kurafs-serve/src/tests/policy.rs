@@ -1,0 +1,384 @@
+//! The commit policy `kurafsd` runs: a commit 5 s after the first change, after a batch of
+//! changing calls, on `SYNC` only when something changed; and `NO_SPACE` (items 55 and 58):
+//! commit once and retry, a full pool that recovers, a retry others' reservations refuse.
+
+use std::cell::Cell;
+use std::format;
+use std::rc::Rc;
+use std::vec;
+
+use sumi_kurafs::sim::SimDisk;
+use sumi_kurafs::{
+    Damage, DamageKind, Disk, DiskError, Error, FormatOptions, Owner, Pool, VolumeKind,
+};
+use sumi_proto::dir::{CREATE, WRITE};
+use sumi_proto::{EXISTS, IO, NO_SPACE, Status};
+use sumi_ramfs::{CREATE_MODE, Who};
+
+use super::*;
+use crate::policy::commit_status;
+use crate::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS, Node};
+
+const MIB: usize = 1 << 20;
+
+/// A changing call as `kurafsd` makes one: `who` sets the time of `node` to `when`.
+fn touch<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who, when: u64) -> Result<(), Status> {
+    fs.set_mtime(node, who, Some(when), false, NOW)
+}
+
+/// Changing calls of `who` on `node`, without a commit, until the pool refuses one: what the
+/// calls since the last commit reserve then holds the pool's room (item 55).
+fn exhaust<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who) -> u32 {
+    for n in 0..10_000 {
+        match touch(fs, node, who, NOW + u64::from(n)) {
+            Ok(()) => {}
+            Err(s) => {
+                assert_eq!(s, NO_SPACE);
+                return n;
+            }
+        }
+    }
+    panic!("the reservation never ran out");
+}
+
+#[test]
+fn commit_after_five_seconds() {
+    let World { mut fs, tmp, .. } = world();
+    let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
+    assert!(!fs.commit_due(NOW + 3600 * COMMIT_INTERVAL_NS));
+    let t = NOW + 7;
+    fs.with_room(t, |fs| fs.write(file, 0, b"x", t)).unwrap();
+    assert_eq!(fs.changed_calls(), 1);
+    assert!(!fs.commit_due(t + 4_900_000_000));
+    assert!(fs.commit_due(t + 5_000_000_000));
+    assert_eq!(COMMIT_INTERVAL_NS, 5_000_000_000);
+    assert_eq!(fs.next_commit_at(), Some(t + COMMIT_INTERVAL_NS));
+    // A later change does not move the timer: the oldest change counts.
+    let later = t + 1_000_000_000;
+    fs.with_room(later, |fs| fs.write(file, 1, b"y", later))
+        .unwrap();
+    assert_eq!(fs.next_commit_at(), Some(t + COMMIT_INTERVAL_NS));
+    let before = fs.pool().last_commit();
+    assert_eq!(fs.commit(t + COMMIT_INTERVAL_NS), Ok(before + 1));
+    assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
+    assert!(!fs.commit_due(t + 3600 * COMMIT_INTERVAL_NS));
+    // A refused call is no change.
+    let refused = fs.with_room(t, |_| Err::<(), _>(EXISTS));
+    assert_eq!(refused, Err(EXISTS));
+    assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
+}
+
+#[test]
+fn commit_after_a_batch() {
+    let World { mut fs, tmp, .. } = world();
+    let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    assert_eq!(BATCH_OPS, 64);
+    for n in 0..BATCH_OPS {
+        assert!(!fs.commit_due(NOW), "after {n}");
+        let when = NOW + u64::from(n);
+        fs.with_room(NOW, |fs| touch(fs, file, &test(), when))
+            .unwrap();
+    }
+    assert_eq!(fs.changed_calls(), BATCH_OPS);
+    assert!(fs.commit_due(NOW));
+    fs.commit(NOW).unwrap();
+    assert!(!fs.commit_due(NOW));
+}
+
+#[test]
+fn commit_after_dirty_blocks() {
+    // One write that leaves more dirty pages than the bound: a commit is due at once.
+    let World { mut fs, tmp, .. } = world();
+    assert_eq!(DIRTY_COMMIT_BLOCKS, 2048);
+    let data = vec![5u8; 9 * MIB];
+    let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    fs.with_room(NOW, |fs| fs.write(file, 0, &data, NOW))
+        .unwrap();
+    assert!(fs.pool().dirty_blocks() >= DIRTY_COMMIT_BLOCKS);
+    assert_eq!(fs.changed_calls(), 1);
+    assert!(fs.commit_due(NOW));
+}
+
+#[test]
+fn sync_commits_only_changes() {
+    let World { mut fs, tmp, .. } = world();
+    let before = fs.pool().last_commit();
+    fs.sync(NOW).unwrap();
+    assert_eq!(fs.pool().last_commit(), before);
+    let file = fs
+        .with_room(NOW, |fs| put(fs, tmp, "f", &test(), b"data"))
+        .unwrap();
+    fs.sync(NOW).unwrap();
+    assert_eq!(fs.pool().last_commit(), before + 1);
+    assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
+    fs.sync(NOW).unwrap();
+    assert_eq!(fs.pool().last_commit(), before + 1);
+    // A change made past `with_room` (on the pool, or by a call kurafsd did not count) is
+    // still a change to sync.
+    fs.write(file, 0, b"more", NOW).unwrap();
+    assert_eq!(fs.changed_calls(), 0);
+    fs.sync(NOW).unwrap();
+    assert_eq!(fs.pool().last_commit(), before + 2);
+}
+
+/// A pool of 32 MiB, the smallest, with the scratch volume `tmp-test` (root's, 1777).
+fn small_world() -> (Fs<SimDisk>, Node) {
+    let opts = FormatOptions {
+        pool_uuid: POOL_UUID,
+        device_uuid: [7; 16],
+        now_ns: NOW,
+    };
+    let mut pool = Pool::format(SimDisk::new(32 << 20), &opts).unwrap();
+    let scratch = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o1777,
+    };
+    pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
+        .unwrap();
+    pool.commit(NOW).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID);
+    let tmp = fs.volume_root("tmp-test").unwrap();
+    (fs, tmp)
+}
+
+/// Writes `data` to the new file `name` in `tmp` as `kurafsd` would: through `with_room`.
+fn put_mib(fs: &mut Fs<SimDisk>, tmp: Node, name: &str, data: &[u8]) -> Result<usize, Status> {
+    fs.with_room(NOW, |fs| {
+        let o = fs.open(tmp, name, WRITE | CREATE, CREATE_MODE, &test(), NOW)?;
+        fs.write(o.node, 0, data, NOW)
+    })
+}
+
+/// Review Focus 4: a write past the room answers `NO_SPACE` after one commit and retry; the
+/// pool is not failed, and removing files gives the room back once the keep lets their blocks
+/// go.
+#[test]
+fn a_full_pool_answers_no_space_and_recovers() {
+    let (mut fs, tmp) = small_world();
+    let data = vec![9u8; MIB];
+    let mut files = 0;
+    loop {
+        match put_mib(&mut fs, tmp, &format!("f{files}"), &data) {
+            Ok(n) => assert_eq!(n, MIB),
+            Err(s) => {
+                assert_eq!(s, NO_SPACE);
+                break;
+            }
+        }
+        files += 1;
+        assert!(files < 32, "a 32 MiB pool never filled");
+    }
+    assert!(files >= 4, "only {files} files fit");
+    assert!(!fs.pool().is_failed());
+    // What is there still reads.
+    let first = fs.lookup(tmp, "f0", &test()).unwrap();
+    assert_eq!(read_all(&mut fs, first), data);
+    for name in ["f0", "f1"] {
+        fs.with_room(NOW, |fs| fs.unlink(tmp, name, &test(), NOW))
+            .unwrap();
+    }
+    fs.commit(NOW).unwrap();
+    // The unlinks' commit C releases the files' blocks once no kept root is below C. Each
+    // commit after a refusal on a nearly full pool shortens the keep to the 4 newest roots
+    // (the library's `KEEP_FLOOR`, spec K4), so that is commit C + 3: the third write's.
+    let mut tries = 0;
+    let r = loop {
+        tries += 1;
+        let r = put_mib(&mut fs, tmp, "again", &data);
+        assert!(!fs.pool().is_failed());
+        if r != Err(NO_SPACE) || tries == 3 {
+            break r;
+        }
+    };
+    assert_eq!((r, tries), (Ok(MIB), 3));
+    fs.commit(NOW).unwrap();
+    assert!(!fs.pool().is_failed());
+    let again = fs.lookup(tmp, "again", &test()).unwrap();
+    assert_eq!(read_all(&mut fs, again), data);
+}
+
+/// Item 55: the reservation exhausted by calls without a commit is answered through one
+/// commit inside `with_room`.
+#[test]
+fn no_space_commits_once_then_retries() {
+    let World { mut fs, tmp, .. } = world();
+    let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    let calls = exhaust(&mut fs, file, &test());
+    assert!(calls > BATCH_OPS, "{calls} calls fit");
+    assert_eq!(touch(&mut fs, file, &test(), 1), Err(NO_SPACE));
+    let before = fs.pool().last_commit();
+    let mut tries = 0;
+    let r = fs.with_room(NOW, |fs| {
+        tries += 1;
+        touch(fs, file, &test(), 42)
+    });
+    assert_eq!((r, tries), (Ok(()), 2));
+    assert_eq!(fs.pool().last_commit(), before + 1);
+    assert_eq!(fs.stat(file).unwrap().mtime_ns, 42);
+    assert_eq!(fs.changed_calls(), 1);
+    // A call that fits is called once, and commits nothing.
+    let mut tries = 0;
+    let r = fs.with_room(NOW, |fs| {
+        tries += 1;
+        touch(fs, file, &test(), 43)
+    });
+    assert_eq!((r, tries), (Ok(()), 1));
+    assert_eq!(fs.pool().last_commit(), before + 1);
+}
+
+/// Item 58: between `with_room`'s commit and its retry, another uid's pending changes take the
+/// room (as concurrent callers' reservations would); the retry answers `NO_SPACE`, nothing of
+/// the refused call changes, there is no second commit and the pool is not failed.
+#[test]
+fn a_retry_may_be_refused_while_others_hold_the_room() {
+    let World { mut fs, home, .. } = world();
+    let mine = put(&mut fs, home, "test/f", &test(), b"").unwrap();
+    let theirs = put(&mut fs, home, "guest/g", &guest(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    let st = fs.stat(mine).unwrap();
+    let theirs_at = fs.stat(theirs).unwrap().mtime_ns;
+    exhaust(&mut fs, mine, &test());
+    let before = fs.pool().last_commit();
+    let mut tries = 0;
+    let r = fs.with_room(NOW, |fs| {
+        tries += 1;
+        if tries == 2 {
+            exhaust(fs, theirs, &guest());
+        }
+        touch(fs, mine, &test(), 42)
+    });
+    assert_eq!((r, tries), (Err(NO_SPACE), 2));
+    assert_eq!(fs.pool().last_commit(), before + 1, "one commit");
+    assert!(!fs.pool().is_failed());
+    // `exhaust` gave the first call an mtime past NOW; the commit kept it, the retry is gone.
+    let after = fs.stat(mine).unwrap();
+    assert_ne!(after.mtime_ns, 42);
+    assert_eq!((after.size, after.mode), (st.size, st.mode));
+    assert_eq!(fs.changed_calls(), 0, "a refused call is no change");
+    // The guest's changes are pending, and go in the next commit.
+    assert_ne!(fs.stat(theirs).unwrap().mtime_ns, theirs_at);
+    fs.sync(NOW).unwrap();
+    assert_eq!(fs.pool().last_commit(), before + 2);
+    // With the room back, the call goes through.
+    assert_eq!(fs.with_room(NOW, |fs| touch(fs, mine, &test(), 42)), Ok(()));
+}
+
+/// A disk whose flushes fail with `Io` while `fail` is set (the sim's own fault hooks are the
+/// library's tests' alone).
+struct FlushFails {
+    disk: SimDisk,
+    fail: Rc<Cell<bool>>,
+}
+
+impl Disk for FlushFails {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.disk.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        self.disk.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        if self.fail.get() {
+            return Err(DiskError::Io);
+        }
+        self.disk.flush()
+    }
+}
+
+/// A 64 MiB pool on a [`FlushFails`] disk with `tmp-test` and test's file `f` in it,
+/// committed; the switch that fails its flushes.
+fn flaky_world() -> (Fs<FlushFails>, Node, Rc<Cell<bool>>) {
+    let fail = Rc::new(Cell::new(false));
+    let disk = FlushFails {
+        disk: SimDisk::new(64 << 20),
+        fail: fail.clone(),
+    };
+    let opts = FormatOptions {
+        pool_uuid: POOL_UUID,
+        device_uuid: [7; 16],
+        now_ns: NOW,
+    };
+    let mut pool = Pool::format(disk, &opts).unwrap();
+    let scratch = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o1777,
+    };
+    pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
+        .unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID);
+    let tmp = fs.volume_root("tmp-test").unwrap();
+    let o = fs
+        .open(tmp, "f", WRITE | CREATE, CREATE_MODE, &test(), NOW)
+        .unwrap();
+    fs.commit(NOW).unwrap();
+    (fs, o.node, fail)
+}
+
+/// A commit that fails fails the pool (library rule): `with_room` answers `IO`, never
+/// `NO_SPACE` (which says the pool is not failed), and does not call again.
+#[test]
+fn a_failed_commit_in_with_room_answers_io() {
+    let (mut fs, file, fail) = flaky_world();
+    exhaust(&mut fs, file, &test());
+    fail.set(true);
+    let mut tries = 0;
+    let r = fs.with_room(NOW, |fs| {
+        tries += 1;
+        touch(fs, file, &test(), 42)
+    });
+    assert_eq!((r, tries), (Err(IO), 1));
+    assert!(fs.pool().is_failed());
+    assert_eq!(fs.changed_calls(), 0);
+}
+
+/// `SYNC` answers `IO` when its commit fails, and the pool is failed.
+#[test]
+fn a_failed_sync_answers_io() {
+    let (mut fs, file, fail) = flaky_world();
+    fs.with_room(NOW, |fs| fs.write(file, 0, b"data", NOW))
+        .unwrap();
+    fail.set(true);
+    assert_eq!(fs.sync(NOW), Err(IO));
+    assert!(fs.pool().is_failed());
+    // Every later call answers IO too.
+    assert_eq!(fs.sync(NOW), Err(IO));
+    assert_eq!(
+        fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW)),
+        Err(IO)
+    );
+}
+
+/// Every error a commit fails with is `IO`: the pool failed with it, `NoSpace` after the
+/// shortened keep included (the library's "a failed pool"), so no client is told `NO_SPACE`
+/// for a pool that is gone.
+#[test]
+fn every_commit_error_is_io() {
+    let damage = Damage {
+        addr: 4096,
+        what: DamageKind::Checksum,
+        vol: None,
+        obj: None,
+    };
+    for e in [
+        Error::NoSpace,
+        Error::TooBig,
+        Error::Disk(DiskError::Io),
+        Error::Disk(DiskError::Gone),
+        Error::Damaged(damage),
+        Error::Failed,
+        Error::ReadOnly,
+        Error::Invalid,
+    ] {
+        assert_eq!(commit_status(e), IO, "{e:?}");
+    }
+}

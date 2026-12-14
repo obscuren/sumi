@@ -1029,12 +1029,11 @@ above carry stage 2's changes too, each marked. Where an entry and an earlier on
     it wait; after 8 commits stopped before it at the same cursor in one open (counted in
     memory, so an open starts again) the next commit that meets it skips it as damage. Each node
     counts its own tries: in the commit that gives one up, another node reading `Io` still stops
-    the walk. A step that stops with nothing
-    visited and its cursor unmoved writes nothing, so its commit writes only its slot (entry
-    16). File data a dead leaf names is released unread, as a data block records no owner: a
-    hostile dead tree that names another file's extent frees it, and the check counts that
-    extent in `doubly_used` while both trees reach it. The image's author already owned those
-    bytes, and nothing panics or stops (K8).
+    the walk. A step that stops with nothing visited and its cursor unmoved writes nothing, so
+    its commit writes only its slot (entry 16). File data a dead leaf names is released unread,
+    as a data block records no owner: a hostile dead tree that names another file's extent
+    frees it, and the check counts that extent in `doubly_used` while both trees reach it. The
+    image's author already owned those bytes, and nothing panics or stops (K8).
 18. **The test boots' Kura disk is a disk of its own (stage 2, Parts B and C).** The 4 MiB `SUMI`
     disk that every other boot keeps is unchanged: those boots check its exact layout, so no Kura
     pool lives on it. The `kura` boot gets a separate 64 MiB Kura disk, written on the Mac by
@@ -1045,3 +1044,131 @@ above carry stage 2's changes too, each marked. Where an entry and an earlier on
     commits, and is killed; boot 2 opens the same disk at that commit, reads everything back,
     checks, and commits again; the Mac then checks the disk and the files' bytes. When the shipped
     system moves to a Kura disk is `kurafsd`'s decision, in stage 3.
+
+**Changed by the stage 3 build.** Entries 19 to 31 are stage 3's (`kurafsd`, service storage and
+accounts on a Kura disk); the stage 3 plan,
+docs/superpowers/plans/2026-12-13-sumi-phase10-stage3-kurafsd.md, holds their rulings (R49 to
+R60 in "Rulings this plan makes", R61 and later in "Rulings made during the build"). Where an entry
+and an earlier section differ, the entry holds.
+
+19. **The no-pool fallback is a RAM Kura pool, not `ramfsd`'s `/home` (stage 3, R49, R64, R73).**
+    The owner's answer was that a disk without a Kura pool keeps `ramfsd` serving `/home`. It is
+    built as a 64 MiB pool formatted in memory by `kurafsd` (`RAM_POOL_BYTES`; a `MemDisk` whose
+    pages fill on touch), with stage 2's system volumes and the homes made from `/boot/etc/passwd`.
+    `/home`, `/etc` and `/var` work as on a disk and are lost at every start; `kurafsd` logs
+    `no pool on blk0 ({why}); serving a pool in RAM, lost at every start`. The intent is the
+    owner's (the system boots, `/home` works, a line says it is lost); the departure is that
+    `ramfsd` serves `/tmp` only, always. Why: publication is static (`publish =` binds before the
+    child runs, and `sumi-config` refuses overlapping publish paths), and a view keeps only paths
+    that exist when it is derived, so `ramfsd` keeping `/home` would need a second publication
+    behind a switch and an `/etc` that is sometimes missing. The fallback is taken only when no
+    Kura disk is there: `open_blk0` answering `NOT_FOUND`, a blank disk (`NoGpt`), no Kura
+    partition, a partition that is not Kura (`NotKura`), or a pool format this build does not
+    read. `BUSY`, any other open status and a damaged GPT take the error path (log, exit code 5,
+    restart): a present disk is never hidden behind an empty RAM `/home`.
+20. **Service storage reaches its service by Derive's `add` and `Server::adopt_node` (stage 3,
+    R56; §10.1 point 3).** §10.1's "mounted" is an `add` of the derived view at
+    `/var/private/NAME`, not a bind: a child cannot bind in its own view, and a bind through a
+    scope would show the path to every view that keeps `/var`. `init` opens `STORAGE_NODE`
+    (`/admin/kurafs-storage`, a node that only `init`'s view keeps; `sumi-config` refuses every
+    other view, `/admin` and `/` included) and sends `OpenStorage { name }` with the server end
+    of a new channel, waiting at most `STORAGE_WAIT_NS` (10 s). `kurafsd` makes `service/NAME`
+    if it is missing and serves the end as a node connection through `Server::adopt_node`,
+    whose opens' `on_behalf_of` is trusted as `home`'s is (the caller reads `Server::next_key`
+    right before). `init` then gives the client end to `nsd` as an `add` and opens
+    `/var/private/NAME` through the derived view as the start handle `storage`. A node with
+    `storage = own` may keep no `/var` (the add would fall inside a kept path), and the key is
+    refused unless the node is `init`'s direct child, a service, and an earlier node publishes
+    `storage:` at `STORAGE_NODE`. K1's rule that `NODE` opens are only on `outgoing` stands.
+21. **`accountd`'s record in storage, and the rules for saving it (stage 3, R57, R75, R76,
+    R77; §10.2).** A change is written through `NAME.new` files and the empty marker
+    `new.ready`: write `passwd.new`, `group.new`, `hashes.new` and `retired.new`; create
+    `new.ready`; `sync_all` it (one commit holds all five); rename each `X.new` over `X`; remove
+    the marker; write the `/etc` copies; answer. A timer commit can fall between any two
+    requests, so without the marker a cut could leave a new `passwd` beside an old `group`. At
+    start, a marker present means the new files win (each `X.new` where present, else `X`, and
+    the renames finished); otherwise stray `X.new` files are removed. A save that fails before
+    the marker exists is undone in memory and `accountd` serves on; at or after it, `accountd`
+    answers `IO` and exits with code 5, so the restart recovers through the same load, and a
+    save finishes a stale marker first. `accountd` also exits 5 when its configured storage is
+    unreadable at start, rather than serve `/boot`'s record, which would drop every change since
+    the first boot. When the storage is empty it loads `/boot`'s record and writes it to storage
+    (`from /boot, written to storage`). When its storage answers `PEER_CLOSED` (a restarted
+    `kurafsd`) it exits, and `restart = always` gives it a fresh storage; `init` does not track
+    `kurafsd`'s restarts. The retired uids are kept in a fourth file, `retired`.
+22. **The commit cadence (stage 3, R54; §5.3 "5 s").** `kurafsd` commits when the oldest
+    uncommitted change is 5 s old (`COMMIT_INTERVAL_NS`, a timer armed at the first change after
+    a commit), after 64 changing calls (`BATCH_OPS`, under the about 190 that `RESERVE_PER_OP`
+    allows on 64 MiB), when `Pool::dirty_blocks()` reaches 2048 (`DIRTY_COMMIT_BLOCKS`, 8 MiB held
+    in memory) and at a `SYNC`. Syncs pending together share one commit: `kurafsd` drains its
+    port before committing and answers every sync drained with that commit's result; a sync with
+    nothing changed since the last commit answers at once. A failed commit answers `IO` to the
+    syncs and leaves the pool failed, so every later request answers `IO`.
+23. **`OPENS_PER_APP` is 256, from a measurement (stage 3, §21 item 7).** `kurafsd` serves
+    256 open connections per app (`Server::with_allowance`; every other service keeps 64). A host
+    test counts the heap one open connection costs `kurafsd` and finds 265 bytes; `CONN_COST_MAX`
+    is 2048, and a `const` assertion `OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4`
+    keeps 64 apps at the full allowance within a quarter of the 32 768-frame cap that
+    `kura.conf` and the shipped configuration give `kurafsd` (the number is written in three
+    places: change them together). The `kura` boot holds 256 opens and sees the 257th refused.
+24. **`keep_reserve` (stage 3, R51; §21 item 8).** A service line `keep_reserve = yes` (it needs a
+    reserve in `limits`) makes its supervisor make, once per node, a held job below its own with
+    the node's limits and `JOB_NEW_APP`; every instance's job is made below the held job with the
+    same caps, no reserve and no new app. The reserve then stays claimed across restarts (J9
+    gives a job's reserve back at its parent when the job ends, so a per-instance reserve must be
+    found again at restart, under memory pressure). The held job lives as long as the `Children`
+    does and is logged once (`NAME: reserve held across restarts`). The restarted instance is
+    the same app to `nsd`. `kurafsd` and the test `crashy` use it.
+25. **Stable stat ids (stage 3).** `file_id` is the object id; `service_id` is the pool uuid's
+    first 8 bytes (little-endian) XOR (volume id << 32), with volume id 0 for `/home` itself, so
+    ids are stable across restarts and distinct per volume.
+26. **Two holders of the code authority (stage 3, R59; §7.1).** `sumi-config` allows the grant
+    `code_authority` for exactly `ramfsd` and `kurafsd` (`CODE_AUTHORITY_HOLDERS`). `kurafsd`
+    answers `GET_SNAPSHOT` by copy into a new memory object frozen with `vmo_freeze`, only
+    for a process with the file's execute bit, as `ramfsd` does; `GET_VMO` and `GET_SLICE` are
+    `UNSUPPORTED`. Stage 4's frozen versions replace the copy.
+27. **`/admin/homes` keeps its path (stage 3, R58).** The homes node is published at
+    `/admin/homes` with the homes protocol unchanged, so `privd`'s view and code stay as they
+    are and only the server behind the path changes. `/admin/kurafs` waits for the `kura` tool.
+    `MAKE_HOME`'s check that a uid owns nothing scans the `File` volumes only, and `/tmp` is not
+    asked (R55): `accountd`'s retired set persists, so no new uid can own files in `/tmp`.
+28. **One protocol change: `Open.mode`, `u64` cursors, `CROSS_DEVICE` (stage 3, R50; §5.4,
+    §21 item 5).** `dir::Open` carries a `mode` after `flags`, read only with `CREATE` and kept
+    as `mode & 0o777`, so a file made private is private from its first instant (std sends
+    `0o644` unless `OpenOptionsExt::mode` is set; `sumi-posix` sends `mode & !umask` and no
+    longer follows an exclusive create with `SetMode`). `ReadDir`'s cursor and `ReadDirReply`'s
+    `next_cursor` are `u64` (0 still ends a listing). A rename across volumes, or one that
+    names a name in `/home` itself, answers `CROSS_DEVICE` (-112; `std`'s `CrossesDevices`,
+    `EXDEV`) with nothing changed.
+29. **F1 is one function, and `/home` is a listing (stage 3, R52, R53; K6).** `kurafsd` decides
+    with `sumi_ramfs::check_mode(uid, groups, owner, group, mode, want)`, which `ramfsd`'s
+    `check` wraps; no copy of the rule exists. `/home` is a listing of the volumes named
+    `home/NAME` (cookie = index + 1, `0/0/0o755` to `check_mode`); making or removing a name in
+    it directly is `ACCESS_DENIED` for everyone, and only `MAKE_HOME` and `REMOVE_HOME` change
+    it. One difference stays: on Kura `set_mode` updates the ctime and not the mtime, while
+    `ramfsd` sets the mtime.
+30. **Which settings moved (stage 3, R60; §10.2).** Only the timezone readers of
+    `console.conf` (`logind`, `privd`, `tools::system::local_zone`) read `/etc/console.conf`
+    first and `/boot/etc/console.conf` second (`sumi_config::console::read_conf`). `dispd` and
+    `consoled` start before `kurafsd` and keep reading `/boot`. `/etc/passwd` and `/etc/group`
+    are public copies of `accountd`'s record (`0644`, root), rewritten at every start and
+    after each change; they are advisory and `accountd`'s storage is the authority. Sessions
+    keep `/etc` and `/var` (`session_view::KEEP`), so `/var/private` is an empty directory in
+    every session and `sudo` view.
+31. **A test-only exit (stage 3, R62).** `kurafsd`'s argument `exit_after_commit N` makes it
+    exit with code 0 right after its own N-th commit (line `stopping after commit {n} (test)`).
+    It is armed only when no home was made at this start, and the marker file
+    `var/state/kurafsd/test-exit` (made by `kurafsd` in the change set just before that commit)
+    is absent, so a restarted instance never exits again. `kura.conf` uses
+    `exit_after_commit 1`, since boot 2's first commit is its only sync.
+32. **`kurafsd` does not hold `/dev/blk0` alone yet (stage 3's final review, R81; §7.1).**
+    §7.1's "`kurafsd` holds `/dev/blk0`" is not exclusive: `sumi-blk` opens a client for any open
+    on its node, writable with `dir::WRITE`, and every view that keeps `/dev` whole can open one.
+    In `user/conf/services.conf` those are `dispd`, `ramfsd`, `logind`, `privd`, `devdemo` (which
+    reads `blk0` at every normal boot) and the apps supervisor's subtree: each can read the raw
+    pool, `service/accountd`'s hashes included, and write under `kurafsd`. The session and `sudo`
+    views keep only `/dev/rtc0`, so no user path reaches it. Whether `kurafsd` takes `blk0`
+    exclusively, or the `/dev` keeps narrow (and `devdemo` stops reading `blk0`), is the owner's
+    decision, to settle before stage 4 serves `/sys` from the same disk (the phase's follow-ups,
+    docs/superpowers/plans/2026-12-14-sumi-phase10-followups.md). Until then K9 and A1 hold for
+    paths only.

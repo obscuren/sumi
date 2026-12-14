@@ -74,11 +74,12 @@ fn close(handles: &[Handle]) {
     }
 }
 
-/// Writes `Open { flags, path }` with the server end `server` on `dir`. On an error `server`
-/// is closed.
-fn send_open(dir: Handle, path: &str, flags: u32, server: Handle) -> Result<(), Status> {
+/// Writes `Open { flags, mode, path }` with the server end `server` on `dir`. On an error
+/// `server` is closed.
+fn send_open(dir: Handle, path: &str, flags: u32, mode: u16, server: Handle) -> Result<(), Status> {
     let open = Open {
         flags,
+        mode,
         path,
         on_behalf_of: None,
     };
@@ -93,8 +94,13 @@ fn send_open(dir: Handle, path: &str, flags: u32, server: Handle) -> Result<(), 
 }
 
 /// Waits until `deadline_ns` for the `OnOpen` on `client`: the node's kind, or the open's
-/// status.
-fn await_on_open(client: Handle, deadline_ns: u64) -> Result<u32, Status> {
+/// status. Each wait is `wait(client, deadline_ns)`'s, which may return early (the channel is
+/// looked at again).
+fn await_on_open(
+    client: Handle,
+    deadline_ns: u64,
+    wait: impl Fn(Handle, u64) -> Result<(), Error>,
+) -> Result<u32, Status> {
     let mut buf = [0u8; 64];
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
     loop {
@@ -110,10 +116,7 @@ fn await_on_open(client: Handle, deadline_ns: u64) -> Result<u32, Status> {
                     Err(on_open.status)
                 };
             }
-            Err(Error::ShouldWait) => {
-                wait_one(client, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
-                    .map_err(from_error)?;
-            }
+            Err(Error::ShouldWait) => wait(client, deadline_ns).map_err(from_error)?,
             // Too large to be an `OnOpen`.
             Err(Error::Invalid) => return Err(BAD_MESSAGE),
             Err(e) => return Err(from_error(e)),
@@ -133,9 +136,43 @@ pub fn open(
     flags: u32,
     deadline_ns: u64,
 ) -> Result<(Handle, u32), Status> {
+    open_mode(dir, path, flags, CREATE_MODE, deadline_ns)
+}
+
+/// The mode of a file that an [`open`] with `dir::CREATE` makes: what the servers gave every
+/// file before an open carried its own.
+pub const CREATE_MODE: u16 = 0o644;
+
+/// [`open`] with the `mode` a `dir::CREATE` gives the file it makes (the server keeps its
+/// `dir::CREATE_MODE_BITS`).
+pub fn open_mode(
+    dir: Handle,
+    path: &str,
+    flags: u32,
+    mode: u16,
+    deadline_ns: u64,
+) -> Result<(Handle, u32), Status> {
+    open_with(dir, path, flags, mode, deadline_ns, wait_readable)
+}
+
+/// Waits with `wait_one` for `h` to be readable or its peer closed.
+pub(crate) fn wait_readable(h: Handle, deadline_ns: u64) -> Result<(), Error> {
+    wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns).map(drop)
+}
+
+/// [`open_mode`], each wait for the answer `wait(client, deadline_ns)`'s: a supervisor that
+/// serves something itself while it waits (`supervise::Ctx::wait`) passes its own.
+pub(crate) fn open_with(
+    dir: Handle,
+    path: &str,
+    flags: u32,
+    mode: u16,
+    deadline_ns: u64,
+    wait: impl Fn(Handle, u64) -> Result<(), Error>,
+) -> Result<(Handle, u32), Status> {
     let (client, server) = channel_create().map_err(from_error)?;
-    let result =
-        send_open(dir, path, flags, server).and_then(|()| await_on_open(client, deadline_ns));
+    let result = send_open(dir, path, flags, mode, server)
+        .and_then(|()| await_on_open(client, deadline_ns, wait));
     match result {
         Ok(kind) => Ok((client, kind)),
         Err(status) => {
@@ -321,10 +358,10 @@ pub fn bind_scope(conn: Handle, scope: &str, deadline_ns: u64) -> Result<Handle,
 pub fn read_dir(dir: Handle, deadline_ns: u64) -> Result<Vec<(String, u32)>, Status> {
     let mut entries = Vec::new();
     let mut cursor = 0;
-    let mut reply = vec![0u8; HEADER_LEN + 6 + dir::READ_DIR_MAX];
+    let mut reply = vec![0u8; HEADER_LEN + 10 + dir::READ_DIR_MAX];
     let mut reply_handles = [Handle(0); MSG_MAX_HANDLES];
     for _ in 0..READ_DIR_ROUNDS {
-        let mut request = [0u8; HEADER_LEN + 4];
+        let mut request = [0u8; HEADER_LEN + 8];
         let n = ReadDir { cursor }.encode(&mut request)?;
         let info = crate::call(
             dir,

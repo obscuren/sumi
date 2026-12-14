@@ -702,6 +702,15 @@ impl<D: Disk> Pool<D> {
             .map_err(|e| in_vol(e, vol, None))
     }
 
+    /// The greatest object id with an item in volume `vol`'s tree (`None` for an empty tree).
+    pub(crate) fn highest_obj(&mut self, vol: VolId) -> Result<Option<u64>, Error> {
+        let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
+        v.tree
+            .last_key(&mut self.cache, &mut self.store)
+            .map(|k| k.map(|k| k.obj))
+            .map_err(|e| in_vol(e, vol, None))
+    }
+
     /// Sets `key` to `value` in volume `vol`'s tree.
     pub(crate) fn vput(&mut self, vol: VolId, key: Key, value: &[u8]) -> Result<(), Error> {
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;

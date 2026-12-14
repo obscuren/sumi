@@ -1,0 +1,666 @@
+//! The tree over the pool (crate docs): nodes, paths, the rule F1, `/home`, renames and stat
+//! ids. Each method answers as `sumi_ramfs::Fs`'s of the same name, its checks in the same
+//! order, so a refusal answers the same status on both.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId};
+use sumi_proto::dir::{self, CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE, WRITE};
+use sumi_proto::{
+    BAD_PATH, CROSS_DEVICE, EXISTS, IO, MODE_BITS, NO_SPACE, NOT_DIR, NOT_FOUND, Status,
+    from_error, kind, path,
+};
+use sumi_ramfs::{KEPT_MODE, STICKY, Who, check_mode, want};
+
+use crate::status;
+
+/// The volumes `/home` lists are named `home/NAME`, `NAME` one component.
+pub const HOME_PREFIX: &str = "home/";
+/// `/home` itself to the rule: root's, `rwxr-xr-x`.
+const HOMES_MODE: u16 = 0o755;
+/// The most entries one library `read_dir` call is asked for.
+pub(crate) const PAGE_ENTRIES: usize = 256;
+
+/// A node of the tree: `/home` itself, or an object of a volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Node {
+    /// `/home`: the listing of the home volumes (crate docs).
+    Homes,
+    /// Object `obj` of volume `vol`.
+    In { vol: VolId, obj: ObjId },
+}
+
+/// What [`Fs::open`] reached, and what the connection may do with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub node: Node,
+    /// `kind::FILE` or `kind::DIR`.
+    pub kind: u32,
+    /// The opener may read the file (it had read on it when it opened).
+    pub read: bool,
+    /// The opener may write the file (it asked for [`dir::WRITE`] and had write).
+    pub write: bool,
+}
+
+/// A node's size, kind, owner, mode, time and ids (the file protocol's `Stat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stat {
+    /// In bytes (0 for a directory).
+    pub size: u64,
+    /// `kind::FILE` or `kind::DIR`.
+    pub kind: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// Bits of [`MODE_BITS`].
+    pub mode: u16,
+    /// Nanoseconds since 1970 (as the caller gave them); 0 for `/home` itself.
+    pub mtime_ns: u64,
+    /// The object id ([`ROOT_OBJ`] for `/home` itself): never 0, kept by a rename.
+    pub file_id: u64,
+    /// The pool UUID's first 8 bytes (little-endian) XOR (volume id << 32); `/home` itself
+    /// is volume 0.
+    pub service_id: u64,
+}
+
+/// A directory entry as [`Fs::read_dir`] lists it: its name and kind.
+pub type Entry = (String, u32);
+
+/// What the rule reads of a node.
+#[derive(Clone, Copy)]
+struct Attr {
+    uid: u32,
+    gid: u32,
+    mode: u16,
+    kind: ObjKind,
+    size: u64,
+}
+
+/// `/home` itself.
+const HOMES: Attr = Attr {
+    uid: 0,
+    gid: 0,
+    mode: HOMES_MODE,
+    kind: ObjKind::Dir,
+    size: 0,
+};
+
+impl Attr {
+    /// Whether `who` has every right in `want` (F1, through the one rule).
+    fn allows(&self, who: &Who, want: u16) -> bool {
+        check_mode(who.uid, &who.groups, self.uid, self.gid, self.mode, want)
+    }
+
+    fn is_dir(&self) -> bool {
+        self.kind == ObjKind::Dir
+    }
+}
+
+fn denied() -> Status {
+    from_error(sumi_abi::Error::AccessDenied)
+}
+
+fn invalid() -> Status {
+    from_error(sumi_abi::Error::Invalid)
+}
+
+fn kind_of(k: ObjKind) -> u32 {
+    if k == ObjKind::Dir {
+        kind::DIR
+    } else {
+        kind::FILE
+    }
+}
+
+/// An object's mode as the protocol carries it (Kura keeps `0o7777`, which fits).
+fn mode_bits(mode: u32) -> u16 {
+    u16::try_from(mode & u32::from(MODE_BITS)).unwrap_or(0)
+}
+
+/// The volume and object of `node`; `/home` itself answers `refused`.
+fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
+    match node {
+        Node::In { vol, obj } => Ok((vol, obj)),
+        Node::Homes => Err(refused),
+    }
+}
+
+/// The tree over a pool (crate docs).
+pub struct Fs<D: Disk> {
+    pub(crate) pool: Pool<D>,
+    pub(crate) pool_uuid: [u8; 16],
+    /// The commit policy's count (policy.rs): changing calls since the last commit.
+    pub(crate) changed: u32,
+    /// The commit policy's timer (policy.rs): when the first of those calls was made.
+    pub(crate) first_change: Option<u64>,
+}
+
+impl<D: Disk> Fs<D> {
+    /// The tree over `pool`, whose UUID is `pool_uuid` (for [`Stat::service_id`]).
+    pub fn new(pool: Pool<D>, pool_uuid: [u8; 16]) -> Self {
+        Fs {
+            pool,
+            pool_uuid,
+            changed: 0,
+            first_change: None,
+        }
+    }
+
+    /// The pool (its usage, its last commit, whether it failed).
+    pub fn pool(&self) -> &Pool<D> {
+        &self.pool
+    }
+
+    /// The pool, for what the tree does not do itself. A change made here is not counted by
+    /// the commit policy (policy.rs), though [`Fs::sync`] still sees it; commit through
+    /// [`Fs::commit`], which resets the policy's count and timer.
+    pub fn pool_mut(&mut self) -> &mut Pool<D> {
+        &mut self.pool
+    }
+
+    /// The pool back (to reopen its disk).
+    pub fn into_pool(self) -> Pool<D> {
+        self.pool
+    }
+
+    /// The root of the volume `name`: `NOT_FOUND` if there is none (or no volume can have
+    /// that name).
+    pub fn volume_root(&mut self, name: &str) -> Result<Node, Status> {
+        match self.pool.volume(name) {
+            Ok(Some(vol)) => Ok(Node::In { vol, obj: ROOT_OBJ }),
+            Ok(None) | Err(Error::InvalidName) => Err(NOT_FOUND),
+            Err(e) => Err(status(e)),
+        }
+    }
+
+    fn service_id(&self, vol: VolId) -> u64 {
+        let mut word = [0u8; 8];
+        for (w, b) in word.iter_mut().zip(self.pool_uuid.iter()) {
+            *w = *b;
+        }
+        u64::from_le_bytes(word) ^ (vol.0 << 32)
+    }
+
+    fn attr(&mut self, node: Node) -> Result<Attr, Status> {
+        let Node::In { vol, obj } = node else {
+            return Ok(HOMES);
+        };
+        let st = self.pool.stat(vol, obj).map_err(status)?;
+        Ok(Attr {
+            uid: st.uid,
+            gid: st.gid,
+            mode: mode_bits(st.mode),
+            kind: st.kind,
+            size: st.size,
+        })
+    }
+
+    /// `node`'s attributes if `who` has every right in `want` on it, else `ACCESS_DENIED`.
+    fn check(&mut self, who: &Who, node: Node, want: u16) -> Result<Attr, Status> {
+        let a = self.attr(node)?;
+        if a.allows(who, want) {
+            Ok(a)
+        } else {
+            Err(denied())
+        }
+    }
+
+    /// The home `name`: the root of the volume `home/NAME`.
+    fn home(&mut self, name: &str) -> Result<Node, Status> {
+        self.volume_root(&format!("{HOME_PREFIX}{name}"))
+    }
+
+    /// The child `name` of the directory `dir`, which `who` must be able to search.
+    fn child(&mut self, dir: Node, name: &str, who: &Who) -> Result<Node, Status> {
+        let a = self.attr(dir)?;
+        if !a.is_dir() {
+            return Err(NOT_DIR);
+        }
+        if !a.allows(who, want::SEARCH) {
+            return Err(denied());
+        }
+        let Node::In { vol, obj } = dir else {
+            return self.home(name);
+        };
+        match self.pool.lookup(vol, obj, name.as_bytes()) {
+            Ok(Some(obj)) => Ok(Node::In { vol, obj }),
+            Ok(None) => Err(NOT_FOUND),
+            Err(e) => Err(status(e)),
+        }
+    }
+
+    /// The node at `path` below `from` (`""`: `from`), walking with `who`'s rights: search on
+    /// every directory walked through.
+    pub fn lookup(&mut self, from: Node, path: &str, who: &Who) -> Result<Node, Status> {
+        self.attr(from)?;
+        let mut at = from;
+        for name in path::check(path, false).map_err(|_| BAD_PATH)? {
+            at = self.child(at, name, who)?;
+        }
+        Ok(at)
+    }
+
+    /// The directory that holds the last name of `path` below `from`, and that name: `path`
+    /// must not be `""` (`BAD_PATH`).
+    fn parent_of<'p>(
+        &mut self,
+        from: Node,
+        path: &'p str,
+        who: &Who,
+    ) -> Result<(Node, &'p str), Status> {
+        path::check_nonempty(path, false).map_err(|_| BAD_PATH)?;
+        let (above, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = self.lookup(from, above, who)?;
+        if self.attr(dir)?.is_dir() {
+            Ok((dir, name))
+        } else {
+            Err(NOT_DIR)
+        }
+    }
+
+    /// Makes `name` in `dir` for `who`: write and search on `dir`. Nothing is made in `/home`
+    /// itself (`ACCESS_DENIED` for everyone).
+    fn make(
+        &mut self,
+        dir: Node,
+        name: &str,
+        kind: ObjKind,
+        owner: Owner,
+        who: &Who,
+        now: u64,
+    ) -> Result<Node, Status> {
+        let (vol, obj) = in_volume(dir, denied())?;
+        self.check(who, dir, want::WRITE | want::SEARCH)?;
+        let made = self
+            .pool
+            .create(vol, obj, name.as_bytes(), kind, owner, now)
+            .map_err(status)?;
+        Ok(Node::In { vol, obj: made })
+    }
+
+    /// Opens `path` below `from` with the `Open` `flags` for `who`, as `sumi_ramfs::Fs::open`:
+    /// what it reached and what the connection may do. A file that `CREATE` makes gets `mode`
+    /// (its [`dir::CREATE_MODE_BITS`] only); without `CREATE` the mode is not read.
+    pub fn open(
+        &mut self,
+        from: Node,
+        path: &str,
+        flags: u32,
+        mode: u16,
+        who: &Who,
+        now: u64,
+    ) -> Result<Opened, Status> {
+        let writes = flags & WRITE != 0;
+        if (flags & EXCLUSIVE != 0 && flags & CREATE == 0)
+            || (flags & TRUNCATE != 0 && !writes)
+            || (flags & CREATE != 0 && flags & DIRECTORY != 0)
+            || (flags & CREATE != 0 && path.is_empty())
+        {
+            return Err(invalid());
+        }
+        let node = if flags & CREATE != 0 {
+            let (dir, name) = self.parent_of(from, path, who)?;
+            match self.child(dir, name, who) {
+                Ok(_) if flags & EXCLUSIVE != 0 => return Err(EXISTS),
+                Ok(node) => node,
+                Err(e) if e == NOT_FOUND => {
+                    let owner = Owner {
+                        uid: who.uid,
+                        gid: who.gid(),
+                        mode: u32::from(mode & dir::CREATE_MODE_BITS),
+                    };
+                    self.make(dir, name, ObjKind::File, owner, who, now)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.lookup(from, path, who)?
+        };
+        let a = self.attr(node)?;
+        if a.is_dir() {
+            if writes {
+                return Err(invalid());
+            }
+            if !a.allows(who, want::READ) && !a.allows(who, want::SEARCH) {
+                return Err(denied());
+            }
+            return Ok(Opened {
+                node,
+                kind: kind::DIR,
+                read: false,
+                write: false,
+            });
+        }
+        if flags & DIRECTORY != 0 {
+            return Err(NOT_DIR);
+        }
+        let (read, write) = (
+            a.allows(who, want::READ),
+            writes && a.allows(who, want::WRITE),
+        );
+        if (writes && !write) || (!writes && !read) {
+            return Err(denied());
+        }
+        if flags & TRUNCATE != 0 {
+            self.set_size(node, 0, now)?;
+        }
+        Ok(Opened {
+            node,
+            kind: kind::FILE,
+            read,
+            write,
+        })
+    }
+
+    /// Makes the directory `path` below `from` for `who`, with `mode` ([`KEPT_MODE`] of it).
+    /// Nothing is made in `/home` itself (`ACCESS_DENIED` for everyone).
+    pub fn mkdir(
+        &mut self,
+        from: Node,
+        path: &str,
+        mode: u16,
+        who: &Who,
+        now: u64,
+    ) -> Result<Node, Status> {
+        let (dir, name) = self.parent_of(from, path, who)?;
+        if dir == Node::Homes {
+            return Err(denied());
+        }
+        match self.child(dir, name, who) {
+            Ok(_) => return Err(EXISTS),
+            Err(e) if e == NOT_FOUND => {}
+            Err(e) => return Err(e),
+        }
+        let owner = Owner {
+            uid: who.uid,
+            gid: who.gid(),
+            mode: u32::from(mode & KEPT_MODE),
+        };
+        self.make(dir, name, ObjKind::Dir, owner, who, now)
+    }
+
+    /// Whether `who` may remove or rename the entry `entry` of the directory `dir`: write and
+    /// search on `dir`, and in a sticky directory, `who` owns the entry or `dir`.
+    fn may_change(&mut self, who: &Who, dir: Node, entry: Node) -> Result<(), Status> {
+        let d = self.check(who, dir, want::WRITE | want::SEARCH)?;
+        let e = self.attr(entry)?;
+        if d.mode & STICKY != 0 && who.uid != e.uid && who.uid != d.uid {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    /// Removes the file or empty directory `path` below `dir` for `who`. Nothing is removed
+    /// from `/home` itself (`ACCESS_DENIED` for everyone).
+    pub fn unlink(&mut self, dir: Node, path: &str, who: &Who, now: u64) -> Result<(), Status> {
+        let (parent, name) = self.parent_of(dir, path, who)?;
+        let (vol, obj) = in_volume(parent, denied())?;
+        let entry = self.child(parent, name, who)?;
+        self.may_change(who, parent, entry)?;
+        self.pool
+            .unlink(vol, obj, name.as_bytes(), now)
+            .map_err(status)
+    }
+
+    /// Renames `from` to `to`, both below `dir`, for `who`: what is at `to` is replaced (a
+    /// file by a file, an empty directory by a directory), atomically. `CROSS_DEVICE` when the
+    /// two names fall in different volumes, or one of them is in `/home` itself.
+    pub fn rename(
+        &mut self,
+        dir: Node,
+        from: &str,
+        to: &str,
+        who: &Who,
+        now: u64,
+    ) -> Result<(), Status> {
+        self.rename_between(dir, from, dir, to, who, now)
+    }
+
+    /// [`Fs::rename`] of `src` below `src_from` to `dst` below `dst_from`: the rule for two
+    /// names wherever they are (a rename names both below one directory today).
+    pub(crate) fn rename_between(
+        &mut self,
+        src_from: Node,
+        src: &str,
+        dst_from: Node,
+        dst: &str,
+        who: &Who,
+        now: u64,
+    ) -> Result<(), Status> {
+        let (src_dir, src_name) = self.parent_of(src_from, src, who)?;
+        let (dst_dir, dst_name) = self.parent_of(dst_from, dst, who)?;
+        let (vol, from_obj, to_obj) = match (src_dir, dst_dir) {
+            (Node::In { vol: a, obj: f }, Node::In { vol: b, obj: t }) if a == b => (a, f, t),
+            _ => return Err(CROSS_DEVICE),
+        };
+        let entry = self.child(src_dir, src_name, who)?;
+        self.may_change(who, src_dir, entry)?;
+        self.check(who, dst_dir, want::WRITE | want::SEARCH)?;
+        let old = match self.child(dst_dir, dst_name, who) {
+            Ok(old) => Some(old),
+            Err(e) if e == NOT_FOUND => None,
+            Err(e) => return Err(e),
+        };
+        if old == Some(entry) {
+            return Ok(());
+        }
+        if let Some(old) = old {
+            self.may_change(who, dst_dir, old)?;
+        }
+        let (src_name, dst_name) = (src_name.as_bytes(), dst_name.as_bytes());
+        self.pool
+            .rename(vol, from_obj, src_name, to_obj, dst_name, now)
+            .map_err(status)
+    }
+
+    /// Sets the mode of `path` below `from` ([`KEPT_MODE`] of `mode`); only its owner may, and
+    /// nobody for `/home` itself.
+    pub fn set_mode(
+        &mut self,
+        from: Node,
+        path: &str,
+        mode: u16,
+        who: &Who,
+        now: u64,
+    ) -> Result<(), Status> {
+        let node = self.lookup(from, path, who)?;
+        let (vol, obj) = in_volume(node, denied())?;
+        if self.attr(node)?.uid != who.uid {
+            return Err(denied());
+        }
+        self.pool
+            .set_mode(vol, obj, u32::from(mode & KEPT_MODE), now)
+            .map_err(status)
+    }
+
+    /// Sets the time of the last change of `node` (`SET_TIMES`) by Linux's rule, as
+    /// `sumi_ramfs::Fs::set_mtime`: a given time (`when` is `Some`) only by the owner; "now"
+    /// (`None`, the server's `now`) by the owner or on a connection opened for writing. No uid
+    /// is special (F1). Nobody for `/home` itself.
+    pub fn set_mtime(
+        &mut self,
+        node: Node,
+        who: &Who,
+        when: Option<u64>,
+        opened_for_write: bool,
+        now: u64,
+    ) -> Result<(), Status> {
+        let (vol, obj) = in_volume(node, denied())?;
+        let owner = self.attr(node)?.uid == who.uid;
+        let allowed = match when {
+            Some(_) => owner,
+            None => owner || opened_for_write,
+        };
+        if !allowed {
+            return Err(denied());
+        }
+        self.pool
+            .set_mtime(vol, obj, when.unwrap_or(now), now)
+            .map_err(status)
+    }
+
+    /// Whether `who` may have a snapshot of the file `node` made (phase 7.8, ruling 78-D4):
+    /// the file's size if `who` has execute permission on it by the one rule, else
+    /// `ACCESS_DENIED`. No uid is special. A directory is `Invalid`, a node that is gone
+    /// `NOT_FOUND`.
+    pub fn snapshot_allowed(&mut self, node: Node, who: &Who) -> Result<u64, Status> {
+        let a = self.attr(node)?;
+        if a.kind != ObjKind::File {
+            return Err(invalid());
+        }
+        if !a.allows(who, want::EXECUTE) {
+            return Err(denied());
+        }
+        Ok(a.size)
+    }
+
+    /// The node's size, kind, owner, mode, time and ids.
+    pub fn stat(&mut self, node: Node) -> Result<Stat, Status> {
+        let Node::In { vol, obj } = node else {
+            return Ok(Stat {
+                size: 0,
+                kind: kind::DIR,
+                uid: HOMES.uid,
+                gid: HOMES.gid,
+                mode: HOMES.mode,
+                mtime_ns: 0,
+                file_id: ROOT_OBJ.0,
+                service_id: self.service_id(VolId(0)),
+            });
+        };
+        let st = self.pool.stat(vol, obj).map_err(status)?;
+        Ok(Stat {
+            size: if st.kind == ObjKind::Dir { 0 } else { st.size },
+            kind: kind_of(st.kind),
+            uid: st.uid,
+            gid: st.gid,
+            mode: mode_bits(st.mode),
+            mtime_ns: st.mtime_ns,
+            file_id: obj.0,
+            service_id: self.service_id(vol),
+        })
+    }
+
+    /// At most `len` bytes of the file `node` from `off` (none past its end). `NO_SPACE` if
+    /// the buffer cannot be had.
+    pub fn read(&mut self, node: Node, off: u64, len: usize) -> Result<Vec<u8>, Status> {
+        let (vol, obj) = in_volume(node, invalid())?;
+        let size = self.pool.stat(vol, obj).map_err(status)?.size;
+        let n = usize::try_from(size.saturating_sub(off)).map_or(len, |left| left.min(len));
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n).map_err(|_| NO_SPACE)?;
+        buf.resize(n, 0);
+        let got = self.pool.read(vol, obj, off, &mut buf).map_err(status)?;
+        buf.truncate(got);
+        Ok(buf)
+    }
+
+    /// Writes `data` into the file `node` at `off`, all of it or nothing.
+    pub fn write(&mut self, node: Node, off: u64, data: &[u8], now: u64) -> Result<usize, Status> {
+        let (vol, obj) = in_volume(node, invalid())?;
+        self.pool.write(vol, obj, off, data, now).map_err(status)
+    }
+
+    /// Makes the file `node` `size` bytes long.
+    pub fn set_size(&mut self, node: Node, size: u64, now: u64) -> Result<(), Status> {
+        let (vol, obj) = in_volume(node, invalid())?;
+        self.pool.set_size(vol, obj, size, now).map_err(status)
+    }
+
+    /// A page of the directory `node`'s entries from `cursor` (0: the first), as many as fit
+    /// in `max_bytes` (each counting its name and [`dir::ENTRY_OVERHEAD`]), and the cursor to
+    /// continue from (0: that was the end). `who` needs read on it. In a volume the cursor is
+    /// the library's cookie, so a listing neither repeats nor skips a name that stays while it
+    /// runs; in `/home` it is the index + 1. A name that is not UTF-8 (only the `kura` tool
+    /// could make one) is not listed: no path can name it.
+    pub fn read_dir(
+        &mut self,
+        node: Node,
+        who: &Who,
+        cursor: u64,
+        max_bytes: usize,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        let a = self.attr(node)?;
+        if !a.is_dir() {
+            return Err(NOT_DIR);
+        }
+        if !a.allows(who, want::READ) {
+            return Err(denied());
+        }
+        match node {
+            Node::Homes => self.list_homes(cursor, max_bytes),
+            Node::In { vol, obj } => self.list(vol, obj, cursor, max_bytes),
+        }
+    }
+
+    /// `/home`'s listing: the home volumes in name order.
+    fn list_homes(&mut self, cursor: u64, max_bytes: usize) -> Result<(Vec<Entry>, u64), Status> {
+        let mut homes: Vec<String> = self
+            .pool
+            .volumes()
+            .map_err(status)?
+            .into_iter()
+            .filter_map(|v| {
+                let name = v.name.strip_prefix(HOME_PREFIX)?;
+                (!name.contains('/')).then(|| String::from(name))
+            })
+            .collect();
+        homes.sort();
+        // A cursor past `usize` is past the end.
+        let start = usize::try_from(cursor.saturating_sub(1)).unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        let mut bytes = 0;
+        for name in homes.iter().skip(start) {
+            let size = dir::ENTRY_OVERHEAD + name.len();
+            if bytes + size > max_bytes {
+                break;
+            }
+            bytes += size;
+            out.push((name.clone(), kind::DIR));
+        }
+        let listed = start.saturating_add(out.len());
+        let next = if listed >= homes.len() {
+            0
+        } else {
+            listed as u64 + 1
+        };
+        Ok((out, next))
+    }
+
+    /// The directory `dir` of volume `vol`, from the cookie `cursor`.
+    fn list(
+        &mut self,
+        vol: VolId,
+        dir: ObjId,
+        cursor: u64,
+        max_bytes: usize,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        // The most entries that fit, and one more: where the next page starts.
+        let most = (max_bytes / (dir::ENTRY_OVERHEAD + 1) + 1).min(PAGE_ENTRIES);
+        let mut out = Vec::new();
+        let mut bytes = 0;
+        let mut start = cursor;
+        loop {
+            let page = self.pool.read_dir(vol, dir, start, most).map_err(status)?;
+            for e in page.entries {
+                let Ok(name) = String::from_utf8(e.name) else {
+                    continue;
+                };
+                let size = dir::ENTRY_OVERHEAD + name.len();
+                if bytes + size > max_bytes {
+                    return Ok((out, e.cookie));
+                }
+                bytes += size;
+                out.push((name, kind_of(e.kind)));
+            }
+            // Each page moves on (the library's `next` is past its last cookie); one that
+            // does not would be damage.
+            match page.next {
+                None => return Ok((out, 0)),
+                Some(next) if next > start => start = next,
+                Some(_) => return Err(IO),
+            }
+        }
+    }
+}

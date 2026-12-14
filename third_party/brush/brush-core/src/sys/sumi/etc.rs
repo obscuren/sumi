@@ -1,15 +1,19 @@
-//! `/boot/etc`'s files, which everyone may read (Sumi patch 2): the accounts
-//! (`/boot/etc/passwd`, `name:uid:gid:full name:home:shell`), the groups (`/boot/etc/group`,
-//! `name:gid:member,member`) and the console's settings (`/boot/etc/console.conf`, `key =
-//! value` lines). Read with `std::fs` only; a line that breaks the form is skipped. Accounts
-//! made while the system runs are not in them until the next build.
+//! `/etc`'s files, which everyone may read (Sumi patches 2 and 21): the accounts
+//! (`/etc/passwd`, `name:uid:gid:full name:home:shell`), the groups (`/etc/group`,
+//! `name:gid:member,member`) and the console's settings (`/etc/console.conf`, `key = value`
+//! lines). `/etc` is `kurafsd`'s (accounts rewrites its copies of the first two at every
+//! start); the image's `/boot/etc` is the fallback when `/etc` cannot be read (patch 21). Read
+//! with `std::fs` only; a line that breaks the form is skipped.
+
+/// A file and where it is when `/etc` has none to give: (`/etc`'s, `/boot/etc`'s).
+pub(crate) type File = (&'static str, &'static str);
 
 /// The accounts file.
-pub(crate) const PASSWD: &str = "/boot/etc/passwd";
+pub(crate) const PASSWD: File = ("/etc/passwd", "/boot/etc/passwd");
 /// The groups file.
-pub(crate) const GROUP: &str = "/boot/etc/group";
+pub(crate) const GROUP: File = ("/etc/group", "/boot/etc/group");
 /// The console's settings.
-pub(crate) const CONSOLE_CONF: &str = "/boot/etc/console.conf";
+pub(crate) const CONSOLE_CONF: File = ("/etc/console.conf", "/boot/etc/console.conf");
 /// The host name when the settings name none (theirs too).
 const DEFAULT_HOSTNAME: &str = "sumi";
 /// The longest host name the settings accept.
@@ -90,14 +94,46 @@ pub(crate) fn hostname(console_conf: &str) -> &str {
     }
 }
 
-/// Reads one of the files; empty if it cannot be read.
-pub(crate) fn read(path: &str) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+/// The text of `first`, or on any error that of `second`.
+fn read_first(first: &str, second: &str) -> std::io::Result<String> {
+    std::fs::read_to_string(first).or_else(|_| std::fs::read_to_string(second))
+}
+
+/// Reads one of the files, `/etc`'s and then `/boot/etc`'s; the error of the latter.
+pub(crate) fn try_read(file: File) -> std::io::Result<String> {
+    read_first(file.0, file.1)
+}
+
+/// Reads one of the files; empty if neither can be read.
+pub(crate) fn read(file: File) -> String {
+    try_read(file).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Patch 21: `/etc`'s copy is read when it can be, the image's `/boot/etc` one when it
+    /// cannot (any error), and nothing is empty when neither can.
+    #[test]
+    fn users_reads_etc_first() {
+        let dir = std::env::temp_dir().join(format!("sumi-etc-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (etc, boot) = (dir.join("etc-passwd"), dir.join("boot-passwd"));
+        let (etc, boot) = (etc.to_str().unwrap(), boot.to_str().unwrap());
+        std::fs::write(boot, "boot:1:1::/h:/s\n").unwrap();
+        assert_eq!(read_first(etc, boot).unwrap(), "boot:1:1::/h:/s\n");
+        std::fs::write(etc, "etc:2:2::/h:/s\n").unwrap();
+        assert_eq!(read_first(etc, boot).unwrap(), "etc:2:2::/h:/s\n");
+        std::fs::remove_file(etc).unwrap();
+        std::fs::remove_file(boot).unwrap();
+        assert!(read_first(etc, boot).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The constants name `/etc` first and the image's file second.
+        for (e, b) in [PASSWD, GROUP, CONSOLE_CONF] {
+            assert_eq!(b.strip_prefix("/boot"), Some(e));
+        }
+    }
 
     #[test]
     fn accounts_skip_broken_lines() {

@@ -634,6 +634,7 @@ impl State {
             Ok(Resolved::Mount { mount, rest }) => {
                 let forward = Open {
                     flags: open.flags,
+                    mode: open.mode,
                     path: &rest,
                     on_behalf_of: Some(client),
                 };
@@ -714,7 +715,7 @@ impl State {
                 .collect(),
         };
         // A header, the cursor and count, and at most READ_DIR_MAX bytes of entries.
-        let mut bytes = vec![0u8; HEADER_LEN + 6 + dir::READ_DIR_MAX];
+        let mut bytes = vec![0u8; HEADER_LEN + 10 + dir::READ_DIR_MAX];
         match reply.encode(&mut bytes) {
             Ok(n) => {
                 bytes.truncate(n);

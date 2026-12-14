@@ -47,7 +47,7 @@ checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
 dependencies = [
  "base64ct",
  "blake2",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "password-hash",
 ]
 
@@ -85,6 +85,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -100,6 +113,16 @@ dependencies = [
  "sumi-abi",
  "sumi-proto",
  "sumi-rt",
+]
+
+[[package]]
+name = "cc"
+version = "1.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
 ]
 
 [[package]]
@@ -132,6 +155,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
 name = "core_maths"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -145,6 +174,15 @@ name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
@@ -238,6 +276,12 @@ name = "filler"
 version = "0.1.0"
 
 [[package]]
+name = "find-msvc-tools"
+version = "0.1.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -277,6 +321,26 @@ dependencies = [
 [[package]]
 name = "hello-std"
 version = "0.1.0"
+
+[[package]]
+name = "kurafsd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-kurafs",
+ "sumi-kurafs-serve",
+ "sumi-ns",
+ "sumi-proto",
+ "sumi-ramfs",
+ "sumi-rt",
+]
+
+[[package]]
+name = "kurafstest"
+version = "0.1.0"
+dependencies = [
+ "sumi-rt",
+]
 
 [[package]]
 name = "libc"
@@ -382,7 +446,6 @@ name = "ramfsd"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
- "sumi-accounts",
  "sumi-proto",
  "sumi-ramfs",
  "sumi-rt",
@@ -463,6 +526,12 @@ dependencies = [
  "sumi-proto",
  "sumi-rt",
 ]
+
+[[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "smallvec"
@@ -562,6 +631,24 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-proto",
+]
+
+[[package]]
+name = "sumi-kurafs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
+name = "sumi-kurafs-serve"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-accounts",
+ "sumi-kurafs",
+ "sumi-proto",
+ "sumi-ramfs",
 ]
 
 [[package]]

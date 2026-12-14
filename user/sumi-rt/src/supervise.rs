@@ -15,20 +15,34 @@
 //! Every request to the namespace service or to `/boot` waits at most [`REQUEST_NS`]: a
 //! supervisor must not hang on a service gone wrong. A step that fails is a [`StartError`],
 //! which the loop treats as a crash of that child (so it follows the restart policy).
+//!
+//! **Service storage** (phase 10 stage 3, Task 11; decision C1): a node with `storage = own`
+//! (`init`'s direct children only) gets its own Kura volume from `kurafsd`'s storage node.
+//! [`start_child`] opens [`STORAGE_NODE`] in the supervisor's view once and keeps it
+//! ([`Ctx::storage`]), sends `OpenStorage { name }` on it with the server end of a new channel,
+//! adds the client end to the child's view at [`STORAGE_VIEW_PREFIX`]`NAME` (Derive's `add`),
+//! and opens that path through the new view as the start handle `storage`. Each wait for
+//! `kurafsd` takes at most [`STORAGE_WAIT_NS`], through [`Ctx::wait`].
 
-use alloc::string::ToString;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt;
 
 use sumi_abi::{
     APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS,
-    JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS, PROCESS_LIST_RIGHTS, SYSIMAGE_RIGHTS,
+    JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS, MSG_MAX_HANDLES, PROCESS_LIST_RIGHTS,
+    SYSIMAGE_RIGHTS,
 };
 use sumi_config::{
     DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
+    STORAGE_NODE, STORAGE_VIEW_PREFIX, Storage,
 };
 use sumi_ns::admission::node_publication;
-use sumi_proto::{Status, from_error};
+use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::storage::{self, OpenStorage};
+use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
 use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
 
 use crate::{
@@ -41,6 +55,9 @@ use crate::{
 const MS: u64 = 1_000_000;
 /// How long one request to the namespace service or `/boot` may take (carried item 7).
 pub const REQUEST_NS: u64 = 5_000 * MS;
+/// How long each storage step waits for `kurafsd` (phase 10 stage 3, decision C1): opening
+/// [`STORAGE_NODE`], the answer to `OpenStorage`, and opening the storage through the new view.
+pub const STORAGE_WAIT_NS: u64 = 10_000_000_000;
 /// How long [`stop`] waits for a killed child to end.
 const STOP_NS: u64 = 1_000 * MS;
 /// How long [`after_exit`] waits for an ended instance's job to hold nothing, and how often
@@ -119,7 +136,21 @@ pub struct Ctx<'a> {
     /// Where the grant `private` comes from (`init` only, plan 7d Task 2): the private files of
     /// a node, by its name.
     pub private: Option<&'a PrivateSource<'a>>,
+    /// Its connection to the storage node, [`STORAGE_NODE`] (`init` only, phase 10 stage 3,
+    /// Task 11): opened in its own view at the first start of a `storage = own` node (the node
+    /// is published by then: `sumi-config` wants an earlier node to publish it) and kept;
+    /// opened again once if its server is gone (`kurafsd` restarted). Starts as `None`.
+    pub storage: Cell<Option<Handle>>,
+    /// How it waits for a reply from a child it started (the storage steps wait for
+    /// `kurafsd`); `None` waits with `wait_one`. `init` serves `/boot` meanwhile, which that
+    /// child may be reading as it starts: a plain wait would hold both up until the deadline.
+    pub wait: Option<&'a Waiter<'a>>,
 }
+
+/// How a supervisor waits for a child ([`Ctx::wait`]): until the channel end `h` is readable
+/// or its peer closed, or until the clock reaches `deadline_ns` (`TimedOut`), doing its own
+/// work meanwhile. It may return early: the caller looks at `h` again and waits again.
+pub type Waiter<'a> = dyn Fn(Handle, u64) -> Result<(), Error> + 'a;
 
 /// Where a supervisor's programs come from instead of `/boot` ([`Ctx::elf`]): a memory object
 /// holding the file at a `/boot` path.
@@ -285,6 +316,10 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 /// environment and working directory `/` (consoles spec §11.2), its process handle reduced to
 /// `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
 ///
+/// `held` is the node's held job when it has `keep_reserve` ([`hold_reserve`]): the instance's
+/// job is made below it, with the node's caps and no reserve (the held job owns it), and with
+/// flags 0 (the held job is the app, if `ctx.new_apps`).
+///
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
 /// whatever happens: they go to the child or are closed.
 ///
@@ -299,6 +334,7 @@ pub fn start_child(
     node: &Node,
     key: u64,
     extra: &[(&str, Handle)],
+    held: Option<Handle>,
 ) -> Result<Running, StartError> {
     let mut boot = Bootstrap {
         handles: Vec::new(),
@@ -310,7 +346,7 @@ pub fn start_child(
         job: None,
         leaf: None,
     };
-    let result = start_steps(ctx, node, &mut boot, &mut made);
+    let result = start_steps(ctx, node, held, &mut boot, &mut made);
     let failed = |boot: &Bootstrap, made: Made, e: StartError| {
         close(&boot.handles);
         close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
@@ -373,6 +409,22 @@ pub fn start_child(
     }
 }
 
+/// Makes the held job of a `keep_reserve` node (spec §21 item 8): below `ctx.job`, with the
+/// node's limits (caps and reserves, resolved as [`start_child`]'s job would be) and
+/// `JOB_NEW_APP` if `ctx.new_apps`. Every instance's job is made below it ([`start_child`]'s
+/// `held`), so the reserve stays with the supervisor across restarts, which a per-instance
+/// reserve would not (J9: it goes back to the parent at the instance's exit). Logged once.
+fn hold_reserve(ctx: &Ctx, node: &Node) -> Result<Handle, StartError> {
+    let in_force = job_info(ctx.job).map_err(kernel("held job"))?;
+    let (limits, _) = node
+        .limits
+        .held_and_instance(&in_force, Some(DEFAULT_CHILD_SHARE));
+    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
+    let held = job_create(ctx.job, &limits, flags).map_err(kernel("held job"))?;
+    ctx.log(format_args!("{}: reserve held across restarts", node.name));
+    Ok(held)
+}
+
 /// What [`start_steps`] made for an instance besides its bootstrap handles: its program's
 /// ELF, its job, and its leaf job if it has one.
 struct Made {
@@ -404,6 +456,7 @@ impl Made {
 fn start_steps(
     ctx: &Ctx,
     node: &Node,
+    held: Option<Handle>,
     boot: &mut Bootstrap,
     made: &mut Made,
 ) -> Result<(), StartError> {
@@ -426,28 +479,67 @@ fn start_steps(
     boot.startup = startup(path, &node.args)?;
     // 2. The view, which the supervisor pays for too (its quota): none for a child in its
     // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `nsd` that could
-    // use up that app's allowances there.
+    // use up that app's allowances there. With `storage = own`, its own volume first (decision
+    // C1, steps 1 and 2), added to the view (step 3) and opened through it (step 4).
     if ctx.new_apps {
-        let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
+        let storage = match node.storage {
+            Some(Storage::Own) => {
+                let path = alloc::format!("{STORAGE_VIEW_PREFIX}{}", node.name);
+                Some((path, open_storage(ctx, &node.name)?))
+            }
+            None => None,
+        };
+        let quota = match quota_create(VIEW_QUOTA_PAGES) {
+            Ok(quota) => quota,
+            Err(e) => {
+                if let Some((_, end)) = &storage {
+                    close(&[*end]);
+                }
+                return Err(kernel("derive")(e));
+            }
+        };
+        let add: Vec<(&str, Handle)> = storage.iter().map(|(p, h)| (p.as_str(), *h)).collect();
         let view = ns::derive(
             ctx.view,
             &node.view_keeps(),
-            &[],
+            &add,
             quota,
             deadline_after(REQUEST_NS),
         )
         .map_err(protocol("derive"))?;
         boot.push("ns", view);
+        if let Some((path, _)) = &storage {
+            let conn = open_waiting(ctx, view, path, true)?;
+            boot.push("storage", conn);
+        }
+    } else if node.storage.is_some() {
+        // A child in its supervisor's app has no view to add the storage to (and
+        // `sumi-config` gives `storage` to `init`'s children alone).
+        return Err(StartError {
+            step: "storage",
+            status: from_error(Error::AccessDenied),
+        });
     }
     // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`). Shares
     // and the default cap resolve against this supervisor's caps in force (hardening §4.4,
     // §4.5), never against "no limit beyond the parent's".
     let in_force = job_info(ctx.job).map_err(kernel("job"))?;
-    let limits = node
-        .limits
-        .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE));
-    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
-    let j = job_create(ctx.job, &limits, flags).map_err(kernel("job"))?;
+    let (limits, parent, flags) = match held {
+        // Below the held job, which owns the reserve and is the app (see [`hold_reserve`]).
+        Some(held) => {
+            let (_, instance) = node
+                .limits
+                .held_and_instance(&in_force, Some(DEFAULT_CHILD_SHARE));
+            (instance, held, 0)
+        }
+        None => (
+            node.limits
+                .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE)),
+            ctx.job,
+            if ctx.new_apps { JOB_NEW_APP } else { 0 },
+        ),
+    };
+    let j = job_create(parent, &limits, flags).map_err(kernel("job"))?;
     made.job = Some(j);
     // 1a. A supervisor's or a `grants = job` node's own leaf job, in its job's app: its
     // process runs there, on a reserve the children it starts cannot take.
@@ -583,6 +675,100 @@ fn start_steps(
     Ok(())
 }
 
+/// Waits as `ctx` says ([`Ctx::wait`]) until `h` is readable or its peer closed, or until
+/// `deadline_ns`.
+fn wait_for(ctx: &Ctx, h: Handle, deadline_ns: u64) -> Result<(), Error> {
+    match ctx.wait {
+        Some(wait) => wait(h, deadline_ns),
+        None => ns::wait_readable(h, deadline_ns),
+    }
+}
+
+/// Opens `path` through `dir`, waiting for `kurafsd` at most [`STORAGE_WAIT_NS`] as `ctx`
+/// says: the storage node (step 1), or a child's storage through its view (step 4, which must
+/// be a directory: `dir_only`).
+fn open_waiting(ctx: &Ctx, dir: Handle, path: &str, dir_only: bool) -> Result<Handle, StartError> {
+    let deadline = deadline_after(STORAGE_WAIT_NS);
+    let (conn, got) = ns::open_with(dir, path, 0, 0, deadline, |h, d| wait_for(ctx, h, d))
+        .map_err(protocol("storage"))?;
+    if dir_only && got != kind::DIR {
+        close(&[conn]);
+        return Err(protocol("storage")(NOT_DIR));
+    }
+    Ok(conn)
+}
+
+/// Decision C1, steps 1 and 2, for the node `name`: `OpenStorage { name }` on the kept storage
+/// connection ([`Ctx::storage`], opened in `ctx.view` first if there is none) with the server
+/// end of a new channel; the client end once `kurafsd` answers `OK`, a node connection on the
+/// volume `service/NAME`. A kept connection whose server is gone is closed and opened again,
+/// once.
+fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
+    let gone = from_error(Error::PeerClosed);
+    let mut fresh = false;
+    loop {
+        let conn = match ctx.storage.get() {
+            Some(conn) => conn,
+            None => {
+                let conn = open_waiting(ctx, ctx.view, STORAGE_NODE, false)?;
+                ctx.storage.set(Some(conn));
+                fresh = true;
+                conn
+            }
+        };
+        match storage_request(ctx, conn, name) {
+            Err(status) if status == gone => {
+                ctx.storage.set(None);
+                close(&[conn]);
+                if fresh {
+                    return Err(protocol("storage")(status));
+                }
+                fresh = true;
+            }
+            result => return result.map_err(protocol("storage")),
+        }
+    }
+}
+
+/// Step 2 on the storage connection `conn`: sends `OpenStorage { name }` with the server end of
+/// a new channel and waits for its bare status; the client end on `OK` (else it is closed).
+fn storage_request(ctx: &Ctx, conn: Handle, name: &str) -> Result<Handle, Status> {
+    let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX];
+    let n = OpenStorage { name }.encode(&mut msg)?;
+    let (client, server) = channel_create().map_err(from_error)?;
+    let txid = match crate::call::send(conn, &mut msg[..n], &[server]) {
+        Ok(txid) => txid,
+        Err(e) => {
+            close(&[client, server]);
+            return Err(from_error(e));
+        }
+    };
+    let mut reply = [0u8; HEADER_LEN];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let deadline = deadline_after(STORAGE_WAIT_NS);
+    let answer =
+        crate::call::wait_reply_with(conn, txid, &mut reply, &mut handles, deadline, |h, d| {
+            wait_for(ctx, h, d)
+        })
+        .map_err(from_error)
+        .and_then(|info| {
+            close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+            let header = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])?;
+            if header.status == OK {
+                Ok(())
+            } else {
+                Err(header.status)
+            }
+        });
+    match answer {
+        Ok(()) => Ok(client),
+        Err(status) => {
+            close(&[client]);
+            Err(status)
+        }
+    }
+}
+
 /// The start-up message of a child running `program` with `args` (a node's): arguments
 /// `[basename of program] + args`, an empty environment, working directory `/`, no terminal.
 /// `sumi-config` keeps `args` far below the message's limits, so it fails only if the heap is
@@ -712,6 +898,23 @@ pub struct NoHooks;
 
 impl Hooks for NoHooks {}
 
+/// The held job of `node` if it has `keep_reserve`, made on the first call ([`hold_reserve`]).
+fn held_job(
+    held: &mut BTreeMap<String, Handle>,
+    ctx: &Ctx,
+    node: &Node,
+) -> Result<Option<Handle>, StartError> {
+    if !node.keep_reserve {
+        return Ok(None);
+    }
+    if let Some(&h) = held.get(&node.name) {
+        return Ok(Some(h));
+    }
+    let h = hold_reserve(ctx, node)?;
+    held.insert(node.name.clone(), h);
+    Ok(Some(h))
+}
+
 /// What the caller of [`Children`] does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -733,6 +936,10 @@ pub struct Children {
     key_base: u64,
     /// Whether giving up on a child escalates (its policy then emits no `GiveUp`).
     escalates: bool,
+    /// The held jobs of the children with `keep_reserve`, by name, made at their first start
+    /// ([`hold_reserve`]). Kept for as long as the `Children` lives: there is no removing a
+    /// node today; when there is, its held job is closed (and killed) then.
+    held: BTreeMap<String, Handle>,
 }
 
 impl Children {
@@ -753,6 +960,7 @@ impl Children {
             timer_watched: false,
             key_base,
             escalates,
+            held: BTreeMap::new(),
         })
     }
 
@@ -888,8 +1096,10 @@ impl Children {
                 Action::Start(i) => {
                     let key = self.key_base + 1 + i as u64;
                     let node = &self.nodes[i];
+                    let held = &mut self.held;
                     let started = hooks.before_start(ctx, i, node).and_then(|extra| {
-                        let started = start_child(ctx, node, key, &extra);
+                        let started = held_job(held, ctx, node)
+                            .and_then(|h| start_child(ctx, node, key, &extra, h));
                         if started.is_err() {
                             hooks.ended(ctx, i, node);
                         }

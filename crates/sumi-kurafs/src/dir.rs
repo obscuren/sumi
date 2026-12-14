@@ -32,7 +32,7 @@ use crate::allocator::{Need, Purpose};
 use crate::format::{Key, TY_DIR_ENTRY};
 use crate::object::{Inode, bad_obj, inode_key, obj_kind};
 use crate::pool::Pool;
-use crate::{Damage, DamageKind, Disk, Error, ObjId, ObjKind, Owner, VolId};
+use crate::{Damage, DamageKind, Disk, Error, Event, ObjId, ObjKind, Owner, VolId};
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -306,6 +306,20 @@ impl<D: Disk> Pool<D> {
         let obj = self.vol(vol)?.next_obj;
         let next = obj.checked_add(1).ok_or(Error::NoSpace)?;
         if self.object_has_items(vol, obj)? {
+            // Move the counter past the highest object so the next create works (item 30); the
+            // next commit writes it.
+            if let Some(top) = self.highest_obj(vol)?
+                && let Some(to) = top.checked_add(1)
+            {
+                let v = self.vol_mut(vol)?;
+                v.next_obj = to;
+                v.dirty = true;
+                self.events.push(Event::NextObjMoved {
+                    vol: vol.0,
+                    from: obj,
+                    to,
+                });
+            }
             return Err(Error::Damaged(Damage {
                 addr: 0,
                 what: DamageKind::Tree,

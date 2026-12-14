@@ -148,9 +148,10 @@ fn raw(ordinal: u32, flags: u32, body: &[u8]) -> Vec<u8> {
 }
 
 fn open_msg(flags: u32, path: &str) -> Vec<u8> {
-    let mut buf = vec![0u8; HEADER_LEN + 7 + path.len()];
+    let mut buf = vec![0u8; HEADER_LEN + 9 + path.len()];
     let n = Open {
         flags,
+        mode: 0o644,
         path,
         on_behalf_of: None,
     }
@@ -488,6 +489,7 @@ fn forged_open(conn: Handle) -> Result<Handle, Status> {
     let mut msg = vec![0u8; 256];
     let n = Open {
         flags: 0,
+        mode: 0o644,
         path: "hello",
         on_behalf_of: Some(stamp),
     }
