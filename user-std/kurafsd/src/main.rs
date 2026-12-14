@@ -1,0 +1,544 @@
+//! `kurafsd`, the Kura Filesystem service (phase 10 stage 3; KuraFS spec §5, §6, §7): `/home`,
+//! `/etc` and `/var` from the Kura pool on `/dev/blk0`. The tree, the rule F1, homes and the
+//! commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the wire
+//! (`conn.rs`), the block adapter (`blk.rs`), the memory disk (`mem.rs`), the clock and the
+//! commit timer.
+//!
+//! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
+//!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
+//!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
+//!    its last commit: `pool on blk0 at commit {n}`. With no disk, no partition (or no GPT)
+//!    or no Kura pool of this version on it (rulings R49, R64), it formats a pool of
+//!    `RAM_POOL_BYTES` on a `MemDisk` with the system volumes and serves that instead: `no
+//!    pool on blk0 ({why}); serving a pool in RAM, lost at every start`. Any other failure to
+//!    open the pool (a disk error, damage) is logged and it exits with 5: its restart tries
+//!    again.
+//! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
+//!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
+//!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `{h} homes ({m} made)`.
+//! 3. **Serving.** Its supervisor publishes the nodes `home`, `etc`, `var` (the tree) and
+//!    `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s: phase 7.6). The
+//!    identity of each connection is `ramfsd`'s rule (`Who::for_open`): the trusted stamp of
+//!    an open on a node connection, else the held connection's own. Root is not special: every
+//!    check is F1's (`sumi_ramfs::check_mode`). A connection reads or writes a file only if it
+//!    was opened by someone who might (`Opened.read`, `Opened.write`). Every changing call
+//!    goes through `Fs::with_room` (items 55 and 58). The memory rule: before each open and
+//!    each request `sumi_ramfs::needs_heap_room` names, the heap's room is probed
+//!    (`NO_SPACE` rather than an abort). `GET_SNAPSHOT` is `ramfsd`'s (code authority, execute
+//!    permission, a frozen copy the asker's quota pays for; nothing is charged to the file's
+//!    owner: Kura has no per-user quota yet). `GET_VMO` and `GET_SLICE` are `UNSUPPORTED`.
+//! 4. **Commits** (plan "Commit cadence"). The loop waits on its port, then drains it (at most
+//!    `DRAIN` more packets without waiting), then commits if a commit is due
+//!    (`Fs::commit_due`: changes `COMMIT_INTERVAL_NS` old, `BATCH_OPS` calls, or
+//!    `DIRTY_COMMIT_BLOCKS`) or a `SYNC` came: every `SYNC` drained is answered with that one
+//!    commit's result (none needed when nothing changed). A timer is armed at
+//!    `Fs::next_commit_at`.
+//! 5. **Failure** (§7.4). A pool that failed (a failed commit, `commit {n} failed: {error}`, or
+//!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
+//!    sent, and it exits with 5. `restart = always` reopens the pool at its last commit;
+//!    clients' connections die with the process (`PEER_CLOSED`).
+//!
+//! **The test argument** `exit_after_commit N` (ruling R62; the `kura` boot only): it exits
+//! with 0 right after its own N-th commit (`stopping after commit {n} (test)`), armed only when
+//! the start made no home and the marker file `var/state/kurafsd/test-exit` is absent; it
+//! makes that marker in the change set of that N-th commit, so a restarted instance never
+//! stops again.
+//!
+//! Exit codes: 0 the test argument's stop; 1 a bootstrap handle is missing; 2 a bad argument;
+//! 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not open.
+
+mod blk;
+#[cfg(target_os = "sumi")]
+mod conn;
+#[cfg(target_os = "sumi")]
+mod mem;
+
+#[cfg(target_os = "sumi")]
+mod program {
+    use std::collections::BTreeMap;
+    use std::process::ExitCode;
+    use std::time::SystemTime;
+
+    use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
+    use sumi_kurafs::{
+        Disk, DiskError, FormatOptions, Mode, ObjKind, OpenError, Owner, Partition, Pool, ROOT_OBJ,
+        VolumeKind,
+    };
+    use sumi_kurafs_serve::{Fs, SkelEntry};
+    use sumi_proto::{OK, Status};
+    use sumi_rt::serve::{Reply, Server};
+    use sumi_rt::supervise::StatusName;
+    use sumi_rt::{
+        Handle, Packet, SIG_SIGNALED, WAIT_FOREVER, bootstrap, clock_get, deadline_after,
+        debug_format, debug_write, handle_close, ns, port_create, port_wait, random_get,
+        timer_create, timer_set, wait_async,
+    };
+
+    use crate::blk::{BlkDisk, Channel, open_blk0};
+    use crate::conn::Kurafsd;
+    use crate::mem::MemDisk;
+
+    const SECOND: u64 = 1_000_000_000;
+    /// How long `/dev/blk0` may take to appear.
+    const BLK_WAIT_NS: u64 = 5 * SECOND;
+    /// How long the wall clock may take to appear (as `ramfsd`).
+    const RTC_WAIT_NS: u64 = 2 * SECOND;
+    /// The size of the pool in RAM (the fallback).
+    const RAM_POOL_BYTES: u64 = 64 << 20;
+    /// The accounts on `/boot`, read when the `etc` volume holds no `passwd`.
+    const BOOT_PASSWD: &str = "/boot/etc/passwd";
+    /// Where a new home's start files come from, and the ones it copies.
+    const SKEL: &str = "/boot/share/skel";
+    const SKEL_FILES: &[&str] = &[".config/fude/init"];
+    /// The most bytes of a start file, or of the `etc` volume's `passwd`, read.
+    const FILE_MAX: u64 = 1 << 20;
+    /// The most packets taken without waiting after each one, before the commit.
+    const DRAIN: usize = 64;
+    /// The timer's port key (below the server's keys).
+    const KEY_TIMER: u64 = 1;
+    /// The system volumes of a new pool (xtask's `kura::make_image`), each `0/0/0o755`, and the
+    /// directories of `var`.
+    const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
+        ("sys", VolumeKind::Sealed),
+        ("usr", VolumeKind::File),
+        ("applications", VolumeKind::File),
+        ("etc", VolumeKind::File),
+        ("var", VolumeKind::File),
+    ];
+    const VAR_DIRS: [&str; 3] = ["log", "state", "private"];
+    const SYSTEM_OWNER: Owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    /// The test argument's marker file (ruling R62), below the volume `var`.
+    const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
+
+    /// The disk the pool is on: the Kura partition of `/dev/blk0`, or memory.
+    pub enum PoolDisk {
+        Blk(Partition<BlkDisk<Channel>>),
+        Mem(MemDisk),
+    }
+
+    impl Disk for PoolDisk {
+        fn size(&self) -> u64 {
+            match self {
+                PoolDisk::Blk(d) => d.size(),
+                PoolDisk::Mem(d) => d.size(),
+            }
+        }
+
+        fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+            match self {
+                PoolDisk::Blk(d) => d.read(off, buf),
+                PoolDisk::Mem(d) => d.read(off, buf),
+            }
+        }
+
+        fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+            match self {
+                PoolDisk::Blk(d) => d.write(off, buf),
+                PoolDisk::Mem(d) => d.write(off, buf),
+            }
+        }
+
+        fn flush(&mut self) -> Result<(), DiskError> {
+            match self {
+                PoolDisk::Blk(d) => d.flush(),
+                PoolDisk::Mem(d) => d.flush(),
+            }
+        }
+    }
+
+    /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
+    pub fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+    }
+
+    /// Reads the wall clock once, after waiting for `/dev/rtc0` (std keeps its first reading).
+    fn read_clock(log: Handle) {
+        let rtc = ns::root().map(|view| {
+            let got = ns::open_wait(view, "/dev/rtc0", 0, deadline_after(RTC_WAIT_NS));
+            let _ = handle_close(view);
+            got
+        });
+        match rtc {
+            Some(Ok((conn, _))) => {
+                let _ = handle_close(conn);
+            }
+            _ => {
+                let _ = debug_write(log, "no wall clock: file times count from 1970");
+            }
+        }
+        let _ = SystemTime::now();
+    }
+
+    /// The test argument, `exit_after_commit N` (N at least 1), if given; any other
+    /// argument is refused with why.
+    fn exit_after(args: &[String]) -> Result<Option<u64>, String> {
+        match args {
+            [] => Ok(None),
+            [key, n] if key == "exit_after_commit" => match n.parse::<u64>() {
+                Ok(n) if n > 0 => Ok(Some(n)),
+                _ => Err(format!("exit_after_commit {n}: not a count")),
+            },
+            _ => Err(format!("unknown arguments {args:?}")),
+        }
+    }
+
+    /// The pool on `/dev/blk0`'s Kura partition, read-write. `Err(Ok(why))`: nothing there to
+    /// serve (no disk, no partition, no pool of this version): the fallback. `Err(Err(why))`:
+    /// a pool that could not be opened.
+    fn open_disk_pool() -> Result<Pool<PoolDisk>, Result<String, String>> {
+        let channel =
+            open_blk0(BLK_WAIT_NS).map_err(|s| Ok(format!("no disk: {}", StatusName(s))))?;
+        let mut disk = BlkDisk::open(channel).map_err(Err)?;
+        let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Err(Ok("no Kura partition".into())),
+            Err(GptError::NoGpt) => return Err(Ok("no partition table".into())),
+            Err(GptError::Damaged) => return Err(Ok("a damaged partition table".into())),
+            Err(e) => return Err(Err(format!("partition table: {e:?}"))),
+        };
+        let part =
+            Partition::new(disk, start, len).map_err(|e| Err(format!("Kura partition: {e:?}")))?;
+        Pool::open(PoolDisk::Blk(part), Mode::ReadWrite).map_err(|e| match e {
+            OpenError::NotKura => Ok("no Kura pool".into()),
+            OpenError::Unsupported => Ok("a Kura pool of another version".into()),
+            e => Err(format!("cannot open the pool: {e:?}")),
+        })
+    }
+
+    /// The pool in RAM (the fallback): formatted with the system volumes, committed.
+    fn ram_pool(now: u64) -> Result<Pool<PoolDisk>, String> {
+        let mut uuids = [[0u8; 16]; 7];
+        for u in &mut uuids {
+            random_get(u).map_err(|e| format!("random: {e:?}"))?;
+        }
+        let disk = MemDisk::new(RAM_POOL_BYTES)
+            .map_err(|s| format!("no memory disk: {}", StatusName(s)))?;
+        let opts = FormatOptions {
+            pool_uuid: uuids[0],
+            device_uuid: uuids[1],
+            now_ns: now,
+        };
+        let mut pool =
+            Pool::format(PoolDisk::Mem(disk), &opts).map_err(|e| format!("format: {e:?}"))?;
+        for ((name, kind), uuid) in SYSTEM_VOLUMES.into_iter().zip(&uuids[2..]) {
+            pool.create_volume(name, *uuid, kind, SYSTEM_OWNER, now)
+                .map_err(|e| format!("volume {name}: {e:?}"))?;
+        }
+        let var = pool
+            .volume("var")
+            .ok()
+            .flatten()
+            .ok_or_else(|| "volume var".to_string())?;
+        for name in VAR_DIRS {
+            pool.create(
+                var,
+                ROOT_OBJ,
+                name.as_bytes(),
+                ObjKind::Dir,
+                SYSTEM_OWNER,
+                now,
+            )
+            .map_err(|e| format!("var/{name}: {e:?}"))?;
+        }
+        pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
+        Ok(pool)
+    }
+
+    /// The file at `path` below the root of volume `vol` of `fs`'s pool, if it is there (at
+    /// most [`FILE_MAX`] bytes of it).
+    fn pool_file(fs: &mut Fs<PoolDisk>, vol: &str, path: &[&str]) -> Option<Vec<u8>> {
+        let pool = fs.pool_mut();
+        let vol = pool.volume(vol).ok()??;
+        let mut obj = ROOT_OBJ;
+        for name in path {
+            obj = pool.lookup(vol, obj, name.as_bytes()).ok()??;
+        }
+        let size = pool.stat(vol, obj).ok()?.size.min(FILE_MAX);
+        let mut buf = vec![0u8; usize::try_from(size).ok()?];
+        let n = pool.read(vol, obj, 0, &mut buf).ok()?;
+        buf.truncate(n);
+        Some(buf)
+    }
+
+    /// Makes the test argument's marker file (ruling R62) in `var`, root's.
+    fn make_marker(fs: &mut Fs<PoolDisk>, now: u64) -> Result<(), String> {
+        let pool = fs.pool_mut();
+        let vol = pool
+            .volume("var")
+            .ok()
+            .flatten()
+            .ok_or_else(|| "no volume var".to_string())?;
+        let mut at = ROOT_OBJ;
+        for (i, name) in TEST_MARKER.iter().enumerate() {
+            let kind = if i + 1 == TEST_MARKER.len() {
+                ObjKind::File
+            } else {
+                ObjKind::Dir
+            };
+            let mode = if kind == ObjKind::File { 0o644 } else { 0o755 };
+            at = match pool.lookup(vol, at, name.as_bytes()) {
+                Ok(Some(obj)) => obj,
+                Ok(None) => pool
+                    .create(
+                        vol,
+                        at,
+                        name.as_bytes(),
+                        kind,
+                        Owner {
+                            mode,
+                            ..SYSTEM_OWNER
+                        },
+                        now,
+                    )
+                    .map_err(|e| format!("{name}: {e:?}"))?,
+                Err(e) => return Err(format!("{name}: {e:?}")),
+            };
+        }
+        Ok(())
+    }
+
+    /// The start files of a new home, read once.
+    fn skel_files() -> Vec<SkelEntry> {
+        let mut out = Vec::new();
+        for &rel in SKEL_FILES {
+            let path = format!("{SKEL}/{rel}");
+            let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= FILE_MAX);
+            if small && let Ok(data) = std::fs::read(&path) {
+                out.push(SkelEntry {
+                    path: rel.to_string(),
+                    dir: false,
+                    data,
+                });
+            }
+        }
+        out
+    }
+
+    /// The loop's own state besides the handler's: the timer and the test argument.
+    struct Cadence {
+        port: Handle,
+        timer: Handle,
+        /// The monotonic deadline the timer is armed for, and whether a wait on it is queued.
+        armed: Option<u64>,
+        watched: bool,
+        /// The test argument's count, if armed, and the commits made by this instance.
+        exit_after: Option<u64>,
+        commits: u64,
+    }
+
+    impl Cadence {
+        /// Arms the timer for when the oldest change is `COMMIT_INTERVAL_NS` old (`at`, wall
+        /// time), on the monotonic clock.
+        fn arm(&mut self, k: &Kurafsd, at: Option<u64>) {
+            let Some(at) = at else {
+                return;
+            };
+            let deadline = clock_get().saturating_add(at.saturating_sub(now()));
+            if self.watched && self.armed.is_some_and(|a| a <= deadline) {
+                return;
+            }
+            let armed = timer_set(self.timer, deadline).and_then(|()| {
+                if !self.watched {
+                    wait_async(self.timer, SIG_SIGNALED, self.port, KEY_TIMER)?;
+                    self.watched = true;
+                }
+                Ok(())
+            });
+            match armed {
+                Ok(()) => self.armed = Some(deadline),
+                Err(e) => {
+                    let _ = debug_format(k.log, format_args!("timer: {e:?}"));
+                }
+            }
+        }
+
+        /// One commit (with the marker first, if it is the test argument's): `Some(n)` if
+        /// that was the commit the test argument stops after.
+        fn commit(&mut self, k: &mut Kurafsd) -> Result<Option<u64>, Status> {
+            let t = now();
+            let stops = self.exit_after == Some(self.commits + 1);
+            if stops && let Err(why) = make_marker(&mut k.fs, t) {
+                let _ = debug_format(k.log, format_args!("test marker: {why}"));
+            }
+            let n = k.fs.pool().last_commit() + 1;
+            match k.fs.commit(t) {
+                Ok(n) => {
+                    self.commits += 1;
+                    Ok(stops.then_some(n))
+                }
+                Err(s) => {
+                    let _ =
+                        debug_format(k.log, format_args!("commit {n} failed: {}", StatusName(s)));
+                    Err(s)
+                }
+            }
+        }
+    }
+
+    /// One packet: the server's, or the timer's.
+    fn handle(k: &mut Kurafsd, server: &mut Server, cadence: &mut Cadence, packet: &Packet) {
+        match packet.key {
+            KEY_TIMER => {
+                cadence.watched = false;
+                cadence.armed = None;
+            }
+            key if server.owns(key) => server.dispatch(packet, k),
+            _ => {}
+        }
+    }
+
+    pub fn main() -> ExitCode {
+        let mut boot = bootstrap();
+        let Some(log) = boot.take("debug_log") else {
+            return ExitCode::from(1);
+        };
+        let Some(outgoing) = boot.take("outgoing") else {
+            let _ = debug_write(log, "a bootstrap handle is missing");
+            return ExitCode::from(1);
+        };
+        let code = boot.take("code_authority");
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let exit_after = match exit_after(&args) {
+            Ok(n) => n,
+            Err(why) => {
+                let _ = debug_format(log, format_args!("{why}; not starting"));
+                return ExitCode::from(2);
+            }
+        };
+        read_clock(log);
+        let pool = match open_disk_pool() {
+            Ok(pool) => {
+                let n = pool.last_commit();
+                let _ = debug_format(log, format_args!("pool on blk0 at commit {n}"));
+                pool
+            }
+            Err(Ok(why)) => match ram_pool(now()) {
+                Ok(pool) => {
+                    let _ = debug_format(
+                        log,
+                        format_args!(
+                            "no pool on blk0 ({why}); serving a pool in RAM, lost at every start"
+                        ),
+                    );
+                    pool
+                }
+                Err(e) => {
+                    let _ = debug_format(log, format_args!("no pool on blk0 ({why}); {e}"));
+                    return ExitCode::from(5);
+                }
+            },
+            Err(Err(why)) => {
+                let _ = debug_format(log, format_args!("blk0: {why}"));
+                return ExitCode::from(5);
+            }
+        };
+        let uuid = pool.uuid();
+        let mut fs = Fs::new(pool, uuid);
+        let skel = skel_files();
+        let passwd = pool_file(&mut fs, "etc", &["passwd"])
+            .or_else(|| std::fs::read(BOOT_PASSWD).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        let made = match fs.homes_from(&passwd, &skel, now()) {
+            Ok((total, made)) => {
+                let _ = debug_format(log, format_args!("{total} homes ({made} made)"));
+                made
+            }
+            Err(s) if fs.pool().is_failed() => {
+                let _ = debug_format(log, format_args!("homes: {}; pool failed", StatusName(s)));
+                return ExitCode::from(5);
+            }
+            Err(s) => {
+                let _ = debug_format(log, format_args!("passwd: {}; no homes", StatusName(s)));
+                0
+            }
+        };
+        let marked = pool_file(&mut fs, "var", &TEST_MARKER).is_some();
+        let exit_after = exit_after.filter(|_| made == 0 && !marked);
+        let (Ok(port), Ok(timer)) = (port_create(), timer_create()) else {
+            let _ = debug_write(log, "no port or timer");
+            return ExitCode::from(3);
+        };
+        let Ok(mut server) = Server::new(port, outgoing) else {
+            let _ = debug_write(log, "cannot serve /home, /etc and /var");
+            return ExitCode::from(3);
+        };
+        server.set_log(log);
+        let mut k = Kurafsd {
+            log,
+            fs,
+            skel,
+            conns: BTreeMap::new(),
+            code,
+            syncs: Vec::new(),
+        };
+        let mut cadence = Cadence {
+            port,
+            timer,
+            armed: None,
+            watched: false,
+            exit_after,
+            commits: 0,
+        };
+        loop {
+            cadence.arm(&k, k.fs.next_commit_at());
+            let packet = match port_wait(port, WAIT_FOREVER) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = debug_format(log, format_args!("port failed: {e:?}"));
+                    return ExitCode::from(4);
+                }
+            };
+            handle(&mut k, &mut server, &mut cadence, &packet);
+            for _ in 0..DRAIN {
+                match port_wait(port, 0) {
+                    Ok(p) => handle(&mut k, &mut server, &mut cadence, &p),
+                    Err(_) => break,
+                }
+            }
+            // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
+            // only if anything changed), shared by every `SYNC` drained.
+            let syncs = std::mem::take(&mut k.syncs);
+            let changed = k.fs.changed_calls() > 0 || k.fs.pool().dirty_blocks() > 0;
+            let mut stop = None;
+            let mut result: Result<(), Status> = Ok(());
+            if !k.fs.pool().is_failed()
+                && (k.fs.commit_due(now()) || (!syncs.is_empty() && changed))
+            {
+                result = cadence.commit(&mut k).map(|s| stop = s);
+            }
+            for (conn, header) in syncs {
+                let reply = Reply::status(&header, result.err().unwrap_or(OK));
+                server.send_reply(conn, reply, &mut k);
+            }
+            if k.fs.pool().is_failed() {
+                let _ = debug_write(log, "the pool failed; stopping (a restart reopens it)");
+                return ExitCode::from(5);
+            }
+            if let Some(n) = stop {
+                let _ = debug_format(log, format_args!("stopping after commit {n} (test)"));
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "sumi")]
+pub use program::{PoolDisk, now};
+
+#[cfg(target_os = "sumi")]
+fn main() -> std::process::ExitCode {
+    program::main()
+}
+
+/// `kurafsd` runs only on Sumi; on the host its block adapter is what is tested.
+#[cfg(not(target_os = "sumi"))]
+fn main() {
+    eprintln!("kurafsd runs on Sumi");
+}

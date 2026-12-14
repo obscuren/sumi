@@ -312,8 +312,8 @@ pub enum Ramdisk {
     /// ([`crate::doom::configured`]), and a local build only (invariant T6): the login image
     /// itself has no room for them.
     Doom,
-    /// The Kura boot's (phase 10 stage 2, Task C1): its test program, `kuratest`, and
-    /// `user/testconf/kura.conf`. Its boot's disk is a Kura disk (`kura_boot_files`).
+    /// The Kura boot's (phase 10 stage 2, Task C1; stage 3, Task 8): `kurafsd`, its test
+    /// client `kurafstest`, and `user/testconf/kura.conf`. Its boot's disk is a Kura disk.
     Kura,
 }
 

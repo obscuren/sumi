@@ -953,6 +953,11 @@ impl<D: Disk> Pool<D> {
         self.last
     }
 
+    /// The pool's UUID, from its label (what [`Pool::format`] was given).
+    pub fn uuid(&self) -> [u8; 16] {
+        self.label.pool_uuid
+    }
+
     pub fn usage(&self) -> Usage {
         Usage {
             pool_blocks: self.label.pool_blocks,

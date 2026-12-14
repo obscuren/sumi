@@ -230,6 +230,17 @@ fn format_open_commit_reopen() {
     }
 }
 
+/// The pool's UUID (its label's) is the one it was formatted with, also after a reopen
+/// (`kurafsd`'s stat ids are made from it).
+#[test]
+fn the_uuid_is_the_labels() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(1_000)).unwrap();
+    assert_eq!(p.uuid(), [0x11; 16]);
+    p.commit(2_000).unwrap();
+    let p = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    assert_eq!(p.uuid(), [0x11; 16]);
+}
+
 #[test]
 fn clock_going_back_keeps_order() {
     let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();

@@ -1,0 +1,183 @@
+//! The Kura boot's test client (phase 10 stage 3, Task 8; it replaces stage 2's `kuratest`):
+//! `std` files on `kurafsd`, over two boots on one disk (xtask's `kura_boot_check`). It runs as
+//! root and works in `/home/root` (the Kura image's accounts are root alone), which it waits
+//! for first (`kurafsd` makes it at start).
+//!
+//! - **The first boot** (no `data` yet): writes `data` ([`DATA_LEN`] bytes of [`pattern`]) and
+//!   `note` ([`NOTE_1`]) and `sync_all`s both: `wrote and synced`. Then writes `uncommitted`
+//!   ([`UNCOMMITTED_LEN`] bytes of [`UNCOMMITTED_BYTE`]) with no sync: `uncommitted change
+//!   made`, and waits for ever, while xtask kills QEMU: the cut.
+//! - **The second boot** (`data` there): reads `data` back byte for byte and `note`, and finds
+//!   `uncommitted` gone (`NotFound`): `read back passed`. Then it holds `note` open, appends
+//!   [`NOTE_2`] and syncs; that is `kurafsd`'s first commit of this start, after which it stops
+//!   (its test argument `exit_after_commit 1`, ruling R62). The held file's next read must
+//!   answer an error within [`HELD_ERROR_WAIT`] (not hang). A new open, retried for up to
+//!   [`REOPEN_WAIT`] while `kurafsd` restarts, finds [`NOTE_2`] there: `restart_seen`.
+//!
+//! On any failure it logs `FAILED: {what}` and exits 1. Exit codes: 0 the second boot passed;
+//! 1 a step failed; 2 no log handle. The first boot does not exit.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use sumi_rt::{Handle, bootstrap, debug_format, debug_write};
+
+/// Root's home, where it works.
+const HOME: &str = "/home/root";
+/// How long `/home/root` may take to appear (`kurafsd` waits for the disk and opens the pool
+/// first; TCG is slow).
+const HOME_WAIT: Duration = Duration::from_secs(60);
+/// The length of its file `data` (stage 2's).
+const DATA_LEN: u64 = 200_000;
+/// Its file `note` after the first boot's sync, and what the second boot appends.
+const NOTE_1: &str = "written on Sumi, boot 1\n";
+const NOTE_2: &str = "read back on Sumi, boot 2\n";
+/// The file `uncommitted`, never synced.
+const UNCOMMITTED_LEN: usize = 4096;
+const UNCOMMITTED_BYTE: u8 = 0xAB;
+/// How long the held file's read may take to answer its error once `kurafsd` stopped.
+const HELD_ERROR_WAIT: Duration = Duration::from_secs(2);
+/// How long a new open of `note` is retried while `kurafsd` restarts.
+const REOPEN_WAIT: Duration = Duration::from_secs(5);
+/// How long between tries.
+const RETRY: Duration = Duration::from_millis(50);
+
+/// Byte `i` of the file `data` (stage 2's pattern).
+fn pattern(i: u64) -> u8 {
+    (i.wrapping_mul(31) ^ (i >> 12)) as u8
+}
+
+fn path(name: &str) -> String {
+    format!("{HOME}/{name}")
+}
+
+/// Writes `bytes` to the new file `name` and syncs it.
+fn write_synced(name: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut f = fs::File::create(path(name)).map_err(|e| format!("create {name}: {e}"))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("write {name}: {e}"))?;
+    f.sync_all().map_err(|e| format!("sync {name}: {e}"))
+}
+
+/// The first boot (module docs); returns only on a failure.
+fn first_boot(log: Handle) -> Result<(), String> {
+    let data: Vec<u8> = (0..DATA_LEN).map(pattern).collect();
+    write_synced("data", &data)?;
+    write_synced("note", NOTE_1.as_bytes())?;
+    let _ = debug_write(log, "wrote and synced");
+    fs::write(path("uncommitted"), [UNCOMMITTED_BYTE; UNCOMMITTED_LEN])
+        .map_err(|e| format!("write uncommitted: {e}"))?;
+    let _ = debug_write(log, "uncommitted change made");
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// The second boot's reading back (module docs).
+fn read_back() -> Result<(), String> {
+    let data = fs::read(path("data")).map_err(|e| format!("read data: {e}"))?;
+    let differs = data
+        .iter()
+        .enumerate()
+        .find(|&(i, &b)| b != pattern(i as u64))
+        .map(|(i, _)| i as u64);
+    // A shorter file differs where it ends, a longer one where `data` should.
+    let len = data.len() as u64;
+    if let Some(at) = differs.or_else(|| (len != DATA_LEN).then(|| len.min(DATA_LEN))) {
+        return Err(format!("data differs at {at}"));
+    }
+    let note = fs::read(path("note")).map_err(|e| format!("read note: {e}"))?;
+    if note != NOTE_1.as_bytes() {
+        return Err(format!("note is {:?}", String::from_utf8_lossy(&note)));
+    }
+    match fs::metadata(path("uncommitted")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("uncommitted: {e}")),
+        Ok(_) => Err("the uncommitted change survived the cut".into()),
+    }
+}
+
+/// The second boot's restart (module docs).
+fn restart(log: Handle) -> Result<(), String> {
+    let mut held = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path("note"))
+        .map_err(|e| format!("open note to append: {e}"))?;
+    held.write_all(NOTE_2.as_bytes())
+        .map_err(|e| format!("append to note: {e}"))?;
+    held.sync_all().map_err(|e| format!("sync note: {e}"))?;
+    // `kurafsd` stops after that commit: the held file's next read answers an error, soon.
+    let answered = Arc::new(AtomicBool::new(false));
+    let watch = Arc::clone(&answered);
+    std::thread::spawn(move || {
+        std::thread::sleep(HELD_ERROR_WAIT);
+        if !watch.load(Ordering::Acquire) {
+            let _ = debug_write(log, "FAILED: the held file's read did not answer in 2 s");
+        }
+    });
+    let start = Instant::now();
+    let mut buf = [0u8; 64];
+    let read = held.read(&mut buf);
+    answered.store(true, Ordering::Release);
+    match read {
+        Ok(n) => return Err(format!("the held file still reads ({n} bytes)")),
+        Err(_) if start.elapsed() > HELD_ERROR_WAIT => {
+            return Err(format!("the held file's read took {:?}", start.elapsed()));
+        }
+        Err(_) => {}
+    }
+    drop(held);
+    let want = format!("{NOTE_1}{NOTE_2}");
+    let start = Instant::now();
+    loop {
+        match fs::read(path("note")) {
+            Ok(note) if note == want.as_bytes() => return Ok(()),
+            Ok(note) => return Err(format!("note is {:?}", String::from_utf8_lossy(&note))),
+            Err(e) if start.elapsed() >= REOPEN_WAIT => {
+                return Err(format!("reopen note after the restart: {e}"));
+            }
+            Err(_) => std::thread::sleep(RETRY),
+        }
+    }
+}
+
+fn run(log: Handle) -> Result<&'static str, String> {
+    let start = Instant::now();
+    while fs::metadata(HOME).is_err() {
+        if start.elapsed() >= HOME_WAIT {
+            return Err(format!("no {HOME}"));
+        }
+        std::thread::sleep(RETRY);
+    }
+    match fs::metadata(path("data")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => first_boot(log).map(|()| ""),
+        Err(e) => Err(format!("data: {e}")),
+        Ok(_) => {
+            read_back()?;
+            let _ = debug_write(log, "read back passed");
+            restart(log)?;
+            Ok("restart_seen")
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let mut boot = bootstrap();
+    let Some(log) = boot.take("debug_log") else {
+        return std::process::ExitCode::from(2);
+    };
+    match run(log) {
+        Ok(line) => {
+            let _ = debug_write(log, line);
+            std::process::ExitCode::SUCCESS
+        }
+        Err(what) => {
+            let _ = debug_format(log, format_args!("FAILED: {what}"));
+            std::process::ExitCode::from(1)
+        }
+    }
+}

@@ -911,56 +911,115 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 /// Seconds the services boot may take.
 const SERVICES_BOOT_TIMEOUT: u64 = 300;
 
-/// The Kura boot's first boot (phase 10 stage 2, Task C2): on the new disk `kuratest` writes
-/// its volume and commits, then makes a change it never commits; QEMU is killed on that line
+/// The Kura boot's first boot (phase 10 stage 3, Task 8; stage 2's Task C2 before it): on the
+/// new disk `kurafsd` opens the pool and makes root's home; `kurafstest` writes and syncs its
+/// files in it, then makes a change it never syncs; QEMU is killed on that line
 /// ([`qemu::run_until`] kills it once the script is done): the cut.
 const KURA_BOOT_1: &[qemu::Step] = &[
     qemu::Step::Expect {
-        tag: "kuratest",
-        text: "wrote commit",
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
     },
     qemu::Step::Expect {
-        tag: "kuratest",
+        tag: "kurafsd",
+        text: "1 homes (1 made)",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "wrote and synced",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
         text: "uncommitted change made",
     },
 ];
 
-/// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]).
-const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[("kuratest", "FAILED")];
+/// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]): a failed
+/// step; a pool served from RAM, a failed commit or any end of `kurafsd`; and its test exit,
+/// which is never armed on a disk's first boot (ruling R62).
+const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafstest", "FAILED"),
+    ("kurafsd", "no pool on blk0"),
+    ("kurafsd", " failed: "),
+    ("kurafsd", "stopping after commit"),
+    ("init", "kurafsd crashed"),
+    ("init", "kurafsd ended"),
+];
 
-/// The Kura boot's second boot, on the first boot's disk as the cut left it: `kuratest` reads
-/// everything back, finds the uncommitted change gone, and commits again.
-const KURA_BOOT_2: &[qemu::Step] = &[qemu::Step::Expect {
-    tag: "kuratest",
-    text: "read back passed",
-}];
+/// The Kura boot's second boot, on the first boot's disk as the cut left it: `kurafsd` opens
+/// the pool again with root's home there; `kurafstest` reads everything back and finds the
+/// uncommitted change gone; it appends to `note` on a file it holds open and syncs, after
+/// which `kurafsd` stops (its test argument, ruling R62) and is started again, once; the held
+/// file answers an error, and a new open finds the append. `init` held `kurafsd`'s reserve once
+/// (plan item 8): its restart takes no new one.
+const KURA_BOOT_2: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "init",
+        text: "kurafsd: reserve held across restarts",
+    },
+    qemu::Step::Forbid {
+        tag: "init",
+        text: "kurafsd: reserve held across restarts",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "pool on blk0 at commit",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "1 homes (0 made)",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "read back passed",
+    },
+    qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "stopping after commit",
+    },
+    qemu::Step::Forbid {
+        tag: "kurafsd",
+        text: "stopping after commit",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "restart_seen",
+    },
+];
 
-/// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a second
-/// boot that writes the volume again found no volume, so the first boot's commit was lost.
-const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] =
-    &[("kuratest", "FAILED"), ("kuratest", "wrote commit")];
+/// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a failed
+/// step; a pool served from RAM, a failed commit or a crash of `kurafsd`; and files written
+/// again, which means the first boot's commit was lost.
+const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafstest", "FAILED"),
+    ("kurafstest", "wrote and synced"),
+    ("kurafsd", "no pool on blk0"),
+    ("kurafsd", " failed: "),
+    ("init", "kurafsd crashed"),
+];
 
-/// What `kuratest` writes (plan "Fixed names and numbers"): its volume.
-const KURATEST_VOLUME: &str = "kuratest";
-/// The length of its file `data`.
-const KURATEST_DATA_LEN: u64 = 200_000;
-/// Its file `note` after the first boot's commit, and what the second boot appends.
-const KURATEST_NOTE_1: &str = "written on Sumi, boot 1\n";
-const KURATEST_NOTE_2: &str = "read back on Sumi, boot 2\n";
+/// What `kurafstest` writes (plan Task 8): the home it writes in (root's: the volume
+/// `home/root`).
+const KURAFSTEST_VOLUME: &str = "home/root";
+/// The length of its file `data` (stage 2's).
+const KURAFSTEST_DATA_LEN: u64 = 200_000;
+/// Its file `note` after the first boot's sync, and what the second boot appends.
+const KURAFSTEST_NOTE_1: &str = "written on Sumi, boot 1\n";
+const KURAFSTEST_NOTE_2: &str = "read back on Sumi, boot 2\n";
 
-/// Byte `i` of `kuratest`'s file `data`.
-fn kuratest_pattern(i: u64) -> u8 {
+/// Byte `i` of `kurafstest`'s file `data` (stage 2's pattern).
+fn kurafstest_pattern(i: u64) -> u8 {
     (i.wrapping_mul(31) ^ (i >> 12)) as u8
 }
 
-/// The Kura boot (phase 10 stage 2, Task C2): two boots of the normal kernel with the Kura
-/// ramdisk (`image`: `user/testconf/kura.conf` and `kuratest`) on one Kura disk. The first gets
-/// a new disk ([`boot_files`], in `place`'s directory) and runs
-/// [`KURA_BOOT_1`] to the cut; the second boots from the same disk, untouched in between
-/// ([`image::assemble`] writes only the ESP and the firmware's variables), and runs
-/// [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once both are
-/// done the disk is checked on the Mac ([`kura_disk_differences`]). `Err` if a boot failed;
-/// else what differed on the disk, a line each (none: the boot passed).
+/// The Kura boot (phase 10 stage 3, Task 8; stage 2's Task C2 before it): two boots of the
+/// normal kernel with the Kura ramdisk (`image`: `user/testconf/kura.conf`, `kurafsd` and
+/// `kurafstest`) on one Kura disk. The first gets a new disk ([`boot_files`], in `place`'s
+/// directory) and runs [`KURA_BOOT_1`] to the cut; the second boots from the same disk,
+/// untouched in between ([`image::assemble`] writes only the ESP and the firmware's variables),
+/// and runs [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once
+/// both are done the disk is checked on the Mac ([`kura_disk_differences`]). `Err` if a boot
+/// failed; else what differed on the disk, a line each (none: the boot passed).
 fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
     // The one fresh image: neither boot below writes the disk file but QEMU.
     let files = boot_files(place.root, name)?;
@@ -985,30 +1044,34 @@ fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Ve
     Ok(kura_disk_differences(&place.root.join(&files.disk)))
 }
 
-/// What `kuratest`'s two boots should leave on the Kura disk at `path`, checked read-only on
-/// the Mac: the pool checks clean; volume [`KURATEST_VOLUME`] holds `data`, exactly
-/// [`KURATEST_DATA_LEN`] bytes of [`kuratest_pattern`], and `note`, exactly
-/// [`KURATEST_NOTE_1`] then [`KURATEST_NOTE_2`]; and no `uncommitted`. Each difference is a line.
+/// What `kurafstest`'s two boots should leave on the Kura disk at `path`, checked read-only on
+/// the Mac: the pool checks clean ([`kura::check_image`]); volume [`KURAFSTEST_VOLUME`] holds
+/// `data`, exactly [`KURAFSTEST_DATA_LEN`] bytes of [`kurafstest_pattern`], and `note`,
+/// exactly [`KURAFSTEST_NOTE_1`] then [`KURAFSTEST_NOTE_2`]; and no `uncommitted`. Each
+/// difference is a line.
 fn kura_disk_differences(path: &Path) -> Vec<String> {
     use sumi_kurafs::{Mode, ROOT_OBJ};
-    let mut pool = match kura::open_pool(path, Mode::ReadOnly) {
-        Ok(pool) => pool,
-        Err(e) => return vec![e],
-    };
     let mut differences = Vec::new();
-    match pool.check() {
+    match kura::check_image(path) {
         Ok(report) if report.is_clean() => {}
         Ok(report) => differences.push(format!("the check is not clean: {report:?}")),
-        Err(e) => differences.push(format!("the check failed: {e:?}")),
+        Err(e) => differences.push(format!("the check failed: {e}")),
     }
-    let vol = match pool.volume(KURATEST_VOLUME) {
+    let mut pool = match kura::open_pool(path, Mode::ReadOnly) {
+        Ok(pool) => pool,
+        Err(e) => {
+            differences.push(e);
+            return differences;
+        }
+    };
+    let vol = match pool.volume(KURAFSTEST_VOLUME) {
         Ok(Some(vol)) => vol,
         Ok(None) => {
-            differences.push(format!("no volume {KURATEST_VOLUME}"));
+            differences.push(format!("no volume {KURAFSTEST_VOLUME}"));
             return differences;
         }
         Err(e) => {
-            differences.push(format!("volume {KURATEST_VOLUME}: {e:?}"));
+            differences.push(format!("volume {KURAFSTEST_VOLUME}: {e:?}"));
             return differences;
         }
     };
@@ -1026,10 +1089,10 @@ fn kura_disk_differences(path: &Path) -> Vec<String> {
         buf.truncate(n);
         Ok(buf)
     };
-    let want: Vec<u8> = (0..KURATEST_DATA_LEN).map(kuratest_pattern).collect();
+    let want: Vec<u8> = (0..KURAFSTEST_DATA_LEN).map(kurafstest_pattern).collect();
     match contents("data", want.len()) {
         Ok(data) if data.len() != want.len() => differences.push(format!(
-            "data is {} bytes, not {KURATEST_DATA_LEN}",
+            "data is {} bytes, not {KURAFSTEST_DATA_LEN}",
             data.len()
         )),
         Ok(data) => {
@@ -1039,7 +1102,7 @@ fn kura_disk_differences(path: &Path) -> Vec<String> {
         }
         Err(e) => differences.push(e),
     }
-    let note = format!("{KURATEST_NOTE_1}{KURATEST_NOTE_2}");
+    let note = format!("{KURAFSTEST_NOTE_1}{KURAFSTEST_NOTE_2}");
     match contents("note", note.len()) {
         Ok(got) if got == note.as_bytes() => {}
         Ok(got) => differences.push(format!(

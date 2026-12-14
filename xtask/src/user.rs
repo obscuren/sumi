@@ -28,6 +28,9 @@ enum In {
     Sessions,
     /// Only the Kura boot's (its test program; phase 10 stage 2, Task C1).
     Kura,
+    /// The ramdisks whose boots serve a Kura pool (`kurafsd`, phase 10 stage 3): the shipped
+    /// one, the login boot's, the Doom boot's and the Kura boot's.
+    Pools,
 }
 
 impl In {
@@ -40,6 +43,10 @@ impl In {
             In::Login => matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom),
             In::Sessions => matches!(ramdisk, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom),
             In::Kura => ramdisk == Ramdisk::Kura,
+            In::Pools => matches!(
+                ramdisk,
+                Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom | Ramdisk::Kura
+            ),
         }
     }
 }
@@ -224,6 +231,15 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Boot, "bin/ramfsd", In::All)),
+    },
+    // The Kura Filesystem service: /home, /etc and /var from the disk's pool (phase 10
+    // stage 3).
+    Program {
+        package: "kurafsd",
+        bin: "kurafsd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/kurafsd", In::Pools)),
     },
     // The login service (plan 7d Task 4).
     Program {
@@ -980,14 +996,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/keeper", In::Services)),
     },
-    // The Kura boot's test program (`user/testconf/kura.conf`; phase 10 stage 2, Task C1): it
-    // opens the Kura pool on the boot's disk.
+    // The Kura boot's test client (`user/testconf/kura.conf`; phase 10 stage 3, Task 8): `std`
+    // files on `kurafsd` over two boots on one disk.
     Program {
-        package: "testprogs",
-        bin: "kuratest",
-        toolchain: Toolchain::Stable,
+        package: "kurafstest",
+        bin: "kurafstest",
+        toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/kuratest", In::Kura)),
+        place: Some((Where::Boot, "bin/kurafstest", In::Kura)),
     },
     // `std` programs (plan 7b).
     Program {
@@ -1781,13 +1797,17 @@ mod tests {
         // The services boot's test programs are in no other ramdisk.
         assert!(!boot.contains(&"hello-std"), "{boot:?}");
         assert!(boot_bin_names(Ramdisk::Services).contains(&"hello-std"));
-        // The Kura boot's test program is in its ramdisk alone (phase 10 stage 2, Task C1).
+        // The Kura boot's test client is in its ramdisk alone (phase 10 stage 3, Task 8), and
+        // `kurafsd` in the ramdisks whose boots serve a pool.
         let kura = boot_bin_names(Ramdisk::Kura);
         assert!(
-            kura.contains(&"kuratest") && kura.contains(&"devd"),
+            kura.contains(&"kurafstest") && kura.contains(&"kurafsd") && kura.contains(&"devd"),
             "{kura:?}"
         );
-        assert!(!kura.contains(&"selftest"), "{kura:?}");
+        assert!(
+            !kura.contains(&"selftest") && !kura.contains(&"kuratest"),
+            "{kura:?}"
+        );
         for other in [
             Ramdisk::Normal,
             Ramdisk::Services,
@@ -1795,7 +1815,13 @@ mod tests {
             Ramdisk::Login,
             Ramdisk::Doom,
         ] {
-            assert!(!boot_bin_names(other).contains(&"kuratest"), "{other:?}");
+            assert!(!boot_bin_names(other).contains(&"kurafstest"), "{other:?}");
+            let pools = other != Ramdisk::Services && other != Ramdisk::Consoles;
+            assert_eq!(
+                boot_bin_names(other).contains(&"kurafsd"),
+                pools,
+                "{other:?}"
+            );
         }
     }
 
