@@ -1,11 +1,13 @@
 //! Host tests: F1 on Kura (`f1.rs`, `sumi-ramfs`'s tests carried scenario by scenario), the
 //! tree's own rules (`tree.rs`: `/home`, renames, stat ids, cookies, damage, statuses), homes
-//! and service storage as volumes (`homes.rs`) and the commit policy (`policy.rs`).
+//! and service storage as volumes (`homes.rs`), the commit policy (`policy.rs`) and frozen
+//! versions (`versions.rs`).
 
 mod f1;
 mod homes;
 mod policy;
 mod tree;
+mod versions;
 
 use std::vec::Vec;
 

@@ -11,14 +11,18 @@ use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId, Vol
 use sumi_proto::dir::{self, CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE, WRITE};
 use sumi_proto::{
     BAD_PATH, CROSS_DEVICE, EXISTS, IO, MODE_BITS, NO_SPACE, NOT_DIR, NOT_FOUND, Status,
-    from_error, kind, path,
+    UNSUPPORTED, from_error, kind, path,
 };
 use sumi_ramfs::{KEPT_MODE, STICKY, Who, check_mode, want};
 
 use crate::status;
+use crate::versions::{Ask, Budget, Version, VersionKey};
 
 /// The volumes `/home` lists are named `home/NAME`, `NAME` one component.
 pub const HOME_PREFIX: &str = "home/";
+/// The system volume (`/sys`): the one `GET_SLICE` answers on, and whose versions are charged
+/// to [`Budget::Sys`] (R88, R89).
+pub const SYS_VOLUME: &str = "sys";
 /// `/home` itself to the rule: root's, `rwxr-xr-x`.
 const HOMES_MODE: u16 = 0o755;
 /// The most entries one library `read_dir` call is asked for.
@@ -138,9 +142,10 @@ pub struct Fs<D: Disk> {
     pub(crate) changed: u32,
     /// The commit policy's timer (policy.rs): when the first of those calls was made.
     pub(crate) first_change: Option<u64>,
-    /// Each volume's kind, learned on first use (volumes are not re-kinded while the server
-    /// runs): the cache behind [`Fs::sealed`].
-    kinds: BTreeMap<u64, VolumeKind>,
+    /// Each volume's kind and whether it is [`SYS_VOLUME`], learned on first use (volumes are
+    /// not re-kinded or renamed while the server runs): the cache behind [`Fs::sealed`] and
+    /// [`Fs::version_of`].
+    kinds: BTreeMap<u64, (VolumeKind, bool)>,
 }
 
 impl<D: Disk> Fs<D> {
@@ -159,17 +164,23 @@ impl<D: Disk> Fs<D> {
     /// refuses every change through the tree, for everyone, and only the library changes it
     /// (xtask's path). `NOT_FOUND` if there is no such volume.
     pub fn sealed(&mut self, vol: VolId) -> Result<bool, Status> {
-        if let Some(kind) = self.kinds.get(&vol.0) {
-            return Ok(*kind == VolumeKind::Sealed);
+        Ok(self.volume_kind(vol)?.0 == VolumeKind::Sealed)
+    }
+
+    /// The volume `vol`'s kind, and whether it is [`SYS_VOLUME`] (the cache `kinds`).
+    /// `NOT_FOUND` if there is no such volume.
+    fn volume_kind(&mut self, vol: VolId) -> Result<(VolumeKind, bool), Status> {
+        if let Some(known) = self.kinds.get(&vol.0) {
+            return Ok(*known);
         }
         let info = self.pool.volumes().map_err(status)?;
-        let kind = info
+        let known = info
             .into_iter()
             .find(|v| v.id == vol)
-            .map(|v| v.kind)
+            .map(|v| (v.kind, v.name == SYS_VOLUME))
             .ok_or(NOT_FOUND)?;
-        self.kinds.insert(vol.0, kind);
-        Ok(kind == VolumeKind::Sealed)
+        self.kinds.insert(vol.0, known);
+        Ok(known)
     }
 
     /// `ACCESS_DENIED` if the volume `vol` is sealed (K5), else `Ok`.
@@ -558,6 +569,53 @@ impl<D: Disk> Fs<D> {
             return Err(denied());
         }
         Ok(a.size)
+    }
+
+    /// The version of the file `node` that `who` may have for `ask`, and the budget that pays
+    /// for it (R88, R89; `versions.rs`):
+    /// - [`Ask::Slice`]: a file of [`SYS_VOLUME`] that `who` may read by the one rule (no x
+    ///   bit: N11), else `ACCESS_DENIED`; any other volume, a directory or `/home` itself is
+    ///   `UNSUPPORTED`.
+    /// - [`Ask::Snapshot`]: [`Fs::snapshot_allowed`]'s rule and answers, unchanged.
+    ///
+    /// The key is the volume, the object and its `data_gen` (R87); the budget is
+    /// [`Budget::Sys`] on `sys` and [`Budget::Shared`] on every other volume.
+    pub fn version_of(&mut self, node: Node, who: &Who, ask: Ask) -> Result<Version, Status> {
+        match ask {
+            Ask::Slice => {
+                let (vol, _) = in_volume(node, UNSUPPORTED)?;
+                if !self.volume_kind(vol)?.1 {
+                    return Err(UNSUPPORTED);
+                }
+                let a = self.attr(node)?;
+                if a.kind != ObjKind::File {
+                    return Err(UNSUPPORTED);
+                }
+                if !a.allows(who, want::READ) {
+                    return Err(denied());
+                }
+            }
+            Ask::Snapshot => {
+                self.snapshot_allowed(node, who)?;
+            }
+        }
+        // Both rules have refused `/home` itself and every directory by now.
+        let (vol, obj) = in_volume(node, invalid())?;
+        let st = self.stat(node)?;
+        let budget = if self.volume_kind(vol)?.1 {
+            Budget::Sys
+        } else {
+            Budget::Shared
+        };
+        Ok(Version {
+            key: VersionKey {
+                vol,
+                obj,
+                data_gen: st.data_gen,
+            },
+            budget,
+            size: st.size,
+        })
     }
 
     /// The node's size, kind, owner, mode, time and ids.

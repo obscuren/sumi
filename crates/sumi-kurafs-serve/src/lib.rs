@@ -31,6 +31,9 @@
 //!   [`COMMIT_INTERVAL_NS`], [`BATCH_OPS`], [`DIRTY_COMMIT_BLOCKS`], [`Fs::sync`]), and
 //!   [`Fs::with_room`], which every changing call goes through: on `NO_SPACE` it commits once
 //!   and calls again (items 55 and 58).
+//! - **Frozen versions** ([`versions`]): which `GET_SLICE` and `GET_SNAPSHOT` requests get a
+//!   version of a file ([`Fs::version_of`]), from which budget, and the cache that keeps one
+//!   handle per version ([`Versions`]; R88, R89).
 #![no_std]
 #![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
@@ -42,6 +45,7 @@ mod homes;
 mod policy;
 mod status;
 mod tree;
+pub mod versions;
 
 #[cfg(test)]
 mod tests;
@@ -50,4 +54,5 @@ pub use homes::{STORAGE_PREFIX, SkelEntry};
 pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS};
 pub use status::status;
 pub use sumi_kurafs::{Pool, ROOT_OBJ};
-pub use tree::{Entry, Fs, HOME_PREFIX, Node, Opened, Stat};
+pub use tree::{Entry, Fs, HOME_PREFIX, Node, Opened, SYS_VOLUME, Stat};
+pub use versions::{Ask, Budget, Version, VersionKey, Versions};
