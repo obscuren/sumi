@@ -2,11 +2,12 @@
 //! ids. Each method answers as `sumi_ramfs::Fs`'s of the same name, its checks in the same
 //! order, so a refusal answers the same status on both.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId};
+use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId, VolumeKind};
 use sumi_proto::dir::{self, CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE, WRITE};
 use sumi_proto::{
     BAD_PATH, CROSS_DEVICE, EXISTS, IO, MODE_BITS, NO_SPACE, NOT_DIR, NOT_FOUND, Status,
@@ -134,6 +135,9 @@ pub struct Fs<D: Disk> {
     pub(crate) changed: u32,
     /// The commit policy's timer (policy.rs): when the first of those calls was made.
     pub(crate) first_change: Option<u64>,
+    /// Each volume's kind, learned on first use (volumes are not re-kinded while the server
+    /// runs): the cache behind [`Fs::sealed`].
+    kinds: BTreeMap<u64, VolumeKind>,
 }
 
 impl<D: Disk> Fs<D> {
@@ -144,6 +148,33 @@ impl<D: Disk> Fs<D> {
             pool_uuid,
             changed: 0,
             first_change: None,
+            kinds: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the volume `vol` is [`VolumeKind::Sealed`] (invariant K5): a sealed volume
+    /// refuses every change through the tree, for everyone, and only the library changes it
+    /// (xtask's path). `NOT_FOUND` if there is no such volume.
+    pub fn sealed(&mut self, vol: VolId) -> Result<bool, Status> {
+        if let Some(kind) = self.kinds.get(&vol.0) {
+            return Ok(*kind == VolumeKind::Sealed);
+        }
+        let info = self.pool.volumes().map_err(status)?;
+        let kind = info
+            .into_iter()
+            .find(|v| v.id == vol)
+            .map(|v| v.kind)
+            .ok_or(NOT_FOUND)?;
+        self.kinds.insert(vol.0, kind);
+        Ok(kind == VolumeKind::Sealed)
+    }
+
+    /// `ACCESS_DENIED` if the volume `vol` is sealed (K5), else `Ok`.
+    fn not_sealed(&mut self, vol: VolId) -> Result<(), Status> {
+        if self.sealed(vol)? {
+            Err(denied())
+        } else {
+            Ok(())
         }
     }
 
@@ -291,6 +322,14 @@ impl<D: Disk> Fs<D> {
         who: &Who,
         now: u64,
     ) -> Result<Opened, Status> {
+        // K5: a sealed volume refuses a change before anything else is looked at, a missing
+        // name included. A volume is never entered but through `from` (no name climbs, and
+        // the volumes meet only at `/home`, whose children are not sealed).
+        if let Node::In { vol, .. } = from
+            && flags & (WRITE | CREATE | TRUNCATE | EXCLUSIVE) != 0
+        {
+            self.not_sealed(vol)?;
+        }
         let writes = flags & WRITE != 0;
         if (flags & EXCLUSIVE != 0 && flags & CREATE == 0)
             || (flags & TRUNCATE != 0 && !writes)
@@ -364,9 +403,8 @@ impl<D: Disk> Fs<D> {
         now: u64,
     ) -> Result<Node, Status> {
         let (dir, name) = self.parent_of(from, path, who)?;
-        if dir == Node::Homes {
-            return Err(denied());
-        }
+        let (vol, _) = in_volume(dir, denied())?;
+        self.not_sealed(vol)?;
         match self.child(dir, name, who) {
             Ok(_) => return Err(EXISTS),
             Err(e) if e == NOT_FOUND => {}
@@ -396,6 +434,7 @@ impl<D: Disk> Fs<D> {
     pub fn unlink(&mut self, dir: Node, path: &str, who: &Who, now: u64) -> Result<(), Status> {
         let (parent, name) = self.parent_of(dir, path, who)?;
         let (vol, obj) = in_volume(parent, denied())?;
+        self.not_sealed(vol)?;
         let entry = self.child(parent, name, who)?;
         self.may_change(who, parent, entry)?;
         self.pool
@@ -434,6 +473,7 @@ impl<D: Disk> Fs<D> {
             (Node::In { vol: a, obj: f }, Node::In { vol: b, obj: t }) if a == b => (a, f, t),
             _ => return Err(CROSS_DEVICE),
         };
+        self.not_sealed(vol)?;
         let entry = self.child(src_dir, src_name, who)?;
         self.may_change(who, src_dir, entry)?;
         self.check(who, dst_dir, want::WRITE | want::SEARCH)?;
@@ -466,6 +506,7 @@ impl<D: Disk> Fs<D> {
     ) -> Result<(), Status> {
         let node = self.lookup(from, path, who)?;
         let (vol, obj) = in_volume(node, denied())?;
+        self.not_sealed(vol)?;
         if self.attr(node)?.uid != who.uid {
             return Err(denied());
         }
@@ -487,6 +528,7 @@ impl<D: Disk> Fs<D> {
         now: u64,
     ) -> Result<(), Status> {
         let (vol, obj) = in_volume(node, denied())?;
+        self.not_sealed(vol)?;
         let owner = self.attr(node)?.uid == who.uid;
         let allowed = match when {
             Some(_) => owner,
@@ -559,12 +601,14 @@ impl<D: Disk> Fs<D> {
     /// Writes `data` into the file `node` at `off`, all of it or nothing.
     pub fn write(&mut self, node: Node, off: u64, data: &[u8], now: u64) -> Result<usize, Status> {
         let (vol, obj) = in_volume(node, invalid())?;
+        self.not_sealed(vol)?;
         self.pool.write(vol, obj, off, data, now).map_err(status)
     }
 
     /// Makes the file `node` `size` bytes long.
     pub fn set_size(&mut self, node: Node, size: u64, now: u64) -> Result<(), Status> {
         let (vol, obj) = in_volume(node, invalid())?;
+        self.not_sealed(vol)?;
         self.pool.set_size(vol, obj, size, now).map_err(status)
     }
 
