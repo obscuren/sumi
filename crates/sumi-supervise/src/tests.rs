@@ -291,3 +291,40 @@ fn busy_retry_backs_off_for_two_seconds() {
     let mut retry = BusyRetry::new(u64::MAX - MS);
     assert_eq!(retry.next(0), Some(50 * MS));
 }
+
+/// Phase 10 stage 3, Task 11 (fix round 1): a start's wait that serves meanwhile (`init`'s
+/// `serve_until`) ends at its deadline whatever keeps arriving. The awaited packet ends it
+/// (even late: its channel is read at once); any other packet is still served or held (it was
+/// taken off the port, and a `/boot` connection whose packet is lost is never watched again),
+/// but at or past the deadline the wait then ends `TimedOut`, so steady `/boot` traffic cannot
+/// keep a supervisor inside one start step.
+#[test]
+fn a_serving_wait_ends_at_its_deadline() {
+    use crate::{AfterPacket, after_packet};
+    let deadline = 10 * S;
+    assert_eq!(after_packet(true, 0, deadline), AfterPacket::Done);
+    assert_eq!(
+        after_packet(true, deadline + S, deadline),
+        AfterPacket::Done
+    );
+    assert_eq!(after_packet(false, 0, deadline), AfterPacket::Serve);
+    assert_eq!(
+        after_packet(false, deadline - 1, deadline),
+        AfterPacket::Serve
+    );
+    assert_eq!(
+        after_packet(false, deadline, deadline),
+        AfterPacket::ServeThenTimedOut
+    );
+    assert_eq!(
+        after_packet(false, u64::MAX, deadline),
+        AfterPacket::ServeThenTimedOut
+    );
+    // Steady traffic: one packet every millisecond from 0 is served until the deadline, never
+    // past it.
+    let served = (0..)
+        .map(|i| i * MS)
+        .take_while(|&now| after_packet(false, now, deadline) == AfterPacket::Serve)
+        .count();
+    assert_eq!(served as u64, deadline / MS);
+}

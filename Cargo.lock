@@ -267,6 +267,7 @@ dependencies = [
  "sumi-ns",
  "sumi-proto",
  "sumi-rt",
+ "sumi-supervise",
  "sumi-sysimg",
 ]
 

@@ -73,6 +73,7 @@ use sumi_rt::{
     job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm, vmo_create,
     vmo_freeze, vmo_read, vmo_write, wait_async,
 };
+use sumi_supervise::{AfterPacket, after_packet};
 
 const PAGE: u64 = 4096;
 /// The largest ramdisk `init` maps (1 GiB).
@@ -453,7 +454,10 @@ fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
 /// waits for (`kurafsd`, answering a storage step) may be reading `/boot` as it starts, and
 /// without this both would wait until the deadline. Every other packet is held, in order, for
 /// the loop, which takes them before it waits again. A packet of an earlier wait that timed out
-/// may end this one early; its caller looks at `h` again.
+/// may end this one early; its caller looks at `h` again. The deadline holds under steady
+/// `/boot` traffic (`port_wait` answers a queued packet even past it): once the clock is at or
+/// past it, the packet in hand is served or held and the wait ends `TimedOut`
+/// ([`after_packet`]).
 fn serve_until(
     port: Handle,
     serving: &RefCell<(Server, Boot<'_>)>,
@@ -464,15 +468,21 @@ fn serve_until(
     wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, WAIT_KEY)?;
     loop {
         let packet = port_wait(port, deadline_ns)?;
-        if packet.key == WAIT_KEY {
+        let next = after_packet(packet.key == WAIT_KEY, clock_get(), deadline_ns);
+        if next == AfterPacket::Done {
             return Ok(());
         }
-        let mut serving = serving.borrow_mut();
-        let (server, handler) = &mut *serving;
-        if server.owns(packet.key) {
-            server.dispatch(&packet, handler);
-        } else {
-            held.borrow_mut().push_back(packet);
+        {
+            let mut serving = serving.borrow_mut();
+            let (server, handler) = &mut *serving;
+            if server.owns(packet.key) {
+                server.dispatch(&packet, handler);
+            } else {
+                held.borrow_mut().push_back(packet);
+            }
+        }
+        if next == AfterPacket::ServeThenTimedOut {
+            return Err(Error::TimedOut);
         }
     }
 }
