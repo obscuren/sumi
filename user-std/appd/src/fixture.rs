@@ -84,10 +84,18 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), String> {
             .submit(profile, None, Intent::Launch, now, until, None)
             .map_err(|(e, _)| err(e))?;
         require(second.instance == first.instance && second.startup.is_none())?;
-        let view =
+        let narrow =
             own(ns::derive(view, &[], &[], quota_create(64).map_err(err)?, until).map_err(err)?);
-        let child = ChildJob::start(parent, program, &exe, view, None, first, &mut broker)
-            .map_err(|e| format!("spawn {e:?}"))?;
+        let child = ChildJob::start(
+            parent,
+            program,
+            &exe,
+            narrow,
+            (intent == Intent::Launch).then_some(view),
+            first,
+            &mut broker,
+        )
+        .map_err(|e| format!("spawn {e:?}"))?;
         child
             .receive(&mut broker, until)
             .map_err(|e| format!("ready {e:?}"))?;

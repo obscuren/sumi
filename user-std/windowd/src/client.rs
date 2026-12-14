@@ -6,7 +6,7 @@ use crate::interaction::{Action, Routing};
 use crate::outbox::Outbox;
 use crate::state::{Geometry, Image, Phase, Surface};
 use sumi_abi::MSG_MAX_HANDLES;
-use sumi_proto::window::fixture::Binding;
+use sumi_proto::window::admission::Binding;
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
 use sumi_proto::{Header, window::*};
 use sumi_rt::{

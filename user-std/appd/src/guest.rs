@@ -1,5 +1,7 @@
 //! An instance owns one killable job and a fresh channel. All partial
 //! spawn paths tear down the job. No program search occurs after review.
+mod admission;
+use admission::Lease;
 use appd::{Owner, Session, Ticket};
 use std::os::sumi::{
     handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
@@ -29,6 +31,7 @@ impl Drop for Job {
 }
 pub type Broker = Session<Option<OwnedHandle>>;
 pub struct ChildJob {
+    lease: Option<Lease>,
     job: Job,
     child: Child,
     port: OwnedHandle,
@@ -42,11 +45,19 @@ impl ChildJob {
         program: Program,
         name: &str,
         view: OwnedHandle,
-        window: Option<OwnedHandle>,
+        window_view: Option<Handle>,
         ticket: Ticket,
         broker: &mut Broker,
     ) -> Result<Self, Error> {
         let context = ticket.startup.ok_or(Error::Invalid)?;
+        let until = sumi_rt::deadline_after(appd::STARTUP);
+        let (mut lease, window) = match window_view {
+            Some(view) => {
+                let (lease, endpoint) = Lease::reserve(view, until)?;
+                (Some(lease), Some(endpoint))
+            }
+            None => (None, None),
+        };
         let limits = JobLimits {
             frames: if window.is_some() { 5632 } else { 768 },
             kernel_bytes: 4 << 20,
@@ -95,7 +106,11 @@ impl ChildJob {
             app: p.app,
             uid: p.uid,
         };
+        if let Some(l) = &mut lease {
+            l.bind(owner, until)?;
+        }
         let this = Self {
+            lease,
             job,
             child,
             port,
@@ -154,6 +169,9 @@ impl ChildJob {
         wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
         if !self.child.wait().map_err(|_| Error::Invalid)?.success() {
             return Err(Error::Invalid);
+        }
+        if let Some(l) = self.lease.take() {
+            l.release(until)?;
         }
         drop(self.child);
         drop(self.channel);

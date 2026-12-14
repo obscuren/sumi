@@ -1,16 +1,20 @@
-//! Test-image admission. Only the two named supervisor nodes may forward
-//! opens. The basic leaf mints a fresh raw endpoint. A caller never proves
+//! Admission is private to the broker. Each lease owns one surface family.
+//! Test controller nodes exist only in the isolated boot. A caller never proves
 //! ownership merely by possessing either end of an application connection.
 use super::*;
+use sumi_proto::window::admission::*;
+#[cfg(feature = "desktop-tests")]
 use sumi_proto::window::fixture::*;
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Stamp, Status, dir, from_error, kind};
 use sumi_rt::{
     Packet,
-    serve::{Handler, OpenRequest, Reply, Server},
+    serve::{Handler, OpenRequest, Reply},
 };
 use windowd::client::Client;
 
+#[cfg(feature = "desktop-tests")]
 struct Barrier(Handle);
+#[cfg(feature = "desktop-tests")]
 impl Drop for Barrier {
     fn drop(&mut self) {
         let _ = handle_close(self.0);
@@ -20,10 +24,13 @@ impl Drop for Barrier {
 use windowd::budget::Limits;
 struct Slot {
     owner: u64,
+    #[cfg(feature = "desktop-tests")]
     kill_resize: bool,
+    #[cfg(feature = "desktop-tests")]
     mode: u32,
     binding: Binding,
     client: Option<Client>,
+    #[cfg(feature = "desktop-tests")]
     barrier: Option<Barrier>,
 }
 pub(super) struct Hub {
@@ -32,11 +39,19 @@ pub(super) struct Hub {
     log: Handle,
     generation: u64,
     seq: u64,
+    broker_node: Option<u64>,
+    brokers: std::collections::BTreeMap<u64, Stamp>,
+    #[cfg(feature = "desktop-tests")]
     control_node: Option<u64>,
+    #[cfg(feature = "desktop-tests")]
     basic_node: Option<u64>,
+    #[cfg(feature = "desktop-tests")]
     control: Option<(u64, Stamp)>,
+    #[cfg(feature = "desktop-tests")]
     pending_leaf: Option<u64>,
+    #[cfg(feature = "desktop-tests")]
     connected: bool,
+    #[cfg(feature = "desktop-tests")]
     requested: Option<u32>,
     slots: Vec<Slot>,
     erase: Vec<u64>,
@@ -51,11 +66,19 @@ impl Hub {
             log,
             generation,
             seq: 0,
+            broker_node: None,
+            brokers: Default::default(),
+            #[cfg(feature = "desktop-tests")]
             control_node: None,
+            #[cfg(feature = "desktop-tests")]
             basic_node: None,
+            #[cfg(feature = "desktop-tests")]
             control: None,
+            #[cfg(feature = "desktop-tests")]
             pending_leaf: None,
+            #[cfg(feature = "desktop-tests")]
             connected: false,
+            #[cfg(feature = "desktop-tests")]
             requested: None,
             slots: Vec::new(),
             erase: Vec::new(),
@@ -71,7 +94,10 @@ impl Hub {
     }
     fn retire(&mut self, i: usize) {
         let s = &mut self.slots[i];
-        s.barrier = None;
+        #[cfg(feature = "desktop-tests")]
+        {
+            s.barrier = None;
+        }
         if let Some(client) = s.client.take() {
             if let Some(aux) = client.child.as_ref() {
                 self.erase.push(aux.id);
@@ -99,13 +125,26 @@ impl Hub {
         stamp: Stamp,
         b: Binding,
     ) -> Result<(Binding, Vec<Handle>), Status> {
-        let (control, owner) = self.control.ok_or(NOT_FOUND)?;
+        let broker = self.brokers.get(&conn).copied();
+        let owner = match broker {
+            Some(s) => s,
+            #[cfg(feature = "desktop-tests")]
+            None => self.control.ok_or(NOT_FOUND)?.1,
+            #[cfg(not(feature = "desktop-tests"))]
+            None => return Err(NOT_FOUND),
+        };
         if owner != stamp {
             return Err(from_error(Error::AccessDenied));
         }
         let mut handles = Vec::new();
         let reply = match h.ordinal {
-            CONNECT if control == conn && !self.connected && b == Binding::default() => {
+            #[cfg(feature = "desktop-tests")]
+            CONNECT
+                if broker.is_none()
+                    && self.control.map(|v| v.0) == Some(conn)
+                    && !self.connected
+                    && b == Binding::default() =>
+            {
                 self.connected = true;
                 let _ = debug_format(
                     self.log,
@@ -113,8 +152,23 @@ impl Hub {
                 );
                 self.base()
             }
-            TAKE if self.pending_leaf == Some(conn) && self.connected && b == self.base() => {
-                let mode = self.requested.ok_or(NOT_FOUND)?;
+            TAKE if !self.slots.iter().any(|s| s.owner == conn) => {
+                if broker.is_some() {
+                    if b != Binding::default() {
+                        return Err(BAD_MESSAGE);
+                    }
+                } else {
+                    #[cfg(feature = "desktop-tests")]
+                    if self.pending_leaf != Some(conn) || !self.connected || b != self.base() {
+                        return Err(NOT_FOUND);
+                    }
+                }
+                #[cfg(feature = "desktop-tests")]
+                let mode = if broker.is_some() {
+                    0
+                } else {
+                    self.requested.ok_or(NOT_FOUND)?
+                };
                 Limits::desktop().admit(self.slots.len())?;
                 self.seq = self
                     .seq
@@ -125,6 +179,7 @@ impl Hub {
                     launch: self.seq,
                     ..self.base()
                 };
+                #[cfg(feature = "desktop-tests")]
                 let target = if matches!(mode, PET | TILER) {
                     Some(
                         self.slots
@@ -135,9 +190,11 @@ impl Hub {
                 } else {
                     None
                 };
+                #[allow(unused_mut)]
                 let (mut client, end) =
                     Client::reserve(self.port, self.log, reservation, self.pool.clone())
                         .map_err(from_error)?;
+                #[cfg(feature = "desktop-tests")]
                 if let Some(target) = target {
                     use sumi_proto::{screen::mods, window::desktop::*};
                     let g = &mut client.observer.grants;
@@ -150,11 +207,14 @@ impl Hub {
                         g.hotkey = Some((23, mods::SUPER | mods::SHIFT));
                     }
                 }
+                #[cfg(feature = "desktop-tests")]
                 if mode == ALPHA {
                     client.initial_offset = (200, 80);
                 }
                 handles.push(end);
+                #[cfg(feature = "desktop-tests")]
                 let mut barrier = None;
+                #[cfg(feature = "desktop-tests")]
                 if matches!(mode, KILL_READ | KILL_SUBMITTED) {
                     let (local, remote) = sumi_rt::channel_create().map_err(|e| {
                         let _ = handle_close(end);
@@ -165,14 +225,20 @@ impl Hub {
                 }
                 self.slots.push(Slot {
                     owner: conn,
+                    #[cfg(feature = "desktop-tests")]
                     kill_resize: mode == KILL_READ && !self.slots.is_empty(),
+                    #[cfg(feature = "desktop-tests")]
                     mode,
                     binding: reservation,
                     client: Some(client),
+                    #[cfg(feature = "desktop-tests")]
                     barrier,
                 });
-                self.requested = None;
-                self.pending_leaf = None;
+                #[cfg(feature = "desktop-tests")]
+                if broker.is_none() {
+                    self.requested = None;
+                    self.pending_leaf = None;
+                }
                 reservation
             }
             BIND if b.pid != 0 && b.app != 0 && b.pid != owner.pid && b.app != owner.app => {
@@ -196,6 +262,7 @@ impl Hub {
                 {
                     return Err(NOT_FOUND);
                 }
+                #[cfg(feature = "desktop-tests")]
                 if s.mode == REMEMBERED {
                     // The controller runs one known executable in this private boot.
                     // Other direct launches have no stable identity and get no record.
@@ -236,6 +303,7 @@ impl Hub {
             .min()
             .unwrap_or(WAIT_FOREVER)
     }
+    #[cfg(feature = "desktop-tests")]
     pub fn occupied(&self) -> bool {
         !self.slots.is_empty() || self.requested.is_some()
     }
@@ -259,15 +327,7 @@ impl Hub {
             }
         }
     }
-    pub fn input(
-        &mut self,
-        batch: &SeatInput,
-        server: &Server,
-        routing: Vec<(u64, windowd::interaction::Routing)>,
-        front: Option<u64>,
-        allow_controls: bool,
-        desk: &mut Desk,
-    ) {
+    pub fn route(&mut self, routing: Vec<(u64, windowd::interaction::Routing)>) {
         for (id, route) in routing {
             let mut route = Some(route);
             self.apply(|c| {
@@ -278,6 +338,17 @@ impl Hub {
                 }
             });
         }
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn input(
+        &mut self,
+        batch: &SeatInput,
+        server: &sumi_rt::serve::Server,
+
+        front: Option<u64>,
+        allow_controls: bool,
+        desk: &mut Desk,
+    ) {
         if !allow_controls {
             return;
         }
@@ -384,6 +455,7 @@ impl Hub {
     pub fn packet(&mut self, p: &Packet, desk: &mut Desk, l: &AttachedDesktop, s: &SeatState) {
         self.apply(|c| c.packet(p, desk, l, s));
     }
+    #[cfg(feature = "desktop-tests")]
     pub fn barrier(&mut self, submitted: bool) -> Result<(), Error> {
         for i in 0..self.slots.len() {
             let slot = &mut self.slots[i];
@@ -460,7 +532,10 @@ impl Handler for Hub {
     fn open(&mut self, o: &OpenRequest<'_>) -> Result<u32, Status> {
         if o.from.is_none() && o.flags == dir::NODE && o.on_behalf_of.is_none() {
             match o.path {
+                "broker" => self.broker_node = Some(o.conn),
+                #[cfg(feature = "desktop-tests")]
                 "basic" => self.basic_node = Some(o.conn),
+                #[cfg(feature = "desktop-tests")]
                 "control" => self.control_node = Some(o.conn),
                 _ => return Err(NOT_FOUND),
             }
@@ -474,20 +549,32 @@ impl Handler for Hub {
         if o.from.is_none() || o.flags != 0 || !o.path.is_empty() {
             return Err(NOT_FOUND);
         }
-        if o.from == self.control_node {
-            if self.control.is_some() {
+        if o.from == self.broker_node {
+            if self.brokers.len() >= windowd::budget::CLIENTS {
                 return Err(BUSY);
             }
-            self.control = Some((o.conn, stamp));
-        } else if o.from == self.basic_node && self.control.is_some_and(|(_, s)| s == stamp) {
-            if self.pending_leaf.is_some() || self.requested.is_none() {
-                return Err(BUSY);
-            }
-            self.pending_leaf = Some(o.conn);
-        } else {
-            return Err(NOT_FOUND);
+            self.brokers.insert(o.conn, stamp);
+            return Ok(kind::SERVICE);
         }
-        Ok(kind::SERVICE)
+        #[cfg(not(feature = "desktop-tests"))]
+        return Err(NOT_FOUND);
+        #[cfg(feature = "desktop-tests")]
+        {
+            if o.from == self.control_node {
+                if self.control.is_some() {
+                    return Err(BUSY);
+                }
+                self.control = Some((o.conn, stamp));
+            } else if o.from == self.basic_node && self.control.is_some_and(|(_, s)| s == stamp) {
+                if self.pending_leaf.is_some() || self.requested.is_none() {
+                    return Err(BUSY);
+                }
+                self.pending_leaf = Some(o.conn);
+            } else {
+                return Err(NOT_FOUND);
+            }
+            Ok(kind::SERVICE)
+        }
     }
     fn request(
         &mut self,
@@ -514,6 +601,8 @@ impl Handler for Hub {
         })
     }
     fn closed(&mut self, conn: u64) {
+        self.brokers.remove(&conn);
+        #[cfg(feature = "desktop-tests")]
         if self.pending_leaf == Some(conn) {
             self.pending_leaf = None;
             self.requested = None;
@@ -521,13 +610,18 @@ impl Handler for Hub {
         if let Some(i) = self.slots.iter().position(|s| s.owner == conn) {
             self.forget(i);
         }
+        #[cfg(feature = "desktop-tests")]
         if self.control.is_some_and(|(id, _)| id == conn) {
             self.control = None;
             self.connected = false;
             self.requested = None;
             self.pending_leaf = None;
-            while !self.slots.is_empty() {
-                self.forget(0);
+            while let Some(i) = self
+                .slots
+                .iter()
+                .position(|s| !self.brokers.contains_key(&s.owner))
+            {
+                self.forget(i);
             }
         }
     }

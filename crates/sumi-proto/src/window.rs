@@ -210,6 +210,7 @@ message!(SeatShown, 0x844, true, 0, {
     submission: u64, presented: bool, time_ns: u64
 }, v => v.submission != 0 && v.presented == (v.time_ns != 0));
 
+pub mod admission;
 pub mod desktop;
 pub mod fixture;
 

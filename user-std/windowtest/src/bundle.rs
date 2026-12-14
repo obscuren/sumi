@@ -1,4 +1,4 @@
-//! Windowless SAB conformance client using only the public lifecycle API.
+//! SAB conformance client using only the public lifecycle API.
 use sumi_app::{Delegate, Dispatcher, Event, Launch, activation::Connection};
 use sumi_proto::app::{Intent, Reply};
 use sumi_rt::{Error, deadline_after};
@@ -22,11 +22,30 @@ pub fn run() -> Result<(), Error> {
     use std::os::sumi::startup;
     let mut names = startup::names();
     names.sort();
-    check(names == ["application", "ctl", "ns"] && startup::terminal_marks() == 0)?;
+    check(startup::terminal_marks() == 0)?;
     let endpoint = startup::take("application").ok_or(Error::Invalid)?;
     let until = deadline_after(8_000_000_000);
     let (mut c, start) = Connection::start(endpoint, 0, until)?;
     check(std::fs::read("/boot/bin/windowprobe").is_err() && std::fs::read_dir("/tmp").is_err())?;
+    let mut window = None;
+    if start.reason == Intent::Launch {
+        use std::os::sumi::handle::IntoRawHandle;
+        use sumi_window::{Event as WindowEvent, Window};
+        check(names == ["application", "ctl", "ns", "window"])?;
+        let end = startup::take("window").ok_or(Error::Invalid)?;
+        let mut w = Window::connect(
+            sumi_rt::Handle(end.into_raw_handle()),
+            "Bundle check",
+            320,
+            200,
+        )
+        .map_err(|_| Error::Invalid)?;
+        check(matches!(w.wait(), Ok(WindowEvent::Configure(_))))?;
+        w.register().map_err(|_| Error::Invalid)?;
+        window = Some(w);
+    } else {
+        check(names == ["application", "ctl", "ns"])?;
+    }
     let mut d = Dispatcher::<()>::new(start);
     check(c.register(&d, 0).is_err())?;
     let first = match start.reason {
@@ -62,6 +81,9 @@ pub fn run() -> Result<(), Error> {
             check(work.intent == expected && work.transfer.is_none())?;
             c.complete(work.request, Reply::Handled)?;
         }
+    }
+    if let Some(w) = window {
+        w.destroy().map_err(|_| Error::Invalid)?;
     }
     Ok(())
 }

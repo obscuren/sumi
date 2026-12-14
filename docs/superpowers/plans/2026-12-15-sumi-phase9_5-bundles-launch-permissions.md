@@ -112,6 +112,20 @@ The configuration and xtask suites passed 83 and 207 tests. The test
 launcher and broker now share the previous 8,192-frame budget as two
 independent limits of 6,400 and 1,792. Exercise window admission next.
 
+**B3 checkpoint.** The broker can reserve one family per private
+connection, bind the job and process stamp and release that family without
+the test controller. The real window path now builds without test features.
+Only test builds have the synthetic controller nodes, fault barriers and
+keyboard controls. On a fresh desktop boot the new client created a
+320 × 200 window and registered a buffer (117 resident frames). Login
+remained windowless (51 frames). Both jobs fully drained. The desktop and
+control boots passed. No visibility claim follows from a buffer registration
+while F6 is inactive. The protocol suite passed 85 tests. Focused host
+Clippy passed for the desktop crates. Protocol Clippy required allowing
+the existing manual-is-multiple-of warning at privilege.rs line 213.
+The current boot issuer ends after the test. The durable session dispatch
+loop and failure cleanup are the next step.
+
 ## C. Quiet consent
 
 1. [ ] Test grants by user, verified code, operation, scope and instance.

@@ -1763,7 +1763,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" {
                 assert!(live);
-                assert_eq!(node.ns, ["/boot", "/tmp"]);
+                assert_eq!(node.ns, ["/boot", "/tmp", "/admin/window/admission"]);
                 assert_eq!(exact(node.limits.frames), 1792);
             } else {
                 for keep in &node.ns {
@@ -1772,6 +1772,11 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                         "/test" | "/test/window" | "/test/window-control"
                     ));
                 }
+            }
+            if node.name != "appd" {
+                assert!(node.ns.iter().all(|p| !matches!(
+                    p.as_str(), "/" | "/admin" | "/admin/window" | "/admin/window/admission"
+                )));
             }
             if node.name == "windowd" {
                 assert!(live);

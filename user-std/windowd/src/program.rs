@@ -14,7 +14,6 @@ use windowd::{Desk, MAX_PAGES, mapping_len};
 mod bench;
 #[cfg(feature = "desktop-tests")]
 mod checks;
-#[cfg(feature = "desktop-tests")]
 mod hub;
 
 const START_NS: u64 = 10_000_000_000;
@@ -97,11 +96,8 @@ fn run(
     #[cfg(feature = "desktop-tests")]
     let mut diagnostics = checks::Diagnostics::default();
 
-    #[cfg(feature = "desktop-tests")]
     let mut hub = hub::Hub::new(port, log, layout.generation);
-    #[cfg(feature = "desktop-tests")]
     let mut server = sumi_rt::serve::Server::new(port, _outgoing.ok_or(Error::Invalid)?)?;
-    #[cfg(feature = "desktop-tests")]
     let mut seat = SeatState {
         epoch: 0,
         foreground: false,
@@ -110,16 +106,12 @@ fn run(
     wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
     loop {
         let until = if ready { WAIT_FOREVER } else { deadline };
-        #[cfg(feature = "desktop-tests")]
         let until = until.min(hub.deadline());
         let invalid = |_| Error::Invalid;
         match port_wait(port, until) {
-            #[cfg(feature = "desktop-tests")]
             Err(Error::TimedOut) if ready => {}
             Err(e) => return Err(e),
-            #[cfg(feature = "desktop-tests")]
             Ok(p) if server.owns(p.key) => server.dispatch(&p, &mut hub),
-            #[cfg(feature = "desktop-tests")]
             Ok(p) if p.key != SEAT => hub.packet(&p, &mut desk, &layout, &seat),
             Ok(packet) => {
                 if packet.key != SEAT || packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {
@@ -139,11 +131,8 @@ fn run(
                         #[cfg(feature = "desktop-tests")]
                         diagnostics.reset(&mut desk);
                         first = true;
-                        #[cfg(feature = "desktop-tests")]
-                        {
-                            hub.state(&state);
-                            seat = state.clone();
-                        }
+                        hub.state(&state);
+                        seat = state.clone();
                         desk.state(state).map_err(invalid)?;
                         if !ready {
                             let _ = debug_format(
@@ -161,7 +150,6 @@ fn run(
                         #[cfg(feature = "desktop-tests")]
                         let end = shown.time_ns;
                         let current = desk.shown(shown.clone()).map_err(invalid)?;
-                        #[cfg(feature = "desktop-tests")]
                         hub.shown(&shown, current);
                         if current {
                             if first {
@@ -189,12 +177,11 @@ fn run(
                         }
                         #[cfg(feature = "desktop-tests")]
                         let allow_controls = !desk.menu_open();
-                        let _routing = desk.input(&layout, &batch);
+                        hub.route(desk.input(&layout, &batch));
                         #[cfg(feature = "desktop-tests")]
                         hub.input(
                             &batch,
                             &server,
-                            _routing,
                             desk.front(),
                             allow_controls && !desk.menu_open(),
                             &mut desk,
@@ -206,7 +193,6 @@ fn run(
         }
         #[cfg(feature = "desktop-tests")]
         hub.barrier(false)?;
-        #[cfg(feature = "desktop-tests")]
         hub.step(&mut desk, &layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(&mut desk, &layout)?;
@@ -214,10 +200,8 @@ fn run(
             let n = frame.encode(&mut buf).map_err(invalid)?;
             // One outstanding submission. A failed send retires this seat.
             #[cfg(feature = "desktop-tests")]
-            {
-                diagnostics.stream.submit(&frame);
-                hub.submitted(&frame, &desk);
-            }
+            diagnostics.stream.submit(&frame);
+            hub.submitted(&frame, &desk);
             channel_write(end, &buf[..n], &[])?;
             #[cfg(feature = "desktop-tests")]
             hub.barrier(true)?;
