@@ -1,8 +1,8 @@
 //! `kurafsd`, the Kura Filesystem service (phase 10 stage 3; KuraFS spec §5, §6, §7): `/home`,
 //! `/etc` and `/var` from the Kura pool on `/dev/blk0`. The tree, the rule F1, homes and the
 //! commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the wire
-//! (`conn.rs`), the block adapter (`blk.rs`), the memory disk (`mem.rs`), the clock and the
-//! commit timer.
+//! (`conn.rs`, with its open path in `open.rs`), the block adapter (`blk.rs`), the memory disk
+//! (`mem.rs`), the clock and the commit timer.
 //!
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
@@ -29,6 +29,9 @@
 //!    (`NO_SPACE` rather than an abort). `GET_SNAPSHOT` is `ramfsd`'s (code authority, execute
 //!    permission, a frozen copy the asker's quota pays for; nothing is charged to the file's
 //!    owner: Kura has no per-user quota yet). `GET_VMO` and `GET_SLICE` are `UNSUPPORTED`.
+//!    Each client app may hold `OPENS_PER_APP` (256) connections, `ramfsd`'s 64 four times
+//!    over: one costs at most `CONN_COST_MAX` bytes of heap, measured on the host (`open.rs`,
+//!    item 7); the 257th open is refused with the allowance's `NoMemory`.
 //! 4. **Commits** (plan "Commit cadence"). The loop waits on its port, then drains it (at most
 //!    `DRAIN` more packets without waiting), then commits if a commit is due
 //!    (`Fs::commit_due`: changes `COMMIT_INTERVAL_NS` old, `BATCH_OPS` calls, or
@@ -56,6 +59,7 @@ mod conn;
 mod decide;
 #[cfg(target_os = "sumi")]
 mod mem;
+mod open;
 
 #[cfg(target_os = "sumi")]
 mod program {
@@ -81,6 +85,7 @@ mod program {
     use crate::conn::Kurafsd;
     use crate::decide::{NoPool, falls_back, sync_status};
     use crate::mem::MemDisk;
+    use crate::open::OPENS_PER_APP;
 
     const SECOND: u64 = 1_000_000_000;
     /// How long `/dev/blk0` may take to appear.
@@ -469,7 +474,7 @@ mod program {
             let _ = debug_write(log, "no port or timer");
             return ExitCode::from(3);
         };
-        let Ok(mut server) = Server::new(port, outgoing) else {
+        let Ok(mut server) = Server::with_allowance(port, outgoing, OPENS_PER_APP) else {
             let _ = debug_write(log, "cannot serve /home, /etc and /var");
             return ExitCode::from(3);
         };

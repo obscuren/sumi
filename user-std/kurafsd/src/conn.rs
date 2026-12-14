@@ -1,21 +1,18 @@
-//! The wire: what each connection reaches and as whom ([`Conn`]), and the requests on it
-//! ([`Kurafsd`], the `sumi_rt::serve::Handler`). See the crate docs for the rules.
+//! The wire: the requests on each connection ([`Kurafsd`], the `sumi_rt::serve::Handler`).
+//! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
+//! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules.
 
 use std::collections::BTreeMap;
 
 use sumi_kurafs_serve::{Fs, Node, SkelEntry};
-use sumi_proto::dir::{
-    self, CREATE, Entry, Mkdir, NODE, ReadDir, ReadDirReply, Rename, SetMode, TRUNCATE, Unlink,
-};
+use sumi_proto::dir::{self, Entry, Mkdir, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
     self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SET_TIMES_NOW, SetSize,
     SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
-use sumi_proto::{
-    BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
-};
+use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply};
 use sumi_rt::supervise::StatusName;
@@ -23,54 +20,12 @@ use sumi_rt::{
     Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze, vmo_write,
 };
 
+use crate::open::{At, Conn, OpenArgs};
 use crate::{PoolDisk, now};
-
-/// The node the homes connection is opened on (`admin:/admin/homes`).
-const ADMIN_NODE: &str = "admin";
-/// The nodes of the tree its supervisor publishes: `/home` and the volumes `etc` and `var`.
-const TREE_NODES: [&str; 3] = ["home", "etc", "var"];
 
 fn close(handles: &[Handle]) {
     for &h in handles {
         let _ = handle_close(h);
-    }
-}
-
-/// Where a connection is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum At {
-    /// A node connection of the tree (`home`, `etc`, `var`): only opens, below this node.
-    TreeNode(Node),
-    /// The `admin` node: only opens of `""`, which are homes connections.
-    AdminNode,
-    /// A homes connection (phase 7.6): `MAKE_HOME` and `REMOVE_HOME`, no tree behind it.
-    Homes,
-    /// A directory or file of the tree.
-    Tree(Node),
-}
-
-/// What a connection reaches, and as whom.
-pub struct Conn {
-    pub at: At,
-    pub who: Who,
-    /// `kind::DIR`, `kind::FILE` or `kind::SERVICE`.
-    pub kind: u32,
-    /// The opener may read the file, or write it (`Opened`): the tree does not check these
-    /// again on each request, so the wire does.
-    pub read: bool,
-    pub write: bool,
-}
-
-impl Conn {
-    /// A connection that reaches no file: a node or a homes connection.
-    fn bare(at: At, kind: u32) -> Conn {
-        Conn {
-            at,
-            who: Who::nobody(),
-            kind,
-            read: false,
-            write: false,
-        }
     }
 }
 
@@ -119,15 +74,6 @@ fn denied() -> Status {
 impl Kurafsd {
     fn say(&self, args: std::fmt::Arguments) {
         let _ = debug_format(self.log, args);
-    }
-
-    /// The node a tree node connection's name reaches (`NOT_FOUND` for any other name).
-    fn tree_node(&mut self, name: &str) -> Result<Node, Status> {
-        match name {
-            "home" => Ok(Node::Homes),
-            _ if TREE_NODES.contains(&name) => self.fs.volume_root(name),
-            _ => Err(NOT_FOUND),
-        }
     }
 
     /// A directory connection's request; every change goes through `with_room`.
@@ -386,69 +332,15 @@ impl Handler for Kurafsd {
     }
 
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        let (from, who) = match open.from {
-            // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
-            None => {
-                if open.flags != NODE || open.on_behalf_of.is_some() {
-                    return Err(NOT_FOUND);
-                }
-                let conn = if open.path == ADMIN_NODE {
-                    Conn::bare(At::AdminNode, kind::SERVICE)
-                } else {
-                    Conn::bare(At::TreeNode(self.tree_node(open.path)?), kind::DIR)
-                };
-                heap_room()?;
-                let kind = conn.kind;
-                self.conns.insert(open.conn, conn);
-                return Ok(kind);
-            }
-            // `NODE` never gets here (`Admission` refuses it on an accepted connection).
-            Some(from) => {
-                let base = self.conns.get(&from).ok_or(NOT_FOUND)?;
-                match base.at {
-                    // The homes node: only an open of `""` on it, a homes connection; the
-                    // write flags a service that writes no file ignores are refused.
-                    At::AdminNode => {
-                        if !open.path.is_empty() {
-                            return Err(NOT_FOUND);
-                        }
-                        if let Some(status) = dir::open_refused(open.flags, 0) {
-                            return Err(status);
-                        }
-                        heap_room()?;
-                        self.conns
-                            .insert(open.conn, Conn::bare(At::Homes, kind::SERVICE));
-                        return Ok(kind::SERVICE);
-                    }
-                    At::Homes => return Err(NOT_FOUND),
-                    _ if base.kind != kind::DIR => return Err(NOT_DIR),
-                    At::TreeNode(node) => (node, Who::for_open(&base.who, true, open.on_behalf_of)),
-                    At::Tree(node) => (node, Who::for_open(&base.who, false, open.on_behalf_of)),
-                }
-            }
+        let args = OpenArgs {
+            from: open.from,
+            conn: open.conn,
+            path: open.path,
+            flags: open.flags,
+            mode: open.mode,
+            on_behalf_of: open.on_behalf_of,
         };
-        // The connection's entry (here and in the server) comes from a block given back.
-        heap_room()?;
-        let t = now();
-        let (path, flags, mode) = (open.path, open.flags, open.mode);
-        // An open that may make or cut a file is a change (items 55 and 58).
-        let opened = if flags & (CREATE | TRUNCATE) != 0 {
-            self.fs
-                .with_room(t, |fs| fs.open(from, path, flags, mode, &who, t))
-        } else {
-            self.fs.open(from, path, flags, mode, &who, t)
-        }?;
-        self.conns.insert(
-            open.conn,
-            Conn {
-                at: At::Tree(opened.node),
-                who,
-                kind: opened.kind,
-                read: opened.read,
-                write: opened.write,
-            },
-        );
-        Ok(opened.kind)
+        crate::open::open(&mut self.fs, &mut self.conns, &args, now)
     }
 
     fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {

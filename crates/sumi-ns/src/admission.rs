@@ -16,11 +16,11 @@
 //! - **Who counts:** the app (hardening spec §4.6) of that trusted `on_behalf_of`, else of the
 //!   message's stamp: a program's processes and sub-jobs share one allowance, and the opens
 //!   `nsd` forwards on a node connection (a control connection on `/admin/devices`, say) count
-//!   for each opener's app, not for `nsd`'s. At most
-//!   [`CONNECTIONS_PER_APP`] connections per app, [adopted](Admission::adopt) ones included; beyond
-//!   that `NoMemory`, before the handler is asked. A refusal by the handler counts for nothing; a
-//!   connection that closes later (or whose `OnOpen` could not be written) is given back with
-//!   [`Admission::closed`].
+//!   for each opener's app, not for `nsd`'s. At most [`CONNECTIONS_PER_APP`] connections per
+//!   app ([`Admission::with_cap`]: another allowance), [adopted](Admission::adopt) ones
+//!   included; beyond that `NoMemory`, before the handler is asked. A refusal by the handler
+//!   counts for nothing; a connection that closes later (or whose `OnOpen` could not be
+//!   written) is given back with [`Admission::closed`].
 //! - **Failures** ([`serve_failure`], carried item 6): what a failed read, reply or watch
 //!   means for `outgoing` or a connection. Only `PEER_CLOSED` ends `outgoing`.
 
@@ -140,10 +140,16 @@ impl Default for Admission {
 }
 
 impl Admission {
-    /// No connections yet.
+    /// No connections yet, at most [`CONNECTIONS_PER_APP`] per app.
     pub const fn new() -> Admission {
+        Admission::with_cap(CONNECTIONS_PER_APP)
+    }
+
+    /// No connections yet, at most `per_app` per app (phase 10 stage 3, item 7: a service
+    /// whose connections cost little may allow more; `kurafsd` allows 256).
+    pub const fn with_cap(per_app: usize) -> Admission {
         Admission {
-            per_app: PerApp::new(CONNECTIONS_PER_APP),
+            per_app: PerApp::new(per_app),
         }
     }
 

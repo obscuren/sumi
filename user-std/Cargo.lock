@@ -329,6 +329,7 @@ dependencies = [
  "sumi-abi",
  "sumi-kurafs",
  "sumi-kurafs-serve",
+ "sumi-ns",
  "sumi-proto",
  "sumi-ramfs",
  "sumi-rt",

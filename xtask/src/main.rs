@@ -951,7 +951,9 @@ const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[
 /// uncommitted change gone; it appends to `note` on a file it holds open and syncs, after
 /// which `kurafsd` stops (its test argument, ruling R62) and is started again, once; the held
 /// file answers an error, and a new open finds the append. `init` held `kurafsd`'s reserve once
-/// (plan item 8): its restart takes no new one.
+/// (plan item 8): its restart takes no new one. Then the open allowance (plan item 7):
+/// `kurafstest` holds 256 opens of `note`, the 257th is refused, and once it has closed them
+/// all one more open works (`257th refused` comes only then).
 const KURA_BOOT_2: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "init",
@@ -984,6 +986,14 @@ const KURA_BOOT_2: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "kurafstest",
         text: "restart_seen",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "opens held 256",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "257th refused",
     },
 ];
 

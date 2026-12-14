@@ -236,6 +236,37 @@ fn the_per_app_cap_refuses_the_65th() {
     assert_eq!(admit(&mut a, &msg, true, &stamp(NSD)).0, Ok(33));
 }
 
+/// A service may allow more than [`CONNECTIONS_PER_APP`] (phase 10 stage 3, item 7: `kurafsd`
+/// allows 256): 256 opens of one app are admitted, the 257th is refused with the cap's status
+/// before the handler is asked, and another app is still admitted.
+#[test]
+fn a_cap_of_256() {
+    let mut a = Admission::with_cap(256);
+    let msg = open_msg(0, "note", Some(stamp(33)));
+    for _ in 0..256 {
+        assert_eq!(admit(&mut a, &msg, true, &stamp(NSD)).0, Ok(33));
+    }
+    assert_eq!(a.count(33), 256);
+    let (app, seen) = admit(&mut a, &msg, true, &stamp(NSD));
+    assert_eq!((app, seen), (Err(from_error(Error::NoMemory)), None));
+    assert_eq!(admit(&mut a, &msg, false, &stamp(CLIENT)).0, Ok(CLIENT));
+}
+
+/// `Admission::new` keeps [`CONNECTIONS_PER_APP`] (64): `ramfsd` and every other service are
+/// unchanged.
+#[test]
+fn new_keeps_64() {
+    for mut a in [Admission::new(), Admission::default()] {
+        let msg = open_msg(0, "hello", None);
+        for _ in 0..64 {
+            assert_eq!(admit(&mut a, &msg, false, &stamp(CLIENT)).0, Ok(CLIENT));
+        }
+        let refused = admit(&mut a, &msg, false, &stamp(CLIENT)).0;
+        assert_eq!(refused, Err(from_error(Error::NoMemory)));
+        assert_eq!(a.count(CLIENT), CONNECTIONS_PER_APP);
+    }
+}
+
 /// Hardening §4.6: the allowance is the app's, not each process's. Two processes of app 7
 /// share 64 connections, whichever sends the 65th, and whether they open on an accepted
 /// connection or `nsd` forwards for them on `outgoing`; app 8 is not affected.

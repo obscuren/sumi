@@ -13,6 +13,12 @@
 //!   (its test argument `exit_after_commit 1`, ruling R62). The held file's next read must
 //!   answer an error within [`HELD_ERROR_WAIT`] (not hang). A new open, retried for up to
 //!   [`REOPEN_WAIT`] while `kurafsd` restarts, finds [`NOTE_2`] there: `restart_seen`.
+//! - **The open allowance** (Task 9, item 7; after the restart, so `kurafsd` never stops
+//!   again, ruling R62): it opens `note` [`OPENS`] times and holds them all: `opens held 256`.
+//!   The next open must be refused by `kurafsd`'s allowance (`OutOfMemory`, the admission's
+//!   `NoMemory`). Then it closes them all, and one more open, retried for up to
+//!   [`AFTER_CLOSE_WAIT`] while `kurafsd` reads the closes, must work: only then `257th
+//!   refused`, so the line also says `kurafsd` kept serving.
 //!
 //! On any failure it logs `FAILED: {what}` and exits 1. Exit codes: 0 the second boot passed;
 //! 1 a step failed; 2 no log handle. The first boot does not exit.
@@ -44,6 +50,11 @@ const HELD_ERROR_WAIT: Duration = Duration::from_secs(2);
 const REOPEN_WAIT: Duration = Duration::from_secs(5);
 /// How long between tries.
 const RETRY: Duration = Duration::from_millis(50);
+/// How many opens of `note` it holds at once: `kurafsd`'s allowance per app (its
+/// `OPENS_PER_APP`).
+const OPENS: usize = 256;
+/// How long the open after closing them all is retried while `kurafsd` reads the closes.
+const AFTER_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// Byte `i` of the file `data` (stage 2's pattern).
 fn pattern(i: u64) -> u8 {
@@ -145,6 +156,37 @@ fn restart(log: Handle) -> Result<(), String> {
     }
 }
 
+/// The open allowance (module docs).
+fn allowance(log: Handle) -> Result<(), String> {
+    let mut held = Vec::with_capacity(OPENS);
+    for i in 1..=OPENS {
+        let f = fs::File::open(path("note")).map_err(|e| format!("open {i} of note: {e}"))?;
+        held.push(f);
+    }
+    let _ = debug_format(log, format_args!("opens held {}", held.len()));
+    match fs::File::open(path("note")) {
+        Err(e) if e.kind() == ErrorKind::OutOfMemory => {}
+        Err(e) => {
+            return Err(format!(
+                "open {} of note: {e} (not the allowance)",
+                OPENS + 1
+            ));
+        }
+        Ok(_) => return Err(format!("open {} of note was let through", OPENS + 1)),
+    }
+    drop(held);
+    let start = Instant::now();
+    loop {
+        match fs::File::open(path("note")) {
+            Ok(_) => return Ok(()),
+            Err(e) if start.elapsed() >= AFTER_CLOSE_WAIT => {
+                return Err(format!("open of note after closing {OPENS}: {e}"));
+            }
+            Err(_) => std::thread::sleep(RETRY),
+        }
+    }
+}
+
 fn run(log: Handle) -> Result<&'static str, String> {
     let start = Instant::now();
     while fs::metadata(HOME).is_err() {
@@ -160,7 +202,9 @@ fn run(log: Handle) -> Result<&'static str, String> {
             read_back()?;
             let _ = debug_write(log, "read back passed");
             restart(log)?;
-            Ok("restart_seen")
+            let _ = debug_write(log, "restart_seen");
+            allowance(log)?;
+            Ok("257th refused")
         }
     }
 }

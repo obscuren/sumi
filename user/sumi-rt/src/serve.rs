@@ -12,10 +12,10 @@
 //!   [`is_trusted_node`]; plan 7d Task 1): the other end of each only the namespace service
 //!   holds ([`trusted`]). Anywhere else any client could have written it.
 //! - **Caps** (spec §10.2, hardening §4.6): at most [`CONNECTIONS_PER_APP`] connections per
-//!   client app (the app of the trusted `on_behalf_of`, of the stamp elsewhere; connections the
-//!   program hands the server with [`Server::adopt`] count too); beyond that `NoMemory`. So the
-//!   opens `nsd` forwards on a node connection (`/admin/devices`' control connections) count
-//!   for each opener's app.
+//!   client app, or the allowance given to [`Server::with_allowance`] (the app of the trusted
+//!   `on_behalf_of`, of the stamp elsewhere; connections the program hands the server with
+//!   [`Server::adopt`] count too); beyond that `NoMemory`. So the opens `nsd` forwards on a
+//!   node connection (`/admin/devices`' control connections) count for each opener's app.
 //! - **Shedding** (spec §7.4): a connection whose reply write fails (`ShouldWait`: the
 //!   client's queue is full; `NoMemory`: its job cannot pay; or its peer is gone) is closed
 //!   and the handler told.
@@ -178,15 +178,22 @@ fn close_all(handles: &[Handle]) {
 }
 
 impl Server {
-    /// A server for `outgoing`, watched on `port` (which the program owns and may share).
+    /// A server for `outgoing`, watched on `port` (which the program owns and may share),
+    /// allowing [`CONNECTIONS_PER_APP`] connections per app.
     pub fn new(port: Handle, outgoing: Handle) -> Result<Server, Error> {
+        Server::with_allowance(port, outgoing, CONNECTIONS_PER_APP)
+    }
+
+    /// [`Server::new`] allowing `per_app` connections per app instead (phase 10 stage 3, item
+    /// 7: `kurafsd` allows 256, its cost per connection measured).
+    pub fn with_allowance(port: Handle, outgoing: Handle, per_app: usize) -> Result<Server, Error> {
         wait_async(outgoing, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_BASE)?;
         Ok(Server {
             port,
             outgoing: Some(outgoing),
             conns: BTreeMap::new(),
             node_conns: BTreeSet::new(),
-            admission: Admission::new(),
+            admission: Admission::with_cap(per_app),
             next: KEY_BASE + 1,
             buf: vec![0u8; MSG_MAX_BYTES],
             stalled: BTreeSet::new(),
@@ -213,8 +220,8 @@ impl Server {
     /// Serves `end`, the server end of a connection the program made itself (no `Open` came
     /// for it), as an accepted connection counted for `app` like an admitted open; returns its
     /// key, which the handler sees in its requests. `NoMemory` if `app` is at its cap
-    /// ([`CONNECTIONS_PER_APP`]), or the error of watching it; on an error `end` is the
-    /// caller's still, and nothing is counted.
+    /// ([`CONNECTIONS_PER_APP`], or the server's allowance), or the error of watching it; on an
+    /// error `end` is the caller's still, and nothing is counted.
     pub fn adopt(&mut self, end: Handle, app: u64) -> Result<u64, Error> {
         if !self.admission.adopt(app) {
             return Err(Error::NoMemory);
