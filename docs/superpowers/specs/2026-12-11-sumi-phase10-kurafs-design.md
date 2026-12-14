@@ -1161,3 +1161,14 @@ and an earlier section differ, the entry holds.
     `var/state/kurafsd/test-exit` (made by `kurafsd` in the change set just before that commit)
     is absent, so a restarted instance never exits again. `kura.conf` uses
     `exit_after_commit 1`, since boot 2's first commit is its only sync.
+32. **`kurafsd` does not hold `/dev/blk0` alone yet (stage 3's final review, R81; §7.1).**
+    §7.1's "`kurafsd` holds `/dev/blk0`" is not exclusive: `sumi-blk` opens a client for any open
+    on its node, writable with `dir::WRITE`, and every view that keeps `/dev` whole can open one.
+    In `user/conf/services.conf` those are `dispd`, `ramfsd`, `logind`, `privd`, `devdemo` (which
+    reads `blk0` at every normal boot) and the apps supervisor's subtree: each can read the raw
+    pool, `service/accountd`'s hashes included, and write under `kurafsd`. The session and `sudo`
+    views keep only `/dev/rtc0`, so no user path reaches it. Whether `kurafsd` takes `blk0`
+    exclusively, or the `/dev` keeps narrow (and `devdemo` stops reading `blk0`), is the owner's
+    decision, to settle before stage 4 serves `/sys` from the same disk (the phase's follow-ups,
+    docs/superpowers/plans/2026-12-14-sumi-phase10-followups.md). Until then K9 and A1 hold for
+    paths only.

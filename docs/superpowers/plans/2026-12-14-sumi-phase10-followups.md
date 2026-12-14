@@ -13,17 +13,21 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
 
 ## Stage 3: for the owner
 
-- **The first `cargo xtask run` after the merge makes `run/disk.img`** and seeds it (R61): the build never ran it end to end. If it does not open as a Kura disk of this version it is renamed `run/disk.img.old`. See also minor T3-m2 (a transient error on a good disk renames it too) before trusting the disk with real data.
+- **The first `cargo xtask run` after the merge makes `run/disk.img`** and seeds it (R61): the build never ran it end to end. If it is no Kura disk of this version (no partition table, no Kura partition or label, a format this build does not know) it is renamed `run/disk.img.old`. A disk that does not open for another reason (a read or permission error, damage) is left as it is, and an existing `run/disk.img.old` is never replaced: xtask stops and says what to move (the final fix wave closed T3-m2).
+- **After the first `cargo xtask run`, two inputs on the Mac no longer reach the running system** (C5, C7): edits to `conf/accounts.local` (the accounts live in `accountd`'s storage on `run/disk.img`; the file seeds only a new disk) and to the image's `console.conf` timezone (`/etc/console.conf` on the disk wins over `/boot/etc/console.conf`). Change them on Sumi (`useradd`, `passwd`, `sudo` over `/etc/console.conf`), or start a new disk.
+- **`/home` lost `ramfsd`'s per-user quarter** (F2) until stage 5's system reserve: one user can fill the pool, after which `useradd` and `passwd` answer `IO` (`accountd`'s save fails) and the `/etc` copies fail to be written.
+- **Raw `/dev/blk0` is reachable from every view that keeps `/dev` whole** (R81; spec §23 entry 32). `sumi-blk` makes a client of any open, writable with `dir::WRITE`, so `dispd`, `ramfsd`, `logind`, `privd`, `devdemo` (which reads `blk0` at every normal boot) and the apps supervisor's subtree can read the raw pool, `service/accountd`'s hashes included, and write under `kurafsd`. No user path reaches it (the session and `sudo` views keep only `/dev/rtc0`). The decision: give `kurafsd` exclusive hold of `blk0` (for example `sumi-blk` admitting one client, or a node only `kurafsd`'s view keeps), or narrow the `/dev` keeps of those services and drop `devdemo`'s `blk0` read. Settle it before stage 4 serves `/sys` from the same disk; until then A1 and K9 hold for paths only.
 - **The no-pool fallback is a RAM Kura pool, not `ramfsd`'s `/home`** (R64): it departs from the literal pick, keeps its intent, and costs one memory-disk type to change.
 - The owner's hashes are in `target/sumi/kura.img` as they are in the ESP (R78).
 
 ## Stage 4: snapshots, quota, sealed volumes
 
+- **Before `/sys` is served from the pool, settle who may open `/dev/blk0`** (R81; "Stage 3: for the owner").
 - **Sealed volumes take writes** (T6-m1). Nothing refuses a change in a `VolumeKind::Sealed` volume, in the tree or the library. Unreachable in stage 3, since only `home/*`, `etc` and `var` are served. Before `/sys` is served, refuse every change in a sealed volume in `sumi-kurafs-serve` (spec K5, which has no invariant entry yet).
 - **A service volume's freed blocks zeroed on release** (spec §21 item 2): the library does it (K-S1); the "never snapshotted" half holds trivially until there are snapshots. Stage 4 must keep service volumes out of every snapshot.
 - **Snapshots of home files are charged to no one** (Kura has no per-user quota). The §6.3 limits and the quota belong with the snapshots.
 - **`GET_SNAPSHOT` by copy** (R59) is replaced by frozen versions; `GET_VMO` and `GET_SLICE` stay `UNSUPPORTED` until then. Links, `CLONE`, `INTEGRITY` and `VERSIONS` are not in stage 3.
-- `make_home`'s ownership scan walks every `File` volume (R55). On a large pool it needs an owner index.
+- `make_home`'s ownership scan walks every `File` volume (R55), a page at a time and stopping at the first object found (final review E), but still every object of a uid that owns none. On a large pool it needs an owner index.
 
 ## Stage 5: the `kura` tool and events
 
@@ -53,7 +57,7 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
 - `accountd` and `ramfsd` could use `keep_reserve` too. Only `kurafsd` (and the test `crashy`) do.
 - `privd`'s `HOMES_NS` (60 s) was sized for `ramfsd`'s 43 000-node quarter; measure a removal of a Kura volume (T10-m3).
 - `sumi-config` does not refuse a supervisor `bind` scope covering `STORAGE_NODE` or `/admin/homes` (T11-m6); no shipped configuration does it.
-- `NORMAL_BOOT_FAIL_ON` and the login boots' fail lists lack `kurafsd`'s fallback and commit-failed lines (T10-m1, T10-m2, T8-m3): a failure there waits out the 60 s timeout.
+- `NORMAL_BOOT_FAIL_ON` lacks `kurafsd`'s fallback line `no pool on blk0` (T10-m1): a RAM fallback on the normal boot waits out the 60 s timeout. A failed commit and every other exit 5 of `kurafsd` fail fast already: `init` logs `kurafsd crashed`, which `KURA_BOOT_2_FAIL_ON`, `LOGIN_BOOT_FAIL_ON` and `FUDE_BOOT_FAIL_ON` name (T8-m3 and T10-m2 closed, R82).
 - `/var/log` and `/var/state` are `0755`, root's, readable in every session (T13-m2): review what a future writer puts there.
 - The `storage` start handle carries `init`'s stamp (uid 0) (T11-m3): before services get their own uids it must carry the service's.
-- Final-review candidates still open when this was written: T3-m2 (`run/disk.img` renamed on any open error), T7-m1 (two more `NO_SPACE` after `rm` on a full disk, R71), T12-m1 (`read_to_end` leaving hash bytes unzeroed), T12-m7 (`undo()` missing in two `accountd` branches), T14-m4 (p3 lost its exit-status check).
+- Final-review candidates still open: T7-m1 (two more `NO_SPACE` after `rm` on a full disk, R71) and T12-m1 (`read_to_end` leaving hash bytes unzeroed). The final fix wave closed T3-m2 (`run/disk.img` renamed on any open error), T12-m7 (`undo()` missing in two `accountd` branches) and T14-m4 (p3 lost its exit-status check).
