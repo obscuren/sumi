@@ -16,7 +16,7 @@ use sumi_blit::Format;
 use sumi_config::console::Settings;
 use sumi_glyphs::GlyphCache;
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::input::Events;
+use sumi_proto::input::DeviceMessage;
 use sumi_proto::screen::{
     self, ATTACH, Attach, Attached, BORROW, Back, Borrowed, DAMAGE, Damage, FORMAT_8, Front, Input,
     Lost, PRESENT, Present, Presented, Regained, SET_MARK, SET_PALETTE, SET_USER, SetMark,
@@ -173,6 +173,7 @@ struct Device {
     retry_at: Option<u64>,
     /// A failed open was logged in this outage (once per device per outage, T4-M5).
     failure_said: bool,
+    generation: u64,
 }
 
 /// Everything the loop works on.
@@ -748,6 +749,7 @@ fn run() -> u8 {
                 conn: None,
                 retry_at: None,
                 failure_said: false,
+                generation: 0,
             },
             Device {
                 path: "/dev/mouse0",
@@ -756,6 +758,7 @@ fn run() -> u8 {
                 conn: None,
                 retry_at: None,
                 failure_said: false,
+                generation: 0,
             },
         ],
         wall_s: 0,

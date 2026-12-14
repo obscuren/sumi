@@ -105,6 +105,12 @@ pub(super) fn check(
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
     let restored = format!("screendump {} -f png", dir.join("restored.png").display());
+    let samples = ["moved", "pressed", "returned", "reopened", "released"];
+    let paths = samples.map(|n| dir.join(format!("{n}.ppm")));
+    let shots = paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let pressed = format!("screendump {} -f png", dir.join("pressed.png").display());
     if control {
         steps.extend([
             Forbid {
@@ -116,7 +122,7 @@ pub(super) fn check(
         ]);
     } else {
         // Refuse to accept a stale capture if HMP cannot write a new one.
-        for path in [&ppm, &recovery] {
+        for path in [&ppm, &recovery].into_iter().chain(&paths) {
             if path.exists() {
                 fs::remove_file(path).map_err(|e| e.to_string())?;
             }
@@ -157,6 +163,38 @@ pub(super) fn check(
             },
             Monitor(&capture),
             Monitor(&png),
+            Pause(500),
+            Monitor("sendkey f7"),
+            Expect {
+                tag: "windowd",
+                text: "completed frames=1",
+            },
+            Monitor("sendkey f9"),
+            Expect {
+                tag: "windowd",
+                text: "bench complete",
+            },
+            Pause(200),
+            Monitor("sendkey f8"),
+            Expect {
+                tag: "windowd",
+                text: "bench complete",
+            },
+            Pause(200),
+            Await {
+                tag: "dispd",
+                text: "seat copy read=1848 wrote=1848",
+            },
+            Monitor("mouse_move 80 36"),
+            Expect {
+                tag: "windowd",
+                text: "mouse receipt to copy",
+            },
+            Monitor(&shots[0]),
+            Monitor("sendkey f6"),
+            Monitor("mouse_button 1"),
+            Monitor(&shots[1]),
+            Monitor(&pressed),
         ]);
     }
     steps.extend([
@@ -174,6 +212,7 @@ pub(super) fn check(
                 tag: "windowd",
                 text: "desk presented",
             },
+            Monitor(&shots[2]),
         ]);
     }
     steps.extend([
@@ -186,11 +225,36 @@ pub(super) fn check(
     ]);
     if !control {
         steps.extend([
+            // The mouse is still physically down across both switches and
+            // the actual driver restart. It must not latch on first motion.
+            Type("devctl restart i8042\n"),
+            Expect {
+                tag: "dispd",
+                text: "prompt on 1",
+            },
+            Type("sumi-test-password\n"),
+            Expect {
+                tag: "privd",
+                text: "devices.restart i8042 for shelltest: granted (password)",
+            },
+            Await {
+                tag: "dispd",
+                text: "keyboard open again",
+            },
+            Await {
+                tag: "dispd",
+                text: "mouse open again",
+            },
             Monitor("sendkey ctrl-alt-f6"),
             Expect {
                 tag: "windowd",
                 text: "desk presented",
             },
+            Monitor("mouse_move -10 8"),
+            Monitor(&shots[3]),
+            Monitor("mouse_button 0"),
+            Monitor("sendkey spc"),
+            Monitor(&shots[4]),
             Monitor("sendkey f10"),
             Expect {
                 tag: "windowd",
@@ -235,7 +299,16 @@ pub(super) fn check(
         &place.console,
     )?;
     if !control {
-        for path in [ppm, recovery] {
+        let center = (0, 0, false, 0);
+        let mut captures = vec![(ppm, center), (recovery, center)];
+        captures.extend(paths.into_iter().zip([
+            (80, 36, false, 0),
+            (80, 36, true, 1),
+            (80, 36, false, 1),
+            (70, 44, false, 1),
+            (70, 44, false, 2),
+        ]));
+        for (path, scene) in captures {
             let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             check_desk(
                 &bytes,
@@ -244,7 +317,9 @@ pub(super) fn check(
                 } else {
                     (1280, 800)
                 },
-            )?;
+                Some(scene),
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
     Ok(())
@@ -252,24 +327,68 @@ pub(super) fn check(
 
 // Independently pin the design palette and geometry. Check the entire desk,
 // including the final scanline. The row needs both a face and the trusted seal.
-fn check_desk(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+fn check_desk(
+    bytes: &[u8],
+    expected: image::Resolution,
+    scene: Option<(usize, usize, bool, u8)>,
+) -> Result<(), String> {
     let (w, h, rgb) = qemu::ppm(bytes)?;
     if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
         return Err(format!("unexpected screen {w}x{h}"));
     }
     let (desk, row) = rgb.split_at(w * (h - 30) * 3);
-    if let Some(i) = desk
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .position(|p| *p != [0x8f, 0x8e, 0x89])
-    {
-        return Err(format!(
-            "wrong desk colour at {},{}: {:?}",
-            i % w,
-            i / w,
-            &desk[i * 3..i * 3 + 3]
-        ));
+    // Independent golden masks, one pair of paper / ink bitsets per row.
+    const MASK: [[u16; 2]; 21] = [
+        [1, 0],
+        [3, 0],
+        [5, 2],
+        [9, 6],
+        [17, 14],
+        [33, 30],
+        [65, 62],
+        [129, 126],
+        [257, 254],
+        [513, 510],
+        [1025, 1022],
+        [2049, 2046],
+        [4097, 4094],
+        [16129, 254],
+        [305, 206],
+        [553, 454],
+        [581, 386],
+        [1091, 896],
+        [1153, 768],
+        [896, 0],
+        [256, 0],
+    ];
+    for (i, p) in desk.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        let mut want = [0x8f, 0x8e, 0x89];
+        if let Some((dx, dy, down, marker)) = scene {
+            if (24..56).contains(&x) && (24..56).contains(&y) {
+                want = match marker {
+                    1 => [0x37, 0x5d, 0x28],
+                    2 => [0x6b, 0x4f, 0x10],
+                    _ => want,
+                };
+            }
+            let col = x.wrapping_sub(w / 2 + dx);
+            let line = y.wrapping_sub((h - 30) / 2 + dy);
+            if col < 14 && line < MASK.len() {
+                for (k, mask) in MASK[line].iter().enumerate() {
+                    if mask & (1 << col) != 0 {
+                        want = if (k == 0) ^ down {
+                            [0xd8, 0xd7, 0xd2]
+                        } else {
+                            [0x26, 0x26, 0x24]
+                        };
+                    }
+                }
+            }
+        }
+        if *p != want {
+            return Err(format!("pixel {x},{y} {p:?}, expected {want:?}"));
+        }
     }
     for (name, c) in [
         ("face", [0xc9, 0xc8, 0xc3]),
@@ -291,11 +410,11 @@ mod tests {
         let mut ppm = b"P6\n4 32\n255\n".to_vec();
         let start = ppm.len();
         ppm.extend([0x8f, 0x8e, 0x89].repeat(4 * 32));
-        assert!(check_desk(&ppm, (4, 32)).is_err());
+        assert!(check_desk(&ppm, (4, 32), None).is_err());
         ppm[start + 24..start + 33]
             .copy_from_slice(&[0xc9, 0xc8, 0xc3, 0xb8, 0x43, 0x2e, 0xd3, 0xd2, 0xcd]);
-        assert!(check_desk(&ppm, (4, 32)).is_ok());
+        assert!(check_desk(&ppm, (4, 32), None).is_ok());
         ppm[start + 23] ^= 1;
-        assert!(check_desk(&ppm, (4, 32)).is_err());
+        assert!(check_desk(&ppm, (4, 32), None).is_err());
     }
 }

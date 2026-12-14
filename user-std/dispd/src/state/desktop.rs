@@ -54,8 +54,25 @@ impl State {
             enabled: foreground && !self.boxed(DESKTOP),
         })
     }
+    /// With a new decoder, a typematic make may be tagged as a press.
+    /// Require a physical break for controls still down at disconnect.
+    pub fn disconnected(&mut self) {
+        self.blocked_keys
+            .extend(self.held.keys().copied().filter(|k| *k < 256));
+        self.device_lost();
+    }
+    /// In-band loss: the decoder still tracks held keys and sends repeats.
+    pub fn reset_reader(&mut self, mouse: bool) {
+        if mouse {
+            self.buttons_down = 0;
+        } else {
+            self.blocked_keys.clear();
+        }
+        self.device_lost();
+    }
     pub fn device_lost(&mut self) {
         self.release_held(self.front, self.last_ns);
+        self.held.clear();
         self.mods = Modifiers::default();
         self.reset_desktop();
     }
@@ -73,7 +90,7 @@ impl State {
     pub(super) fn desktop_input(&mut self, e: ScreenInput) {
         if !self.boxed(DESKTOP) {
             if self.desktop.input.len() >= MAX_INPUTS {
-                self.reset_desktop();
+                self.input_lost();
             } else {
                 self.desktop.input.push(e);
             }
@@ -100,6 +117,10 @@ impl State {
         })
     }
     pub fn input_lost(&mut self) {
+        if self.front == DESKTOP {
+            self.held.clear();
+            self.mods = Modifiers::default();
+        }
         self.reset_desktop();
     }
 }

@@ -269,6 +269,12 @@ pub struct State {
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
     /// `dispd`'s own keys, or a key whose screen was switched away from and got its release).
     held: BTreeMap<u16, Option<u8>>,
+    // Physical history survives switches; logical ownership does not. After
+    // a driver restart a held control can look like a brand new press.
+    blocked_keys: std::collections::BTreeSet<u16>,
+    buttons_down: u8,
+    buttons_owned: u8,
+    repeat_backspace: bool,
     /// The log screen's count of unseen warnings (spec §7.4).
     unseen: u32,
     /// The time of the latest input event (for the releases an admin box sends).
@@ -286,6 +292,10 @@ impl State {
             front: 1,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
+            blocked_keys: Default::default(),
+            buttons_down: 0,
+            buttons_owned: 0,
+            repeat_backspace: false,
             unseen: 0,
             last_ns: 0,
             out: Vec::new(),
@@ -460,15 +470,60 @@ impl State {
         }
     }
 
+    /// Route an ordered device message, with reset scoped to the reader
+    /// that lost physical history. Both devices share one logical seat.
+    pub fn device_message(&mut self, message: input::DeviceMessage, mouse: bool) {
+        match message {
+            input::DeviceMessage::Events(events) => {
+                for e in &events.events {
+                    self.input(e);
+                }
+            }
+            input::DeviceMessage::Reset(_) => self.reset_reader(mouse),
+        }
+    }
+
     /// An input event from the keyboard or the mouse.
     pub fn input(&mut self, e: &InputEvent) {
         self.last_ns = e.time_ns;
         let boxed = self.boxed(self.front);
         if e.kind != input::KEY {
+            if e.kind == input::BUTTON {
+                if !(1..=3).contains(&e.code) {
+                    return;
+                }
+                let bit = 1 << (e.code - 1);
+                match e.value {
+                    1 if self.buttons_down & bit == 0 => {
+                        self.buttons_down |= bit;
+                        if !boxed {
+                            self.buttons_owned |= bit;
+                        }
+                    }
+                    0 => {
+                        self.buttons_down &= !bit;
+                        if self.buttons_owned & bit == 0 {
+                            return;
+                        }
+                        self.buttons_owned &= !bit;
+                    }
+                    _ => return,
+                }
+            }
             // The mouse does nothing to an admin box.
             if !boxed {
                 self.forward(e, self.front);
             }
+            return;
+        }
+        if self.blocked_keys.contains(&e.code) {
+            if e.value == 0 {
+                self.blocked_keys.remove(&e.code);
+            }
+            return;
+        }
+        // Never set a modifier whose release cannot be tracked.
+        if !self.held.contains_key(&e.code) && (e.value != 1 || self.held.len() >= HELD_MAX) {
             return;
         }
         self.mods.update(e.code, e.value);
@@ -486,6 +541,9 @@ impl State {
                 }
                 if boxed {
                     self.hold(e.code, None);
+                    if e.code == crate::keys::usage::BACKSPACE {
+                        self.repeat_backspace = true;
+                    }
                     self.box_key(e.code);
                     return;
                 }
@@ -495,7 +553,14 @@ impl State {
                 }
             }
             value => {
-                if value == 2 && boxed && e.code == crate::keys::usage::BACKSPACE {
+                if value == 0 && e.code == crate::keys::usage::BACKSPACE {
+                    self.repeat_backspace = false;
+                }
+                if value == 2
+                    && boxed
+                    && self.repeat_backspace
+                    && e.code == crate::keys::usage::BACKSPACE
+                {
                     self.box_key(e.code);
                 }
                 let owner = if value == 0 {
@@ -548,6 +613,10 @@ impl State {
     /// Sends a release of every key still held for screen `n` to where its input goes now
     /// (its borrower or its program), and notes the keys as no one's.
     fn release_held(&mut self, n: u8, time_ns: u64) {
+        if n == self.front {
+            self.buttons_owned = 0;
+            self.repeat_backspace = false;
+        }
         let to = self.destination(n);
         let mut released = Vec::new();
         for (&code, owner) in &mut self.held {

@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**14 December 2026 · 9.2 in progress · Milestone A ready for review**
+**14 December 2026 · 9.2 in progress · Milestone B ready for review**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -90,10 +90,11 @@ Never substitute a broad job, device or namespace grant to make a test pass.
 [Detailed 9.2 implementation plan](2026-12-14-sumi-phase9_2-first-window.md) · Tasks 1–14 deliver four interactive milestones.
 
 [Milestone A record and launch instructions](2026-12-14-sumi-phase9_2-milestone-a.md).
-The desk, switching and foreground recovery work in QEMU. Await owner
-review before starting B.
+[Milestone B record, controls and measurements](2026-12-14-sumi-phase9_2-milestone-b.md).
+The pointer, recovery and partial redraw path run in QEMU. Await hands-on
+review before starting C.
 
-1. [ ] **A · Desk (1–5).** Establish budgets, authority and protocol tests.
+1. [x] **A · Desk (1–5).** Establish budgets, authority and protocol tests.
    Boot the isolated QEMU image early. Register a dedicated F6 channel and
    demonstrate a switchable empty desk while preserving trusted display control.
 2. [ ] **B · Pointer (6–7).** Prove reliable input reset from driver to seat.

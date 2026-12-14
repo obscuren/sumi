@@ -32,6 +32,7 @@ pub(super) struct Seat {
     copy: Presentation,
     blocked: Option<u64>,
     retry: u64,
+    sampled_partial: bool,
 }
 impl Seat {
     fn read(
@@ -120,6 +121,7 @@ impl Display {
             copy: Presentation::default(),
             blocked: None,
             retry: 0,
+            sampled_partial: false,
         });
         Ok(Reply {
             bytes,
@@ -203,6 +205,24 @@ impl Display {
         if result.is_err() {
             self.retire();
             return;
+        }
+        // At most two samples per test seat. Count actual reads in step,
+        // independently of the compositor's requested damage.
+        if self.settings.test_log_frames
+            && result == Ok(true)
+            && let Some(shown) = seat.copy.owed.as_ref().filter(|s| s.presented)
+        {
+            let partial = seat.copy.read_bytes <= 4096;
+            if shown.submission == 1 || (partial && !seat.sampled_partial) {
+                seat.sampled_partial |= partial;
+                let _ = debug_format(
+                    self.log,
+                    format_args!(
+                        "seat copy read={} wrote={}",
+                        seat.copy.read_bytes, seat.copy.written_bytes
+                    ),
+                );
+            }
         }
         match seat.copy.flush(
             &mut self.state,

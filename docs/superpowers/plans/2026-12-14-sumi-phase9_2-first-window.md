@@ -8,13 +8,12 @@ resize it, switch to a console, come back and close it. Repeat with the other
 event delivery API. Kill the client, stall the compositor and restart the
 display service in separate runs. F1–F5 and F12 must remain recoverable.
 
-**Status.** The empty F6 desk is ready for hands-on review.
-The [Milestone A record](2026-12-14-sumi-phase9_2-milestone-a.md) lists
-the commands, observations, resource bounds and remaining coverage.
-Checked items refer to the current milestone. Application protocol and
-lifecycle checks are host fixtures until the independent client exists.
-Keep the remaining pressure and fault-injection checks open.
-No pointer or application work has started.
+**Status.** The [Milestone B pointer](2026-12-14-sumi-phase9_2-milestone-b.md)
+is ready for hands-on review. The [Milestone A record](2026-12-14-sumi-phase9_2-milestone-a.md)
+covers the underlying seat and resource bounds. The B measurements use
+charged synthetic surfaces. Application protocol and lifecycle checks
+remain host fixtures. Client routing, window interactions, pressure and
+fault injection remain open for C and D. Stop here for review.
 The [master plan](2026-12-14-sumi-phase9-desktop-master.md) sets the stage
 boundary. The [graphical API](../specs/2026-12-14-sumi-phase9_1-graphical-api-design.md)
 and [application lifecycle](../specs/2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
@@ -448,37 +447,40 @@ tests, `crates/sumi-proto/src/input.rs`, [driver adapter](../../../user/sumi-rt/
 `user/i8042/src/main.rs`, `dispd/src/program/devices.rs`, seat state, outbox
 and `windowd` input handling. Audit all readers of the existing event batches.
 
-- [ ] Reproduce loss before fixing it. Have a button press reach the reader,
+- [x] Reproduce loss before fixing it. Have a button press reach the reader,
   lose its release at the driver's pending bound and separately at failed
   channel send. Stop generating input. Demonstrate why a sequence gap on
   the next physical event alone is insufficient.
-- [ ] Add a reliable, per-reader reset barrier, proposed `InputReset` with
+- [x] Add a reliable, per-reader reset barrier, `InputReset` with
   increasing generation on the ordered device channel. Pin a compatible
   encoding, update both peers and test unknown messages. Keep the existing
   event batch layout where possible. A new connection starts with clean state.
-- [ ] On first lost transition, invalidate queued unsent deltas and record
+- [x] On first lost transition, invalidate queued unsent deltas and record
   reset debt independently of the full queue. Do not send post-loss input
   ahead of the barrier. Rearm on writable or a bounded retry timer even when
   no device interrupt follows. On persistent failure retire and reopen the
   reader through a defined disconnect path. If the driver adapter cannot
   close an individual reader, retain the owed reset and paced retry until
   delivery or peer closure. Never clear debt merely because a flush ran.
-- [ ] Reset logical modifiers, key owners, button state, pointer capture,
-  drag and shortcuts. Keep enough physical press history in the driver
-  to suppress autorepeat from a held key until release. Ignore orphaned
-  repeats/releases. Require a fresh press before a drag or shortcut starts.
+- [x] Reset logical modifiers, key owners, button state and shortcuts.
+  Keep enough physical press history in the driver to suppress autorepeat
+  from a held key until release. Ignore orphaned repeats/releases.
+  Require a fresh press before a shortcut starts.
   Apply the same cancellation on reconnect and device loss. Ensure the
   console path also releases already-delivered held keys. Do not synthesize
   a command, confirmation or typed character during reset.
-- [ ] Propagate loss through `dispd` by advancing the seat epoch. Deliver
-  the reset before new input. On the client path repeat this rule for
-  `Focus` and `Input`. Keep seat-generation, input-epoch and device-reader
+- [x] Propagate loss through `dispd` by advancing the seat epoch. Deliver
+  the reset before new input. Keep seat-generation, input-epoch and device-reader
   counters distinct. Test blocked queues at each hop independently.
-- [ ] Draw a software pointer with bounded relative motion. Exercise a
+- [ ] **C, Tasks 8–10.** Repeat this rule for client `Focus` and `Input`
+  once the independent client exists.
+- [ ] **D, Task 11.** Cancel capture and drag on the same reset, and
+  require a fresh press before a drag can start.
+- [x] Draw a software pointer with bounded relative motion. Exercise a
   keyboard-controlled colour marker on the desk in the test variant. Verify
   both reserved F6 chords, plain F6 and releases across a switch. Reuse
   the real HMP input procedure in Task 12. Remove the desk marker when
-  exercising the real app scenario.
+  exercising the real app scenario in C.
 
 **Exit.** Pointer motion and keyboard feedback are visible. A last-event
 loss resets held state with no additional physical input. The first later
@@ -491,22 +493,22 @@ a blocked seat queue and a driver restart.
 `xtask/src/desktop.rs` and the fixture measurement path. Keep a complete
 software redraw as a correctness oracle and fallback.
 
-- [ ] Before optimising, measure full redraw at both resolutions. Use
+- [x] Before optimising, measure full redraw at both resolutions. Use
   synthetic client-sized charged VMOs and a fixed opaque test rectangle
   until the real client arrives. Measure 480 × 300 and 800 × 600 reads,
   cursor-sized and full-seat copies, composition of one rectangle, submit
   to copy completion and input to visible-update proxy. Repeat with real
   window traffic in Tasks 10–12.
-- [ ] Use a monotonic guest clock for input receipt and matching final
+- [x] Use a monotonic guest clock for input receipt and matching final
   framebuffer copy. Return the copy timestamp in the seat outcome for a
   presented submission. Keep host HMP/screendump timing separate. Report
   the proxy accurately. It does not measure physical scanout latency.
-- [ ] Record build, host, QEMU settings, output, stride, workload, warm-up,
+- [x] Record build, host, QEMU settings, output, stride, workload, warm-up,
   sample count, median, p95, frame rate, bytes read/written and idle redraws.
   Measure sustained movement with a controlled stream independent of the
   paced functional HMP script. Count completed frames, not input messages.
   Use the same stream for full and incremental comparisons.
-- [ ] Evaluate initial engineering targets of zero continuous idle redraws,
+- [x] Evaluate initial engineering targets of zero continuous idle redraws,
   60 FPS cursor movement, 30 FPS dragging and under 50 ms ordinary response.
   Record feasible thresholds and deviations from these targets on the measured
   machine. No assumed QEMU throughput. A static desktop must stop repainting.
@@ -520,15 +522,15 @@ software redraw as a correctness oracle and fallback.
 | Focus or frame control | Affected decoration and cursor bounds |
 | Seat entry, unknown history, damage overflow or interrupted partial copy | Full usable output |
 
-- [ ] Keep a bounded list of clipped rectangles. For distant cursor positions
+- [x] Keep a bounded list of clipped rectangles. For distant cursor positions
   keep two small rectangles. Avoid a screen-sized bounding box for an ordinary
   pointer move. Reconstruct desk, frame, content and pointer in order.
   Copy only the affected rows and spans through both services.
-- [ ] Freeze the current seat image until acknowledgement. Accumulate dirty
+- [x] Freeze the current seat image until acknowledgement. Accumulate dirty
   regions for the next image separately. Include the last presented position
   and all newly exposed pixels. After a skip or uncertain partial copy,
   invalidate history. Repaint on the next eligible epoch without a redraw loop.
-- [ ] Compare incremental and full results after every step of seeded moves,
+- [x] Compare incremental and full results after every step of seeded moves,
   overlapping damage, button changes, clipping and rapid switches. Check actual
   copy byte counts. Demonstrate a cursor-only move leaves distant pixels
   untouched. Repeat comparisons with window movement and closing in Task 11.

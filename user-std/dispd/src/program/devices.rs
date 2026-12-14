@@ -12,6 +12,7 @@ impl Display {
             let name = dev.name;
             close(&[conn]);
             dev.conn = None;
+            self.state.disconnected();
             self.say(format_args!("cannot watch the {name}: {e:?}"));
             self.later(i);
         }
@@ -52,6 +53,8 @@ impl Display {
             match ns::open(self.view, dev.path, 0, deadline_after(REOPEN_NS)) {
                 Ok((conn, _)) => {
                     dev.conn = Some(conn);
+                    dev.generation = 0;
+                    self.state.device_lost();
                     dev.failure_said = false;
                     let name = dev.name;
                     self.say(format_args!("{name} open again"));
@@ -91,9 +94,17 @@ impl Display {
                 Ok(()) => {
                     close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
                     let msg = &self.buf[..(info.bytes as usize).min(self.buf.len())];
-                    if let Ok(events) = Events::decode(msg) {
-                        for e in &events.events {
-                            self.state.input(e);
+                    if info.handles != 0 {
+                        closed = true;
+                        break;
+                    }
+                    match DeviceMessage::decode(msg, &mut self.devices[i].generation) {
+                        Ok(message) => self
+                            .state
+                            .device_message(message, self.devices[i].key == KEY_MOUSE),
+                        Err(_) => {
+                            closed = true;
+                            break;
                         }
                     }
                 }
@@ -105,7 +116,7 @@ impl Display {
             }
         }
         if closed {
-            self.state.device_lost();
+            self.state.disconnected();
             close(&[conn]);
             self.devices[i].conn = None;
             let name = self.devices[i].name;

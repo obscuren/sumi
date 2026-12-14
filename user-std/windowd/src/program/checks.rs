@@ -125,11 +125,83 @@ pub(super) fn after(log: Handle, view: Handle, deadline: u64) -> Result<(), Erro
 
     Ok(())
 }
-pub(super) fn detach(batch: &SeatInput) -> bool {
-    // HID keyboard page, F10. Only an unmodified press.
+fn press(batch: &SeatInput, code: u16) -> bool {
+    // HID keyboard page. Only an unmodified press.
     batch
         .input
         .events
         .iter()
-        .any(|e| e.kind == sumi_proto::input::KEY && e.code == 0x43 && e.value == 1 && e.mods == 0)
+        .any(|e| e.kind == sumi_proto::input::KEY && e.code == code && e.value == 1 && e.mods == 0)
+}
+
+/// All exercise controls and timing live on the disposable image only.
+#[derive(Default)]
+pub(super) struct Diagnostics {
+    pub stream: bench::Stream,
+    completed: u64,
+    motion: Option<u64>,
+    measured: bool,
+}
+impl Diagnostics {
+    pub fn reset(&mut self, desk: &mut Desk) {
+        self.motion = None;
+        self.stream.cancel(desk);
+    }
+
+    pub fn input(
+        &mut self,
+        log: Handle,
+        desk: &mut Desk,
+        batch: &SeatInput,
+        layout: &AttachedDesktop,
+    ) -> bool {
+        if press(batch, 0x43) {
+            return true;
+        }
+        if press(batch, 0x40) {
+            let _ = debug_format(log, format_args!("completed frames={}", self.completed));
+        }
+        let motion = batch
+            .input
+            .events
+            .iter()
+            .any(|e| e.kind == sumi_proto::input::REL && e.code <= 1);
+        if motion && self.stream.active() {
+            self.stream.cancel(desk);
+        }
+        if desk.idle() {
+            if motion && !self.measured {
+                self.motion = Some(sumi_rt::clock_get());
+            } else if (press(batch, 0x41) || press(batch, 0x42))
+                && layout.width >= 904
+                && layout.height >= 680
+            {
+                desk.force_full = press(batch, 0x42);
+                self.stream
+                    .start(batch.epoch, desk.cursor_x() + 8 < layout.width);
+            }
+        }
+        false
+    }
+
+    pub fn complete(&mut self, log: Handle, end: u64, desk: &mut Desk) {
+        self.completed += 1;
+        if let Some(start) = self.motion.take() {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "mouse receipt to copy {} us",
+                    end.saturating_sub(start) / 1000
+                ),
+            );
+            self.measured = true;
+        }
+        self.stream.complete(log, end, desk);
+    }
+    pub fn no_submission(&mut self, desk: &Desk) {
+        // A clamped move may produce no visible change.
+        if desk.idle() {
+            self.motion = None;
+        }
+    }
 }

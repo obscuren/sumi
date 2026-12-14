@@ -457,7 +457,13 @@ fn main() -> i64 {
         }
     };
     loop {
-        let packet = match port_wait(port, WAIT_FOREVER) {
+        let deadline = driver.server.retry_at().unwrap_or(WAIT_FOREVER);
+        if deadline != WAIT_FOREVER && clock_get() >= deadline {
+            driver.server.flush();
+            continue;
+        }
+        let packet = match port_wait(port, deadline) {
+            Err(sumi_rt::Error::TimedOut) => continue,
             Ok(p) => p,
             Err(e) => {
                 let _ = debug_format(log, format_args!("port_wait failed: {e:?}"));

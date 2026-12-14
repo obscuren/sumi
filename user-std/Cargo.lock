@@ -824,8 +824,10 @@ dependencies = [
 name = "windowd"
 version = "0.1.0"
 dependencies = [
+ "dispd",
  "sumi-abi",
  "sumi-blit",
+ "sumi-input",
  "sumi-proto",
  "sumi-rt",
  "sumi-style",

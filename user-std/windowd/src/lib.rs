@@ -1,9 +1,13 @@
-//! Milestone A: the desk is the only layer. A submitted buffer is
-//! immutable until its own SeatShown, even after an epoch change.
-use sumi_proto::screen::{Damage, Rect};
-use sumi_proto::window::{AttachedDesktop, SeatDamage, SeatShown, SeatState};
+//! Single-flight desk compositor. The pending scene may change while the
+//! seat VMO is frozen. Only the matching acknowledgement advances history.
+mod damage;
+mod render;
+use render::Scene;
+use sumi_proto::input::{BUTTON, REL};
+#[cfg(feature = "desktop-tests")]
+use sumi_proto::screen::Rect;
+use sumi_proto::window::{AttachedDesktop, SeatDamage, SeatInput, SeatShown, SeatState};
 use sumi_proto::{BAD_MESSAGE, Status};
-use sumi_style::DESK;
 
 pub const MAX_PAGES: u64 = 2194;
 pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
@@ -18,9 +22,16 @@ pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
 pub struct Desk {
     current: Option<SeatState>,
     last: u64,
-    outstanding: Option<(u64, u64)>,
-    dirty: bool,
+    outstanding: Option<(u64, u64, Scene)>,
+    presented: Option<Scene>,
+    scene: Option<Scene>,
+    suspended: bool,
+    #[cfg(feature = "desktop-tests")]
+    pub fixture: Vec<u32>,
+    #[cfg(feature = "desktop-tests")]
+    pub force_full: bool,
 }
+
 impl Desk {
     pub fn state(&mut self, state: SeatState) -> Result<(), Status> {
         if self
@@ -30,17 +41,70 @@ impl Desk {
         {
             return Err(BAD_MESSAGE);
         }
-        self.dirty = state.enabled;
+        if let Some(scene) = &mut self.scene {
+            scene.buttons = 0;
+        }
+        self.suspended = !state.enabled;
+        self.presented = None;
         self.current = Some(state);
         Ok(())
     }
     pub fn accepts(&self, epoch: u64) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|s| s.epoch == epoch && s.enabled)
+        !self.suspended
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|s| s.epoch == epoch && s.enabled)
     }
+    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) {
+        if !self.accepts(batch.epoch) {
+            return;
+        }
+        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
+        for e in &batch.input.events {
+            match (e.kind, e.code) {
+                (REL, 0) => scene.x = scene.x.saturating_add_signed(e.value).min(layout.width - 1),
+                (REL, 1) => {
+                    scene.y = scene
+                        .y
+                        .saturating_add_signed(e.value)
+                        .min(layout.height - 1)
+                }
+                (BUTTON, 1..=3) => {
+                    let bit = 1 << (e.code - 1);
+                    match e.value {
+                        1 => scene.buttons |= bit,
+                        0 => scene.buttons &= !bit,
+                        _ => {}
+                    }
+                }
+                // Plain F6 and Space. No action on a release or repeat.
+                #[cfg(feature = "desktop-tests")]
+                (sumi_proto::input::KEY, 0x3f | 0x2c) if e.value == 1 && e.mods == 0 => {
+                    scene.marker = (scene.marker + 1) % 3;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "desktop-tests")]
+    pub fn cursor_x(&self) -> u32 {
+        self.scene.map_or(0, |s| s.x)
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn idle(&self) -> bool {
+        self.outstanding.is_none()
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn set_fixture(&mut self, rect: Option<Rect>) {
+        if let Some(scene) = &mut self.scene {
+            scene.tile = rect;
+        }
+    }
+
     pub fn shown(&mut self, msg: SeatShown) -> Result<bool, Status> {
-        let Some((id, epoch)) = self.outstanding else {
+        let Some((id, epoch, scene)) = self.outstanding else {
             return Err(BAD_MESSAGE);
         };
         if id != msg.submission {
@@ -50,7 +114,13 @@ impl Desk {
         if !self.accepts(epoch) {
             return Ok(false);
         }
-        self.dirty = !msg.presented;
+        if msg.presented {
+            self.presented = Some(scene);
+        } else {
+            // Unknown copy extent. Only a fresh seat epoch may resume.
+            self.presented = None;
+            self.suspended = true;
+        }
         Ok(msg.presented)
     }
 
@@ -59,39 +129,43 @@ impl Desk {
         layout: &AttachedDesktop,
         pixels: &mut [u32],
     ) -> Result<Option<SeatDamage>, Status> {
-        if !self.dirty || self.outstanding.is_some() {
+        if self.suspended || self.outstanding.is_some() || self.current.is_none() {
             return Ok(None);
         }
         let epoch = self.current.as_ref().ok_or(BAD_MESSAGE)?.epoch;
         if mapping_len(layout) != Some(pixels.len() as u64 * 4) {
             return Err(BAD_MESSAGE);
         }
-        let pixel = sumi_blit::Format {
-            red_shift: layout.red_shift,
-            green_shift: layout.green_shift,
-            blue_shift: layout.blue_shift,
+        let scene = *self.scene.get_or_insert_with(|| Scene::center(layout));
+        if self.presented == Some(scene) {
+            return Ok(None);
         }
-        .pixel(DESK.0, DESK.1, DESK.2);
-        for row in pixels.chunks_exact_mut(layout.stride as usize) {
-            row[..layout.width as usize].fill(pixel);
+        let history = self.presented;
+        #[cfg(feature = "desktop-tests")]
+        let history = if self.force_full { None } else { history };
+        let damage = damage::between(layout, history, scene);
+        if damage.rects.is_empty() {
+            return Ok(None);
+        }
+        for &rect in &damage.rects {
+            scene.draw(
+                layout,
+                pixels,
+                rect,
+                #[cfg(feature = "desktop-tests")]
+                &self.fixture,
+            );
         }
         self.last = self.last.checked_add(1).ok_or(BAD_MESSAGE)?;
-        self.outstanding = Some((self.last, epoch));
-        self.dirty = false;
+        self.outstanding = Some((self.last, epoch, scene));
         Ok(Some(SeatDamage {
             epoch,
             submission: self.last,
-            damage: Damage {
-                rects: vec![Rect {
-                    x: 0,
-                    y: 0,
-                    w: layout.width,
-                    h: layout.height,
-                }],
-            },
+            damage,
         }))
     }
 }
+
 #[cfg(test)]
 mod lifecycle;
 #[cfg(test)]

@@ -12,6 +12,8 @@ use sumi_rt::{
 use windowd::{Desk, MAX_PAGES, mapping_len};
 
 #[cfg(feature = "desktop-tests")]
+mod bench;
+#[cfg(feature = "desktop-tests")]
 mod checks;
 
 const START_NS: u64 = 10_000_000_000;
@@ -85,6 +87,9 @@ fn run(log: Handle, view: Handle) -> Result<(), Error> {
     let port = port_create()?;
     let mut desk = Desk::default();
     let mut ready = false;
+    let mut first = true;
+    #[cfg(feature = "desktop-tests")]
+    let mut diagnostics = checks::Diagnostics::default();
     loop {
         wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
         let packet = port_wait(port, if ready { WAIT_FOREVER } else { deadline })?;
@@ -101,6 +106,9 @@ fn run(log: Handle, view: Handle) -> Result<(), Error> {
         match Header::decode(msg).map_err(invalid)?.ordinal {
             SeatState::OP => {
                 let state = SeatState::decode(msg).map_err(invalid)?;
+                #[cfg(feature = "desktop-tests")]
+                diagnostics.reset(&mut desk);
+                first = true;
                 desk.state(state).map_err(invalid)?;
                 if !ready {
                     let _ = debug_format(
@@ -114,11 +122,16 @@ fn run(log: Handle, view: Handle) -> Result<(), Error> {
                 }
             }
             SeatShown::OP if ready => {
-                if desk
-                    .shown(SeatShown::decode(msg).map_err(invalid)?)
-                    .map_err(invalid)?
-                {
-                    let _ = debug_write(log, "desk presented");
+                let shown = SeatShown::decode(msg).map_err(invalid)?;
+                #[cfg(feature = "desktop-tests")]
+                let end = shown.time_ns;
+                if desk.shown(shown).map_err(invalid)? {
+                    if first {
+                        first = false;
+                        let _ = debug_write(log, "desk presented");
+                    }
+                    #[cfg(feature = "desktop-tests")]
+                    diagnostics.complete(log, end, &mut desk);
                 }
             }
             SeatInput::OP if ready => {
@@ -127,18 +140,26 @@ fn run(log: Handle, view: Handle) -> Result<(), Error> {
                     continue;
                 }
                 #[cfg(feature = "desktop-tests")]
-                if checks::detach(&batch) {
+                if diagnostics.input(log, &mut desk, &batch, &layout) {
                     let _ = debug_write(log, "test detach");
                     handle_close(end)?;
                     return Ok(());
                 }
+                desk.input(&layout, &batch);
             }
             _ => return Err(Error::Invalid),
         }
+        #[cfg(feature = "desktop-tests")]
+        diagnostics.stream.next(&mut desk, &layout)?;
         if let Some(frame) = desk.paint(&layout, pixels).map_err(invalid)? {
             let n = frame.encode(&mut buf).map_err(invalid)?;
             // One outstanding submission. A failed send retires this seat.
+            #[cfg(feature = "desktop-tests")]
+            diagnostics.stream.submit(&frame);
             channel_write(end, &buf[..n], &[])?;
+        } else {
+            #[cfg(feature = "desktop-tests")]
+            diagnostics.no_submission(&desk);
         }
     }
 }

@@ -20,6 +20,11 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-blit = { path = "../../crates/sumi-blit" }
 sumi-style = { path = "../../crates/sumi-style" }
 
+[dev-dependencies]
+dispd = { path = "../dispd" }
+sumi-input = { path = "../../crates/sumi-input" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 sumi-abi = { path = "../../crates/sumi-abi" }

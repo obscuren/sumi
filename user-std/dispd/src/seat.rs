@@ -11,6 +11,9 @@ pub struct Presentation {
     rect: usize,
     row: usize,
     pub owed: Option<SeatShown>,
+    /// Successful source reads and destination writes for this submission.
+    pub read_bytes: u64,
+    pub written_bytes: u64,
 }
 
 impl Presentation {
@@ -60,6 +63,8 @@ impl Presentation {
             return Err(BAD_MESSAGE);
         }
         self.last = frame.submission;
+        self.read_bytes = 0;
+        self.written_bytes = 0;
         self.work = Some(frame);
         self.rect = 0;
         self.row = 0;
@@ -75,7 +80,7 @@ impl Presentation {
         &mut self,
         state: &SeatState,
         target: Target<'_>,
-        read: impl FnOnce(u64, &mut [u8]) -> Result<(), Status>,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Status>,
         now: impl FnOnce() -> u64,
     ) -> Result<bool, Status> {
         let Some(work) = self.work.as_ref() else {
@@ -94,25 +99,39 @@ impl Presentation {
                 .checked_mul(4)
                 .filter(|n| *n != 0 && *n <= STRIP_BYTES)
                 .ok_or(BAD_MESSAGE)?;
-            let count = (STRIP_BYTES / row_bytes).min(r.h as usize - self.row);
+            let count = (STRIP_BYTES / row_bytes)
+                .min(r.h as usize - self.row)
+                .min(64);
             let start = r.y as usize + self.row;
             let x = r.x as usize;
             let end = x + r.w as usize;
-            let len = (count - 1) * width + r.w as usize;
+            // A narrow rectangle must never fetch the gaps between rows.
+            // Contiguous strips retain the single-read full repaint path.
+            let span = r.w as usize;
+            let len = count * span;
             scratch.resize(len, 0);
             // SAFETY: exactly len initialized u32 words, exclusively borrowed
             // until the kernel finishes the read. All bit patterns are valid.
             let bytes = unsafe {
                 std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), len * 4)
             };
-            read(((start * width + x) * 4) as u64, bytes)?;
+            if span == width {
+                read((start * width * 4) as u64, bytes)?;
+                self.read_bytes += bytes.len() as u64;
+            } else {
+                for (i, b) in bytes.chunks_exact_mut(span * 4).enumerate() {
+                    read((((start + i) * width + x) * 4) as u64, b)?;
+                    self.read_bytes += b.len() as u64;
+                }
+            }
             for row in 0..count {
                 let dst = (start + row) * pitch;
-                let src = row * width;
+                let src = row * span;
                 fb.get_mut(dst + x..dst + end)
                     .ok_or(BAD_MESSAGE)?
                     .copy_from_slice(&scratch[src..src + r.w as usize]);
             }
+            self.written_bytes += (len * 4) as u64;
             self.row += count;
             if self.row == r.h as usize {
                 self.row = 0;
@@ -185,6 +204,7 @@ mod tests {
             foreground: true,
             enabled: true,
         };
+        let mut reads = vec![];
         assert_eq!(p.submit(frame(), 4, 2, 1), Err(BAD_MESSAGE));
         p.submit(frame(), 4, 3, 1).unwrap();
         assert_eq!(p.submit(frame(), 4, 3, 1), Err(BUSY));
@@ -198,7 +218,7 @@ mod tests {
                     scratch: &mut scratch
                 },
                 |offset, b| {
-                    assert_eq!(offset, 4);
+                    reads.push((offset, b.len()));
                     b.fill(0);
                     Ok(())
                 },
@@ -206,6 +226,8 @@ mod tests {
             )
             .unwrap()
         );
+        assert_eq!((p.read_bytes, p.written_bytes), (24, 24));
+        assert_eq!(reads, [(4, 8), (20, 8), (36, 8)]);
         for row in fb.chunks(6).take(3) {
             assert_eq!(row, [42, 0, 0, 42, 42, 42]);
         }

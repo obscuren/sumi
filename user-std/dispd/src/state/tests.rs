@@ -599,7 +599,7 @@ fn prompt_interrupts_a_submission_and_lost_button_is_reset() {
     s.input(&InputEvent {
         time_ns: 2,
         kind: input::BUTTON,
-        code: 0,
+        code: 1,
         value: 1,
     });
     assert_eq!(s.take_input().unwrap().epoch, epoch);
@@ -699,4 +699,117 @@ fn blocked_seat_preserves_state_and_exactly_one_outcome() {
     assert!(SeatState::decode(&messages[2]).is_ok());
     s.retire_desktop();
     assert_eq!(s.front(), 1);
+}
+
+fn mouse(value: i32) -> InputEvent {
+    InputEvent {
+        kind: input::BUTTON,
+        code: 1,
+        value,
+        time_ns: 10,
+    }
+}
+
+#[test]
+fn disconnected_controls_need_a_break_even_with_a_new_decoder() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.input(&key(4, 1));
+    s.input(&mouse(1));
+    s.take();
+    s.disconnected();
+    let released = keys_to(&s.take(), 101);
+    assert_eq!(released, [(4, 0), (usage::LEFT_SUPER, 0)]);
+    s.device_lost(); // reopen
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.input(&key(4, 1));
+    s.input(&key(4, 2));
+    s.input(&mouse(1));
+    s.input(&mouse(0));
+    s.input(&key(usage::LEFT_SUPER, 0));
+    s.input(&key(4, 0));
+    assert!(s.take().is_empty());
+    chord(&mut s, &[4]);
+    assert_eq!(keys_to(&s.take(), 101), [(4, 1), (4, 0)]);
+}
+
+#[test]
+fn blocked_button_release_resets_before_motion_and_drops_orphan_repeats() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::{SeatInput, SeatState};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 0);
+    s.sent_state();
+    let mut p = Presentation::default();
+    let mut buf = [0; 2048];
+    s.input(&mouse(1));
+    s.input(&key(usage::LEFT_SUPER, 1));
+    let before = s.take_input().unwrap().epoch;
+    s.input(&mouse(0));
+    assert!(
+        p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
+            .is_err()
+    );
+    let reset = s.pending_state().unwrap();
+    assert!(reset.epoch > before);
+    assert!(
+        p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
+            .is_err()
+    );
+    assert_eq!(s.pending_state(), Some(reset.clone()));
+    s.input(&key(usage::LEFT_SUPER, 2));
+    s.input(&key(usage::LEFT_SUPER, 0));
+    s.input(&mouse(0));
+    s.input(&InputEvent {
+        kind: input::REL,
+        code: 0,
+        value: 1,
+        time_ns: 12,
+    });
+    let mut sent = vec![];
+    p.flush(
+        &mut s,
+        &mut buf,
+        |b| {
+            sent.push(b.to_vec());
+            Ok(())
+        },
+        || "bad",
+    )
+    .unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(SeatState::decode(&sent[0]).unwrap(), reset);
+    let input = SeatInput::decode(&sent[1]).unwrap();
+    assert_eq!(input.epoch, reset.epoch);
+    assert_eq!(input.input.events.len(), 1);
+    assert_eq!(input.input.events[0].kind, input::REL);
+    assert_eq!(input.input.events[0].mods, 0);
+}
+
+#[test]
+fn in_band_reset_cannot_invoke_a_shortcut_or_confirm_a_prompt() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.input(&key(usage::LEFT_SUPER, 1));
+    s.reset_reader(false);
+    s.input(&key(usage::LEFT_SUPER, 2));
+    chord(&mut s, &[usage::F6]);
+    assert_eq!(s.front(), 1);
+    let asked = Asked {
+        program: "test".into(),
+        user: "guest".into(),
+        action: "check".into(),
+    };
+    assert_eq!(s.prompt(7, &[0; 16], asked), OK);
+    chord(&mut s, &[4]);
+    s.take();
+    s.reset_reader(false);
+    for code in [usage::BACKSPACE, usage::ENTER, 4] {
+        s.input(&key(code, 2));
+        s.input(&key(code, 0));
+    }
+    assert_eq!(s.shown_box(1).unwrap().typed, 1);
+    assert!(s.take().is_empty());
 }

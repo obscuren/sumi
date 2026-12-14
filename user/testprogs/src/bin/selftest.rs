@@ -198,7 +198,7 @@ use sumi_proto::devices::{self, ACTION_RESTART, Grant, List, ListReply, Restart}
 use sumi_proto::dir;
 use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
-use sumi_proto::input::{self, Events, InputEvent};
+use sumi_proto::input::{self, DeviceMessage, InputEvent};
 use sumi_proto::keeper::Keep;
 use sumi_proto::rtc::{GetTime, Time};
 use sumi_proto::startup::{FLAG_SECURE, Startup};
@@ -1816,7 +1816,7 @@ fn restart_mid_io(env: &Env, ctl: Handle) -> Result<usize, String> {
     Ok(BLK_MAX_CLIENTS * READS_IN_FLIGHT - done)
 }
 
-/// Reads every `Events` message queued on `conn` into `into`; `Err` on anything else.
+/// A loss invalidates the input trace being checked by the self-test.
 fn read_events(conn: Handle, into: &mut Vec<InputEvent>) -> Result<(), String> {
     let mut buf = vec![0u8; HEADER_LEN + 1 + 16 * input::MAX_EVENTS];
     // Bounded: a reader that never runs dry is a driver gone wrong.
@@ -1827,9 +1827,17 @@ fn read_events(conn: Handle, into: &mut Vec<InputEvent>) -> Result<(), String> {
             Ok(()) => {
                 close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
                 let msg = &buf[..(info.bytes as usize).min(buf.len())];
-                let events =
-                    Events::decode(msg).map_err(|s| format!("not an Events message: {}", st(s)))?;
-                into.extend(events.events);
+                if info.handles != 0 {
+                    return Err("handles on input channel".to_string());
+                }
+                match DeviceMessage::decode(msg, &mut 0)
+                    .map_err(|s| format!("bad input: {}", st(s)))?
+                {
+                    DeviceMessage::Events(events) => into.extend(events.events),
+                    DeviceMessage::Reset(_) => {
+                        return Err("input lost during self-test".to_string());
+                    }
+                }
             }
             Err(Error::ShouldWait) => return Ok(()),
             Err(e) => return Err(format!("read events: {e:?}")),
