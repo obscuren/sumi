@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use sumi_abi::Stamp;
 use sumi_kurafs::Disk;
-use sumi_kurafs_serve::{Fs, Node};
+use sumi_kurafs_serve::{Fs, Node, SYS_VOLUME, status};
 use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
 use sumi_proto::{NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
@@ -32,15 +32,18 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 const ADMIN_NODE: &str = "admin";
 /// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
 const STORAGE_NODE: &str = "storage";
-/// The nodes of the tree its supervisor publishes: `/home` and the volumes `usr`,
-/// `applications` (phase 10 stage 4, Task 5), `etc` and `var`, each at its root.
-const TREE_NODES: [&str; 5] = ["usr", "applications", "home", "etc", "var"];
+/// The node `bin`: the directory `bin` of the volume `sys` (`/bin`, a view of `/sys/bin`).
+const BIN_NODE: &str = "bin";
+/// The nodes of the tree its supervisor publishes: the sealed volume `sys` and its directory
+/// `bin` (phase 10 stage 4, Task 7), `/home` and the volumes `usr`, `applications` (Task 5),
+/// `etc` and `var`; each volume at its root.
+const TREE_NODES: [&str; 7] = ["sys", BIN_NODE, "usr", "applications", "home", "etc", "var"];
 
 /// Where a connection is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
-    /// A node connection of the tree (`usr`, `applications`, `home`, `etc`, `var`): only
-    /// opens, below this node.
+    /// A node connection of the tree (`sys`, `bin`, `usr`, `applications`, `home`, `etc`,
+    /// `var`): only opens, below this node.
     TreeNode(Node),
     /// The `admin` node: only opens of `""`, which are homes connections.
     AdminNode,
@@ -105,9 +108,31 @@ pub struct OpenArgs<'a> {
 fn tree_node<D: Disk>(fs: &mut Fs<D>, name: &str) -> Result<Node, Status> {
     match name {
         "home" => Ok(Node::Homes),
+        BIN_NODE => sys_bin(fs),
         _ if TREE_NODES.contains(&name) => fs.volume_root(name),
         _ => Err(NOT_FOUND),
     }
+}
+
+/// The directory `bin` of the volume `sys`: one object under both names, so `/bin/x` and
+/// `/sys/bin/x` are one file (P8). Looked up once, at the publish open, as the supervisor's
+/// own (no rule: the volume is sealed, so the object never changes while `kurafsd` runs).
+/// `NOT_FOUND` without one (a pool in RAM has an empty `sys`): the open is refused and
+/// `kurafsd` serves on (P3); `NOT_DIR` if `bin` is not a directory.
+fn sys_bin<D: Disk>(fs: &mut Fs<D>) -> Result<Node, Status> {
+    let Node::In { vol, obj } = fs.volume_root(SYS_VOLUME)? else {
+        return Err(NOT_FOUND);
+    };
+    let bin = fs
+        .pool_mut()
+        .lookup(vol, obj, BIN_NODE.as_bytes())
+        .map_err(status)?
+        .ok_or(NOT_FOUND)?;
+    let node = Node::In { vol, obj: bin };
+    if fs.stat(node)?.kind != kind::DIR {
+        return Err(NOT_DIR);
+    }
+    Ok(node)
 }
 
 /// The handler's open (see the crate docs): `Ok(kind)` and the new connection in `conns`
@@ -195,7 +220,7 @@ mod tests {
 
     use sumi_abi::{Error, Handle, MAX_GROUPS, Stamp};
     use sumi_kurafs::sim::SimDisk;
-    use sumi_kurafs::{FormatOptions, Owner, Pool, VolumeKind};
+    use sumi_kurafs::{FormatOptions, ObjKind, Owner, Pool, ROOT_OBJ, VolumeKind};
     use sumi_kurafs_serve::{Fs, Node};
     use sumi_ns::admission::Admission;
     use sumi_proto::dir::{self, CREATE, NODE, WRITE};
@@ -379,6 +404,68 @@ mod tests {
         assert_eq!(got, Err(from_error(Error::AccessDenied)));
         let got = open_on(&mut fs, &mut conns, Some(4), 6, "", 0, Some(&root));
         assert_eq!(got, Ok(kind::DIR));
+    }
+
+    /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a volume `sys` both are refused
+    /// with `NOT_FOUND`; with an empty `sys` (a pool in RAM) `sys` opens and `bin` is
+    /// `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With `sys/bin/ls`, `bin` is
+    /// that directory: `ls` opened on it and `bin/ls` opened on `sys` reach one node, one
+    /// `file_id`.
+    #[test]
+    fn sys_and_bin_nodes() {
+        let sys_owner = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        let anyone = stamp(CLIENT, 1000, 0);
+        // No volume `sys`.
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        for (key, name) in [(1, "sys"), (2, "bin")] {
+            let got = open_on(&mut fs, &mut conns, None, key, name, NODE, None);
+            assert_eq!(got, Err(NOT_FOUND), "{name}");
+        }
+        assert!(conns.is_empty());
+        // An empty `sys`, sealed.
+        let pool = fs.pool_mut();
+        let vol = pool
+            .create_volume(SYS_VOLUME, [4; 16], VolumeKind::Sealed, sys_owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        let got = open_on(&mut fs, &mut conns, None, 1, "sys", NODE, None);
+        assert_eq!(got, Ok(kind::DIR));
+        let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
+        assert_eq!(got, Err(NOT_FOUND));
+        assert!(!conns.contains_key(&2));
+        // `bin` a file.
+        fs.pool_mut()
+            .create(vol, ROOT_OBJ, b"bin", ObjKind::File, sys_owner, NOW)
+            .unwrap();
+        let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
+        assert_eq!(got, Err(NOT_DIR));
+        assert!(!conns.contains_key(&2));
+        // `sys/bin/ls`.
+        let pool = fs.pool_mut();
+        pool.unlink(vol, ROOT_OBJ, b"bin", NOW).unwrap();
+        let bin = pool
+            .create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, sys_owner, NOW)
+            .unwrap();
+        pool.create(vol, bin, b"ls", ObjKind::File, sys_owner, NOW)
+            .unwrap();
+        pool.commit(NOW).unwrap();
+        let got = open_on(&mut fs, &mut conns, None, 2, "bin", NODE, None);
+        assert_eq!(got, Ok(kind::DIR));
+        assert_eq!(conns[&2].at, At::TreeNode(Node::In { vol, obj: bin }));
+        let got = open_on(&mut fs, &mut conns, Some(2), 3, "ls", 0, Some(&anyone));
+        assert_eq!(got, Ok(kind::FILE));
+        let got = open_on(&mut fs, &mut conns, Some(1), 4, "bin/ls", 0, Some(&anyone));
+        assert_eq!(got, Ok(kind::FILE));
+        let (At::Tree(a), At::Tree(b)) = (conns[&3].at, conns[&4].at) else {
+            panic!("not files of the tree");
+        };
+        assert_eq!(a, b);
+        assert_eq!(fs.stat(a).unwrap().file_id, fs.stat(b).unwrap().file_id);
     }
 
     /// Item 7: the heap one open connection costs `kurafsd`, measured with a counting

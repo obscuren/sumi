@@ -1,9 +1,9 @@
 //! `kurafsd`, the Kura Filesystem service (phase 10 stage 3; KuraFS spec §5, §6, §7): `/home`,
-//! `/etc` and `/var`, and since stage 4 `/usr` and `/applications`, from the Kura pool on
-//! `/dev/blk0`. The tree, the rule F1, homes and the commit policy are `sumi-kurafs-serve`'s
-//! (host-tested); this binary holds the wire (`conn.rs`, with its open path in `open.rs`), the
-//! shared versions (`versions.rs`), the block adapter (`blk.rs`), the memory disk (`mem.rs`),
-//! the clock and the commit timer.
+//! `/etc` and `/var`, and since stage 4 `/usr`, `/applications`, and `/sys` and `/bin` (the
+//! sealed volume `sys`, Task 7), from the Kura pool on `/dev/blk0`. The tree, the rule F1,
+//! homes and the commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the
+//! wire (`conn.rs`, with its open path in `open.rs`), the shared versions (`versions.rs`), the
+//! block adapter (`blk.rs`), the memory disk (`mem.rs`), the clock and the commit timer.
 //!
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
@@ -20,13 +20,16 @@
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
 //!    any, nothing when every home is there.
-//! 3. **Serving.** Its supervisor publishes the nodes `usr`, `applications`, `home`, `etc`,
-//!    `var` (the tree; each but `home` a volume's root), `admin` (`/admin/homes`, the homes
-//!    protocol, unchanged from `ramfsd`'s: phase 7.6) and
-//!    `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on it, `init` sends
-//!    `OpenStorage { name }` with the server end of a new channel for each service with
-//!    `storage = own`; `kurafsd` makes the `Service` volume `service/NAME` (`0/0/0o700`) if it
-//!    is missing and serves the end as a node connection on that volume's root
+//! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,
+//!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `bin` the
+//!    directory `bin` of `sys`, so `/bin/x` and `/sys/bin/x` are one file; without that
+//!    directory, as in a pool in RAM, the node's open is refused with `NOT_FOUND` and the rest
+//!    is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
+//!    phase 7.6) and `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on
+//!    it, `init` sends `OpenStorage { name }` with the server end of a new channel for each
+//!    service with `storage = own`; `kurafsd` makes the `Service` volume `service/NAME`
+//!    (`0/0/0o700`) if it is missing and serves the end as a node connection on that volume's
+//!    root
 //!    (`Server::adopt_node`, trusted as `home` is: `init` gives the client end to `nsd` as an
 //!    add of the service's view, at `/var/private/NAME`): `storage for {name} opened`. The
 //!    identity of each connection is `ramfsd`'s rule (`Who::for_open`): the trusted stamp of
@@ -503,6 +506,7 @@ mod program {
             return ExitCode::from(3);
         };
         server.set_log(log);
+        let _ = debug_write(log, "serving /sys /bin /usr /applications");
         // The shared versions' two quotas (R88); without them every start pays for its copy.
         let versions = code.and_then(|code| match VersionStore::new(code) {
             Ok(store) => Some(store),

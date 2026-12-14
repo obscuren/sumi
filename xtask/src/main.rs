@@ -670,17 +670,15 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "1 users, 2 groups (from storage)",
     },
-    // The system image's file service (phase 7.7 Task 3): `/sys`, and `/bin`.
-    qemu::Step::Seen {
-        tag: "sysfsd",
-        text: "serving ",
-    },
     // The homes on Kura (phase 10 stage 3, Task 10): the pool on the boot's Kura disk, and a
     // home for root, the one account, made in it.
     qemu::Step::Seen {
         tag: "kurafsd",
         text: "pool on blk0 at commit",
     },
+    // `/sys` and `/bin` from the sealed volume `sys` (phase 10 stage 4, Task 7; `sysfsd`
+    // before), with `/usr` and `/applications`.
+    KURAFSD_SERVING,
     qemu::Step::Seen {
         tag: "kurafsd",
         text: "homes made: 1",
@@ -692,6 +690,13 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     },
     LOGIN_PROMPT,
 ];
+
+/// `kurafsd`'s line once its tree is up (phase 10 stage 4, Task 7): `/sys` and `/bin` from the
+/// sealed volume `sys`, with `/usr` and `/applications`, after `pool on blk0 at commit`.
+const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
+    tag: "kurafsd",
+    text: "serving /sys /bin /usr /applications",
+};
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -1806,12 +1811,9 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "4 users, 5 groups (from storage)",
     },
-    // Phase 7.7 Task 3: the system image's file service, which the sessions' views keep
-    // (`/sys`, `/bin`).
-    qemu::Step::Seen {
-        tag: "sysfsd",
-        text: "serving ",
-    },
+    // `/sys` and `/bin`, which the sessions' views keep, from the sealed volume `sys` (phase
+    // 10 stage 4, Task 7; the system image's file service before, phase 7.7 Task 3).
+    KURAFSD_SERVING,
     // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24),
     // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
     qemu::Step::Seen {
@@ -1966,7 +1968,8 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // Plan 7d Task 3: `std` writes files as `test` under /home/test and /tmp, and is refused
     // `guest`'s home and /boot (invariant F1). Phase 7.7 Task 3: the system image in a
     // session's view: `/sys` and `/bin` read, never written (invariant N11); a `Stat`'s ids
-    // name the file (P8); a file's object is a read-only slice of the image (N11, M12).
+    // name the file (P8); a file's object is read-only (N11, M12): since phase 10 stage 4
+    // (Task 7) the frozen version `kurafsd` holds of a file of the sealed volume `sys`.
     qemu::Step::Type("stdfs\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -1983,6 +1986,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  sys_slice passed",
+    },
+    // Phase 10 stage 4, Task 7 (P8; Review Focus 2): `/bin/ls` and `/sys/bin/ls` are one file
+    // of the volume `sys`, one version.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  bin_and_sys_bin_agree passed",
     },
     // Phase 7.8 Task 5 (invariants F1, F2, J13; Review Focus 3 and 5): `ramfsd` hands out no
     // file as an object (`GetSlice` and `GetVmo` stay `UNSUPPORTED`), but a frozen snapshot
@@ -2574,8 +2583,7 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "logscreen crashed"),
     ("init", "accountd crashed"),
     ("init", "ramfsd crashed"),
-    ("init", "sysfsd crashed"),
-    ("init", "sysfsd ended"),
+    ("init", "kurafsd ended"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
     ("init", "privd crashed"),
@@ -2748,6 +2756,8 @@ const FUDE_LOGIN: &[qemu::Step] = &[
         tag: "accountd",
         text: "4 users, 5 groups (from storage)",
     },
+    // `/sys` and `/bin` from Kura (phase 10 stage 4, Task 7).
+    KURAFSD_SERVING,
     qemu::Step::Seen {
         tag: "kurafsd",
         text: "homes made: 4",
@@ -4288,12 +4298,12 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
     },
 ];
 
-/// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`])
-/// and the Kura boot's, a failed commit or an end of `kurafsd`.
+/// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`],
+/// an end of `kurafsd` among them since phase 10 stage 4, Task 7) and the Kura boot's failed
+/// commit.
 fn login_persist_fail_on(second: bool) -> Vec<(&'static str, &'static str)> {
     let mut fail = fail_on(FUDE_BOOT_FAIL_ON);
     fail.push(("kurafsd", " failed: "));
-    fail.push(("init", "kurafsd ended"));
     if second {
         // A home made again means the first boot's homes were lost.
         fail.push(("kurafsd", "homes made"));
@@ -6921,8 +6931,7 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "logscreen crashed"),
     ("init", "accountd crashed"),
     ("init", "ramfsd crashed"),
-    ("init", "sysfsd crashed"),
-    ("init", "sysfsd ended"),
+    ("init", "kurafsd ended"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
     ("init", "privd crashed"),
@@ -8545,6 +8554,38 @@ mod tests {
         for steps in [LOGIN_BOOT, FUDE_LOGIN] {
             assert!(seen(steps, "kurafsd", "homes made: 4"));
             assert!(seen(steps, "ramfsd", tmp));
+        }
+    }
+
+    /// Phase 10 stage 4, Task 7: `/sys` and `/bin` are `kurafsd`'s in the normal, login and
+    /// fude boots, which wait for its line after the pool's; no script waits for `sysfsd`, and
+    /// the login and fude boots fail on `kurafsd` crashing or ending, never on `sysfsd`.
+    #[test]
+    fn sys_and_bin_are_kurafsds() {
+        let serving = "serving /sys /bin /usr /applications";
+        let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
+            steps.iter().any(
+                |s| matches!(s, qemu::Step::Seen { tag: g, text: t } if *g == tag && *t == text),
+            )
+        };
+        for steps in [NORMAL_BOOT, LOGIN_BOOT, FUDE_LOGIN] {
+            assert!(seen(steps, "kurafsd", serving));
+            assert!(!steps.iter().any(|s| matches!(
+                s,
+                qemu::Step::Seen { tag: "sysfsd", .. } | qemu::Step::Expect { tag: "sysfsd", .. }
+            )));
+        }
+        let at = |text: &str| {
+            NORMAL_BOOT
+                .iter()
+                .position(|s| matches!(s, qemu::Step::Seen { tag: "kurafsd", text: t } if *t == text))
+                .unwrap()
+        };
+        assert!(at("pool on blk0 at commit") < at(serving));
+        for fail in [LOGIN_BOOT_FAIL_ON, FUDE_BOOT_FAIL_ON] {
+            assert!(fail.contains(&("init", "kurafsd crashed")));
+            assert!(fail.contains(&("init", "kurafsd ended")));
+            assert!(!fail.iter().any(|(_, text)| text.contains("sysfsd")));
         }
     }
 

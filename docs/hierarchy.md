@@ -13,19 +13,19 @@ owner's request ("we need to begin standardising those rules"), during the Kura 
 
 Markers: [decided] the owner's decision; [proposal] the designer's, open to correction. "Phase 10"
 means the Kura Filesystem (spec `superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md`); until
-it is built, `/sys` is the system image (`sysfsd`) and the paths that need Kura do not exist yet;
-`/home`, `/etc` and `/var` are `kurafsd`'s since phase 10 stage 3 (in RAM on a disk without a
-Kura pool), and `/usr` and `/applications` since stage 4.
+it is built, the paths that need Kura do not exist yet; `/home`, `/etc` and `/var` are `kurafsd`'s
+since phase 10 stage 3 (in RAM on a disk without a Kura pool), and `/usr` and `/applications` since
+stage 4; `/sys` and `/bin` too since stage 4, Task 7 (before it, the system image's `sysfsd`).
 
 ## The system and software
 
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
 | `/boot` | the boot module's files: the programs that start the system and the rescue system | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided] |
-| `/sys` | the system: sealed, versioned | only the update service | Kura volume `sys` | 7.7 (image), phase 10 §9 [decided] |
+| `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
-| `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (today `sysfsd`) | 7.7 [decided] |
+| `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (the volume `sys`'s directory `bin`: one file under both names) | 7.7 [decided]; served from Kura since stage 4, Task 7 |
 | `/usr` | shared files added after install, as on Unix (`0755`, root's) | root, through `sudo` | `kurafsd` (Kura volume `usr`), in every session's view | phase 10 [decided]; served since stage 4, Task 5 |
 | `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins (`0755`, root's; made by xtask in a new pool, and by every `/sys` sync, when missing) | (as `/usr`) | (as `/usr`) | phase 10 [decided]; stage 4, Task 5 |
 | `/applications` | graphical programs for everyone, each in `/applications/NAME/` with its `app.toml` | admins, through `sudo` | `kurafsd` (Kura volume `applications`), in every session's view | phase 10, desktop design §9.10 [decided]; served since stage 4, Task 5 |

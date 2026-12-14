@@ -36,8 +36,9 @@
 //!   length) and the four start files. The compiler is there (phase 7.8 Task 10): the
 //!   headers (`/sys/include/stdio.h`, `sumi-posix`'s `/sys/include/sumi/interrupt.h`), TCC's
 //!   own folder (`/sys/lib/tcc/include/tccdefs.h`, `/sys/lib/tcc/libtcc1.a`), each a file
-//!   with bytes, and `/bin/cc` and `/bin/tcc` stat to one `(service_id, file_id)`: one file
-//!   of the image under two names.
+//!   with bytes, and `/bin/cc` and `/bin/tcc` hold the same bytes. Since phase 10 stage 4
+//!   (Task 7; ruling R92) they are two files of the volume `sys`, one service and two file
+//!   ids: xtask writes each second name as its own file until Kura has links or `CLONE`.
 //! - `sys_read_only`: creating `/sys/x` and `/bin/x` is `PermissionDenied`, and so is opening
 //!   `/sys/etc/image` to write; making a directory in `/sys` and removing `/sys/etc/image`
 //!   fail, and the file reads as before.
@@ -48,9 +49,16 @@
 //! - `sys_slice` (invariants N11, M12): `GetSlice` on `/sys/etc/image` answers 20 bytes and
 //!   an object of exactly one page; mapped read-only it reads the text, then zeros; it maps
 //!   executable; a writable mapping and a `vmo_write` are `AccessDenied`. 300 more
-//!   `GetSlice`s, every handle kept, are all answered (pre-flight amendment A5: the server
-//!   holds one slice a file). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
+//!   `GetSlice`s, every handle kept, are all answered, each with the file's size (since
+//!   phase 10 stage 4, Task 7, `kurafsd` serves `/sys` from the sealed volume `sys`: one
+//!   frozen version of the file, made at the first ask and answered as a duplicate of one
+//!   handle after it, so the 300 cost it no new version; that a version is made once is
+//!   `sumi-kurafs-serve`'s host test `cache_same_key_same_handle`, as this program cannot
+//!   tell two objects apart). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
 //!   and on the directory `/sys/etc` is `UNSUPPORTED`.
+//! - `bin_and_sys_bin_agree` (invariant P8; Review Focus 2): `/bin/ls` and `/sys/bin/ls`
+//!   stat to one `(service_id, file_id)` (`/bin` is `sys`'s directory `bin`), and a
+//!   `GetSlice` of each answers the same size, the file's.
 //! - `tmp_snapshot_rules` (phase 7.8 Task 5; invariants F1, F2, J13; Review Focus 3 and 5;
 //!   it was `tmp_gives_no_object`): a copy of a real program (`/bin/chello`) written to `/tmp`.
 //!   Mode `0o644`: `GetSnapshot` is `ACCESS_DENIED` and `Command` fails with
@@ -153,6 +161,7 @@ const CASES: &[Case] = &[
     ("sys_read_only", sys_read_only),
     ("sys_ids", sys_ids),
     ("sys_slice", sys_slice),
+    ("bin_and_sys_bin_agree", bin_and_sys_bin_agree),
     ("tmp_snapshot_rules", tmp_snapshot_rules),
     ("sys_start", sys_start),
     ("tmp_start", tmp_start),
@@ -497,14 +506,25 @@ fn sys_tree() -> Result<(), String> {
             ));
         }
     }
-    // `cc` is a second name of `tcc` (ruling 78-D11): one file of the image, one id.
+    // `cc` is a second name of `tcc` (ruling 78-D11): the same bytes. On Kura (phase 10 stage
+    // 4, ruling R92) xtask writes it as a file of its own, as Kura has no links yet: one
+    // service, two file ids.
     let (cc, tcc) = (stat_raw("/bin/cc")?, stat_raw("/bin/tcc")?);
-    if (cc.service_id, cc.file_id) != (tcc.service_id, tcc.file_id) || tcc.file_id == 0 {
+    if cc.service_id != tcc.service_id
+        || cc.file_id == tcc.file_id
+        || tcc.file_id == 0
+        || cc.size != tcc.size
+    {
         return Err(format!(
-            "/bin/cc is {:?}, /bin/tcc {:?}: not one file",
+            "/bin/cc is {:?} of {} bytes, /bin/tcc {:?} of {}",
             (cc.service_id, cc.file_id),
-            (tcc.service_id, tcc.file_id)
+            cc.size,
+            (tcc.service_id, tcc.file_id),
+            tcc.size
         ));
+    }
+    if ok(fs::read("/bin/cc"), "read /bin/cc")? != ok(fs::read("/bin/tcc"), "read /bin/tcc")? {
+        return Err("/bin/cc and /bin/tcc hold other bytes".into());
     }
     Ok(())
 }
@@ -682,12 +702,18 @@ fn sys_slice() -> Result<(), String> {
         })();
         close(&[slice]);
         checked?;
-        // Asked again and again, every handle kept: all answered (one slice a file there).
+        // Asked again and again, every handle kept: all answered, each the file (one frozen
+        // version of it, which `kurafsd` holds and answers duplicates of).
         let mut kept = Vec::new();
         let mut asked = Ok(());
         for i in 0..300 {
             match file::get_slice(conn, deadline_after(ANSWER_NS)) {
-                Ok((Some(slice), _)) => kept.push(slice),
+                Ok((Some(slice), size)) => {
+                    kept.push(slice);
+                    if size != IMAGE_TEXT.len() as u64 {
+                        asked = Err(format!("GetSlice {i} says {size} bytes"));
+                    }
+                }
                 Ok((None, _)) => asked = Err(format!("GetSlice {i} gave no object")),
                 Err(s) => asked = Err(format!("GetSlice {i}: {}", StatusName(s))),
             }
@@ -727,6 +753,45 @@ fn sys_slice() -> Result<(), String> {
         "remove /tmp/stdfs.slice",
     )?;
     refused
+}
+
+/// The size a `GetSlice` on a new connection to `path` answers (its object closed).
+fn slice_size(path: &str) -> Result<u64, String> {
+    let (conn, _) = open_raw(path)?;
+    let got = file::get_slice(conn, deadline_after(ANSWER_NS));
+    close(&[conn]);
+    match got.map_err(named(&format!("GetSlice {path}")))? {
+        (Some(slice), size) => {
+            close(&[slice]);
+            Ok(size)
+        }
+        (None, _) => Err(format!("GetSlice {path} gave no object")),
+    }
+}
+
+/// Review Focus 2 (invariant P8): one file under two names, `/bin/ls` and `/sys/bin/ls`. One
+/// `(service_id, file_id)`, and a slice of each the same size, the file's.
+fn bin_and_sys_bin_agree() -> Result<(), String> {
+    let pair = |st: &StatReply| (st.service_id, st.file_id);
+    let (bin, sys_bin) = (stat_raw("/bin/ls")?, stat_raw("/sys/bin/ls")?);
+    if pair(&bin) != pair(&sys_bin) || bin.file_id == 0 || bin.service_id == 0 {
+        return Err(format!(
+            "/bin/ls is {:?}, /sys/bin/ls {:?}: not one file",
+            pair(&bin),
+            pair(&sys_bin)
+        ));
+    }
+    if bin.kind != kind::FILE || bin.size == 0 {
+        return Err(format!("/bin/ls: kind {}, {} bytes", bin.kind, bin.size));
+    }
+    let (a, b) = (slice_size("/bin/ls")?, slice_size("/sys/bin/ls")?);
+    if a != b || a != bin.size {
+        return Err(format!(
+            "a slice of /bin/ls has {a} bytes, of /sys/bin/ls {b}; the file {}",
+            bin.size
+        ));
+    }
+    Ok(())
 }
 
 /// What `GetSlice` or `GetVmo` (`what`) answered for a file of `/tmp`: only `UNSUPPORTED`

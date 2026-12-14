@@ -1866,7 +1866,7 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 8] = [
+        const HELPERS: [&str; 9] = [
             "init",
             "supervisor",
             "nsd",
@@ -1875,6 +1875,9 @@ mod tests {
             "std-child",
             "rawcrash",
             "borrowtest",
+            // No `.conf` names it since phase 10 stage 4 (Task 7: `/sys` is `kurafsd`'s); it
+            // stays in `/boot/bin` until Task 10 retires its code.
+            "sysfsd",
         ];
         let named = conf_programs();
         for p in PROGRAMS {

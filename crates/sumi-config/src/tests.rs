@@ -739,8 +739,9 @@ fn private_only_for_init_children() {
 }
 
 /// `system_image` (phase 7.7 Task 3): the system image's handle, the one object whose pages
-/// may be mapped executable, goes only to `init`'s direct children, like the authorities; and
-/// in the shipped configurations only to `sysfsd`, which serves it.
+/// may be mapped executable, goes only to `init`'s direct children, like the authorities. In
+/// the shipped configurations nobody holds it since phase 10 stage 4 (Task 7): `sysfsd`, which
+/// served it, left them, as `/sys` comes from Kura (the grant and the image retire in Task 10).
 #[test]
 fn system_image_only_for_inits_children() {
     let config =
@@ -765,7 +766,7 @@ fn system_image_only_for_inits_children() {
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
-            &["sysfsd"][..],
+            &[] as &[&str],
         ),
         (
             "testconf/services.conf",
@@ -780,7 +781,7 @@ fn system_image_only_for_inits_children() {
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
-            &["sysfsd"],
+            &[],
         ),
     ] {
         let config = load(text).unwrap();
@@ -958,58 +959,40 @@ fn code_authority_grant_round_trips() {
     assert_eq!(grants(&words.join(" ")), Ok(config.nodes[0].grants.clone()));
 }
 
-/// The system image's file service (phase 7.7 Task 3), the same in the normal and the login
-/// boots: the image (`system_image`) and nothing else (an empty view, pre-flight amendment
-/// A15: its job holds the image handle, its log and its two nodes); `/sys` and `/bin`, which
-/// only it publishes; caps for a small tree, with a cap on its kernel memory (amendment A5:
-/// its slices' records are its own job's) and a reserve; before `ramfsd` and `logind`, whose
-/// view keeps both paths (ruling H2: a view keeps only what exists when it is derived). The
-/// services and consoles boots have no `sysfsd`, and nothing there keeps its paths.
+/// `/sys` and `/bin` (phase 10 stage 4, Task 7; the system image's file service, `sysfsd`,
+/// before), the same in the normal and the login boots: `kurafsd` alone publishes them, from
+/// the sealed volume `sys` (`/bin` is its directory `bin`), and no node is named `sysfsd`. It
+/// starts before `ramfsd`, `logind` and `privd`, whose views keep both paths as before (ruling
+/// H2: a view keeps only what exists when it is derived). The services and consoles boots have
+/// no `sysfsd`, and nothing there keeps either path.
 #[test]
-fn sysfsd_is_configured() {
+fn sys_and_bin_are_kurafsds() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
     for config in [&normal, &login] {
-        let s = config.nodes.iter().find(|n| n.name == "sysfsd").unwrap();
-        assert_eq!(s.kind, Kind::Service);
-        assert_eq!(s.parent.as_deref(), Some(ROOT));
-        assert_eq!(s.program.as_deref(), Some("/boot/bin/sysfsd"));
-        assert_eq!(s.restart, Restart::Always);
-        assert_eq!(s.grants, [Grant::SystemImage]);
-        assert!(s.ns.is_empty() && s.view_keeps().is_empty());
-        assert_eq!(s.bind, None);
-        assert!(s.args.is_empty());
-        assert_eq!(
-            s.publish,
-            [
-                ("sys".to_string(), "/sys".to_string()),
-                ("bin".to_string(), "/bin".to_string())
-            ]
-        );
-        assert_eq!(s.limits.kernel_bytes, Some(Amount::Exact(2 << 20)));
-        assert_eq!(s.limits.frames, Some(Amount::Exact(512)));
-        assert_eq!(s.limits.max_priority, Some(16));
-        assert_eq!(s.limits.reserve_frames, Some(Amount::Exact(128)));
-        assert_eq!(
-            s.limits.reserve_kernel_bytes,
-            Some(Amount::Exact(512 << 10))
-        );
+        assert!(config.nodes.iter().all(|n| n.name != "sysfsd"));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("sysfsd") < at("ramfsd") && at("sysfsd") < at("logind"));
-        let publishers: Vec<&str> = config
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.publish
-                    .iter()
-                    .any(|(_, p)| inside(p, "/sys") || inside(p, "/bin"))
-            })
-            .map(|n| n.name.as_str())
-            .collect();
-        assert_eq!(publishers, ["sysfsd"]);
-        // The login service's view keeps both, for its sessions' views.
-        let l = config.nodes.iter().find(|n| n.name == "logind").unwrap();
-        assert!(l.ns.iter().any(|p| p == "/sys") && l.ns.iter().any(|p| p == "/bin"));
+        for path in ["/sys", "/bin"] {
+            let publishers: Vec<&str> = config
+                .nodes
+                .iter()
+                .filter(|n| n.publish.iter().any(|(_, p)| inside(p, path)))
+                .map(|n| n.name.as_str())
+                .collect();
+            assert_eq!(publishers, ["kurafsd"], "{path}");
+        }
+        for name in ["ramfsd", "logind", "privd"] {
+            assert!(at("kurafsd") < at(name), "{name}");
+        }
+        // The login service's view keeps both, for its sessions' views; and so does the
+        // privilege service's, whose marked starts get `/sys` as `sys` (invariant A8).
+        for name in ["logind", "privd"] {
+            let n = config.nodes.iter().find(|n| n.name == name).unwrap();
+            assert!(
+                n.ns.iter().any(|p| p == "/sys") && n.ns.iter().any(|p| p == "/bin"),
+                "{name}"
+            );
+        }
     }
     for text in [
         include_str!("../../../user/testconf/services.conf"),
@@ -1278,7 +1261,6 @@ fn shipped_configs_load() {
             "devd",
             "dispd",
             "logscreen",
-            "sysfsd",
             "kurafsd",
             "accountd",
             "ramfsd",
@@ -1588,7 +1570,6 @@ fn accountd_is_configured() {
             "devd",
             "dispd",
             "logscreen",
-            "sysfsd",
             "kurafsd",
             "accountd",
             "ramfsd",
@@ -1686,10 +1667,11 @@ fn ramfsd_is_configured() {
 /// RAM without one), and the homes node `/admin/homes`, whose path and protocol stayed as
 /// `ramfsd` had them (`privd`'s view and code unchanged). It holds the code authority (a
 /// program copied into `~` runs from its snapshot), restarts always, keeps its reserve across
-/// restarts, and starts after `devd` (`/dev/blk0`) and `sysfsd`, before `accountd` and
-/// `ramfsd` (decision C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly
-/// `/tmp`. Since Task 11 it publishes the storage node, `storage:/admin/kurafs-storage`; since
-/// stage 4 (Task 5) the volumes `usr` and `applications` at `/usr` and `/applications`.
+/// restarts, and starts after `devd` (`/dev/blk0`), before `accountd` and `ramfsd` (decision
+/// C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly `/tmp`. Since Task
+/// 11 it publishes the storage node, `storage:/admin/kurafs-storage`; since stage 4 (Task 5)
+/// the volumes `usr` and `applications` at `/usr` and `/applications`, and (Task 7) the sealed
+/// volume `sys` at `/sys` and its directory `bin` at `/bin`: the `publish` line's final form.
 #[test]
 fn kurafsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1707,6 +1689,8 @@ fn kurafsd_is_configured() {
         assert_eq!(
             k.publish,
             [
+                ("sys".to_string(), "/sys".to_string()),
+                ("bin".to_string(), "/bin".to_string()),
                 ("usr".to_string(), "/usr".to_string()),
                 ("applications".to_string(), "/applications".to_string()),
                 ("home".to_string(), "/home".to_string()),
@@ -1721,11 +1705,19 @@ fn kurafsd_is_configured() {
         assert_eq!(k.limits.reserve_frames, Some(Amount::Exact(2048)));
         assert_eq!(k.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("devd") < at("kurafsd") && at("sysfsd") < at("kurafsd"));
+        assert!(at("devd") < at("kurafsd"));
         assert!(at("kurafsd") < at("accountd") && at("accountd") < at("ramfsd"));
         let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
-        for path in ["/home", "/etc", "/var"] {
+        for path in [
+            "/sys",
+            "/bin",
+            "/usr",
+            "/applications",
+            "/home",
+            "/etc",
+            "/var",
+        ] {
             let publishers: Vec<&str> = config
                 .nodes
                 .iter()
