@@ -37,6 +37,20 @@ impl Default for Spaces {
     }
 }
 impl Spaces {
+    pub(super) fn rows(&self, scene: &Scene) -> Vec<(Layer, u8, bool)> {
+        let mut rows = Vec::new();
+        for w in &self.history {
+            if let Some(l) = w.parked {
+                rows.push((l, w.desktop, w.minimized))
+            }
+        }
+        for l in scene.layers.iter() {
+            if let Some(w) = self.history.iter().find(|w| w.id == l.image.surface) {
+                rows.push((*l, w.desktop, w.minimized))
+            }
+        }
+        rows
+    }
     pub fn reset(&mut self) {
         self.consumed = [0; 4];
     }

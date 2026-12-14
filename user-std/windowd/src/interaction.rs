@@ -19,6 +19,7 @@ pub enum Action {
     Focus(bool),
     Close,
     Pointer(u8),
+    Shortcut(u64),
     Dismiss,
     Input(Vec<LocalInput>),
 }

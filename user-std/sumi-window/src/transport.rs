@@ -46,6 +46,8 @@ pub enum Event {
     /// Focus reset returns the pointer to free movement.
     Pointer(PointerMode),
     Gesture(Gesture),
+    Windows(desktop::Windows),
+    Shortcut(desktop::Shortcut),
     Configure(Configure),
     Redraw,
     Released(Released),
@@ -93,6 +95,7 @@ impl Window {
                 | FEATURE_ACTIVITY
                 | FEATURE_FULLSCREEN
                 | FEATURE_INPUT
+                | desktop::FEATURE_DESKTOP
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
@@ -257,6 +260,20 @@ impl Window {
                     Event::Activity(a)
                 }
                 Focus::OP => Event::Focus(Focus::decode(msg)?),
+                desktop::Windows::OP if self.desktop_supported() => {
+                    let v = desktop::Windows::decode(msg)?;
+                    if v.generation != self.generation {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::Windows(v)
+                }
+                desktop::Shortcut::OP if self.desktop_supported() => {
+                    let v = desktop::Shortcut::decode(msg)?;
+                    if v.generation != self.generation {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::Shortcut(v)
+                }
                 TextInput::OP if self.input_supported() => Event::Text(TextInput::decode(msg)?),
                 Gesture::OP if self.input_supported() => Event::Gesture(Gesture::decode(msg)?),
                 PointerMode::OP if self.input_supported() => {
@@ -527,6 +544,38 @@ impl Window {
         std::mem::forget(self._session);
         std::mem::forget(self.surface);
         Ok(())
+    }
+    fn desktop_supported(&self) -> bool {
+        self._session.is_some() && self.welcome.features & desktop::FEATURE_DESKTOP != 0
+    }
+    fn desktop_call(&mut self, encode: impl FnOnce(&mut [u8]) -> Result<usize>) -> Result<()> {
+        if !self.desktop_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut buf = [0; 96];
+        let n = encode(&mut buf)?;
+        self.request(&mut buf[..n], None).map(drop)
+    }
+    /// Results and resynchronisation notices arrive as Event::Windows.
+    pub fn observe(&mut self, query: u8, fields: u8, x: u32, y: u32) -> Result<()> {
+        let q = desktop::Observe {
+            generation: self.generation,
+            query,
+            fields,
+            x,
+            y,
+        };
+        self.desktop_call(|b| q.encode(b))
+    }
+    /// An action of zero unregisters the chord.
+    pub fn hotkey(&mut self, key: u16, mods: u16, action: u64) -> Result<()> {
+        let q = desktop::Hotkey {
+            generation: self.generation,
+            key,
+            mods,
+            action,
+        };
+        self.desktop_call(|b| q.encode(b))
     }
     pub fn input_supported(&self) -> bool {
         self.welcome.features & FEATURE_INPUT != 0

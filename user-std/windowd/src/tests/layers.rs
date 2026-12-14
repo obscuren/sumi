@@ -38,6 +38,7 @@ fn layer(surface: u64, commit: u64, x: u32, y: u32) -> Image {
         geometry: Geometry {
             mode: 1,
             bare: false,
+            role: 0,
             policy: false,
             relative: None,
             mask: Default::default(),

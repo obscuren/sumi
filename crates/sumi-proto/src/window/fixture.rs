@@ -18,6 +18,8 @@ pub const WEDGED: u32 = 0x130d;
 pub const ALPHA: u32 = 0x130e;
 pub const START_FULLSCREEN: u32 = 0x130f;
 pub const REMEMBERED: u32 = 0x1310;
+pub const PET: u32 = 0x1311;
+pub const TILER: u32 = 0x1312;
 pub const CONTROL: &str = "/test/window-control";
 pub const BASIC: &str = "/test/window";
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

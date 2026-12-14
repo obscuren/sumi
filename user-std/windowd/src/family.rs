@@ -57,6 +57,6 @@ impl Geometry {
         self.relative.map_or(id, |r| r.parent)
     }
     pub fn takes_keys(self) -> bool {
-        !self.relative.is_some_and(|r| r.role == TOOLTIP)
+        self.role == 0 && !self.relative.is_some_and(|r| r.role == TOOLTIP)
     }
 }

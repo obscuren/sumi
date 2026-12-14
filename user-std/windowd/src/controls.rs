@@ -1,0 +1,118 @@
+//! A pick consumes one physical click. The observer never receives the
+//! raw button, pointer path or an unfiltered target.
+use crate::{Action, Desk, Grab, Routing, Scene, observe::Grants};
+use sumi_proto::{
+    BUSY, Status, UNAVAILABLE,
+    screen::{ScreenInput, mods},
+    window::{AttachedDesktop, BUTTON, KEY, MOTION, desktop::*},
+};
+#[derive(Default)]
+pub(super) struct Controls {
+    pick: Option<(u64, u8)>,
+    pub answers: std::collections::BTreeMap<u64, (u8, Option<u64>)>,
+    chords: std::collections::BTreeMap<(u16, u16), (u64, u64)>,
+}
+impl Desk {
+    pub fn start_pick(&mut self, owner: u64, fields: u8) -> Result<(), Status> {
+        if self.suspended
+            || self.menu_open()
+            || self.controls.pick.is_some()
+            || self.controls.answers.contains_key(&owner)
+            || !matches!(self.grab, Grab::None)
+            || self.pointer.mode != 0
+        {
+            return Err(BUSY);
+        }
+        self.scene.as_mut().ok_or(UNAVAILABLE)?.picking = true;
+        self.controls.pick = Some((owner, fields));
+        Ok(())
+    }
+    pub fn cancel_pick(&mut self, owner: u64) -> Result<(), Status> {
+        if self.controls.pick.is_none_or(|(id, _)| id != owner) {
+            return Err(UNAVAILABLE);
+        }
+        self.end_pick();
+        Ok(())
+    }
+    pub(super) fn end_pick(&mut self) {
+        if let Some((id, f)) = self.controls.pick.take() {
+            self.controls.answers.insert(id, (f, None));
+        }
+        if let Some(scene) = self.scene.as_mut() {
+            scene.picking = false;
+        }
+    }
+    pub fn unregister_controls(&mut self, id: u64) {
+        let _ = self.cancel_pick(id);
+        self.controls.answers.remove(&id);
+        self.controls.chords.retain(|_, (owner, _)| *owner != id);
+    }
+    pub fn bind_key(&mut self, id: u64, rights: Grants, q: &Hotkey) -> Result<(), Status> {
+        let pair = (q.key, q.mods);
+        // The initial assignable set excludes all console and window chords.
+        if rights.hotkey != Some(pair)
+            || !(4..=29).contains(&q.key)
+            || q.key == 9
+            || q.mods != (mods::SUPER | mods::SHIFT)
+        {
+            return Err(UNAVAILABLE);
+        }
+        if self
+            .controls
+            .chords
+            .get(&pair)
+            .is_some_and(|(owner, _)| *owner != id)
+        {
+            return Err(BUSY);
+        }
+        if q.action == 0 {
+            self.controls.chords.remove(&pair);
+        } else {
+            self.controls.chords.insert(pair, (id, q.action));
+        }
+        Ok(())
+    }
+}
+impl Controls {
+    pub fn shortcut(&self, e: &ScreenInput) -> Option<(u64, Routing)> {
+        if e.kind != KEY || e.value != 1 {
+            return None;
+        }
+        let &(owner, action) = self.chords.get(&(e.code, e.mods))?;
+        Some((
+            owner,
+            Routing {
+                geometry: None,
+                actions: vec![Action::Shortcut(action)],
+            },
+        ))
+    }
+    pub fn intercept(&mut self, s: &mut Scene, l: &AttachedDesktop, e: &ScreenInput) -> bool {
+        let Some((owner, fields)) = self.pick else {
+            return false;
+        };
+        let selected = match (e.kind, e.code, e.value) {
+            (KEY, 0x29, 1) | (BUTTON, 2 | 3, 1) => None,
+            (BUTTON, 1, 1) => s
+                .layers
+                .iter()
+                .rev()
+                .find(|w| w.image.geometry.pick(s.x, s.y, false) != crate::state::Hit::Desk)
+                .map(|w| w.image.geometry.owner(w.image.surface)),
+            (MOTION, 0, dx) => {
+                s.x = s.x.saturating_add_signed(dx).min(l.width - 1);
+                return true;
+            }
+            (MOTION, 1, dy) => {
+                s.y = s.y.saturating_add_signed(dy).min(l.height - 1);
+                return true;
+            }
+            (MOTION | BUTTON, _, _) => return true,
+            _ => return false,
+        };
+        self.answers.insert(owner, (fields, selected));
+        self.pick = None;
+        s.picking = false;
+        true
+    }
+}

@@ -84,7 +84,7 @@ for games. Add this work on the same branch, with a separate verified commit.
 
 ## D. Public observation and management
 
-1. [ ] Test grant intersection, stale generation, overflow/resync, protected
+1. [x] Test grant intersection, stale generation, overflow/resync, protected
    filtering, cancelled picks and revocation. Encode only authorised fields
    in sumi-proto. Expose bounded operations in sumi-window. Check creator
    channel charges before adding endpoints.
@@ -317,3 +317,25 @@ used a real J press, consumed its gesture, rejected reuse, composed U+00E9
 once using Alt+apostrophe then E and released relative mode with Escape.
 The normal-size rerun also checked gesture delivery to the inspector.
 The full stage regression and final fault boot are part of D.
+
+## D1. Observation, picking and shortcut registration
+
+Use the already charged, owner-checked surface channel. An observer may
+keep its surface unmapped. No extra endpoints. A snapshot holds at most
+eight records and fits in 2048 bytes with every field present. With eight
+windows a bounded replacement on change avoids partial delta application.
+Compare filtered records before advancing a connection's revision. Under
+pressure discard the subscription and send one resync request. No hidden
+fields go on the wire. The protected UI belongs to dispd outside the stack.
+
+Pick authority is separate from passive observation. One crosshair consumes
+a click or cancels on Escape, right click, seat reset or owner death.
+Super+Shift+letter bindings require an exact chord grant and exclude F.
+A press delivers an action number. Repeats and releases stay private.
+
+83 protocol, 89 user workspace and four runner tests, Clippy and the
+cross-build passed. Cases cover stale generations, title and process changes
+invisible to a geometry subscriber, overlay revocation, pick cancellation,
+queue overflow, reserved shortcuts, owner loss and malformed records.
+The initial protocol build passed the fault boot. The management and role
+messages are reserved here. They gain handlers and real consumers in D2–D3.

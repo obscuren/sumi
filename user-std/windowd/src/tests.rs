@@ -2,6 +2,7 @@ use super::*;
 mod family;
 mod interaction;
 mod layers;
+mod observe;
 mod spaces;
 fn batch(epoch: u64, events: &[(u16, u16, i32)]) -> SeatInput {
     use sumi_proto::screen::{Input, ScreenInput};

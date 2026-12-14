@@ -5,10 +5,12 @@ pub mod budget;
 pub mod buffers;
 #[cfg(target_os = "sumi")]
 pub mod client;
+mod controls;
 mod damage;
 pub mod keyboard;
 mod layers;
 mod menu;
+pub mod observe;
 mod pointer;
 mod spaces;
 use layers::{Content, Layer, Store};
@@ -42,6 +44,7 @@ pub struct Desk {
     grab: Grab,
     pointer: pointer::Pointer,
     held: [u64; 4],
+    controls: controls::Controls,
     spaces: spaces::Spaces,
     current: Option<SeatState>,
     last: u64,
@@ -50,6 +53,7 @@ pub struct Desk {
     scene: Option<Scene>,
     suspended: bool,
     store: Store,
+    owners: std::collections::BTreeMap<u64, observe::Owner>,
     #[cfg(feature = "desktop-tests")]
     pub fixture: Vec<u32>,
     #[cfg(feature = "desktop-tests")]
@@ -67,6 +71,7 @@ impl Desk {
         self.outstanding.is_none() && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
+        self.end_pick();
         self.pointer.reset();
         self.held = [0; 4];
         self.grab = Grab::None;
@@ -144,6 +149,8 @@ impl Desk {
         }
         self.spaces.forget(id);
         self.store.remove(&id);
+        self.owners.remove(&id);
+        self.unregister_controls(id);
         if let Some(s) = &mut self.scene
             && s.layers.remove(id)
             && s.layers.top().is_none()
@@ -259,6 +266,12 @@ impl Desk {
                     .filter(|_| s.focused)
                     .map(|w| w.image.surface)
             };
+            if self.controls.intercept(scene, layout, e) {
+                if e.kind == sumi_proto::input::KEY {
+                    self.spaces.consume(e.code);
+                }
+                continue;
+            }
             let old = key(scene);
             let captured = matches!(self.grab, Grab::Client(_));
             if self.pointer.escape(scene, e, &mut self.grab, &mut routes) {
@@ -278,6 +291,11 @@ impl Desk {
                 {
                     self.held = [0; 4];
                 }
+                continue;
+            }
+            if let Some(action) = self.controls.shortcut(e) {
+                self.spaces.consume(e.code);
+                routes.push(action);
                 continue;
             }
             // A repeat or release is private to the focus interval that saw

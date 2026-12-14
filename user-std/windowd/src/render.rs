@@ -39,6 +39,7 @@ pub(super) struct Scene {
     pub menu: Option<crate::menu::Menu>,
     pub layers: crate::layers::Stack,
     pub buttons: u8,
+    pub picking: bool,
     #[cfg(feature = "desktop-tests")]
     pub marker: u8,
     #[cfg(feature = "desktop-tests")]
@@ -223,6 +224,16 @@ impl Scene {
             if let Some(span) = span(r, cursor, y) {
                 let mask = ARROW[(y - self.y) as usize];
                 for x in span {
+                    if self.picking {
+                        let a = x - self.x as usize;
+                        let b = (y - self.y) as usize;
+                        if a == 0 || b == 0 {
+                            row[x] = ink;
+                        } else if a == 1 || b == 1 {
+                            row[x] = paper;
+                        }
+                        continue;
+                    }
                     match mask.get(x - self.x as usize) {
                         Some(b'o') => row[x] = paper,
                         Some(b'#') => row[x] = ink,

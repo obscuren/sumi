@@ -210,6 +210,7 @@ message!(SeatShown, 0x844, true, 0, {
     submission: u64, presented: bool, time_ns: u64
 }, v => v.submission != 0 && v.presented == (v.time_ns != 0));
 
+pub mod desktop;
 pub mod fixture;
 
 pub const MAJOR: u16 = 1;
@@ -222,7 +223,8 @@ pub const FEATURES: u64 = FEATURE_ALPHA
     | FEATURE_SHAPE
     | FEATURE_ACTIVITY
     | FEATURE_FULLSCREEN
-    | FEATURE_INPUT;
+    | FEATURE_INPUT
+    | desktop::FEATURE_DESKTOP;
 pub const FEATURE_FULLSCREEN: u64 = 32;
 message!(RequestFullscreen,0x1212,false,0,{enabled:bool},_v=>true);
 

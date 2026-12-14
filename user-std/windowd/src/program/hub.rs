@@ -74,12 +74,12 @@ impl Hub {
             if let Some(aux) = client.child.as_ref() {
                 self.erase.push(aux.id);
             }
-            if client.mapped() {
-                if let Some(k) = client.identity {
-                    self.remembered.push((client.id, k));
-                }
-                self.erase.push(s.binding.launch);
+            if client.mapped()
+                && let Some(k) = client.identity
+            {
+                self.remembered.push((client.id, k));
             }
+            self.erase.push(s.binding.launch);
             let _ = debug_format(
                 self.log,
                 format_args!("retired launch {}", s.binding.launch),

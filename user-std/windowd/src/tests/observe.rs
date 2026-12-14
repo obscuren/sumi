@@ -1,0 +1,184 @@
+use crate::observe::*;
+use crate::tests::interaction::mapped;
+use sumi_proto::window::desktop::*;
+fn observer() -> Observer {
+    let mut o = Observer::default();
+    o.grants.fields = GEOMETRY;
+    o
+}
+fn sub() -> Observe {
+    Observe {
+        generation: 1,
+        query: SUBSCRIBE,
+        fields: GEOMETRY,
+        x: 0,
+        y: 0,
+    }
+}
+#[test]
+fn separate_pick_permission_and_overlay_revocation_keep_geometry_live() {
+    let (mut d, _) = mapped();
+    let mut o = observer();
+    o.grants.roles = 1 << OVERLAY;
+    o.query(&d, 1, &sub()).unwrap();
+    assert!(
+        o.check(
+            1,
+            &Observe {
+                query: PICK,
+                ..sub()
+            }
+        )
+        .is_err()
+    );
+    o.revoke(Grants {
+        fields: GEOMETRY,
+        ..Default::default()
+    });
+    d.remove_surface(9);
+    assert_eq!(o.changes(&d, 1, true).unwrap().unwrap().reason, UPDATE);
+}
+#[test]
+fn picking_eats_one_click_abort_and_owner_loss_remove_the_cursor() {
+    use sumi_proto::input::{BUTTON, KEY};
+    let (mut d, l) = mapped();
+    d.start_pick(27, GEOMETRY).unwrap();
+    assert!(d.start_pick(30, GEOMETRY).is_err());
+    let out = d.input(&l, &super::batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    assert!(out.iter().all(|(_, r)| r.actions.is_empty()));
+    assert_eq!(d.controls.answers.remove(&27), Some((GEOMETRY, Some(9))));
+    d.start_pick(27, GEOMETRY).unwrap();
+    assert!(d.cancel_pick(30).is_err());
+    d.input(&l, &super::batch(1, &[(KEY, 0x29, 1), (KEY, 0x29, 0)]));
+    assert_eq!(d.controls.answers.remove(&27), Some((GEOMETRY, None)));
+    d.start_pick(27, GEOMETRY).unwrap();
+    d.remove_surface(27);
+    assert!(!d.scene.unwrap().picking);
+    assert!(d.controls.answers.is_empty());
+}
+#[test]
+fn global_binding_emits_an_action_once_and_never_steals_fullscreen() {
+    use sumi_proto::{input::KEY, screen::mods};
+    let (mut d, l) = mapped();
+    let mods = mods::SUPER | mods::SHIFT;
+    let mut q = Hotkey {
+        generation: 1,
+        key: 9,
+        mods,
+        action: 101,
+    };
+    let mut g = Grants {
+        hotkey: Some((9, mods)),
+        ..Default::default()
+    };
+    assert!(d.bind_key(19, g, &q).is_err());
+    q.key = 23;
+    assert!(d.bind_key(19, g, &q).is_err());
+    g.hotkey = Some((23, mods));
+    d.bind_key(19, g, &q).unwrap();
+    assert!(d.bind_key(20, g, &q).is_err());
+    let mut b = super::batch(1, &[(KEY, 23, 1), (KEY, 23, 2), (KEY, 23, 0)]);
+    for e in &mut b.input.events {
+        e.mods = mods;
+    }
+    let out = d.input(&l, &b);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0, 19);
+    assert!(matches!(
+        out[0].1.actions.as_slice(),
+        [crate::Action::Shortcut(101)]
+    ));
+    d.remove_surface(19);
+    d.bind_key(20, g, &q).unwrap();
+}
+#[test]
+fn scope_intersection_never_widens_or_substitutes() {
+    let mut g = Grants {
+        fields: FIELDS,
+        operations: 1 << SET_RECT,
+        roles: 1 << OVERLAY,
+        pick: false,
+        target: Some(9),
+        hotkey: Some((23, 9)),
+    };
+    assert!(g.operation(SET_RECT, 9) && g.role(OVERLAY));
+    assert!(!g.operation(SET_RECT, 10) && !g.operation(CLOSE, 9));
+    g.restrict(Grants {
+        fields: GEOMETRY,
+        operations: u16::MAX,
+        ..Default::default()
+    });
+    assert!(!g.role(OVERLAY) && g.hotkey.is_none());
+    assert!(g.operation(SET_RECT, 9) && !g.operation(CLOSE, 9));
+    g.restrict(Grants {
+        fields: GEOMETRY,
+        operations: u16::MAX,
+        target: Some(11),
+        ..Default::default()
+    });
+    assert_eq!((g.operations, g.fields), (0, 0));
+}
+#[test]
+fn filtered_revisions_do_not_reveal_title_or_pid_changes() {
+    let (mut d, _) = mapped();
+    let mut o = observer();
+    d.owners.insert(
+        9,
+        Owner {
+            app: 2,
+            pid: 3,
+            uid: 4,
+        },
+    );
+    assert!(o.query(&d, 2, &sub()).is_err());
+    for field in [IDENTITY, TITLES, INSPECT] {
+        assert!(
+            o.query(
+                &d,
+                1,
+                &Observe {
+                    fields: GEOMETRY | field,
+                    ..sub()
+                }
+            )
+            .is_err()
+        )
+    }
+    let event = o.query(&d, 1, &sub()).unwrap().unwrap();
+    assert_eq!(event.items[0].fields(), GEOMETRY);
+    d.store.get_mut(&9).unwrap().title = "Private".into();
+    d.owners.get_mut(&9).unwrap().pid = 99;
+    assert_eq!(o.changes(&d, 1, true), Ok(None));
+    let all = d.enumerate(
+        Grants {
+            fields: FIELDS,
+            ..Default::default()
+        },
+        FIELDS,
+    );
+    assert_eq!(all[0].process, Some((99, 4)));
+    assert_eq!(all[0].title.as_deref(), Some("Private"));
+    assert_eq!(all[0].app, Some(2));
+    d.remove_surface(9);
+    assert_eq!(o.changes(&d, 1, true).unwrap().unwrap().revision, 2);
+}
+#[test]
+fn overflow_requires_a_new_snapshot_and_pick_obeys_current_grants() {
+    let (mut d, _) = mapped();
+    let mut o = observer();
+    o.query(&d, 1, &sub()).unwrap();
+    let id = d.window_at(143, 140);
+    assert_eq!(id, Some(9));
+    let p = o.pick(&d, 1, FIELDS, id).unwrap();
+    assert_eq!(p.reason, PICKED);
+    assert_eq!(p.items[0].fields(), GEOMETRY);
+    d.remove_surface(9);
+    assert!(o.changes(&d, 1, false).unwrap().is_none());
+    assert_eq!(o.changes(&d, 1, true).unwrap().unwrap().reason, RESYNC);
+    assert_eq!(o.changes(&d, 1, true), Ok(None));
+    assert_eq!(o.pick(&d, 1, FIELDS, id).unwrap().reason, CANCELLED);
+    o.query(&d, 1, &sub()).unwrap();
+    o.revoke(Grants::default());
+    assert_eq!(o.changes(&d, 1, true).unwrap().unwrap().reason, RESYNC);
+    assert!(o.query(&d, 1, &sub()).is_err());
+}

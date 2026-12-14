@@ -1,0 +1,210 @@
+//! Observers compare only the fields they may see. Revisions and overflow
+//! are per connection so private changes cannot be inferred from gaps.
+use crate::Desk;
+use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, UNAVAILABLE, window::desktop::*};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Grants {
+    pub fields: u8,
+    pub operations: u16,
+    pub target: Option<u64>,
+    pub roles: u16,
+    pub pick: bool,
+    pub hotkey: Option<(u16, u16)>,
+}
+impl Grants {
+    pub fn permits(&self, id: u64) -> bool {
+        self.target.is_none_or(|t| t == id)
+    }
+    pub fn role(&self, role: u8) -> bool {
+        (BACKGROUND..=TRAY).contains(&role) && self.roles & (1 << role) != 0
+    }
+    pub fn operation(&self, op: u8, id: u64) -> bool {
+        (ACTIVATE..=CLOSE).contains(&op) && self.operations & (1 << op) != 0 && self.permits(id)
+    }
+    pub fn restrict(&mut self, by: Self) {
+        self.fields &= by.fields;
+        self.operations &= by.operations;
+        self.roles &= by.roles;
+        self.pick &= by.pick;
+        if self.hotkey != by.hotkey {
+            self.hotkey = None
+        }
+        if let Some(id) = by.target {
+            if self.permits(id) {
+                self.target = Some(id)
+            } else {
+                self.operations = 0;
+                self.fields = 0;
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub app: u64,
+    pub pid: u64,
+    pub uid: u32,
+}
+#[derive(Default)]
+pub struct Observer {
+    pub grants: Grants,
+    revision: u64,
+    watch: Option<(u8, Vec<Item>)>,
+    resync: bool,
+}
+impl Observer {
+    pub fn revoke(&mut self, remaining: Grants) {
+        let target = self.grants.target;
+        self.grants.restrict(remaining);
+        if self.watch.as_ref().is_some_and(|(fields, _)| {
+            target != self.grants.target || fields & !self.grants.fields != 0
+        }) {
+            self.resync = true;
+            self.watch = None;
+        }
+    }
+    fn event(&mut self, generation: u64, reason: u8, items: Vec<Item>) -> Result<Windows, Status> {
+        self.revision = self.revision.checked_add(1).ok_or(NO_SPACE)?;
+        Ok(Windows {
+            generation,
+            reason,
+            revision: self.revision,
+            items,
+        })
+    }
+    pub fn check(&self, generation: u64, q: &Observe) -> Result<(), Status> {
+        if (matches!(q.query, PICK | CANCEL_PICK) && !self.grants.pick)
+            || q.generation != generation
+            || q.fields & GEOMETRY == 0
+            || q.fields & !self.grants.fields != 0
+        {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
+    }
+    pub fn query(
+        &mut self,
+        desk: &Desk,
+        generation: u64,
+        q: &Observe,
+    ) -> Result<Option<Windows>, Status> {
+        self.check(generation, q)?;
+        match q.query {
+            UNSUBSCRIBE => {
+                self.watch = None;
+                self.resync = false;
+                Ok(None)
+            }
+            LIST | SUBSCRIBE | AT => {
+                let mut items = desk.enumerate(self.grants, q.fields);
+                if q.query == AT {
+                    let hit = desk.window_at(q.x, q.y);
+                    items.retain(|i| Some(i.id) == hit);
+                }
+                if q.query == SUBSCRIBE {
+                    self.watch = Some((q.fields, items.clone()));
+                    self.resync = false;
+                }
+                self.event(generation, SNAPSHOT, items).map(Some)
+            }
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+    pub fn pick(
+        &mut self,
+        desk: &Desk,
+        generation: u64,
+        fields: u8,
+        selected: Option<u64>,
+    ) -> Result<Windows, Status> {
+        let mut items = desk.enumerate(self.grants, fields);
+        items.retain(|i| Some(i.id) == selected);
+        self.event(
+            generation,
+            if items.is_empty() { CANCELLED } else { PICKED },
+            items,
+        )
+    }
+    pub fn changes(
+        &mut self,
+        desk: &Desk,
+        generation: u64,
+        ready: bool,
+    ) -> Result<Option<Windows>, Status> {
+        if self.resync {
+            if !ready {
+                return Ok(None);
+            }
+            self.resync = false;
+            return self.event(generation, RESYNC, vec![]).map(Some);
+        }
+        let Some((fields, old)) = &mut self.watch else {
+            return Ok(None);
+        };
+        let new = desk.enumerate(self.grants, *fields);
+        if *old == new {
+            return Ok(None);
+        }
+        if !ready {
+            self.watch = None;
+            self.resync = true;
+            return Ok(None);
+        }
+        *old = new.clone();
+        self.event(generation, UPDATE, new).map(Some)
+    }
+}
+impl Desk {
+    pub fn enumerate(&self, rights: Grants, fields: u8) -> Vec<Item> {
+        let mask = rights.fields & fields;
+        if mask & GEOMETRY == 0 || self.suspended {
+            return vec![];
+        }
+        let Some(scene) = &self.scene else {
+            return vec![];
+        };
+        self.spaces
+            .rows(scene)
+            .into_iter()
+            .filter_map(|(layer, desktop, minimized)| {
+                let id = layer.image.surface;
+                let g = layer.image.geometry;
+                if !rights.permits(id) || g.relative.is_some() || g.role != 0 {
+                    return None;
+                }
+                let owner = self.owners.get(&id);
+                let r = g.outer();
+                Some(Item {
+                    id,
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                    desktop,
+                    state: if minimized { MINIMIZED } else { g.mode },
+                    visible: scene.layers.visible(id),
+                    title: if mask & TITLES != 0 {
+                        self.store.get(&id).map(|c| c.title.clone())
+                    } else {
+                        None
+                    },
+                    app: owner.filter(|_| mask & IDENTITY != 0).map(|o| o.app),
+                    process: owner
+                        .filter(|_| mask & INSPECT != 0)
+                        .map(|o| (o.pid, o.uid)),
+                })
+            })
+            .collect()
+    }
+    pub fn window_at(&self, x: u32, y: u32) -> Option<u64> {
+        if self.suspended {
+            return None;
+        }
+        let s = self.scene.as_ref()?;
+        s.layers
+            .iter()
+            .rev()
+            .find(|l| l.image.geometry.pick(x, y, false) != crate::state::Hit::Desk)
+            .map(|l| l.image.geometry.owner(l.image.surface))
+    }
+}

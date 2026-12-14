@@ -240,6 +240,7 @@ impl Live {
 }
 
 pub struct Client {
+    pub observer: crate::observe::Observer,
     pub binding: Binding,
     pub id: u64,
     pub child: Option<Box<Client>>,
@@ -265,6 +266,7 @@ impl Client {
             id: binding.launch,
             child: None,
             sequence: 0,
+            observer: Default::default(),
             binding,
             basic: Some(basic),
             port,
@@ -398,6 +400,7 @@ impl Client {
                     id,
                     child: None,
                     sequence: 0,
+                    observer: Default::default(),
                     basic: None,
                     port: self.port,
                     log: self.log,
@@ -503,7 +506,47 @@ impl Client {
             if s.closing {
                 return Err(Error::PeerClosed);
             }
-            let result = if matches!(h.ordinal, SetTextInput::OP | SetPointer::OP | Activate::OP) {
+            let result = if matches!(h.ordinal, desktop::Observe::OP | desktop::Hotkey::OP) {
+                use desktop::*;
+                if !given.is_empty() {
+                    Err(BAD_MESSAGE)
+                } else if self.features & FEATURE_DESKTOP == 0 || self.basic.is_none() {
+                    Err(UNSUPPORTED)
+                } else if !s.output.can_admit() {
+                    Err(BUSY)
+                } else if !seat.enabled {
+                    Err(sumi_proto::UNAVAILABLE)
+                } else {
+                    let generation = self.binding.generation;
+                    let response = if h.ordinal == Hotkey::OP {
+                        Hotkey::decode(msg).and_then(|q| {
+                            if q.generation != generation {
+                                return Err(sumi_proto::UNAVAILABLE);
+                            }
+                            desk.bind_key(self.id, self.observer.grants, &q)
+                                .map(|()| None)
+                        })
+                    } else {
+                        Observe::decode(msg).and_then(|q| {
+                            self.observer.check(generation, &q)?;
+                            match q.query {
+                                PICK => desk.start_pick(self.id, q.fields).map(|()| None),
+                                CANCEL_PICK => desk.cancel_pick(self.id).map(|()| None),
+                                _ => self.observer.query(desk, generation, &q),
+                            }
+                        })
+                    };
+                    match response {
+                        Ok(event) => {
+                            if let Some(v) = event {
+                                s.event(|b| v.encode(b))?;
+                            }
+                            Ok((reply(h, OK), None))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            } else if matches!(h.ordinal, SetTextInput::OP | SetPointer::OP | Activate::OP) {
                 if !given.is_empty() {
                     Err(BAD_MESSAGE)
                 } else if self.features & FEATURE_INPUT == 0 {
@@ -609,7 +652,9 @@ impl Client {
         Ok(())
     }
     pub fn input(&mut self, routing: Routing) -> Result<(), Error> {
-        let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
+        let Some(s) = self.live.as_mut().filter(|s| {
+            !s.closing && (s.mapped || matches!(routing.actions.as_slice(), [Action::Shortcut(_)]))
+        }) else {
             return Ok(());
         };
         if let Some(g) = routing.geometry {
@@ -625,6 +670,13 @@ impl Client {
                     let _ = sumi_rt::debug_write(self.log, "surface dismissed");
                     return Err(Error::PeerClosed);
                 }
+                Action::Shortcut(action) => s.event(|b| {
+                    desktop::Shortcut {
+                        generation: self.binding.generation,
+                        action,
+                    }
+                    .encode(b)
+                })?,
                 Action::Pointer(mode) => s.event(|b| PointerMode { mode }.encode(b))?,
                 Action::Close => s.event(|b| CloseRequested {}.encode(b))?,
                 Action::Input(events) => {
@@ -668,7 +720,28 @@ impl Client {
     }
     /// Called after membership or order changes and before painting. A
     /// frozen submission still receives its real outcome if later covered.
-    pub fn sync(&mut self, desk: &Desk, seat: &SeatState) -> Result<(), Error> {
+    pub fn sync(&mut self, desk: &mut Desk, seat: &SeatState) -> Result<(), Error> {
+        if let Some(s) = self.live.as_mut().filter(|s| !s.closing) {
+            let generation = self.binding.generation;
+            if let Some((fields, id)) = desk.controls.answers.remove(&self.id) {
+                let v = self
+                    .observer
+                    .pick(desk, generation, fields, id.filter(|_| seat.enabled))
+                    .map_err(|_| Error::Invalid)?;
+                s.event(|b| v.encode(b))?;
+            }
+            if seat.enabled
+                && let Some(v) = self
+                    .observer
+                    .changes(desk, generation, s.output.can_input())
+                    .map_err(|_| Error::Invalid)?
+            {
+                s.event(|b| v.encode(b))?;
+            }
+            if !s.mapped {
+                return s.flush();
+            }
+        }
         let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
             return Ok(());
         };
@@ -837,6 +910,14 @@ impl Client {
                         if self.features & FEATURE_INPUT != 0 {
                             desk.pointer.peers.insert(s.state.id);
                         }
+                        desk.owners.insert(
+                            self.id,
+                            crate::observe::Owner {
+                                app: self.binding.app,
+                                pid: self.binding.pid,
+                                uid: self.binding.uid,
+                            },
+                        );
                         s.mapped = true;
                         s.release()?;
                     }

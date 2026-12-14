@@ -8,6 +8,7 @@ pub struct Geometry {
     pub mode: u8,
     pub mask: Mask,
     pub bare: bool,
+    pub role: u8,
     pub policy: bool,
     pub relative: Option<crate::family::Relative>,
 }
@@ -33,6 +34,7 @@ impl Geometry {
             mode: NORMAL,
             mask: Mask::default(),
             bare: false,
+            role: 0,
             policy: false,
             relative: None,
             content: Rect {
