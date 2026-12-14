@@ -207,12 +207,15 @@ impl Accountd {
 
     /// The accounts changed: the record is rendered again and, with storage, saved by C4's
     /// sequence and its public copies written, before the change is answered (phase 10 stage
-    /// 3). A save that fails is answered `IO` (ruling R76):
-    /// - before its marker (`store` left no `.new` file), it is logged and the change undone:
-    ///   the accounts are loaded again from the last record saved, and `accountd` carries on;
+    /// 3). A save that fails is answered `IO` (ruling R76), and the change is undone at once
+    /// (the accounts are loaded again from the last record saved), so no request answered
+    /// before the loop exits (a `LOOKUP_*` or `GROUPS_OF` of the same drain) sees it. Then:
+    /// - before its marker (`store` left no `.new` file), it is logged and `accountd` carries
+    ///   on;
     /// - at or after its marker, the disk holds the old record or the new one and only a start
     ///   knows which: `accountd` exits once the answer is sent, and `restart = always` loads
-    ///   whichever it is (`store::load`), so memory and disk agree again.
+    ///   whichever it is (`store::load`), so memory and disk agree again;
+    /// - its storage's server gone (ruling R75): it is logged and `accountd` exits.
     ///
     /// A copy that cannot be written is logged (the record is saved, and the copies are
     /// written again at the next start).
@@ -224,27 +227,28 @@ impl Accountd {
         }
         let record = self.accounts.record();
         if self.storage {
-            match store::save(Path::new(store::STORAGE), &record) {
-                Ok(()) => self.copies(&record),
-                Err(e) if e.io().kind() == ErrorKind::BrokenPipe => {
-                    // Its server is gone (ruling R75).
-                    self.say(format_args!("cannot save the record: {e}"));
-                    self.storage_gone();
-                    return Err(IO);
+            if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
+                // Every failure first: the change is not kept, not even until the exit.
+                self.undo();
+                match e {
+                    e if e.io().kind() == ErrorKind::BrokenPipe => {
+                        // Its server is gone (ruling R75).
+                        self.say(format_args!("cannot save the record: {e}"));
+                        self.storage_gone();
+                    }
+                    SaveError::AfterMarker(e) => {
+                        self.exit = Some(format!(
+                            "cannot save the record past its marker ({e}): exiting to start \
+                             again from what the storage holds"
+                        ));
+                    }
+                    SaveError::BeforeMarker(e) => {
+                        self.say(format_args!("cannot save the record: {e}"));
+                    }
                 }
-                Err(SaveError::AfterMarker(e)) => {
-                    self.exit = Some(format!(
-                        "cannot save the record past its marker ({e}): exiting to start again \
-                         from what the storage holds"
-                    ));
-                    return Err(IO);
-                }
-                Err(SaveError::BeforeMarker(e)) => {
-                    self.say(format_args!("cannot save the record: {e}"));
-                    self.undo();
-                    return Err(IO);
-                }
+                return Err(IO);
             }
+            self.copies(&record);
         }
         self.record = record;
         Ok(())

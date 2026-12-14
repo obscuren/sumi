@@ -17,10 +17,10 @@
 //!    storage it writes the public copies `/etc/passwd` and `/etc/group` (`0o644`) at start.
 //!    After each change it renders its record ([`Record`]), saves it by C4's sequence (one
 //!    commit), writes the copies, and only then answers. A save that fails is answered `IO`
-//!    (ruling R76): one that failed before its marker is logged and the change undone (the
-//!    accounts are loaded again from the last record saved); one that failed at or after it
-//!    leaves the disk holding the old record or the new one, so `accountd` logs it and exits,
-//!    and its restart loads whichever it is. When its storage's server is gone (`kurafsd` restarted: the start handle
+//!    (ruling R76) and the change undone at once (the accounts are loaded again from the last
+//!    record saved), so no later answer sees it: one that failed before its marker is logged;
+//!    one that failed at or after it leaves the disk holding the old record or the new one, so
+//!    `accountd` logs it and exits, and its restart loads whichever it is. When its storage's server is gone (`kurafsd` restarted: the start handle
 //!    `storage` is closed, and the volume in its view is dead), it logs it once and exits, so
 //!    that `restart = always` starts it again with the volume `kurafsd` serves now (ruling
 //!    R75).
