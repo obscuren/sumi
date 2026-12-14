@@ -27,6 +27,7 @@ fn issuer_test(
     root: Handle,
     parent: Handle,
     name: &'static str,
+    reset: bool,
 ) -> Result<(), String> {
     use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
     use sumi_rt::{
@@ -75,6 +76,9 @@ fn issuer_test(
                 _ => require(a.result == ResultCode::Handled && first == Some(a.instance))?,
             }
         }
+        if reset {
+            revoke(raw(&remote), first.ok_or("no instance")?)?;
+        }
         Ok(())
     });
     let result = crate::driver::serve(raw(&local), root, view, parent);
@@ -88,6 +92,71 @@ fn issuer_test(
         "issuer missing bundle refused and two launches coalesced",
     );
     Ok(())
+}
+fn revoke(h: Handle, instance: u64) -> Result<(), String> {
+    use sumi_proto::app::{
+        consent::{GEOMETRY, OVERLAY},
+        control::{Answer, Open, ResultCode},
+        permissions::{Operation, Query, Record, SIZE},
+    };
+    use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one};
+    let exchange = |b: &mut [u8], n| -> Result<usize, String> {
+        channel_write(h, &b[..n], &[]).map_err(err)?;
+        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_after(STARTUP)).map_err(err)?;
+        let mut info = MsgInfo::default();
+        channel_read(h, b, &mut [], &mut info).map_err(err)?;
+        Ok(info.bytes as usize)
+    };
+    let mut b = [0; SIZE];
+    // Only the verified Snow installation was saved by the first session.
+    for (serial, expected) in [(4, GEOMETRY | OVERLAY), (7, OVERLAY)] {
+        let n = Query {
+            serial,
+            op: Operation::List(0),
+        }
+        .encode(&mut b)
+        .map_err(err)?;
+        let n = exchange(&mut b, n)?;
+        let r = Record::decode(&b[..n]).map_err(err)?;
+        require(
+            r.serial == serial
+                && r.directory == "Snow.app"
+                && r.allowed == expected
+                && r.live == expected
+                && r.denied == 0,
+        )?;
+        if serial == 4 {
+            for (number, expected) in [(5, ResultCode::Stale), (6, ResultCode::Reset)] {
+                let mut id = r.identity;
+                if number == 5 {
+                    id.code[0] ^= 1
+                }
+                let mut buf = [0; SIZE];
+                let n = Query {
+                    serial: number,
+                    op: Operation::Reset(id, GEOMETRY),
+                }
+                .encode(&mut buf)
+                .map_err(err)?;
+                let n = exchange(&mut buf, n)?;
+                let answer = Answer::decode(&buf[..n]).map_err(err)?;
+                require(answer.serial == number && answer.result == expected)?;
+            }
+        }
+    }
+    let n = Open {
+        serial: 8,
+        target: instance,
+        directory: "Snow.app",
+        intent: Intent::Reopen,
+    }
+    .encode(&mut b)
+    .map_err(err)?;
+    let n = exchange(&mut b, n)?;
+    let answer = Answer::decode(&b[..n]).map_err(err)?;
+    require(
+        answer.serial == 8 && answer.instance == instance && answer.result == ResultCode::Handled,
+    )
 }
 // init launches this isolated disposable test issuer as UID zero.
 fn restored(root: Handle) -> Result<bool, String> {
@@ -232,7 +301,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     }
     fs::write(&exe, &source).map_err(err)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
-    issuer_test(log, view, raw(&root), parent, "Notes.app")?;
+    issuer_test(log, view, raw(&root), parent, "Notes.app", false)?;
     let snow = format!("{path}/Snow.app");
     fs::create_dir(&snow).map_err(err)?;
     fs::create_dir(format!("{snow}/bin")).map_err(err)?;
@@ -247,12 +316,15 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     drop(source);
     if restored(raw(&root))? {
         let _ = debug_write(log, "Kura policy recovered for verified overlay");
+        trigger::wait_for_reset(outgoing)?;
+        issuer_test(log, view, raw(&root), parent, "Snow.app", true)?;
+        let _ = debug_write(log, "running overlay lost only the reset permission");
         return Ok(());
     }
     let _ = debug_write(log, "bundle replacement and both entry points passed");
     trigger::exercise(view, log, outgoing)?;
     for _ in 0..2 {
-        issuer_test(log, view, raw(&root), parent, "Snow.app")?;
+        issuer_test(log, view, raw(&root), parent, "Snow.app", false)?;
     }
     let _ = debug_write(log, "approved overlay twice across session restart");
     drop(root);

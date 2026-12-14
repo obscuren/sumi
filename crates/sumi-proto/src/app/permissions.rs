@@ -1,0 +1,201 @@
+//! Private per-session permission inspection and reset. The caller cannot
+//! manufacture approvals. Pagination is advisory, mutation uses both keys.
+use super::{VERSION, consent::ALL};
+use crate::{
+    BAD_MESSAGE, Header, Status,
+    header::{Reader, Writer},
+};
+pub const INSPECT: u32 = 0x1507;
+pub const RECORD: u32 = 0x1508;
+pub const SIZE: usize = 384;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub installation: [u8; 32],
+    pub code: [u8; 32],
+}
+impl Identity {
+    fn write(self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.installation == [0; 32] {
+            return Err(BAD_MESSAGE);
+        }
+        w.bytes(&self.installation)?;
+        w.bytes(&self.code)
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self, Status> {
+        let mut installation = [0; 32];
+        let mut code = [0; 32];
+        installation.copy_from_slice(r.take(32)?);
+        code.copy_from_slice(r.take(32)?);
+        if installation == [0; 32] {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Self { installation, code })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    List(u16),
+    Reset(Identity, u16),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub serial: u64,
+    pub op: Operation,
+}
+fn write(w: &mut Writer<'_>, kind: u32, serial: u64) -> Result<(), Status> {
+    if serial == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    w.header(&Header::new(kind))?;
+    w.u16(VERSION)?;
+    w.u64(serial)
+}
+fn read(r: &mut Reader<'_>, kind: u32) -> Result<u64, Status> {
+    if r.header()? != Header::new(kind) || r.u16()? != VERSION {
+        return Err(BAD_MESSAGE);
+    }
+    let s = r.u64()?;
+    if s == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    Ok(s)
+}
+impl Query {
+    pub fn encode(self, b: &mut [u8]) -> Result<usize, Status> {
+        let mut w = Writer::new(b);
+        write(&mut w, INSPECT, self.serial)?;
+        match self.op {
+            Operation::List(index) => {
+                w.u16(0)?;
+                w.u16(index)?;
+            }
+            Operation::Reset(who, mask) if mask != 0 && mask & !ALL == 0 => {
+                w.u16(mask)?;
+                who.write(&mut w)?;
+            }
+            _ => return Err(BAD_MESSAGE),
+        }
+        Ok(w.len())
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, Status> {
+        let mut r = Reader::new(b);
+        let serial = read(&mut r, INSPECT)?;
+        let op = match r.u16()? {
+            0 => Operation::List(r.u16()?),
+            mask if mask & !ALL == 0 => Operation::Reset(Identity::read(&mut r)?, mask),
+            _ => return Err(BAD_MESSAGE),
+        };
+        r.end()?;
+        Ok(Self { serial, op })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record<'a> {
+    pub serial: u64,
+    pub identity: Identity,
+    pub system: bool,
+    pub directory: &'a str,
+    pub allowed: u16,
+    pub denied: u16,
+    pub live: u16,
+}
+impl<'a> Record<'a> {
+    fn check(self) -> Result<Self, Status> {
+        if (self.allowed | self.denied | self.live) & !ALL != 0
+            || self.allowed & self.denied != 0
+            || !self.directory.ends_with(".app")
+            || self.directory.starts_with('.')
+            || self.directory.contains(['/', '\\'])
+            || self.directory.chars().any(char::is_control)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(self)
+    }
+    pub fn encode(self, b: &mut [u8]) -> Result<usize, Status> {
+        self.check()?;
+        let mut w = Writer::new(b);
+        write(&mut w, RECORD, self.serial)?;
+        self.identity.write(&mut w)?;
+        w.u8(self.system as u8)?;
+        w.str8(self.directory, 255)?;
+        w.u16(self.allowed)?;
+        w.u16(self.denied)?;
+        w.u16(self.live)?;
+        Ok(w.len())
+    }
+    pub fn decode(b: &'a [u8]) -> Result<Self, Status> {
+        let mut r = Reader::new(b);
+        let serial = read(&mut r, RECORD)?;
+        let out = Self {
+            serial,
+            identity: Identity::read(&mut r)?,
+            system: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(BAD_MESSAGE),
+            },
+            directory: r.str8(255)?,
+            allowed: r.u16()?,
+            denied: r.u16()?,
+            live: r.u16()?,
+        };
+        r.end()?;
+        out.check()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const ID: Identity = Identity {
+        installation: [3; 32],
+        code: [4; 32],
+    };
+    #[test]
+    fn private_mutation_requires_both_keys_and_known_scope() {
+        let mut b = [0; SIZE];
+        for op in [Operation::List(0), Operation::Reset(ID, ALL)] {
+            let q = Query { serial: 2, op };
+            let n = q.encode(&mut b).unwrap();
+            assert_eq!(Query::decode(&b[..n]), Ok(q));
+            for i in 0..n {
+                assert!(Query::decode(&b[..i]).is_err());
+            }
+            assert!(Query::decode(&b[..n + 1]).is_err());
+        }
+        for mask in [0, ALL + 1] {
+            assert!(
+                Query {
+                    serial: 1,
+                    op: Operation::Reset(ID, mask)
+                }
+                .encode(&mut b)
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn canonical_record_includes_live_and_saved_rights() {
+        let mut b = [0; SIZE];
+        let r = Record {
+            serial: 1,
+            identity: ID,
+            system: true,
+            directory: "Snow.app",
+            allowed: 1,
+            denied: 2,
+            live: 5,
+        };
+        let n = r.encode(&mut b).unwrap();
+        assert_eq!(Record::decode(&b[..n]), Ok(r));
+        assert!(Record { allowed: 3, ..r }.encode(&mut b).is_err());
+        assert!(
+            Record {
+                directory: "../Snow.app",
+                ..r
+            }
+            .encode(&mut b)
+            .is_err()
+        );
+    }
+}

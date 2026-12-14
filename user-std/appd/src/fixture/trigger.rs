@@ -38,6 +38,16 @@ impl Handler for Trigger {
         None
     }
 }
+pub(super) fn wait_for_reset(outgoing: Handle) -> Result<(), String> {
+    let port = own(port_create().map_err(err)?);
+    let mut server = Server::new(raw(&port), outgoing).map_err(err)?;
+    let mut trigger = Trigger::default();
+    while !trigger.start {
+        let p = port_wait(raw(&port), WAIT_FOREVER).map_err(err)?;
+        server.dispatch(&p, &mut trigger);
+    }
+    Ok(())
+}
 pub(super) fn exercise(view: Handle, log: Handle, outgoing: Handle) -> Result<(), String> {
     let port = own(port_create().map_err(err)?);
     let mut server = Server::new(raw(&port), outgoing).map_err(err)?;

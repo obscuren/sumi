@@ -110,6 +110,22 @@ fn caller_ceiling_and_declarations_are_checked_even_after_approval() {
     assert_eq!(p.check(other, 4), Response::Denied)
 }
 #[test]
+fn scoped_reset_is_atomic_keeps_other_grants_and_handles_failed_storage() {
+    let mut p = policy();
+    let c = q();
+    decide(&mut p, &c, Choice::Remember);
+    assert!(!p.reset_scopes(c.who, &Rights::new(), |_| panic!()));
+    assert!(p.reset_scopes(
+        c.who,
+        &Rights::from([Geometry(None)]),
+        |l| l.records().count() == 1
+    ));
+    let id = review(&mut p, &c, 4);
+    assert_eq!(p.pending(id).unwrap().1, &Rights::from([Geometry(None)]));
+    assert!(!p.reset_scopes(c.who, &Rights::from([Overlay]), |_| false));
+    assert!(p.list().is_none() && p.pending(id).is_none());
+}
+#[test]
 fn denials_survive_renames_and_verified_updates_until_reset() {
     let mut p = policy();
     let mut c = q();

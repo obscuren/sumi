@@ -10,7 +10,7 @@ use sumi_bundle::{catalogue::Entry, guest::Program};
 use sumi_proto::app::consent as wire;
 pub(super) const KEY: u64 = 1 << 63;
 pub(super) struct Pending {
-    ticket: Ticket,
+    pub(super) ticket: Ticket,
     entry: Entry,
     program: Program,
     id: Review,
@@ -18,8 +18,9 @@ pub(super) struct Pending {
     check: Check,
 }
 pub(super) struct Access {
-    policy: Policy,
-    dir: PathBuf,
+    pub(super) policy: Policy,
+    pub(super) dir: PathBuf,
+    pub(super) live: BTreeMap<Instance, (Subject, u16)>,
     pub pending: Option<Pending>,
 }
 impl Access {
@@ -45,6 +46,7 @@ impl Access {
                 policy: Policy::new(user, generation, ledger),
                 dir,
                 pending: None,
+                live: BTreeMap::new(),
             },
             registry,
         ))
@@ -57,10 +59,11 @@ impl Access {
         {
             self.pending = None
         }
+        self.live.remove(&i);
         self.policy.retire(i)
     }
 }
-fn mask(rights: &Rights) -> Result<u16, Error> {
+pub(super) fn mask(rights: &Rights) -> Result<u16, Error> {
     let mut bits = 0;
     for scope in rights {
         bits |= match scope {
@@ -187,10 +190,7 @@ impl Driver {
             match response {
                 Response::Allowed(rights) => {
                     if let Ok(bits) = mask(&rights)
-                        && self
-                            .broker
-                            .hold(ticket, deadline_after(STARTUP))
-                            .is_ok()
+                        && self.broker.hold(ticket, deadline_after(STARTUP)).is_ok()
                         && self.launch(ticket, entry, program, bits).is_ok()
                     {
                         return;
@@ -199,15 +199,7 @@ impl Driver {
                 }
                 Response::Storage => {
                     // A write of uncertain durability disables every live extra.
-                    let mut failed = Vec::new();
-                    for (i, c) in &self.children {
-                        if c.restrict(0).is_err() {
-                            failed.push(*i)
-                        }
-                    }
-                    for i in failed {
-                        self.retire(i)
-                    }
+                    self.narrow(None);
                     result = Outcome::Denied;
                 }
                 Response::Denied => result = Outcome::Denied,
@@ -224,6 +216,12 @@ impl Driver {
         program: Program,
         bits: u16,
     ) -> Result<(), Error> {
+        let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
+        let subject = Subject {
+            user: self.owner.uid,
+            installation: r.installation,
+            code: r.code,
+        };
         let until = deadline_after(STARTUP);
         let narrow = own(ns::derive(self.view, &[], &[], quota_create(64)?, until)
             .map_err(|_| Error::AccessDenied)?);
@@ -242,6 +240,10 @@ impl Driver {
             &mut self.broker,
         )?;
         child.watch(raw(&self.port), true)?;
+        self.access.live.insert(
+            ticket.instance,
+            (subject, if window.is_some() { bits } else { 0 }),
+        );
         self.children.insert(ticket.instance, child);
         Ok(())
     }

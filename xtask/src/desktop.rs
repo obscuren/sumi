@@ -804,8 +804,12 @@ pub(super) fn check(
         evidence::verify(&evidence)?;
         // A fresh QEMU process must recover the policy from the original
         // disk. Do not assemble or reseed the image between these boots.
+        let mut reboot = qemu::headless_command(place.root, &place.files, qemu::CORES);
+        reboot
+            .arg("-monitor")
+            .arg(format!("unix:{},server,nowait", monitor.display()));
         qemu::run_until(
-            qemu::headless_command(place.root, &place.files, qemu::CORES),
+            reboot,
             &[
                 Forbid {
                     tag: "dispd",
@@ -815,11 +819,30 @@ pub(super) fn check(
                     tag: "appd",
                     text: "Kura policy recovered for verified overlay",
                 },
+                Await {
+                    tag: "windowtest",
+                    text: "controller ready",
+                },
+                Await {
+                    tag: "dispd",
+                    text: "keyboard open",
+                },
+                Monitor("sendkey ctrl-alt-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "desk presented",
+                },
+                Pause(200),
+                Monitor("sendkey b"),
+                Expect {
+                    tag: "appd",
+                    text: "running overlay lost only the reset permission",
+                },
             ],
             &fail_on(&[("appd", "bundle check failed")]),
             false,
             Duration::from_secs(timeout.min(30)),
-            None,
+            Some(&monitor),
             &place.console,
         )?;
         let dimensions = if large {

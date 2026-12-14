@@ -151,7 +151,7 @@ host coverage only. No privileges or persistent state ship at this point.
    broker endpoint. Check keyboard, click, stale reply, disconnect, overlay
    exclusion, no global shortcut or observer traffic, seat change and
    fresh focus. No approval through the composited framebuffer.
-3. [ ] Use service-owned Kura storage. Exercise corrupt state, sync failure,
+3. [x] Use service-owned Kura storage. Exercise corrupt state, sync failure,
    restart, review, reset and immediate revocation while clients are alive.
    Demonstrate no prompt for ordinary launch and only one for an approved
    overlay across two launches. Commit with two-boot evidence.
@@ -193,6 +193,18 @@ policy from the same Kura disk, checked the pinned code and manifest,
 and rejected a different code digest. The test uses an isolated UID zero
 issuer. User login integration belongs to 9.9. Host suites passed 23 broker
 and ten dispatcher tests, Clippy and both Sumi builds.
+
+**C3d checkpoint.** The private issuer lists persisted and live rights.
+Reset requires the current installation and code. The second boot checked
+the list, refused a mismatched reset, revoked geometry and queried the
+same running client again. The client could still position its overlay
+but could no longer read geometry. The test forbids a repeat prompt.
+The 1280×800 desktop and control boots, 90 protocol tests, 24 broker tests,
+ten dispatcher tests, scoped Clippy and both Sumi builds passed.
+The user-facing command belongs with the rest of the app tool in E.
+
+4. [ ] Allow optional operations on a current, single-use gesture and
+   refuse stale or undeclared requests. Verify with a mapped app.
 
 ## D. Files and execution isolation
 

@@ -3,6 +3,7 @@
 //! No public name service can create a session. Each port key identifies
 //! one instance for the entire generation, including after process death.
 mod access;
+mod inspect;
 use super::guest::*;
 use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
 use std::collections::BTreeMap;
@@ -102,6 +103,19 @@ impl Driver {
         channel_write(self.issuer, &b[..n], &[])
     }
     fn command(&mut self, b: &[u8], transfer: Option<OwnedHandle>) -> Result<(), Error> {
+        if sumi_proto::Header::decode(b)
+            .map_err(|_| Error::Invalid)?
+            .ordinal
+            == sumi_proto::app::permissions::INSPECT
+        {
+            let q = sumi_proto::app::permissions::Query::decode(b).map_err(|_| Error::Invalid)?;
+            if q.serial <= self.serial || transfer.is_some() {
+                return Err(Error::Invalid);
+            }
+            self.serial = q.serial;
+            self.permissions(q)?;
+            return self.watch_issuer();
+        }
         let open = Open::decode(b, usize::from(transfer.is_some())).map_err(|_| Error::Invalid)?;
         if open.serial <= self.serial {
             return Err(Error::Invalid);
@@ -113,6 +127,9 @@ impl Driver {
             }
             Err(why) => self.answer(open.serial, 0, why)?,
         }
+        self.watch_issuer()
+    }
+    fn watch_issuer(&self) -> Result<(), Error> {
         wait_async(
             self.issuer,
             SIG_READABLE | SIG_PEER_CLOSED,

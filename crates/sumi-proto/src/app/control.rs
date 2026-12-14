@@ -85,6 +85,7 @@ pub enum ResultCode {
     Busy,
     Ambiguous,
     Stale,
+    Reset,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
@@ -94,7 +95,10 @@ pub struct Answer {
 }
 impl Answer {
     fn check(self) -> Result<Self, Status> {
-        if self.serial == 0 || self.instance == 0 && self.result == ResultCode::Handled {
+        if self.serial == 0
+            || self.instance == 0 && self.result == ResultCode::Handled
+            || self.instance != 0 && self.result == ResultCode::Reset
+        {
             return Err(BAD_MESSAGE);
         }
         Ok(self)
@@ -127,6 +131,7 @@ impl Answer {
             Busy,
             Ambiguous,
             Stale,
+            Reset,
         ]
         .get(r.u16()?.wrapping_sub(1) as usize)
         .copied()

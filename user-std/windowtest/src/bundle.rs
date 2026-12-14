@@ -93,6 +93,20 @@ pub fn run() -> Result<(), Error> {
             c.complete(work.request, Reply::Handled)?;
         }
     }
+    if std::env::args().next().as_deref() == Some("bin/snow") {
+        use sumi_proto::window::desktop::*;
+        let w = window.as_mut().ok_or(Error::Invalid)?;
+        match c.receive(until) {
+            Ok(work) => {
+                check(work.intent == Intent::Reopen && work.transfer.is_none())?;
+                check(w.observe(LIST, GEOMETRY, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
+                w.role(OVERLAY, 30, 30).map_err(|_| Error::Invalid)?;
+                c.complete(work.request, Reply::Handled)?;
+            }
+            Err(Error::PeerClosed) => (),
+            Err(e) => return Err(e),
+        }
+    }
     if let Some(w) = window {
         w.destroy().map_err(|_| Error::Invalid)?;
     }

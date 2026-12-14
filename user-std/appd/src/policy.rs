@@ -297,6 +297,23 @@ impl Policy {
             .retain(|(s, g), _| *s != who || scope.is_some_and(|r| !r.covers(*g) && !g.covers(r)));
         self.commit(next, save)
     }
+    /// One durable write for all selected scopes. Other decisions survive.
+    pub fn reset_scopes(
+        &mut self,
+        who: Subject,
+        scopes: &Rights,
+        save: impl FnOnce(&Ledger) -> bool,
+    ) -> bool {
+        if who.user != self.user || scopes.is_empty() || !scopes.iter().all(|s| s.valid()) {
+            return false;
+        }
+        let Some(mut next) = self.choices.clone() else {
+            return false;
+        };
+        next.choices
+            .retain(|(s, g), _| *s != who || !scopes.iter().any(|r| r.covers(*g) || g.covers(*r)));
+        self.commit(next, save)
+    }
     /// Only an authenticated update with proven continuity may call this.
     pub fn update(
         &mut self,
