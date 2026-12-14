@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**14 December 2026 · 9.3 in progress · Milestone D reviewed**
+**14 December 2026 · 9.4 in progress · 9.3 complete**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to

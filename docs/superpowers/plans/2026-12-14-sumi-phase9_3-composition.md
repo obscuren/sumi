@@ -33,7 +33,7 @@
    real processes. Check blend pixels, raise and move, regain exposed
    content, cover and reveal, close either window, switch seats and type.
    Stress quotas, stalled reads, resizing, owner death and replacement.
-4. [ ] Measure the new path at both resolutions, compare with 9.2, rerun
+4. [x] Measure the new path at both resolutions, compare with 9.2, rerun
    the complete suite and update `docs/invariants.md` and the master plan.
    Commit on the existing branch.
 
@@ -143,4 +143,6 @@ independent of sampling. Full output profiling and a release soak remain
 The regression runner passed desk-off, desk, desk-hd and desk-faults
 in 6.8, 55.9, 73.1 and 23.0 s respectively. Both active resolutions
 also passed after ordering the diagnostic before the barrier reply.
-Record the suite outcome before closing the stage.
+The full four-job regression passed in 559.6 s, including 395.2 s for
+the boots. The only subsequent 9.3 source change ordered the diagnostic
+before the reply, covered by the two active replays.
