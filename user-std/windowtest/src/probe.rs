@@ -50,7 +50,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     )
     .map_err(from_error)?;
     channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
-    if !(1..=7).contains(&gate[0]) {
+    if !(1..=8).contains(&gate[0]) {
         return Err(BAD_MESSAGE);
     }
     channel_write(
@@ -94,7 +94,11 @@ fn run() -> Result<(), sumi_proto::Status> {
     }
     channel_write(report, b"private view verified", &[]).map_err(from_error)?;
     let (w, h) = if gate[0] == 6 { (800, 600) } else { (480, 300) };
-    let mut window = Window::connect(basic, "Colour study", w, h)?;
+    let mut window = if gate[0] == 8 {
+        Window::connect_alpha(basic, "Glaze", 360, 220)?
+    } else {
+        Window::connect(basic, "Colour study", w, h)?
+    };
     if gate[0] == 6 {
         pressure::exercise().map_err(from_error)?;
         window.exercise_limits()?;

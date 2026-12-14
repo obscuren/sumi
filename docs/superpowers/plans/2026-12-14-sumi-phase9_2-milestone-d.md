@@ -136,3 +136,7 @@ is covered by host tests. The live script launches from F6, and does not
 exercise a first launch behind F1. The runner saves named safe captures,
 without an arbitrary screen dump on timeout. General owner tracking remains
 a 9.4 concern. The private controller is specific to the test image.
+
+A four-job rerun on the final D build passed in 560.9 s, including the
+additional console-start and usage checks. The earlier serial run of all
+34 service boots took 1,343.0 s.

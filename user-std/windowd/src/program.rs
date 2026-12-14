@@ -189,7 +189,7 @@ fn run(
                         }
                         let _routing = desk.input(&layout, &batch);
                         #[cfg(feature = "desktop-tests")]
-                        hub.input(&batch, &server, _routing);
+                        hub.input(&batch, &server, _routing, desk.front());
                     }
                     _ => return Err(Error::Invalid),
                 }
@@ -207,7 +207,7 @@ fn run(
             #[cfg(feature = "desktop-tests")]
             {
                 diagnostics.stream.submit(&frame);
-                hub.submitted(&frame);
+                hub.submitted(&frame, &desk);
             }
             channel_write(end, &buf[..n], &[])?;
             #[cfg(feature = "desktop-tests")]

@@ -2,6 +2,7 @@
 use super::*;
 mod evidence;
 mod faults;
+mod layers;
 pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
@@ -141,6 +142,10 @@ pub(super) fn check(
     let delegate_drags = delegate_moves
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
+    let layer_paths = ["blend", "tint", "raise", "expose"].map(|s| dir.join(format!("{s}.ppm")));
+    let layer_shots = layer_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
     let unmapped = dir.join("unmapped.ppm");
     let slow = dir.join("slow.ppm");
     let unmapped_shot = format!("screendump {}", unmapped.display());
@@ -171,6 +176,7 @@ pub(super) fn check(
             .chain(&drag_paths)
             .chain(&delegate_paths)
             .chain(&delegate_moves)
+            .chain(&layer_paths)
             .chain([&unmapped, &slow])
         {
             if path.exists() {
@@ -563,6 +569,7 @@ pub(super) fn check(
                 text: "success=true frames=0",
             },
         ]);
+        layers::steps(&mut steps, &layer_shots);
         if large {
             // Console 1 is already authenticated. Keep the two largest legal
             // mappings and the compositor's retained copy alive across the
@@ -710,6 +717,7 @@ pub(super) fn check(
         } else {
             (1280, 800)
         };
+        layers::check(&layer_paths, dimensions)?;
         check_desk(
             &fs::read(unmapped).map_err(|e| e.to_string())?,
             dimensions,

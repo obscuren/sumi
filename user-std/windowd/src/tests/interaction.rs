@@ -28,6 +28,9 @@ fn mapped() -> (Desk, AttachedDesktop) {
 }
 fn run(d: &mut Desk, l: &AttachedDesktop, events: &[(u16, u16, i32)]) -> Routing {
     d.input(l, &batch(d.current.as_ref().unwrap().epoch, events))
+        .pop()
+        .map(|(_, r)| r)
+        .unwrap_or_default()
 }
 fn rect(d: &Desk) -> sumi_proto::screen::Rect {
     d.scene
@@ -147,4 +150,44 @@ fn unanswered_resize_clips_and_pads_while_seat_is_frozen() {
         assert!(d.paint(&l, &mut px).unwrap().is_none());
     }
     assert_eq!((rect(&d).w, rect(&d).h), (808, 610));
+}
+#[test]
+fn pressing_exposed_content_raises_it_and_preserves_input_order() {
+    let (mut d, l) = mapped();
+    let mut second = Geometry::new((1024, 690), 480, 300).unwrap();
+    second.content.x += 280;
+    d.publish(
+        &l,
+        Image {
+            surface: 15,
+            commit: 1,
+            geometry: second,
+        },
+        "other",
+        vec![0; 480 * 300],
+    )
+    .unwrap();
+    assert_eq!(d.front(), Some(15));
+    let events = batch(
+        1,
+        &[
+            (sumi_proto::window::KEY, 4, 1),
+            (REL, 1, 80),
+            DOWN,
+            UP,
+            (sumi_proto::window::KEY, 5, 1),
+        ],
+    );
+    let groups = d.input(&l, &events);
+    assert_eq!(d.front(), Some(9));
+    let [a, b] = groups.as_slice() else {
+        panic!("{groups:?}")
+    };
+    assert_eq!((a.0, b.0), (15, 9));
+    assert!(
+        matches!(a.1.actions.as_slice(),[Action::Input(keys),Action::Focus(false)] if keys.len()==1 && keys[0].code==4)
+    );
+    assert!(
+        matches!(b.1.actions.as_slice(),[Action::Focus(true),Action::Input(inputs)] if inputs.len()==3 && inputs[2].code==5)
+    );
 }

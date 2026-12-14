@@ -21,15 +21,15 @@
 
 ## B. Route concurrent applications
 
-1. [ ] Test distinct IDs, ownership and budgets, wrong stamps, failure
+1. [x] Test distinct IDs, ownership and budgets, wrong stamps, failure
    rollback and clean retirement. Change `windowd/src/program/hub.rs`
    and `windowtest/src/controller.rs` to supervise independent launch jobs.
    Keep the basic endpoint separate from the controller. Check channel
    costs and configured limits in `user/testconf/desktop-window.conf`.
-2. [ ] Dispatch by exact connection and launch. Preserve order across
+2. [x] Dispatch by exact connection and launch. Preserve order across
    capture, activation and loss. Acknowledge only represented commits.
    Bound each turn and suppress requests from covered clients until exposed.
-3. [ ] Add a disposable QEMU scenario in `xtask/src/desktop`. Launch two
+3. [x] Add a disposable QEMU scenario in `xtask/src/desktop`. Launch two
    real processes. Check blend pixels, raise and move, regain exposed
    content, cover and reveal, close either window, switch seats and type.
    Stress quotas, stalled reads, resizing, owner death and replacement.
@@ -86,3 +86,61 @@ can hold two retained and two candidate images at once, an additional
 1,876 pages on top of the seat. The 9.2 sample reached 3,728 pages with
 one client. Include allocator retention and kernel queue charges when
 setting the new job caps and repeat the five-console test.
+
+## B implementation and evidence
+
+Each launch owns a supervisor port and a private leaf. The controller's
+event stream carries launch requests only. A second leaf cannot retire the
+first leaf's reservation. Losing the controller drops both. The stamp is
+checked again on every application request. Each turn advances at most
+16,384 pixels per client. A pending seat submission can outlive a slot.
+Completion matches the surface, commit, seat epoch and submission.
+
+Admission reserves two launches of one surface each. The 7,168-page
+windowd job covers 2,194 seat pages, 1,876 retained and candidate pages,
+2,048 service pages and 1,050 pages of slack. The 24 MiB kernel cap covers
+four channel queues of 4 MiB plus 2 MiB metadata per app and 4 MiB service
+headroom. The controller has 6,144 pages and 20 MiB kernel bytes. Individual
+children retain the 2,048-page and 4 MiB limits. A third launch fails
+before taking an endpoint. These are limits on this image. Additional
+surfaces and larger client buffers need new admission calculations in 9.4.
+
+Run `cargo xtask desktop --headless --timeout 120` and repeat with
+`--large`. On F6 open the delegate with D or loop with F5. M opens a second
+loop client with alpha. A changes the focused client's colour. Click the
+exposed title to raise, then F4 to close. The interaction test compares
+16 RGB samples across four captures, including transparent, blended and
+opaque pixels. It exhausts admission, closes the raised window, times out
+a non-reader covering a live app, kills another app between accepting its
+resize commit and reading pixels and checks redraw and input on the
+survivor. The final controller records death before releasing the test
+barrier so that the two diagnostic streams have a defined order.
+
+The 75 protocol tests, 41 selected user-std tests, four desktop runner
+tests, configuration check, focused Clippy, cross-build and the fault boot
+passed. The two resolution runs below used the 512 MiB machine. The first
+two columns give median / p95 synthetic read-through-presentation time
+in µs over 60 damaged frames. The last two give individual first-frame
+read and conversion / seat submission to presentation times in µs for
+the two clients, in launch order.
+
+| Display | 480 × 300 | 800 × 600 | Opaque 480 × 300 | Alpha 360 × 220 |
+|---|---:|---:|---:|---:|
+| 1280 × 800 | 6579 / 7335 | 17793 / 18229 | 2832 / 5321 | 1382 / 5831 |
+| 1920 × 1200 | 6176 / 6233 | 17426 / 17546 | 2667 / 7588 | 1389 / 6363 |
+
+9.2 D's single-client first read cost 2,532 and 2,303 µs respectively.
+These samples support keeping bounded private copies. The higher large
+seat submit time on the overlapping run warrants another measurement
+after extending buffer sizes. On the large boot the highest reported
+windowd sample was 3,436 frames and 102,496 kernel bytes. The controller
+subtree reached 1,181 frames and 205,088 bytes. The minimum reported
+root headroom was 38,654 pages with all console starts exercised. Usage
+samples omit short peaks. Keep kernel caps and post-exit drain checks
+independent of sampling. Full output profiling and a release soak remain
+9.10 work.
+
+The regression runner passed desk-off, desk, desk-hd and desk-faults
+in 6.8, 55.9, 73.1 and 23.0 s respectively. Both active resolutions
+also passed after ordering the diagnostic before the barrier reply.
+Record the suite outcome before closing the stage.

@@ -121,17 +121,17 @@ unchanged. Carry measured costs and a full redraw reference into 9.3.
 
 [Design](../specs/2026-12-14-sumi-phase9_3-composition-design.md) · [Implementation plan](2026-12-14-sumi-phase9_3-composition.md)
 
-1. [ ] Extend the 9.2 scene, clipping, basic damage and buffer model to
+1. [x] Extend the 9.2 scene, clipping, basic damage and buffer model to
    overlapping windows. Recheck the shared-pixel read strategy against
    measured copy costs. Treat foreign pixels as mutable even after submission.
-2. [ ] Add premultiplied-alpha composition, occlusion and multi-window damage.
+2. [x] Add premultiplied-alpha composition, occlusion and multi-window damage.
    Verify the existing cursor, frame pacing, releases, serial-based resizing
    and complete repaint on resume across clients. Compare incremental results
    with a full redraw after every step of seeded scene changes.
-3. [ ] Enforce per-surface, app and session budgets. Include scratch, mappings,
+3. [x] Enforce per-surface, app and session budgets. Include scratch, mappings,
    old resize buffers and **queued messages charged to the channel creator**.
    Reject excess growth while preserving the previous usable frame.
-4. [ ] Stress overlapping windows, hidden animation, stalled readers, exhausted
+4. [x] Stress overlapping windows, hidden animation, stalled readers, exhausted
    quota and clients dying during resize. Profile before optimising.
 
 **Exit.** No stale pixels, double release, unbounded backlog or hidden frame

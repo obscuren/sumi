@@ -1758,8 +1758,9 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
         for node in &config.nodes {
             if node.name == "windowtest" {
                 assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window"]);
-                assert_eq!(exact(node.limits.frames), 4096);
-                assert_eq!(exact(node.limits.kernel_bytes), 12 << 20);
+                // Two live application jobs and a controller with a watcher for each.
+                assert_eq!(exact(node.limits.frames), 6144);
+                assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else {
                 for keep in &node.ns {
                     assert!(!matches!(
@@ -1773,8 +1774,9 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(node.ns, [path]);
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
-                assert_eq!(exact(node.limits.frames), 5120);
-                assert_eq!(exact(node.limits.kernel_bytes), 16 << 20);
+                // Include both retained images, candidates and creator-side queues.
+                assert_eq!(exact(node.limits.frames), 7168);
+                assert_eq!(exact(node.limits.kernel_bytes), 24 << 20);
                 holders += 1;
             } else {
                 for keep in &node.ns {

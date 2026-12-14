@@ -238,7 +238,25 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             && window.prepare(model.serial)?
             && let Some(mut frame) = window.frame()
         {
-            super::paint(frame.pixels(), model.size, model.alternate);
+            if mode == 8 {
+                // Premultiplied teal or warm ink. The two vertical bands
+                // deliberately test zero, partial and full coverage.
+                let w = model.size.0 as usize;
+                for (i, p) in frame.pixels().iter_mut().enumerate() {
+                    let x = i % w;
+                    *p = if x < 24 {
+                        0
+                    } else if x >= w - 24 {
+                        0xff243b42
+                    } else if model.alternate {
+                        0x80642018
+                    } else {
+                        0x80103040
+                    };
+                }
+            } else {
+                super::paint(frame.pixels(), model.size, model.alternate);
+            }
             if slow && model.serial > 1 && !delayed {
                 delayed = true;
                 report(h, "hold resize")?;

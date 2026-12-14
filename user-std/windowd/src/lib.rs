@@ -1,5 +1,7 @@
 //! Single-flight desk compositor. The pending scene may change while the
 //! seat VMO is frozen. Only the matching acknowledgement advances history.
+#[cfg(any(test, target_os = "sumi"))]
+pub mod budget;
 pub mod buffers;
 #[cfg(target_os = "sumi")]
 pub mod client;
@@ -7,7 +9,7 @@ mod damage;
 mod layers;
 use layers::{Content, Layer, Store};
 pub mod interaction;
-use interaction::{Grab, Routing};
+use interaction::{Action, Grab, Routing};
 #[cfg(any(test, target_os = "sumi"))]
 mod outbox;
 mod render;
@@ -64,6 +66,17 @@ impl Desk {
     }
     pub fn front(&self) -> Option<u64> {
         Some(self.scene.as_ref()?.layers.top()?.image.surface)
+    }
+    pub fn focused(&self, id: u64) -> bool {
+        self.front() == Some(id) && self.scene.as_ref().is_some_and(|s| s.focused)
+    }
+    pub fn represented(&self, id: u64, commit: u64) -> bool {
+        self.outstanding.as_ref().is_some_and(|(_, _, s)| {
+            s.layers.visible(id)
+                && s.layers
+                    .iter()
+                    .any(|l| l.image.surface == id && l.image.commit == commit)
+        })
     }
     pub fn visible(&self, id: u64) -> bool {
         self.scene.as_ref().is_some_and(|s| s.layers.visible(id))
@@ -175,10 +188,10 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|s| s.epoch == epoch && s.enabled)
     }
-    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) -> Routing {
-        let mut routing = Routing::default();
+    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) -> Vec<(u64, Routing)> {
+        let mut routes: Vec<(u64, Routing)> = Vec::new();
         if !self.accepts(batch.epoch) {
-            return routing;
+            return routes;
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
@@ -207,9 +220,43 @@ impl Desk {
                 }
                 _ => {}
             }
-            self.grab.route(scene, layout, e, &mut routing);
+            let Some(top) = scene.layers.top() else {
+                continue;
+            };
+            let mut id = top.image.surface;
+            if routes.last().is_none_or(|(last, _)| *last != id) {
+                routes.push((id, Routing::default()));
+            }
+            if matches!((e.kind, e.code, e.value), (BUTTON, 1..=3, 1))
+                && matches!(self.grab, Grab::None)
+            {
+                let picked = scene
+                    .layers
+                    .iter()
+                    .rev()
+                    .find(|l| l.image.geometry.hit(scene.x, scene.y) != state::Hit::Desk)
+                    .map(|l| l.image.surface);
+                if let Some(target) = picked
+                    && target != id
+                {
+                    if scene.focused {
+                        routes
+                            .last_mut()
+                            .unwrap()
+                            .1
+                            .actions
+                            .push(Action::Focus(false));
+                    }
+                    scene.layers.raise(target);
+                    scene.focused = false;
+                    id = target;
+                    routes.push((id, Routing::default()));
+                }
+            }
+            self.grab
+                .route(scene, layout, e, &mut routes.last_mut().unwrap().1);
         }
-        routing
+        routes
     }
 
     #[cfg(feature = "desktop-tests")]

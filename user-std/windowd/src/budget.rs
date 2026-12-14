@@ -1,0 +1,73 @@
+//! Admission is deliberately conservative on the disposable 512 MiB image.
+//! Charge two kernel-created channels per client. Each peer can fill
+//! the direction into the creator, including transferred handle metadata.
+//! The reply direction is bounded by the 12-entry outbox and the protocol.
+use sumi_proto::{NO_SPACE, Status};
+const SEAT: u64 = crate::MAX_PAGES;
+const IMAGE: u64 = (800u64 * 600 * 4).div_ceil(4096);
+const SERVICE_PAGES: u64 = 2048;
+const SERVICE_KERNEL: u64 = 4 << 20;
+const CREATOR_PER_APP: u64 =
+    2 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (2 << 20);
+pub const CLIENTS: usize = 2;
+pub struct Limits {
+    pub pages: u64,
+    pub kernel: u64,
+}
+impl Limits {
+    pub fn desktop() -> Self {
+        Self {
+            pages: 7168,
+            kernel: 24 << 20,
+        }
+    }
+    pub fn admit(&self, live: usize) -> Result<(), Status> {
+        if live >= CLIENTS {
+            return Err(NO_SPACE);
+        }
+        let total = live as u64 + 1;
+        if SEAT + SERVICE_PAGES + total * 2 * IMAGE > self.pages
+            || SERVICE_KERNEL + total * CREATOR_PER_APP > self.kernel
+        {
+            return Err(NO_SPACE);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn charge_a_whole_resize_and_channel_capacity_before_bind() {
+        let p = Limits::desktop();
+        assert_eq!(p.admit(0), Ok(()));
+        assert_eq!(p.admit(1), Ok(()));
+        assert_eq!(p.admit(2), Err(NO_SPACE));
+        assert_eq!(p.admit(usize::MAX), Err(NO_SPACE));
+        let short = Limits {
+            kernel: CREATOR_PER_APP * 2 + SERVICE_KERNEL - 1,
+            ..p
+        };
+        assert_eq!(short.admit(1), Err(NO_SPACE));
+        let short = Limits {
+            pages: SEAT + 4 * IMAGE + SERVICE_PAGES - 1,
+            ..p
+        };
+        assert_eq!(short.admit(1), Err(NO_SPACE));
+    }
+    #[test]
+    fn image_constraints_match_the_deployed_fixture() {
+        let conf = include_str!("../../../user/testconf/desktop-window.conf");
+        let p = Limits::desktop();
+        assert!(conf.contains(&format!(
+            "kernel_bytes:{}M frames:{} processes:1",
+            p.kernel >> 20,
+            p.pages
+        )));
+        const {
+            assert!(3 * IMAGE * 4096 < 48 << 20);
+            assert!(3 * IMAGE * 4096 * 2 < 128 << 20);
+        }
+    }
+}

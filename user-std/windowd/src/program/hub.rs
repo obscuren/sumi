@@ -17,6 +17,15 @@ impl Drop for Barrier {
     }
 }
 
+use windowd::budget::Limits;
+struct Slot {
+    owner: u64,
+    kill_resize: bool,
+    mode: u32,
+    binding: Binding,
+    client: Option<Client>,
+    barrier: Option<Barrier>,
+}
 pub(super) struct Hub {
     port: Handle,
     log: Handle,
@@ -25,17 +34,12 @@ pub(super) struct Hub {
     control_node: Option<u64>,
     basic_node: Option<u64>,
     control: Option<(u64, Stamp)>,
-    basic: Option<u64>,
+    pending_leaf: Option<u64>,
     connected: bool,
-    requested: bool,
-    mode: u32,
-    barrier: Option<Barrier>,
-    binding: Option<Binding>,
-    client: Option<Client>,
-    retired: bool,
-    erase: Option<u64>,
+    requested: Option<u32>,
+    slots: Vec<Slot>,
+    erase: Vec<u64>,
 }
-
 impl Hub {
     pub fn new(port: Handle, log: Handle, generation: u64) -> Self {
         Self {
@@ -46,15 +50,11 @@ impl Hub {
             control_node: None,
             basic_node: None,
             control: None,
-            basic: None,
+            pending_leaf: None,
             connected: false,
-            requested: false,
-            mode: 0,
-            barrier: None,
-            binding: None,
-            client: None,
-            retired: false,
-            erase: None,
+            requested: None,
+            slots: Vec::new(),
+            erase: Vec::new(),
         }
     }
     fn base(&self) -> Binding {
@@ -63,18 +63,22 @@ impl Hub {
             ..Default::default()
         }
     }
-    fn retire(&mut self) {
-        self.barrier = None;
-        if let Some(client) = self.client.take() {
-            if client.binding.pid == 0 && client.expired() {
-                self.binding = None;
+    fn retire(&mut self, i: usize) {
+        let s = &mut self.slots[i];
+        s.barrier = None;
+        if let Some(client) = s.client.take() {
+            if client.mapped() {
+                self.erase.push(s.binding.launch);
             }
-            self.retired |= client.mapped();
             let _ = debug_format(
                 self.log,
-                format_args!("retired launch {}", client.binding.launch),
+                format_args!("retired launch {}", s.binding.launch),
             );
         }
+    }
+    fn forget(&mut self, i: usize) {
+        self.retire(i);
+        self.slots.swap_remove(i);
     }
     fn command(
         &mut self,
@@ -89,7 +93,7 @@ impl Hub {
         }
         let mut handles = Vec::new();
         let reply = match h.ordinal {
-            CONNECT if control == conn && !self.connected => {
+            CONNECT if control == conn && !self.connected && b == Binding::default() => {
                 self.connected = true;
                 let _ = debug_format(
                     self.log,
@@ -97,12 +101,9 @@ impl Hub {
                 );
                 self.base()
             }
-            TAKE if Some(conn) == self.basic
-                && self.connected
-                && self.requested
-                && self.binding.is_none()
-                && b == self.base() =>
-            {
+            TAKE if self.pending_leaf == Some(conn) && self.connected && b == self.base() => {
+                let mode = self.requested.ok_or(NOT_FOUND)?;
+                Limits::desktop().admit(self.slots.len())?;
                 self.seq = self
                     .seq
                     .checked_add(1)
@@ -112,31 +113,47 @@ impl Hub {
                     launch: self.seq,
                     ..self.base()
                 };
-                let (client, end) =
+                let (mut client, end) =
                     Client::reserve(self.port, self.log, reservation).map_err(from_error)?;
-                self.binding = Some(reservation);
-                self.client = Some(client);
-                self.requested = false;
+                if mode == ALPHA {
+                    client.initial_offset = (200, 80);
+                }
                 handles.push(end);
-                if matches!(self.mode, KILL_READ | KILL_SUBMITTED) {
+                let mut barrier = None;
+                if matches!(mode, KILL_READ | KILL_SUBMITTED) {
                     let (local, remote) = sumi_rt::channel_create().map_err(|e| {
                         let _ = handle_close(end);
-                        self.retire();
-                        self.binding = None;
                         from_error(e)
                     })?;
-                    self.barrier = Some(Barrier(local));
+                    barrier = Some(Barrier(local));
                     handles.push(remote);
                 }
+                self.slots.push(Slot {
+                    owner: conn,
+                    kill_resize: mode == KILL_READ && !self.slots.is_empty(),
+                    mode,
+                    binding: reservation,
+                    client: Some(client),
+                    barrier,
+                });
+                self.requested = None;
+                self.pending_leaf = None;
                 reservation
             }
-            BIND if control == conn
-                && b.pid != 0
-                && b.app != 0
-                && b.pid != owner.pid
-                && b.app != owner.app =>
-            {
-                let c = self.client.as_mut().ok_or(NOT_FOUND)?;
+            BIND if b.pid != 0 && b.app != 0 && b.pid != owner.pid && b.app != owner.app => {
+                if self
+                    .slots
+                    .iter()
+                    .any(|s| s.binding.pid == b.pid || s.binding.app == b.app)
+                {
+                    return Err(BUSY);
+                }
+                let s = self
+                    .slots
+                    .iter_mut()
+                    .find(|s| s.owner == conn)
+                    .ok_or(NOT_FOUND)?;
+                let c = s.client.as_mut().ok_or(NOT_FOUND)?;
                 if c.binding.pid != 0
                     || c.binding.launch != b.launch
                     || c.binding.generation != b.generation
@@ -145,12 +162,16 @@ impl Hub {
                     return Err(NOT_FOUND);
                 }
                 c.binding = b;
-                self.binding = Some(b);
+                s.binding = b;
                 b
             }
-            EXIT if control == conn && self.binding == Some(b) => {
-                self.retire();
-                self.binding = None;
+            EXIT => {
+                let i = self
+                    .slots
+                    .iter()
+                    .position(|s| s.owner == conn && s.binding == b)
+                    .ok_or(NOT_FOUND)?;
+                self.forget(i);
                 b
             }
             _ => return Err(NOT_FOUND),
@@ -158,151 +179,177 @@ impl Hub {
         Ok((reply, handles))
     }
     pub fn deadline(&self) -> u64 {
-        self.client.as_ref().map_or(WAIT_FOREVER, Client::deadline)
+        self.slots
+            .iter()
+            .filter_map(|s| s.client.as_ref().map(Client::deadline))
+            .min()
+            .unwrap_or(WAIT_FOREVER)
     }
     pub fn occupied(&self) -> bool {
-        self.binding.is_some()
+        !self.slots.is_empty() || self.requested.is_some()
+    }
+    fn apply(&mut self, mut f: impl FnMut(&mut Client) -> Result<(), Error>) {
+        for i in 0..self.slots.len() {
+            if let Some(c) = &mut self.slots[i].client
+                && let Err(e) = f(c)
+            {
+                if e == Error::TimedOut {
+                    let _ = debug_write(self.log, "client reader timed out");
+                }
+                self.retire(i);
+            }
+        }
     }
     pub fn input(
         &mut self,
         batch: &SeatInput,
         server: &Server,
-        routing: windowd::interaction::Routing,
+        routing: Vec<(u64, windowd::interaction::Routing)>,
+        front: Option<u64>,
     ) {
-        if let Some(c) = &mut self.client {
-            let result = c.input(routing).and_then(|_| {
-                if super::checks::press(batch, 0x3d) {
-                    return c.request_close();
-                }
-                if matches!(self.mode, SLOW | WEDGED) && super::checks::press(batch, 0x40) {
-                    return c.blocked_reader();
-                }
-                Ok(())
-            });
-            if result.is_err() {
-                self.retire();
+        for (id, route) in routing {
+            if let Some(i) = self.slots.iter().position(|s| s.binding.launch == id)
+                && let Some(c) = &mut self.slots[i].client
+                && c.input(route).is_err()
+            {
+                self.retire(i);
             }
-        } else if self.binding.is_none()
-            && self.connected
-            && !self.requested
-            && self.erase.is_none()
-            && !self.retired
-            && let Some(key) = [0x1d, 0x1b, 0x13, 0x17, 0x07, 0x16, 0x3a, 0x3b, 0x3c, 0x3e]
-                .into_iter()
-                .find(|&k| k != 0x3d && super::checks::press(batch, k))
-            && let Some((conn, _)) = self.control
+        }
+        let press = |key| super::checks::press(batch, key);
+        if press(0x3d) {
+            self.apply(|c| {
+                if Some(c.binding.launch) == front {
+                    c.request_close()
+                } else {
+                    Ok(())
+                }
+            });
+            return;
+        }
+        if press(0x40) {
+            for i in 0..self.slots.len() {
+                if matches!(self.slots[i].mode, SLOW | WEDGED)
+                    && let Some(c) = &mut self.slots[i].client
+                    && c.blocked_reader().is_err()
+                {
+                    self.retire(i);
+                }
+            }
+            return;
+        }
+        let Some((conn, _)) = self.control else {
+            return;
+        };
+        if !self.connected
+            || self.requested.is_some()
+            || self.slots.iter().any(|s| s.binding.pid == 0)
         {
-            let op = match key {
-                0x1d => KILL_READ,
-                0x1b => KILL_SUBMITTED,
-                0x13 => PRESSURE,
-                0x17 => WEDGED,
-                0x07 => DELEGATE,
-                0x16 => SLOW,
-                0x3a => EARLY,
-                0x3b => HOLD,
-                0x3c => TRANSFER,
-                _ => LAUNCH,
-            };
-            self.mode = op;
-            self.requested = server
-                .send_event(conn, &self.base().encode(Header::new(op)))
-                .is_ok();
+            return;
+        }
+        let Some((_, mode)) = [
+            (0x10, ALPHA),
+            (0x07, DELEGATE),
+            (0x3e, LAUNCH),
+            (0x16, SLOW),
+            (0x17, WEDGED),
+            (0x1d, KILL_READ),
+            (0x1b, KILL_SUBMITTED),
+            (0x13, PRESSURE),
+            (0x3a, EARLY),
+            (0x3b, HOLD),
+            (0x3c, TRANSFER),
+        ]
+        .into_iter()
+        .find(|&(key, _)| press(key)) else {
+            return;
+        };
+        if self.occupied() && !matches!(mode, LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ)
+        {
+            return;
+        }
+        if Limits::desktop().admit(self.slots.len()).is_err() {
+            let _ = debug_write(self.log, "application admission full");
+            return;
+        }
+        if server
+            .send_event(conn, &self.base().encode(Header::new(mode)))
+            .is_ok()
+        {
+            self.requested = Some(mode);
         }
     }
     pub fn state(&mut self, s: &SeatState) {
-        if let Some(c) = &mut self.client
-            && c.state(s).is_err()
-        {
-            self.retire();
-        }
+        self.apply(|c| c.state(s));
     }
-    pub fn packet(&mut self, packet: &Packet, layout: &AttachedDesktop, state: &SeatState) {
-        if let Some(c) = &mut self.client
-            && c.packet(packet, layout, state).is_err()
-        {
-            self.retire();
-        }
+    pub fn packet(&mut self, p: &Packet, l: &AttachedDesktop, s: &SeatState) {
+        self.apply(|c| c.packet(p, l, s));
     }
-    /// One-use synchronisation with the launcher. No production dispatch
-    /// path can wait at this point. The seat ack stays queued until the
-    /// process handle has signalled exit and the old connection is gone.
     pub fn barrier(&mut self, submitted: bool) -> Result<(), Error> {
-        if self.barrier.is_none()
-            || submitted != (self.mode == KILL_SUBMITTED)
-            || !self
-                .client
-                .as_ref()
-                .is_some_and(|c| c.at_barrier(submitted))
-        {
-            return Ok(());
+        for i in 0..self.slots.len() {
+            let slot = &mut self.slots[i];
+            if slot.barrier.is_none()
+                || submitted != (slot.mode == KILL_SUBMITTED)
+                || !slot
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| c.at_barrier(submitted, slot.kill_resize))
+            {
+                continue;
+            }
+            if slot.kill_resize {
+                let _ = debug_write(self.log, "accepted resize before read");
+            }
+            let channel = slot.barrier.take().ok_or(Error::Invalid)?;
+            let bytes = slot.binding.encode(Header::new(slot.mode));
+            channel_write(channel.0, &bytes, &[])?;
+            sumi_rt::wait_one(
+                channel.0,
+                SIG_READABLE | SIG_PEER_CLOSED,
+                deadline_after(5_000_000_000),
+            )?;
+            let mut reply = [0; 52];
+            let mut info = MsgInfo::default();
+            channel_read(channel.0, &mut reply, &mut [], &mut info)?;
+            if info.bytes != 52
+                || reply != bytes
+                || self.control.map(|(_, stamp)| stamp) != Some(info.stamp)
+            {
+                return Err(Error::AccessDenied);
+            }
+            self.retire(i);
         }
-        let channel = self.barrier.take().ok_or(Error::Invalid)?;
-        let b = self.binding.ok_or(Error::Invalid)?;
-        let bytes = b.encode(Header::new(self.mode));
-        channel_write(channel.0, &bytes, &[])?;
-        sumi_rt::wait_one(
-            channel.0,
-            SIG_READABLE | SIG_PEER_CLOSED,
-            deadline_after(5_000_000_000),
-        )?;
-        let mut reply = [0; 52];
-        let mut info = MsgInfo::default();
-        channel_read(channel.0, &mut reply, &mut [], &mut info)?;
-        if info.bytes != 52
-            || reply != bytes
-            || self.control.map(|(_, stamp)| stamp) != Some(info.stamp)
-        {
-            return Err(Error::AccessDenied);
-        }
-        self.retire();
         Ok(())
     }
     pub fn step(&mut self, desk: &mut Desk, layout: &AttachedDesktop, state: &SeatState) {
-        if let Some(c) = &mut self.client {
+        self.apply(|c| {
             if c.expired() {
-                if c.binding.pid == 0 {
-                    self.binding = None;
-                }
-                self.retire();
-            } else if let Err(e) = c.step(desk, layout, state) {
-                if e == Error::TimedOut {
-                    let _ = debug_write(self.log, "client reader timed out");
-                }
-                self.retire();
+                Err(Error::PeerClosed)
+            } else {
+                c.step(desk, layout, state)
+            }
+        });
+        // Retiring a failed focus recipient can expose the next layer.
+        // Each retry removes a live client, so this is bounded by admission.
+        loop {
+            for id in self.erase.drain(..) {
+                desk.remove_surface(id);
+            }
+            self.apply(|c| c.sync(desk, state));
+            if self.erase.is_empty() {
+                break;
             }
         }
-        if self.retired {
-            self.retired = false;
-            desk.remove();
-            self.erase = (!desk.empty_presented()).then_some(0);
-        }
     }
-    pub fn submitted(&mut self, frame: &SeatDamage) {
-        if self.erase == Some(0) {
-            self.erase = Some(frame.submission);
-        }
-        if let Some(c) = &mut self.client {
-            c.submitted(frame);
-        }
+    pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
+        self.apply(|c| {
+            c.submitted(frame, desk);
+            Ok(())
+        });
     }
     pub fn shown(&mut self, msg: &SeatShown, current: bool) {
-        if self.erase == Some(msg.submission) {
-            if current {
-                self.erase = None;
-                let _ = debug_write(self.log, "empty desk presented");
-            } else {
-                self.erase = Some(0);
-            }
-        }
-        if let Some(c) = &mut self.client
-            && c.shown(msg, current).is_err()
-        {
-            self.retire();
-        }
+        self.apply(|c| c.shown(msg, current));
     }
 }
-
 impl Handler for Hub {
     fn open(&mut self, o: &OpenRequest<'_>) -> Result<u32, Status> {
         if o.from.is_none() && o.flags == dir::NODE && o.on_behalf_of.is_none() {
@@ -327,10 +374,10 @@ impl Handler for Hub {
             }
             self.control = Some((o.conn, stamp));
         } else if o.from == self.basic_node && self.control.is_some_and(|(_, s)| s == stamp) {
-            if self.basic.is_some() {
+            if self.pending_leaf.is_some() || self.requested.is_none() {
                 return Err(BUSY);
             }
-            self.basic = Some(o.conn);
+            self.pending_leaf = Some(o.conn);
         } else {
             return Err(NOT_FOUND);
         }
@@ -361,15 +408,21 @@ impl Handler for Hub {
         })
     }
     fn closed(&mut self, conn: u64) {
-        if Some(conn) == self.basic {
-            self.basic = None;
+        if self.pending_leaf == Some(conn) {
+            self.pending_leaf = None;
+            self.requested = None;
+        }
+        if let Some(i) = self.slots.iter().position(|s| s.owner == conn) {
+            self.forget(i);
         }
         if self.control.is_some_and(|(id, _)| id == conn) {
             self.control = None;
             self.connected = false;
-            self.binding = None;
-            self.requested = false;
-            self.retire();
+            self.requested = None;
+            self.pending_leaf = None;
+            while !self.slots.is_empty() {
+                self.forget(0);
+            }
         }
     }
 }

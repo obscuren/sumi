@@ -48,15 +48,18 @@ fn launch(
     log: Handle,
     view: Handle,
     parent: Handle,
-    control: Handle,
     port: Handle,
     base: Binding,
     mode: u32,
-    previous: &mut Option<Binding>,
+    previous: &std::sync::Mutex<Option<Binding>>,
 ) -> Result<(), Error> {
     let (leaf, _) =
         ns::open(view, BASIC, 0, deadline_after(TIMEOUT)).map_err(|_| Error::AccessDenied)?;
     let _leaf = owned(leaf);
+    // Each worker is the sole reader for its own request/reply channel.
+    // The main controller receives only launch events.
+    let control = leaf;
+    wait_async(control, SIG_PEER_CLOSED, port, 2)?;
     let kill = matches!(mode, KILL_READ | KILL_SUBMITTED);
     let mut handle = [Handle(0); 2];
     let reserved = command(leaf, TAKE, base, &mut handle[..if kill { 2 } else { 1 }])?;
@@ -150,7 +153,8 @@ fn launch(
         return Ok(());
     }
     command(control, BIND, binding, &mut [])?;
-    if let Some(old) = *previous {
+    let old = *previous.lock().unwrap();
+    if let Some(old) = old {
         let mut req = old.encode(Header::new(EXIT));
         let info = call(
             control,
@@ -170,6 +174,7 @@ fn launch(
         let _ = debug_write(log, "late exit ignored");
     }
     let gate = match mode {
+        ALPHA => 8,
         PRESSURE => 6,
         WEDGED => 7,
         DELEGATE => 4,
@@ -266,7 +271,7 @@ fn launch(
         if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
             return Err(Error::Invalid);
         }
-        channel_write(h, &bytes, &[])?;
+        // Record death before releasing the compositor to expose its sibling.
         let _ = debug_write(
             log,
             if mode == KILL_READ {
@@ -275,6 +280,7 @@ fn launch(
                 "killed with submission outstanding"
             },
         );
+        channel_write(h, &bytes, &[])?;
     } else if mode == WEDGED {
         wait_one(
             report,
@@ -297,7 +303,7 @@ fn launch(
         if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
             return Err(Error::Invalid);
         }
-    } else if matches!(mode, LAUNCH | DELEGATE | SLOW | PRESSURE) {
+    } else if matches!(mode, LAUNCH | DELEGATE | SLOW | PRESSURE | ALPHA) {
         supervise_client(log, report, port, binding, mode, job.0)?;
     } else if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
         return Err(Error::PeerClosed);
@@ -319,7 +325,7 @@ fn launch(
         }
     }
     command(control, EXIT, binding, &mut [])?;
-    *previous = Some(binding);
+    *previous.lock().unwrap() = Some(binding);
     if let Some((_, _, ends)) = &held {
         for h in ends {
             wait_one(*h, SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
@@ -393,11 +399,8 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         return Err(Error::AccessDenied);
     }
     let _ = debug_write(log, "controller ready");
-    // The control handle lives across launches. Arm its observer only once.
-    let port = port_create()?;
-    let _port = owned(port);
-    wait_async(control, SIG_PEER_CLOSED, port, 2)?;
-    let mut previous = None;
+    let previous = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     loop {
         wait_one(control, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
         let mut buf = [0; 52];
@@ -407,6 +410,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         if !matches!(
             mode,
             LAUNCH
+                | ALPHA
                 | DELEGATE
                 | SLOW
                 | KILL_READ
@@ -422,7 +426,29 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         {
             return Err(Error::Invalid);
         }
-        launch(log, view, parent, control, port, base, mode, &mut previous)?;
+        workers.retain(|w| !w.is_finished());
+        if workers.len() >= 3 {
+            return Err(Error::NoMemory);
+        }
+        let prev = previous.clone();
+        let worker = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let supervise = || {
+                    let port = port_create()?;
+                    let _port = owned(port);
+
+                    launch(log, view, parent, port, base, mode, &prev)
+                };
+                if let Err(e) = supervise() {
+                    if e != Error::PeerClosed {
+                        let _ = debug_format(log, format_args!("controller stopped {e:?}"));
+                    }
+                    std::process::exit(1);
+                }
+            })
+            .map_err(|_| Error::NoMemory)?;
+        workers.push(worker);
     }
 }
 

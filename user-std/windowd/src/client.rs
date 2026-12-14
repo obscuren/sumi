@@ -59,6 +59,7 @@ struct Live {
     title: String,
     work: Option<Work>,
     mapped: bool,
+    covered: bool,
     focused: bool,
     resize_at: Option<u64>,
     redraw: bool,
@@ -121,6 +122,9 @@ impl Live {
         }
         if handle.is_some() != (h.ordinal == RegisterBuffer::OP) {
             return Err(BAD_MESSAGE);
+        }
+        if h.ordinal == Commit::OP && (!seat.enabled || self.covered) {
+            return Err(sumi_proto::UNAVAILABLE);
         }
         if self.resize_at.is_some() && matches!(h.ordinal, RegisterBuffer::OP | Commit::OP) {
             return Err(sumi_proto::UNAVAILABLE);
@@ -185,6 +189,7 @@ pub struct Client {
     key: u64,
     expires: u64,
     hello: bool,
+    pub initial_offset: (u32, u32),
     features: u64,
     live: Option<Live>,
 }
@@ -201,6 +206,7 @@ impl Client {
             key,
             expires: deadline_after(8_000_000_000),
             hello: false,
+            initial_offset: (0, 0),
             features: 0,
             live: None,
         };
@@ -209,8 +215,11 @@ impl Client {
         Ok((client, h))
     }
     #[cfg(feature = "desktop-tests")]
-    pub fn at_barrier(&self, after_submit: bool) -> bool {
+    pub fn at_barrier(&self, after_submit: bool, require_resize: bool) -> bool {
         self.live.as_ref().is_some_and(|s| {
+            if require_resize && s.state.serial == 1 {
+                return false;
+            }
             if after_submit {
                 matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_)))
             } else {
@@ -261,7 +270,14 @@ impl Client {
                 if self.live.is_some() {
                     return Err(BUSY);
                 }
-                let g = Geometry::new((l.width, l.height), req.width, req.height)?;
+                let mut g = Geometry::new((l.width, l.height), req.width, req.height)?;
+                let r = &mut g.content;
+                r.x =
+                    r.x.saturating_add(self.initial_offset.0)
+                        .min(l.width - r.w - 4);
+                r.y =
+                    r.y.saturating_add(self.initial_offset.1)
+                        .min(l.height - r.h - 4);
                 let (end, peer) = pair(self.port, self.key + 1).map_err(from_error)?;
                 endpoint = Some(peer);
                 let mut s = Live {
@@ -270,6 +286,7 @@ impl Client {
                     title: req.title,
                     work: None,
                     mapped: false,
+                    covered: false,
                     focused: true,
                     resize_at: None,
                     redraw: false,
@@ -452,6 +469,43 @@ impl Client {
         }
         Ok(())
     }
+    /// Called after membership or order changes and before painting. A
+    /// frozen submission still receives its real outcome if later covered.
+    pub fn sync(&mut self, desk: &Desk, seat: &SeatState) -> Result<(), Error> {
+        let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
+            return Ok(());
+        };
+        let key = desk.focused(s.state.id);
+        if key != s.focused {
+            s.focused = key;
+            s.focus(seat.enabled && key)?;
+        }
+        let hidden = !desk.visible(s.state.id);
+        if hidden != s.covered {
+            s.covered = hidden;
+            s.redraw = !hidden;
+            s.offered = false;
+            if hidden && !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
+                s.discard(HIDDEN)?;
+            }
+            #[cfg(feature = "desktop-tests")]
+            let _ = debug_format(
+                self.log,
+                format_args!("layer {} covered={hidden}", s.state.id),
+            );
+        }
+        if s.redraw
+            && !s.covered
+            && seat.enabled
+            && s.state.pending.is_none()
+            && s.output.can_input()
+        {
+            s.event(|b| Redraw {}.encode(b))?;
+            s.redraw = false;
+            s.offered = true;
+        }
+        s.flush()
+    }
     pub fn step(
         &mut self,
         desk: &mut Desk,
@@ -472,7 +526,9 @@ impl Client {
             };
         }
         if s.lost {
-            desk.reset_grab();
+            if desk.focused(s.state.id) {
+                desk.reset_grab();
+            }
             if s.output.can_input() {
                 s.focus(seat.enabled && s.focused)?;
                 #[cfg(feature = "desktop-tests")]
@@ -494,11 +550,6 @@ impl Client {
                 }
                 .encode(b)
             })?;
-        }
-        if s.redraw && seat.enabled && s.state.pending.is_none() && s.output.can_input() {
-            s.event(|b| Redraw {}.encode(b))?;
-            s.redraw = false;
-            s.offered = true;
         }
         if let Some(work) = &mut s.work {
             // A read handle stays in the busy buffer record for the entire
@@ -542,9 +593,11 @@ impl Client {
         }
         s.flush()
     }
-    pub fn submitted(&mut self, frame: &SeatDamage) {
+    pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
         if let Some(s) = &mut self.live
-            && s.state.pending.is_some_and(|p| p.phase == Phase::Ready)
+            && s.state
+                .pending
+                .is_some_and(|p| p.phase == Phase::Ready && desk.represented(s.state.id, p.commit))
         {
             s.state.submitted(frame.submission, frame.epoch);
             // Geometry can change again before this submission is shown.
