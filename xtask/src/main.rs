@@ -5721,6 +5721,10 @@ const KIBI_DOWN: u64 = 1500;
 ///   it `chello`'s mode, 0755: no `chmod` is needed after it) and `/tmp/go` made, which
 ///   `cwait` waits for; it then prints its own second line (`x4.out: cwait: two`), from the
 ///   snapshot it was started from. A new start of the file runs the new program (`x4n.out`).
+/// - **Overwritten while it runs, in the home** (`x4h`; phase 10 stage 4 Task 5, Review
+///   Focus 1): the same with `~/w`, served by `kurafsd` from shared frozen versions (R88):
+///   the running copy prints its own second line (`x4h.out: cwait: two`) from the version it
+///   was started from, and a new start runs the new version (`x4hn.out`).
 /// - **A file with the bit that is no program** (`x5`, Review Focus 3): five bytes of text,
 ///   `chmod +x`: the snapshot is made, `Command` reads that it is too short to be a program
 ///   and refuses it (`x5e.out`), 126 (`x5.out`); nothing hangs.
@@ -5778,6 +5782,23 @@ const FUDE_CODE: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "x4n.out: chello  argc 2 argv[1] new tls 9",
+    },
+    // The same in the home (`x4h`; phase 10 stage 4 Task 5, Review Focus 1): `kurafsd`'s
+    // shared frozen versions. `/tmp/go` goes first, so `cwait` waits for the overwrite.
+    qemu::Step::Type("rm go; cp /bin/cwait ~/w; chmod +x ~/w; ~/w > x4h.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4h.out: cwait: one",
+    },
+    qemu::Step::Type("cp /bin/chello ~/w; touch go; wait\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4h.out: cwait: two",
+    },
+    qemu::Step::Type("~/w new > x4hn.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4hn.out: chello  argc 2 argv[1] new tls 9",
     },
     qemu::Step::Type("echo hello > n; chmod +x n; ./n 2> x5e.out; echo $? > x5.out\n"),
     qemu::Step::SeenAfter {
