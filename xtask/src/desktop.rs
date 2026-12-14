@@ -642,6 +642,17 @@ pub(super) fn check(
                 text: "desk presented",
             },
             Pause(200),
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "approved overlay twice across session restart",
+            },
+            Pause(200),
         ]);
         if large {
             // Console 1 is already authenticated. Keep the two largest legal
@@ -791,6 +802,26 @@ pub(super) fn check(
     outcome?;
     if !control {
         evidence::verify(&evidence)?;
+        // A fresh QEMU process must recover the policy from the original
+        // disk. Do not assemble or reseed the image between these boots.
+        qemu::run_until(
+            qemu::headless_command(place.root, &place.files, qemu::CORES),
+            &[
+                Forbid {
+                    tag: "dispd",
+                    text: "protected review shown",
+                },
+                Await {
+                    tag: "appd",
+                    text: "Kura policy recovered for verified overlay",
+                },
+            ],
+            &fail_on(&[("appd", "bundle check failed")]),
+            false,
+            Duration::from_secs(timeout.min(30)),
+            None,
+            &place.console,
+        )?;
         let dimensions = if large {
             MEASURE_RESOLUTION
         } else {

@@ -35,6 +35,23 @@ fn ask(s: &mut Session<u64>, intent: Intent, p: u64) -> Ticket {
     s.submit(profile(), None, intent, 1, 100, p).unwrap()
 }
 #[test]
+fn protected_review_extends_only_the_launch_deadline() {
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Launch, 0);
+    let b = ask(&mut s, Intent::Launch, 1);
+    s.hold(a, 2 * STARTUP).unwrap();
+    assert_eq!(s.hold(b, 3 * STARTUP), Err(Refusal::Denied));
+    assert!(s.expire(STARTUP + 1).is_empty());
+    assert_eq!(s.take(b.id), Some(Outcome::Expired));
+    assert_eq!(s.deadline(), Some(2 * STARTUP));
+    s.reject(a.instance, Outcome::Denied);
+    assert_eq!(s.take(a.id), Some(Outcome::Denied));
+    assert_eq!(s.deadline(), None);
+    let c = ask(&mut s, Intent::Launch, 2);
+    ready(&mut s, c.instance);
+    assert_eq!(s.hold(c, 2 * STARTUP), Err(Refusal::Denied));
+}
+#[test]
 fn waiting_only_on_real_deadlines_does_not_poll_idle_apps() {
     let mut s = Session::<u64>::new(1, 7).unwrap();
     assert_eq!(s.deadline(), None);

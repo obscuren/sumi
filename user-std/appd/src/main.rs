@@ -1,5 +1,5 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
-#[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
+#[cfg(target_os = "sumi")]
 mod consent;
 #[cfg(target_os = "sumi")]
 mod driver;

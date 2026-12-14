@@ -2,6 +2,7 @@
 //! are inherited from the login authority and never given to children.
 //! No public name service can create a session. Each port key identifies
 //! one instance for the entire generation, including after process death.
+mod access;
 use super::guest::*;
 use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
 use std::collections::BTreeMap;
@@ -34,6 +35,7 @@ struct Driver {
     generation: u64,
     serial: u64,
     registry: Registry,
+    access: access::Access,
     broker: Broker,
     pending: BTreeMap<u64, (u64, u64)>,
     children: BTreeMap<Instance, ChildJob>,
@@ -46,6 +48,7 @@ fn code(outcome: Outcome) -> Code {
         Outcome::Replied(Reply::Failed) => Code::Failed,
         Outcome::Expired => Code::Expired,
         Outcome::Uncertain => Code::Uncertain,
+        Outcome::Denied => Code::Denied,
         Outcome::Lost => Code::Lost,
     }
 }
@@ -67,6 +70,7 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
     let mut nonce = [0; 32];
     random_get(&mut nonce)?;
     let generation = u64::from_le_bytes(nonce[..8].try_into().unwrap()).max(1);
+    let (access, registry) = access::Access::start(owner.uid, generation, nonce)?;
     let mut d = Driver {
         issuer,
         owner,
@@ -76,7 +80,8 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
         port: own(port_create()?),
         generation,
         serial: 0,
-        registry: Registry::new(owner.uid, nonce).map_err(|_| Error::Invalid)?,
+        registry,
+        access,
         broker: Broker::new(generation, owner.uid).map_err(|_| Error::Invalid)?,
         pending: Default::default(),
         children: Default::default(),
@@ -124,7 +129,10 @@ impl Driver {
             .map_err(|_| Code::Failed)?;
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
         // No implicit extras. New rights require the consent service.
-        entry.manifest.supported(&[]).map_err(|_| Code::Denied)?;
+        entry
+            .manifest
+            .supported(&["geometry", "overlay", "desktop"])
+            .map_err(|_| Code::Denied)?;
         let set = pin_static(self.root, entry, 8 << 20, until).map_err(|_| Code::Denied)?;
         if self.registry.get(&at).is_none() {
             self.registry
@@ -155,38 +163,29 @@ impl Driver {
                 Refusal::Expired => Code::Expired,
                 _ => Code::Denied,
             })?;
-        if ticket.startup.is_some() {
-            let launch = || -> Result<ChildJob, Error> {
-                let narrow = own(ns::derive(self.view, &[], &[], quota_create(64)?, until)
-                    .map_err(|_| Error::AccessDenied)?);
-                let window = (!matches!(open.intent, Intent::Login)).then_some((self.view, 0));
-                let child = ChildJob::start(
-                    self.parent,
-                    program,
-                    &entry.manifest.application.executable,
-                    narrow,
-                    window,
-                    ticket,
-                    &mut self.broker,
-                )?;
-                child.watch(raw(&self.port), true)?;
-                Ok(child)
-            };
-            match launch() {
-                Ok(child) => {
-                    self.children.insert(ticket.instance, child);
-                }
-                Err(_) => self.broker.retire(ticket.instance),
-            }
+        if ticket.startup.is_some()
+            && let Err(e) = self.authorize(ticket, entry.clone(), program, open.intent)
+        {
+            self.access.retire(ticket.instance);
+            self.broker.reject(
+                ticket.instance,
+                if e == Error::AccessDenied {
+                    Outcome::Denied
+                } else {
+                    Outcome::Lost
+                },
+            );
         }
         Ok(ticket)
     }
     fn retire(&mut self, i: Instance) {
+        self.access.retire(i);
         self.broker.retire(i);
         self.children.remove(&i);
     }
     fn step(&mut self) -> Result<(), Error> {
         for expired in self.broker.expire(clock_get()) {
+            self.access.retire(expired);
             self.children.remove(&expired);
         }
         let mut failed = Vec::new();
@@ -223,6 +222,10 @@ impl Driver {
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
+            if key & access::KEY != 0 {
+                self.reviewed(key);
+                continue;
+            }
             if key == ISSUER {
                 let mut b = [0; SIZE];
                 let (stamp, n, transfer) = match read(self.issuer, &mut b) {

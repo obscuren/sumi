@@ -30,7 +30,7 @@ impl Location {
         })
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Entry {
     pub location: Location,
     pub manifest: Manifest,

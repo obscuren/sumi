@@ -21,7 +21,13 @@ fn require(b: bool) -> Result<(), String> {
 fn err(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
 }
-fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Result<(), String> {
+fn issuer_test(
+    log: Handle,
+    view: Handle,
+    root: Handle,
+    parent: Handle,
+    name: &'static str,
+) -> Result<(), String> {
     use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
     use sumi_rt::{
         MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_create, channel_read, channel_write,
@@ -31,7 +37,7 @@ fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Resul
     let (local, remote) = (own(local), own(remote));
     let worker = std::thread::spawn(move || -> Result<(), String> {
         let mut b = [0; SIZE];
-        for (serial, name) in [(1, "Missing.app"), (2, "Notes.app"), (3, "Notes.app")] {
+        for (serial, name) in [(1, "Missing.app"), (2, name), (3, name)] {
             let n = Open {
                 serial,
                 target: 0,
@@ -47,7 +53,11 @@ fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Resul
             wait_one(
                 raw(&remote),
                 SIG_READABLE | SIG_PEER_CLOSED,
-                deadline_after(STARTUP),
+                deadline_after(if name == "Snow.app" {
+                    125_000_000_000
+                } else {
+                    STARTUP
+                }),
             )
             .map_err(err)?;
             let mut info = MsgInfo::default();
@@ -57,7 +67,9 @@ fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Resul
             match id {
                 1 => require(a.result == ResultCode::Stale)?,
                 2 => {
-                    require(a.result == ResultCode::Handled)?;
+                    if a.result != ResultCode::Handled {
+                        return Err(format!("issuer {name} launch {:?}", a.result));
+                    }
                     first = Some(a.instance);
                 }
                 _ => require(a.result == ResultCode::Handled && first == Some(a.instance))?,
@@ -76,6 +88,47 @@ fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Resul
         "issuer missing bundle refused and two launches coalesced",
     );
     Ok(())
+}
+// init launches this isolated disposable test issuer as UID zero.
+fn restored(root: Handle) -> Result<bool, String> {
+    use appd::policy::{Check, Policy, Response, Rights, Scope, Subject, store};
+    let dir = std::path::Path::new(store::DIRECTORY).join("0");
+    if !dir.try_exists().map_err(err)? {
+        return Ok(false);
+    }
+    let Some((registry, ledger)) = store::load(&dir, 0).map_err(err)? else {
+        return Ok(false);
+    };
+    let mut catalogue = Catalogue::default();
+    let until = deadline_after(STARTUP);
+    catalogue.scan(Origin::Home, root, until).map_err(err)?;
+    let loc = Location::new(Origin::Home, "Snow.app").map_err(err)?;
+    let entry = catalogue.get(&loc).map_err(err)?;
+    let rec = registry.get(&loc).ok_or("lost installation")?;
+    let set = pin_static(root, entry, 8 << 20, until).map_err(err)?;
+    require(rec.manifest == set.source() && rec.code == set.digest())?;
+    let rights = Rights::from([Scope::Overlay, Scope::Geometry(None)]);
+    let mut q = Check {
+        who: Subject {
+            user: 0,
+            installation: rec.installation,
+            code: rec.code,
+        },
+        instance: sumi_proto::app::Instance {
+            session: 1,
+            serial: 1,
+        },
+        manifest: rec.manifest,
+        requested: rights.clone(),
+        declared: rights.clone(),
+        ceiling: rights.clone(),
+        interactive: false,
+    };
+    let mut policy = Policy::new(0, 1, Some(ledger));
+    require(policy.check(q.clone(), clock_get()) == Response::Allowed(rights))?;
+    q.who.code[0] ^= 1;
+    require(policy.check(q, clock_get()) == Response::Denied)?;
+    Ok(true)
 }
 pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Result<(), String> {
     let tmp = own(ns::open_wait(view, "/tmp", 0, deadline_after(STARTUP))
@@ -179,14 +232,35 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     }
     fs::write(&exe, &source).map_err(err)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
-    issuer_test(log, view, raw(&root), parent)?;
-    drop(root);
-    for f in [exe, manifest] {
-        fs::remove_file(f).map_err(err)?;
-    }
-    for d in [format!("{dir}/bin"), dir, path] {
-        fs::remove_dir(d).map_err(err)?;
+    issuer_test(log, view, raw(&root), parent, "Notes.app")?;
+    let snow = format!("{path}/Snow.app");
+    fs::create_dir(&snow).map_err(err)?;
+    fs::create_dir(format!("{snow}/bin")).map_err(err)?;
+    let frozen = format!("{snow}/bin/snow");
+    let file = format!("{snow}/app.toml");
+    let text = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+        .replace("Notes", "Snow")
+        .replace("notes", "snow");
+    fs::write(&file,format!("{text}\n[permissions.essential]\noverlay = \"Draw snow.\"\ngeometry = \"Follow visible windows.\"\n")).map_err(err)?;
+    fs::write(&frozen, &source).map_err(err)?;
+    fs::set_permissions(&frozen, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    drop(source);
+    if restored(raw(&root))? {
+        let _ = debug_write(log, "Kura policy recovered for verified overlay");
+        return Ok(());
     }
     let _ = debug_write(log, "bundle replacement and both entry points passed");
-    trigger::exercise(view, log, outgoing)
+    trigger::exercise(view, log, outgoing)?;
+    for _ in 0..2 {
+        issuer_test(log, view, raw(&root), parent, "Snow.app")?;
+    }
+    let _ = debug_write(log, "approved overlay twice across session restart");
+    drop(root);
+    for f in [exe, manifest, frozen, file] {
+        fs::remove_file(f).map_err(err)?;
+    }
+    for d in [format!("{dir}/bin"), dir, format!("{snow}/bin"), snow, path] {
+        fs::remove_dir(d).map_err(err)?;
+    }
+    Ok(())
 }

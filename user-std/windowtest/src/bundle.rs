@@ -42,6 +42,17 @@ pub fn run() -> Result<(), Error> {
         .map_err(|_| Error::Invalid)?;
         check(matches!(w.wait(), Ok(WindowEvent::Configure(_))))?;
         w.register().map_err(|_| Error::Invalid)?;
+        use sumi_proto::window::desktop::*;
+        let snow = std::env::args().next().as_deref() == Some("bin/snow");
+        check(w.role(BACKGROUND, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
+        check(w.observe(LIST, TITLES | GEOMETRY, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
+        if snow {
+            w.observe(LIST, GEOMETRY, 0, 0)
+                .map_err(|_| Error::Invalid)?;
+            w.role(OVERLAY, 20, 20).map_err(|_| Error::Invalid)?;
+        } else {
+            check(w.role(OVERLAY, 20, 20) == Err(sumi_proto::UNAVAILABLE))?;
+        }
         window = Some(w);
     } else {
         check(names == ["application", "ctl", "ns"])?;

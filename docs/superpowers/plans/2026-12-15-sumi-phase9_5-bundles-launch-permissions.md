@@ -147,7 +147,7 @@ host coverage only. No privileges or persistent state ship at this point.
    Cover combined first review, once, remembered approval, quiet denial,
    optional use, review coalescing, rate limits, superseded reviews,
    narrowed rights and changed code. Retain no approval on failed save.
-2. [ ] Integrate `dispd` exclusive consent and a dedicated private
+2. [x] Integrate `dispd` exclusive consent and a dedicated private
    broker endpoint. Check keyboard, click, stale reply, disconnect, overlay
    exclusion, no global shortcut or observer traffic, seat change and
    fresh focus. No approval through the composited framebuffer.
@@ -181,6 +181,18 @@ Four additional tests exercise corrupt, truncated, cross-user and orphan
 records, duplicate identities and atomic file replacement. These passed
 alongside the previous 18 broker tests and Clippy. The Sumi cross-build
 passed. Kura sync and restart evidence follows separately.
+
+**C3b–c checkpoint.** The broker binds initial access before the client
+can issue Hello. The compositor acknowledges reductions after applying
+them and refuses attempts to widen them. The 1280×800 desktop test exercised
+denial, a one-time grant and seat cancellation in the trusted display.
+It then launched a verified Snow.app twice in separate broker sessions.
+One remembered decision enabled geometry and overlay while title and
+background requests were refused. A second QEMU process recovered the
+policy from the same Kura disk, checked the pinned code and manifest,
+and rejected a different code digest. The test uses an isolated UID zero
+issuer. User login integration belongs to 9.9. Host suites passed 23 broker
+and ten dispatcher tests, Clippy and both Sumi builds.
 
 ## D. Files and execution isolation
 

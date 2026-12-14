@@ -1,0 +1,248 @@
+//! Only the private session issuer can initiate essential review.
+//! Keep the verified program in the reservation until review completes.
+use super::*;
+use crate::consent::Prompt;
+use appd::policy::{
+    Check, Choice, Ledger, Policy, Response, Review, Rights, Scope, Subject, store,
+};
+use std::path::PathBuf;
+use sumi_bundle::{catalogue::Entry, guest::Program};
+use sumi_proto::app::consent as wire;
+pub(super) const KEY: u64 = 1 << 63;
+pub(super) struct Pending {
+    ticket: Ticket,
+    entry: Entry,
+    program: Program,
+    id: Review,
+    prompt: Prompt,
+    check: Check,
+}
+pub(super) struct Access {
+    policy: Policy,
+    dir: PathBuf,
+    pub pending: Option<Pending>,
+}
+impl Access {
+    pub fn start(user: u32, generation: u64, nonce: [u8; 32]) -> Result<(Self, Registry), Error> {
+        let dir = PathBuf::from(store::DIRECTORY).join(user.to_string());
+        let recovered = if std::os::sumi::startup::names()
+            .iter()
+            .any(|name| name == "storage")
+        {
+            std::fs::create_dir_all(&dir).and_then(|_| store::load(&dir, user))
+        } else {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        };
+        let (registry, ledger) = match recovered {
+            Ok(Some((reg, l))) => (reg, Some(l)),
+            other => (
+                Registry::new(user, nonce).map_err(|_| Error::Invalid)?,
+                other.ok().map(|_| Ledger::default()),
+            ),
+        };
+        Ok((
+            Self {
+                policy: Policy::new(user, generation, ledger),
+                dir,
+                pending: None,
+            },
+            registry,
+        ))
+    }
+    pub fn retire(&mut self, i: Instance) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.ticket.instance == i)
+        {
+            self.pending = None
+        }
+        self.policy.retire(i)
+    }
+}
+fn mask(rights: &Rights) -> Result<u16, Error> {
+    let mut bits = 0;
+    for scope in rights {
+        bits |= match scope {
+            Scope::Overlay => wire::OVERLAY,
+            Scope::Desktop => wire::BACKGROUND,
+            Scope::Geometry(None) => wire::GEOMETRY,
+            _ => return Err(Error::AccessDenied),
+        };
+    }
+    Ok(bits)
+}
+fn scopes(entry: &Entry) -> Result<Rights, Error> {
+    entry
+        .manifest
+        .permissions
+        .essential
+        .keys()
+        .map(|k| match k.as_str() {
+            "overlay" => Ok(Scope::Overlay),
+            "desktop" => Ok(Scope::Desktop),
+            "geometry" => Ok(Scope::Geometry(None)),
+            _ => Err(Error::AccessDenied),
+        })
+        .collect()
+}
+impl Driver {
+    pub(super) fn authorize(
+        &mut self,
+        ticket: Ticket,
+        entry: Entry,
+        program: Program,
+        intent: Intent,
+    ) -> Result<(), Error> {
+        let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
+        let requested = scopes(&entry)?;
+        let check = Check {
+            who: Subject {
+                user: self.owner.uid,
+                installation: r.installation,
+                code: r.code,
+            },
+            manifest: entry.source,
+            instance: ticket.instance,
+            declared: requested.clone(),
+            requested,
+            ceiling: Rights::from([Scope::Overlay, Scope::Desktop, Scope::Geometry(None)]),
+            interactive: matches!(intent, Intent::Launch | Intent::New | Intent::Documents),
+        };
+        match self.access.policy.check(check.clone(), clock_get()) {
+            Response::Allowed(rights) => self.launch(ticket, entry, program, mask(&rights)?),
+            Response::Review(id) if self.access.pending.is_none() => {
+                let (_, missing) = self.access.policy.pending(id).ok_or(Error::Invalid)?;
+                let explanation = entry
+                    .manifest
+                    .permissions
+                    .essential
+                    .values()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let q = wire::Review {
+                    token: wire::Token {
+                        session: id.session,
+                        number: id.number,
+                    },
+                    rights: mask(missing)?,
+                    system: entry.location.origin == Origin::System,
+                    code: r.code,
+                    name: &entry.manifest.application.name,
+                    id: &entry.manifest.application.id,
+                    explanation: &explanation,
+                };
+                let prompt = Prompt::begin(self.view, q)?;
+                prompt.watch(raw(&self.port), KEY | id.number)?;
+                self.broker
+                    .hold(ticket, deadline_after(121_000_000_000))
+                    .map_err(|_| Error::Invalid)?;
+                self.access.pending = Some(Pending {
+                    ticket,
+                    entry,
+                    program,
+                    id,
+                    prompt,
+                    check,
+                });
+                Ok(())
+            }
+            _ => Err(Error::AccessDenied),
+        }
+    }
+    pub(super) fn reviewed(&mut self, key: u64) {
+        if !self
+            .access
+            .pending
+            .as_ref()
+            .is_some_and(|p| (KEY | p.id.number) == key)
+        {
+            return;
+        }
+        let Pending {
+            ticket,
+            entry,
+            program,
+            id,
+            prompt,
+            check,
+        } = self.access.pending.take().unwrap();
+        let choice = match prompt.finish() {
+            Ok(wire::Choice::Once) => Choice::Once,
+            Ok(wire::Choice::Remember) => Choice::Remember,
+            Ok(wire::Choice::Deny) => Choice::Deny,
+            _ => Choice::Cancel,
+        };
+        let current = pin_static(self.root, &entry, 8 << 20, deadline_after(STARTUP))
+            .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest);
+        let mut result = Outcome::Cancelled;
+        if current {
+            let response = self
+                .access
+                .policy
+                .answer(id, &check, choice, clock_get(), |ledger| {
+                    store::save(&self.access.dir, &self.registry, ledger).is_ok()
+                });
+            match response {
+                Response::Allowed(rights) => {
+                    if let Ok(bits) = mask(&rights)
+                        && self
+                            .broker
+                            .hold(ticket, deadline_after(STARTUP))
+                            .is_ok()
+                        && self.launch(ticket, entry, program, bits).is_ok()
+                    {
+                        return;
+                    }
+                    result = Outcome::Lost;
+                }
+                Response::Storage => {
+                    // A write of uncertain durability disables every live extra.
+                    let mut failed = Vec::new();
+                    for (i, c) in &self.children {
+                        if c.restrict(0).is_err() {
+                            failed.push(*i)
+                        }
+                    }
+                    for i in failed {
+                        self.retire(i)
+                    }
+                    result = Outcome::Denied;
+                }
+                Response::Denied => result = Outcome::Denied,
+                _ => (),
+            }
+        }
+        self.access.retire(ticket.instance);
+        self.broker.reject(ticket.instance, result);
+    }
+    fn launch(
+        &mut self,
+        ticket: Ticket,
+        entry: Entry,
+        program: Program,
+        bits: u16,
+    ) -> Result<(), Error> {
+        let until = deadline_after(STARTUP);
+        let narrow = own(ns::derive(self.view, &[], &[], quota_create(64)?, until)
+            .map_err(|_| Error::AccessDenied)?);
+        let window = (!matches!(
+            ticket.startup.map(|p| p.event),
+            Some(sumi_proto::app::Event::Context(Intent::Login))
+        ))
+        .then_some((self.view, bits));
+        let child = ChildJob::start(
+            self.parent,
+            program,
+            &entry.manifest.application.executable,
+            narrow,
+            window,
+            ticket,
+            &mut self.broker,
+        )?;
+        child.watch(raw(&self.port), true)?;
+        self.children.insert(ticket.instance, child);
+        Ok(())
+    }
+}

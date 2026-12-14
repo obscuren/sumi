@@ -47,6 +47,7 @@ pub enum Refusal {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
+    Denied,
     Replied(Reply),
     Cancelled,
     Expired,
@@ -144,7 +145,11 @@ impl<T> Session<T> {
         if self.results.len() >= MAX_TICKETS {
             return Err(Refusal::Busy);
         }
-        let id = self.seq.checked_add(1).ok_or(Refusal::Busy)?;
+        let id = self
+            .seq
+            .checked_add(1)
+            .filter(|v| *v < 1 << 62)
+            .ok_or(Refusal::Busy)?;
         let existing = if let Some(i) = target {
             if self.live.get(&i).is_none_or(|r| r.profile != profile) {
                 return Err(Refusal::Stale);
@@ -316,6 +321,25 @@ impl<T> Session<T> {
     }
     pub fn retire(&mut self, i: Instance) {
         self.end(i, Outcome::Lost)
+    }
+    /// Only the launch request may extend its deadline for a protected
+    /// review. Independent callers retain their own expiry times.
+    pub fn hold(&mut self, t: Ticket, until: u64) -> Result<(), Refusal> {
+        let r = self.live.get_mut(&t.instance).ok_or(Refusal::Stale)?;
+        if r.owner.is_some() || r.handlers.is_some() || t.startup.is_none() {
+            return Err(Refusal::Denied);
+        }
+        let w = r
+            .pending
+            .front_mut()
+            .filter(|w| w.id == t.id)
+            .ok_or(Refusal::Stale)?;
+        w.deadline = until;
+        r.start_by = until;
+        Ok(())
+    }
+    pub fn reject(&mut self, i: Instance, result: Outcome) {
+        self.end(i, result)
     }
     fn end(&mut self, i: Instance, why: Outcome) {
         if let Some(r) = self.live.remove(&i) {
