@@ -1,8 +1,9 @@
 //! I/O port objects (`ioport_create`, `ioport_read`, `ioport_write`): a range of x86 I/O ports
 //! a driver may read and write, and nobody else.
 //!
-//! At most one live object holds a port ([`CLAIMED`], `Busy`); the ports the kernel owns are
-//! refused whoever asks (`AccessDenied`). Every range check is done in `u64`, never in `u16`:
+//! At most one live object holds a port ([`CLAIMED`], `Busy`); the ports the kernel owns
+//! ([`RESERVED`], and the power ports ACPI names, added at boot by [`reserve_power_ports`])
+//! are refused whoever asks (`AccessDenied`). Every range check is done in `u64`, never in `u16`:
 //! kernel builds have no overflow checks, and a range that wrapped past 0xFFFF would slip
 //! past the reserved list (pre-flight F22).
 
@@ -34,6 +35,55 @@ const RESERVED: [Range<u64>; 6] = [
     0xCF8..0xD00,
 ];
 
+/// The most ranges [`reserve_power_ports`] takes: PM1a and PM1b control, SMI command and an
+/// I/O reset register.
+pub const POWER_RANGES_MAX: usize = 4;
+
+/// The ports ACPI names for powering off and restarting (shutdown spec §7.1, invariant O1),
+/// reserved at boot by [`reserve_power_ports`] as [`RESERVED`] is from the start. Empty ranges
+/// (`0..0`) where the firmware names fewer.
+static POWER_RESERVED: spin::Once<[Range<u64>; POWER_RANGES_MAX]> = spin::Once::new();
+
+/// Adds `ranges` (half-open, within the ports, at most [`POWER_RANGES_MAX`]) to the ports the
+/// kernel owns: from then on no I/O port object can cover them (`AccessDenied`). Called once,
+/// by `acpi::init` (after it read the FADT), before any user process runs; a later call
+/// changes nothing. A range overlapping a reserved one already is harmless (q35's reset
+/// register, 0xCF9, lies in PCI configuration's).
+///
+/// Panics if a live object holds one of the ports already, or if `ranges` are more than
+/// [`POWER_RANGES_MAX`] or leave the ports: both are kernel bugs at that point of the boot.
+pub fn reserve_power_ports(ranges: &[Range<u64>]) {
+    assert!(
+        ranges.len() <= POWER_RANGES_MAX,
+        "ioport: {} power ranges",
+        ranges.len()
+    );
+    let mut kept: [Range<u64>; POWER_RANGES_MAX] = core::array::from_fn(|_| 0..0);
+    for (slot, range) in kept.iter_mut().zip(ranges) {
+        assert!(
+            range.start <= range.end && range.end <= PORTS,
+            "ioport: power range {range:#x?} leaves the ports"
+        );
+        if range.is_empty() {
+            continue;
+        }
+        let claimed = CLAIMED.lock();
+        assert!(
+            words(range).all(|(w, mask)| claimed[w] & mask == 0),
+            "ioport: power range {range:#x?} is held already"
+        );
+        *slot = range.clone();
+    }
+    POWER_RESERVED.call_once(|| kept);
+}
+
+/// Whether `range` overlaps a port the kernel owns: [`RESERVED`], or what
+/// [`reserve_power_ports`] added.
+fn reserved(range: &Range<u64>) -> bool {
+    let overlaps = |r: &Range<u64>| r.start < range.end && range.start < r.end;
+    RESERVED.iter().any(overlaps) || POWER_RESERVED.get().is_some_and(|p| p.iter().any(overlaps))
+}
+
 /// One bit per port: held by a live [`IoPorts`]. A leaf lock (never taken in interrupt
 /// context, but an `IrqSpinLock` like every short kernel lock), held for a word-at-a-time
 /// pass over a range ([`words`]).
@@ -64,10 +114,7 @@ impl IoPorts {
             return Err(Error::Invalid);
         }
         let range = base..base + count;
-        if RESERVED
-            .iter()
-            .any(|r| r.start < range.end && range.start < r.end)
-        {
+        if reserved(&range) {
             return Err(Error::AccessDenied);
         }
         heap::charging(job, IOPORTS_HEADROOM, || {
@@ -171,7 +218,9 @@ mod tests {
 
     use super::*;
     use crate::ktest::ktest;
+    use crate::object::Object;
     use crate::object::wait::tests::job;
+    use crate::user::test_hooks;
 
     ktest!(ioport_ranges, {
         let job = job();
@@ -199,6 +248,29 @@ mod tests {
         assert_eq!(IoPorts::new(&job, 0xFFFF, 1).err(), Some(Error::Busy));
         drop(top);
         assert_eq!(IoPorts::new(&job, 0xFFFF, 1).map(|_| ()), Ok(()));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    // Invariant O1: the ports ACPI names for powering off (q35: PM1a_CNT at 0x604, two
+    // ports; SMI_CMD at 0xB2) are the kernel's from boot on, so the hardware authority's
+    // holder cannot claim them; the ports beside them stay free.
+    ktest!(power_ports_reserved, {
+        let job = job();
+        let Object::HardwareAuthority(hw) = test_hooks::hardware_authority().0 else {
+            unreachable!("the hook gives the hardware authority");
+        };
+        for (base, count) in [(0x604, 2), (0x605, 1), (0x600, 8), (0xB2, 1), (0xB0, 4)] {
+            assert_eq!(
+                hw.ioports(&job, base, count).err(),
+                Some(Error::AccessDenied),
+                "{base:#x}, {count} ports"
+            );
+        }
+        // q35's reset register, 0xCF9, was reserved already (PCI configuration).
+        assert_eq!(hw.ioports(&job, 0xCF9, 1).err(), Some(Error::AccessDenied));
+        let below = hw.ioports(&job, 0x600, 4).expect("0x600..0x604 stays free");
+        let beside = hw.ioports(&job, 0xB3, 1).expect("0xB3 stays free");
+        drop((below, beside));
         assert_eq!(job.usage(), JobLimits::default());
     });
 

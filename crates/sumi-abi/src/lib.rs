@@ -1030,6 +1030,24 @@ pub const SYS_VMO_FREEZE: u64 = 77;
 /// subtree, nor of one that has ended: as [`SYS_JOB_OPEN_PROCESS`] answers); `Fault` if `out`
 /// is not writable user memory.
 pub const SYS_PROCESS_INFO: u64 = 78;
+/// `system_power(authority, op)`: powers the machine off ([`POWER_OFF`], ACPI S5) or restarts
+/// it ([`RESTART`]) through the power authority `authority`, which needs [`rights::POWER`]
+/// (the shutdown phase). Only `init` holds it, and only as [`POWER_AUTHORITY_RIGHTS`].
+///
+/// On success it never returns: the kernel logs `power  powering off` or `power  restarting`,
+/// turns interrupts off, stops every other core, then turns the machine off or restarts it.
+/// A power-off that does not take within a second logs `power  power off did not take;
+/// halted` and halts the core for good (the machine stays stopped, never returns to the
+/// caller).
+///
+/// Errors, in order: for `authority` `BadHandle`, `WrongType` unless it names the power
+/// authority, `AccessDenied` without `POWER`; `Invalid` for an `op` other than
+/// [`POWER_OFF`] and [`RESTART`].
+pub const SYS_SYSTEM_POWER: u64 = 79;
+/// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
+pub const POWER_OFF: u64 = 1;
+/// [`SYS_SYSTEM_POWER`]'s `op`: restart the machine.
+pub const RESTART: u64 = 2;
 
 /// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
 /// never [`rights::EXECUTE`].
@@ -1057,6 +1075,9 @@ pub const VMO_FROZEN_RIGHTS: u32 =
 /// passes only to direct children granted `code_authority` (phase 7.8): [`rights::CODE`],
 /// to freeze memory objects into code ([`SYS_VMO_FREEZE`]), and duplicate and pass on.
 pub const CODE_AUTHORITY_RIGHTS: u32 = rights::CODE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of init's power-authority handle (the shutdown phase): `POWER` alone, no
+/// `DUPLICATE` and no `TRANSFER`, so init cannot pass it on, even by mistake.
+pub const POWER_AUTHORITY_RIGHTS: u32 = rights::POWER;
 
 /// Sizes and places in a program's address space that the kernel and the runtimes agree on.
 pub mod layout {
@@ -1454,8 +1475,11 @@ pub mod rights {
     /// On the code authority: may freeze a memory object into code
     /// ([`SYS_VMO_FREEZE`](super::SYS_VMO_FREEZE), phase 7.8).
     pub const CODE: u32 = 1 << 13;
+    /// On the power authority: may power off or restart the machine
+    /// ([`SYS_SYSTEM_POWER`](super::SYS_SYSTEM_POWER), the shutdown phase).
+    pub const POWER: u32 = 1 << 14;
     /// Every defined right.
-    pub const ALL: u32 = (1 << 14) - 1;
+    pub const ALL: u32 = (1 << 15) - 1;
 }
 
 /// A reference to a kernel object in the calling process's handle table.
@@ -2326,14 +2350,15 @@ mod tests {
         use rights::*;
         let all = [
             READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, SPAWN_AS,
-            HARDWARE, APP, CODE,
+            HARDWARE, APP, CODE, POWER,
         ];
         for (i, right) in all.into_iter().enumerate() {
             assert_eq!(right, 1 << i);
         }
         assert_eq!(APP, 1 << 12);
         assert_eq!(CODE, 1 << 13);
-        assert_eq!(ALL, (1 << 14) - 1);
+        assert_eq!(POWER, 1 << 14);
+        assert_eq!(ALL, (1 << 15) - 1);
     }
 
     #[test]
@@ -3594,13 +3619,116 @@ mod tests {
         assert_eq!(VMO_FROZEN_RIGHTS, SYSIMAGE_RIGHTS);
     }
 
-    /// `rights::ALL` holds every right, `CODE` (the newest) too, and nothing past it
+    /// `rights::ALL` holds every right, `CODE` too, and nothing past it
     /// (`rights_bits_are_stable` checks each bit's place).
     #[test]
     fn rights_all_holds_code() {
         assert_eq!(rights::ALL & rights::CODE, rights::CODE);
-        assert_eq!(rights::ALL >> 14, 0);
-        assert_eq!(rights::ALL.count_ones(), 14);
+        assert_eq!(rights::ALL >> 15, 0);
+        assert_eq!(rights::ALL.count_ones(), 15);
+    }
+
+    /// The shutdown phase: `POWER` (the newest right) and the power authority's rights, which
+    /// are `POWER` alone (no `DUPLICATE`, no `TRANSFER`: init cannot pass it on), and the
+    /// `system_power` call's number and operations.
+    #[test]
+    fn power_right_and_all() {
+        assert_eq!(rights::POWER, 1 << 14);
+        assert_eq!(rights::ALL, (1 << 15) - 1);
+        assert_eq!(rights::ALL & rights::POWER, rights::POWER);
+        assert_eq!(POWER_AUTHORITY_RIGHTS, rights::POWER);
+        assert_eq!(SYS_SYSTEM_POWER, 79);
+        assert_eq!((POWER_OFF, RESTART), (1, 2));
+    }
+
+    /// Every system call has a number of its own, and the retired wait-set numbers (10..=13)
+    /// are never reused.
+    #[test]
+    fn syscall_numbers_are_distinct() {
+        let all = [
+            SYS_DEBUG_WRITE,
+            SYS_EXIT,
+            SYS_YIELD,
+            SYS_HANDLE_CLOSE,
+            SYS_HANDLE_DUPLICATE,
+            SYS_CHANNEL_CREATE,
+            SYS_CHANNEL_WRITE,
+            SYS_CHANNEL_READ,
+            SYS_WAIT_ONE,
+            SYS_VMO_CREATE,
+            SYS_VMO_WRITE,
+            SYS_VMO_READ,
+            SYS_VMO_MAP,
+            SYS_VMO_UNMAP,
+            SYS_SPAWN,
+            SYS_PROCESS_STATUS,
+            SYS_PROCESS_KILL,
+            SYS_JOB_CREATE,
+            SYS_JOB_LIST,
+            SYS_JOB_KILL,
+            SYS_JOB_OPEN_PROCESS,
+            SYS_PROCESS_READ_MEMORY,
+            SYS_DEBUG_OPEN_PROCESS,
+            SYS_THREAD_CREATE,
+            SYS_THREAD_EXIT,
+            SYS_THREAD_SELF,
+            SYS_THREAD_STATUS,
+            SYS_THREAD_SET_PRIORITY,
+            SYS_SET_FS_BASE,
+            SYS_FUTEX_WAIT,
+            SYS_FUTEX_WAKE,
+            SYS_CLOCK_GET,
+            SYS_CPU_CURRENT,
+            SYS_PORT_CREATE,
+            SYS_PORT_WAIT,
+            SYS_PORT_QUEUE,
+            SYS_WAIT_ASYNC,
+            SYS_TIMER_CREATE,
+            SYS_TIMER_SET,
+            SYS_TIMER_CANCEL,
+            SYS_IRQ_CREATE,
+            SYS_IRQ_ACK,
+            SYS_IOPORT_CREATE,
+            SYS_IOPORT_READ,
+            SYS_IOPORT_WRITE,
+            SYS_MMIO_CREATE,
+            SYS_PCI_CONFIG_READ,
+            SYS_PCI_CONFIG_WRITE,
+            SYS_DMA_CREATE,
+            SYS_DMA_PIN,
+            SYS_DMA_UNPIN,
+            SYS_QUOTA_CREATE,
+            SYS_QUOTA_USED,
+            SYS_VMO_CREATE_CHARGED,
+            SYS_JOB_USAGE,
+            SYS_JOB_INFO,
+            SYS_LOG_WRITE,
+            SYS_LOG_READER_CREATE,
+            SYS_LOG_READ,
+            SYS_LOG_PANIC_REPORT,
+            SYS_FRAMEBUFFER_CLAIM,
+            SYS_STREAM_CREATE,
+            SYS_STREAM_WRITE,
+            SYS_STREAM_READ,
+            SYS_JOB_SUSPEND,
+            SYS_RANDOM_GET,
+            SYS_VM_GIVE_BACK,
+            SYS_VMO_CREATE_ON_TOUCH,
+            SYS_VMO_SLICE,
+            SYS_VMO_MAP_RANGE,
+            SYS_VM_UNMAP,
+            SYS_VM_PROTECT,
+            SYS_VMO_FREEZE,
+            SYS_PROCESS_INFO,
+            SYS_SYSTEM_POWER,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert!(!(10..=13).contains(a), "{a} is a retired number");
+            for b in &all[i + 1..] {
+                assert_ne!(a, b, "two calls share number {a}");
+            }
+        }
+        assert_eq!(all.iter().max(), Some(&SYS_SYSTEM_POWER));
     }
 
     /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has

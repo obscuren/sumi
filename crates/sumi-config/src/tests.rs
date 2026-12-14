@@ -1729,14 +1729,15 @@ fn kurafsd_is_configured() {
 /// phase 7.8; 94672 normal, 95454 services, 95621 consoles, 93997 login at phase 7.7's
 /// close; 93518 login with the compiler and the headers, phase 7.8 Task 10; 93565 normal,
 /// 95401 services, 95569 consoles, 92820 login with the static set, `libc.a` and Sumi's static
-/// start file, phase 7.8 Task 11), rounded down. Since phase 7.8 Task 1 the image costs its size once (the
+/// start file, phase 7.8 Task 11; 92687 normal, 91918 login at the shutdown phase's Task 2,
+/// whose kernel file grew by 784 KB, 199 frames, mostly debug information), rounded down. Since phase 7.8 Task 1 the image costs its size once (the
 /// modules are used in place), so N still falls as files move into it: each task that grows the
 /// image reads the login boot's line again (pre-flight amendment A4), and the login boot
 /// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal:
 /// xtask's test `the_root_frames_floor_is_the_configs_number` reads the line below). The
 /// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
 /// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
-const ROOT_FRAMES: u64 = 92_000;
+const ROOT_FRAMES: u64 = 91_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is

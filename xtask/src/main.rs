@@ -1696,14 +1696,16 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// The login image is the largest of the boots that check this floor, and the shipped
 /// configuration's own boot (normal) has more frames than it (94 672 against 93 997 at
 /// phase 7.7's close; 93 565 against 92 820 at phase 7.8 Task 11, when the static set went
-/// into the image and both numbers went from 93 000 to 92 000). It is not the largest image a test boots: the Doom boot's is the
+/// into the image and both numbers went from 93 000 to 92 000; 92 687 against 91 918 at the
+/// shutdown phase's Task 2, whose larger kernel file took the login boot under 92 000, and
+/// both went to 91 000). It is not the largest image a test boots: the Doom boot's is the
 /// login image with Doom and the owner's WAD added, its root job has fewer frames than this
 /// number (91 668 at phase 7.8's close, 332 under 92 000; 92 846 at phase 7.7's close), and
 /// that boot checks no floor. The owner's local build with Doom is the shipped image with
 /// the same files added (about 92 400 frames by arithmetic, above the number by about 400),
 /// but no test boots it: nothing says so if it falls under (the follow-ups, phase 7.8's
 /// measurements).
-const ROOT_FRAMES_FLOOR: u64 = 92_000;
+const ROOT_FRAMES_FLOOR: u64 = 91_000;
 
 /// The frames the root job has at least in the Doom boot (the login image with Doom and the
 /// owner's WAD added; `doom_boot_script`'s first step after the password check, on the same

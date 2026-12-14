@@ -20,13 +20,13 @@ pub use sumi_abi::{
     LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord, LogRecordView, MAP_EXEC, MAP_REPLACE,
     MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT,
     OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS, PORT_USER_PACKETS_MAX,
-    PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_ENDED, PROCESS_LIST_RIGHTS,
-    PROCESS_RIGHTS, PROCESS_RUNNING, PROCESS_SUSPENDED, Packet, ProcessInfo, ProcessStatus,
-    QUOTA_RIGHTS, RANDOM_GET_MAX, SESSION_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
-    SIG_SIGNALED, SIG_WRITABLE, SPAWN_CMDLINE_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING,
-    STREAM_CAPACITY, STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS, SYSIMAGE_RIGHTS, SpawnArgs,
-    SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS,
-    VMO_SLICE_RIGHTS, WAIT_FOREVER, cmdline_of, rights,
+    POWER_AUTHORITY_RIGHTS, POWER_OFF, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_ENDED,
+    PROCESS_LIST_RIGHTS, PROCESS_RIGHTS, PROCESS_RUNNING, PROCESS_SUSPENDED, Packet, ProcessInfo,
+    ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, RESTART, SESSION_RIGHTS, SIG_EXITED,
+    SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE, SPAWN_CMDLINE_MAX, STATUS_EXITED,
+    STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS,
+    SYSIMAGE_RIGHTS, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
+    TIMERS_PER_PROCESS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, WAIT_FOREVER, cmdline_of, rights,
 };
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_CLOCK_GET, SYS_CPU_CURRENT,
@@ -38,12 +38,12 @@ use sumi_abi::{
     SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
     SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_INFO, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY,
     SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE,
-    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VM_PROTECT, SYS_VM_UNMAP,
-    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_FREEZE, SYS_VMO_MAP,
-    SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC,
-    SYS_WAIT_ONE, SYS_YIELD,
+    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_SYSTEM_POWER,
+    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
+    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK,
+    SYS_VM_PROTECT, SYS_VM_UNMAP, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH,
+    SYS_VMO_FREEZE, SYS_VMO_MAP, SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// The helper that turns a system call result into an [`Error`]: `Ok(value)` for a result of 0
@@ -1030,6 +1030,23 @@ pub fn process_info(h: Handle, pid: u64) -> Result<ProcessInfo, Error> {
 /// negative [`Error`] code.
 pub fn process_info_raw(h: Handle, pid: u64, out: u64) -> i64 {
     syscall6(SYS_PROCESS_INFO, [h.0, pid, out, 0, 0, 0])
+}
+
+/// Powers the machine off ([`POWER_OFF`], ACPI S5) or restarts it ([`RESTART`]) through the
+/// power authority `authority` (which needs `POWER`; only `init` holds it, invariant O1).
+/// Returns only on failure, with why: `BadHandle`, `WrongType` or `AccessDenied` for
+/// `authority`, then `Invalid` for another `op`. On success it never returns: the machine
+/// turns off or restarts, or, if the power-off does not take, the kernel halts it.
+pub fn system_power(authority: Handle, op: u64) -> Error {
+    let result = system_power_raw(authority, op);
+    // A call that passed the checks does not come back: any value is an error.
+    Error::from_code(result).unwrap_or(Error::Invalid)
+}
+
+/// The raw `system_power(authority, op)` system call, with any arguments: returns a negative
+/// [`Error`] code, or does not return.
+pub fn system_power_raw(authority: Handle, op: u64) -> i64 {
+    syscall6(SYS_SYSTEM_POWER, [authority.0, op, 0, 0, 0, 0])
 }
 
 /// A handle (with [`OPENED_PROCESS_RIGHTS`], never `INSPECT`) to the process `pid` in the job
