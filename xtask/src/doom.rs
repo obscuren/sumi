@@ -365,41 +365,7 @@ pub fn image_files(root: &Path, doom: &Doom) -> Result<Vec<(String, PathBuf)>, S
 /// Checks QEMU's screendump of Doom's title screen (a binary PPM, `P6`, of the whole screen):
 /// the picture is not one colour; how many colours it has.
 pub fn check_title(ppm: &[u8]) -> Result<String, String> {
-    // The header: `P6`, width, height, the largest value, each after white space, then one
-    // white space byte and the pixels.
-    let mut fields = Vec::new();
-    let mut at = 0;
-    while fields.len() < 4 {
-        while ppm.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        let start = at;
-        while ppm.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
-            at += 1;
-        }
-        if start == at {
-            return Err("not a PPM: its header ends early".into());
-        }
-        fields.push(&ppm[start..at]);
-    }
-    at += 1;
-    if fields[0] != b"P6" {
-        return Err("not a binary PPM (P6)".into());
-    }
-    let number = |f: &[u8]| -> Result<usize, String> {
-        std::str::from_utf8(f)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| "not a PPM: a bad number in its header".to_string())
-    };
-    let (width, height, max) = (number(fields[1])?, number(fields[2])?, number(fields[3])?);
-    if max != 255 || width == 0 || height == 0 {
-        return Err(format!("a PPM of {width}x{height}, max {max}"));
-    }
-    let pixels = ppm
-        .get(at..)
-        .filter(|p| p.len() >= width * height * 3)
-        .ok_or_else(|| format!("a PPM of {width}x{height} with too few pixels"))?;
+    let (width, height, pixels) = crate::qemu::ppm(ppm)?;
     let colours: std::collections::BTreeSet<&[u8]> = pixels[..width * height * 3]
         .as_chunks::<3>()
         .0

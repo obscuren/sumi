@@ -54,6 +54,8 @@ const OLD_FUDE: &str = "/boot/bin/fude";
 /// Whose accounts an image holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
+    /// Real shell on a disposable disk. Exclude sessiontest accounts.
+    Desktop,
     /// `conf/accounts.local` if it is there, else root alone.
     Owner,
     /// `user/testconf/accounts`.
@@ -69,6 +71,7 @@ pub enum Source {
 /// file).
 pub fn source(which: Ramdisk, owner: bool) -> Source {
     match which {
+        Ramdisk::Desktop | Ramdisk::DesktopControl => Source::Desktop,
         Ramdisk::Login | Ramdisk::Doom => Source::Test,
         Ramdisk::Normal if owner => Source::Owner,
         _ => Source::RootOnly,
@@ -304,6 +307,10 @@ fn os_salt() -> [u8; SALT_LEN] {
 pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
     let accounts = match source {
         Source::RootOnly => Vec::new(),
+        Source::Desktop => read(&root.join(TEST))?
+            .into_iter()
+            .filter(|a| a.name == "shelltest")
+            .collect(),
         Source::Test => read(&root.join(TEST))?,
         Source::Owner => {
             let local = root.join(LOCAL);

@@ -1,0 +1,135 @@
+//! Exercised only on the disposable desktop image. No mock display or
+//! substitute seat. Talk to the same dispd that presents the desk.
+use super::*;
+
+fn refused(
+    ch: Handle,
+    give: &[Handle],
+    expected: sumi_proto::Status,
+    deadline: u64,
+) -> Result<(), Error> {
+    let mut request = [0; 32];
+    let mut reply = [0; 128];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let n = AttachDesktop {}
+        .encode(&mut request)
+        .map_err(|_| Error::Invalid)?;
+    let info = call(
+        ch,
+        &mut request[..n],
+        give,
+        &mut reply,
+        &mut handles,
+        deadline,
+    )?;
+    let h = Header::decode(&reply).map_err(|_| Error::Invalid)?;
+    if h.ordinal != AttachDesktop::OP
+        || h.status != expected
+        || info.bytes as usize != sumi_proto::HEADER_LEN
+        || info.handles != 0
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+/// Queue 64 bare errors without reading. The next valid attach must
+/// allocate both objects, fail the reply write and shed this connection.
+/// Wait for peer closure before draining, or a race would permit success.
+fn saturated_reply(view: Handle, deadline: u64) -> Result<(), Error> {
+    use sumi_abi::{CHANNEL_QUEUE_MAX, SIG_WRITABLE};
+    use sumi_rt::wait_one;
+    let (ch, _) = ns::open(view, PATH, 0, deadline).map_err(|_| Error::AccessDenied)?;
+    let quota = quota_create(MAX_PAGES)?;
+    let read = handle_duplicate(quota, rights::READ)?;
+    let mut request = [0; 32];
+    let len = AttachDesktop {}
+        .encode(&mut request)
+        .map_err(|_| Error::Invalid)?;
+    for index in 0..=CHANNEL_QUEUE_MAX {
+        sumi_proto::header::set_txid(&mut request, index as u32 + 1).map_err(|_| Error::Invalid)?;
+        let handles = if index == CHANNEL_QUEUE_MAX {
+            std::slice::from_ref(&quota)
+        } else {
+            &[]
+        };
+        wait_one(ch, SIG_WRITABLE | SIG_PEER_CLOSED, deadline)?;
+        channel_write(ch, &request[..len], handles)?;
+    }
+    wait_one(ch, SIG_PEER_CLOSED, deadline)?;
+    for index in 0..CHANNEL_QUEUE_MAX {
+        let mut info = MsgInfo::default();
+        let mut reply = [0; sumi_proto::HEADER_LEN];
+        channel_read(ch, &mut reply, &mut [], &mut info)?;
+        let header = Header::decode(&reply).map_err(|_| Error::Invalid)?;
+        if header.txid != index as u32 + 1
+            || header.status != sumi_proto::BAD_MESSAGE
+            || info.handles != 0
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    handle_close(ch)?;
+    // The failed bootstrap is closed before dispd checks its raw peer.
+    // Wait for that final reference to drop, bounded by the startup deadline.
+    while quota_used(read)? != 0 {
+        if sumi_rt::clock_get() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        sumi_rt::supervise::sleep(4_000_000);
+    }
+    handle_close(read)?;
+    Ok(())
+}
+
+pub(super) fn before(view: Handle, bootstrap: Handle, deadline: u64) -> Result<(), Error> {
+    saturated_reply(view, deadline)?;
+    // Exercise the real transport. A refusal must leave registration free.
+    for path in [
+        "/svc/display",
+        "/dev/kbd0",
+        "/admin/display/marks",
+        "/admin/display/prompt",
+    ] {
+        match ns::open(view, path, 0, deadline) {
+            Err(sumi_proto::NOT_FOUND) => (),
+            _ => return Err(Error::AccessDenied),
+        }
+    }
+    refused(bootstrap, &[], sumi_proto::BAD_MESSAGE, deadline)?;
+    refused(
+        bootstrap,
+        &[sumi_rt::vmo_create(4096)?],
+        sumi_proto::from_error(Error::WrongType),
+        deadline,
+    )?;
+    refused(
+        bootstrap,
+        &[quota_create(0)?],
+        sumi_proto::from_error(Error::NoMemory),
+        deadline,
+    )?;
+
+    Ok(())
+}
+pub(super) fn after(log: Handle, view: Handle, deadline: u64) -> Result<(), Error> {
+    let (second, _) = ns::open(view, PATH, 0, deadline).map_err(|_| Error::AccessDenied)?;
+    refused(
+        second,
+        &[quota_create(MAX_PAGES)?],
+        sumi_proto::BUSY,
+        deadline,
+    )?;
+    handle_close(second)?;
+    let _ = debug_write(log, "private seat checks passed");
+
+    Ok(())
+}
+pub(super) fn detach(batch: &SeatInput) -> bool {
+    // HID keyboard page, F10. Only an unmodified press.
+    batch
+        .input
+        .events
+        .iter()
+        .any(|e| e.kind == sumi_proto::input::KEY && e.code == 0x43 && e.value == 1 && e.mods == 0)
+}

@@ -478,3 +478,225 @@ fn unseen_from_the_log_screen_only() {
 mod borrow;
 
 mod prompt;
+
+#[test]
+fn desktop_is_not_a_console_and_switches_are_ordered() {
+    let mut s = attached(false);
+    assert_eq!(s.attach(106, 6, ticket(6)), NOT_FOUND);
+    assert_eq!(s.register_desktop(), Ok(()));
+    assert_eq!(s.register_desktop(), Err(BUSY));
+    assert_eq!(s.front(), 1);
+    assert!(!s.pending_state().unwrap().enabled);
+    s.take();
+    s.input(&key(usage::LEFT_CTRL, 1));
+    s.input(&key(usage::LEFT_ALT, 1));
+    for f in [usage::F6, 0x3a, usage::F12, usage::F6] {
+        s.input(&key(f, 1));
+        s.input(&key(f, 2));
+        s.input(&key(f, 0));
+    }
+    assert_eq!(s.front(), 6);
+    let actions = s.take();
+    let changes: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send {
+                conn,
+                event: Event::Back,
+            } => Some(-(*conn as i64)),
+            Action::Send {
+                conn,
+                event: Event::Front,
+            } => Some(*conn as i64),
+            Action::Clear => Some(6),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [-101, 6, 101, -101, 112, -112, 6]);
+    assert!(keys_to(&actions, 101).contains(&(usage::LEFT_CTRL, 0)));
+    assert_eq!(s.pending_state().unwrap().epoch, 4);
+    s.sent_state();
+    assert!(s.take_input().is_none());
+    s.retire_desktop();
+    assert_eq!(s.front(), 1);
+    assert!(!s.has_desktop());
+}
+#[test]
+fn trusted_prompt_and_loss_reset_the_seat() {
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(3, 0);
+    chord(&mut s, &[usage::LEFT_SUPER, usage::F6]);
+    s.sent_state();
+    s.input(&key(4, 1));
+    let asked = Asked {
+        program: "test".into(),
+        user: "guest".into(),
+        action: "check".into(),
+    };
+    assert_eq!(s.prompt(9, &[0; 16], asked.clone()), OK);
+    assert_eq!(s.mark(6), Mark::Admin);
+    assert!(!s.pending_state().unwrap().enabled);
+    s.sent_state();
+    assert!(s.take_input().is_none());
+    assert_eq!(s.take().last(), Some(&Action::Box { screen: 6 }));
+    s.prompt_gone(9);
+    assert!(s.pending_state().unwrap().enabled);
+    let epoch = s.pending_state().unwrap().epoch;
+    s.sent_state();
+    for _ in 0..=MAX_INPUTS {
+        s.input(&key(4, 1));
+    }
+    assert!(s.pending_state().unwrap().epoch > epoch);
+    s.device_lost();
+    assert!(s.take_input().is_none());
+    for id in 10..12 {
+        assert_eq!(s.prompt(id, &[0; 16], asked.clone()), OK);
+    }
+    s.retire_desktop();
+    assert_eq!(s.front(), 3);
+    assert_eq!(
+        s.take()
+            .iter()
+            .filter(|a| matches!(
+                a,
+                Action::Answer {
+                    answer: Answer::Cancelled,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    s.register_desktop().unwrap();
+    s.retire_desktop();
+    assert_eq!(s.front(), 3);
+}
+
+#[test]
+fn prompt_interrupts_a_submission_and_lost_button_is_reset() {
+    use crate::seat::{Presentation, Target};
+    use sumi_proto::window::SeatDamage;
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let epoch = s.pending_state().unwrap().epoch;
+    s.sent_state();
+    let mut copy = Presentation::default();
+    copy.submit(
+        SeatDamage {
+            epoch,
+            submission: 1,
+            damage: screen::Damage {
+                rects: vec![s.whole()],
+            },
+        },
+        W,
+        H,
+        epoch,
+    )
+    .unwrap();
+    s.input(&InputEvent {
+        time_ns: 2,
+        kind: input::BUTTON,
+        code: 0,
+        value: 1,
+    });
+    assert_eq!(s.take_input().unwrap().epoch, epoch);
+    // The mouse disappears before the release.
+    s.device_lost();
+    assert!(s.pending_state().unwrap().epoch > epoch);
+    assert_eq!(
+        s.prompt(
+            9,
+            &[0; 16],
+            Asked {
+                program: "test".into(),
+                user: "guest".into(),
+                action: "check".into()
+            }
+        ),
+        OK
+    );
+    let state = s.pending_state().unwrap();
+    assert!(!state.enabled);
+    assert_eq!(s.take().last(), Some(&Action::Box { screen: 6 }));
+    copy.step(
+        &state,
+        Target {
+            fb: &mut [],
+            pitch: W as usize,
+            width: W as usize,
+            scratch: &mut vec![],
+        },
+        |_, _| panic!("covered seat read"),
+        || panic!("no presentation"),
+    )
+    .unwrap();
+    assert!(!copy.owed.unwrap().presented);
+    s.prompt_gone(9);
+    assert!(s.pending_state().unwrap().enabled);
+    for _ in 0..64 {
+        s.retire_desktop();
+        s.register_desktop().unwrap();
+        assert_eq!(s.front(), 1);
+    }
+}
+
+#[test]
+fn blocked_seat_preserves_state_and_exactly_one_outcome() {
+    use crate::seat::Presentation;
+    use sumi_proto::window::{SeatShown, SeatState};
+    let mut s = attached(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 0);
+    let mut copy = Presentation::default();
+    let mut buf = [0; 2048];
+    copy.owed = Some(SeatShown {
+        submission: 1,
+        presented: false,
+        time_ns: 0,
+    });
+    assert!(
+        copy.flush(&mut s, &mut buf, |_| Err("full"), || "bad")
+            .is_err()
+    );
+    s.switch(1, 1);
+    s.switch(6, 2);
+    let epoch = s.pending_state().unwrap().epoch;
+    let mut messages = vec![];
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |m| {
+            messages.push(m.to_vec());
+            Ok(())
+        },
+        || "bad",
+    )
+    .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(SeatState::decode(&messages[0]).unwrap().epoch, epoch);
+    assert_eq!(SeatShown::decode(&messages[1]).unwrap().submission, 1);
+    s.input(&key(4, 1));
+    assert!(
+        copy.flush(&mut s, &mut buf, |_| Err("full"), || "bad")
+            .is_err()
+    );
+    assert!(s.pending_state().unwrap().epoch > epoch);
+    s.input(&key(4, 0));
+    copy.flush(
+        &mut s,
+        &mut buf,
+        |m| {
+            messages.push(m.to_vec());
+            Ok(())
+        },
+        || "bad",
+    )
+    .unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(SeatState::decode(&messages[2]).is_ok());
+    s.retire_desktop();
+    assert_eq!(s.front(), 1);
+}

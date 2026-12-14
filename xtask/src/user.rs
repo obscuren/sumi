@@ -23,6 +23,8 @@ enum In {
     /// Only the login boot's (its test programs; plan 7d, ruling K8), and the Doom boot's,
     /// which is the login boot's with Doom added (plan 7.5 ruling 75-L11).
     Login,
+    /// Isolated desktop image only.
+    Desktop,
     /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
     /// (plan 7e: Fude).
     Sessions,
@@ -38,14 +40,27 @@ impl In {
     fn holds(self, ramdisk: Ramdisk) -> bool {
         match self {
             In::All => true,
+            In::Desktop => ramdisk == Ramdisk::Desktop,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
             In::Login => matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom),
-            In::Sessions => matches!(ramdisk, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom),
+            In::Sessions => matches!(
+                ramdisk,
+                Ramdisk::Normal
+                    | Ramdisk::Login
+                    | Ramdisk::Doom
+                    | Ramdisk::Desktop
+                    | Ramdisk::DesktopControl
+            ),
             In::Kura => ramdisk == Ramdisk::Kura,
             In::Pools => matches!(
                 ramdisk,
-                Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom | Ramdisk::Kura
+                Ramdisk::Normal
+                    | Ramdisk::Login
+                    | Ramdisk::Doom
+                    | Ramdisk::Desktop
+                    | Ramdisk::DesktopControl
+                    | Ramdisk::Kura
             ),
         }
     }
@@ -211,6 +226,13 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Boot, "bin/dispd", In::All)),
+    },
+    Program {
+        package: "windowd",
+        bin: "windowd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/windowd", In::Desktop)),
     },
     // The terminal, one per console (plan 7c Task 5).
     Program {
@@ -1280,7 +1302,12 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
     match ramdisk {
         Ramdisk::Doom => true,
         Ramdisk::Normal => local,
-        Ramdisk::Services | Ramdisk::Consoles | Ramdisk::Login | Ramdisk::Kura => false,
+        Ramdisk::Services
+        | Ramdisk::Consoles
+        | Ramdisk::Login
+        | Ramdisk::Desktop
+        | Ramdisk::DesktopControl
+        | Ramdisk::Kura => false,
     }
 }
 
@@ -1509,7 +1536,7 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
         let manifest = std::fs::read_to_string(&manifest)
             .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
         let libs = crate::std_toolchain::library_packages(&manifest);
-        let out = crate::std_toolchain::build(root, &toolchain, &pairs, &libs)?;
+        let out = crate::std_toolchain::build(root, &toolchain, &pairs, &libs, ramdisk)?;
         check_pie(&std, &out)?;
         built.add(&std, &out, ktest, ramdisk);
     }
@@ -1672,7 +1699,26 @@ fn build_stable(
 mod tests {
     use super::*;
 
-    const RAMDISKS: [Ramdisk; 6] = [
+    #[test]
+    fn desktop_has_real_sessions_without_login_probes() {
+        for disk in RAMDISKS {
+            assert_eq!(
+                boot_bin_names(disk).contains(&"windowd"),
+                disk == Ramdisk::Desktop
+            );
+        }
+        for disk in [Ramdisk::Desktop, Ramdisk::DesktopControl] {
+            assert!(boot_bin_names(disk).contains(&"kurafsd"));
+            assert!(bin_names(disk).contains(&"fude"));
+            assert!(!boot_bin_names(disk).contains(&"checker"));
+            assert!(!bin_names(disk).contains(&"sessiontest"));
+            assert!(crate::image::holds_c_library(disk, false));
+        }
+    }
+
+    const RAMDISKS: [Ramdisk; 8] = [
+        Ramdisk::Desktop,
+        Ramdisk::DesktopControl,
         Ramdisk::Normal,
         Ramdisk::Services,
         Ramdisk::Consoles,
@@ -2023,6 +2069,11 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(root.join(src)).unwrap();
+                let text = if path == "etc/services.conf" {
+                    crate::image::desktop_services(&text, ramdisk)
+                } else {
+                    text
+                };
                 for name in text
                     .lines()
                     .filter_map(|l| l.trim().strip_prefix("program = /boot/bin/"))

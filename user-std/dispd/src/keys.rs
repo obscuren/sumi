@@ -86,8 +86,8 @@ impl Modifiers {
 pub enum Own {
     /// Show screen `n` (1–5, or 12).
     Switch(u8),
-    /// Ctrl+Alt+F6 or Super+F6: the desktop's key, which does nothing before phase 8.
-    Nothing,
+    /// Ctrl+Alt+F6 or Super+F6: enter the desktop if it is registered.
+    Desktop,
     /// Ctrl+Alt+Backspace: take a borrowed screen back (plan 7c Task 7).
     TakeBack,
     /// Ctrl+Alt+F11 in a test image: crash on purpose.
@@ -102,7 +102,7 @@ pub fn own_key(code: u16, held: u16, crash_key: bool) -> Option<Own> {
     match code {
         // F1–F5: five usages in a row, so the console is 1–5.
         usage::F1..=usage::F5 if chord => Some(Own::Switch((code - usage::F1 + 1) as u8)),
-        usage::F6 if chord => Some(Own::Nothing),
+        usage::F6 if chord => Some(Own::Desktop),
         usage::F12 if chord => Some(Own::Switch(sumi_proto::screen::LOG_SCREEN)),
         usage::BACKSPACE if ctrl_alt => Some(Own::TakeBack),
         usage::F11 if ctrl_alt && crash_key => Some(Own::Crash),
@@ -170,8 +170,8 @@ mod tests {
             own_key(usage::F12, mods::SUPER, false),
             Some(Own::Switch(12))
         );
-        assert_eq!(own_key(usage::F6, ca, false), Some(Own::Nothing));
-        assert_eq!(own_key(usage::F6, mods::SUPER, false), Some(Own::Nothing));
+        assert_eq!(own_key(usage::F6, ca, false), Some(Own::Desktop));
+        assert_eq!(own_key(usage::F6, mods::SUPER, false), Some(Own::Desktop));
         assert_eq!(
             own_key(usage::F6, 0, false),
             None,

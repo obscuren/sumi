@@ -1737,6 +1737,45 @@ fn kurafsd_is_configured() {
 /// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
 /// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
 const ROOT_FRAMES: u64 = 92_000;
+const DESKTOP_CONFIG: &str = concat!(
+    include_str!("../../../user/testconf/desktop.conf"),
+    "\n",
+    include_str!("../../../user/testconf/desktop-window.conf")
+);
+#[test]
+fn desktop_is_optional_and_only_windowd_keeps_registration() {
+    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
+    let path = "/admin/display/desktop";
+    for (text, live) in [
+        (DESKTOP_CONFIG, true),
+        (include_str!("../../../user/testconf/desktop.conf"), false),
+        (include_str!("../../../user/conf/services.conf"), false),
+    ] {
+        let config = load(text).unwrap();
+        reserves_fit(&config, &drivers).unwrap();
+        let mut holders = 0;
+        for node in &config.nodes {
+            if node.name == "windowd" {
+                assert!(live);
+                assert_eq!(node.ns, [path]);
+                assert_eq!(node.parent.as_deref(), Some("init"));
+                assert!(node.grants.is_empty());
+                assert_eq!(exact(node.limits.frames), 4096);
+                assert_eq!(exact(node.limits.kernel_bytes), 12 << 20);
+                holders += 1;
+            } else {
+                for keep in &node.ns {
+                    assert!(
+                        keep != path && !path.starts_with(&format!("{keep}/")) && keep != "/",
+                        "{} keeps {keep}",
+                        node.name
+                    );
+                }
+            }
+        }
+        assert_eq!(holders, usize::from(live));
+    }
+}
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is
@@ -2958,6 +2997,7 @@ fn consoles_fit_the_memory() {
     const SUPERVISOR_FRAMES: u64 = 5 * CONSOLE_FRAMES + 2048;
     const OTHERS_MIN: u64 = 16384;
     for (name, text) in [
+        ("desktop.conf", DESKTOP_CONFIG),
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
@@ -3009,7 +3049,14 @@ fn consoles_fit_the_memory() {
             "{name}: the supervisor holds its consoles"
         );
         assert_eq!(cap("consoles"), SUPERVISOR_FRAMES, "{name}");
-        let taken = sum + cap("dispd") + cap("devd");
+        let taken = sum
+            + cap("dispd")
+            + cap("devd")
+            + if name == "desktop.conf" {
+                cap("windowd")
+            } else {
+                0
+            };
         assert!(
             taken + OTHERS_MIN <= ROOT_FRAMES,
             "{name}: {taken} frames of {ROOT_FRAMES}"

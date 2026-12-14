@@ -73,7 +73,15 @@ const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n
 /// nothing from its image. Since the shipped image carries no example program it holds no C
 /// program either; the library and the compiler are there for the programs people build.)
 pub(crate) fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
-    !ktest && matches!(which, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom)
+    !ktest
+        && matches!(
+            which,
+            Ramdisk::Normal
+                | Ramdisk::Login
+                | Ramdisk::Doom
+                | Ramdisk::Desktop
+                | Ramdisk::DesktopControl
+        )
 }
 
 /// The files of the C library beside `libc.so`, as `(image path, file)`: the start files of
@@ -308,6 +316,9 @@ pub enum Ramdisk {
     /// `user/testconf/console.conf`, `user/testconf/policy.conf` and the test users
     /// (`user/testconf/accounts`).
     Login,
+    /// Isolated desktop boot and its no-compositor control.
+    Desktop,
+    DesktopControl,
     /// The Doom boot's (plan 7.5 Task 3, ruling 75-L11): the login boot's, with Doom and the
     /// owner's WAD added ([`compile_doom`]). Built only when Doom is configured
     /// ([`crate::doom::configured`]), and a local build only (invariant T6): the login image
@@ -338,7 +349,24 @@ const CONSOLES_CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/console.conf", "user/testconf/console.conf"),
 ];
 
-/// The files of [`CONFIG_FILES`] the login boot's ramdisk replaces.
+/// The desktop control image. The live image adds the windowd service.
+const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
+    ("etc/services.conf", "user/testconf/desktop.conf"),
+    ("etc/console.conf", "user/testconf/console.conf"),
+    ("etc/policy.conf", "user/testconf/policy.conf"),
+];
+
+/// Read the optional service only for the image that contains its binary.
+pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
+    match which {
+        Ramdisk::Desktop => format!(
+            "{base}\n{}",
+            include_str!("../../user/testconf/desktop-window.conf")
+        ),
+        _ => base.to_owned(),
+    }
+}
+
 const LOGIN_CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/services.conf", "user/testconf/login.conf"),
     ("etc/console.conf", "user/testconf/console.conf"),
@@ -356,6 +384,7 @@ pub(crate) fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
         Ramdisk::Login | Ramdisk::Doom => LOGIN_CONFIG_FILES,
+        Ramdisk::Desktop | Ramdisk::DesktopControl => DESKTOP_CONFIG_FILES,
         Ramdisk::Kura => KURA_CONFIG_FILES,
     };
     CONFIG_FILES
@@ -458,6 +487,13 @@ fn ramdisk(
     }
     for (path, src) in files {
         let mut data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        if which == Ramdisk::Desktop && path == "etc/services.conf" {
+            data = desktop_services(
+                std::str::from_utf8(&data).map_err(|e| e.to_string())?,
+                which,
+            )
+            .into_bytes();
+        }
         if path == "etc/console.conf" {
             data = resolve_console_conf(&data, || image_zone(root))
                 .map_err(|e| format!("{}: {e}", src.display()))?

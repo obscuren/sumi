@@ -463,3 +463,17 @@ fn presents_coalesce_and_never_delay_the_keys() {
     assert!(sent(&actions, 501, &Event::Regained));
     assert!(sent(&actions, 501, &Event::Presented));
 }
+
+#[test]
+fn desktop_releases_the_borrow_and_restores_it_on_disconnect() {
+    let mut s = borrowed(false);
+    s.register_desktop().unwrap();
+    s.switch(6, 1);
+    let actions = s.take();
+    assert!(sent(&actions, IDS.control, &Event::Lost));
+    assert!(!s.row_hidden());
+    s.retire_desktop();
+    assert_eq!(s.front(), 1);
+    assert!(s.row_hidden());
+    assert!(sent(&s.take(), IDS.control, &Event::Regained));
+}

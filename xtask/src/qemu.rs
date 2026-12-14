@@ -1246,6 +1246,52 @@ fn run_watched(
     })
 }
 
+/// QEMU HMP screendump. Consume exactly the header delimiter, never any
+/// leading pixel bytes even if they happen to be ASCII whitespace.
+pub fn ppm(ppm: &[u8]) -> Result<(usize, usize, &[u8]), String> {
+    // The header: `P6`, width, height, the largest value, each after white space, then one
+    // white space byte and the pixels.
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 {
+        while ppm.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        let start = at;
+        while ppm.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        if start == at {
+            return Err("not a PPM: its header ends early".into());
+        }
+        fields.push(&ppm[start..at]);
+    }
+    at += 1;
+    if fields[0] != b"P6" {
+        return Err("not a binary PPM (P6)".into());
+    }
+    let number = |f: &[u8]| -> Result<usize, String> {
+        std::str::from_utf8(f)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "not a PPM: a bad number in its header".to_string())
+    };
+    let (width, height, max) = (number(fields[1])?, number(fields[2])?, number(fields[3])?);
+    if max != 255 || width == 0 || height == 0 {
+        return Err(format!("a PPM of {width}x{height}, max {max}"));
+    }
+    let len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("PPM size overflow")?;
+    let pixels = ppm
+        .get(at..)
+        .and_then(|data| data.get(..len))
+        .ok_or_else(|| format!("a PPM of {width}x{height} with too few pixels"))?;
+
+    Ok((width, height, pixels))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

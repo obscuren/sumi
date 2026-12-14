@@ -22,7 +22,7 @@ use sumi_proto::screen::{
     Lost, PRESENT, Present, Presented, Regained, SET_MARK, SET_PALETTE, SET_USER, SetMark,
     SetPalette, SetUser, Shown, TAKE_BACK, TakeBack, Ticket, UNSEEN, Unseen,
 };
-use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, dir, from_error, kind};
+use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_rt::serve::{Handler, KEY_BASE, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
@@ -65,12 +65,10 @@ const KEY_RESEND: u64 = 5;
 const BORROW_KEYS: u64 = 1 << 40;
 /// The most bytes of a borrowed buffer read at once to copy it (whole rows, at least one).
 const PRESENT_READ: usize = 256 << 10;
-/// The node the marks connection is opened through (`marks:/admin/display/marks`).
-const MARKS_NODE: &str = "marks";
-/// The node the prompt connection is opened through (`prompt:/admin/display/prompt`).
-const PROMPT_NODE: &str = "prompt";
+use dispd::access::Access;
 
 mod borrow;
+mod desktop;
 mod devices;
 mod prompt;
 
@@ -96,21 +94,6 @@ fn close(handles: &[Handle]) {
 /// The pixel of `c` in `format`.
 fn pixel(format: Format, c: Rgb) -> u32 {
     format.pixel(c.0, c.1, c.2)
-}
-
-/// What a connection is, by how it was opened.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Access {
-    /// `/svc/display`.
-    Screen,
-    /// The `marks` node: only an open of `""` on it.
-    MarksNode,
-    /// `/admin/display/marks`.
-    Marks,
-    /// The `prompt` node: only an open of `""` on it.
-    PromptNode,
-    /// `/admin/display/prompt`.
-    Prompt,
 }
 
 /// A screen's pixel object: the handle `dispd` keeps and its read-only mapping.
@@ -225,6 +208,8 @@ struct Display {
     /// The borrows, by their control channel's key, and the next borrow's number.
     borrows: BTreeMap<u64, BorrowIo>,
     borrow_seq: u64,
+    seat: Option<desktop::Seat>,
+    seat_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
     /// The admin boxes asked for and not answered: their prompt connection and request's
@@ -531,20 +516,11 @@ fn crash(log: Handle) -> ! {
 
 impl Handler for Display {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        let node = open.flags & dir::NODE != 0;
-        let access = match (open.from, open.path, node) {
-            (None, "", false) => Access::Screen,
-            // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
-            (None, MARKS_NODE, true) if open.on_behalf_of.is_none() => Access::MarksNode,
-            (None, PROMPT_NODE, true) if open.on_behalf_of.is_none() => Access::PromptNode,
-            (None, _, _) => return Err(NOT_FOUND),
-            (Some(from), path, _) => match self.access.get(&from) {
-                Some(Access::MarksNode) if path.is_empty() => Access::Marks,
-                Some(Access::PromptNode) if path.is_empty() => Access::Prompt,
-                Some(Access::MarksNode | Access::PromptNode) => return Err(NOT_FOUND),
-                _ => return Err(UNSUPPORTED),
-            },
-        };
+        let parent = open
+            .from
+            .map(|id| self.access.get(&id).copied().ok_or(NOT_FOUND))
+            .transpose()?;
+        let access = Access::open(parent, open.path, open.flags, open.on_behalf_of)?;
         self.access.insert(open.conn, access);
         Ok(kind::SERVICE)
     }
@@ -553,7 +529,7 @@ impl Handler for Display {
         &mut self,
         conn: u64,
         msg: &[u8],
-        _info: &MsgInfo,
+        info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
         let Ok(header) = Header::decode(msg) else {
@@ -564,14 +540,21 @@ impl Handler for Display {
         if access == Some(Access::Screen) && header.ordinal == BORROW && header.txid != 0 {
             return Some(self.borrow(conn, &header, msg, handles));
         }
+        if let Some(Access::Desktop(owner)) = access {
+            let result = self.attach_desktop(owner, info, &header, msg, handles);
+            close(handles);
+            return (header.txid != 0)
+                .then(|| result.unwrap_or_else(|s| Reply::status(&header, s)));
+        }
         close(handles);
         match access {
             Some(Access::Screen) => self.screen_request(conn, &header, msg),
             Some(Access::Marks) => Some(self.marks_request(&header, msg)),
             Some(Access::Prompt) => self.prompt_request(conn, &header, msg),
-            Some(Access::MarksNode | Access::PromptNode) | None => {
-                Some(Reply::status(&header, NOT_FOUND))
-            }
+            Some(
+                Access::MarksNode | Access::PromptNode | Access::DesktopNode | Access::Desktop(_),
+            )
+            | None => Some(Reply::status(&header, NOT_FOUND)),
         }
     }
 
@@ -588,6 +571,7 @@ impl Handler for Display {
 fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
     if server.owns(packet.key) {
         server.dispatch(packet, d);
+        d.finish_registration();
         return;
     }
     match packet.key {
@@ -598,6 +582,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
         KEY_RETRY => d.retry(),
         // What is owed is written when the state's actions are carried out, after this.
         KEY_RESEND => d.resend_armed = false,
+        key if (1 << 20..BORROW_KEYS).contains(&key) => d.seat_packet(packet),
         key if d.borrows.contains_key(&key) => d.control(key),
         // Only its `PEER_CLOSED` is watched: the borrower is gone.
         key if key & 1 == 1 && d.borrows.contains_key(&(key - 1)) => d.channel_closed(key - 1),
@@ -785,6 +770,8 @@ fn run() -> u8 {
         buf: vec![0u8; sumi_proto::HEADER_LEN + 2048],
         borrows: BTreeMap::new(),
         borrow_seq: 0,
+        seat: None,
+        seat_seq: 0,
         scratch: Vec::new(),
         prompts: BTreeMap::new(),
         prompt_seq: 0,
@@ -817,14 +804,14 @@ fn run() -> u8 {
     d.arm_minute();
 
     loop {
-        let packet = match port_wait(port, WAIT_FOREVER) {
-            Ok(p) => p,
+        match port_wait(port, d.seat_deadline()) {
+            Ok(p) => handle(&mut d, &mut server, &p),
+            Err(Error::TimedOut) => (),
             Err(e) => {
                 let _ = debug_format(log, format_args!("port failed: {e:?}"));
                 return 4;
             }
         };
-        handle(&mut d, &mut server, &packet);
         for _ in 0..DRAIN {
             match port_wait(port, 0) {
                 Ok(p) => handle(&mut d, &mut server, &p),
@@ -832,5 +819,11 @@ fn run() -> u8 {
             }
         }
         d.act(&server);
+        let attached = d.state.has_desktop();
+        d.pump_seat();
+        // A failed send can restore the console without another wake.
+        if attached && !d.state.has_desktop() {
+            d.act(&server);
+        }
     }
 }

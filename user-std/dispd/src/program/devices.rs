@@ -105,6 +105,7 @@ impl Display {
             }
         }
         if closed {
+            self.state.device_lost();
             close(&[conn]);
             self.devices[i].conn = None;
             let name = self.devices[i].name;

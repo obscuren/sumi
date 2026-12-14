@@ -46,6 +46,10 @@ fn sessions_and_logind_fit_its_cap() {
             include_str!("../../../user/conf/services.conf"),
         ),
         (
+            "desktop.conf",
+            include_str!("../../../user/testconf/desktop.conf"),
+        ),
+        (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
         ),

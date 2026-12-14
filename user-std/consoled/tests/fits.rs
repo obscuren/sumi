@@ -59,6 +59,12 @@ fn shipped_configs_hold_their_consoles() {
             (1920, 1200),
         ),
         (
+            "desktop.conf",
+            include_str!("../../../user/testconf/desktop.conf"),
+            include_str!("../../../user/testconf/console.conf"),
+            (1920, 1200),
+        ),
+        (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
             include_str!("../../../user/testconf/console.conf"),
@@ -144,6 +150,10 @@ fn shipped_configs_hold_their_consoles_jobs() {
         (
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
+        ),
+        (
+            "desktop.conf",
+            include_str!("../../../user/testconf/desktop.conf"),
         ),
         (
             "login.conf",

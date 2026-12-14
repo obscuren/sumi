@@ -1,0 +1,339 @@
+use super::*;
+use crate::screen::Rect;
+use alloc::vec;
+fn damage() -> Damage {
+    Damage {
+        rects: vec![Rect {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+        }],
+    }
+}
+
+macro_rules! check{
+    ($name:ident{$($body:tt)*},$op:expr,$tx:expr,$handles:expr,$gold:expr)=>{
+        {
+            let msg=$name{$($body)*};
+            let mut b=[0;2048];
+            let n=msg.encode(&mut b).unwrap();
+            crate::header::set_txid(&mut b,$tx).unwrap();
+            assert_eq!(Header::decode(&b).unwrap(),Header{txid:$tx,..Header::new($op)});
+            assert_eq!($name::HANDLES,$handles);
+            let gold:&[u8]=&$gold;
+            assert_eq!(&b[16..n],gold);
+            assert_eq!($name::decode(&b[..n]),Ok(msg));
+            for len in (0..n).chain([n+1]){assert!($name::decode(&b[..len]).is_err());}
+            for offset in [0,4,8,12] {b[offset]^=1;assert!($name::decode(&b[..n]).is_err());b[offset]^=1;}
+        }
+    }
+}
+#[test]
+fn golden_fields_and_envelopes() {
+    check!(AttachDesktop {}, 0x840, 1, 1, []);
+    check!(
+        AttachedDesktop {
+            generation: 1,
+            width: 2,
+            height: 3,
+            stride: 4,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0
+        },
+        0x840,
+        1,
+        2,
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 16, 8, 0
+        ]
+    );
+    check!(
+        SeatState {
+            epoch: 1,
+            foreground: true,
+            enabled: false
+        },
+        0x841,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+    );
+    check!(
+        SeatInput {
+            epoch: 1,
+            input: Input {
+                events: vec![crate::screen::ScreenInput {
+                    time_ns: 2,
+                    kind: 1,
+                    code: 4,
+                    value: 1,
+                    mods: 0
+                }]
+            }
+        },
+        0x842,
+        0,
+        0,
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 4, 0, 1, 0, 0, 0, 0, 0
+        ]
+    );
+    check!(
+        SeatDamage {
+            epoch: 1,
+            submission: 2,
+            damage: damage()
+        },
+        0x843,
+        0,
+        0,
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
+            4, 0, 0, 0
+        ]
+    );
+    check!(
+        SeatShown {
+            submission: 1,
+            presented: true,
+            time_ns: 3
+        },
+        0x844,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(
+        Hello {
+            major: 1,
+            minor: 0,
+            features: 3
+        },
+        0x1200,
+        1,
+        0,
+        [1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(
+        Welcome {
+            major: 1,
+            minor: 0,
+            features: 0,
+            rights: 1,
+            generation: 5,
+            max_width: 6,
+            max_height: 7,
+            max_buffers: 2
+        },
+        0x1200,
+        1,
+        0,
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 6,
+            0, 0, 0, 7, 0, 0, 0, 2
+        ]
+    );
+    check!(
+        CreateSurface {
+            role: 1,
+            width: 2,
+            height: 3,
+            title: "A".into()
+        },
+        0x1201,
+        1,
+        0,
+        [1, 2, 0, 0, 0, 3, 0, 0, 0, 1, 0, 65]
+    );
+    check!(
+        Created { surface: 1 },
+        0x1201,
+        1,
+        1,
+        [1, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(
+        Configure {
+            serial: 1,
+            width: 2,
+            height: 3,
+            scale: 1,
+            state: 1
+        },
+        0x1202,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1, 1]
+    );
+    check!(
+        RegisterBuffer {
+            width: 1,
+            height: 2,
+            format: 1
+        },
+        0x1203,
+        1,
+        1,
+        [1, 0, 0, 0, 2, 0, 0, 0, 1]
+    );
+    check!(
+        Registered {
+            buffer: 1,
+            stride_bytes: 8
+        },
+        0x1203,
+        1,
+        1,
+        [1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0]
+    );
+    check!(
+        Commit {
+            buffer: 1,
+            serial: 2,
+            commit: 3,
+            damage: damage()
+        },
+        0x1204,
+        1,
+        0,
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0,
+            2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0
+        ]
+    );
+    check!(
+        Released {
+            buffer: 1,
+            commit: 2
+        },
+        0x1205,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(
+        FrameDone {
+            commit: 1,
+            time_ns: 2
+        },
+        0x1206,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(
+        Discarded {
+            commit: 1,
+            reason: 2
+        },
+        0x1207,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 2]
+    );
+    check!(
+        Unregister { buffer: 1 },
+        0x1208,
+        1,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(Destroy {}, 0x1209, 1, 0, []);
+    check!(
+        Focus {
+            focused: false,
+            reset: true,
+            epoch: 3
+        },
+        0x120a,
+        0,
+        0,
+        [0, 1, 3, 0, 0, 0, 0, 0, 0, 0]
+    );
+    check!(
+        WindowInput {
+            epoch: 1,
+            events: vec![LocalInput {
+                time_ns: 2,
+                kind: 2,
+                code: 0,
+                value: 1,
+                mods: 0,
+                position: Some((-1, 3))
+            }]
+        },
+        0x120b,
+        0,
+        0,
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 255,
+            255, 255, 255, 3, 0, 0, 0
+        ]
+    );
+    check!(CloseRequested {}, 0x120c, 0, 0, []);
+    check!(RequestFrame {}, 0x120d, 1, 0, []);
+    check!(Redraw {}, 0x120e, 0, 0, []);
+}
+#[test]
+fn reject_invalid_payloads() {
+    let mut b = [0; 256];
+    let mut d = damage();
+    assert!(!contained(&d, 3, 6));
+    d.rects[0].x = u32::MAX;
+    assert!(!contained(&d, u32::MAX, 6));
+    d.rects[0].w = 0;
+    assert!(
+        SeatDamage {
+            epoch: 1,
+            submission: 1,
+            damage: d
+        }
+        .encode(&mut b)
+        .is_err()
+    );
+    let n = CreateSurface {
+        role: 1,
+        width: 1,
+        height: 2,
+        title: "x".into(),
+    }
+    .encode(&mut b)
+    .unwrap();
+    crate::header::set_txid(&mut b, 1).unwrap();
+    b[n - 1] = 0xff;
+    assert!(CreateSurface::decode(&b[..n]).is_err());
+    let mut h = Hello {
+        major: 1,
+        minor: 99,
+        features: u64::MAX,
+    };
+    assert_eq!(h.negotiate(1).unwrap().features, 0);
+    h.major = 2;
+    assert_eq!(h.negotiate(1), Err(crate::UNSUPPORTED));
+    assert!(!crate::screen::valid_screen(6));
+    let mut seed = 472u32;
+    for len in 16..=256 {
+        for byte in &mut b[16..len] {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (seed >> 24) as u8;
+        }
+        for op in [0x843, 0x842, 0x120b, 0x1201, 0x1204] {
+            Header {
+                txid: u32::from(matches!(op, 0x1201 | 0x1204)),
+                ..Header::new(op)
+            }
+            .encode(&mut b)
+            .unwrap();
+            let slice = &b[..len];
+            let _ = (
+                SeatDamage::decode(slice),
+                SeatInput::decode(slice),
+                WindowInput::decode(slice),
+                CreateSurface::decode(slice),
+                Commit::decode(slice),
+            );
+        }
+    }
+}

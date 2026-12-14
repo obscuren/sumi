@@ -121,7 +121,13 @@ pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
         });
     }
     left.push(Span::plain(" │ ", INK));
-    left.push(Span::plain("6 —", INK));
+    left.push(if front == crate::state::DESKTOP {
+        Span::front("6 desktop")
+    } else if state.has_desktop() {
+        Span::plain("6 desktop", INK)
+    } else {
+        Span::plain("6 —", INK)
+    });
     left.push(Span::plain("   ", INK));
     left.push(if front == LOG_SCREEN {
         Span::front("12 log")
@@ -274,6 +280,23 @@ mod tests {
     /// The spec's line, from a state: console 2 in front, `jeff` on 2, no unseen warnings;
     /// with 3 unseen, `12 log` in the warning colour; with the login mark on 2, `■ login` on
     /// the left.
+    #[test]
+    fn desktop_label_follows_registration_and_focus() {
+        let mut s = state();
+        s.register_desktop().unwrap();
+        assert!(!span(&row(&s, "sumi", ""), "6 desktop").boxed);
+        for code in [0xe3, 0x3f] {
+            s.input(&InputEvent {
+                time_ns: 1,
+                kind: KEY,
+                code,
+                value: 1,
+            });
+        }
+        assert!(span(&row(&s, "sumi", ""), "6 desktop").boxed);
+        s.retire_desktop();
+        assert!(row(&s, "sumi", "").left_text().contains("6 —"));
+    }
     #[test]
     fn status_row_text() {
         let mut s = state();

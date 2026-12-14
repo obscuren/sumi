@@ -53,7 +53,19 @@ use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNSUPPORTED};
 use crate::keys::{Modifiers, Own, own_key};
 
 mod borrow;
+mod desktop;
 mod prompt;
+pub use desktop::DESKTOP;
+// The last slot holds trusted prompts, never a console connection.
+const SLOTS: [u8; SCREENS.len() + 1] = {
+    let mut slots = [DESKTOP; SCREENS.len() + 1];
+    let mut i = 0;
+    while i < SCREENS.len() {
+        slots[i] = SCREENS[i];
+        i += 1;
+    }
+    slots
+};
 
 pub use prompt::{Answer, Asked, BOXES_MAX, BoxView, Password};
 
@@ -64,9 +76,9 @@ pub const SCREENS: [u8; 6] = [1, 2, 3, 4, 5, LOG_SCREEN];
 /// wrong must not grow the map).
 pub const HELD_MAX: usize = 128;
 
-/// The slot of screen `n` in [`SCREENS`].
+/// The slot of `n` in the console table extended by the trusted F6 prompt slot.
 fn slot(n: u8) -> Option<usize> {
-    SCREENS.iter().position(|&s| s == n)
+    SLOTS.iter().position(|&s| s == n)
 }
 
 /// A screen's mark on the status row (spec §16.4).
@@ -250,7 +262,8 @@ struct Pending {
 /// `dispd`'s screens and keys (see the module docs).
 pub struct State {
     config: Config,
-    screens: [Screen; 6],
+    screens: [Screen; SLOTS.len()],
+    desktop: desktop::Desktop,
     front: u8,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
@@ -269,6 +282,7 @@ impl State {
         State {
             config,
             screens: Default::default(),
+            desktop: Default::default(),
             front: 1,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
@@ -296,7 +310,7 @@ impl State {
     /// The screen the connection `conn` is attached as.
     pub fn screen_of(&self, conn: u64) -> Option<u8> {
         let i = self.screens.iter().position(|s| s.conn == Some(conn))?;
-        Some(SCREENS[i])
+        Some(SLOTS[i])
     }
 
     fn screen(&self, n: u8) -> Option<&Screen> {
@@ -317,7 +331,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|b| b.ids.control == id || b.ids.input == id)
         })?;
-        Some(SCREENS[i])
+        Some(SLOTS[i])
     }
 
     /// Where input for screen `n` goes: its borrower's input channel, else its program.
@@ -335,7 +349,7 @@ impl State {
             .screens
             .iter()
             .position(|s| s.conn.is_some() && s.ticket == *ticket)?;
-        Some((SCREENS[i], &mut self.screens[i]))
+        Some((SLOTS[i], &mut self.screens[i]))
     }
 
     /// Screen `n`'s mark: `Admin` while an admin box is shown on it.
@@ -362,6 +376,9 @@ impl State {
     /// (once the program has the reply: the caller writes the reply before carrying out
     /// [`State::take`]'s actions).
     pub fn attach(&mut self, conn: u64, n: u8, ticket: Ticket) -> Status {
+        if !screen::valid_screen(n) {
+            return NOT_FOUND;
+        }
         let Some(i) = slot(n) else {
             return NOT_FOUND;
         };
@@ -461,8 +478,7 @@ impl State {
                     self.hold(e.code, None);
                     match own {
                         Own::Switch(n) => self.switch(n, e.time_ns),
-                        // The desktop's key (phase 8).
-                        Own::Nothing => {}
+                        Own::Desktop => self.switch(DESKTOP, e.time_ns),
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
                     }
@@ -509,15 +525,19 @@ impl State {
     /// Sends `e` to screen `n`: to its borrower if it is borrowed, else to its program, if
     /// one is attached as it.
     fn forward(&mut self, e: &InputEvent, n: u8) {
-        let Some(conn) = self.destination(n) else {
-            return;
-        };
         let event = ScreenInput {
             time_ns: e.time_ns,
             kind: e.kind,
             code: e.code,
             value: e.value,
             mods: self.mods.bits(),
+        };
+        if n == DESKTOP {
+            self.desktop_input(event);
+            return;
+        }
+        let Some(conn) = self.destination(n) else {
+            return;
         };
         self.out.push(Action::Send {
             conn,
@@ -553,7 +573,7 @@ impl State {
 
     /// Shows screen `n` (see the module docs).
     fn switch(&mut self, n: u8, time_ns: u64) {
-        if n == self.front || slot(n).is_none() {
+        if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
         }
         let old = self.front;
@@ -582,6 +602,12 @@ impl State {
             }
         }
         self.front = n;
+        if n == DESKTOP || old == DESKTOP {
+            if (1..=5).contains(&old) {
+                self.desktop.previous = old;
+            }
+            self.reset_desktop();
+        }
         let whole = self.whole();
         let log_frames = self.config.log_frames;
         let Some(screen) = slot(n).map(|i| &mut self.screens[i]) else {
@@ -735,7 +761,7 @@ impl State {
                 continue;
             };
             let Some(p) = b.pending.take() else { continue };
-            if SCREENS[i] != front {
+            if SLOTS[i] != front {
                 b.owed = true;
                 continue;
             }
@@ -758,7 +784,7 @@ impl State {
             if !screen.waiting {
                 continue;
             }
-            let n = SCREENS[i];
+            let n = SLOTS[i];
             let rects = core::mem::take(&mut screen.pending);
             let due = core::mem::take(&mut screen.check_due);
             screen.waiting = false;
