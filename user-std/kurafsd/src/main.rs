@@ -17,7 +17,8 @@
 //!    restart tries again.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
-//!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `{h} homes ({m} made)`.
+//!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
+//!    any, nothing when every home is there.
 //! 3. **Serving.** Its supervisor publishes the nodes `home`, `etc`, `var` (the tree),
 //!    `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s: phase 7.6) and
 //!    `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on it, `init` sends
@@ -465,8 +466,11 @@ mod program {
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         let made = match fs.homes_from(&passwd, &skel, now()) {
-            Ok((total, made)) => {
-                let _ = debug_format(log, format_args!("{total} homes ({made} made)"));
+            Ok((_, made)) => {
+                // Quiet when every home is there: a line only for a start that made some.
+                if made > 0 {
+                    let _ = debug_format(log, format_args!("homes made: {made}"));
+                }
                 made
             }
             Err(s) if fs.pool().is_failed() => {

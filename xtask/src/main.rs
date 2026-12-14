@@ -662,7 +662,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "1 homes (1 made)",
+        text: "homes made: 1",
     },
     // Files in RAM (plan 7d Task 3): `/tmp` alone since phase 10 stage 3.
     qemu::Step::Seen {
@@ -717,7 +717,7 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "1 homes (1 made)",
+        text: "homes made: 1",
     },
     // An empty storage in the pool in RAM: `/boot`'s record, saved there (decision C5).
     qemu::Step::Seen {
@@ -1020,7 +1020,7 @@ const KURA_BOOT_1: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "kurafsd",
-        text: "1 homes (1 made)",
+        text: "homes made: 1",
     },
     qemu::Step::Expect {
         tag: "kurafsd",
@@ -1083,10 +1083,6 @@ const KURA_BOOT_2: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "kurafsd",
-        text: "1 homes (0 made)",
-    },
-    qemu::Step::Expect {
-        tag: "kurafsd",
         text: "storage for kurafstest opened",
     },
     qemu::Step::Expect {
@@ -1125,7 +1121,8 @@ const KURA_BOOT_2: &[qemu::Step] = &[
 
 /// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a failed
 /// step or start of `kurafstest`; a pool served from RAM, a failed commit or a crash of
-/// `kurafsd`; and files written again, which means the first boot's commit was lost.
+/// `kurafsd`; files written again, or a home made again, which means the first boot's commit
+/// was lost.
 const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
     ("kurafstest", "FAILED"),
     ("init", "cannot start kurafstest"),
@@ -1133,6 +1130,7 @@ const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
     ("kurafsd", "no pool on blk0"),
     ("kurafsd", " failed: "),
     ("init", "kurafsd crashed"),
+    ("kurafsd", "homes made"),
 ];
 
 /// What `kurafstest` writes (plan Task 8): the home it writes in (root's: the volume
@@ -1787,7 +1785,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "4 homes (4 made)",
+        text: "homes made: 4",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -2703,7 +2701,7 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "4 homes (4 made)",
+        text: "homes made: 4",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -4243,10 +4241,14 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
 
 /// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`])
 /// and the Kura boot's, a failed commit or an end of `kurafsd`.
-fn login_persist_fail_on() -> Vec<(&'static str, &'static str)> {
+fn login_persist_fail_on(second: bool) -> Vec<(&'static str, &'static str)> {
     let mut fail = fail_on(FUDE_BOOT_FAIL_ON);
     fail.push(("kurafsd", " failed: "));
     fail.push(("init", "kurafsd ended"));
+    if second {
+        // A home made again means the first boot's homes were lost.
+        fail.push(("kurafsd", "homes made"));
+    }
     fail
 }
 
@@ -4301,17 +4303,11 @@ fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
             tag: "accountd",
             text: "5 users, 6 groups (from storage)",
         },
-        (
-            qemu::Step::Seen {
-                tag: "kurafsd",
-                text: "4 homes (4 made)",
-            },
-            true,
-        ) => qemu::Step::Seen {
-            tag: "kurafsd",
-            text: "5 homes (0 made)",
-        },
         (step, _) => step,
+    })
+    .filter(move |step| {
+        // The second boot makes no home: `kurafsd` logs a line only when it makes one.
+        !(second && matches!(step, qemu::Step::Seen { tag: "kurafsd", text: "homes made: 4" }))
     });
     let lines = if second {
         LOGIN_PERSIST_2
@@ -4334,7 +4330,6 @@ fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
 /// the time zone in a new session ([`LOGIN_PERSIST_2`]). Then the disk is checked on the Mac
 /// ([`kura::check_image`]).
 fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
-    let fail = login_persist_fail_on();
     for (which, second) in [
         ("boot 1 (change, cut)", false),
         ("boot 2 (read back)", true),
@@ -4343,7 +4338,7 @@ fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), S
             place,
             image,
             &login_persist_boot_script(second),
-            &fail,
+            &login_persist_fail_on(second),
             FUDE_BOOT_TIMEOUT,
         )
         .map_err(|e| format!("{which}: {e}"))?;
@@ -8423,7 +8418,7 @@ mod tests {
             )
         };
         assert!(seen(NORMAL_BOOT, "kurafsd", "pool on blk0 at commit"));
-        assert!(seen(NORMAL_BOOT, "kurafsd", "1 homes (1 made)"));
+        assert!(seen(NORMAL_BOOT, "kurafsd", "homes made: 1"));
         let tmp = "/tmp: 64 MiB and at most 43662 files per user";
         assert!(seen(NORMAL_BOOT, "ramfsd", tmp));
         assert!(seen(
@@ -8432,7 +8427,7 @@ mod tests {
             "session handed to /admin/login"
         ));
         assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
-        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "1 homes (1 made)"));
+        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "homes made: 1"));
         let prompt = "session handed to /admin/login";
         assert!(seen(NORMAL_NOPOOL_BOOT, "console1", prompt));
         assert!(!seen(
@@ -8443,7 +8438,7 @@ mod tests {
         assert!(NORMAL_NOPOOL_FAIL_ON.contains(&("kurafsd", "pool on blk0 at commit")));
         let tmp = "/tmp: 61 MiB and at most 41615 files per user";
         for steps in [LOGIN_BOOT, FUDE_LOGIN] {
-            assert!(seen(steps, "kurafsd", "4 homes (4 made)"));
+            assert!(seen(steps, "kurafsd", "homes made: 4"));
             assert!(seen(steps, "ramfsd", tmp));
         }
     }
@@ -9475,24 +9470,27 @@ mod tests {
     }
 
     /// Phase 10 stage 3 Task 14: the `login-persist` boots' scripts differ in the lines on the
-    /// accounts and homes only: the second boot sees five users, six groups and five homes
-    /// (none made), the first the fixture's four and five (all made).
+    /// accounts and homes only: the second boot sees five users and six groups and makes no
+    /// home, the first the fixture's four and five, and makes the four homes.
     #[test]
     fn login_persist_scripts_differ_in_the_seen_lines() {
         let first = steps_text(&login_persist_boot_script(false));
         let second = steps_text(&login_persist_boot_script(true));
         let has = |script: &[String], text: &str| script.iter().any(|s| s.contains(text));
-        for text in ["5 users, 6 groups (from storage)", "5 homes (0 made)"] {
-            assert!(has(&second, text) && !has(&first, text), "{text}");
-        }
-        for text in ["4 users, 5 groups (from storage)", "4 homes (4 made)"] {
+        let text = "5 users, 6 groups (from storage)";
+        assert!(has(&second, text) && !has(&first, text), "{text}");
+        for text in ["4 users, 5 groups (from storage)", "homes made: 4"] {
             assert!(has(&first, text) && !has(&second, text), "{text}");
         }
         // Boot 1 waits a commit interval and ends on a monitor command; boot 2 does not.
         assert!(has(&first, "Pause(6000)") && !has(&second, "Pause(6000)"));
-        let fail = login_persist_fail_on();
-        assert!(fail.contains(&("kurafsd", " failed: ")));
-        assert!(fail.contains(&("init", "kurafsd ended")));
+        for second in [false, true] {
+            let fail = login_persist_fail_on(second);
+            assert!(fail.contains(&("kurafsd", " failed: ")));
+            assert!(fail.contains(&("init", "kurafsd ended")));
+            // Only the second boot fails on a home made: the first makes the fixture's four.
+            assert_eq!(fail.contains(&("kurafsd", "homes made")), second);
+        }
         // K9's step proves `/var/private` is there and empty (the final review's D): `p3.out`
         // is `0` only when `ls -a` ran and listed nothing; a missing directory or a refused
         // `sudo` writes `ls-failed`.
