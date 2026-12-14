@@ -1197,7 +1197,7 @@ fn kura_disk_differences(path: &Path) -> Vec<String> {
     let mut pool = match kura::open_pool(path, Mode::ReadOnly) {
         Ok(pool) => pool,
         Err(e) => {
-            differences.push(e);
+            differences.push(e.to_string());
             return differences;
         }
     };

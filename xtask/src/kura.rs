@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sumi_kurafs::gpt::{self, KURA_POOL_TYPE};
 use sumi_kurafs::{
-    CheckReport, Disk, DiskError, FormatOptions, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ,
-    SECTOR, VolumeKind,
+    CheckReport, Disk, DiskError, FormatOptions, Mode, ObjKind, OpenError, Owner, Partition, Pool,
+    ROOT_OBJ, SECTOR, VolumeKind,
 };
 
 /// The size of the Kura disk a boot and `kura-image` use: 64 MiB.
@@ -126,17 +126,58 @@ impl Disk for FileDisk {
 /// A pool on a file's Kura partition.
 pub type KuraPool = Pool<Partition<FileDisk>>;
 
+/// Why [`open_pool`] did not open a file's pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolError {
+    /// The file holds no Kura pool of this version: no partition table, no Kura partition, no
+    /// Kura label, or a label or commit of a format this build does not know.
+    NotKura(String),
+    /// Anything else: the file did not open or read, or what looks like a Kura disk is damaged.
+    Other(String),
+}
+
+impl std::fmt::Display for PoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PoolError::NotKura(why) | PoolError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<PoolError> for String {
+    fn from(e: PoolError) -> String {
+        e.to_string()
+    }
+}
+
 /// Opens the pool of the Kura partition the file's GPT names.
-pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, String> {
-    let mut disk = FileDisk::open(path, mode == Mode::ReadWrite)?;
+pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
+    let mut disk = FileDisk::open(path, mode == Mode::ReadWrite).map_err(PoolError::Other)?;
     let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
         Ok(Some(found)) => found,
-        Ok(None) => return Err(format!("{}: no Kura partition", path.display())),
-        Err(e) => return Err(format!("{}: partition table: {e:?}", path.display())),
+        Ok(None) => {
+            let why = format!("{}: no Kura partition", path.display());
+            return Err(PoolError::NotKura(why));
+        }
+        Err(e) => {
+            let why = format!("{}: partition table: {e:?}", path.display());
+            return Err(match e {
+                gpt::GptError::NoGpt => PoolError::NotKura(why),
+                gpt::GptError::Damaged | gpt::GptError::Disk(_) => PoolError::Other(why),
+            });
+        }
     };
     let part = Partition::new(disk, start, len)
-        .map_err(|e| format!("{}: Kura partition: {e:?}", path.display()))?;
-    Pool::open(part, mode).map_err(|e| format!("{}: cannot open the pool: {e:?}", path.display()))
+        .map_err(|e| PoolError::Other(format!("{}: Kura partition: {e:?}", path.display())))?;
+    Pool::open(part, mode).map_err(|e| {
+        let why = format!("{}: cannot open the pool: {e:?}", path.display());
+        match e {
+            OpenError::NotKura | OpenError::Unsupported => PoolError::NotKura(why),
+            OpenError::NoSuchRoot | OpenError::Damaged(_) | OpenError::Disk(_) => {
+                PoolError::Other(why)
+            }
+        }
+    })
 }
 
 /// What `make_image` did.
@@ -345,10 +386,13 @@ pub fn lock_run_disk(main: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Makes sure `run/disk.img` under `main` is a Kura disk of this version: kept if it is one,
-/// else (a `SUMI` disk, a disk of an older format) renamed to `run/disk.img.old`, replacing an
-/// older one, and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image `run`
-/// boots: decision C6). The path, and the message to print if the disk was replaced. Call with
+/// Makes sure `run/disk.img` under `main` is a Kura disk of this version: kept if it is one;
+/// renamed to `run/disk.img.old` if it is none ([`PoolError::NotKura`]: a `SUMI` disk, a disk
+/// of an older format), and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
+/// `run` boots: decision C6). It is the owner's only persistent data, so nothing is lost
+/// unasked: a disk that did not open for another reason (a read or permission error, damage) is
+/// left as it is, and an existing `run/disk.img.old` is never replaced; both are an error that
+/// says what to move. The path, and the message to print if the disk was replaced. Call with
 /// [`lock_run_disk`] held.
 pub fn keep_run_disk(
     main: &Path,
@@ -358,15 +402,33 @@ pub fn keep_run_disk(
     let path = run_disk_path(main);
     let mut message = None;
     if path.exists() {
-        if let Err(why) = open_pool(&path, Mode::ReadOnly) {
-            let old = PathBuf::from(format!("{}.old", path.display()));
-            fs::rename(&path, &old).map_err(|e| {
-                format!("cannot rename {} to {}: {e}", path.display(), old.display())
-            })?;
-            message = Some(format!(
-                "xtask: {RUN_DISK} is no Kura disk of this version ({why}); kept as \
-                 {RUN_DISK}.old, made a new one"
-            ));
+        match open_pool(&path, Mode::ReadOnly) {
+            Ok(_) => {}
+            Err(PoolError::Other(why)) => {
+                return Err(format!(
+                    "{RUN_DISK} did not open ({why}); left as it is: check it with `cargo \
+                     xtask kura-check {}`, or move it away to have a new one made",
+                    path.display()
+                ));
+            }
+            Err(PoolError::NotKura(why)) => {
+                let old = PathBuf::from(format!("{}.old", path.display()));
+                if fs::symlink_metadata(&old).is_ok() {
+                    return Err(format!(
+                        "{RUN_DISK} is no Kura disk of this version ({why}), and \
+                         {RUN_DISK}.old is still there: move {} away to have {RUN_DISK} \
+                         kept as it and a new one made",
+                        old.display()
+                    ));
+                }
+                fs::rename(&path, &old).map_err(|e| {
+                    format!("cannot rename {} to {}: {e}", path.display(), old.display())
+                })?;
+                message = Some(format!(
+                    "xtask: {RUN_DISK} is no Kura disk of this version ({why}); kept as \
+                     {RUN_DISK}.old, made a new one"
+                ));
+            }
         }
     }
     make_image(&path, RUN_DISK_BYTES, false, now_ns, seed)?;
@@ -703,13 +765,63 @@ mod tests {
         assert_eq!(std::fs::metadata(&disk).unwrap().len(), RUN_DISK_BYTES);
         assert!(check_image(&disk).unwrap().is_clean());
         assert!(std::fs::read(disk.with_extension("img.old")).unwrap() == old);
-        // An older .old is replaced.
+        std::fs::remove_dir_all(&main).unwrap();
+    }
+
+    /// A kept `.old` is never replaced: the owner moves it first (the final review's A).
+    #[test]
+    fn a_run_disk_old_is_never_replaced() {
+        let main = temp_dir("old-kept");
+        let disk = run_disk_path(&main);
+        let old = disk.with_extension("img.old");
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        std::fs::write(&old, b"the owner's").unwrap();
         std::fs::write(&disk, b"again").unwrap();
-        keep_run_disk(&main, 2_000_000_000, &seed()).unwrap();
-        assert_eq!(
-            std::fs::read(disk.with_extension("img.old")).unwrap(),
-            b"again"
-        );
+        let e = keep_run_disk(&main, 1_000_000_000, &seed()).unwrap_err();
+        assert!(e.contains("run/disk.img.old"), "{e}");
+        assert!(e.contains("move"), "{e}");
+        assert_eq!(std::fs::read(&old).unwrap(), b"the owner's");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"again");
+        std::fs::remove_dir_all(&main).unwrap();
+    }
+
+    /// A Kura disk that does not open for another reason than its format (here a truncated
+    /// one: its partition table no longer fits) is left as it is, not renamed.
+    #[test]
+    fn a_damaged_run_disk_is_refused() {
+        let main = temp_dir("damaged-run");
+        let (disk, _) = keep_run_disk(&main, 1_000_000_000, &seed()).unwrap();
+        File::options()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .set_len(RUN_DISK_BYTES / 2)
+            .unwrap();
+        let before = std::fs::read(&disk).unwrap();
+        let e = keep_run_disk(&main, 2_000_000_000, &seed()).unwrap_err();
+        assert!(e.contains("left as it is"), "{e}");
+        assert!(std::fs::read(&disk).unwrap() == before);
+        assert!(!disk.with_extension("img.old").exists());
+        std::fs::remove_dir_all(&main).unwrap();
+    }
+
+    /// A run disk that cannot be read (here: no permission) is left as it is, not renamed.
+    #[test]
+    fn an_unreadable_run_disk_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let main = temp_dir("unreadable-run");
+        let (disk, _) = keep_run_disk(&main, 1_000_000_000, &seed()).unwrap();
+        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&disk).is_ok() {
+            // Run as root: the mode does not stop it, and there is nothing to test.
+            eprintln!("an_unreadable_run_disk_is_refused: the disk still opens; skipped");
+        } else {
+            let e = keep_run_disk(&main, 2_000_000_000, &seed()).unwrap_err();
+            assert!(e.contains("left as it is"), "{e}");
+            assert!(!disk.with_extension("img.old").exists());
+        }
+        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_image(&disk).unwrap().is_clean());
         std::fs::remove_dir_all(&main).unwrap();
     }
 
