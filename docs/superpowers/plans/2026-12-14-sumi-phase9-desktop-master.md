@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**14 December 2026 · 9.2 in progress · Milestone D reviewed**
+**14 December 2026 · 9.3 in progress · Milestone D reviewed**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -118,6 +118,8 @@ launched directly. The Sumi App Bundle and its launcher remain in 9.5.
 unchanged. Carry measured costs and a full redraw reference into 9.3.
 
 ### 9.3 — Safe and responsive composition
+
+[Design](../specs/2026-12-14-sumi-phase9_3-composition-design.md) · [Implementation plan](2026-12-14-sumi-phase9_3-composition.md)
 
 1. [ ] Extend the 9.2 scene, clipping, basic damage and buffer model to
    overlapping windows. Recheck the shared-pixel read strategy against
