@@ -68,6 +68,7 @@ const PRESENT_READ: usize = 256 << 10;
 use dispd::access::Access;
 
 mod borrow;
+mod consent;
 mod desktop;
 mod devices;
 mod prompt;
@@ -219,6 +220,7 @@ struct Display {
     /// `txid`, by the id the state knows them by; the last id given.
     prompts: BTreeMap<u64, (u64, u32)>,
     prompt_seq: u64,
+    review: Option<consent::Pending>,
 }
 
 impl Display {
@@ -456,8 +458,10 @@ impl Display {
                 Action::Crash => crash(self.log),
                 Action::Box { screen } => self.draw_box(screen),
                 Action::Answer { id, answer } => self.answer(server, id, answer),
+                Action::Consent { token, choice } => self.consent_reply(server, token, choice),
             }
         }
+        self.draw_review();
         if self.outbox.owes() && !self.resend_armed {
             let armed = timer_set(self.resend, deadline_after(RESEND_NS))
                 .and_then(|()| wait_async(self.resend, SIG_SIGNALED, self.port, KEY_RESEND));
@@ -558,17 +562,36 @@ impl Handler for Display {
         }
         close(handles);
         match access {
+            Some(Access::Consent(owner)) => {
+                if header.txid == 0 {
+                    return None;
+                }
+                if owner != info.stamp || !handles.is_empty() {
+                    return Some(Reply::status(&header, BAD_MESSAGE));
+                }
+                self.ask_consent(conn, header, msg)
+                    .err()
+                    .map(|s| Reply::status(&header, s))
+            }
             Some(Access::Screen) => self.screen_request(conn, &header, msg),
             Some(Access::Marks) => Some(self.marks_request(&header, msg)),
             Some(Access::Prompt) => self.prompt_request(conn, &header, msg),
             Some(
-                Access::MarksNode | Access::PromptNode | Access::DesktopNode | Access::Desktop(_),
+                Access::MarksNode
+                | Access::ConsentNode
+                | Access::PromptNode
+                | Access::DesktopNode
+                | Access::Desktop(_),
             )
             | None => Some(Reply::status(&header, NOT_FOUND)),
         }
     }
 
     fn closed(&mut self, conn: u64) {
+        if self.review.as_ref().is_some_and(|p| p.conn == conn) {
+            self.review = None;
+            self.state.cancel_review();
+        }
         if self.access.remove(&conn) == Some(Access::Prompt) {
             self.prompts_gone(conn);
         }
@@ -789,6 +812,7 @@ fn run() -> u8 {
         scratch: Vec::new(),
         prompts: BTreeMap::new(),
         prompt_seq: 0,
+        review: None,
     };
     d.clear();
     d.row();
@@ -818,7 +842,8 @@ fn run() -> u8 {
     d.arm_minute();
 
     loop {
-        match port_wait(port, d.seat_deadline()) {
+        let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
+        match port_wait(port, d.seat_deadline().min(until)) {
             Ok(p) => handle(&mut d, &mut server, &p),
             Err(Error::TimedOut) => (),
             Err(e) => {
@@ -831,6 +856,9 @@ fn run() -> u8 {
                 Ok(p) => handle(&mut d, &mut server, &p),
                 Err(_) => break,
             }
+        }
+        if d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
+            d.state.cancel_review();
         }
         d.act(&server);
         let attached = d.state.has_desktop();

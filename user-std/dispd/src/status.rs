@@ -102,6 +102,7 @@ pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
     let mut left = vec![Span::plain("■", SEAL)];
     left.push(Span::plain(
         match state.mark(front) {
+            Mark::None if state.reviewing() => " app permissions".to_string(),
             Mark::None => format!(" Sumi · {hostname}"),
             Mark::Login => " login".to_string(),
             Mark::Admin => " admin".to_string(),
@@ -413,7 +414,10 @@ mod tests {
         assert_eq!(clock(1_796_652_180 + 59, &utc), "Mon 7 Dec 14:03");
         assert_eq!(clock(1_796_738_580, &utc), "Tue 8 Dec 14:03");
         // An offset that crosses midnight: 23:30 UTC on 7 Dec at +05:30 is 05:00 on 8 Dec.
-        assert_eq!(clock(1_796_686_200, &zone("<+0530>-5:30")), "Tue 8 Dec 05:00");
+        assert_eq!(
+            clock(1_796_686_200, &zone("<+0530>-5:30")),
+            "Tue 8 Dec 05:00"
+        );
         assert_eq!(clock(1_796_686_200, &zone("<-12>12")), "Mon 7 Dec 11:30");
         assert_eq!(clock(0, &utc), "Thu 1 Jan 00:00");
         assert_eq!(clock(-1, &utc), "Wed 31 Dec 23:59");

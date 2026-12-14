@@ -413,6 +413,15 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         let mut info = MsgInfo::default();
         channel_read(control, &mut buf, &mut [], &mut info)?;
         let mode = Header::decode(&buf).map_err(|_| Error::Invalid)?.ordinal;
+        if mode == sumi_proto::app::consent::REVIEW
+            && info.bytes == 52
+            && buf == base.encode(Header::new(mode))
+        {
+            if let Ok((h, _)) = ns::open(view, "/test/review", 0, deadline_after(TIMEOUT)) {
+                handle_close(h)?;
+            }
+            continue;
+        }
         if !matches!(
             mode,
             LAUNCH

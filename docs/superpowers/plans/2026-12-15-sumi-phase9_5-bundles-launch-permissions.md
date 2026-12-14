@@ -163,6 +163,18 @@ suites passed 18 and ten tests, respectively, with host Clippy and the
 Sumi cross-build. These checks cover decision logic only. Enforcement,
 trusted rendering and persistence still need guest verification.
 
+**C2 checkpoint.** The 1280 × 800 desktop boot passed in 74 seconds
+of guest time, including the original one-frame idle assertion. The
+protected display handled keyboard denial, a click on Allow once and
+cancellation on console switch. The saved consent.png shows the system
+description, separate app explanation and trusted row. Host tests check
+stale and held controls, loss of display and input, connection authority,
+pitch padding and outputs too small for the approval. The display and
+broker suites passed 59 and 18 tests. The trigger and expected answers
+exist only in the isolated boot. This proves display ownership and
+routing. C3 must still demonstrate actual grant enforcement, persistence
+and revocation for the verified code.
+
 ## D. Files and execution isolation
 
 1. [ ] Verify stage 4 dependencies against the actual integration tree.

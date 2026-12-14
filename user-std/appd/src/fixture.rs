@@ -1,5 +1,6 @@
 //! Agent for the disposable desktop boot. This code never enters the
 //! shipped image. Exercise a real bundle in an exclusive private directory.
+mod trigger;
 use super::guest::*;
 use appd::{Outcome, Profile, STARTUP};
 use std::{fs, os::sumi::fs::PermissionsExt};
@@ -76,7 +77,7 @@ fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Resul
     );
     Ok(())
 }
-pub fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), String> {
+pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Result<(), String> {
     let tmp = own(ns::open_wait(view, "/tmp", 0, deadline_after(STARTUP))
         .map_err(err)?
         .0);
@@ -183,5 +184,5 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), String> {
         fs::remove_dir(d).map_err(err)?;
     }
     let _ = debug_write(log, "bundle replacement and both entry points passed");
-    Ok(())
+    trigger::exercise(view, log, outgoing)
 }

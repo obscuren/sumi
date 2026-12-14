@@ -401,6 +401,15 @@ impl Hub {
         {
             return;
         }
+        if press(0x05) && !self.occupied() {
+            let _ = server.send_event(
+                conn,
+                &self
+                    .base()
+                    .encode(Header::new(sumi_proto::app::consent::REVIEW)),
+            );
+            return;
+        }
         let Some((_, mode)) = [
             (0x12, PET),
             (0x1c, TILER),

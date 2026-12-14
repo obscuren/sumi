@@ -1757,25 +1757,26 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
         assert_eq!(config.nodes.iter().any(|n| n.name == "windowtest"), live);
         for node in &config.nodes {
             if node.name == "windowtest" {
-                assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window"]);
+                assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window", "/test/review"]);
                 // Shared launcher ceiling across both application jobs and the controller.
                 assert_eq!(exact(node.limits.frames), 6400);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" {
                 assert!(live);
-                assert_eq!(node.ns, ["/boot", "/tmp", "/admin/window/admission"]);
+                assert_eq!(node.ns, ["/boot", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
                 assert_eq!(exact(node.limits.frames), 1792);
             } else {
                 for keep in &node.ns {
                     assert!(!matches!(
                         keep.as_str(),
-                        "/test" | "/test/window" | "/test/window-control"
+                        "/test" | "/test/window" | "/test/window-control" | "/test/review"
                     ));
                 }
             }
             if node.name != "appd" {
                 assert!(node.ns.iter().all(|p| !matches!(
                     p.as_str(), "/" | "/admin" | "/admin/window" | "/admin/window/admission"
+                    | "/admin/display" | "/admin/display/consent"
                 )));
             }
             if node.name == "windowd" {

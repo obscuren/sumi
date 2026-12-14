@@ -1,0 +1,271 @@
+//! Protected review, drawn from the broker's checked request. Geometry
+//! used for hit testing is exactly the geometry used to paint buttons.
+use super::*;
+#[cfg(test)]
+mod tests;
+use sumi_glyphs::{GlyphCache, fill};
+use sumi_proto::app::consent::{BACKGROUND, Choice, GEOMETRY, OVERLAY, Review, Token};
+use sumi_style::{FACE, FACE_PRESSED, INK, INK_DIM, SEAL};
+const LABELS: [(&str, Choice, u16); 4] = [
+    ("Cancel (Esc)", Choice::Cancel, 0x29),
+    ("Deny (D)", Choice::Deny, 7),
+    ("Allow once (O)", Choice::Once, 0x12),
+    ("Remember (R)", Choice::Remember, 0x15),
+];
+pub struct Consent {
+    pub token: Token,
+    lines: Vec<String>,
+    buttons: [Rect; 4],
+    frame: Rect,
+    x: u32,
+    y: u32,
+    pressed: Option<Choice>,
+    armed: Option<u64>,
+    dirty: bool,
+}
+fn fit(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text.into();
+    }
+    let mut line: String = text.chars().take(n - 1).collect();
+    line.push('…');
+    line
+}
+impl Consent {
+    fn new(q: Review<'_>, area: Rect, cell: (u32, u32)) -> Option<Self> {
+        let (cw, ch) = cell;
+        if cw < 4 || ch < 8 || area.w / cw < 68 || area.h / ch < 17 {
+            return None;
+        }
+        let cols = 72.min(area.w / cw - 2);
+        let content = cols as usize - 6;
+        // Never truncate the stable application ID. A request that will not
+        // fit the protected area is refused before acquiring input.
+        let mut lines = vec![
+            "Application permissions".into(),
+            String::new(),
+            fit(q.name, content),
+        ];
+        for part in q.id.as_bytes().chunks(content) {
+            lines.push(std::str::from_utf8(part).ok()?.into());
+        }
+        let digest = q.code[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let origin = if q.system {
+            "System installation"
+        } else {
+            "Personal installation"
+        };
+        lines.push(format!("{origin}   ·   Code {digest}"));
+        lines.push(String::new());
+        for (bit, label) in [
+            (OVERLAY, "Draw above ordinary windows without taking input"),
+            (
+                GEOMETRY,
+                "Read all window positions, sizes and stacking order",
+            ),
+            (BACKGROUND, "Draw on the desktop behind ordinary windows"),
+        ] {
+            if q.rights & bit != 0 {
+                lines.push(format!("•  {label}"))
+            }
+        }
+        lines.push(String::new());
+        lines.push("Explanation supplied by the app".into());
+        lines.push(fit(q.explanation, content));
+        let w = cols * cw;
+        let h = (lines.len() as u32 + 6) * ch;
+        if h > area.h {
+            return None;
+        }
+        let frame = Rect {
+            x: (area.w - w) / 2,
+            y: (area.h - h) / 2,
+            w,
+            h,
+        };
+        let step = (w - 4 * cw) / 4;
+        let buttons = std::array::from_fn(|i| Rect {
+            x: frame.x + 2 * cw + i as u32 * step,
+            y: frame.y + h - 4 * ch,
+            w: step - cw,
+            h: 2 * ch,
+        });
+        Some(Self {
+            token: q.token,
+            lines,
+            buttons,
+            frame,
+            x: area.w / 2,
+            y: frame.y + h - 5 * ch,
+            pressed: None,
+            armed: None,
+            dirty: true,
+        })
+    }
+    fn hit(&self) -> Option<Choice> {
+        self.buttons
+            .iter()
+            .position(|b| {
+                self.x >= b.x && self.x < b.x + b.w && self.y >= b.y && self.y < b.y + b.h
+            })
+            .map(|i| LABELS[i].1)
+    }
+    pub fn draw(&mut self, cache: &mut GlyphCache, dst: &mut [u32], stride: usize) -> bool {
+        if !std::mem::take(&mut self.dirty) {
+            return false;
+        }
+        let fmt = cache.format();
+        let color = |rgb: sumi_style::Rgb| fmt.pixel(rgb.0, rgb.1, rgb.2);
+        let (cw, ch) = cache.cell_size();
+        let f = self.frame;
+        let (x, y) = (i64::from(f.x), i64::from(f.y));
+        let face = color(FACE);
+        let ink = color(INK);
+        let seal = color(SEAL);
+        fill(dst, stride, x, y, f.w, f.h, seal);
+        fill(dst, stride, x + 1, y + 3, f.w - 2, f.h - 4, face);
+        for (row, line) in self.lines.iter().enumerate() {
+            let fg = if row + 2 == self.lines.len() {
+                color(INK_DIM)
+            } else {
+                ink
+            };
+            for (i, c) in line.chars().enumerate() {
+                cache.draw(
+                    c,
+                    fg,
+                    face,
+                    dst,
+                    stride,
+                    f.x + (3 + i as u32) * cw,
+                    f.y + (1 + row as u32) * ch,
+                    1,
+                )
+            }
+        }
+        for (i, b) in self.buttons.iter().enumerate() {
+            let (label, choice, _) = LABELS[i];
+            let hover = self.hit() == Some(choice);
+            let bg = if hover { color(FACE_PRESSED) } else { face };
+            fill(
+                dst,
+                stride,
+                b.x.into(),
+                b.y.into(),
+                b.w,
+                b.h,
+                if hover { seal } else { ink },
+            );
+            fill(
+                dst,
+                stride,
+                (b.x + 1).into(),
+                (b.y + 1).into(),
+                b.w - 2,
+                b.h - 2,
+                bg,
+            );
+            let start = b.x + (b.w - label.len() as u32 * cw) / 2;
+            for (i, c) in label.chars().enumerate() {
+                cache.draw(
+                    c,
+                    ink,
+                    bg,
+                    dst,
+                    stride,
+                    start + i as u32 * cw,
+                    b.y + ch / 2,
+                    1,
+                )
+            }
+        }
+        for (len, c) in [(13, face), (9, ink)] {
+            let r = i64::from(len / 2);
+            fill(dst, stride, i64::from(self.x) - r, self.y.into(), len, 1, c);
+            fill(dst, stride, self.x.into(), i64::from(self.y) - r, 1, len, c);
+        }
+        self.armed.is_none()
+    }
+    pub fn arm(&mut self, now: u64) {
+        if self.armed.is_none() {
+            self.armed = Some(now)
+        }
+    }
+}
+impl State {
+    pub fn reviewing(&self) -> bool {
+        self.consent.is_some()
+    }
+    pub fn review(&mut self, q: Review<'_>, cell: (u32, u32)) -> Result<(), Status> {
+        if self.front != DESKTOP || !self.has_desktop() || self.boxed(DESKTOP) || self.reviewing() {
+            return Err(BUSY);
+        }
+        self.consent = Some(Consent::new(q, self.whole(), cell).ok_or(UNSUPPORTED)?);
+        self.reset_desktop();
+        self.out.push(Action::Clear);
+        self.out.push(Action::Row);
+        Ok(())
+    }
+    pub fn review_view(&mut self) -> Option<&mut Consent> {
+        self.consent.as_mut()
+    }
+    pub fn end_review(&mut self, choice: Choice) {
+        if let Some(review) = self.consent.take() {
+            self.reset_desktop();
+            self.out.push(Action::Consent {
+                token: review.token,
+                choice,
+            });
+            self.out.push(Action::Clear);
+            self.out.push(Action::Row);
+        }
+    }
+    pub fn cancel_review(&mut self) {
+        self.end_review(Choice::Cancel)
+    }
+    pub(super) fn review_key(&mut self, e: &InputEvent) {
+        if !self
+            .consent
+            .as_ref()
+            .is_some_and(|c| c.armed.is_some_and(|t| e.time_ns > t))
+            || self.mods.bits() != 0
+        {
+            return;
+        }
+        if let Some((_, choice, _)) = LABELS.iter().find(|(_, _, key)| *key == e.code) {
+            self.end_review(*choice)
+        }
+    }
+    pub(super) fn review_pointer(&mut self, e: &InputEvent) {
+        let Some(c) = self.consent.as_mut() else {
+            return;
+        };
+        if !c.armed.is_some_and(|t| e.time_ns > t) {
+            return;
+        }
+        let moved = |v: u32, max: u32| v.saturating_add_signed(e.value).min(max - 1);
+        match (e.kind, e.code, e.value) {
+            (input::REL, 0, _) => {
+                c.x = moved(c.x, self.config.width).clamp(c.frame.x + 7, c.frame.x + c.frame.w - 8);
+                c.dirty = true
+            }
+            (input::REL, 1, _) => {
+                c.y =
+                    moved(c.y, self.config.height).clamp(c.frame.y + 7, c.frame.y + c.frame.h - 8);
+                c.dirty = true
+            }
+            (input::BUTTON, 1, 1) => c.pressed = c.hit(),
+            (input::BUTTON, 1, 0) => {
+                if let Some(choice) = c.pressed.take()
+                    && c.hit() == Some(choice)
+                {
+                    self.end_review(choice)
+                }
+            }
+            _ => (),
+        }
+    }
+}

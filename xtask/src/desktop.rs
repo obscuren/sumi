@@ -121,6 +121,7 @@ pub(super) fn check(
     let png = format!("screendump {} -f png", dir.join("desk.png").display());
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
+    let review = format!("screendump {} -f png", dir.join("consent.png").display());
     let restored = format!("screendump {} -f png", dir.join("restored.png").display());
     let app_paths =
         ["app", "changed", "resumed", "empty", "replacement"].map(|n| dir.join(format!("{n}.ppm")));
@@ -591,6 +592,57 @@ pub(super) fn check(
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
         extensions::steps(&mut steps, &extension_shots);
+        steps.extend([
+            Await {
+                tag: "appd",
+                text: "bundle replacement and both entry points passed",
+            },
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor(&review),
+            // These normally launch a client and toggle a desktop shortcut.
+            // Neither must reach the compositor during exclusive consent.
+            Monitor("sendkey f5"),
+            Monitor("sendkey meta_l-2"),
+            Monitor("sendkey d"),
+            Expect {
+                tag: "appd",
+                text: "protected review Deny",
+            },
+            Pause(200),
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("mouse_move 65 38"),
+            Monitor("mouse_button 1"),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "protected review Once",
+            },
+            Pause(200),
+            Monitor("sendkey b"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("sendkey ctrl-alt-f1"),
+            Await {
+                tag: "appd",
+                text: "protected review Cancel",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Pause(200),
+        ]);
         if large {
             // Console 1 is already authenticated. Keep the two largest legal
             // mappings and the compositor's retained copy alive across the

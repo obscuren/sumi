@@ -15,6 +15,8 @@ pub enum Access {
     PromptNode,
     /// `/admin/display/prompt`.
     Prompt,
+    ConsentNode,
+    Consent(Stamp),
     DesktopNode,
     Desktop(sumi_proto::Stamp),
 }
@@ -32,9 +34,15 @@ impl Access {
             (None, node, dir::NODE) if opener.is_none() => match node {
                 "marks" => Ok(Self::MarksNode),
                 "prompt" => Ok(Self::PromptNode),
+                "consent" => Ok(Self::ConsentNode),
                 "desktop" => Ok(Self::DesktopNode),
                 _ => Err(NOT_FOUND),
             },
+            (Some(Self::ConsentNode), "", 0) => opener
+                .filter(|s| s.pid != 0)
+                .copied()
+                .map(Self::Consent)
+                .ok_or(NOT_FOUND),
             (Some(Self::DesktopNode), "", 0) => opener
                 .filter(|s| s.pid != 0)
                 .copied()
@@ -42,9 +50,13 @@ impl Access {
                 .ok_or(NOT_FOUND),
             (Some(Self::MarksNode), "", _) => Ok(Self::Marks),
             (Some(Self::PromptNode), "", _) => Ok(Self::Prompt),
-            (Some(Self::Screen | Self::Marks | Self::Prompt | Self::Desktop(_)), _, _) => {
-                Err(UNSUPPORTED)
-            }
+            (
+                Some(
+                    Self::Screen | Self::Marks | Self::Prompt | Self::Consent(_) | Self::Desktop(_),
+                ),
+                _,
+                _,
+            ) => Err(UNSUPPORTED),
             _ => Err(NOT_FOUND),
         }
     }
@@ -53,6 +65,22 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_protected_issuer_node_forwards_consent() {
+        let owner = Stamp {
+            pid: 3,
+            app: 2,
+            ..Default::default()
+        };
+        let node = Access::open(None, "consent", dir::NODE, None).unwrap();
+        assert_eq!(
+            Access::open(Some(node), "", 0, Some(&owner)),
+            Ok(Access::Consent(owner))
+        );
+        assert!(Access::open(Some(node), "", 0, None).is_err());
+        assert!(Access::open(Some(Access::Screen), "consent", 0, Some(&owner)).is_err());
+        assert!(Access::open(Some(Access::Consent(owner)), "", 0, Some(&owner)).is_err());
+    }
     #[test]
     fn only_a_forwarded_leaf_on_the_supervisors_node() {
         let sender = Stamp {

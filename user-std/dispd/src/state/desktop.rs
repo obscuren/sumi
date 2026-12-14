@@ -32,6 +32,7 @@ impl State {
         if !self.has_desktop() {
             return;
         }
+        self.cancel_review();
         self.cancel_desktop_boxes();
         if self.front == DESKTOP {
             let live = |n| self.screen(n).is_some_and(|s| s.conn.is_some());
@@ -51,7 +52,7 @@ impl State {
         self.has_desktop().then_some(SeatState {
             epoch: self.desktop.epoch,
             foreground,
-            enabled: foreground && !self.boxed(DESKTOP),
+            enabled: foreground && !self.boxed(DESKTOP) && !self.reviewing(),
         })
     }
     /// With a new decoder, a typematic make may be tagged as a press.
@@ -71,6 +72,7 @@ impl State {
         self.device_lost();
     }
     pub fn device_lost(&mut self) {
+        self.cancel_review();
         self.release_held(self.front, self.last_ns);
         self.held.clear();
         self.mods = Modifiers::default();
@@ -88,7 +90,7 @@ impl State {
         d.changed = true;
     }
     pub(super) fn desktop_input(&mut self, e: ScreenInput) {
-        if !self.boxed(DESKTOP) {
+        if !self.boxed(DESKTOP) && !self.reviewing() {
             if self.desktop.input.len() >= MAX_INPUTS {
                 self.input_lost();
             } else {

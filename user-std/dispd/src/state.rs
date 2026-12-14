@@ -53,6 +53,8 @@ use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNSUPPORTED};
 use crate::keys::{Modifiers, Own, own_key};
 
 mod borrow;
+mod consent;
+pub use consent::Consent;
 mod desktop;
 mod prompt;
 pub use desktop::DESKTOP;
@@ -197,6 +199,10 @@ pub enum Action {
     Box { screen: u8 },
     /// The admin box asked for as `id` is answered: reply to its asker.
     Answer { id: u64, answer: Answer },
+    Consent {
+        token: sumi_proto::app::consent::Token,
+        choice: sumi_proto::app::consent::Choice,
+    },
 }
 
 /// What a [`State`] is set up with.
@@ -264,6 +270,7 @@ pub struct State {
     config: Config,
     screens: [Screen; SLOTS.len()],
     desktop: desktop::Desktop,
+    consent: Option<Consent>,
     front: u8,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
@@ -289,6 +296,7 @@ impl State {
             config,
             screens: Default::default(),
             desktop: Default::default(),
+            consent: None,
             front: 1,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
@@ -486,7 +494,7 @@ impl State {
     /// An input event from the keyboard or the mouse.
     pub fn input(&mut self, e: &InputEvent) {
         self.last_ns = e.time_ns;
-        let boxed = self.boxed(self.front);
+        let boxed = self.boxed(self.front) || self.reviewing();
         if e.kind != input::KEY {
             if e.kind == input::BUTTON {
                 if !(1..=3).contains(&e.code) {
@@ -502,13 +510,17 @@ impl State {
                     }
                     0 => {
                         self.buttons_down &= !bit;
-                        if self.buttons_owned & bit == 0 {
+                        if self.buttons_owned & bit == 0 && !self.reviewing() {
                             return;
                         }
                         self.buttons_owned &= !bit;
                     }
                     _ => return,
                 }
+            }
+            if self.reviewing() {
+                self.review_pointer(e);
+                return;
             }
             // The mouse does nothing to an admin box.
             if !boxed {
@@ -536,6 +548,13 @@ impl State {
                         Own::Desktop => self.switch(DESKTOP, e.time_ns),
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
+                    }
+                    return;
+                }
+                if self.reviewing() {
+                    if !self.held.contains_key(&e.code) {
+                        self.hold(e.code, None);
+                        self.review_key(e);
                     }
                     return;
                 }
@@ -645,6 +664,7 @@ impl State {
         if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
         }
+        self.cancel_review();
         let old = self.front;
         // Presents not copied yet are not copied over the next screen: their `Presented` waits
         // for `Regained`, with the latest buffer shown then.

@@ -1,4 +1,6 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
+#[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
+mod consent;
 #[cfg(target_os = "sumi")]
 mod driver;
 #[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
@@ -19,7 +21,10 @@ fn main() -> std::process::ExitCode {
             driver::serve(issuer, root, view, parent).map_err(|e| format!("session ended {e:?}"))
         }
         #[cfg(feature = "desktop-tests")]
-        (None, None) if log.is_some() => fixture::run(log.unwrap(), view, parent),
+        (None, None) => match (log, b.take("outgoing")) {
+            (Some(log), Some(o)) => fixture::run(log, view, parent, o),
+            _ => Err("missing test endpoint".into()),
+        },
         _ => Err("missing session authority".into()),
     };
     match result {

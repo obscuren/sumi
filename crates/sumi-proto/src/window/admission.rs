@@ -5,6 +5,18 @@ pub const PATH: &str = "/admin/window/admission";
 pub const TAKE: u32 = 0x1301;
 pub const BIND: u32 = 0x1302;
 pub const EXIT: u32 = 0x1303;
+/// Sent after BIND, before a client can say Hello. The lease owner
+/// supplies the exact approved operations. Later packets can only narrow.
+pub const SCOPE: u32 = 0x1313;
+pub fn scope(b: Binding, rights: u16) -> Result<[u8; 54], Status> {
+    if rights & !crate::app::consent::ALL != 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let mut out = [0; 54];
+    out[..52].copy_from_slice(&b.encode(Header::new(SCOPE)));
+    out[52..].copy_from_slice(&rights.to_le_bytes());
+    Ok(out)
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {
     pub generation: u64,
