@@ -1688,7 +1688,8 @@ fn ramfsd_is_configured() {
 /// program copied into `~` runs from its snapshot), restarts always, keeps its reserve across
 /// restarts, and starts after `devd` (`/dev/blk0`) and `sysfsd`, before `accountd` and
 /// `ramfsd` (decision C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly
-/// `/tmp`. Since Task 11 it publishes the storage node, `storage:/admin/kurafs-storage`.
+/// `/tmp`. Since Task 11 it publishes the storage node, `storage:/admin/kurafs-storage`; since
+/// stage 4 (Task 5) the volumes `usr` and `applications` at `/usr` and `/applications`.
 #[test]
 fn kurafsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1706,6 +1707,8 @@ fn kurafsd_is_configured() {
         assert_eq!(
             k.publish,
             [
+                ("usr".to_string(), "/usr".to_string()),
+                ("applications".to_string(), "/applications".to_string()),
                 ("home".to_string(), "/home".to_string()),
                 ("etc".to_string(), "/etc".to_string()),
                 ("var".to_string(), "/var".to_string()),
@@ -2141,6 +2144,8 @@ fn logind_is_configured() {
                 "/boot",
                 "/sys",
                 "/bin",
+                "/usr",
+                "/applications",
                 "/svc",
                 "/tmp",
                 "/home",
@@ -2193,6 +2198,8 @@ fn privd_is_configured() {
                 "/boot",
                 "/sys",
                 "/bin",
+                "/usr",
+                "/applications",
                 "/svc",
                 "/tmp",
                 "/home",
@@ -3052,6 +3059,8 @@ fn session_keeps_sys_and_bin() {
             "/boot",
             "/sys",
             "/bin",
+            "/usr",
+            "/applications",
             "/svc/accounts",
             "/tmp",
             "/home",

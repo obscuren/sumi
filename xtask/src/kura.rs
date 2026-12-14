@@ -36,6 +36,10 @@ const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
 /// The directories a new pool's `var` volume starts with, each owned by 0/0 with mode 0o755.
 const VAR_DIRS: [&str; 3] = ["log", "state", "private"];
 
+/// The directories of the volume `usr` (`/usr`, phase 10 stage 4), each owned by 0/0 with mode
+/// 0o755, made when missing (by a new pool here, and by every `/sys` sync), parents first.
+pub const USR_DIRS: &[&str] = &["local", "local/bin", "local/lib", "bin", "lib"];
+
 /// `accountd`'s storage volume (`service/` and its name; phase 10 stage 3, Task 11), and its
 /// root's owner and mode.
 const ACCOUNTD_STORAGE: &str = "service/accountd";
@@ -276,9 +280,37 @@ pub fn make_image(
         pool.create(var, ROOT_OBJ, name.as_bytes(), ObjKind::Dir, root, now_ns)
             .map_err(|e| fail(&format!("var/{name}"), &e))?;
     }
+    make_usr_dirs(&mut pool, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
     write_seed(&mut pool, seed, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
     pool.commit(now_ns).map_err(|e| fail("commit", &e))?;
     Ok(Made::Made)
+}
+
+/// Makes each of [`USR_DIRS`] that is missing in the volume `usr`, a directory `0/0/0o755`
+/// (phase 10 stage 4); one that is there is left as it is. Not committed.
+pub fn make_usr_dirs<D: Disk>(pool: &mut Pool<D>, now_ns: u64) -> Result<(), String> {
+    let usr = pool
+        .volume("usr")
+        .map_err(|e| format!("volume usr: {e:?}"))?
+        .ok_or("no volume usr")?;
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    for path in USR_DIRS {
+        let mut at = ROOT_OBJ;
+        for name in path.split('/') {
+            at = match pool.lookup(usr, at, name.as_bytes()) {
+                Ok(Some(obj)) => obj,
+                Ok(None) => pool
+                    .create(usr, at, name.as_bytes(), ObjKind::Dir, owner, now_ns)
+                    .map_err(|e| format!("usr/{path}: {e:?}"))?,
+                Err(e) => return Err(format!("usr/{path}: {e:?}")),
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Writes `seed` into a new pool (decision C6): the volume `service/accountd` (`0/0/0o700`,
@@ -638,6 +670,35 @@ mod tests {
                 .unwrap();
             assert_eq!(st.kind, ObjKind::Dir, "{name}");
             assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755), "{name}");
+        }
+        assert!(check_image(&p).unwrap().is_clean());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// Phase 10 stage 4, Task 5: a new pool's `usr` volume holds [`USR_DIRS`], each a
+    /// directory `0/0/0o755`, in this order of depth (`local` before `local/bin`).
+    #[test]
+    fn new_pool_has_usr_dirs() {
+        use sumi_kurafs::{ObjKind, ROOT_OBJ};
+        assert_eq!(
+            USR_DIRS,
+            &["local", "local/bin", "local/lib", "bin", "lib"][..]
+        );
+        let p = temp("usrdirs");
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap();
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let usr = pool.volume("usr").unwrap().unwrap();
+        for path in USR_DIRS {
+            let mut obj = ROOT_OBJ;
+            for name in path.split('/') {
+                obj = pool
+                    .lookup(usr, obj, name.as_bytes())
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("no usr/{path}"));
+            }
+            let st = pool.stat(usr, obj).unwrap();
+            assert_eq!(st.kind, ObjKind::Dir, "{path}");
+            assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755), "{path}");
         }
         assert!(check_image(&p).unwrap().is_clean());
         std::fs::remove_file(&p).unwrap();

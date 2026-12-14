@@ -15,7 +15,7 @@ Markers: [decided] the owner's decision; [proposal] the designer's, open to corr
 means the Kura Filesystem (spec `superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md`); until
 it is built, `/sys` is the system image (`sysfsd`) and the paths that need Kura do not exist yet;
 `/home`, `/etc` and `/var` are `kurafsd`'s since phase 10 stage 3 (in RAM on a disk without a
-Kura pool).
+Kura pool), and `/usr` and `/applications` since stage 4.
 
 ## The system and software
 
@@ -26,9 +26,9 @@ Kura pool).
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
 | `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (today `sysfsd`) | 7.7 [decided] |
-| `/usr` | shared files added after install, as on Unix | root, through `sudo` | Kura volume `usr` | phase 10 [decided] |
-| `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins | (as `/usr`) | (as `/usr`) | phase 10 [decided] |
-| `/applications` | graphical programs for everyone, each in `/applications/NAME/` with its `app.toml` | admins, through `sudo` | Kura volume `applications` | phase 10, desktop design §9.10 [decided] |
+| `/usr` | shared files added after install, as on Unix (`0755`, root's) | root, through `sudo` | `kurafsd` (Kura volume `usr`), in every session's view | phase 10 [decided]; served since stage 4, Task 5 |
+| `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins (`0755`, root's; made by xtask in a new pool, and by every `/sys` sync, when missing) | (as `/usr`) | (as `/usr`) | phase 10 [decided]; stage 4, Task 5 |
+| `/applications` | graphical programs for everyone, each in `/applications/NAME/` with its `app.toml` | admins, through `sudo` | `kurafsd` (Kura volume `applications`), in every session's view | phase 10, desktop design §9.10 [decided]; served since stage 4, Task 5 |
 
 **Search order** [phase 10 §9]: libraries `/sys/lib`, `/usr/local/lib`, `/usr/lib`; a program started
 through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/local/bin`, `/usr/bin`

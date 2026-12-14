@@ -1985,6 +1985,24 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "stdfs  tmp_start passed",
     },
+    // Phase 10 stage 4 Task 5 (R88; Review Focus 1): a program in a home runs from one
+    // frozen version that `kurafsd` pays for, shared by every start (no quota of the asker's
+    // is charged); a held version keeps the old bytes once the file is written again, and
+    // the next start gets the new ones.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  snapshot_shared passed",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  snapshot_new_version passed",
+    },
+    // Task 5: `/usr` (with its four directories) and `/applications` are `kurafsd`'s
+    // volumes; `/usr/bin` is root's, `0o755`, so a plain user makes nothing in it (F1).
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  usr_is_there passed",
+    },
     // Phase 7.8 Task 10 (spec §6's measurements): one compile with `tcc`, in a job of its
     // own; what it took is printed before (`tcc_cost: N ms, …`), not asserted.
     qemu::Step::Expect {

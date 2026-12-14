@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 
-use sumi_kurafs_serve::{Fs, Node, STORAGE_PREFIX, SkelEntry};
+use sumi_abi::VMO_SLICE_RIGHTS;
+use sumi_kurafs_serve::{Ask, Fs, Node, STORAGE_PREFIX, SkelEntry};
 use sumi_proto::dir::{self, Entry, Mkdir, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
-    self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SET_TIMES_NOW, SetSize,
-    SetTimes, Stat, StatReply, Sync, Write, WriteReply,
+    self, GetSlice, GetSliceReply, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply,
+    SET_TIMES_NOW, SetSize, SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
@@ -17,11 +18,10 @@ use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kin
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{
-    Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze, vmo_write,
-};
+use sumi_rt::{Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze};
 
 use crate::open::{At, Conn, OpenArgs, storage_node};
+use crate::versions::{VersionStore, fill};
 use crate::{PoolDisk, now};
 
 fn close(handles: &[Handle]) {
@@ -37,8 +37,11 @@ pub struct Kurafsd {
     /// The skeleton a new home gets, read once at start: what `REMOVE_HOME` compares with.
     pub skel: Vec<SkelEntry>,
     pub conns: BTreeMap<u64, Conn>,
-    /// The code authority (snapshots); none: `GET_SNAPSHOT` is `UNSUPPORTED`.
+    /// The code authority (snapshots); none: `GET_SNAPSHOT` and `GET_SLICE` are `UNSUPPORTED`.
     pub code: Option<Handle>,
+    /// The shared frozen versions (`versions.rs`); none (no code authority, or no quota at
+    /// start): every snapshot is the asker's copy and `GET_SLICE` is `UNSUPPORTED`.
+    pub versions: Option<VersionStore>,
     /// The `SYNC`s waiting for the commit after the drain, and their headers.
     pub syncs: Vec<(u64, Header)>,
     /// The storage ends an `OPEN_STORAGE` opened, waiting for the server to adopt them
@@ -323,6 +326,7 @@ impl Kurafsd {
                     fs.with_room(t, |fs| fs.set_mtime(node, &c.who, when, c.write, t))
                 }),
             ),
+            file::GET_SLICE => self.slice(c, header, msg),
             file::SYNC => match Sync::decode(msg) {
                 Ok(_) => {
                     self.syncs.push((conn, *header));
@@ -335,9 +339,11 @@ impl Kurafsd {
     }
 
     /// A file connection's `GetSnapshot` with its `handles` (which must be exactly the quota;
-    /// closed either way), as `ramfsd`'s: a copy into a new memory object the asker's quota
-    /// pays for, frozen with the code authority, only with execute permission. Kura has no
-    /// per-user quota yet, so nothing is charged to the file's owner.
+    /// closed either way), only with execute permission: the file's shared frozen version,
+    /// which `kurafsd` pays for (`versions.rs`, R88), and the asker's quota is charged
+    /// nothing; when `kurafsd`'s budget has no room for it (`NO_SPACE`), `ramfsd`'s copy into
+    /// a new memory object the asker's quota pays for, frozen with the code authority (R59).
+    /// Kura has no per-user quota yet, so nothing is charged to the file's owner.
     fn snapshot(&mut self, c: &Conn, header: &Header, msg: &[u8], handles: &[Handle]) -> Reply {
         let quota = match (self.code, GetSnapshot::decode(msg), handles) {
             (None, _, _) => Err(UNSUPPORTED),
@@ -347,7 +353,10 @@ impl Kurafsd {
         };
         let made = match quota {
             Ok((code, quota)) => {
-                let made = self.make_snapshot(c, code, quota);
+                let made = match self.shared_version(c, Ask::Snapshot) {
+                    Err(NO_SPACE) => self.make_snapshot(c, code, quota),
+                    made => made,
+                };
                 close(&[quota]);
                 made
             }
@@ -369,6 +378,50 @@ impl Kurafsd {
             None => {}
         }
         reply
+    }
+
+    /// A file connection's `GetSlice` (R89): the shared frozen version of a file of `sys` the
+    /// asker may read, with `VMO_SLICE_RIGHTS`, and the file's size (no object for an empty
+    /// file). Off `sys` or on a directory `UNSUPPORTED`, and so when `kurafsd`'s budget has no
+    /// room for it: std then asks `GET_SNAPSHOT`.
+    fn slice(&mut self, c: &Conn, header: &Header, msg: &[u8]) -> Reply {
+        let got = GetSlice::decode(msg)
+            .and_then(|_| self.shared_version(c, Ask::Slice))
+            .map_err(|s| if s == NO_SPACE { UNSUPPORTED } else { s });
+        let (object, size) = match got {
+            Ok(got) => got,
+            Err(s) => return Reply::status(header, s),
+        };
+        let mut reply = reply_with(header, HEADER_LEN + 8, |b| GetSliceReply { size }.encode(b));
+        match object {
+            Some(object) if reply.bytes.len() == HEADER_LEN + 8 => reply.handles.push(object),
+            Some(object) => close(&[object]),
+            None => {}
+        }
+        reply
+    }
+
+    /// The shared frozen version of the file `c` reaches for `ask` (`Fs::version_of`'s rule)
+    /// as a new handle, and the file's size: `None` for an empty file. The handle has
+    /// `VMO_FROZEN_RIGHTS` for a snapshot and `VMO_SLICE_RIGHTS` for a slice. `NO_SPACE` when
+    /// there is no store or its budget has no room (`VersionStore::get`).
+    fn shared_version(&mut self, c: &Conn, ask: Ask) -> Result<(Option<Handle>, u64), Status> {
+        let At::Tree(node) = c.at else {
+            return Err(UNSUPPORTED);
+        };
+        if !c.read {
+            return Err(denied());
+        }
+        let v = self.fs.version_of(node, &c.who, ask)?;
+        if v.size == 0 {
+            return Ok((None, 0));
+        }
+        let store = self.versions.as_mut().ok_or(NO_SPACE)?;
+        let object = match ask {
+            Ask::Snapshot => store.get(&mut self.fs, &v, node),
+            Ask::Slice => store.get_with(&mut self.fs, &v, node, VMO_SLICE_RIGHTS),
+        }?;
+        Ok((Some(object), v.size))
     }
 
     /// The snapshot of the file `c` reaches, made against `quota` and frozen with `code`, and
@@ -394,26 +447,10 @@ impl Kurafsd {
             Error::NoMemory => NO_SPACE,
             e => from_error(e),
         })?;
-        let frozen = self
-            .fill(node, vmo, size)
+        let frozen = fill(&mut self.fs, node, vmo, size)
             .and_then(|()| vmo_freeze(code, vmo).map_err(from_error));
         close(&[vmo]);
         frozen.map(|frozen| (Some(frozen), size))
-    }
-
-    /// Writes the `size` bytes of the file `node` into `vmo` from its start, in pieces of at
-    /// most `READ_MAX`; what lies after them stays the zeros the object was born with.
-    fn fill(&mut self, node: Node, vmo: Handle, size: u64) -> Result<(), Status> {
-        let mut at = 0;
-        while at < size {
-            let piece = self.fs.read(node, at, READ_MAX)?;
-            if piece.is_empty() {
-                break;
-            }
-            vmo_write(vmo, at, &piece).map_err(from_error)?;
-            at += piece.len() as u64;
-        }
-        Ok(())
     }
 }
 
@@ -460,6 +497,8 @@ impl Handler for Kurafsd {
         // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
         let probed = match c.at {
             At::Tree(_) if needs_heap_room(c.kind, header.ordinal) => heap_room(),
+            // A slice's version may be added to the cache (`ramfsd` answers none).
+            At::Tree(_) if c.kind == kind::FILE && header.ordinal == file::GET_SLICE => heap_room(),
             At::Homes if header.ordinal == MAKE_HOME => heap_room(),
             At::Storage if header.ordinal == OPEN_STORAGE => heap_room(),
             _ => Ok(()),

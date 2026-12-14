@@ -91,6 +91,16 @@
 //!   running copy costs its starter, printed
 //!   (`tmp_start: a started copy costs N frames`: measured as `sys_start`'s `chello`, not
 //!   asserted).
+//! - `snapshot_shared` (phase 10 stage 4 Task 5; R88): a file of 3 pages with its execute
+//!   bit in the home (`kurafsd`'s). Two `GetSnapshot`s, each with a fresh quota of 3 pages:
+//!   both hold the file and give its size, and neither quota is charged anything (`kurafsd`
+//!   pays for one frozen version of the file, shared by every start).
+//! - `snapshot_new_version` (Review Focus 1): such a file's snapshot is held while the file
+//!   is written again with other bytes; a new `GetSnapshot` holds the new bytes and charges
+//!   its quota nothing, while the held one still holds the old.
+//! - `usr_is_there` (Task 5): `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` and
+//!   `/applications` are directories; `/usr/bin` is root's, `0o755`, so `File::create` in it
+//!   is `PermissionDenied` for this session's user (F1 alone: no uid is special).
 //! - `tcc_cost` (phase 7.8 Task 10; spec §6's measurements; pre-flight A15): `tcc -o
 //!   /tmp/stdfs.h /sys/share/test/tcc/hello.c`, started in a job of its own below this
 //!   process's, must end with 0 and leave a file. While it runs its job's usage is read every
@@ -146,6 +156,9 @@ const CASES: &[Case] = &[
     ("tmp_snapshot_rules", tmp_snapshot_rules),
     ("sys_start", sys_start),
     ("tmp_start", tmp_start),
+    ("snapshot_shared", snapshot_shared),
+    ("snapshot_new_version", snapshot_new_version),
+    ("usr_is_there", usr_is_there),
     ("tcc_cost", tcc_cost),
 ];
 
@@ -1275,6 +1288,119 @@ fn tmp_start() -> Result<(), String> {
     let _ = fs::remove_file("/tmp/c.out");
     ok(fs::remove_file(COPY), "remove the copy")?;
     checked
+}
+
+/// Writes `bytes` to `path` and gives it the execute bit.
+fn write_program(path: &str, bytes: &[u8]) -> Result<(), String> {
+    ok(fs::write(path, bytes), &format!("write {path}"))?;
+    ok(
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
+        &format!("chmod 755 {path}"),
+    )
+}
+
+/// `GetSnapshot` of `path` with a fresh quota of `pages` that must be charged nothing: the
+/// object (kept), which must hold `bytes`.
+fn shared_snapshot(path: &str, pages: u64, bytes: &[u8], which: &str) -> Result<Handle, String> {
+    let (object, size) = match snapshot_of(path, pages)? {
+        (Ok((Some(object), size)), 0) => (object, size),
+        (Ok((object, size)), used) => {
+            close(object.as_slice());
+            return Err(format!(
+                "{which} snapshot: {size} bytes, its quota charged {used} pages, not 0"
+            ));
+        }
+        (Err(s), used) => {
+            return Err(format!(
+                "{which} snapshot: {} ({used} pages charged)",
+                StatusName(s)
+            ));
+        }
+    };
+    let checked = if size != bytes.len() as u64 {
+        Err(format!(
+            "{which} snapshot says {size} bytes of {}",
+            bytes.len()
+        ))
+    } else {
+        check_snapshot(object, bytes).map_err(|why| format!("{which} snapshot: {why}"))
+    };
+    match checked {
+        Ok(()) => Ok(object),
+        Err(why) => {
+            close(&[object]);
+            Err(why)
+        }
+    }
+}
+
+/// R88: one frozen version of a file in a home, paid for by `kurafsd`, shared by every start.
+fn snapshot_shared() -> Result<(), String> {
+    const FILE: &str = "/home/test/stdfs.shared";
+    let bytes = pattern(3 * PAGE as usize, 5);
+    write_program(FILE, &bytes)?;
+    let checked = (|| {
+        let first = shared_snapshot(FILE, 3, &bytes, "the first")?;
+        let second = shared_snapshot(FILE, 3, &bytes, "the second");
+        close(&[first]);
+        close(&[second?]);
+        Ok(())
+    })();
+    ok(fs::remove_file(FILE), &format!("remove {FILE}"))?;
+    checked
+}
+
+/// Review Focus 1: a version held while its file is written again keeps the old bytes; the
+/// next snapshot is the new version, paid for by `kurafsd` too.
+fn snapshot_new_version() -> Result<(), String> {
+    const FILE: &str = "/home/test/stdfs.version";
+    let old = pattern(3 * PAGE as usize, 9);
+    let new = pattern(3 * PAGE as usize, 77);
+    write_program(FILE, &old)?;
+    let checked = (|| {
+        let held = shared_snapshot(FILE, 3, &old, "the first")?;
+        let checked = (|| {
+            ok(fs::write(FILE, &new), "write the file again")?;
+            let next = shared_snapshot(FILE, 3, &new, "the new")?;
+            close(&[next]);
+            check_snapshot(held, &old).map_err(|why| format!("the held snapshot: {why}"))
+        })();
+        close(&[held]);
+        checked
+    })();
+    ok(fs::remove_file(FILE), &format!("remove {FILE}"))?;
+    checked
+}
+
+/// Task 5: `/usr`'s directories and `/applications` are there, and `/usr/bin` takes no file
+/// from a plain user (F1: root's, `0o755`).
+fn usr_is_there() -> Result<(), String> {
+    for dir in [
+        "/usr/local/bin",
+        "/usr/local/lib",
+        "/usr/bin",
+        "/usr/lib",
+        "/applications",
+    ] {
+        let m = ok(fs::metadata(dir), &format!("metadata of {dir}"))?;
+        if !m.is_dir() {
+            return Err(format!("{dir} is no directory"));
+        }
+    }
+    let bin = ok(fs::metadata("/usr/bin"), "metadata of /usr/bin")?;
+    if (bin.uid(), bin.gid(), bin.mode()) != (0, 0, 0o755) {
+        return Err(format!(
+            "/usr/bin: uid {}, gid {}, mode {:o}",
+            bin.uid(),
+            bin.gid(),
+            bin.mode()
+        ));
+    }
+    fails_with(
+        File::create("/usr/bin/stdfs.x"),
+        ErrorKind::PermissionDenied,
+        "File::create(/usr/bin/stdfs.x)",
+    )
 }
 
 /// The frames `program one` (`chello`, linked either way) costs the job `job` once it has

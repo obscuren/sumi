@@ -32,13 +32,15 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 const ADMIN_NODE: &str = "admin";
 /// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
 const STORAGE_NODE: &str = "storage";
-/// The nodes of the tree its supervisor publishes: `/home` and the volumes `etc` and `var`.
-const TREE_NODES: [&str; 3] = ["home", "etc", "var"];
+/// The nodes of the tree its supervisor publishes: `/home` and the volumes `usr`,
+/// `applications` (phase 10 stage 4, Task 5), `etc` and `var`, each at its root.
+const TREE_NODES: [&str; 5] = ["usr", "applications", "home", "etc", "var"];
 
 /// Where a connection is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
-    /// A node connection of the tree (`home`, `etc`, `var`): only opens, below this node.
+    /// A node connection of the tree (`usr`, `applications`, `home`, `etc`, `var`): only
+    /// opens, below this node.
     TreeNode(Node),
     /// The `admin` node: only opens of `""`, which are homes connections.
     AdminNode,
