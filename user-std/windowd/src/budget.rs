@@ -4,7 +4,9 @@
 //! The reply direction is bounded by the 12-entry outbox and the protocol.
 use sumi_proto::{NO_SPACE, Status};
 const SEAT: u64 = crate::MAX_PAGES;
-const IMAGE: u64 = (800u64 * 600 * 4).div_ceil(4096);
+const IMAGE: u64 =
+    (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
+        .div_ceil(4096);
 const SERVICE_PAGES: u64 = 2048;
 const SERVICE_KERNEL: u64 = 4 << 20;
 const CREATOR_PER_APP: u64 =
@@ -17,7 +19,7 @@ pub struct Limits {
 impl Limits {
     pub fn desktop() -> Self {
         Self {
-            pages: 7168,
+            pages: 14336,
             kernel: 24 << 20,
         }
     }
@@ -66,8 +68,8 @@ mod tests {
             p.pages
         )));
         const {
-            assert!(3 * IMAGE * 4096 < 48 << 20);
-            assert!(3 * IMAGE * 4096 * 2 < 128 << 20);
+            assert!(5 * IMAGE * 4096 < 48 << 20);
+            assert!(5 * IMAGE * 4096 * 2 < 128 << 20);
         }
     }
 }

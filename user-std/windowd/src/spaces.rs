@@ -1,0 +1,280 @@
+//! Workspace membership and focus history. The packed scene holds only
+//! mapped layers on the selected desktop. Parked windows retain their last
+//! image and own no input until selected again.
+use super::*;
+use crate::{
+    policy::{Bounds, Output},
+    state::Geometry,
+};
+use sumi_proto::{
+    input::KEY,
+    screen::{ScreenInput, mods},
+    window::{FULLSCREEN, MAXIMIZED, NORMAL, SNAP_LEFT, SNAP_RIGHT},
+};
+struct Entry {
+    id: u64,
+    desktop: u8,
+    minimized: bool,
+    normal: Geometry,
+    parked: Option<Layer>,
+}
+pub(super) struct Spaces {
+    current: u8,
+    count: u8,
+    // Least recent at the front. Each surface occurs exactly once.
+    history: Vec<Entry>,
+    consumed: [u64; 4],
+}
+impl Default for Spaces {
+    fn default() -> Self {
+        Self {
+            current: 1,
+            count: 4,
+            history: Vec::new(),
+            consumed: [0; 4],
+        }
+    }
+}
+impl Spaces {
+    pub fn reset(&mut self) {
+        self.consumed = [0; 4];
+    }
+    pub fn forget(&mut self, id: u64) {
+        self.history.retain(|w| w.id != id);
+    }
+    pub fn mapped(&mut self, layer: Layer, scene: &mut Scene) -> Result<bool, Status> {
+        let id = layer.image.surface;
+        if let Some(w) = self.history.iter_mut().find(|w| w.id == id) {
+            if w.parked.is_some() {
+                w.parked = Some(layer);
+                return Ok(false);
+            }
+            return scene.layers.set(layer);
+        }
+        if self.history.len() >= layers::CAPACITY {
+            return Err(sumi_proto::NO_SPACE);
+        }
+        scene.layers.set(layer)?;
+        self.history.push(Entry {
+            id,
+            desktop: self.current,
+            minimized: false,
+            normal: layer.image.geometry,
+            parked: None,
+        });
+        Ok(true)
+    }
+    pub fn touch(&mut self, id: u64) {
+        if let Some(i) = self.history.iter().position(|w| w.id == id) {
+            let w = self.history.remove(i);
+            self.history.push(w);
+        }
+    }
+    fn rebuild(&mut self, s: &mut Scene) {
+        // Park all first so a cross-desktop switch never needs an extra slot.
+        for layer in s.layers.iter() {
+            let w = self
+                .history
+                .iter_mut()
+                .find(|w| w.id == layer.image.surface)
+                .unwrap();
+            w.parked = Some(*layer);
+        }
+        s.layers = layers::Stack::default();
+        for w in &mut self.history {
+            if w.desktop == self.current && !w.minimized {
+                let layer = w.parked.take().unwrap();
+                s.layers
+                    .set(layer)
+                    .expect("membership bounded by layer capacity");
+            }
+        }
+        s.focused = s.layers.top().is_some();
+    }
+    fn select(&mut self, key: u16, shift: bool, front: Option<u64>) {
+        match (key, shift) {
+            (0x1e..=0x21, _) => {
+                let n = (key - 0x1d) as u8;
+                if n > self.count {
+                    return;
+                }
+                if shift {
+                    if let Some(w) = self.history.iter_mut().find(|w| Some(w.id) == front) {
+                        w.desktop = n;
+                    }
+                } else {
+                    self.current = n;
+                }
+            }
+            (0x4f, true) => self.current = self.current % self.count + 1,
+            (0x50, true) => self.current = (self.current + self.count - 2) % self.count + 1,
+            (0x10, false) => {
+                if let Some(w) = self.history.iter_mut().find(|w| Some(w.id) == front) {
+                    w.minimized = true;
+                }
+            }
+            (0x2b, false) => {
+                if let Some(w) = self.history.iter_mut().rev().find(|w| Some(w.id) != front) {
+                    w.minimized = false;
+                    self.current = w.desktop;
+                    let id = w.id;
+                    self.touch(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn place(&mut self, layer: &mut Layer, l: &AttachedDesktop, mode: u8) -> Option<Geometry> {
+        let g = &mut layer.image.geometry;
+        if !g.policy
+            || l.width > 1920
+            || l.height > 1200
+            || l.width < 168
+            || l.height < 132
+            || (matches!(mode, SNAP_LEFT | SNAP_RIGHT) && l.width < 336)
+        {
+            return None;
+        }
+        let w = self
+            .history
+            .iter_mut()
+            .find(|w| w.id == layer.image.surface)?;
+        if g.mode == NORMAL {
+            w.normal = *g;
+        }
+        let mode = if mode == FULLSCREEN && g.mode == FULLSCREEN {
+            NORMAL
+        } else {
+            mode
+        };
+        let o = Output {
+            id: 1,
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                w: l.width,
+                h: l.height,
+            },
+            scale: 1,
+            insets: [0; 4],
+        };
+        let n = w.normal.outer();
+        let b = o.place(
+            Bounds {
+                x: n.x as i32,
+                y: n.y as i32,
+                w: n.w,
+                h: n.h,
+            },
+            mode,
+        );
+        let (x, y) = if mode == FULLSCREEN || g.bare {
+            (0, 0)
+        } else {
+            (4, 28)
+        };
+        g.content = sumi_proto::screen::Rect {
+            x: b.x as u32 + x,
+            y: b.y as u32 + y,
+            w: b.w - 2 * x,
+            h: b.h - y - x,
+        };
+        g.mode = mode;
+        Some(*g)
+    }
+    pub fn shortcut(
+        &mut self,
+        s: &mut Scene,
+        l: &AttachedDesktop,
+        e: &ScreenInput,
+        grab: &mut Grab,
+        out: &mut Vec<(u64, Routing)>,
+    ) -> bool {
+        if e.kind != KEY || e.code >= 256 {
+            return false;
+        }
+        let word = &mut self.consumed[e.code as usize / 64];
+        let bit = 1u64 << (e.code % 64);
+        if *word & bit != 0 {
+            if e.value == 0 {
+                *word &= !bit;
+            }
+            return true;
+        }
+        if e.value != 1 || e.mods & !mods::SHIFT != mods::SUPER {
+            return false;
+        }
+        let shift = e.mods & mods::SHIFT != 0;
+        let mode = match (e.code, shift) {
+            (0x50, false) => SNAP_LEFT,
+            (0x4f, false) => SNAP_RIGHT,
+            (0x52, false) => MAXIMIZED,
+            (0x51, false) => NORMAL,
+            (9, true) => FULLSCREEN,
+            (0x1e..=0x21, _) | (0x4f | 0x50, true) | (0x10 | 0x2b, false) => 0,
+            _ => return false,
+        };
+        *word |= bit;
+        let key = |s: &Scene| {
+            s.layers
+                .top()
+                .filter(|_| s.focused)
+                .map(|w| w.image.surface)
+        };
+        let old = key(s);
+        let captured = matches!(grab, Grab::Client(_));
+        *grab = Grab::None;
+        if mode != 0 {
+            if let Some(id) = old
+                && let Some(layer) = s.layers.top_mut()
+                && let Some(g) = self.place(layer, l, mode)
+            {
+                out.push((
+                    id,
+                    Routing {
+                        geometry: Some(g),
+                        ..Default::default()
+                    },
+                ));
+            }
+        } else {
+            self.select(e.code, shift, old);
+            self.rebuild(s);
+        }
+        let new = key(s);
+        if old != new || captured {
+            for (id, on) in [(old, false), (new, true)] {
+                if let Some(id) = id {
+                    out.push((
+                        id,
+                        Routing {
+                            actions: vec![Action::Focus(on)],
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+        }
+        true
+    }
+}
+impl Desk {
+    pub fn desktop(&self) -> u8 {
+        self.spaces.current
+    }
+    pub fn set_desktops(&mut self, count: u8) -> Result<(), Status> {
+        if !(1..=16).contains(&count) {
+            return Err(BAD_MESSAGE);
+        }
+        self.spaces.count = count;
+        self.spaces.current = self.spaces.current.min(count);
+        for w in &mut self.spaces.history {
+            w.desktop = w.desktop.min(count);
+        }
+        if let Some(s) = &mut self.scene {
+            self.grab = Grab::None;
+            self.spaces.rebuild(s);
+        }
+        Ok(())
+    }
+}

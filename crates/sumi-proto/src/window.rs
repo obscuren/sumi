@@ -215,7 +215,38 @@ pub mod fixture;
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const FEATURE_ALPHA: u64 = 1;
-pub const FEATURES: u64 = FEATURE_ALPHA;
+pub const FEATURE_POLICY: u64 = 2;
+pub const FEATURES: u64 = FEATURE_ALPHA | FEATURE_POLICY;
+pub const MAX_WIDTH: u32 = 1920;
+pub const MAX_HEIGHT: u32 = 1200;
+pub const MAXIMIZED: u8 = 2;
+pub const SNAP_LEFT: u8 = 3;
+pub const SNAP_RIGHT: u8 = 4;
+pub const FULLSCREEN: u8 = 5;
+pub const MINIMIZED: u8 = 6;
+pub fn image_limit(features: u64) -> (u32, u32) {
+    if features & FEATURE_POLICY != 0 {
+        (MAX_WIDTH, MAX_HEIGHT)
+    } else {
+        (800, 600)
+    }
+}
+impl Configure {
+    pub fn buffer_size(&self, w: &Welcome) -> Result<(u32, u32), Status> {
+        require(matches!(self.scale, 1 | 2) && (NORMAL..=MINIMIZED).contains(&self.state))?;
+        require(w.features & FEATURE_POLICY != 0 || (self.scale == 1 && self.state == NORMAL))?;
+        let (mw, mh) = image_limit(w.features);
+        let mul = |n: u32, cap: u32| {
+            n.checked_mul(self.scale.into())
+                .filter(|v| *v != 0 && *v <= cap)
+                .ok_or(BAD_MESSAGE)
+        };
+        Ok((
+            mul(self.width, mw.min(w.max_width))?,
+            mul(self.height, mh.min(w.max_height))?,
+        ))
+    }
+}
 pub const ARGB8888: u8 = 2;
 pub const RIGHTS: u64 = 1; // create one ordinary surface
 pub const NORMAL: u8 = 1;
@@ -240,8 +271,8 @@ message!(Configure, 0x1202, true, 0, {
     serial: u64, width: u32, height: u32, scale: u8, state: u8
 }, v => v.serial != 0
     && valid_size(v.width, v.height)
-    && v.scale == 1
-    && v.state == NORMAL);
+    && matches!(v.scale,1|2)
+    && (NORMAL..=MINIMIZED).contains(&v.state));
 message!(RegisterBuffer, 0x1203, false, 1, {
     width: u32, height: u32, format: u8
 }, v => valid_size(v.width, v.height) && matches!(v.format,XRGB8888|ARGB8888));
@@ -284,8 +315,8 @@ impl Hello {
             features: self.features & FEATURES,
             rights: RIGHTS,
             generation,
-            max_width: 800,
-            max_height: 600,
+            max_width: image_limit(self.features).0,
+            max_height: image_limit(self.features).1,
             max_buffers: 2,
         })
     }

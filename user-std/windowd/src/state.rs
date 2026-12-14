@@ -5,6 +5,9 @@ use sumi_proto::{BAD_MESSAGE, BUSY, NO_SPACE, NOT_FOUND, Status, screen::Rect, w
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     pub content: Rect,
+    pub mode: u8,
+    pub bare: bool,
+    pub policy: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -25,6 +28,9 @@ impl Geometry {
         let cw = width.clamp(160, 800.min(w - 8));
         let ch = height.clamp(100, 600.min(h - 32));
         Ok(Self {
+            mode: NORMAL,
+            bare: false,
+            policy: false,
             content: Rect {
                 x: 96.min(w - cw - 8) + 4,
                 y: 80.min(h - ch - 32) + 28,
@@ -35,6 +41,9 @@ impl Geometry {
     }
     pub fn outer(self) -> Rect {
         let r = self.content;
+        if self.bare || self.mode == FULLSCREEN {
+            return r;
+        }
         Rect {
             x: r.x - 4,
             y: r.y - 28,
@@ -47,6 +56,8 @@ impl Geometry {
         let (x, y) = (x.wrapping_sub(r.x), y.wrapping_sub(r.y));
         if x >= r.w || y >= r.h {
             Hit::Desk
+        } else if self.bare || self.mode == FULLSCREEN {
+            Hit::Content
         } else if x >= r.w - 16 && y >= r.h - 16 {
             Hit::Grip
         } else if (r.w - 25..r.w - 7).contains(&x) && (7..25).contains(&y) {
@@ -117,8 +128,8 @@ impl<H> Surface<H> {
         if (req.format != XRGB8888
             && !(req.format == ARGB8888 && self.features & FEATURE_ALPHA != 0))
             || (req.width, req.height) != (r.w, r.h)
-            || r.w > 800
-            || r.h > 600
+            || r.w > image_limit(self.features).0
+            || r.h > image_limit(self.features).1
         {
             return Err(BAD_MESSAGE);
         }

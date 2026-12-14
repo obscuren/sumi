@@ -142,7 +142,7 @@ against the provisional limits in spec §7 before fixing the defaults.
 
 [Design](../specs/2026-12-14-sumi-phase9_4-window-policy-design.md) · [Implementation plan](2026-12-14-sumi-phase9_4-window-policy.md)
 
-1. [ ] Implement stacking, placement, focus history, minimise, maximise, snap,
+1. [x] Implement stacking, placement, focus history, minimise, maximise, snap,
    fullscreen and four configurable virtual desktops. Model logical coordinates,
    integer scaling and work areas. Simulate multiple outputs and removal.
 2. [ ] Add dialogs, helpers, anchored popups, tooltips, panels, tray roles,

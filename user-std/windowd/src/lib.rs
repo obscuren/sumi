@@ -7,8 +7,10 @@ pub mod buffers;
 pub mod client;
 mod damage;
 mod layers;
+mod spaces;
 use layers::{Content, Layer, Store};
 pub mod interaction;
+pub mod policy;
 use interaction::{Action, Grab, Routing};
 #[cfg(any(test, target_os = "sumi"))]
 mod outbox;
@@ -33,6 +35,7 @@ pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
 #[derive(Default)]
 pub struct Desk {
     grab: Grab,
+    spaces: spaces::Spaces,
     current: Option<SeatState>,
     last: u64,
     outstanding: Option<(u64, u64, Scene)>,
@@ -89,6 +92,7 @@ impl Desk {
             return false;
         }
         s.focused = true;
+        self.spaces.touch(id);
         self.reset_grab();
         true
     }
@@ -101,13 +105,13 @@ impl Desk {
         if self.front() == Some(id) {
             self.reset_grab();
         }
+        self.spaces.forget(id);
+        self.store.remove(&id);
         if let Some(s) = &mut self.scene
             && s.layers.remove(id)
+            && s.layers.top().is_none()
         {
-            if s.layers.top().is_none() {
-                s.focused = false;
-            }
-            self.store.remove(&id);
+            s.focused = false;
         }
     }
     pub fn publish(
@@ -128,23 +132,34 @@ impl Desk {
         alpha: bool,
     ) -> Result<(), Status> {
         let c = image.geometry.content;
-        if c.x < 4
-            || c.y < 28
-            || !(160..=800).contains(&c.w)
-            || !(100..=600).contains(&c.h)
-            || c.x > layout.width.saturating_sub(c.w + 4)
-            || c.y > layout.height.saturating_sub(c.h + 4)
+        let g = image.geometry;
+        let (max_w, max_h) = sumi_proto::window::image_limit(if g.policy {
+            sumi_proto::window::FEATURE_POLICY
+        } else {
+            0
+        });
+        let bare = g.bare || g.mode == sumi_proto::window::FULLSCREEN;
+        let margin = if bare { 0 } else { 4 };
+        if c.x < margin
+            || c.y < if bare { 0 } else { 28 }
+            || !(160..=max_w).contains(&c.w)
+            || !(100..=max_h).contains(&c.h)
+            || u64::from(c.x) + u64::from(c.w + margin) > u64::from(layout.width)
+            || u64::from(c.y) + u64::from(c.h + margin) > u64::from(layout.height)
             || pixels.len() != c.w as usize * c.h as usize
         {
             return Err(BAD_MESSAGE);
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         let empty = scene.layers.top().is_none();
-        if scene.layers.set(Layer {
-            image,
-            source: (c.w, c.h),
-            alpha,
-        })? {
+        if self.spaces.mapped(
+            Layer {
+                image,
+                source: (c.w, c.h),
+                alpha,
+            },
+            scene,
+        )? {
             self.grab = Grab::None;
             scene.focused = true;
             if empty {
@@ -176,6 +191,7 @@ impl Desk {
             return Err(BAD_MESSAGE);
         }
         self.reset_grab();
+        self.spaces.reset();
         self.suspended = !state.enabled;
         self.presented = None;
         self.current = Some(state);
@@ -195,6 +211,12 @@ impl Desk {
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
+            if self
+                .spaces
+                .shortcut(scene, layout, e, &mut self.grab, &mut routes)
+            {
+                continue;
+            }
             match (e.kind, e.code) {
                 (REL, 0) => scene.x = scene.x.saturating_add_signed(e.value).min(layout.width - 1),
                 (REL, 1) => {
@@ -248,6 +270,7 @@ impl Desk {
                             .push(Action::Focus(false));
                     }
                     scene.layers.raise(target);
+                    self.spaces.touch(target);
                     scene.focused = false;
                     id = target;
                     routes.push((id, Routing::default()));

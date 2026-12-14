@@ -49,6 +49,7 @@ pub enum Event {
 }
 
 pub struct Window {
+    welcome: Welcome,
     generation: u64,
     id: u64,
     _session: Owned,
@@ -80,7 +81,7 @@ impl Window {
         let n = Hello {
             major: MAJOR,
             minor: MINOR,
-            features: if alpha { FEATURE_ALPHA } else { 0 },
+            features: FEATURE_POLICY | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
         let reply = call(
@@ -123,6 +124,7 @@ impl Window {
         let created = Created::decode(&buf[..info.bytes as usize])?;
         Ok(Self {
             generation: welcome.generation,
+            welcome,
             id: created.surface,
             _session: session,
             surface,
@@ -176,8 +178,7 @@ impl Window {
                 Configure::OP => {
                     let c = Configure::decode(msg)?;
                     if self.config.as_ref().is_some_and(|s| s.serial >= c.serial)
-                        || c.width > 800
-                        || c.height > 600
+                        || c.buffer_size(&self.welcome).is_err()
                     {
                         return Err(BAD_MESSAGE);
                     }
@@ -266,7 +267,7 @@ impl Window {
 
     pub fn register(&mut self) -> Result<()> {
         let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
-        let (width, height) = (c.width, c.height);
+        let (width, height) = c.buffer_size(&self.welcome)?;
         let len = u64::from(width) * u64::from(height) * 4;
         let mut buf = [0; 64];
         let n = RegisterBuffer {
@@ -324,7 +325,7 @@ impl Window {
             return Ok(false);
         }
         let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
-        let size = (c.width, c.height);
+        let size = c.buffer_size(&self.welcome)?;
         while let Some(i) = self
             .buffers
             .iter()
@@ -359,12 +360,13 @@ impl Window {
             return None;
         }
         let c = self.config.as_ref()?;
+        let size = c.buffer_size(&self.welcome).ok()?;
         let count = self.buffers.len();
         let index = (0..count)
             .map(|i| (self.next as usize % count + i) % count)
             .find(|&i| {
                 let b = &self.buffers[i];
-                b.state == LeaseState::Free && b.size == (c.width, c.height)
+                b.state == LeaseState::Free && b.size == size
             })?;
         Some(Frame {
             window: self,
@@ -496,6 +498,7 @@ impl Frame<'_> {
     pub fn commit(self) -> Result<u64> {
         let w = self.window;
         let c = w.config.as_ref().ok_or(BAD_MESSAGE)?;
+        let (width, height) = c.buffer_size(&w.welcome)?;
         let commit = w.next.checked_add(1).ok_or(BAD_MESSAGE)?;
         let buffer = w.buffers[self.index].id;
         let mut buf = [0; 80];
@@ -507,8 +510,8 @@ impl Frame<'_> {
                 rects: vec![Rect {
                     x: 0,
                     y: 0,
-                    w: c.width,
-                    h: c.height,
+                    w: width,
+                    h: height,
                 }],
             },
         }

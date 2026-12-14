@@ -36,6 +36,9 @@ fn layer(surface: u64, commit: u64, x: u32, y: u32) -> Image {
         surface,
         commit,
         geometry: Geometry {
+            mode: 1,
+            bare: false,
+            policy: false,
             content: Rect {
                 x: 4 + x,
                 y: 28 + y,

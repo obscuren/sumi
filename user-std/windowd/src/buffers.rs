@@ -13,7 +13,9 @@ impl Candidate {
         Self::with_alpha(r, false)
     }
     pub fn with_alpha(r: Rect, alpha: bool) -> Result<Self, Status> {
-        if !(1..=800).contains(&r.w) || !(1..=600).contains(&r.h) {
+        if !(1..=sumi_proto::window::MAX_WIDTH).contains(&r.w)
+            || !(1..=sumi_proto::window::MAX_HEIGHT).contains(&r.h)
+        {
             return Err(BAD_MESSAGE);
         }
         let len = (r.w * r.h) as usize;
@@ -143,7 +145,7 @@ mod tests {
     }
     #[test]
     fn refuse_unbounded_geometry_before_allocating() {
-        for w in [0, 801, u32::MAX] {
+        for w in [0, 1921, u32::MAX] {
             assert!(Candidate::new(Rect { w, ..rect() }).is_err());
         }
     }

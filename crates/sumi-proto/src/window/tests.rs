@@ -309,7 +309,7 @@ fn reject_invalid_payloads() {
         minor: 99,
         features: u64::MAX,
     };
-    assert_eq!(h.negotiate(1).unwrap().features, FEATURE_ALPHA);
+    assert_eq!(h.negotiate(1).unwrap().features, FEATURES);
     h.features = 0;
     assert_eq!(h.negotiate(1).unwrap().features, 0);
     h.features = 1 << 63;
@@ -348,4 +348,38 @@ fn reject_invalid_payloads() {
             );
         }
     }
+}
+
+#[test]
+fn large_buffers_require_policy_negotiation_and_checked_scale() {
+    let mut h = Hello {
+        major: MAJOR,
+        minor: MINOR,
+        features: FEATURE_ALPHA,
+    };
+    let legacy = h.negotiate(1).unwrap();
+    assert_eq!((legacy.max_width, legacy.max_height), (800, 600));
+    let mut c = Configure {
+        serial: 1,
+        width: 960,
+        height: 600,
+        scale: 2,
+        state: FULLSCREEN,
+    };
+    assert!(c.buffer_size(&legacy).is_err());
+    h.features |= FEATURE_POLICY;
+    let modern = h.negotiate(1).unwrap();
+    assert_eq!(c.buffer_size(&modern), Ok((1920, 1200)));
+    for w in [0, 961, u32::MAX] {
+        c.width = w;
+        assert!(c.buffer_size(&modern).is_err());
+    }
+    c.width = 640;
+    for bad in [0, 3, 255] {
+        c.scale = bad;
+        assert!(c.buffer_size(&modern).is_err());
+    }
+    c.scale = 1;
+    c.state = 255;
+    assert!(c.buffer_size(&modern).is_err());
 }

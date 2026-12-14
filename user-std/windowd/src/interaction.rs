@@ -43,6 +43,7 @@ pub(super) enum Grab {
     None,
     Frame {
         part: Hit,
+        button: u16,
         x: u32,
         y: u32,
         start: Geometry,
@@ -82,12 +83,24 @@ impl Grab {
                             scene.focused = focus;
                             out.actions.push(Action::Focus(focus));
                         }
-                        if hit == Hit::Content {
+                        let system = focus
+                            && e.mods == sumi_proto::screen::mods::SUPER
+                            && matches!(e.code, 1 | 2);
+                        if system {
+                            *self = Self::Frame {
+                                button: e.code,
+                                part: if e.code == 1 { Hit::Title } else { Hit::Grip },
+                                x,
+                                y,
+                                start: *g,
+                            };
+                        } else if hit == Hit::Content {
                             *self = Self::Client(bit);
                             out.send(e, pos);
                         } else if e.code == 1 {
                             *self = Self::Frame {
                                 part: hit,
+                                button: e.code,
                                 x,
                                 y,
                                 start: *g,
@@ -104,7 +117,7 @@ impl Grab {
                         *self = Self::None;
                     }
                 }
-                Self::Frame { part, .. } if e.code == 1 => {
+                Self::Frame { part, button, .. } if e.code == *button => {
                     if *part == Hit::Close && hit == Hit::Close {
                         out.actions.push(Action::Close);
                     }
@@ -118,21 +131,31 @@ impl Grab {
                     x: px,
                     y: py,
                     start,
+                    ..
                 } => {
+                    if start.mode != sumi_proto::window::NORMAL {
+                        return;
+                    }
                     let shift = |base: u32, at: u32, from: u32, min: u32, max: u32| {
                         (i64::from(base) + i64::from(at) - i64::from(from))
                             .clamp(i64::from(min), i64::from(max)) as u32
                     };
                     let r = start.content;
+                    let (mx, my) = if start.bare { (0, 0) } else { (4, 28) };
+                    let (maxw, maxh) = sumi_proto::window::image_limit(if start.policy {
+                        sumi_proto::window::FEATURE_POLICY
+                    } else {
+                        0
+                    });
                     let c = &mut g.content;
                     match part {
                         Hit::Title => {
-                            c.x = shift(r.x, x, px, 4, layout.width - r.w - 4);
-                            c.y = shift(r.y, y, py, 28, layout.height - r.h - 4);
+                            c.x = shift(r.x, x, px, mx, layout.width - r.w - mx);
+                            c.y = shift(r.y, y, py, my, layout.height - r.h - mx);
                         }
                         Hit::Grip => {
-                            c.w = shift(r.w, x, px, 160, 800.min(layout.width - r.x - 4));
-                            c.h = shift(r.h, y, py, 100, 600.min(layout.height - r.y - 4));
+                            c.w = shift(r.w, x, px, 160, maxw.min(layout.width - r.x - mx));
+                            c.h = shift(r.h, y, py, 100, maxh.min(layout.height - r.y - mx));
                         }
                         _ => {}
                     }

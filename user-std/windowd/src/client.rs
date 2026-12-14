@@ -271,6 +271,7 @@ impl Client {
                     return Err(BUSY);
                 }
                 let mut g = Geometry::new((l.width, l.height), req.width, req.height)?;
+                g.policy = self.features & FEATURE_POLICY != 0;
                 let r = &mut g.content;
                 r.x =
                     r.x.saturating_add(self.initial_offset.0)
@@ -428,7 +429,7 @@ impl Client {
         if let Some(g) = routing.geometry {
             let old = s.state.geometry.content;
             let r = g.content;
-            if (r.w, r.h) != (old.w, old.h) {
+            if (r.w, r.h) != (old.w, old.h) || g.mode != s.state.geometry.mode {
                 // Stop a partial read before changing its dimensions. A
                 // submitted seat image is still frozen until SeatShown.
                 if !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
@@ -540,13 +541,14 @@ impl Client {
             let r = s.state.geometry.content;
             s.state.serial = s.state.serial.checked_add(1).ok_or(Error::Invalid)?;
             let serial = s.state.serial;
+            let mode = s.state.geometry.mode;
             s.event(|b| {
                 Configure {
                     serial,
                     width: r.w,
                     height: r.h,
                     scale: 1,
-                    state: NORMAL,
+                    state: mode,
                 }
                 .encode(b)
             })?;

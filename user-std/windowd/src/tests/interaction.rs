@@ -3,7 +3,10 @@ use crate::{
     interaction::{Action, Routing},
     state::{Geometry, Image},
 };
-fn mapped() -> (Desk, AttachedDesktop) {
+pub(super) fn mapped() -> (Desk, AttachedDesktop) {
+    map_with_policy(false)
+}
+pub(super) fn map_with_policy(policy: bool) -> (Desk, AttachedDesktop) {
     let l = AttachedDesktop {
         width: 1024,
         height: 690,
@@ -12,7 +15,8 @@ fn mapped() -> (Desk, AttachedDesktop) {
     };
     let mut d = Desk::default();
     d.state(state(1, true)).unwrap();
-    let g = Geometry::new((1024, 690), 480, 300).unwrap();
+    let mut g = Geometry::new((1024, 690), 480, 300).unwrap();
+    g.policy = policy;
     d.publish(
         &l,
         Image {

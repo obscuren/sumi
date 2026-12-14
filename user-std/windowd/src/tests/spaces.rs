@@ -1,0 +1,242 @@
+fn mapped() -> (Desk, AttachedDesktop) {
+    super::interaction::map_with_policy(true)
+}
+use super::*;
+use sumi_proto::{
+    input::{BUTTON, KEY},
+    screen::mods,
+    window::*,
+};
+fn chord(d: &mut Desk, l: &AttachedDesktop, key: u16, shift: bool) -> Vec<(u64, Routing)> {
+    let mut b = batch(1, &[(KEY, key, 1), (KEY, key, 2), (KEY, key, 0)]);
+    for e in &mut b.input.events {
+        e.mods = mods::SUPER | if shift { mods::SHIFT } else { 0 };
+    }
+    b.input.events.last_mut().unwrap().mods = 0;
+    d.input(l, &b)
+}
+#[test]
+fn desktop_hides_without_dropping_source_and_migrates_groups() {
+    let (mut d, l) = mapped();
+    let mut seat = vec![0; (l.stride * l.height) as usize];
+    let f = d.paint(&l, &mut seat).unwrap().unwrap();
+    ack(&mut d, f, true);
+    let old = seat.clone();
+    chord(&mut d, &l, 0x21, true);
+    assert_eq!(d.front(), None);
+    assert!(!d.visible(9));
+    let f = d.paint(&l, &mut seat).unwrap().unwrap();
+    ack(&mut d, f, true);
+    assert_ne!(old, seat);
+    chord(&mut d, &l, 0x21, false);
+    assert!(d.focused(9));
+    let f = d.paint(&l, &mut seat).unwrap().unwrap();
+    ack(&mut d, f, true);
+    assert_eq!(old, seat);
+    assert!(d.set_desktops(0).is_err());
+    assert!(d.set_desktops(17).is_err());
+    d.set_desktops(1).unwrap();
+    assert_eq!(d.desktop(), 1);
+    assert!(d.focused(9));
+    chord(&mut d, &l, 0x10, false);
+    assert!(d.front().is_none());
+    chord(&mut d, &l, 0x2b, false);
+    assert!(d.focused(9));
+    chord(&mut d, &l, 0x10, false);
+    d.remove_surface(9);
+    chord(&mut d, &l, 0x2b, false);
+    assert!(d.front().is_none());
+    assert!(d.store.is_empty());
+}
+#[test]
+fn snap_maximise_and_fullscreen_preserve_normal_bounds_and_consume_releases() {
+    let (mut d, l) = mapped();
+    let g = |d: &Desk| d.scene.unwrap().layers.top().unwrap().image.geometry;
+    let original = g(&d);
+    for (key, shift, mode, w) in [
+        (0x50, false, SNAP_LEFT, 512),
+        (0x4f, false, SNAP_RIGHT, 512),
+        (0x52, false, MAXIMIZED, 1024),
+        (9, true, FULLSCREEN, 1024),
+        (0x51, false, NORMAL, 488),
+    ] {
+        let routes = chord(&mut d, &l, key, shift);
+        assert_eq!((g(&d).mode, g(&d).outer().w), (mode, w));
+        assert!(
+            routes
+                .iter()
+                .all(|(_, r)| r.actions.iter().all(|a| !matches!(a, Action::Input(_))))
+        );
+        if mode == FULLSCREEN {
+            assert_eq!(g(&d).content.h, l.height);
+            assert_eq!(g(&d).content.x, 0);
+        }
+    }
+    assert_eq!(g(&d), original);
+}
+#[test]
+fn switching_in_a_batch_never_delivers_a_key_to_the_old_desktop() {
+    let (mut d, l) = mapped();
+    let mut b = batch(
+        1,
+        &[
+            (KEY, 4, 1),
+            (KEY, 0x1f, 1),
+            (KEY, 5, 1),
+            (KEY, 0x1e, 1),
+            (KEY, 6, 1),
+        ],
+    );
+    for i in [1, 3] {
+        b.input.events[i].mods = mods::SUPER;
+    }
+    let actions = d
+        .input(&l, &b)
+        .into_iter()
+        .flat_map(|(_, r)| r.actions)
+        .map(|a| match a {
+            Action::Input(e) => e[0].code,
+            Action::Focus(true) => 100,
+            Action::Focus(false) => 101,
+            _ => 999,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actions, vec![4, 101, 100, 6]);
+}
+#[test]
+fn super_drags_consume_content_presses_until_the_matching_button_is_up() {
+    let (mut d, l) = mapped();
+    let g = |d: &Desk| {
+        d.scene
+            .unwrap()
+            .layers
+            .top()
+            .unwrap()
+            .image
+            .geometry
+            .content
+    };
+    for button in [1, 2] {
+        let mut b = batch(
+            1,
+            &[
+                (REL, 1, 80),
+                (BUTTON, button, 1),
+                (BUTTON, 3, 0),
+                (REL, 0, 45),
+                (REL, 1, 40),
+                (BUTTON, button, 0),
+            ],
+        );
+        b.input.events[1].mods = mods::SUPER;
+        let r = d.input(&l, &b);
+        assert!(r.iter().flat_map(|(_, r)| &r.actions).all(|a| match a {
+            Action::Input(xs) => xs.iter().all(|e| e.kind != BUTTON),
+            _ => true,
+        }));
+        assert!(matches!(d.grab, Grab::None));
+    }
+    assert_eq!((g(&d).x, g(&d).y, g(&d).w, g(&d).h), (145, 148, 525, 340));
+}
+
+#[test]
+fn legacy_and_policy_resizes_keep_distinct_limits() {
+    for (extended, expected) in [(false, 808), (true, 928)] {
+        let (mut d, l) = super::interaction::map_with_policy(extended);
+        let mut b = batch(
+            1,
+            &[
+                (REL, 1, 80),
+                (BUTTON, 2, 1),
+                (REL, 0, i32::MAX),
+                (BUTTON, 2, 0),
+            ],
+        );
+        b.input.events[1].mods = mods::SUPER;
+        d.input(&l, &b);
+        assert_eq!(
+            d.scene
+                .unwrap()
+                .layers
+                .top()
+                .unwrap()
+                .image
+                .geometry
+                .outer()
+                .w,
+            expected
+        );
+    }
+}
+#[test]
+fn sending_the_front_window_restores_the_previous_recipient() {
+    let (mut d, l) = mapped();
+    let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    d.publish(
+        &l,
+        crate::state::Image {
+            surface: 19,
+            commit: 1,
+            geometry: g,
+        },
+        "second",
+        vec![0; 480 * 300],
+    )
+    .unwrap();
+    assert!(!d.visible(9));
+    chord(&mut d, &l, 0x1f, true);
+    assert!(d.focused(9) && !d.visible(19));
+    chord(&mut d, &l, 0x2b, false);
+    assert_eq!(d.desktop(), 2);
+    assert!(d.focused(19) && !d.visible(9));
+    chord(&mut d, &l, 0x50, true);
+    assert_eq!(d.desktop(), 1);
+    assert!(d.focused(9));
+    chord(&mut d, &l, 0x50, true);
+    assert_eq!(d.desktop(), 4);
+    assert!(d.front().is_none());
+    chord(&mut d, &l, 0x4f, true);
+    assert_eq!(d.desktop(), 1);
+    assert!(d.focused(9));
+}
+#[test]
+fn reservation_failure_does_not_consume_a_buffer_id_or_resize_credit() {
+    use crate::state::{Geometry, Surface};
+    let mut g = Geometry::new((1920, 1170), 640, 400).unwrap();
+    g.content = sumi_proto::screen::Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1170,
+    };
+    g.mode = FULLSCREEN;
+    g.policy = true;
+    let req = RegisterBuffer {
+        width: 1920,
+        height: 1170,
+        format: XRGB8888,
+    };
+    let mut legacy = Surface::new(1, g);
+    assert_eq!(legacy.register(&req, |_| Ok(())), Err(BAD_MESSAGE));
+    let mut current = Surface::negotiated(2, g, FEATURE_POLICY);
+    assert_eq!(
+        current.register(&req, |_| Err(sumi_proto::NO_SPACE)),
+        Err(sumi_proto::NO_SPACE)
+    );
+    for id in 1..=2 {
+        assert_eq!(
+            current
+                .register(&req, |n| {
+                    assert_eq!(n, 8985600);
+                    Ok(())
+                })
+                .unwrap()
+                .buffer,
+            id
+        );
+    }
+    assert_eq!(
+        current.register(&req, |_| Ok(())),
+        Err(sumi_proto::NO_SPACE)
+    );
+}

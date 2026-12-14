@@ -3,6 +3,7 @@ use super::*;
 mod evidence;
 mod faults;
 mod layers;
+mod policy;
 pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
@@ -140,6 +141,11 @@ pub(super) fn check(
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
     let delegate_drags = delegate_moves
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let policy_paths = ["parked", "snapped", "fullscreen", "restored-window"]
+        .map(|s| dir.join(format!("{s}.ppm")));
+    let policy_shots = policy_paths
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
     let layer_paths = ["blend", "tint", "raise", "expose"].map(|s| dir.join(format!("{s}.ppm")));
@@ -570,6 +576,7 @@ pub(super) fn check(
             },
         ]);
         layers::steps(&mut steps, &layer_shots);
+        policy::steps(&mut steps, &policy_shots, large);
         if large {
             // Console 1 is already authenticated. Keep the two largest legal
             // mappings and the compositor's retained copy alive across the
@@ -584,6 +591,11 @@ pub(super) fn check(
                 Expect {
                     tag: "windowd",
                     text: "size=800x600 serial=",
+                },
+                Monitor("sendkey meta_l-shift-f"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=1920x1170 serial=2",
                 },
             ]);
             for (switch, front, logged, console, user) in [
@@ -643,12 +655,12 @@ pub(super) fn check(
                 Monitor("sendkey ctrl-alt-f6"),
                 Expect {
                     tag: "windowd",
-                    text: "client frame 2 pid",
+                    text: "client frame 3 pid",
                 },
                 Monitor("sendkey a"),
                 Expect {
                     tag: "windowd",
-                    text: "client frame 3 pid",
+                    text: "client frame 4 pid",
                 },
                 Monitor("sendkey f4"),
                 Expect {
@@ -718,6 +730,7 @@ pub(super) fn check(
             (1280, 800)
         };
         layers::check(&layer_paths, dimensions)?;
+        policy::check(&policy_paths, dimensions)?;
         check_desk(
             &fs::read(unmapped).map_err(|e| e.to_string())?,
             dimensions,

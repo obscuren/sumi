@@ -30,17 +30,17 @@
 
 ## A. Placement, desktop switching and window states
 
-1. [ ] Add host tests in windowd for signed output geometry, stable scale
+1. [x] Add host tests in windowd for signed output geometry, stable scale
    ties, hot removal, panel bounds, odd splits, restoration and overflow.
    Implement shared layout policy, rejecting invalid topology atomically.
-2. [ ] Add old/new peer and oversized registration cases to sumi-proto,
+2. [x] Add old/new peer and oversized registration cases to sumi-proto,
    sumi-window and windowd. Extend configure, transport and buffer checks.
    Recalculate budget.rs, desktop-window.conf, controller and pinned config
    tests. Keep the 9.3 limits for peers without negotiated support.
-3. [ ] Extend Desk, Stack, interaction and client sync with four workspaces,
+3. [x] Extend Desk, Stack, interaction and client sync with four workspaces,
    focus history, minimise/restore, snap, maximise, fullscreen and system
    drag. Repaint old and new bounds. Preserve the reference renderer.
-4. [ ] Exercise shortcuts via xtask/src/desktop, verify captures and configure
+4. [x] Exercise shortcuts via xtask/src/desktop, verify captures and configure
    serials at both sizes, then repeat all console starts. Commit A.
 
 ## B. Families, recovery and dispatch
@@ -81,3 +81,52 @@
 Keep a failed case open until it has a regression check. Roll back in reverse
 order through the affected milestone. Disable the optional desktop image on
 integration failure. Preserve the console-only boot and all existing disks.
+
+## A implementation and review
+
+The workspace owns a bounded focus history with dormant layer metadata.
+Hiding a window keeps its last complete pixels in the existing store.
+Restacking skips minimised and off-desktop windows. Removing the owner
+also removes parked content. The seat still freezes a copy of the exact
+presented stack. Keyboard routing handles a shortcut at its position in
+the batch, including suppressed repeats and releases. Keep Super+F free
+for Files. Super+Shift+F toggles fullscreen on the current F6 seat.
+
+Old peers keep the 800 × 600 limit. A peer negotiating FEATURE_POLICY
+can register up to 1920 × 1200. Width and height in Configure are logical.
+sumi-window validates scale products against both advertised and absolute
+limits and uses buffer dimensions for quota, mapping and damage. Real F6
+uses scale one. Simulated signed layouts exercise scale two, removal,
+stable ties and reserved insets. The physical protected row stays outside
+the seat.
+
+At 2,250 pages per image, three registered images plus retained and
+candidate storage cost at most 11,250 pages (43.95 MiB) per launch.
+Two fit below the 128 MiB session ceiling. The 14,336-page windowd cap
+includes 9,000 private image pages, 2,194 seat pages and 2,048 service
+pages. The 18,432-page test launcher holds two 8,192-page apps and
+2,048 pages of launcher overhead. Kernel byte and process limits stay
+unchanged. Check admission again in B before adding child surfaces.
+
+Replay with `cargo xtask desktop --headless --timeout 120` and with
+`--large`. The real delegate goes to desktop four and is restored,
+snapped, maximised, made fullscreen, restored to normal, minimised and
+recalled with Super+Tab. Captures check the uncovered desktop, the
+client mark above the grip, the grip itself, both fullscreen corners
+and restored pixels. An early assertion sampled the server grip as if
+it belonged to the client. The updated test checks both colours. The
+large case keeps a fullscreen pressure client alive during the five
+console starts and verifies both resume and subsequent input.
+
+The large case presented the delegate at 952 × 1138, 1912 × 1138,
+1920 × 1170 and 480 × 300 with configure serials 2–5. The first
+fullscreen copy and conversion took 36,229 µs and submission to
+presentation took 36,877 µs. A complete replacement at this size is
+expensive. Retain the damage and idle checks. The highest reported
+windowd sample was 8,821 frames. The pressure app reached 4,525 and
+minimum observed free root headroom was 29,310. These are sampled values.
+The 76 protocol tests, focused configuration test and 59 user-std tests
+passed, along with focused Clippy and the Sumi cross-build. The original
+frozen-resize test retains the legacy limit. A separate policy test
+exercises the larger grip extent.
+Both 1280 × 800 and 1920 × 1200 graphical boots passed.
