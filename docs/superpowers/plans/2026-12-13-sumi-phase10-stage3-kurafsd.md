@@ -883,7 +883,25 @@ Numbered after stage 2's R48. Rulings made during the build start at R61.
 
 ## Rulings made during the build
 
-(R61 onward, written by the controller as the build makes them.)
+- **R61.** Task 3's step 4 ("run `cargo xtask run` once, until the login prompt, and quit") is dropped. `run_disk` is proved by its host tests on temporary directories (`main_checkout_from_a_worktree`, `a_foreign_run_disk_is_kept_as_old`, `a_kura_run_disk_is_kept`). — A subagent cannot drive an interactive QEMU window, and the build should not make the owner's data file `dev/os/run/disk.img` outside the worktree; the owner's first run after the merge makes it, seeded. — Cost: the run path is untested end to end until the owner's first run.
+- **R62.** `exit_after_commit N` (Task 8, test only) means: the process exits (code 0, line `stopping after commit {n} (test)`) right after its own N-th commit. It is armed only when `homes_from` made 0 homes at this start (so never on a disk's first boot) and the marker file `var/state/kurafsd/test-exit` is absent. `kurafsd` creates that marker in the change set just before that N-th commit, so a restarted instance never exits again. `kura.conf` uses `args = exit_after_commit 1`, because boot 2's first commit is the `NOTE_2` sync (boot 2 makes no change before it). The kura boot expects the line once and forbids a second. — The plan's "`kurafsd`'s second commit" was ambiguous (pool number or count), and a restarted instance with the same args would exit again. — Cost: one test-only file in `var/state` on the kura test disk.
+- **R63.** The plan's R49 to R60 keep their numbers. Stage 2's ledger-only controller ruling R49 (a stale K3 step 4 line, and spec §23 entry 17's wrapping) is called "S2-R49" from now on, and its fix is made in Task 15 (docs). — The two R49s collide. — Cost: none.
+- **R64.** The plan's R49 (the no-pool fallback is a RAM Kura pool in `kurafsd`, not `ramfsd`'s `/home`) departs from the owner's literal pick but keeps its intent: the system boots, `/home` works, it is lost at each start, and a line says so. Accepted. — Publication is static (`publish =` binds before the child runs, and `sumi-config` refuses overlapping publish paths), and views keep only paths that exist when derived (H2). So `ramfsd` keeping `/home` would need a second publication behind a switch and an `/etc` that is sometimes missing. — Cost: one memory-disk type (`MemDisk`) to replace if the owner wants the literal pick. Reported to the owner at the finish.
+- **R65.** `sumi-proto`'s pre-existing clippy failure (`manual_is_multiple_of`, `privilege.rs:213`, a file no stage 3 task touches) does not block Task 1. It goes to "Minors left" and the final review's triage. — The toolchain's newer lint, not this change. — Cost: one lint line until fixed.
+- **R66.** xtask edits are formatted by hand. Nobody runs `rustfmt` on `xtask/src/main.rs`, because it follows `mod` into `kibi.rs` and `std_toolchain.rs`, the stray files the owner has not decided on. This is in `implementer-rules.md`. — A format pass would rewrite files this stage does not own. — Cost: an xtask hunk slightly off rustfmt's style until a later format pass.
+- **R67.** Task 2 commits on a green re-run after a full run whose only failure was ktest `tick_check_steals_from_a_busy_core` timing out (scheduler, untouched). The new flake is logged for the final review. — The failure is outside the task's code. — Cost: a scheduler regression found later (it would show again in later full runs).
+- **R68.** Task 2's missing boot RED is accepted: the host RED shows the refusal failing before the code, and the boot line exists only with the new selftest case. — The boot line cannot exist without the code. — Cost: a boot check that never failed for the right reason (the reviewer checks it).
+- **R69.** Implementers for the remaining tasks run on opus where the task builds a service or spans many crates (6, 7, 8, 10, 11, 12). — The sonnet implementer of Task 2 handed back twice without finishing. — Cost: more tokens per task.
+- **R70.** Task 6's signature departures are accepted. `set_mode(from, path, ..)` and `unlink(dir, path, ..)` follow `sumi-ramfs` and the `SET_MODE` and `UNLINK` wire (the brief's "`sumi_ramfs::Fs`'s names and argument order" wins over its `set_mode(node, ..)`). Reads take `&mut self` because every `Pool` read does. `rename_between` is crate-private. — One shape across both servers. — Cost: an API rename in Task 8.
+- **R71.** A full pool frees removed files' blocks only after the keep floor (spec K4: floor 4 when nearly full), so after `rm` on a full disk the room returns at the third commit, not "the next" as the plan's Task 7 step and Review Focus 4 said. The spec wins and the test asserts the real count. — K4 is the rule. — Cost: a user on a full disk sees `ENOSPC` twice more after freeing room (T7-m1, for the final review).
+- **R72.** The volume name `service/NAME` is not a namespace path, so it needs no `docs/hierarchy.md` row. `/var/private/NAME` gets its row in Task 11 as the plan says. — The hierarchy lists paths only. — Cost: one hierarchy row added later.
+- **R73.** The RAM fallback triggers only on `NOT_FOUND` from `open_blk0`, `NoGpt` (a blank disk), no Kura partition, `NotKura` and the unsupported-format error. `BUSY`, any other open status and `GptError::Damaged` take the error path (log, exit 5, restart). — A present disk must never be hidden behind an empty RAM `/home` (the plan's "`NotKura`-class" is read narrowly). — Cost: a disk with a damaged GPT but an intact pool makes `kurafsd` restart-loop instead of serving RAM; the owner sees it in the log.
+- **R74.** The normal and `normal-nopool` boots' "login prompt" step is `console1  session handed to /admin/login`. — The normal image draws no prompt line of its own (`dispd`'s `screen N mark login` is test-image only), and "session handed to `logind`" is the strongest normal-image evidence. — Cost: the boot would pass with `logind` up but its prompt not drawn; the login boots still check the prompt.
+- **R75.** `accountd` (Task 12) exits when its storage answers `PEER_CLOSED`, so `restart = always` gives it a fresh storage from the restarted `kurafsd`. `init` does not track `kurafsd` restarts. — It is the simplest rule that never leaves the account record on a dead mount, and it stays inside the service that owns the storage. — Cost: an `accountd` restart per `kurafsd` restart. Its `max_restarts` may run out if `kurafsd` crash-loops; then `kurafsd`'s own failure is the real problem and is logged.
+- **R76.** A save error before the marker exists rolls back in memory and keeps serving. At or after the marker, `accountd` answers `IO` and exits 5, so the restart recovers through `store::load`. `store::save` also finishes a stale marker first. — Memory and disk must agree, and only `load` knows what the disk recovers to. — Cost: an `accountd` restart per failed late save (with a failed pool `kurafsd` is restarting anyway).
+- **R77.** `accountd` exits 5 when its configured storage is unreadable at start, instead of serving `/boot`'s record. — Serving `/boot` would silently drop every account change made since the first boot and let them be overwritten. — Cost: no `accountd` (no logins) while storage is broken; the log names it.
+- **R78.** `kura-image` is seeded like the normal build image (owner accounts through xtask's `accounts::source`, as the normal ESP already carries). — `kura-image` is the disk for the normal image. — Cost: the owner's hashes are in `target/sumi/kura.img`, as they are already in the ESP.
+- **R79.** Task 14's account proof is `accountd  5 users, 6 groups (from storage)` plus `/etc/passwd` holding `carol:1003:1003:` (Sumi's `id` takes no operand). — The start line proves the record came from storage, and the passwd copy is written from it. — Cost: weaker than a name lookup; the RED (no saves) failed boot 2.
 
 ## Minors left
 
@@ -896,3 +914,99 @@ Numbered after stage 2's R48. Rulings made during the build start at R61.
 5. `accountd` and `ramfsd` could use `keep_reserve` too. Only `kurafsd` (and the test `crashy`) do.
 6. Spec §21 item 2 (a service volume's freed blocks zeroed on release) is not built. Its other half, "never snapshotted", holds trivially because stage 3 has no snapshots. It belongs with stage 4's snapshots.
 7. Spec §21 item 10 (`kurafsd`'s event record in `/var/state/kurafsd/events`) is not built. Pool events are logged only. It belongs with the `kura` tool (stage 5).
+
+From the task reviews (the ids are those of the SDD minors file). Open items only: T1-m1 ... are
+listed by task, and the ones Task 15 resolved in the docs (T6-m3, T9-m1, T9-m3, T10-m3, T11-m3,
+T12-m4, T13-m1, T13-m2, T13-m3) are not here. Those marked "final fix wave" are for the final
+review to decide.
+
+Task 1:
+8. T1-m1: comments over 100 columns: `sumi-posix` `calls.rs` (the `Modes` doc line), std `fs.rs:23` and the `OpenOptionsExt` note near line 26, std `ns.rs` (the `status_error` doc), `sumi-posix` `errno.rs` (the `from_status` doc).
+9. T1-m2: the default `0o644` is defined three times (`sumi_rt::ns::CREATE_MODE`, std `ns::CREATE_MODE`, `sumi_ramfs::CREATE_MODE`); std cannot share a crate.
+10. T1-m3: `OpenOptionsExt::mode` has no runtime test; a later boot task should create a file with a non-default mode through std.
+11. T1-m4 (R65): `sumi-proto` clippy `manual_is_multiple_of` at `privilege.rs:213`, pre-existing.
+
+Task 2:
+12. T2-m1: `selftest.rs:1604-1615` `disk_write_needs_write_flag` checks only the status, not that sector 100 is unchanged (the host test covers the device never reached).
+13. T2-m2: `sumi-blk` `submit_io` (about `lib.rs:590`): a non-writable client's malformed write gets `Invalid` before `AccessDenied` (the same order as the read-only-disk check).
+14. T2-m3: the brief said `disk_write_needs_write_flag ok`; selftest's convention is `passed`, which is what was used.
+15. T2-m4 (R67): a possible new flake: ktest `tick_check_steals_from_a_busy_core` timed out once (`process.rs:1102`).
+
+Task 3:
+16. T3-m1: a stale comment at `xtask/src/image.rs:316` names the removed `kura_boot_files` (now `boot_files`).
+17. T3-m2 (final fix wave, owner data): `keep_run_disk` (`kura.rs:563`) renames to `.old` on any `open_pool` error, including a transient I/O or permission error on a good Kura disk, and a second failure would then replace that `.old`. Rename only for "not a Kura disk of this version" errors; refuse on I/O and permission errors.
+18. T3-m3: `make_image` formats `run/disk.img` in place, so a Ctrl-C mid-format leaves a partial file (renamed to `.old` at the next run). Format to a temporary file and rename.
+19. T3-m4: `devdemo` `main.rs:128`, a long filter line (cosmetic).
+20. T3-m5: `main_checkout` (the real git call) has no test of its own; only `main_checkout_of` is tested (R61).
+21. T3-m6: xtask clippy `collapsible_if` at `xtask/src/kura.rs:274`.
+
+Task 4:
+22. T4-m1: `supervise.rs` about 947-950, `Children::apply`: a failed `held_job` skips `start_child`, so `hooks.before_start`'s `extra` handles are not closed. Unreachable today: extras are drivers', and `keep_reserve` is for services only.
+23. T4-m2: a failed `hold_reserve` counts as a crash toward `max_restarts` (consistent with a failed start). It needs a doc note.
+24. T4-m3: held handles are never closed (`Children` has no `Drop`). Documented.
+25. T4-m4: `keep_reserve` with `runs_in_leaf` (grants = job) would put the leaf under a reserve-0 instance. No config combines them.
+
+Task 5:
+26. T5-m1: `tests/volume.rs` about 312-323: `a_refused_create_moves_next_obj` makes a successful create before the commit, so it does not prove the refusal's own dirty flag persists the counter. Add refuse, commit, reopen, then a create whose id is highest + 1.
+27. T5-m2: `dir.rs` about line 26: the module header "a refused call leaves the pool as it was" is now false for the moved counter. Add a note.
+28. T5-m3: `dir.rs` about line 311: a `highest_obj` read error is returned instead of `Damaged` (untested).
+
+Task 6:
+29. T6-m1 (stage 4): nothing refuses writes in a `VolumeKind::Sealed` volume (`tree.rs:1446-1462`, `1604-1637`, `1742-1751`; the library neither). It cannot be reached in stage 3 (only `home/*`, `etc` and `var` are served). Before `/sys` is served, refuse every change in a sealed volume in the tree (spec K5).
+30. T6-m2: `disk_damage_is_a_status` damages data blocks, not a volume-tree leaf. Add a damaged leaf with `lookup`, `stat` and `read_dir` answering `IO`.
+31. T6-m4: a volume listing whose first entry (cookie 0) does not fit `max_bytes` answers (empty, 0), which is "end" (`tree.rs:1833-1834`).
+
+Task 7:
+32. T7-m1 (R71, final review): after `rm` on a full disk two more writes answer `NO_SPACE` (keep floor 4, K4). Consider `with_room` committing up to the floor when frees are pending.
+33. T7-m2: `homes.rs:185` `make_home`'s undo discards `remove_volume`'s error (`let _ =`). `remove_volume` reserves with `Purpose::Freeing` and could be refused if earlier `Freeing` reservations used the margin, leaving a half home pending and a retry answering `EXISTS`. Let the library skip the reservation for a volume with `disk_root == None`, or return the undo's error.
+34. T7-m3: a failed commit leaves `changed` and `first_change` set, so `commit_due` stays true and `next_commit_at` stays in the past. Make them false and `None` once `pool.is_failed()`, or have `kurafsd` not re-arm on a failed pool.
+35. T7-m4: the derived volume uuid (pool uuid, name, now, last commit) repeats for a remove and remake at the same `now` within one commit. Mix in the new volume id or a counter.
+36. T7-m5: Review Focus 5's test never commits the old home before removing it (the durable-secret path, `disk_root` `Some`, is not exercised). Add `fs.commit` after the put.
+
+Task 8:
+37. T8-m1: `main.rs:338-360`: the timer is not cancelled after a commit, so there is one useless wakeup per cycle.
+38. T8-m2: a commit failing inside `with_room` logs no `commit {n} failed: ...` (plan line 263), only `the pool failed; stopping`, and the logged status is always `IO` (`Gone` and `Io` cannot be told apart).
+39. T8-m3: xtask's kura boot 2 `FAIL_ON` lists lack `kurafsd`'s exit-5 lines (`the pool failed`, `blk0: `); an unexpected exit 5 on boot 2 would look like the R62 restart.
+40. T8-m4: `main.rs:366`: if `make_marker` fails, `kurafsd` still commits and stops (the restarted one would stop again; the Forbid catches it).
+41. T8-m5: a possible boot-1 flake: the 5 s commit timer races xtask's kill after `uncommitted change made` on a loaded host.
+42. T8-m6: no test covers the wire-level rights gates (`conn.rs:255`, `265`, `276`); Task 9's `Conn` split could make them host-testable.
+43. T8-m7: flake: ktest `shared_load_out_of_memory_sweep` failed once in Task 8's run 1 (loader, untouched).
+44. T8-m8: Sumi-target clippy for `kurafsd`'s `conn.rs` and `main.rs` was not run (Sumi clippy is not installed); only the host part is linted.
+
+Task 9:
+45. T9-m2: `open.rs`'s `ServerEntry` stand-in can drift from `sumi-rt`'s `serve::Conn` unnoticed (a comment names it).
+
+Task 10:
+46. T10-m1: `NORMAL_BOOT_FAIL_ON` (xtask `main.rs:746`) lacks `("kurafsd", "no pool on blk0")`, so a fallback on the normal boot waits out the 60 s timeout instead of failing fast.
+47. T10-m2: `LOGIN_BOOT_FAIL_ON` and `FUDE_BOOT_FAIL_ON` lack `kurafsd`'s ` failed: ` (commit failed) line; the kura boots have it.
+48. T10-m4: overlong doc lines in `sumi-ramfs` `lib.rs:3` (129) and `ramfsd` `main.rs:42` (125); a broken reflow at `user/conf/services.conf:144` ("K16). Its caps are").
+49. T10-m5: xtask `zero_disk_is_all_zeros` reads the whole 64 MiB into memory.
+50. T10-m6: `sumi_ramfs::Fs::make_file_as` is now dead code, and `ramfsd` keeps `ns = /boot /dev` (it may need less).
+
+Task 11:
+51. T11-m1: `supervise.rs:706-760`: the worst-case `init` stall per failed start is about 5 x `STORAGE_WAIT_NS` against a hung `kurafsd` (serving only `/boot`), per `accountd` restart.
+52. T11-m2: after a `kurafsd` restart, running services' `/var/private/NAME` add and storage handle stay dead until the service restarts (R75 makes `accountd` restart; any later service with storage needs the same rule). In the follow-ups.
+53. T11-m4: `serve.rs:244` and `:263`, and `kurafsd` `conn.rs:244`: the caller must read `next_key()` right before `adopt_node` (the plan fixed the signature to return `()`).
+54. T11-m5: `sumi-config` `tests.rs:3136`: no test for a keep strictly inside the storage node (`/admin/kurafs-storage/x`); it is refused only through "below a published path".
+55. T11-m6: `sumi-config` does not refuse a supervisor `bind` scope covering `STORAGE_NODE` (`/admin` or `/`); the same class exists for `/admin/homes`. No shipped config does it.
+56. T11-m7: long lines in `sumi-config` `lib.rs:1206-1207`, the `kura.conf` `kurafsd` comment and the xtask `KURA_BOOT_2` doc.
+57. T11-m8: only `cargo check` (not clippy) was reported for `init` and `sumi-rt`; `sumi-proto` clippy `privilege.rs:213` is R65.
+
+Task 12:
+58. T12-m1 (final fix wave, security-flavoured): `store.rs:84` `read_to_end` may reallocate past `metadata().len()`, leaving un-zeroed hash bytes in the freed buffer. Read at most `len`, or refuse a grown file.
+59. T12-m2: `store.rs:165-168`: the `/etc` copies are rewritten in place, so a racing reader can see a short file (C4 step 6 allows it). In the follow-ups.
+60. T12-m3: untested paths: the `(from /boot, no storage)` start and the R75 exit run in no boot. In the follow-ups.
+61. T12-m5: the brief's `ParseError` for `parse_retired` is stale (it returns `files::Line`, like every other parser).
+62. T12-m6: `xtask/src/accounts.rs` was listed in the brief but untouched (nothing needed it).
+63. T12-m7 (final fix wave): `program.rs` about lines 227-241: the `AfterMarker` and `BrokenPipe` branches answer `IO` without `undo()`. Until the loop's exit check, a query or verify in the same drain could see the unsaved change, and the comment says the failing change is not kept. Call `self.undo()`.
+64. T12-m8: a long doc line in `accountd` `main.rs`.
+
+Task 13:
+65. T13-m4: no boot step pins `/var/private` empty in a session (`ls /var/private` expecting nothing).
+66. T13-m5: the e1 and e2 boot steps had no separate RED; the xtask `main.rs` was hand-formatted (R66).
+
+Task 14:
+67. T14-m1: p4 (`cat /etc/passwd` giving `carol:1003:1003:`) plus `5 users, 6 groups (from storage)` proves persistence; an `ls -l /home` owner check would be an independent second proof (optional).
+68. T14-m2: p7 `carol` is a substring match (fine with `5 homes (0 made)`).
+69. T14-m3: the RED stopped at the `5 users` Seen, so the p4 step itself was never exercised in RED.
+70. T14-m4 (final fix wave): p3 no longer checks `sudo ls`'s exit status: a missing or refused `/var/private` would list nothing and pass. Add a `test -d` marker.

@@ -131,7 +131,7 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Account>, String> {
         if uid == 0 {
             return Err(err("uid 0 is root's"));
         }
-        // Uids 1–999 are the system's, 1000 and up people's (spec §16.2); `ramfsd` makes homes
+        // Uids 1–999 are the system's, 1000 and up people's (spec §16.2); `kurafsd` makes homes
         // only for people (final review M5).
         if uid < sumi_accounts::FIRST_PERSON {
             return Err(err("uid under 1000 is a system uid"));

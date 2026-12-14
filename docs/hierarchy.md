@@ -38,13 +38,13 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
-| `/etc` | settings people may read and change; public copies `/etc/passwd`, `/etc/group` (no hashes) | root, through `sudo`; `accountd` for its copies | Kura volume `etc` | phase 10 §10.2 [decided] |
-| `/etc/passwd`, `/etc/group` | the public copies of `accountd`'s record (`0644`), written at its every start and after each change; seeded on a new disk | `accountd` | Kura volume `etc` | phase 10 stage 3, decisions C4, C6 [decided] |
-| `/etc/console.conf` | the console settings (`0644`), seeded on a new disk from the image's `console.conf` | root, through `sudo` | Kura volume `etc` | phase 10 stage 3, decision C6 [decided] |
-| `/var/log` | logs, once a log service exists (created empty in phase 10) | the log service | Kura volume `var` | phase 10 §21.10 [proposal] |
-| `/var/state/NAME` | a service's ordinary state, readable by admins like any file | that service | Kura volume `var` | 2026-12-12 [proposal] |
-| `/var/private/NAME` | a service's **own storage** (`storage = own`): present only in that service's own view; empty in every other view, root's included | that service alone | Kura volume `service/NAME`, added to that view by `init` (Derive's `add`, Task 11) | phase 10 §10.1 [decided 2026-12-12; built in stage 3] |
-| `/var/private/accountd` | `accountd`'s record: `passwd`, `group`, `hashes`, `retired` (`0600`); a change goes through `NAME.new` and the empty marker `new.ready`; seeded on a new disk | `accountd` alone | Kura volume `service/accountd` | phase 10 stage 3, decisions C4–C6 [decided] |
+| `/etc` | settings people may read and change; public copies `/etc/passwd`, `/etc/group` (no hashes) | root, through `sudo`; `accountd` for its copies | `kurafsd` (Kura volume `etc`) | phase 10 §10.2 [decided] |
+| `/etc/passwd`, `/etc/group` | the public copies of `accountd`'s record (`0644`), written at its every start and after each change; seeded on a new disk | `accountd` | `kurafsd` (Kura volume `etc`) | phase 10 stage 3, decisions C4, C6 [decided] |
+| `/etc/console.conf` | the console settings (`0644`), seeded on a new disk from the image's `console.conf` | root, through `sudo` | `kurafsd` (Kura volume `etc`) | phase 10 stage 3, decision C6 [decided] |
+| `/var/log` | logs, once a log service exists (created empty in phase 10) | the log service | `kurafsd` (Kura volume `var`) | phase 10 §21.10 [proposal] |
+| `/var/state/NAME` | a service's ordinary state, readable by admins like any file | that service | `kurafsd` (Kura volume `var`) | 2026-12-12 [proposal] |
+| `/var/private/NAME` | a service's **own storage** (`storage = own`): present only in that service's own view; empty in every other view, root's included | that service alone | `kurafsd` (Kura volume `service/NAME`), added to that view by `init` (Derive's `add`, Task 11) | phase 10 §10.1 [decided 2026-12-12; built in stage 3] |
+| `/var/private/accountd` | `accountd`'s record: `passwd`, `group`, `hashes`, `retired` (`0600`); a change goes through `NAME.new` and the empty marker `new.ready`; seeded on a new disk | `accountd` alone | `kurafsd` (Kura volume `service/accountd`) | phase 10 stage 3, decisions C4–C6 [decided] |
 | `/var/lib` | *compatibility*: a view of `/var/state` for ported software | (as `/var/state`) | | phase 13 or later [proposal] |
 
 ## People's files and scratch
@@ -52,7 +52,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
 | `/home` | the homes, one per person (root's, `0755`) | (its entries are volumes) | `kurafsd` | 7d, phase 10 [decided] |
-| `/home/NAME` | a person's files (`0700`) | that person (F1) | Kura volume `home/NAME` | phase 10 [decided] |
+| `/home/NAME` | a person's files (`0700`) | that person (F1) | `kurafsd` (Kura volume `home/NAME`) | phase 10 [decided] |
 | `~/applications` | a person's own graphical programs, in their launcher and Files | that person | (their home) | phase 10 [decided] |
 | `~/.config` | a person's settings (`~/.config/fude/init`, `~/.config/sumi/…`) | that person | (their home) | 7e, desktop design |
 | `/tmp` | scratch, in RAM, lost at every start (`1777`) | anyone (sticky) | `ramfsd` | 7d [decided] |
@@ -63,7 +63,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 |---|---|---|---|
 | `/dev` | devices (`/dev/blk0`, `/dev/kbd0`, `/dev/rtc0`, …) | sessions keep the ones configured | phase 6 |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
-| `/admin` | administration nodes (`/admin/homes`, `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
+| `/admin` | administration nodes (`/admin/homes`, served by `kurafsd` since stage 3; `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
 | `/admin/kurafs-storage` | `kurafsd`'s storage node: opens a service's own volume (`OpenStorage`) | `init`'s alone (`sumi-config` refuses any view that keeps it, `/admin` or `/`) | phase 10 stage 3, Task 11 [decided] |
 
 ## Disks and rescue

@@ -3,7 +3,8 @@
 //! a view of `/boot`, `/sys`, `/bin`, `/svc`,
 //! `/tmp`, `/home`, `/dev` (what a session's view keeps, since phase 7.6 Task 1: it derives each
 //! root program's view from its own), `/admin/devices`, `/admin/accounts`, `/admin/homes`
-//! (phase 7.6: `ramfsd`'s homes node, in its view alone), `/admin/sessions` and
+//! (phase 7.6: the homes node, `ramfsd`'s then and `kurafsd`'s since phase 10 stage 3, in its
+//! view alone), `/admin/sessions` and
 //! `/admin/display/prompt`; it serves `/svc/privilege` ([`sumi_proto::privilege`]).
 //!
 //! 1. At start it reads `/boot/etc/policy.conf` ([`sumi_policy`]) and finds its users' and

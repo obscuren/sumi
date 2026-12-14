@@ -1,12 +1,13 @@
 //! The homes protocol (phase 7.6 spec §5.2, rulings 76-D10, 76-C8 I5 and I6), spoken with
-//! `ramfsd` on `/admin/homes`, its admin node, which only `privd`'s view keeps (invariant F1).
-//! Holding the node is the authority (N10): `ramfsd` never asks who sent a request.
+//! `kurafsd` on `/admin/homes`, its admin node, which only `privd`'s view keeps (invariant
+//! F1; `ramfsd` served it until phase 10 stage 3). Holding the node is the authority (N10):
+//! `kurafsd` never asks who sent a request.
 //!
 //! - [`MakeHome`] `{ name, uid, gid, again }` makes `/home/NAME`, owned by `uid` and `gid`,
 //!   mode `0700`, with the skeleton's files: `EXISTS` if the name is there, and also, unless
-//!   `again`, if `uid` already owns any node anywhere in `ramfsd` (I6: a uid with files left
-//!   from an earlier holder is never given to a new user; `again` is only for `privd`'s
-//!   rollback of a removal, whose user may still own files in `/tmp`).
+//!   `again`, if `uid` already owns any node anywhere in `kurafsd`'s file volumes (I6: a uid
+//!   with files left from an earlier holder is never given to a new user; `again` is only for
+//!   `privd`'s rollback of a removal, whose user may still own files in `/tmp`).
 //! - [`RemoveHome`] `{ name, uid, recursive }` checks and removes in one step: `NOT_FOUND` if
 //!   there is no such directory, `ACCESS_DENIED` if its owner is another uid, and without
 //!   `recursive` `NOT_EMPTY` unless it holds only the skeleton's directories and files, each
