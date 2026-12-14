@@ -40,20 +40,24 @@ const _: () = assert!(RESERVE_KERNEL_BYTES == OWN_KERNEL_BYTES + CONSOLES * STAR
 
 #[test]
 fn sessions_and_logind_fit_its_cap() {
-    for (name, text) in [
+    // Both stages of each (phase 10 stage 4): `logind` is a service of the second, on `/sys`.
+    for (name, first, second) in [
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
+            include_str!("../../../user/conf/services-system.conf"),
         ),
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
+            include_str!("../../../user/testconf/login-system.conf"),
         ),
     ] {
-        let config = sumi_config::parse(text).unwrap();
-        let node = config
+        let (first, second) = sumi_config::two_stage(first, second).unwrap();
+        let node = first
             .nodes
             .iter()
+            .chain(&second.nodes)
             .find(|n| n.name == "logind")
             .unwrap_or_else(|| panic!("{name}: no logind"));
         let l = &node.limits;

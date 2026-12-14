@@ -1,6 +1,7 @@
 //! The shipped configurations hold their consoles (the final fix wave, ruled (b)): every
 //! `consoled` in `services.conf` (the normal boot, 1280×800), the consoles boot's
-//! `consoles.conf` and the login boot's `login.conf` (both 1920×1200) has a `frames` cap that
+//! `consoles.conf` and the login boot's `login.conf` (both 1920×1200), each with its second
+//! stage where it has one (phase 10 stage 4: the consoles are there), has a `frames` cap that
 //! holds what it makes at start at that screen (measured: the glyph cache, the terminal with its parser, the message buffer), the
 //! `scrollback` budget of the `console.conf` the same image carries, what grows once it runs,
 //! the log screen's records, and the program itself; and the consoles' supervisor holds its
@@ -43,24 +44,46 @@ fn at_start(w: u32, h: u32, budget: usize) -> usize {
     bytes
 }
 
+/// The shipped configuration's two stages (phase 10 stage 4): the consoles are in the second,
+/// `/sys/etc/services.conf`, and the log screen in the first.
+const SHIPPED: (&str, &str) = (
+    include_str!("../../../user/conf/services.conf"),
+    include_str!("../../../user/conf/services-system.conf"),
+);
+
+/// The login boot's two stages, as [`SHIPPED`].
+const LOGIN: (&str, &str) = (
+    include_str!("../../../user/testconf/login.conf"),
+    include_str!("../../../user/testconf/login-system.conf"),
+);
+
+/// `first` and its second stage `second` (empty for a configuration of one stage), checked as
+/// one and merged, the first stage's nodes first.
+fn both(first: &str, second: &str) -> sumi_config::Config {
+    let (first, second) = sumi_config::two_stage(first, second).unwrap();
+    sumi_config::Config {
+        nodes: first.nodes.into_iter().chain(second.nodes).collect(),
+    }
+}
+
 #[test]
 fn shipped_configs_hold_their_consoles() {
-    for (name, services, console, (w, h)) in [
+    for (name, (first, second), console, (w, h)) in [
         (
             "services.conf",
-            include_str!("../../../user/conf/services.conf"),
+            SHIPPED,
             include_str!("../../../user/conf/console.conf"),
             (1280, 800),
         ),
         (
             "consoles.conf",
-            include_str!("../../../user/testconf/consoles.conf"),
+            (include_str!("../../../user/testconf/consoles.conf"), ""),
             include_str!("../../../user/testconf/console.conf"),
             (1920, 1200),
         ),
         (
             "login.conf",
-            include_str!("../../../user/testconf/login.conf"),
+            LOGIN,
             include_str!("../../../user/testconf/console.conf"),
             (1920, 1200),
         ),
@@ -71,7 +94,7 @@ fn shipped_configs_hold_their_consoles() {
         assert_eq!(errors, vec![], "{name}'s console.conf");
         let budget = settings.scrollback;
         let start = at_start(w, h, budget);
-        let config = sumi_config::parse(services).unwrap();
+        let config = both(first, second);
         let mut consoles = 0;
         let mut seen = 0;
         for node in &config.nodes {
@@ -136,21 +159,15 @@ fn shipped_configs_hold_their_consoles_jobs() {
     let slack = FULL_KERNEL_BYTES.div_ceil(MIB) * MIB - FULL_KERNEL_BYTES;
     assert!(slack < STREAM, "{slack}");
     assert_eq!(PENDING_MAX, 4);
-    for (name, services) in [
-        (
-            "services.conf",
-            include_str!("../../../user/conf/services.conf"),
-        ),
+    for (name, (first, second)) in [
+        ("services.conf", SHIPPED),
         (
             "consoles.conf",
-            include_str!("../../../user/testconf/consoles.conf"),
+            (include_str!("../../../user/testconf/consoles.conf"), ""),
         ),
-        (
-            "login.conf",
-            include_str!("../../../user/testconf/login.conf"),
-        ),
+        ("login.conf", LOGIN),
     ] {
-        let config = sumi_config::parse(services).unwrap();
+        let config = both(first, second);
         let mut caps = Vec::new();
         for node in &config.nodes {
             let console = node.program.as_deref() == Some("/boot/bin/consoled");

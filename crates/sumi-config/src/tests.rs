@@ -784,7 +784,7 @@ fn system_image_only_for_inits_children() {
             &[],
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let got: Vec<&str> = config
             .nodes
             .iter()
@@ -870,7 +870,7 @@ fn code_authority_only_for_its_holders() {
             &["kurafsd"],
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let got: Vec<&str> = config
             .nodes
             .iter()
@@ -930,7 +930,7 @@ fn process_list_only_for_privd() {
             &["privd"],
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let got: Vec<&str> = config
             .nodes
             .iter()
@@ -967,8 +967,8 @@ fn code_authority_grant_round_trips() {
 /// no `sysfsd`, and nothing there keeps either path.
 #[test]
 fn sys_and_bin_are_kurafsds() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         assert!(config.nodes.iter().all(|n| n.name != "sysfsd"));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
@@ -1253,7 +1253,7 @@ fn errors_far_down_name_their_line() {
 /// The configurations the ramdisks carry load, and say what the boots expect.
 #[test]
 fn shipped_configs_load() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let normal = shipped_normal();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(
         names,
@@ -1400,16 +1400,21 @@ fn shipped_configs_load() {
     assert_eq!(flood.args, ["flood"]);
     // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5, whose views keep the login
     // service (`logind` since plan 7d Task 4; the consoles boot's stand-in), published before
-    // them (ruling H2).
-    for (config, view) in [
-        (&normal, &["/boot", "/svc/display", "/admin/login"][..]),
-        (&consoles, &["/boot", "/svc/display", "/admin/login"][..]),
+    // them (ruling H2). The shipped supervisor's view keeps `/sys` too: its children are in
+    // the second stage, `/sys/etc/services.conf` (phase 10 stage 4, Task 9).
+    let view = &["/boot", "/svc/display", "/admin/login"][..];
+    for (config, supervisor_view) in [
+        (
+            &normal,
+            &["/boot", "/sys", "/svc/display", "/admin/login"][..],
+        ),
+        (&consoles, view),
     ] {
         let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
         assert_eq!(supervisor.kind, Kind::Supervisor);
         assert_eq!(supervisor.parent.as_deref(), Some(ROOT));
         assert_eq!(supervisor.restart, Restart::Always);
-        assert_eq!(supervisor.ns, view);
+        assert_eq!(supervisor.ns, supervisor_view);
         assert_eq!(supervisor.limits.max_priority, Some(16));
         let children: Vec<&str> = config
             .children_of("consoles")
@@ -1509,7 +1514,7 @@ fn shipped_configs_load() {
     let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
     assert_eq!(selftest.limits.frames, None);
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let login = shipped_login();
     let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
     for config in [&normal, &test, &login, &consoles] {
         reserves_fit(config, &drivers).unwrap();
@@ -1532,12 +1537,12 @@ fn shipped_configs_load() {
 /// which keeps the verify path, never the admin one, and holds no grant (plan 7d Task 4).
 #[test]
 fn accountd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let a = config.nodes.iter().find(|n| n.name == "accountd").unwrap();
         assert_eq!(a.parent.as_deref(), Some(ROOT));
-        assert_eq!(a.program.as_deref(), Some("/boot/bin/accountd"));
+        assert_eq!(a.program.as_deref(), Some("/sys/services/accountd"));
         assert_eq!(a.restart, Restart::Always);
         assert_eq!(a.grants, [Grant::Private]);
         // Its own volume and `/etc` (phase 10 stage 3, Task 11; used from Task 12 on).
@@ -1624,12 +1629,12 @@ fn accountd_is_configured() {
 /// authority (phase 7.8 Task 5): a program in `/tmp` runs from its snapshot.
 #[test]
 fn ramfsd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
         assert_eq!(r.parent.as_deref(), Some(ROOT));
-        assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
+        assert_eq!(r.program.as_deref(), Some("/sys/services/ramfsd"));
         assert_eq!(r.restart, Restart::Always);
         // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
         assert_eq!(r.grants, [Grant::CodeAuthority]);
@@ -1674,8 +1679,8 @@ fn ramfsd_is_configured() {
 /// volume `sys` at `/sys` and its directory `bin` at `/bin`: the `publish` line's final form.
 #[test]
 fn kurafsd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let k = config.nodes.iter().find(|n| n.name == "kurafsd").unwrap();
         assert_eq!(k.parent.as_deref(), Some(ROOT));
@@ -2033,8 +2038,8 @@ fn service_publish_takes_node_pairs() {
 #[test]
 fn admin_devices_only_in_privds_view() {
     const ADMIN: &str = "/admin/devices";
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let holders: Vec<&str> = config
             .nodes
@@ -2070,8 +2075,8 @@ fn admin_devices_only_in_privds_view() {
 #[test]
 fn admin_homes_only_in_privds_view() {
     const HOMES: &str = "/admin/homes";
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let holders: Vec<&str> = config
             .nodes
@@ -2122,12 +2127,12 @@ fn admin_homes_only_in_privds_view() {
 /// its caps (ruling K18), which its sessions share.
 #[test]
 fn logind_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let l = config.nodes.iter().find(|n| n.name == "logind").unwrap();
         assert_eq!(l.parent.as_deref(), Some(ROOT));
-        assert_eq!(l.program.as_deref(), Some("/boot/bin/logind"));
+        assert_eq!(l.program.as_deref(), Some("/sys/services/logind"));
         assert_eq!(l.restart, Restart::Always);
         assert_eq!(l.grants, [Grant::Job, Grant::App, Grant::IdentityAuthority]);
         assert_eq!(
@@ -2176,12 +2181,12 @@ fn logind_is_configured() {
 #[test]
 fn privd_is_configured() {
     const PROMPT: &str = "/admin/display/prompt";
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let p = config.nodes.iter().find(|n| n.name == "privd").unwrap();
         assert_eq!(p.parent.as_deref(), Some(ROOT));
-        assert_eq!(p.program.as_deref(), Some("/boot/bin/privd"));
+        assert_eq!(p.program.as_deref(), Some("/sys/services/privd"));
         assert_eq!(p.restart, Restart::Always);
         assert_eq!(p.grants, [Grant::IdentityAuthority, Grant::ProcessList]);
         assert_eq!(
@@ -2221,7 +2226,7 @@ fn privd_is_configured() {
         include_str!("../../../user/testconf/consoles.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         for node in &config.nodes {
             if node.name == "privd" {
                 continue;
@@ -2258,7 +2263,7 @@ fn identity_authority_only_logind_privd() {
             include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         for node in &config.nodes {
             if node.grants.contains(&Grant::IdentityAuthority) {
                 assert!(
@@ -2296,7 +2301,7 @@ fn display_marks_is_in_no_view() {
             include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         for node in &config.nodes {
             // The consoles boot's stand-in for `logind` (plan 7c Task 5), a service of its own
             // under `init`, keeps it as `logind` will.
@@ -2331,7 +2336,7 @@ fn display_marks_is_in_no_view() {
 #[test]
 fn display_and_log_reach_only_these_nodes() {
     let holders = |text: &str, path: &str| -> Vec<String> {
-        let config = load(text).unwrap();
+        let config = whole(text);
         config
             .nodes
             .iter()
@@ -2987,7 +2992,7 @@ fn consoles_fit_the_memory() {
             include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let mut sum = 0;
         let mut consoles = 0;
         for node in &config.nodes {
@@ -3086,7 +3091,7 @@ fn session_keeps_sys_and_bin() {
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = parse(text).unwrap();
+        let config = whole(text);
         let logind = config.nodes.iter().find(|n| n.name == "logind").unwrap();
         for keep in KEEP {
             assert!(
@@ -3114,7 +3119,7 @@ fn session_keeps_etc_and_var() {
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = parse(text).unwrap();
+        let config = whole(text);
         for name in ["logind", "privd"] {
             let node = config.nodes.iter().find(|n| n.name == name).unwrap();
             for path in ["/etc", "/var"] {
@@ -3136,7 +3141,7 @@ fn privd_view_covers_the_session_keep_list() {
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = parse(text).unwrap();
+        let config = whole(text);
         let privd = config.nodes.iter().find(|n| n.name == "privd").unwrap();
         for keep in session_view::KEEP {
             assert!(
@@ -3363,7 +3368,7 @@ fn shipped_views_keep_no_raw_disk() {
     let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0", "/dev/rtc0"]);
     let kurafsd = ("kurafsd", vec!["/dev/blk0", "/dev/rtc0"]);
     let clock = |name| (name, vec!["/dev/rtc0"]);
-    let whole = |name| (name, vec!["/dev"]);
+    let dev_whole = |name| (name, vec!["/dev"]);
     for (name, text, want, raw) in [
         (
             "services.conf",
@@ -3380,7 +3385,11 @@ fn shipped_views_keep_no_raw_disk() {
         (
             "testconf/services.conf",
             include_str!("../../../user/testconf/services.conf"),
-            vec![whole("tests"), whole("devdemo"), whole("selftest")],
+            vec![
+                dev_whole("tests"),
+                dev_whole("devdemo"),
+                dev_whole("selftest"),
+            ],
             &["tests", "devdemo", "selftest"][..],
         ),
         (
@@ -3408,7 +3417,7 @@ fn shipped_views_keep_no_raw_disk() {
             &[],
         ),
     ] {
-        let config = load(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let config = whole(text);
         let got: Vec<(&str, Vec<&str>)> = config
             .nodes
             .iter()
@@ -3580,11 +3589,22 @@ fn two_stage_raw_disk_across_stages() {
     two_stage(STAGE_ONE, &stage_two("reader", "init", "ns = /boot /sys\n")).unwrap();
 }
 
-/// P2 (Task 8): the shipped second stages, `user/conf/services-system.conf` and
-/// `user/testconf/login-system.conf`, load with their first stages.
-#[test]
-fn shipped_two_stages_load() {
-    for (first, second) in [
+/// The two shipped stages, `first` and `second`, checked as one ([`two_stage`]) and merged
+/// into one list (stage 1's nodes first): what a test of the whole shipped configuration reads
+/// since the services moved to `/sys/etc/services.conf` (phase 10 stage 4, Task 9).
+fn shipped(first: &str, second: &str) -> Config {
+    let (first, second) = two_stage(first, second).unwrap();
+    Config {
+        nodes: first.nodes.into_iter().chain(second.nodes).collect(),
+    }
+}
+
+/// A configuration file of `user/conf` or `user/testconf` as the system reads it (phase 10
+/// stage 4, Task 9): a first stage that has a second stage on `/sys` (the shipped one, and
+/// the login boot's, which the Doom boot shares) merged with it ([`shipped`]); any other file
+/// alone.
+fn whole(text: &str) -> Config {
+    const PAIRS: [(&str, &str); 2] = [
         (
             include_str!("../../../user/conf/services.conf"),
             include_str!("../../../user/conf/services-system.conf"),
@@ -3593,8 +3613,85 @@ fn shipped_two_stages_load() {
             include_str!("../../../user/testconf/login.conf"),
             include_str!("../../../user/testconf/login-system.conf"),
         ),
+    ];
+    match PAIRS.iter().find(|(first, _)| *first == text) {
+        Some((first, second)) => shipped(first, second),
+        None => load(text).unwrap(),
+    }
+}
+
+/// The shipped pair: `user/conf/services.conf` and `user/conf/services-system.conf`.
+fn shipped_normal() -> Config {
+    shipped(
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/conf/services-system.conf"),
+    )
+}
+
+/// The login boot's pair: `user/testconf/login.conf` and `user/testconf/login-system.conf`.
+fn shipped_login() -> Config {
+    shipped(
+        include_str!("../../../user/testconf/login.conf"),
+        include_str!("../../../user/testconf/login-system.conf"),
+    )
+}
+
+/// P2 (Task 8), Task 9 (R94): the shipped second stages, `user/conf/services-system.conf` and
+/// `user/testconf/login-system.conf`, load with their first stages. Stage 1 is the early set
+/// (`devd`, `dispd`, `logscreen`, `kurafsd`, which publishes `/sys`); stage 2 holds the rest,
+/// its services run from `/sys/services/NAME`, and `consoled` from `/boot`.
+#[test]
+fn shipped_two_stages_check() {
+    let names = |c: &Config| c.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+    let roots = |c: &Config| {
+        c.children_of(ROOT)
+            .map(|n| n.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let consoles = ["console1", "console2", "console3", "console4", "console5"];
+    for (first, second, extra) in [
+        (
+            include_str!("../../../user/conf/services.conf"),
+            include_str!("../../../user/conf/services-system.conf"),
+            &[][..],
+        ),
+        (
+            include_str!("../../../user/testconf/login.conf"),
+            include_str!("../../../user/testconf/login-system.conf"),
+            &["checker", "verifytest"][..],
+        ),
     ] {
-        let (first, _) = two_stage(first, second).unwrap();
+        let (first, second) = two_stage(first, second).unwrap();
         assert!(first.publishes(SYS));
+        assert_eq!(names(&first), ["devd", "dispd", "logscreen", "kurafsd"]);
+        let mut want_roots = vec!["accountd", "ramfsd", "logind", "privd", "consoles"];
+        want_roots.extend(extra);
+        assert_eq!(roots(&second), want_roots);
+        assert_eq!(
+            second
+                .children_of("consoles")
+                .map(|n| n.name.clone())
+                .collect::<Vec<_>>(),
+            consoles
+        );
+        for node in &second.nodes {
+            let program = node.program.as_deref();
+            match node.name.as_str() {
+                "accountd" | "ramfsd" | "logind" | "privd" => assert_eq!(
+                    program,
+                    Some(format!("/sys/services/{}", node.name).as_str())
+                ),
+                "consoles" => {
+                    assert_eq!(program, None);
+                    // It reads its children from `/sys/etc/services.conf`.
+                    assert!(node.view_keeps().contains(&SYS), "{:?}", node.ns);
+                }
+                name if consoles.contains(&name) => {
+                    assert_eq!(program, Some("/boot/bin/consoled"));
+                    assert!(!node.view_keeps().contains(&SYS), "{name}");
+                }
+                name => assert_eq!(program, Some(format!("/boot/bin/{name}").as_str())),
+            }
+        }
     }
 }

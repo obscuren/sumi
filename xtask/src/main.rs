@@ -679,6 +679,12 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     // `/sys` and `/bin` from the sealed volume `sys` (phase 10 stage 4, Task 7; `sysfsd`
     // before), with `/usr` and `/applications`.
     KURAFSD_SERVING,
+    // The second stage from `/sys` (Task 9, R94): `accountd`, `ramfsd`, `logind`, `privd` and
+    // the consoles' supervisor, `init`'s children there.
+    qemu::Step::Seen {
+        tag: "init",
+        text: NORMAL_SECOND_STAGE,
+    },
     qemu::Step::Seen {
         tag: "kurafsd",
         text: "homes made: 1",
@@ -698,6 +704,14 @@ const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
     text: "serving /sys /bin /usr /applications",
 };
 
+/// `init`'s line for the shipped second stage (phase 10 stage 4, Task 9, R94): its five children
+/// of `init`, `accountd`, `ramfsd`, `logind`, `privd` and `consoles`, from `/sys`.
+const NORMAL_SECOND_STAGE: &str = "second stage: 5 services from /sys/etc/services.conf";
+
+/// `init`'s line for the login boot's second stage (Task 9): the shipped five, and `checker`
+/// and `verifytest`.
+const LOGIN_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/services.conf";
+
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
 /// as amended; plan 7c ruling H1).
@@ -716,8 +730,10 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
 
 /// The no-pool boot's script (phase 10 stage 3, Task 10; ruling R49): the normal image on a
 /// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool), where `kurafsd` serves a pool in
-/// RAM instead, makes root's home in it, and the system comes up to the login prompt as on a
-/// Kura disk.
+/// RAM instead and makes root's home in it. Since phase 10 stage 4, Task 9, the second stage
+/// (the accounts, `/tmp`, the logins and the consoles) is on Kura's `/sys`, which a pool in RAM
+/// does not hold, so the script stops at `kurafsd`'s lines (ruling P3); Task 11 writes its
+/// final form.
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -733,16 +749,6 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
         tag: "kurafsd",
         text: "homes made: 1",
     },
-    // An empty storage in the pool in RAM: `/boot`'s record, saved there (decision C5).
-    qemu::Step::Seen {
-        tag: "accountd",
-        text: "1 users, 2 groups (from /boot, written to storage)",
-    },
-    qemu::Step::Seen {
-        tag: "ramfsd",
-        text: "/tmp: 64 MiB and at most 43662 files per user",
-    },
-    LOGIN_PROMPT,
 ];
 
 /// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): a pool found on
@@ -1814,6 +1820,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // `/sys` and `/bin`, which the sessions' views keep, from the sealed volume `sys` (phase
     // 10 stage 4, Task 7; the system image's file service before, phase 7.7 Task 3).
     KURAFSD_SERVING,
+    // The second stage from `/sys` (Task 9): the services, the consoles, `checker` and
+    // `verifytest`.
+    qemu::Step::Seen {
+        tag: "init",
+        text: LOGIN_SECOND_STAGE,
+    },
     // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24),
     // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
     qemu::Step::Seen {
@@ -2758,6 +2770,11 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     },
     // `/sys` and `/bin` from Kura (phase 10 stage 4, Task 7).
     KURAFSD_SERVING,
+    // The second stage from `/sys` (Task 9).
+    qemu::Step::Seen {
+        tag: "init",
+        text: LOGIN_SECOND_STAGE,
+    },
     qemu::Step::Seen {
         tag: "kurafsd",
         text: "homes made: 4",
@@ -8522,8 +8539,8 @@ mod tests {
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
     /// root's home there, with `/tmp` in `ramfsd`; the no-pool boot, on a disk of zeros, finds
-    /// none, serves a pool in RAM with root's home, and still reaches the normal boot's login
-    /// prompt; a pool found there fails it.
+    /// none and serves a pool in RAM with root's home (until stage 4, Task 9, it reached the
+    /// login prompt too; ruling P3); a pool found there fails it.
     #[test]
     fn homes_are_on_kura_with_or_without_a_pool() {
         let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
@@ -8542,8 +8559,17 @@ mod tests {
         ));
         assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
         assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "homes made: 1"));
-        let prompt = "session handed to /admin/login";
-        assert!(seen(NORMAL_NOPOOL_BOOT, "console1", prompt));
+        // Phase 10 stage 4, Task 9 (ruling P3): the second stage is on Kura's `/sys`, which a
+        // pool in RAM lacks; no step waits for a service of it (Task 11's final form).
+        for tag in ["accountd", "ramfsd", "logind", "console1"] {
+            assert!(
+                !NORMAL_NOPOOL_BOOT.iter().any(|s| matches!(
+                    s,
+                    qemu::Step::Seen { tag: t, .. } | qemu::Step::Expect { tag: t, .. } if *t == tag
+                )),
+                "{tag}"
+            );
+        }
         assert!(!seen(
             NORMAL_NOPOOL_BOOT,
             "kurafsd",
@@ -8586,6 +8612,48 @@ mod tests {
             assert!(fail.contains(&("init", "kurafsd crashed")));
             assert!(fail.contains(&("init", "kurafsd ended")));
             assert!(!fail.iter().any(|(_, text)| text.contains("sysfsd")));
+        }
+    }
+
+    /// Phase 10 stage 4, Task 9 (R94): the normal, login and fude boots wait for `init`'s
+    /// second-stage line after `kurafsd` serves `/sys`, and its count is the number of `init`'s
+    /// children in the build's second stage (`user/conf/services-system.conf`,
+    /// `user/testconf/login-system.conf`).
+    #[test]
+    fn the_second_stage_starts_from_sys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let count = |first: &str, second: &str| {
+            let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+            let (_, second) = sumi_config::two_stage(&read(first), &read(second)).unwrap();
+            second.children_of(sumi_config::ROOT).count()
+        };
+        let line = |n: usize| format!("second stage: {n} services from /sys/etc/services.conf");
+        assert_eq!(
+            NORMAL_SECOND_STAGE,
+            line(count("user/conf/services.conf", "user/conf/services-system.conf"))
+        );
+        assert_eq!(
+            LOGIN_SECOND_STAGE,
+            line(count(
+                "user/testconf/login.conf",
+                "user/testconf/login-system.conf"
+            ))
+        );
+        for (steps, text) in [
+            (NORMAL_BOOT, NORMAL_SECOND_STAGE),
+            (LOGIN_BOOT, LOGIN_SECOND_STAGE),
+            (FUDE_LOGIN, LOGIN_SECOND_STAGE),
+        ] {
+            let at = |tag: &str, want: &str| {
+                let seen = |s: &qemu::Step| {
+                    matches!(s, qemu::Step::Seen { tag: g, text: t } if *g == tag && *t == want)
+                };
+                steps
+                    .iter()
+                    .position(seen)
+                    .unwrap_or_else(|| panic!("{tag}: {want}"))
+            };
+            assert!(at("kurafsd", "serving /sys /bin /usr /applications") < at("init", text));
         }
     }
 

@@ -196,7 +196,7 @@ pub struct SysFile {
 const PROGRAM_DIRS: [&str; 3] = ["bin/", "services/", "share/test/"];
 
 /// The mode of the program or file `path` of a build in `/sys` ([`PROGRAM_DIRS`]).
-fn program_mode(path: &str) -> u16 {
+pub(crate) fn program_mode(path: &str) -> u16 {
     if PROGRAM_DIRS.iter().any(|dir| path.starts_with(dir)) {
         0o755
     } else {
@@ -410,7 +410,9 @@ pub enum Ramdisk {
     Kura,
 }
 
-/// The configuration files the ramdisk holds: `(ramdisk path, source)`.
+/// The configuration files the ramdisk holds: `(ramdisk path, source)`. `etc/services.conf` is
+/// the first stage (phase 10 stage 4, R93, R94: the early set); a build whose `/sys` is on Kura
+/// has its second stage there ([`system_config`]).
 const CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/services.conf", "user/conf/services.conf"),
     ("etc/drivers.conf", "user/conf/drivers.conf"),
@@ -801,7 +803,7 @@ fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
 /// The second stage of a build's service configuration (phase 10 stage 4, R93): its source,
 /// for the builds whose `/sys` is on Kura ([`holds_sys`]), whose first stage has `kurafsd`
 /// publish `/sys`. Doom's ramdisk is the login boot's, and so is its second stage (ruling P7).
-fn system_config(which: Ramdisk) -> Option<&'static str> {
+pub(crate) fn system_config(which: Ramdisk) -> Option<&'static str> {
     match which {
         Ramdisk::Normal => Some("user/conf/services-system.conf"),
         Ramdisk::Login | Ramdisk::Doom => Some("user/testconf/login-system.conf"),
