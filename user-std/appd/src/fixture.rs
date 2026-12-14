@@ -148,7 +148,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
             program,
             &exe,
             narrow,
-            (intent == Intent::Launch).then_some(view),
+            (intent == Intent::Launch).then_some((view, 0)),
             first,
             &mut broker,
         )
@@ -157,6 +157,10 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
             .receive(&mut broker, until)
             .map_err(|e| format!("ready {e:?}"))?;
         let resident = child.frames().map_err(err)?;
+        if intent == Intent::Launch {
+            child.restrict(0).map_err(err)?;
+            require(child.restrict(sumi_proto::app::consent::OVERLAY).is_err())?;
+        }
         for t in [first, second] {
             require(child.deliver(&mut broker).map_err(err)?)?;
             child

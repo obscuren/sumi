@@ -47,14 +47,14 @@ impl ChildJob {
         program: Program,
         name: &str,
         view: OwnedHandle,
-        window_view: Option<Handle>,
+        window_view: Option<(Handle, u16)>,
         ticket: Ticket,
         broker: &mut Broker,
     ) -> Result<Self, Error> {
         let context = ticket.startup.ok_or(Error::Invalid)?;
         let until = sumi_rt::deadline_after(appd::STARTUP);
         let (mut lease, window) = match window_view {
-            Some(view) => {
+            Some((view, _)) => {
                 let (lease, endpoint) = Lease::reserve(view, until)?;
                 (Some(lease), Some(endpoint))
             }
@@ -108,6 +108,7 @@ impl ChildJob {
         };
         if let Some(l) = &mut lease {
             l.bind(owner, until)?;
+            l.scope(window_view.ok_or(Error::Invalid)?.1, until)?;
         }
         let this = Self {
             _lease: lease,
@@ -146,6 +147,12 @@ impl ChildJob {
         } else {
             Ok(false)
         }
+    }
+    pub fn restrict(&self, mask: u16) -> Result<(), Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .scope(mask, sumi_rt::deadline_after(appd::STARTUP))
     }
     pub fn watch(&self, port: Handle, first: bool) -> Result<(), Error> {
         let key = self.instance.serial.checked_mul(2).ok_or(Error::Invalid)?;

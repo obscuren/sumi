@@ -111,7 +111,13 @@ fn run(
         match port_wait(port, until) {
             Err(Error::TimedOut) if ready => {}
             Err(e) => return Err(e),
-            Ok(p) if server.owns(p.key) => server.dispatch(&p, &mut hub),
+            Ok(p) if server.owns(p.key) => server.dispatch(
+                &p,
+                &mut hub::Dispatch {
+                    hub: &mut hub,
+                    desk: &mut desk,
+                },
+            ),
             Ok(p) if p.key != SEAT => hub.packet(&p, &mut desk, &layout, &seat),
             Ok(packet) => {
                 if packet.key != SEAT || packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {

@@ -1,7 +1,9 @@
 //! Admission is private to the broker. Each lease owns one surface family.
 //! Test controller nodes exist only in the isolated boot. A caller never proves
 //! ownership merely by possessing either end of an application connection.
+mod scope;
 use super::*;
+pub(super) use scope::Dispatch;
 use sumi_proto::window::admission::*;
 #[cfg(feature = "desktop-tests")]
 use sumi_proto::window::fixture::*;
@@ -29,6 +31,7 @@ struct Slot {
     #[cfg(feature = "desktop-tests")]
     mode: u32,
     binding: Binding,
+    scope: Option<u16>,
     client: Option<Client>,
     #[cfg(feature = "desktop-tests")]
     barrier: Option<Barrier>,
@@ -230,6 +233,7 @@ impl Hub {
                     #[cfg(feature = "desktop-tests")]
                     mode,
                     binding: reservation,
+                    scope: None,
                     client: Some(client),
                     #[cfg(feature = "desktop-tests")]
                     barrier,

@@ -159,7 +159,7 @@ impl Driver {
             let launch = || -> Result<ChildJob, Error> {
                 let narrow = own(ns::derive(self.view, &[], &[], quota_create(64)?, until)
                     .map_err(|_| Error::AccessDenied)?);
-                let window = (!matches!(open.intent, Intent::Login)).then_some(self.view);
+                let window = (!matches!(open.intent, Intent::Login)).then_some((self.view, 0));
                 let child = ChildJob::start(
                     self.parent,
                     program,

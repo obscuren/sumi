@@ -58,6 +58,23 @@ impl Lease {
             endpoint.ok_or(Error::Invalid)?,
         ))
     }
+    pub fn scope(&self, rights: u16, until: u64) -> Result<(), Error> {
+        let mut req = scope(self.binding, rights).map_err(|_| Error::Invalid)?;
+        let mut bytes = [0; 16];
+        let info = call(
+            raw(&self.connection),
+            &mut req,
+            &[],
+            &mut bytes,
+            &mut [],
+            until,
+        )?;
+        let h = Header::decode(&bytes[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
+        if info.stamp != self.server || h.ordinal != SCOPE || h.status != OK || h.flags != 0 {
+            return Err(Error::AccessDenied);
+        }
+        Ok(())
+    }
     pub fn bind(&mut self, owner: Owner, until: u64) -> Result<(), Error> {
         let b = Binding {
             app: owner.app,

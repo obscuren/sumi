@@ -347,6 +347,9 @@ impl Client {
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)
     }
+    pub fn awaiting_hello(&self) -> bool {
+        !self.hello && !self.expired()
+    }
     pub fn expired(&self) -> bool {
         !self.hello && clock_get() >= self.expires
     }
