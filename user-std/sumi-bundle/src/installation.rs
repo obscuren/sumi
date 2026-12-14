@@ -33,6 +33,40 @@ impl Registry {
             records: BTreeMap::new(),
         })
     }
+    pub fn issuer(&self) -> (u32, Digest, u64) {
+        (self.user, self.namespace, self.next)
+    }
+    pub fn entries(&self) -> impl Iterator<Item = (&Location, &Record)> {
+        self.records.iter()
+    }
+    /// Input must come from the broker's private store. Reject recovery
+    /// that could alias two installations or reuse a previously issued ID.
+    pub fn restore(
+        user: u32,
+        namespace: Digest,
+        next: u64,
+        records: Vec<(Location, Record)>,
+    ) -> Result<Self> {
+        if records.len() > 2 * MAX_ENTRIES || next < records.len() as u64 {
+            return Err(Error::Limit);
+        }
+        let mut reg = Self::new(user, namespace)?;
+        reg.next = next;
+        let mut seen = std::collections::BTreeSet::new();
+        for (at, r) in records {
+            if r.id.len() > 128
+                || !r.id.contains('.')
+                || !r.id.split('.').all(crate::token)
+                || r.installation == [0; 32]
+                || !seen.insert(r.installation)
+                || Location::new(at.origin, &at.directory)? != at
+                || reg.records.insert(at, r).is_some()
+            {
+                return Err(Error::Invalid("installation record"));
+            }
+        }
+        Ok(reg)
+    }
     pub fn get(&self, at: &Location) -> Option<&Record> {
         self.records.get(at)
     }

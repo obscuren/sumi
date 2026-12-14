@@ -175,6 +175,13 @@ exist only in the isolated boot. This proves display ownership and
 routing. C3 must still demonstrate actual grant enforcement, persistence
 and revocation for the verified code.
 
+**C3a checkpoint.** The private policy file stores one issuer, installation
+records and supported approvals and denials in a single versioned image.
+Four additional tests exercise corrupt, truncated, cross-user and orphan
+records, duplicate identities and atomic file replacement. These passed
+alongside the previous 18 broker tests and Clippy. The Sumi cross-build
+passed. Kura sync and restart evidence follows separately.
+
 ## D. Files and execution isolation
 
 1. [ ] Verify stage 4 dependencies against the actual integration tree.

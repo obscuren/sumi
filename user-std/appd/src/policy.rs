@@ -1,5 +1,6 @@
 //! Consent decisions never depend on an app's display strings. Only the
 //! broker constructs requests from verified manifests and caller grants.
+pub mod store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::app::Instance;

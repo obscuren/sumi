@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! A single owner serialises reservations for one authenticated session.
 //! Tickets remain charged until the waiting caller takes its outcome.
 pub mod policy;
