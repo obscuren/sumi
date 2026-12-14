@@ -30,6 +30,8 @@ const _: () = assert!(OPENS_PER_APP * CONN_COST_MAX * 64 <= 32768 * 4096 / 4);
 
 /// The node the homes connection is opened on (`admin:/admin/homes`).
 const ADMIN_NODE: &str = "admin";
+/// The node the storage connections are opened on (`storage:/admin/kurafs-storage`, Task 11).
+const STORAGE_NODE: &str = "storage";
 /// The nodes of the tree its supervisor publishes: `/home` and the volumes `etc` and `var`.
 const TREE_NODES: [&str; 3] = ["home", "etc", "var"];
 
@@ -42,6 +44,11 @@ pub enum At {
     AdminNode,
     /// A homes connection (phase 7.6): `MAKE_HOME` and `REMOVE_HOME`, no tree behind it.
     Homes,
+    /// The `storage` node (Task 11): only opens of `""`, which are storage connections.
+    StorageNode,
+    /// A storage connection (Task 11): `OPEN_STORAGE` only, no tree behind it. Only `init`'s
+    /// view keeps the node (`sumi-config`), and holding it is the authority (N10).
+    Storage,
     /// A directory or file of the tree.
     Tree(Node),
 }
@@ -69,6 +76,13 @@ impl Conn {
             write: false,
         }
     }
+}
+
+/// What `kurafsd` serves a storage end as once its server adopted it (`Server::adopt_node`,
+/// Task 11): a tree node connection on the volume's root `node`, as the published `home`,
+/// `etc` and `var` are, so the opens on it act as the stamp `nsd` forwarded with each.
+pub fn storage_node(node: Node) -> Conn {
+    Conn::bare(At::TreeNode(node), kind::DIR)
 }
 
 /// An open the server admitted (`sumi_rt::serve::OpenRequest`'s fields; that type compiles
@@ -108,10 +122,10 @@ pub fn open<D: Disk>(
             if open.flags != NODE || open.on_behalf_of.is_some() {
                 return Err(NOT_FOUND);
             }
-            let conn = if open.path == ADMIN_NODE {
-                Conn::bare(At::AdminNode, kind::SERVICE)
-            } else {
-                Conn::bare(At::TreeNode(tree_node(fs, open.path)?), kind::DIR)
+            let conn = match open.path {
+                ADMIN_NODE => Conn::bare(At::AdminNode, kind::SERVICE),
+                STORAGE_NODE => Conn::bare(At::StorageNode, kind::SERVICE),
+                name => Conn::bare(At::TreeNode(tree_node(fs, name)?), kind::DIR),
             };
             heap_room()?;
             let kind = conn.kind;
@@ -122,9 +136,10 @@ pub fn open<D: Disk>(
         Some(from) => {
             let base = conns.get(&from).ok_or(NOT_FOUND)?;
             match base.at {
-                // The homes node: only an open of `""` on it, a homes connection; the write
-                // flags a service that writes no file ignores are refused.
-                At::AdminNode => {
+                // The homes node and the storage node: only an open of `""` on each, a homes
+                // or a storage connection; the write flags a service that writes no file
+                // ignores are refused.
+                node @ (At::AdminNode | At::StorageNode) => {
                     if !open.path.is_empty() {
                         return Err(NOT_FOUND);
                     }
@@ -132,10 +147,15 @@ pub fn open<D: Disk>(
                         return Err(status);
                     }
                     heap_room()?;
-                    conns.insert(open.conn, Conn::bare(At::Homes, kind::SERVICE));
+                    let at = if node == At::AdminNode {
+                        At::Homes
+                    } else {
+                        At::Storage
+                    };
+                    conns.insert(open.conn, Conn::bare(at, kind::SERVICE));
                     return Ok(kind::SERVICE);
                 }
-                At::Homes => return Err(NOT_FOUND),
+                At::Homes | At::Storage => return Err(NOT_FOUND),
                 _ if base.kind != kind::DIR => return Err(NOT_DIR),
                 At::TreeNode(node) => (node, Who::for_open(&base.who, true, open.on_behalf_of)),
                 At::Tree(node) => (node, Who::for_open(&base.who, false, open.on_behalf_of)),
@@ -290,6 +310,73 @@ mod tests {
             .unwrap();
         fs.pool_mut().commit(NOW).unwrap();
         fs
+    }
+
+    /// An open on `conns`' connection `from` (`None`: `outgoing`).
+    fn open_on(
+        fs: &mut Fs<SimDisk>,
+        conns: &mut BTreeMap<u64, Conn>,
+        from: Option<u64>,
+        conn: u64,
+        path: &str,
+        flags: u32,
+        on_behalf_of: Option<&Stamp>,
+    ) -> Result<u32, Status> {
+        let args = OpenArgs {
+            from,
+            conn,
+            path,
+            flags,
+            mode: 0o600,
+            on_behalf_of,
+        };
+        open(fs, conns, &args, || NOW)
+    }
+
+    /// Task 11: the node `storage` (a `NODE` open on `outgoing`) takes only opens of `""`
+    /// without write flags, each a storage connection, on which nothing opens. A storage end
+    /// served as [`storage_node`] is a tree node connection on the volume's root: an open on it
+    /// acts as the stamp `nsd` forwarded (root may make a file in the root's `0700` volume),
+    /// and as `nobody` without one (refused).
+    #[test]
+    fn storage_node_opens() {
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        let root = stamp(CLIENT, 0, 0);
+        let got = open_on(&mut fs, &mut conns, None, 1, "storage", NODE, None);
+        assert_eq!(got, Ok(kind::SERVICE));
+        assert_eq!(conns[&1].at, At::StorageNode);
+        let got = open_on(&mut fs, &mut conns, Some(1), 2, "", 0, Some(&root));
+        assert_eq!(got, Ok(kind::SERVICE));
+        assert_eq!(conns[&2].at, At::Storage);
+        for (path, flags) in [("x", 0), ("", WRITE)] {
+            let got = open_on(&mut fs, &mut conns, Some(1), 3, path, flags, Some(&root));
+            assert!(got.is_err(), "{path:?} {flags:#x}");
+        }
+        let got = open_on(&mut fs, &mut conns, Some(2), 3, "", 0, Some(&root));
+        assert_eq!(got, Err(NOT_FOUND));
+        assert!(!conns.contains_key(&3));
+        let node = fs.open_storage("svc", NOW).unwrap();
+        conns.insert(4, storage_node(node));
+        assert_eq!(
+            (conns[&4].at, conns[&4].kind),
+            (At::TreeNode(node), kind::DIR)
+        );
+        let got = open_on(
+            &mut fs,
+            &mut conns,
+            Some(4),
+            5,
+            "x",
+            WRITE | CREATE,
+            Some(&root),
+        );
+        assert_eq!(got, Ok(kind::FILE));
+        assert_eq!(conns[&5].who.uid, 0);
+        let got = open_on(&mut fs, &mut conns, Some(4), 6, "y", WRITE | CREATE, None);
+        assert_eq!(got, Err(from_error(Error::AccessDenied)));
+        let got = open_on(&mut fs, &mut conns, Some(4), 6, "", 0, Some(&root));
+        assert_eq!(got, Ok(kind::DIR));
     }
 
     /// Item 7: the heap one open connection costs `kurafsd`, measured with a counting

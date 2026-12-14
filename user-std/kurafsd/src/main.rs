@@ -18,8 +18,14 @@
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `{h} homes ({m} made)`.
-//! 3. **Serving.** Its supervisor publishes the nodes `home`, `etc`, `var` (the tree) and
-//!    `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s: phase 7.6). The
+//! 3. **Serving.** Its supervisor publishes the nodes `home`, `etc`, `var` (the tree),
+//!    `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s: phase 7.6) and
+//!    `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on it, `init` sends
+//!    `OpenStorage { name }` with the server end of a new channel for each service with
+//!    `storage = own`; `kurafsd` makes the `Service` volume `service/NAME` (`0/0/0o700`) if it
+//!    is missing and serves the end as a node connection on that volume's root
+//!    (`Server::adopt_node`, trusted as `home` is: `init` gives the client end to `nsd` as an
+//!    add of the service's view, at `/var/private/NAME`): `storage for {name} opened`. The
 //!    identity of each connection is `ramfsd`'s rule (`Who::for_open`): the trusted stamp of
 //!    an open on a node connection, else the held connection's own. Root is not special: every
 //!    check is F1's (`sumi_ramfs::check_mode`). A connection reads or writes a file only if it
@@ -394,7 +400,11 @@ mod program {
                 cadence.watched = false;
                 cadence.armed = None;
             }
-            key if server.owns(key) => server.dispatch(packet, k),
+            key if server.owns(key) => {
+                server.dispatch(packet, k);
+                // Storage ends its request opened, served before any other packet.
+                k.adopt_storage(server);
+            }
             _ => {}
         }
     }
@@ -486,6 +496,7 @@ mod program {
             conns: BTreeMap::new(),
             code,
             syncs: Vec::new(),
+            adopting: Vec::new(),
         };
         let mut cadence = Cadence {
             port,

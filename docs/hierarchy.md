@@ -41,7 +41,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 | `/etc` | settings people may read and change; public copies `/etc/passwd`, `/etc/group` (no hashes) | root, through `sudo`; `accountd` for its copies | Kura volume `etc` | phase 10 §10.2 [decided] |
 | `/var/log` | logs, once a log service exists (created empty in phase 10) | the log service | Kura volume `var` | phase 10 §21.10 [proposal] |
 | `/var/state/NAME` | a service's ordinary state, readable by admins like any file | that service | Kura volume `var` | 2026-12-12 [proposal] |
-| `/var/private/NAME` | a service's **own storage**: present only in that service's own view; empty in every other view, root's included | that service alone | Kura volume `service/NAME` | phase 10 §10.1 [decided 2026-12-12] |
+| `/var/private/NAME` | a service's **own storage** (`storage = own`): present only in that service's own view; empty in every other view, root's included | that service alone | Kura volume `service/NAME`, added to that view by `init` (Derive's `add`, Task 11) | phase 10 §10.1 [decided 2026-12-12; built in stage 3] |
 | `/var/lib` | *compatibility*: a view of `/var/state` for ported software | (as `/var/state`) | | phase 13 or later [proposal] |
 
 ## People's files and scratch
@@ -61,6 +61,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 | `/dev` | devices (`/dev/blk0`, `/dev/kbd0`, `/dev/rtc0`, …) | sessions keep the ones configured | phase 6 |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
 | `/admin` | administration nodes (`/admin/homes`, `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
+| `/admin/kurafs-storage` | `kurafsd`'s storage node: opens a service's own volume (`OpenStorage`) | `init`'s alone (`sumi-config` refuses any view that keeps it, `/admin` or `/`) | phase 10 stage 3, Task 11 [decided] |
 
 ## Disks and rescue
 

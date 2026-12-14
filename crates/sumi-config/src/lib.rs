@@ -52,6 +52,18 @@ pub const BOOT: &str = "/boot";
 pub const DEV: &str = "/dev";
 /// The longest node name, in bytes.
 pub const NAME_LEN_MAX: usize = 32;
+/// Where the storage node is published (phase 10 stage 3, Task 11): `kurafsd`'s node `storage`,
+/// on which `init` opens each `storage = own` service's volume. Only `init`'s view keeps it:
+/// [`Config::check`] refuses any node whose view keeps it, `/admin` or `/`.
+pub const STORAGE_NODE: &str = "/admin/kurafs-storage";
+/// Where a service's own volume appears in its view: this and its node name
+/// (`/var/private/NAME`), added by `init` with Derive's `add` (decision C1).
+pub const STORAGE_VIEW_PREFIX: &str = "/var/private/";
+/// The node name the storage node is published under (`publish = storage:/admin/kurafs-storage`).
+const STORAGE_NODE_NAME: &str = "storage";
+/// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
+/// path, which Derive refuses (`BAD_PATH`).
+const STORAGE_VIEW_TOP: &str = "/var";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -200,6 +212,14 @@ impl Grant {
     }
 }
 
+/// A service's own storage (phase 10 stage 3, Task 11; KuraFS spec §10.1): `storage = own`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Storage {
+    /// A Kura volume of its own, `service/NAME` in `kurafsd`'s pool, which `init` adds to its
+    /// view at `/var/private/NAME` and hands over as the start handle `storage`.
+    Own,
+}
+
 /// The devices a driver is for (§13.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Match {
@@ -307,6 +327,7 @@ pub struct KeyLines {
     pub grants: u32,
     pub limits: u32,
     pub keep_reserve: u32,
+    pub storage: u32,
 }
 
 /// One section of a configuration.
@@ -344,6 +365,10 @@ pub struct Node {
     /// find the reserve again (spec §21 item 8). It needs a reserve in `limits`. The held job
     /// would be closed when a node is removed (nodes are never removed today).
     pub keep_reserve: bool,
+    /// A service's `storage = own` (phase 10 stage 3, Task 11): `init`'s direct children only,
+    /// with an earlier node publishing `storage:` at [`STORAGE_NODE`], and no keep at or inside
+    /// `/var` (see [`Config::check`]).
+    pub storage: Option<Storage>,
     /// A driver's `match`.
     pub matches: Option<Match>,
     pub key_lines: KeyLines,
@@ -417,10 +442,11 @@ enum Key {
     Match,
     Args,
     KeepReserve,
+    Storage,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 15] = [
+    const ALL: [(&'static str, Key); 16] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -436,6 +462,7 @@ impl Key {
         ("match", Key::Match),
         ("args", Key::Args),
         ("keep_reserve", Key::KeepReserve),
+        ("storage", Key::Storage),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -444,12 +471,12 @@ impl Key {
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
     /// `program` and no `args`; only drivers `match`; drivers get an empty namespace, no grants
-    /// and no `args`. A driver takes `parent` in the grammar only so that `check_drivers` can
-    /// name the line.
+    /// and no `args`; only services take `keep_reserve` and `storage`. A driver takes `parent`
+    /// in the grammar only so that `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Args | Key::KeepReserve, k) => k == Kind::Service,
+            (Key::Args | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
             (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
@@ -732,6 +759,13 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.keep_reserve = line;
         }
+        Key::Storage => {
+            node.storage = match value {
+                "own" => Some(Storage::Own),
+                _ => return Err(format!("bad storage \"{value}\" (own)")),
+            };
+            lines.storage = line;
+        }
     }
     Ok(())
 }
@@ -888,7 +922,12 @@ impl Config {
     ///   and `Derive` cannot keep what another server holds (`NOT_FOUND` at start);
     /// - `bind` at or below, and each `publish` path below, the parent's bind scope;
     /// - no `publish` path equal to, inside or above another node's (two services would fight
-    ///   over one mount, or one would bind inside the other's).
+    ///   over one mount, or one would bind inside the other's);
+    /// - no view keeps [`STORAGE_NODE`], `/admin` or `/` (only `init`'s view reaches the storage
+    ///   node: phase 10 stage 3, decision C2);
+    /// - `storage` only for `init`'s direct children, with an earlier node publishing the node
+    ///   `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var` (the add at
+    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it).
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
@@ -959,6 +998,7 @@ impl Config {
                 );
             }
             check_keeps(node, &parent, &self.nodes)?;
+            check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
                 Parent::Supervisor(p) => (p.name.as_str(), p.bind.as_deref()),
@@ -1120,8 +1160,51 @@ fn check_publish_overlap(node: &Node, earlier: &[Node]) -> Result<(), ConfigErro
     Ok(())
 }
 
-/// The node's view: at most [`KEEP_MAX`] keeps, none inside another, none strictly below
-/// `/boot` or a path one of `all` publishes (mounts: `Derive` cannot keep what another server
+/// A node's `storage` (decision C2): only below `init`, with an earlier node that publishes
+/// the node `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var`.
+fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(), ConfigError> {
+    if node.storage.is_none() {
+        return Ok(());
+    }
+    let line = node.at(node.key_lines.storage);
+    if let Parent::Supervisor(_) = parent {
+        return error(
+            line,
+            format!("storage is only for {ROOT}'s direct children"),
+        );
+    }
+    let published = earlier.iter().any(|n| {
+        n.publish
+            .iter()
+            .any(|(name, path)| name == STORAGE_NODE_NAME && path == STORAGE_NODE)
+    });
+    if !published {
+        return error(
+            line,
+            format!(
+                "storage needs an earlier node that publishes {STORAGE_NODE_NAME}:{STORAGE_NODE}"
+            ),
+        );
+    }
+    let keeps = node.view_keeps();
+    if let Some(k) = keeps
+        .iter()
+        .find(|k| inside(k, STORAGE_VIEW_TOP) || inside(STORAGE_VIEW_TOP, k))
+    {
+        return error(
+            node.at(node.key_lines.ns),
+            format!(
+                "storage and an ns path in {STORAGE_VIEW_TOP} (\"{k}\"): the storage is added \
+                 at {STORAGE_VIEW_PREFIX}{}",
+                node.name
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// The node's view: at most [`KEEP_MAX`] keeps, none holding [`STORAGE_NODE`], none inside
+/// another, none strictly below `/boot` or a path one of `all` publishes (mounts: `Derive` cannot keep what another server
 /// holds), each in its parent's view.
 fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), ConfigError> {
     let line = node.at(node.key_lines.ns);
@@ -1130,6 +1213,13 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
         return error(line, format!("too many ns paths (at most {KEEP_MAX})"));
     }
     for k in &keeps {
+        // Only `init`'s view reaches the storage node (decision C2).
+        if inside(STORAGE_NODE, k) {
+            return error(
+                line,
+                format!("ns path \"{k}\" holds {STORAGE_NODE}, which only {ROOT}'s view keeps"),
+            );
+        }
         if below(k, BOOT) {
             return error(
                 line,

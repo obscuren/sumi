@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use sumi_kurafs_serve::{Fs, Node, SkelEntry};
+use sumi_kurafs_serve::{Fs, Node, STORAGE_PREFIX, SkelEntry};
 use sumi_proto::dir::{self, Entry, Mkdir, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
     self, GetSnapshot, GetSnapshotReply, READ_MAX, Read, ReadReply, SET_TIMES_NOW, SetSize,
@@ -12,15 +12,16 @@ use sumi_proto::file::{
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
+use sumi_proto::storage::{OPEN_STORAGE, OpenStorage};
 use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
-use sumi_rt::serve::{Handler, OpenRequest, Reply};
+use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze, vmo_write,
 };
 
-use crate::open::{At, Conn, OpenArgs};
+use crate::open::{At, Conn, OpenArgs, storage_node};
 use crate::{PoolDisk, now};
 
 fn close(handles: &[Handle]) {
@@ -40,6 +41,19 @@ pub struct Kurafsd {
     pub code: Option<Handle>,
     /// The `SYNC`s waiting for the commit after the drain, and their headers.
     pub syncs: Vec<(u64, Header)>,
+    /// The storage ends an `OPEN_STORAGE` opened, waiting for the server to adopt them
+    /// ([`Kurafsd::adopt_storage`], right after the request's packet).
+    pub adopting: Vec<Adopting>,
+}
+
+/// A storage end to serve (Task 11): the storage connection `conn` and the request's
+/// `header` it answers, the end, the service's name and its volume's root.
+pub struct Adopting {
+    conn: u64,
+    header: Header,
+    end: Handle,
+    name: String,
+    node: Node,
 }
 
 /// A whole reply with the request's `txid`: `len` bytes at most, written by `encode`; a status
@@ -164,6 +178,84 @@ impl Kurafsd {
             _ => Err(UNSUPPORTED),
         };
         status(header, done.and_then(|r| r))
+    }
+
+    /// A storage connection's request (Task 11): `OPEN_STORAGE` with its one handle (closed on
+    /// any refusal), anything else `UNSUPPORTED`. Holding the connection is the authority
+    /// (N10). The volume `service/NAME` is made only if it is missing, a change through
+    /// `with_room`; opening one that is there changes nothing (no commit comes of it). The end
+    /// then waits in `adopting` for [`Kurafsd::adopt_storage`], which answers (`None` here).
+    fn storage_request(
+        &mut self,
+        conn: u64,
+        header: &Header,
+        msg: &[u8],
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        if header.ordinal != OPEN_STORAGE {
+            close(handles);
+            return Some(Reply::status(header, UNSUPPORTED));
+        }
+        let (request, end) = match (OpenStorage::decode(msg), handles) {
+            (Ok(request), &[end]) => (request, end),
+            (Err(s), _) => {
+                close(handles);
+                return Some(Reply::status(header, s));
+            }
+            (Ok(_), _) => {
+                close(handles);
+                return Some(Reply::status(header, BAD_MESSAGE));
+            }
+        };
+        let t = now();
+        let name = request.name;
+        let volume = format!("{STORAGE_PREFIX}{name}");
+        let there = matches!(self.fs.pool_mut().volume(&volume), Ok(Some(_)));
+        let opened = if there {
+            self.fs.open_storage(name, t)
+        } else {
+            self.fs.with_room(t, |fs| fs.open_storage(name, t))
+        };
+        match opened {
+            Ok(node) => {
+                self.adopting.push(Adopting {
+                    conn,
+                    header: *header,
+                    end,
+                    name: name.to_string(),
+                    node,
+                });
+                None
+            }
+            Err(s) => {
+                close(&[end]);
+                self.say(format_args!("storage for {name}: {}", StatusName(s)));
+                Some(Reply::status(header, s))
+            }
+        }
+    }
+
+    /// Serves the storage ends the last packet's request opened (Task 11), each as a node
+    /// connection on its volume's root (`Server::adopt_node`, counted for the storage
+    /// connection's app: `init`'s), and answers each request: `storage for {name} opened`, or
+    /// the adoption's status with the end closed.
+    pub fn adopt_storage(&mut self, server: &mut Server) {
+        for a in std::mem::take(&mut self.adopting) {
+            let key = server.next_key();
+            let status = match server.adopt_node(a.end, a.conn) {
+                Ok(()) => {
+                    self.conns.insert(key, storage_node(a.node));
+                    self.say(format_args!("storage for {} opened", a.name));
+                    OK
+                }
+                Err(s) => {
+                    close(&[a.end]);
+                    self.say(format_args!("storage for {}: {}", a.name, StatusName(s)));
+                    s
+                }
+            };
+            server.send_reply(a.conn, Reply::status(&a.header, status), self);
+        }
     }
 
     fn stat(&mut self, node: Node, header: &Header, msg: &[u8]) -> Reply {
@@ -357,10 +449,11 @@ impl Handler for Kurafsd {
             return None;
         };
         let tree = matches!(c.at, At::Tree(_));
-        // Only a file's `GetSnapshot` carries a handle (its quota); any other request's are
-        // closed unread.
+        // Only a file's `GetSnapshot` carries a handle (its quota), and a storage connection's
+        // requests theirs (`OPEN_STORAGE`'s end); any other request's are closed unread.
         let snapshot = tree && c.kind == kind::FILE && header.ordinal == file::GET_SNAPSHOT;
-        if !snapshot {
+        let storage = c.at == At::Storage;
+        if !snapshot && !storage {
             close(handles);
         }
         // Requests that may grow the heap find room first (a heap that cannot grow answers
@@ -368,17 +461,21 @@ impl Handler for Kurafsd {
         let probed = match c.at {
             At::Tree(_) if needs_heap_room(c.kind, header.ordinal) => heap_room(),
             At::Homes if header.ordinal == MAKE_HOME => heap_room(),
+            At::Storage if header.ordinal == OPEN_STORAGE => heap_room(),
             _ => Ok(()),
         };
         let reply = match (probed, c.at) {
             (Err(s), _) => {
-                if snapshot {
+                if snapshot || storage {
                     close(handles);
                 }
                 Some(Reply::status(&header, s))
             }
             (Ok(()), At::Homes) => Some(self.homes_request(&header, msg)),
-            (Ok(()), At::TreeNode(_) | At::AdminNode) => Some(Reply::status(&header, UNSUPPORTED)),
+            (Ok(()), At::Storage) => self.storage_request(conn, &header, msg, handles),
+            (Ok(()), At::TreeNode(_) | At::AdminNode | At::StorageNode) => {
+                Some(Reply::status(&header, UNSUPPORTED))
+            }
             (Ok(()), At::Tree(node)) if c.kind == kind::DIR => {
                 Some(self.dir_request(node, &c.who, &header, msg))
             }

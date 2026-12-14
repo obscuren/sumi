@@ -201,8 +201,9 @@ fn supervisor_view_keeps_boot_once() {
     assert_eq!(config.nodes[0].view_keeps(), ["/svc", "/boot"]);
     let config = load(&under_supervisor("", "")).unwrap();
     assert_eq!(config.nodes[0].view_keeps(), ["/boot"]);
-    // `/` already covers `/boot`: adding it would nest two keep paths.
-    let config = load(&under_supervisor("ns = /", "")).unwrap();
+    // `/` already covers `/boot`: adding it would nest two keep paths. (Parsed only: `check`
+    // refuses a view that keeps `/`, which holds the storage node.)
+    let config = parse(&under_supervisor("ns = /", "")).unwrap();
     assert_eq!(config.nodes[0].view_keeps(), ["/"]);
     // A service gets nothing it did not ask for.
     let config = load("[service a]\nparent = init\nprogram = /boot/bin/a\n").unwrap();
@@ -1530,7 +1531,9 @@ fn accountd_is_configured() {
         assert_eq!(a.program.as_deref(), Some("/boot/bin/accountd"));
         assert_eq!(a.restart, Restart::Always);
         assert_eq!(a.grants, [Grant::Private]);
-        assert_eq!(a.ns, ["/boot"]);
+        // Its own volume and `/etc` (phase 10 stage 3, Task 11; used from Task 12 on).
+        assert_eq!(a.ns, ["/boot", "/etc"]);
+        assert_eq!(a.storage, Some(Storage::Own));
         assert_eq!(
             a.publish,
             [
@@ -1658,7 +1661,7 @@ fn ramfsd_is_configured() {
 /// program copied into `~` runs from its snapshot), restarts always, keeps its reserve across
 /// restarts, and starts after `devd` (`/dev/blk0`) and `sysfsd`, before `accountd` and
 /// `ramfsd` (decision C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly
-/// `/tmp`. Until Task 11 serves it, the storage node is not published.
+/// `/tmp`. Since Task 11 it publishes the storage node, `storage:/admin/kurafs-storage`.
 #[test]
 fn kurafsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1678,7 +1681,8 @@ fn kurafsd_is_configured() {
                 ("home".to_string(), "/home".to_string()),
                 ("etc".to_string(), "/etc".to_string()),
                 ("var".to_string(), "/var".to_string()),
-                ("admin".to_string(), "/admin/homes".to_string())
+                ("admin".to_string(), "/admin/homes".to_string()),
+                ("storage".to_string(), STORAGE_NODE.to_string())
             ]
         );
         assert_eq!(k.limits.frames, Some(Amount::Exact(32768)));
@@ -3058,4 +3062,119 @@ fn privd_view_covers_the_session_keep_list() {
             );
         }
     }
+}
+
+/// The storage publisher every storage test starts with (lines 1–4): a service below `init`
+/// that publishes `storage:` at [`STORAGE_NODE`].
+const STORAGE_PUBLISHER: &str = "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\n\
+                                 publish = storage:/admin/kurafs-storage\n";
+
+/// Service storage (phase 10 stage 3, Task 11, decision C2): `storage = own` parses to
+/// [`Storage::Own`], and only `init`'s direct children take it; a service below a supervisor
+/// is refused at its `storage` line, and supervisors and drivers do not take the key at all.
+#[test]
+fn storage_only_for_inits_children() {
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = own\n"
+    );
+    let config = load(&text).unwrap();
+    assert_eq!(config.nodes[1].storage, Some(Storage::Own));
+    assert_eq!(config.nodes[0].storage, None);
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[supervisor s]\nparent = init\n\n\
+         [service a]\nparent = s\nprogram = /boot/bin/a\nstorage = own\n"
+    );
+    fails(
+        load(&text),
+        12,
+        "storage is only for init's direct children",
+    );
+    fails(
+        parse("[supervisor s]\nparent = init\nstorage = own\n"),
+        3,
+        "key \"storage\" is not allowed in a supervisor",
+    );
+    fails(
+        parse("[driver d]\nmatch = isa:d\nprogram = /boot/bin/d\nstorage = own\n"),
+        4,
+        "key \"storage\" is not allowed in a driver",
+    );
+}
+
+/// C2: a node with `storage` needs an earlier node that publishes the node `storage` at
+/// [`STORAGE_NODE`]: none, a later one, another node name there, or `storage:` elsewhere is
+/// refused.
+#[test]
+fn storage_needs_a_storage_publisher() {
+    let user = "[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = own\n";
+    let need = "storage needs an earlier node that publishes storage:/admin/kurafs-storage";
+    fails(load(user), 4, need);
+    fails(load(&format!("{user}\n{STORAGE_PUBLISHER}")), 4, need);
+    let other = "[service k]\nparent = init\nprogram = /boot/bin/k\n\
+                 publish = admin:/admin/kurafs-storage\n";
+    fails(load(&format!("{other}\n{user}")), 9, need);
+    let elsewhere = "[service k]\nparent = init\nprogram = /boot/bin/k\n\
+                     publish = storage:/admin/storage\n";
+    fails(load(&format!("{elsewhere}\n{user}")), 9, need);
+    assert!(load(&format!("{STORAGE_PUBLISHER}\n{user}")).is_ok());
+}
+
+/// C2: `storage` takes `own` and nothing else (a size such as `own 16M` is not built).
+#[test]
+fn storage_takes_only_own() {
+    for bad in ["own 16M", "shared", "own own", "yes", "Own"] {
+        let text = format!("[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = {bad}\n");
+        fails(parse(&text), 4, &format!("bad storage \"{bad}\" (own)"));
+    }
+    let text = "[service a]\nstorage = own\nstorage = own\n";
+    fails(parse(text), 3, "duplicate key \"storage\"");
+}
+
+/// C2: no node's view keeps [`STORAGE_NODE`], `/admin` (above it) or `/`, whether or not any
+/// node publishes it, and whatever the node is: only `init`'s view reaches the storage node.
+#[test]
+fn nobody_keeps_the_storage_node() {
+    for keep in ["/admin", "/", "/admin/kurafs-storage"] {
+        let text = format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\nns = {keep}\n"
+        );
+        fails(load(&text), 9, "holds /admin/kurafs-storage");
+        let text =
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /boot {keep}\n");
+        fails(load(&text), 4, "holds /admin/kurafs-storage");
+        let text = format!("[supervisor s]\nparent = init\nns = {keep}\n");
+        fails(load(&text), 3, "holds /admin/kurafs-storage");
+    }
+    // Beside it is fine.
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+         ns = /admin/homes /admin/kurafs\n"
+    );
+    assert!(load(&text).is_ok());
+}
+
+/// C2: a node with `storage` keeps neither `/var` nor a path inside it: the add at
+/// `/var/private/NAME` would be inside a kept path, which Derive refuses (`BAD_PATH`). A node
+/// without `storage` may keep them.
+#[test]
+fn storage_and_var_do_not_mix() {
+    for keep in ["/var", "/var/log", "/var/private", "/var/private/a"] {
+        let text = format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+             storage = own\nns = /boot {keep}\n"
+        );
+        fails(load(&text), 10, "storage and an ns path in /var");
+        let text = format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+             ns = /boot {keep}\n"
+        );
+        assert!(load(&text).is_ok(), "{keep}");
+    }
+    let text = format!(
+        "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
+         storage = own\nns = /boot /etc /varx\n"
+    );
+    assert!(load(&text).is_ok());
+    assert_eq!(STORAGE_VIEW_PREFIX, "/var/private/");
+    assert_eq!(STORAGE_NODE, "/admin/kurafs-storage");
 }

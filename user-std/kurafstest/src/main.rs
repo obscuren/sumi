@@ -4,11 +4,17 @@
 //! for first (`kurafsd` makes it at start).
 //!
 //! - **The first boot** (no `data` yet): writes `data` ([`DATA_LEN`] bytes of [`pattern`]) and
-//!   `note` ([`NOTE_1`]) and `sync_all`s both: `wrote and synced`. Then writes `uncommitted`
-//!   ([`UNCOMMITTED_LEN`] bytes of [`UNCOMMITTED_BYTE`]) with no sync: `uncommitted change
-//!   made`, and waits for ever, while xtask kills QEMU: the cut.
+//!   `note` ([`NOTE_1`]) and `sync_all`s both: `wrote and synced`. Then its own storage (Task
+//!   11, `storage = own`): it writes [`STORAGE_FILE`] ([`STORAGE_KEPT`]) in
+//!   [`STORAGE_DIR`] and syncs it: `storage written`; its view holds that path alone of
+//!   `/var` (no `/var/log`): `storage alone`. Then writes `uncommitted` ([`UNCOMMITTED_LEN`]
+//!   bytes of [`UNCOMMITTED_BYTE`]) with no sync: `uncommitted change made`, and waits for
+//!   ever, while xtask kills QEMU: the cut.
 //! - **The second boot** (`data` there): reads `data` back byte for byte and `note`, and finds
-//!   `uncommitted` gone (`NotFound`): `read back passed`. Then it holds `note` open, appends
+//!   `uncommitted` gone (`NotFound`): `read back passed`. Its storage file reads
+//!   [`STORAGE_KEPT`] again: `storage read back`; and the same file through the start handle
+//!   `storage` (a directory connection on [`STORAGE_DIR`]): `storage handle agrees`. Both
+//!   before `kurafsd`'s test stop below, which ends that connection. Then it holds `note` open, appends
 //!   [`NOTE_2`] and syncs; that is `kurafsd`'s first commit of this start, after which it stops
 //!   (its test argument `exit_after_commit 1`, ruling R62). The held file's next read must
 //!   answer an error within [`HELD_ERROR_WAIT`] (not hang). A new open, retried for up to
@@ -29,7 +35,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use sumi_rt::{Handle, bootstrap, debug_format, debug_write};
+use sumi_rt::supervise::StatusName;
+use sumi_rt::{
+    Handle, bootstrap, deadline_after, debug_format, debug_write, file, handle_close, ns,
+};
 
 /// Root's home, where it works.
 const HOME: &str = "/home/root";
@@ -55,6 +64,15 @@ const RETRY: Duration = Duration::from_millis(50);
 const OPENS: usize = 256;
 /// How long the open after closing them all is retried while `kurafsd` reads the closes.
 const AFTER_CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// Its own storage in its view (`sumi_config::STORAGE_VIEW_PREFIX` and its node name), the
+/// file it keeps there over the two boots, and what that file holds.
+const STORAGE_DIR: &str = "/var/private/kurafstest";
+const STORAGE_FILE: &str = "x";
+const STORAGE_KEPT: &[u8] = b"kept";
+/// A path of `/var` that views keeping `/var` have, and its own does not.
+const VAR_LOG: &str = "/var/log";
+/// How long a request on the start handle `storage` may take, in nanoseconds.
+const STORAGE_REQUEST_NS: u64 = 5_000_000_000;
 
 /// Byte `i` of the file `data` (stage 2's pattern).
 fn pattern(i: u64) -> u8 {
@@ -73,12 +91,65 @@ fn write_synced(name: &str, bytes: &[u8]) -> Result<(), String> {
     f.sync_all().map_err(|e| format!("sync {name}: {e}"))
 }
 
+/// The first boot's storage (module docs): its file written and synced, and nothing else of
+/// `/var` in its view.
+fn storage_written(log: Handle) -> Result<(), String> {
+    let at = format!("{STORAGE_DIR}/{STORAGE_FILE}");
+    let mut f = fs::File::create(&at).map_err(|e| format!("create {at}: {e}"))?;
+    f.write_all(STORAGE_KEPT)
+        .map_err(|e| format!("write {at}: {e}"))?;
+    f.sync_all().map_err(|e| format!("sync {at}: {e}"))?;
+    let _ = debug_write(log, "storage written");
+    match fs::metadata(VAR_LOG) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{VAR_LOG}: {e} (not NotFound)")),
+        Ok(_) => return Err(format!("{VAR_LOG} is in its view")),
+    }
+    let _ = debug_write(log, "storage alone");
+    Ok(())
+}
+
+/// The second boot's storage (module docs): the file through its view, then through the start
+/// handle `storage`.
+fn storage_read_back(log: Handle, storage: Handle) -> Result<(), String> {
+    let at = format!("{STORAGE_DIR}/{STORAGE_FILE}");
+    let kept = fs::read(&at).map_err(|e| format!("read {at}: {e}"))?;
+    if kept != STORAGE_KEPT {
+        return Err(format!("{at} is {:?}", String::from_utf8_lossy(&kept)));
+    }
+    let _ = debug_write(log, "storage read back");
+    let (conn, _) = ns::open(storage, STORAGE_FILE, 0, deadline_after(STORAGE_REQUEST_NS))
+        .map_err(|s| {
+            format!(
+                "open {STORAGE_FILE} on the storage handle: {}",
+                StatusName(s)
+            )
+        })?;
+    let read = file::read_all(conn, 64, deadline_after(STORAGE_REQUEST_NS));
+    let _ = handle_close(conn);
+    match read {
+        Ok(bytes) if bytes == STORAGE_KEPT => {
+            let _ = debug_write(log, "storage handle agrees");
+            Ok(())
+        }
+        Ok(bytes) => Err(format!(
+            "{STORAGE_FILE} on the storage handle is {:?}",
+            String::from_utf8_lossy(&bytes)
+        )),
+        Err(s) => Err(format!(
+            "read {STORAGE_FILE} on the storage handle: {}",
+            StatusName(s)
+        )),
+    }
+}
+
 /// The first boot (module docs); returns only on a failure.
 fn first_boot(log: Handle) -> Result<(), String> {
     let data: Vec<u8> = (0..DATA_LEN).map(pattern).collect();
     write_synced("data", &data)?;
     write_synced("note", NOTE_1.as_bytes())?;
     let _ = debug_write(log, "wrote and synced");
+    storage_written(log)?;
     fs::write(path("uncommitted"), [UNCOMMITTED_BYTE; UNCOMMITTED_LEN])
         .map_err(|e| format!("write uncommitted: {e}"))?;
     let _ = debug_write(log, "uncommitted change made");
@@ -187,7 +258,7 @@ fn allowance(log: Handle) -> Result<(), String> {
     }
 }
 
-fn run(log: Handle) -> Result<&'static str, String> {
+fn run(log: Handle, storage: Handle) -> Result<&'static str, String> {
     let start = Instant::now();
     while fs::metadata(HOME).is_err() {
         if start.elapsed() >= HOME_WAIT {
@@ -201,6 +272,8 @@ fn run(log: Handle) -> Result<&'static str, String> {
         Ok(_) => {
             read_back()?;
             let _ = debug_write(log, "read back passed");
+            // Before the test stop: `kurafsd`'s restart ends the start handle's connection.
+            storage_read_back(log, storage)?;
             restart(log)?;
             let _ = debug_write(log, "restart_seen");
             allowance(log)?;
@@ -214,7 +287,11 @@ fn main() -> std::process::ExitCode {
     let Some(log) = boot.take("debug_log") else {
         return std::process::ExitCode::from(2);
     };
-    match run(log) {
+    let Some(storage) = boot.take("storage") else {
+        let _ = debug_write(log, "FAILED: no start handle storage");
+        return std::process::ExitCode::from(1);
+    };
+    match run(log, storage) {
         Ok(line) => {
             let _ = debug_write(log, line);
             std::process::ExitCode::SUCCESS

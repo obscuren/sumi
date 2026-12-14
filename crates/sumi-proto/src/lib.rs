@@ -44,6 +44,7 @@ pub mod rtc;
 pub mod screen;
 pub mod sessions;
 pub mod startup;
+pub mod storage;
 pub mod term;
 
 #[cfg(test)]

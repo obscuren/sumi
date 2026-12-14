@@ -995,9 +995,11 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 const SERVICES_BOOT_TIMEOUT: u64 = 300;
 
 /// The Kura boot's first boot (phase 10 stage 3, Task 8; stage 2's Task C2 before it): on the
-/// new disk `kurafsd` opens the pool and makes root's home; `kurafstest` writes and syncs its
-/// files in it, then makes a change it never syncs; QEMU is killed on that line
-/// ([`qemu::run_until`] kills it once the script is done): the cut.
+/// new disk `kurafsd` opens the pool and makes root's home, and opens `kurafstest`'s own storage
+/// for `init` (Task 11); `kurafstest` writes and syncs its files in its home, then a file in
+/// its storage, and finds nothing else of `/var` in its view; then it makes a change it never
+/// syncs; QEMU is killed on that line ([`qemu::run_until`] kills it once the script is done):
+/// the cut.
 const KURA_BOOT_1: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "kurafsd",
@@ -1008,8 +1010,20 @@ const KURA_BOOT_1: &[qemu::Step] = &[
         text: "1 homes (1 made)",
     },
     qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "storage for kurafstest opened",
+    },
+    qemu::Step::Expect {
         tag: "kurafstest",
         text: "wrote and synced",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage written",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage alone",
     },
     qemu::Step::Expect {
         tag: "kurafstest",
@@ -1018,10 +1032,12 @@ const KURA_BOOT_1: &[qemu::Step] = &[
 ];
 
 /// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]): a failed
-/// step; a pool served from RAM, a failed commit or any end of `kurafsd`; and its test exit,
-/// which is never armed on a disk's first boot (ruling R62).
+/// step or start of `kurafstest` (its storage steps are `init`'s); a pool served from RAM, a
+/// failed commit or any end of `kurafsd`; and its test exit, which is never armed on a disk's
+/// first boot (ruling R62).
 const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[
     ("kurafstest", "FAILED"),
+    ("init", "cannot start kurafstest"),
     ("kurafsd", "no pool on blk0"),
     ("kurafsd", " failed: "),
     ("kurafsd", "stopping after commit"),
@@ -1030,8 +1046,10 @@ const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[
 ];
 
 /// The Kura boot's second boot, on the first boot's disk as the cut left it: `kurafsd` opens
-/// the pool again with root's home there; `kurafstest` reads everything back and finds the
-/// uncommitted change gone; it appends to `note` on a file it holds open and syncs, after
+/// the pool again with root's home there, and `kurafstest`'s storage (Task 11); `kurafstest`
+/// reads everything back and finds the uncommitted change gone, and reads its storage file
+/// back, through its view and through its start handle `storage` (before the test stop below,
+/// which ends that handle's connection: never racing the restart); it appends to `note` on a file it holds open and syncs, after
 /// which `kurafsd` stops (its test argument, ruling R62) and is started again, once; the held
 /// file answers an error, and a new open finds the append. `init` held `kurafsd`'s reserve once
 /// (plan item 8): its restart takes no new one. Then the open allowance (plan item 7):
@@ -1055,8 +1073,20 @@ const KURA_BOOT_2: &[qemu::Step] = &[
         text: "1 homes (0 made)",
     },
     qemu::Step::Expect {
+        tag: "kurafsd",
+        text: "storage for kurafstest opened",
+    },
+    qemu::Step::Expect {
         tag: "kurafstest",
         text: "read back passed",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage read back",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
+        text: "storage handle agrees",
     },
     qemu::Step::Expect {
         tag: "kurafsd",
@@ -1081,10 +1111,11 @@ const KURA_BOOT_2: &[qemu::Step] = &[
 ];
 
 /// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a failed
-/// step; a pool served from RAM, a failed commit or a crash of `kurafsd`; and files written
-/// again, which means the first boot's commit was lost.
+/// step or start of `kurafstest`; a pool served from RAM, a failed commit or a crash of
+/// `kurafsd`; and files written again, which means the first boot's commit was lost.
 const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
     ("kurafstest", "FAILED"),
+    ("init", "cannot start kurafstest"),
     ("kurafstest", "wrote and synced"),
     ("kurafsd", "no pool on blk0"),
     ("kurafsd", " failed: "),

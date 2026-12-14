@@ -31,8 +31,9 @@ use sumi_ramfs::{CREATE_MODE, HOME_MODE, SKEL_DIR_MODE};
 use crate::tree::PAGE_ENTRIES;
 use crate::{Fs, HOME_PREFIX, Node, status};
 
-/// A service's storage volume is named `service/NAME`.
-const STORAGE_PREFIX: &str = "service/";
+/// A service's storage volume is named `service/NAME` (`kurafsd` asks whether one is there
+/// before it opens it: making it is a change, opening it is not).
+pub const STORAGE_PREFIX: &str = "service/";
 /// The longest storage name.
 const STORAGE_NAME_MAX: usize = 32;
 /// A storage volume's root: root's alone (every service runs as uid 0 today; the uid is the

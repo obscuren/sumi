@@ -46,7 +46,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
-pub use homes::SkelEntry;
+pub use homes::{STORAGE_PREFIX, SkelEntry};
 pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS};
 pub use status::status;
 pub use sumi_kurafs::{Pool, ROOT_OBJ};

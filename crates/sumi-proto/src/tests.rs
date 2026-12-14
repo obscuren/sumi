@@ -4124,3 +4124,43 @@ fn prompt_messages() {
     );
     assert!(!shown.contains("secret") && shown.contains('6'), "{shown}");
 }
+
+/// The storage protocol (phase 10 stage 3, Task 11): `OpenStorage { name }` round-trips for
+/// names of `[a-z0-9-]{1,32}`, carries one handle (the new node connection's server end), and
+/// is a bare-status request of its own ordinal. Any other name (`/` in it, upper case, a dot,
+/// empty, too long) is `BAD_MESSAGE` both ways.
+#[test]
+fn open_storage_round_trips() {
+    use crate::storage::{self, OPEN_STORAGE, OpenStorage};
+    assert_eq!(OPEN_STORAGE, 0x1100);
+    assert_eq!(OpenStorage::HANDLES, 1);
+    let longest = "a".repeat(storage::NAME_MAX);
+    for (seed, name) in [
+        (1200, "accountd"),
+        (1201, "x"),
+        (1202, "a-0"),
+        (1203, &*longest),
+    ] {
+        check_message!(seed, OpenStorage, OpenStorage { name });
+    }
+    assert_eq!(storage::NAME_MAX, 32);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let too_long = "a".repeat(storage::NAME_MAX + 1);
+    for bad in [
+        "a/b", "/a", "a/", "Acc", "a.b", ".", "..", "", "a b", "a_b", &too_long,
+    ] {
+        assert_eq!(
+            OpenStorage { name: bad }.encode(&mut buf),
+            Err(BAD_MESSAGE),
+            "{bad:?}"
+        );
+    }
+    // Decoded too: `a/b` put in place of `abc` by hand (same length).
+    let n = OpenStorage { name: "abc" }.encode(&mut buf).unwrap();
+    assert_eq!(n, HEADER_LEN + 1 + 3);
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(OPEN_STORAGE)));
+    buf[HEADER_LEN + 1..n].copy_from_slice(b"a/b");
+    assert_eq!(OpenStorage::decode(&buf[..n]), Err(BAD_MESSAGE));
+    buf[HEADER_LEN + 1..n].copy_from_slice(b"aBc");
+    assert_eq!(OpenStorage::decode(&buf[..n]), Err(BAD_MESSAGE));
+}

@@ -105,6 +105,9 @@ fn main() -> i64 {
         process_list: None,
         elf: None,
         private: None,
+        // `storage = own` is for `init`'s direct children alone (`sumi-config`).
+        storage: core::cell::Cell::new(None),
+        wait: None,
     };
     let Ok(mut children) = Children::new(nodes, true, CHILDREN_KEY) else {
         let _ = debug_write(log, "no timer");
