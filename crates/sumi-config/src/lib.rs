@@ -64,6 +64,13 @@ const STORAGE_NODE_NAME: &str = "storage";
 /// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
 /// path, which Derive refuses (`BAD_PATH`).
 const STORAGE_VIEW_TOP: &str = "/var";
+/// The raw disk (phase 10 stage 4, R81, R85): only [`DISK_HOLDER`]'s view keeps it, and only
+/// this exact path. [`Config::check`] refuses any other keep of it, of a path below it, of
+/// `/dev` whole or of `/`, unless the node has `raw_disk = yes` in a configuration without
+/// [`DISK_HOLDER`].
+pub const RAW_DISK: &str = "/dev/blk0";
+/// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
+pub const DISK_HOLDER: &str = "kurafsd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -328,6 +335,7 @@ pub struct KeyLines {
     pub limits: u32,
     pub keep_reserve: u32,
     pub storage: u32,
+    pub raw_disk: u32,
 }
 
 /// One section of a configuration.
@@ -369,6 +377,11 @@ pub struct Node {
     /// with an earlier node publishing `storage:` at [`STORAGE_NODE`], and no keep at or inside
     /// `/var` (see [`Config::check`]).
     pub storage: Option<Storage>,
+    /// `raw_disk = yes` (phase 10 stage 4, R85): its view may keep [`RAW_DISK`], `/dev` whole
+    /// or paths below the disk. Only in a configuration without [`DISK_HOLDER`] (the services
+    /// boot's tests), and never on [`DISK_HOLDER`] itself. A child's view is derived from its
+    /// supervisor's, so a supervisor above such a node needs it too.
+    pub raw_disk: bool,
     /// A driver's `match`.
     pub matches: Option<Match>,
     pub key_lines: KeyLines,
@@ -443,10 +456,11 @@ enum Key {
     Args,
     KeepReserve,
     Storage,
+    RawDisk,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 16] = [
+    const ALL: [(&'static str, Key); 17] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -463,6 +477,7 @@ impl Key {
         ("args", Key::Args),
         ("keep_reserve", Key::KeepReserve),
         ("storage", Key::Storage),
+        ("raw_disk", Key::RawDisk),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -766,6 +781,14 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.storage = line;
         }
+        Key::RawDisk => {
+            node.raw_disk = match value {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("bad raw_disk \"{value}\" (yes or no)")),
+            };
+            lines.raw_disk = line;
+        }
     }
     Ok(())
 }
@@ -927,8 +950,12 @@ impl Config {
     ///   node: phase 10 stage 3, decision C2);
     /// - `storage` only for `init`'s direct children, with an earlier node publishing the node
     ///   `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var` (the add at
-    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it).
+    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it);
+    /// - no view keeps [`RAW_DISK`], a path below it, `/dev` whole or `/`, but
+    ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
+    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
+        let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
@@ -998,6 +1025,7 @@ impl Config {
                 );
             }
             check_keeps(node, &parent, &self.nodes)?;
+            check_raw_disk(node, disk_holder)?;
             check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
@@ -1201,6 +1229,46 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
         );
     }
     Ok(())
+}
+
+/// The raw disk (R81, R85): `raw_disk` only in a configuration without [`DISK_HOLDER`]
+/// (`disk_holder`) and not on it; then no keep of [`RAW_DISK`], below it, or above it (`/dev`,
+/// `/`), but [`DISK_HOLDER`]'s keep of [`RAW_DISK`] itself and any keep of a `raw_disk` node.
+fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
+    if node.raw_disk {
+        let line = node.at(node.key_lines.raw_disk);
+        if node.name == DISK_HOLDER {
+            return error(
+                line,
+                format!("raw_disk on {DISK_HOLDER}: it keeps the raw disk {RAW_DISK} by name"),
+            );
+        }
+        if disk_holder {
+            return error(
+                line,
+                format!(
+                    "raw_disk in a configuration with {DISK_HOLDER}: only its view keeps the raw \
+                     disk {RAW_DISK}"
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let holder = node.name == DISK_HOLDER;
+    let raw = node
+        .view_keeps()
+        .into_iter()
+        .find(|&k| (inside(RAW_DISK, k) || inside(k, RAW_DISK)) && !(holder && k == RAW_DISK));
+    match raw {
+        Some(k) => error(
+            node.at(node.key_lines.ns),
+            format!(
+                "ns path \"{k}\" holds the raw disk {RAW_DISK}, which only {DISK_HOLDER}'s view \
+                 keeps (as {RAW_DISK} exactly)"
+            ),
+        ),
+        None => Ok(()),
+    }
 }
 
 /// The node's view: at most [`KEEP_MAX`] keeps, none holding [`STORAGE_NODE`], none inside

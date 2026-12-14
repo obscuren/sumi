@@ -43,7 +43,7 @@ use sumi_ns::admission::node_publication;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
-use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
+use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor, missing_keeps};
 
 use crate::{
     Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_SIGNALED, STATUS_EXITED,
@@ -58,6 +58,14 @@ pub const REQUEST_NS: u64 = 5_000 * MS;
 /// How long each storage step waits for `kurafsd` (phase 10 stage 3, decision C1): opening
 /// [`STORAGE_NODE`], the answer to `OpenStorage`, and opening the storage through the new view.
 pub const STORAGE_WAIT_NS: u64 = 10_000_000_000;
+/// How long a start waits for the paths its view keeps to be bound (phase 10 stage 4, R85):
+/// with `/dev` no longer kept whole, `dispd` keeps `/dev/kbd0`, which `devd` binds once it has
+/// loaded `i8042`. Past it the start fails (`cannot start NAME: PATH not bound after 5 s`) and
+/// the restart policy applies.
+pub const KEEP_WAIT_NS: u64 = 5_000_000_000;
+/// How often the keep wait looks again.
+const KEEP_POLL_NS: u64 = 50 * MS;
+const NS_PER_S: u64 = 1_000_000_000;
 /// How long [`stop`] waits for a killed child to end.
 const STOP_NS: u64 = 1_000 * MS;
 /// How long [`after_exit`] waits for an ended instance's job to hold nothing, and how often
@@ -183,15 +191,21 @@ pub struct Running {
 }
 
 /// Why a child could not be started: the step of spec §12.2 that failed, and its status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartError {
     pub step: &'static str,
     pub status: Status,
+    /// The kept path that was still not bound when the keep wait ran out ([`KEEP_WAIT_NS`]):
+    /// shown instead of the step and status (`/dev/mouse0 not bound after 5 s`).
+    pub unbound: Option<String>,
 }
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.step, StatusName(self.status))
+        match &self.unbound {
+            Some(path) => write!(f, "{path} not bound after {} s", KEEP_WAIT_NS / NS_PER_S),
+            None => write!(f, "{}: {}", self.step, StatusName(self.status)),
+        }
     }
 }
 
@@ -271,12 +285,17 @@ fn kernel(step: &'static str) -> impl Fn(Error) -> StartError {
     move |e| StartError {
         step,
         status: from_error(e),
+        unbound: None,
     }
 }
 
 /// A step of [`start_child`] failed with `status`.
 fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
-    move |status| StartError { step, status }
+    move |status| StartError {
+        step,
+        status,
+        unbound: None,
+    }
 }
 
 /// The ELF of `path` (below `/boot`) as a memory object: through `ctx.elf`, or with `GetVmo`
@@ -470,6 +489,7 @@ fn start_steps(
             return Err(StartError {
                 step: "program",
                 status: sumi_proto::NOT_FOUND,
+                unbound: None,
             });
         }
     };
@@ -480,8 +500,10 @@ fn start_steps(
     // 2. The view, which the supervisor pays for too (its quota): none for a child in its
     // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `nsd` that could
     // use up that app's allowances there. With `storage = own`, its own volume first (decision
-    // C1, steps 1 and 2), added to the view (step 3) and opened through it (step 4).
+    // C1, steps 1 and 2), added to the view (step 3) and opened through it (step 4). Before
+    // either, the keep wait: every path its `ns` names bound (R85).
     if ctx.new_apps {
+        wait_for_keeps(ctx, node)?;
         let storage = match node.storage {
             Some(Storage::Own) => {
                 let path = alloc::format!("{STORAGE_VIEW_PREFIX}{}", node.name);
@@ -518,6 +540,7 @@ fn start_steps(
         return Err(StartError {
             step: "storage",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         });
     }
     // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`). Shares
@@ -551,6 +574,7 @@ fn start_steps(
         let scope = ctx.scope.ok_or(StartError {
             step: "publish",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         })?;
         let (client, server) = channel_create().map_err(kernel("publish"))?;
         boot.push("outgoing", server);
@@ -579,6 +603,7 @@ fn start_steps(
         let scope = ctx.scope.ok_or(StartError {
             step: "bind",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         })?;
         let conn =
             ns::bind_scope(scope, bind, deadline_after(REQUEST_NS)).map_err(protocol("bind"))?;
@@ -644,6 +669,7 @@ fn start_steps(
             let held = held.ok_or(StartError {
                 step: "grants",
                 status: from_error(Error::AccessDenied),
+                unbound: None,
             })?;
             let h = handle_duplicate(held, rights).map_err(kernel("grants"))?;
             boot.push(name, h);
@@ -654,6 +680,7 @@ fn start_steps(
         let source = ctx.private.ok_or(StartError {
             step: "grants",
             status: from_error(Error::AccessDenied),
+            unbound: None,
         })?;
         for (file, vmo) in source(&node.name).map_err(kernel("grants"))? {
             let mut name = alloc::string::String::from("private:");
@@ -673,6 +700,81 @@ fn start_steps(
         boot.push("name", theirs);
     }
     Ok(())
+}
+
+/// The keep wait (phase 10 stage 4, R85): until every path of `node.ns` is bound in
+/// `ctx.view`, for at most [`KEEP_WAIT_NS`], looking every [`KEEP_POLL_NS`]. A path is bound
+/// when its parent's listing names it ([`missing_keeps`]); the path itself is never opened
+/// (`kbd0` admits one reader, ruling D3, and an open of `blk0` makes a client). Its parents
+/// are listed through `nsd`, which answers for its own directories without `devd`. Between
+/// looks it waits as `ctx` says ([`Ctx::wait`]: `init` serves `/boot` meanwhile, which `devd`
+/// loads its drivers from) on a timer of its own, a fresh one each time so that no observation
+/// is left on it; else it sleeps on it. A node with no `ns` waits for nothing and lists
+/// nothing. Past the time, a `NOT_FOUND` start error naming the path.
+fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<(), StartError> {
+    if node.ns.is_empty() {
+        return Ok(());
+    }
+    let keeps: Vec<&str> = node.ns.iter().map(String::as_str).collect();
+    let deadline = deadline_after(KEEP_WAIT_NS);
+    loop {
+        // Each directory listed once a look.
+        let listings: core::cell::RefCell<Vec<(String, Option<Vec<String>>)>> =
+            core::cell::RefCell::new(Vec::new());
+        let missing = missing_keeps(&keeps, |dir, name| {
+            let mut listings = listings.borrow_mut();
+            let at = match listings.iter().position(|(d, _)| d == dir) {
+                Some(at) => at,
+                None => {
+                    listings.push((String::from(dir), listing(ctx, dir)));
+                    listings.len() - 1
+                }
+            };
+            listings[at]
+                .1
+                .as_ref()
+                .map(|names| names.iter().any(|n| n == name))
+        });
+        let Some(path) = missing else {
+            return Ok(());
+        };
+        if clock_get() >= deadline {
+            return Err(StartError {
+                step: "ns",
+                status: sumi_proto::NOT_FOUND,
+                unbound: Some(path),
+            });
+        }
+        let until = deadline_after(KEEP_POLL_NS).min(deadline);
+        let timer = timer_create().map_err(kernel("ns"))?;
+        let set = timer_set(timer, until);
+        if set.is_ok() {
+            match ctx.wait {
+                Some(wait) => {
+                    let _ = wait(timer, until);
+                }
+                None => {
+                    let _ = wait_one(timer, SIG_SIGNALED, until.saturating_add(STOP_NS));
+                }
+            }
+        }
+        close(&[timer]);
+        set.map_err(kernel("ns"))?;
+    }
+}
+
+/// The names the directory `dir` of `ctx.view` lists, for [`missing_keeps`]; `None` when it
+/// cannot be opened or read (not there yet).
+fn listing(ctx: &Ctx, dir: &str) -> Option<Vec<String>> {
+    let entries = if dir == "/" {
+        ns::read_dir(ctx.view, deadline_after(REQUEST_NS))
+    } else {
+        let (conn, _) = ns::open(ctx.view, dir, 0, deadline_after(REQUEST_NS)).ok()?;
+        let entries = ns::read_dir(conn, deadline_after(REQUEST_NS));
+        close(&[conn]);
+        entries
+    };
+    Some(entries.ok()?.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Waits as `ctx` says ([`Ctx::wait`]) until `h` is readable or its peer closed, or until

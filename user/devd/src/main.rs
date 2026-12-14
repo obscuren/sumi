@@ -429,6 +429,7 @@ impl Hooks for Drivers {
         let failed = |e| StartError {
             step: "device",
             status: from_error(e),
+            unbound: None,
         };
         let (info, handles, kept) = match self.devices.get(i) {
             Some(Device::I8042) => {

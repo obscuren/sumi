@@ -186,11 +186,21 @@ fn example_parses_to_the_expected_nodes() {
     );
 }
 
+/// The spec's example with `raw_disk = yes` on the two nodes that keep `/dev` whole (R85: the
+/// example has no `kurafsd`, and its `devdemo` reads the disk).
+fn example_with_raw_disk() -> String {
+    EXAMPLE
+        .replace("[supervisor apps]\n", "[supervisor apps]\nraw_disk = yes\n")
+        .replace("[service devdemo]\n", "[service devdemo]\nraw_disk = yes\n")
+}
+
 /// Ruling F34: `apps` lists `/boot` itself, so the implicit `/boot` is not added a second time,
-/// and the spec's own example passes the check with `init`'s bind scope `/`.
+/// and the spec's own example passes the check with `init`'s bind scope `/`, once its two
+/// `/dev` keepers say `raw_disk = yes` (R85; as written, `apps`'s `ns` line is refused).
 #[test]
 fn example_passes_check() {
-    let config = load(EXAMPLE).unwrap();
+    fails(load(EXAMPLE), 16, "raw disk");
+    let config = load(&example_with_raw_disk()).unwrap();
     let apps = &config.nodes[1];
     assert_eq!(apps.view_keeps(), ["/boot", "/svc", "/dev"]);
 }
@@ -228,7 +238,7 @@ fn nested_keep_paths_are_refused() {
 
 #[test]
 fn children_in_file_order() {
-    let config = load(EXAMPLE).unwrap();
+    let config = load(&example_with_raw_disk()).unwrap();
     let names = |parent| {
         config
             .children_of(parent)
@@ -1061,7 +1071,7 @@ fn ns_inside_the_parents_view() {
     let child = "[supervisor t]\nparent = s\nns = /dev\n";
     fails(load(&under_supervisor("ns = /svc", child)), 7, "/dev");
     // `init`'s view is the whole system view.
-    load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /dev /svc/x\n").unwrap();
+    load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /dev/rtc0 /svc/x\n").unwrap();
 }
 
 #[test]
@@ -1318,7 +1328,13 @@ fn shipped_configs_load() {
         assert_eq!(dispd.program.as_deref(), Some("/boot/bin/dispd"));
         assert_eq!(dispd.restart, Restart::Always);
         assert_eq!(dispd.grants, [Grant::Framebuffer]);
-        assert_eq!(dispd.ns, ["/boot", "/dev"], "ruling H2");
+        // Ruling H2 kept `/dev` whole for nodes bound after it starts; R85 names them (its
+        // start waits until they are bound).
+        assert_eq!(
+            dispd.ns,
+            ["/boot", "/dev/kbd0", "/dev/mouse0", "/dev/rtc0"],
+            "R85"
+        );
         assert_eq!(
             dispd.publish,
             [
@@ -1621,7 +1637,7 @@ fn accountd_is_configured() {
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
 /// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` and
-/// `/dev` whole for the wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits
+/// `/dev/rtc0` for the wall clock (ruling K15, narrowed by R85), and no `/svc/accounts` (nothing it does waits
 /// on `accountd`). Since phase 10 stage 3 (Task 10) it publishes `/tmp` alone, and only it
 /// does: the homes and their node `/admin/homes` are `kurafsd`'s. Its one grant is the code
 /// authority (phase 7.8 Task 5): a program in `/tmp` runs from its snapshot.
@@ -1636,7 +1652,7 @@ fn ramfsd_is_configured() {
         assert_eq!(r.restart, Restart::Always);
         // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
         assert_eq!(r.grants, [Grant::CodeAuthority]);
-        assert_eq!(r.ns, ["/boot", "/dev"]);
+        assert_eq!(r.ns, ["/boot", "/dev/rtc0"]);
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
         // configuration's is the whole of `CAP_FRAMES`.
@@ -1685,7 +1701,8 @@ fn kurafsd_is_configured() {
         assert_eq!(k.restart, Restart::Always);
         assert!(k.keep_reserve);
         assert_eq!(k.grants, [Grant::CodeAuthority]);
-        assert_eq!(k.ns, ["/boot", "/dev"]);
+        // The raw disk, which only its view keeps, and the clock (R85).
+        assert_eq!(k.ns, ["/boot", "/dev/blk0", "/dev/rtc0"]);
         assert_eq!(
             k.publish,
             [
@@ -2106,7 +2123,7 @@ fn admin_homes_only_in_privds_view() {
 }
 
 /// The login service (plan 7d Task 4) as the plan gives it, the same in the normal and the
-/// login boots: its grants, its view (ruling K15: `/svc` and `/dev` whole), its two paths, and
+/// login boots: its grants, its view (ruling K15: `/svc` whole; R85: `/dev/rtc0`), its two paths, and
 /// its caps (ruling K18), which its sessions share.
 #[test]
 fn logind_is_configured() {
@@ -2129,7 +2146,7 @@ fn logind_is_configured() {
                 "/home",
                 "/etc",
                 "/var",
-                "/dev",
+                "/dev/rtc0",
                 "/admin/accounts/verify",
                 "/admin/display/marks"
             ]
@@ -2154,7 +2171,7 @@ fn logind_is_configured() {
 
 /// The privilege service (plan 7d Task 5), the same in the normal and the login boots: the
 /// identity authority (A3) and the process list (phase 7.6 Task 4c, spec §5.4), a view of `/boot`, the paths it decides with, and since phase 7.6
-/// Task 1 what a session's view keeps (`/svc` and `/dev` whole, `/tmp`, `/home`: it derives
+/// Task 1 what a session's view keeps (`/svc` whole, `/dev/rtc0`, `/tmp`, `/home`: it derives
 /// each root program's view from its own; it still hands out nothing it opened, carried note
 /// O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it keeps) and
 /// before the consoles (ruling K16). The prompt connection is in its view only, in
@@ -2181,7 +2198,7 @@ fn privd_is_configured() {
                 "/home",
                 "/etc",
                 "/var",
-                "/dev",
+                "/dev/rtc0",
                 "/admin/devices",
                 "/admin/accounts",
                 "/admin/homes",
@@ -3108,9 +3125,10 @@ fn session_keeps_etc_and_var() {
 
 /// Phase 7.6 Task 1 (spec §5.1, ruling 76-D1): `privd` derives the view of every program it
 /// starts as root from its own view with the session keep list, so its own view must hold
-/// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` and
-/// `/dev` are kept whole (a whole-directory keep follows later binds: `/svc/privilege` is
-/// `privd`'s own node, bound after its view is made).
+/// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` is kept
+/// whole (a whole-directory keep follows later binds: `/svc/privilege` is `privd`'s own node,
+/// bound after its view is made); `/dev/rtc0` by name (R85: its start waits until `devd` has
+/// bound it).
 #[test]
 fn privd_view_covers_the_session_keep_list() {
     for text in [
@@ -3126,7 +3144,7 @@ fn privd_view_covers_the_session_keep_list() {
                 privd.ns
             );
         }
-        for whole in ["/svc", "/dev"] {
+        for whole in ["/svc", "/dev/rtc0"] {
             assert!(
                 privd.ns.iter().any(|p| p == whole),
                 "{whole}: {:?}",
@@ -3249,4 +3267,172 @@ fn storage_and_var_do_not_mix() {
     assert!(load(&text).is_ok());
     assert_eq!(STORAGE_VIEW_PREFIX, "/var/private/");
     assert_eq!(STORAGE_NODE, "/admin/kurafs-storage");
+}
+
+/// A service `name` below `init` (lines `at`..`at + 3`) whose view keeps `ns`.
+fn keeper(name: &str, ns: &str) -> String {
+    format!("[service {name}]\nparent = init\nprogram = /boot/bin/{name}\nns = {ns}\n")
+}
+
+/// R81 (R85): only [`DISK_HOLDER`]'s view keeps [`RAW_DISK`], and only that exact path. Any
+/// other node keeping it, a path below it, `/dev` whole or `/` is refused at its `ns` line.
+/// (`/` is refused first by the storage-node rule, with its own message: P9.)
+#[test]
+fn raw_disk_kept_only_by_kurafsd() {
+    assert_eq!(RAW_DISK, "/dev/blk0");
+    assert_eq!(DISK_HOLDER, "kurafsd");
+    for keep in ["/dev/blk0", "/dev", "/dev/blk0/p1"] {
+        fails(
+            load(&keeper("dispd", &format!("/boot {keep}"))),
+            4,
+            "raw disk",
+        );
+        let text = format!("[supervisor s]\nparent = init\nns = {keep}\n");
+        fails(load(&text), 3, "raw disk");
+    }
+    assert!(load(&keeper("dispd", "/")).is_err());
+    assert!(load(&keeper("dispd", "/boot /")).is_err());
+    // Beside it is fine: the other devices, and a name that only starts like it.
+    load(&keeper(
+        "dispd",
+        "/boot /dev/kbd0 /dev/mouse0 /dev/rtc0 /dev/blk01",
+    ))
+    .unwrap();
+    // `kurafsd` keeps it, exactly.
+    let config = load(&keeper("kurafsd", "/boot /dev/blk0 /dev/rtc0")).unwrap();
+    assert_eq!(config.nodes[0].ns, ["/boot", "/dev/blk0", "/dev/rtc0"]);
+    fails(
+        load(&keeper("kurafsd", "/boot /dev/blk0/p1")),
+        4,
+        "raw disk",
+    );
+    assert!(load(&keeper("kurafsd", "/")).is_err());
+}
+
+/// R85: `kurafsd` itself may not keep `/dev` whole: its view keeps the disk and nothing else
+/// of `/dev` that it does not name.
+#[test]
+fn kurafsd_may_not_keep_dev_whole() {
+    fails(load(&keeper("kurafsd", "/boot /dev")), 4, "raw disk");
+}
+
+/// R85: `raw_disk = yes` lifts the rule for a node in a configuration without `kurafsd` (the
+/// services boot's tests, which read `blk0` with no pool on it). It is refused in a
+/// configuration that has a `kurafsd`, wherever that node stands, and on `kurafsd` itself.
+#[test]
+fn raw_disk_yes_only_without_kurafsd() {
+    let tree = "[supervisor tests]\nparent = init\nns = /boot /svc /dev\nbind = /svc\nraw_disk = yes\n\n\
+                [service devdemo]\nparent = tests\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
+                ns = /dev /svc/echo\n";
+    let config = load(tree).unwrap();
+    assert!(config.nodes.iter().all(|n| n.raw_disk));
+    assert_eq!(config.nodes[0].key_lines.raw_disk, 5);
+    let alone = "[service devdemo]\nparent = init\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
+                 ns = /dev\n";
+    assert!(load(alone).unwrap().nodes[0].raw_disk);
+    // Without the key, the child is refused even below a supervisor that has it.
+    let child_without = "[supervisor tests]\nparent = init\nns = /boot /dev\nraw_disk = yes\n\n\
+                         [service devdemo]\nparent = tests\nprogram = /boot/bin/devdemo\nns = /dev\n";
+    fails(load(child_without), 9, "raw disk");
+    // `no` is the default.
+    let no = "[service a]\nparent = init\nprogram = /boot/bin/a\nraw_disk = no\n";
+    assert!(!load(no).unwrap().nodes[0].raw_disk);
+    fails(
+        parse("[service a]\nraw_disk = maybe\n"),
+        2,
+        "bad raw_disk \"maybe\" (yes or no)",
+    );
+    // With a `kurafsd` before or after it.
+    let kurafsd = keeper("kurafsd", "/boot /dev/blk0");
+    fails(load(&format!("{kurafsd}\n{alone}")), 9, "raw disk");
+    fails(load(&format!("{alone}\n{kurafsd}")), 4, "raw disk");
+    // On `kurafsd` itself.
+    let text = "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\nraw_disk = yes\n\
+                ns = /boot /dev/blk0\n";
+    fails(load(text), 4, "raw disk");
+}
+
+/// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
+/// stage 4 table: `dispd` the keyboard, the mouse and the clock, `kurafsd` the disk and the
+/// clock, `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
+/// `devdemo` and `selftest` keep `/dev` whole, with `raw_disk = yes`, in a configuration
+/// without `kurafsd`.
+#[test]
+fn shipped_views_keep_no_raw_disk() {
+    let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0", "/dev/rtc0"]);
+    let kurafsd = ("kurafsd", vec!["/dev/blk0", "/dev/rtc0"]);
+    let clock = |name| (name, vec!["/dev/rtc0"]);
+    let whole = |name| (name, vec!["/dev"]);
+    for (name, text, want, raw) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+            vec![
+                dispd.clone(),
+                kurafsd.clone(),
+                clock("ramfsd"),
+                clock("logind"),
+                clock("privd"),
+            ],
+            &[][..],
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+            vec![whole("tests"), whole("devdemo"), whole("selftest")],
+            &["tests", "devdemo", "selftest"][..],
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+            vec![dispd.clone()],
+            &[],
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+            vec![
+                dispd.clone(),
+                kurafsd.clone(),
+                clock("ramfsd"),
+                clock("logind"),
+                clock("privd"),
+            ],
+            &[],
+        ),
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+            vec![kurafsd.clone()],
+            &[],
+        ),
+    ] {
+        let config = load(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got: Vec<(&str, Vec<&str>)> = config
+            .nodes
+            .iter()
+            .map(|n| {
+                let dev: Vec<&str> = n
+                    .view_keeps()
+                    .into_iter()
+                    .filter(|k| inside(k, DEV) || inside(DEV, k))
+                    .collect();
+                (n.name.as_str(), dev)
+            })
+            .filter(|(_, dev)| !dev.is_empty())
+            .collect();
+        assert_eq!(got, want, "{name}");
+        let got_raw: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.raw_disk)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got_raw, raw, "{name}");
+        assert_eq!(
+            config.nodes.iter().any(|n| n.name == DISK_HOLDER),
+            raw.is_empty() && name != "consoles.conf",
+            "{name}"
+        );
+    }
 }
