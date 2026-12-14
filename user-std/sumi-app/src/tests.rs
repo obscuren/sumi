@@ -305,3 +305,38 @@ fn inspector_does_not_deactivate_document_app_and_responder_is_local() {
     assert_eq!(d.key_window(), None);
     assert!(!d.activity(&a));
 }
+
+#[test]
+fn fullscreen_callback_tracks_configures_once_in_both_paths() {
+    for delegate in [true, false] {
+        let mut d = running();
+        let mut log = Log::default();
+        for (serial, full) in [(1, false), (2, true), (3, true), (4, false)] {
+            let c = sumi_proto::window::Configure {
+                serial,
+                width: 640,
+                height: 400,
+                scale: 1,
+                state: if full {
+                    sumi_proto::window::FULLSCREEN
+                } else {
+                    sumi_proto::window::NORMAL
+                },
+            };
+            d.configured(&c);
+            drain(&mut d, &mut log, delegate);
+        }
+        let states = log
+            .0
+            .into_iter()
+            .filter_map(|e| {
+                if let Event::FullscreenChanged(id, full) = e {
+                    Some((id, full))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(states, vec![(1, true), (1, false)]);
+    }
+}

@@ -50,7 +50,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     )
     .map_err(from_error)?;
     channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
-    if !(1..=8).contains(&gate[0]) {
+    if !(1..=9).contains(&gate[0]) {
         return Err(BAD_MESSAGE);
     }
     channel_write(
@@ -99,6 +99,9 @@ fn run() -> Result<(), sumi_proto::Status> {
     } else {
         Window::connect(basic, "Colour study", w, h)?
     };
+    if gate[0] == 9 {
+        window.request_fullscreen(true)?;
+    }
     if gate[0] == 6 {
         pressure::exercise().map_err(from_error)?;
         window.exercise_limits()?;

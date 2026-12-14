@@ -216,8 +216,14 @@ pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const FEATURE_ALPHA: u64 = 1;
 pub const FEATURE_POLICY: u64 = 2;
-pub const FEATURES: u64 =
-    FEATURE_ALPHA | FEATURE_POLICY | FEATURE_FAMILY | FEATURE_SHAPE | FEATURE_ACTIVITY;
+pub const FEATURES: u64 = FEATURE_ALPHA
+    | FEATURE_POLICY
+    | FEATURE_FAMILY
+    | FEATURE_SHAPE
+    | FEATURE_ACTIVITY
+    | FEATURE_FULLSCREEN;
+pub const FEATURE_FULLSCREEN: u64 = 32;
+message!(RequestFullscreen,0x1212,false,0,{enabled:bool},_v=>true);
 
 // Child creation is sent on the launch session and returns a fresh
 // surface endpoint. Child IDs and transaction IDs are never authority.
@@ -335,7 +341,13 @@ impl Hello {
         Ok(Welcome {
             major: MAJOR,
             minor: MINOR,
-            features: self.features & FEATURES,
+            features: self.features
+                & FEATURES
+                & if self.features & FEATURE_POLICY == 0 {
+                    !FEATURE_FULLSCREEN
+                } else {
+                    u64::MAX
+                },
             rights: RIGHTS,
             generation,
             max_width: image_limit(self.features).0,

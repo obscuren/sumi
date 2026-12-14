@@ -462,3 +462,24 @@ fn application_activity_does_not_name_a_foreign_key_or_hidden_recipient() {
     a.child = 1;
     assert!(a.encode(&mut b).is_err());
 }
+
+#[test]
+fn fullscreen_is_opt_in_and_requires_window_states() {
+    let mut hello = Hello {
+        major: MAJOR,
+        minor: MINOR,
+        features: FEATURE_FULLSCREEN,
+    };
+    assert_eq!(hello.negotiate(1).unwrap().features, 0);
+    hello.features |= FEATURE_POLICY;
+    assert_eq!(hello.negotiate(1).unwrap().features, hello.features);
+    for enabled in [true, false] {
+        let mut b = [0; 32];
+        let r = RequestFullscreen { enabled };
+        let n = r.encode(&mut b).unwrap();
+        crate::header::set_txid(&mut b[..n], 12).unwrap();
+        assert_eq!(RequestFullscreen::decode(&b[..n]), Ok(r));
+        b[n - 1] = 2;
+        assert!(RequestFullscreen::decode(&b[..n]).is_err());
+    }
+}

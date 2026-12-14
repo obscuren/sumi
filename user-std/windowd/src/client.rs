@@ -58,6 +58,7 @@ struct Live {
     state: Surface<Owned>,
     title: String,
     shape: bool,
+    initial: Option<Geometry>,
     activity: Option<Activity>,
     work: Option<Work>,
     mapped: bool,
@@ -75,6 +76,46 @@ struct Live {
     read_ns: u64,
 }
 impl Live {
+    fn configure(&mut self, g: Geometry) -> Result<(), Error> {
+        let old = self.state.geometry.content;
+        let r = g.content;
+        if (r.w, r.h) != (old.w, old.h) || g.mode != self.state.geometry.mode {
+            // Stop a partial read before changing its dimensions. A
+            // submitted seat image is still frozen until SeatShown.
+            if !matches!(
+                self.state.pending.map(|p| p.phase),
+                Some(Phase::Submitted(_))
+            ) {
+                self.discard(RECONFIGURED)?;
+            }
+            self.resize_at
+                .get_or_insert_with(|| deadline_after(16_000_000));
+        }
+        self.state.geometry = g;
+
+        Ok(())
+    }
+    fn fullscreen(
+        &mut self,
+        desk: &mut Desk,
+        layout: &AttachedDesktop,
+        req: &RequestFullscreen,
+    ) -> Result<Geometry, Status> {
+        if self.mapped {
+            return desk.request_fullscreen(layout, self.state.id, req.enabled);
+        }
+        let g = self.state.geometry;
+        if req.enabled && g.mode != FULLSCREEN {
+            let full = desk.initial_fullscreen(layout, g)?;
+            self.initial = Some(g);
+            Ok(full)
+        } else if !req.enabled && g.mode == FULLSCREEN {
+            self.initial.take().ok_or(BAD_MESSAGE)
+        } else {
+            Ok(g)
+        }
+    }
+
     fn event(&mut self, f: impl FnOnce(&mut [u8]) -> Result<usize, Status>) -> Result<(), Error> {
         self.output.push(wire(f).map_err(|_| Error::Invalid)?, None)
     }
@@ -278,6 +319,7 @@ impl Client {
             state: Surface::negotiated(self.id, g, self.features),
             title,
             shape: false,
+            initial: None,
             activity: None,
             work: None,
             mapped: false,
@@ -392,6 +434,7 @@ impl Client {
     pub fn packet(
         &mut self,
         p: &Packet,
+        desk: &mut Desk,
         l: &AttachedDesktop,
         seat: &SeatState,
     ) -> Result<(), Error> {
@@ -442,7 +485,26 @@ impl Client {
             if s.closing {
                 return Err(Error::PeerClosed);
             }
-            let result = if given.len() > 1 {
+            let result = if h.ordinal == RequestFullscreen::OP {
+                let request = if !given.is_empty() {
+                    Err(BAD_MESSAGE)
+                } else if self.features & FEATURE_FULLSCREEN == 0 || self.basic.is_none() {
+                    Err(UNSUPPORTED)
+                } else if !s.output.can_admit() {
+                    Err(BUSY)
+                } else if !seat.enabled {
+                    Err(sumi_proto::UNAVAILABLE)
+                } else {
+                    RequestFullscreen::decode(msg).and_then(|req| s.fullscreen(desk, l, &req))
+                };
+                match request {
+                    Ok(g) => {
+                        s.configure(g)?;
+                        Ok((reply(h, OK), None))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else if given.len() > 1 {
                 Err(BAD_MESSAGE)
             } else {
                 s.request(h, msg, given.pop(), seat, l, self.features)
@@ -493,18 +555,7 @@ impl Client {
             return Ok(());
         };
         if let Some(g) = routing.geometry {
-            let old = s.state.geometry.content;
-            let r = g.content;
-            if (r.w, r.h) != (old.w, old.h) || g.mode != s.state.geometry.mode {
-                // Stop a partial read before changing its dimensions. A
-                // submitted seat image is still frozen until SeatShown.
-                if !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
-                    s.discard(RECONFIGURED)?;
-                }
-                s.resize_at
-                    .get_or_insert_with(|| deadline_after(16_000_000));
-            }
-            s.state.geometry = g;
+            s.configure(g)?;
         }
         for action in routing.actions {
             match action {
@@ -702,6 +753,9 @@ impl Client {
                         )
                         .map_err(|_| Error::Invalid)?;
                         s.read_ns = clock_get().saturating_sub(work.started);
+                        if let Some(normal) = s.initial.take() {
+                            desk.remember_normal(s.state.id, normal);
+                        }
                         s.mapped = true;
                         s.release()?;
                     }

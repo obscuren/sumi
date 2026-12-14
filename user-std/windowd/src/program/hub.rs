@@ -269,6 +269,7 @@ impl Hub {
             return;
         }
         let Some((_, mode)) = [
+            (0x0f, START_FULLSCREEN),
             (0x10, ALPHA),
             (0x07, DELEGATE),
             (0x3e, LAUNCH),
@@ -303,8 +304,8 @@ impl Hub {
     pub fn state(&mut self, s: &SeatState) {
         self.apply(|c| c.state(s));
     }
-    pub fn packet(&mut self, p: &Packet, l: &AttachedDesktop, s: &SeatState) {
-        self.apply(|c| c.packet(p, l, s));
+    pub fn packet(&mut self, p: &Packet, desk: &mut Desk, l: &AttachedDesktop, s: &SeatState) {
+        self.apply(|c| c.packet(p, desk, l, s));
     }
     pub fn barrier(&mut self, submitted: bool) -> Result<(), Error> {
         for i in 0..self.slots.len() {

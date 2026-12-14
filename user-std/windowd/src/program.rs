@@ -120,7 +120,7 @@ fn run(
             #[cfg(feature = "desktop-tests")]
             Ok(p) if server.owns(p.key) => server.dispatch(&p, &mut hub),
             #[cfg(feature = "desktop-tests")]
-            Ok(p) if p.key != SEAT => hub.packet(&p, &layout, &seat),
+            Ok(p) if p.key != SEAT => hub.packet(&p, &mut desk, &layout, &seat),
             Ok(packet) => {
                 if packet.key != SEAT || packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {
                     return Err(Error::PeerClosed);

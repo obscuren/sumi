@@ -86,6 +86,7 @@ impl Window {
                 | FEATURE_FAMILY
                 | FEATURE_SHAPE
                 | FEATURE_ACTIVITY
+                | FEATURE_FULLSCREEN
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
@@ -515,6 +516,22 @@ impl Window {
         std::mem::forget(self._session);
         std::mem::forget(self.surface);
         Ok(())
+    }
+    /// Ask windowd to enter fullscreen or restore the preceding placement.
+    /// Success acknowledges the request, not the presentation. Observe
+    /// Event::Configure for the effective state, size and scale. On the first
+    /// launch this may be called before presenting any content.
+    pub fn request_fullscreen(&mut self, enabled: bool) -> Result<()> {
+        if self._session.is_none() || self.welcome.features & FEATURE_FULLSCREEN == 0 {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut buf = [0; 32];
+        let n = RequestFullscreen { enabled }.encode(&mut buf)?;
+        self.request(&mut buf[..n], None).map(drop)
+    }
+    /// The latest server configuration read by this endpoint.
+    pub fn is_fullscreen(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.state == FULLSCREEN)
     }
     pub fn set_shape(&mut self, shape: &SetShape) -> Result<()> {
         if self.welcome.features & FEATURE_SHAPE == 0 {

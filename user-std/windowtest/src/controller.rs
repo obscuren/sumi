@@ -174,6 +174,7 @@ fn launch(
         let _ = debug_write(log, "late exit ignored");
     }
     let gate = match mode {
+        START_FULLSCREEN => 9,
         ALPHA => 8,
         PRESSURE => 6,
         WEDGED => 7,
@@ -303,7 +304,10 @@ fn launch(
         if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
             return Err(Error::Invalid);
         }
-    } else if matches!(mode, LAUNCH | DELEGATE | SLOW | PRESSURE | ALPHA) {
+    } else if matches!(
+        mode,
+        LAUNCH | DELEGATE | SLOW | PRESSURE | ALPHA | START_FULLSCREEN
+    ) {
         supervise_client(log, report, port, binding, mode, job.0)?;
     } else if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
         return Err(Error::PeerClosed);
@@ -411,6 +415,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
             mode,
             LAUNCH
                 | ALPHA
+                | START_FULLSCREEN
                 | DELEGATE
                 | SLOW
                 | KILL_READ

@@ -145,7 +145,7 @@ against the provisional limits in spec §7 before fixing the defaults.
 1. [x] Implement stacking, placement, focus history, minimise, maximise, snap,
    fullscreen and four configurable virtual desktops. Model logical coordinates,
    integer scaling and work areas. Simulate multiple outputs and removal.
-   - [ ] App-requested fullscreen, including startup, granted-state callbacks and user override.
+   - [x] App-requested fullscreen, including startup, granted-state callbacks and user override.
 2. [ ] Add dialogs, helpers, anchored popups, tooltips, panels, tray roles,
    desk drawings and overlays. Test shaped windows, clipped input regions,
    click-through and keyboard recovery for a frameless or hung client.

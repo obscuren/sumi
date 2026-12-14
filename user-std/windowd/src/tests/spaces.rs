@@ -240,3 +240,66 @@ fn reservation_failure_does_not_consume_a_buffer_id_or_resize_credit() {
         Err(sumi_proto::NO_SPACE)
     );
 }
+
+#[test]
+fn application_fullscreen_requires_key_and_restores_snap_or_maximize() {
+    for key in [0x52, 0x4f, 0x50, 0x51] {
+        let (mut d, l) = mapped();
+        let current = |d: &Desk| d.scene.unwrap().layers.top().unwrap().image.geometry;
+        let original = current(&d);
+        chord(&mut d, &l, key, false);
+        let before = current(&d);
+        assert!(d.request_fullscreen(&l, 13, true).is_err());
+        let fs = d.request_fullscreen(&l, 9, true).unwrap();
+        assert_eq!(fs.mode, FULLSCREEN);
+        assert_eq!(
+            (fs.content.x, fs.content.y, fs.content.w, fs.content.h),
+            (0, 0, 1024, 690)
+        );
+        assert_eq!(d.request_fullscreen(&l, 9, true).unwrap(), fs);
+        assert_eq!(d.request_fullscreen(&l, 9, false).unwrap(), before);
+        assert_eq!(d.request_fullscreen(&l, 9, false).unwrap(), before);
+        d.request_fullscreen(&l, 9, true).unwrap();
+        chord(&mut d, &l, 9, true);
+        assert_eq!(current(&d), before);
+        chord(&mut d, &l, 0x51, false);
+        assert_eq!(current(&d), original);
+        chord(&mut d, &l, 0x10, false);
+        assert!(d.request_fullscreen(&l, 9, true).is_err());
+    }
+}
+#[test]
+fn fullscreen_does_not_bypass_a_seat_switch_or_grab() {
+    let (mut d, l) = mapped();
+    d.input(&l, &batch(1, &[(BUTTON, 1, 1)]));
+    assert_eq!(d.request_fullscreen(&l, 9, true), Err(sumi_proto::BUSY));
+    d.state(state(2, false)).unwrap();
+    assert_eq!(
+        d.request_fullscreen(&l, 9, true),
+        Err(sumi_proto::UNAVAILABLE)
+    );
+}
+#[test]
+fn startup_fullscreen_remembers_the_unmapped_normal_window() {
+    let (d, l) = mapped();
+    let normal = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    assert!(d.initial_fullscreen(&l, normal).is_err());
+    let mut empty = Desk::default();
+    empty.state(state(1, true)).unwrap();
+    let geometry = empty.initial_fullscreen(&l, normal).unwrap();
+    let p = geometry.content;
+    empty
+        .publish(
+            &l,
+            crate::state::Image {
+                surface: 77,
+                commit: 1,
+                geometry,
+            },
+            "game",
+            vec![0; (p.w * p.h) as usize],
+        )
+        .unwrap();
+    empty.remember_normal(77, normal);
+    assert_eq!(empty.request_fullscreen(&l, 77, false), Ok(normal));
+}

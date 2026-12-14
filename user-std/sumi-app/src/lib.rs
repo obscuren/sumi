@@ -35,6 +35,7 @@ pub enum Event<E> {
     DidBecomeKey(u64),
     ResponderChanged(u64, Option<u64>),
     VisibilityChanged(u64, u8),
+    FullscreenChanged(u64, bool),
     DidBecomeActive,
     WillResignActive,
     DidResignKey(u64),
@@ -88,6 +89,9 @@ pub trait Delegate<E> {
     fn did_resign_active(&mut self) {
         self.notify(Event::DidResignActive)
     }
+    fn did_change_fullscreen(&mut self, window: u64, enabled: bool) {
+        self.notify(Event::FullscreenChanged(window, enabled))
+    }
     fn redraw(&mut self) {
         self.notify(Event::Redraw)
     }
@@ -131,6 +135,7 @@ pub struct Dispatcher<E> {
     pending: Option<Token>,
     seq: u64,
     opened: bool,
+    fullscreen: bool,
     key: Option<u64>,
     activity: Option<Activity>,
     responders: [Option<u64>; 2],
@@ -151,6 +156,7 @@ impl<E> Dispatcher<E> {
             pending: None,
             seq: 0,
             opened: false,
+            fullscreen: false,
             key: None,
             activity: None,
             responders: [None; 2],
@@ -261,6 +267,20 @@ impl<E> Dispatcher<E> {
                 .push_back(Event::VisibilityChanged(a.child, a.child_visibility));
         }
         true
+    }
+    /// Apply the authoritative configuration. State transitions come
+    /// from windowd, including changes made by system gestures.
+    pub fn configured(&mut self, c: &sumi_proto::window::Configure) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        self.configure(c.serial, c.width, c.height);
+        let full = c.state == sumi_proto::window::FULLSCREEN;
+        if full != self.fullscreen {
+            self.fullscreen = full;
+            self.queue
+                .push_back(Event::FullscreenChanged(self.target.window, full));
+        }
     }
     /// Only coalesce adjacent updates. Input between configurations
     /// must still observe the dimensions current when it was sent.
@@ -441,6 +461,7 @@ impl<E> Dispatcher<E> {
             Event::DidResignKey(id) => d.did_resign_key(id),
             Event::DidResignActive => d.did_resign_active(),
             Event::Redraw => d.redraw(),
+            Event::FullscreenChanged(id, full) => d.did_change_fullscreen(id, full),
             Event::WillClose => d.will_close(),
             Event::DidClose(window) => d.did_close(window),
             Event::WillTerminate => d.will_terminate(),

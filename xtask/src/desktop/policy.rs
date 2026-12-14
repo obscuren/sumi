@@ -10,6 +10,70 @@ pub(super) fn steps<'a>(
         tag: "windowd",
         text,
     };
+    let client = |text| Expect {
+        tag: "windowtest",
+        text,
+    };
+    for start in ["sendkey d", "sendkey f5"] {
+        s.extend([
+            Pause(250),
+            Monitor(start),
+            done("client frame 1 pid"),
+            Monitor("sendkey meta_l-right"),
+            done(if large {
+                "size=952x1138 serial=2"
+            } else {
+                "size=632x738 serial=2"
+            }),
+            Monitor("sendkey f"),
+            client("app requested fullscreen transition"),
+            client("fullscreen entered"),
+            done(if large {
+                "size=1920x1170 serial=3"
+            } else {
+                "size=1280x770 serial=3"
+            }),
+            Monitor("sendkey f"),
+            client("app requested fullscreen transition"),
+            client("fullscreen left"),
+            done(if large {
+                "size=952x1138 serial=4"
+            } else {
+                "size=632x738 serial=4"
+            }),
+            Monitor("sendkey f"),
+            client("fullscreen entered"),
+            done(if large {
+                "size=1920x1170 serial=5"
+            } else {
+                "size=1280x770 serial=5"
+            }),
+            Monitor("sendkey meta_l-shift-f"),
+            client("fullscreen left"),
+            done(if large {
+                "size=952x1138 serial=6"
+            } else {
+                "size=632x738 serial=6"
+            }),
+            Monitor("sendkey f4"),
+            client("success=true frames=0 kernel_bytes=0"),
+        ]);
+    }
+    s.extend([
+        Pause(250),
+        Monitor("sendkey l"),
+        client("fullscreen entered"),
+        done(if large {
+            "size=1920x1170 serial=2"
+        } else {
+            "size=1280x770 serial=2"
+        }),
+        Monitor("sendkey f"),
+        client("fullscreen left"),
+        done("size=480x300 serial=3"),
+        Monitor("sendkey f4"),
+        client("success=true frames=0 kernel_bytes=0"),
+    ]);
     s.extend([
         Pause(250),
         Monitor("sendkey d"),

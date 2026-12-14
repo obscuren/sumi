@@ -15,6 +15,7 @@ struct Entry {
     id: u64,
     desktop: u8,
     minimized: bool,
+    prior: u8,
     normal: Geometry,
     parked: Option<Layer>,
 }
@@ -79,6 +80,7 @@ impl Spaces {
             id,
             desktop: self.current,
             minimized: false,
+            prior: NORMAL,
             normal: layer.image.geometry,
             parked: None,
         });
@@ -186,8 +188,13 @@ impl Spaces {
         if g.mode == NORMAL {
             w.normal = *g;
         }
-        let mode = if mode == FULLSCREEN && g.mode == FULLSCREEN {
-            NORMAL
+        let mode = if mode == FULLSCREEN {
+            if g.mode == FULLSCREEN {
+                w.prior
+            } else {
+                w.prior = g.mode;
+                FULLSCREEN
+            }
         } else {
             mode
         };
@@ -414,5 +421,71 @@ impl Desk {
             self.spaces.rebuild(s);
         }
         Ok(())
+    }
+}
+
+impl Desk {
+    fn check_request(&self, l: &AttachedDesktop) -> Result<(), Status> {
+        if self.suspended || !self.current.as_ref().is_some_and(|s| s.enabled) {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        if !matches!(self.grab, Grab::None) || self.menu_open() {
+            return Err(sumi_proto::BUSY);
+        }
+        if !(168..=sumi_proto::window::MAX_WIDTH).contains(&l.width)
+            || !(132..=sumi_proto::window::MAX_HEIGHT).contains(&l.height)
+        {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        Ok(())
+    }
+    pub fn initial_fullscreen(
+        &self,
+        l: &AttachedDesktop,
+        mut normal: Geometry,
+    ) -> Result<Geometry, Status> {
+        self.check_request(l)?;
+        if self.front().is_some() || !normal.policy || normal.relative.is_some() {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        normal.mode = FULLSCREEN;
+        normal.content = sumi_proto::screen::Rect {
+            x: 0,
+            y: 0,
+            w: l.width,
+            h: l.height,
+        };
+        Ok(normal)
+    }
+    pub fn remember_normal(&mut self, id: u64, normal: Geometry) {
+        if let Some(w) = self.spaces.history.iter_mut().find(|w| w.id == id) {
+            w.normal = normal;
+        }
+    }
+    pub fn request_fullscreen(
+        &mut self,
+        l: &AttachedDesktop,
+        id: u64,
+        enabled: bool,
+    ) -> Result<Geometry, Status> {
+        self.check_request(l)?;
+        if !self.focused(id) {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        let layer = self
+            .scene
+            .as_mut()
+            .and_then(|s| s.layers.top_mut())
+            .ok_or(sumi_proto::UNAVAILABLE)?;
+        let g = layer.image.geometry;
+        if !g.policy || g.relative.is_some() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        if (g.mode == FULLSCREEN) == enabled {
+            return Ok(g);
+        }
+        self.spaces
+            .place(layer, l, FULLSCREEN)
+            .ok_or(sumi_proto::UNAVAILABLE)
     }
 }

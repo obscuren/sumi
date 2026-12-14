@@ -16,6 +16,7 @@ pub const KILL_SUBMITTED: u32 = 0x130b;
 pub const PRESSURE: u32 = 0x130c;
 pub const WEDGED: u32 = 0x130d;
 pub const ALPHA: u32 = 0x130e;
+pub const START_FULLSCREEN: u32 = 0x130f;
 pub const CONTROL: &str = "/test/window-control";
 pub const BASIC: &str = "/test/window";
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

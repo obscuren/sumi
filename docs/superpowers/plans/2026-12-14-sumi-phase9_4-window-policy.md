@@ -238,3 +238,36 @@ The first run surfaced an obsolete assumption in the trace validator.
 It now requires the exact resignation and reactivation before commits
 three and six for both applications. The replay and four runner tests
 passed, including deliberately corrupted responder, owner and count.
+
+## B4. Application fullscreen API
+
+The new optional FEATURE_FULLSCREEN requires FEATURE_POLICY. The owning
+surface receives RequestFullscreen. The application cannot name another
+target. Before first map the seat must be active and empty. After map
+only the key root can change state. An active drag or recovery menu returns
+BUSY. The existing configure timer coalesces changes and invalidates old
+resizes. The server remembers both the preceding state and normal bounds.
+
+In the Rust client, call `window.request_fullscreen(true)?` to enter or
+`window.request_fullscreen(false)?` to leave. Use `window.is_fullscreen()`
+for the last read configuration. Forward Configure to
+`dispatcher.configured(&config)`. Delegates implement
+`did_change_fullscreen(window, enabled)`. Polling apps receive
+`Event::FullscreenChanged(window, enabled)` from the same dispatcher.
+Handle resize even when fullscreen stays unchanged. Request acceptance
+can precede a new configuration and never means a buffer has been shown.
+
+Use F inside either the D or F5 application. This is an app command.
+Super+Shift+F is the independent windowd override. L launches a delegate
+which requests fullscreen before its first draw. These test bindings
+exist only on the disposable image.
+
+The 80 protocol and 72 selected user-std tests passed, including idempotence,
+foreground ownership, seat and capture refusal, startup and return to snap,
+maximised and normal state. Four runner tests, Clippy and the Sumi cross-build
+passed. Both delegate and loop entered from a right snap, left by request,
+entered again and left by system gesture. The startup application's first
+commit was 1280 × 770 and 1920 × 1170 respectively. It returned to 480 × 300.
+At the larger size that first full buffer took 38,599 µs to read and convert
+and 37,545 µs to submit and present. The API provides fullscreen placement.
+Full-frame software copies at this size remain expensive for animation.

@@ -29,6 +29,8 @@ struct Model {
     failed: bool,
     launches: u8,
     inspect: bool,
+    toggle_fullscreen: bool,
+    full: bool,
     custom: bool,
     change_shape: bool,
 }
@@ -53,10 +55,14 @@ impl Model {
                 self.activations += 1;
             }
             Event::DidResignActive => self.active = false,
+            Event::FullscreenChanged(_, full) => self.full = full,
             Event::Redraw => self.dirty = true,
             Event::Source(Message::Window(event)) => match event {
                 WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
                     for e in input.events {
+                        if e.kind == KEY && e.code == 9 && e.value == 1 && e.mods == 0 {
+                            self.toggle_fullscreen = true;
+                        }
                         if e.kind == KEY && e.code == 0x0a && e.value == 1 && e.mods == 0 {
                             self.change_shape = true;
                         }
@@ -131,7 +137,7 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
         generation,
         window: id,
     };
-    let (delegate, slow) = (mode == 4, mode == 5);
+    let (delegate, slow) = (matches!(mode, 4 | 9), mode == 5);
     let mut app = Dispatcher::new(target);
     let mut model = Model::default();
     drain(&mut app, &mut model, delegate);
@@ -227,7 +233,21 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
         }
         match event {
             WindowEvent::Close => app.close(),
-            WindowEvent::Configure(c) => app.configure(c.serial, c.width, c.height),
+            WindowEvent::Configure(c) => {
+                let old = model.full;
+                app.configured(&c);
+                drain(&mut app, &mut model, delegate);
+                if old != model.full {
+                    report(
+                        h,
+                        if model.full {
+                            "fullscreen entered"
+                        } else {
+                            "fullscreen left"
+                        },
+                    )?
+                }
+            }
             WindowEvent::Redraw => app.redraw(),
             WindowEvent::Focus(f) => {
                 model.epoch = f.focused.then_some(f.epoch);
@@ -277,6 +297,10 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             }
         }
         drain(&mut app, &mut model, delegate);
+        if std::mem::take(&mut model.toggle_fullscreen) {
+            window.request_fullscreen(!model.full)?;
+            report(h, "app requested fullscreen transition")?;
+        }
         if std::mem::take(&mut model.change_shape) {
             let bare = !model.custom;
             let regions = if bare {
