@@ -1,0 +1,16 @@
+[package]
+name = "sumi-kurafs-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The files tree `kurafsd` serves over a Kura pool (phase 10 stage 3): paths, the permission
+# rule F1 (through `sumi_ramfs::check_mode`, the one rule), `/home` as a listing of the home
+# volumes, renames, stable stat ids and the statuses of the library's errors. `no_std` +
+# `alloc`, no system calls: `kurafsd` holds the wire, and everything here is host-tested.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-kurafs = { path = "../sumi-kurafs" }
+sumi-proto = { path = "../sumi-proto" }
+sumi-ramfs = { path = "../sumi-ramfs" }

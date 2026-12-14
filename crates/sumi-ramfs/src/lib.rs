@@ -16,12 +16,13 @@
 //!   one); a connection opened on any other directory connection as that connection's own
 //!   identity. So a held directory connection is a capability of its opener's, and only a
 //!   connection that never had a stamped identity acts as `nobody`.
-//! - **The rules** ([`check`], invariant F1): the owner's bits for the owner, else the group's
-//!   bits for a member of the node's group, else the others' bits. Root is not special (N10):
-//!   no uid is compared with 0 anywhere. Walking a path needs search (`x`) on each directory
-//!   walked through; making, removing or renaming a name needs write and search on its
-//!   directory, and in a sticky directory (`/tmp`, mode `1777`) only the name's owner or the
-//!   directory's owner removes or renames it ([`STICKY`]); only a node's owner sets its mode.
+//! - **The rules** ([`check`], through [`check_mode`], which `kurafsd` asks too; invariant
+//!   F1): the owner's bits for the owner, else the group's bits for a member of the node's
+//!   group, else the others' bits. Root is not special (N10): no uid is compared with 0
+//!   anywhere. Walking a path needs search (`x`) on each directory walked through; making,
+//!   removing or renaming a name needs write and search on its directory, and in a sticky
+//!   directory (`/tmp`, mode `1777`) only the name's owner or the directory's owner removes or
+//!   renames it ([`STICKY`]); only a node's owner sets its mode.
 //!   Opening a file needs read (or write, for [`dir::WRITE`]); opening a directory needs read
 //!   or search, listing it read.
 //! - **Limits** ([`Limits`], invariant F2, spec §23; ruling T3-I2): each owner may hold at most
@@ -394,17 +395,24 @@ impl Inode {
 }
 
 /// Whether `uid`, a member of `groups`, has every right in `want` (bits of [`want`]) on
-/// `inode` (invariant F1): the owner's bits if `uid` owns it, else the group's if `groups`
-/// holds its group, else the others'. No uid is special.
+/// `inode` (invariant F1): [`check_mode`] on its owner, group and mode.
 pub fn check(uid: u32, groups: &[u32], inode: &Inode, want: u16) -> bool {
-    let shift = if uid == inode.uid {
+    check_mode(uid, groups, inode.uid, inode.gid, inode.mode, want)
+}
+
+/// Whether `uid`, a member of `groups`, has every right in `want` (bits of [`want`]) on a
+/// node owned by `owner` and `group` with `mode` (invariant F1): the owner's bits if `uid` is
+/// `owner`, else the group's if `groups` holds `group`, else the others'. No uid is special.
+/// The one rule: `ramfsd` ([`check`]) and `kurafsd` (`sumi-kurafs-serve`) both ask it.
+pub fn check_mode(uid: u32, groups: &[u32], owner: u32, group: u32, mode: u16, want: u16) -> bool {
+    let shift = if uid == owner {
         6
-    } else if groups.contains(&inode.gid) {
+    } else if groups.contains(&group) {
         3
     } else {
         0
     };
-    let have = (inode.mode >> shift) & 0o7;
+    let have = (mode >> shift) & 0o7;
     have & want == want
 }
 

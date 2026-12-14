@@ -508,6 +508,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-kurafs-serve"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-kurafs",
+ "sumi-proto",
+ "sumi-ramfs",
+]
+
+[[package]]
 name = "sumi-ns"
 version = "0.1.0"
 dependencies = [
