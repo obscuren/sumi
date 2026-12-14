@@ -4173,6 +4173,171 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
     },
 ];
 
+/// The `login-persist` boot's first boot's command lines (phase 10 stage 3, Task 14): as
+/// `shelltest`, an admin, in Fude on console 2 ([`FUDE_LOGIN`]): `useradd carol` (the box, then
+/// the password), a file `~/keep`, the time zone changed in `/etc/console.conf` (`sudo cp`, a
+/// box), and `/var/private` seen empty from a root program's view (K9). Then [`FUDE_LOGOUT`]
+/// and a wait of one commit interval of `kurafsd` ([`LOGIN_PERSIST_WAIT_MS`]); `accountd`
+/// syncs its own changes, `~/keep` waits for that commit. [`login_persist_boot_check`] kills
+/// QEMU after that, so the second boot starts from the disk a cut leaves.
+const LOGIN_PERSIST_1: &[qemu::Step] = &[
+    qemu::Step::Type("useradd carol > /tmp/u-p1.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "accounts.add carol for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "u-p1.out: useradd: added carol (uid 1003); set a password with passwd carol",
+    },
+    // A file in the home, which `kurafsd` commits within its interval.
+    qemu::Step::Type("echo kept > ~/keep; echo done > /tmp/p0.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p0.out: done",
+    },
+    // The time zone: a whole `console.conf` of one line, written as root (`sudo cp`, a box).
+    qemu::Step::Type(
+        "printf 'timezone = EST5EDT,M3.2.0,M11.1.0\\n' > /tmp/cc; sudo cp /tmp/cc /etc/console.conf; echo $? > /tmp/p2.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root cp for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p2.out: 0",
+    },
+    // K9: `/var/private` in a root program's view holds no service's storage.
+    qemu::Step::Type("sudo ls /var/private > /tmp/p3.out; echo $? >> /tmp/p3.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root ls for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p3.out: 0",
+    },
+];
+
+/// Milliseconds the first boot of `login-persist` waits after the session ends before its
+/// QEMU is killed: a little over `kurafsd`'s commit interval (5 s), so that `~/keep` is on the
+/// disk.
+const LOGIN_PERSIST_WAIT_MS: u64 = 6000;
+
+/// The `login-persist` boot's second boot's command lines, on the first boot's disk: what
+/// the first boot made is there. Run after [`FUDE_LOGIN`] with its two lines on the accounts
+/// and the homes changed ([`login_persist_boot_script`]).
+const LOGIN_PERSIST_2: &[qemu::Step] = &[
+    // `id` takes no operand, and `ls -ld /home/carol` is refused to anyone but carol: the
+    // accounts' public copy in `/etc` (written from `accountd`'s record, read from its storage)
+    // holds the user the first boot added, the smallest free uid.
+    qemu::Step::Type("cat /etc/passwd > /tmp/p4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p4.out: carol:1003:1003:",
+    },
+    qemu::Step::Type("cat ~/keep > /tmp/p5.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p5.out: kept",
+    },
+    qemu::Step::Type("echo $TZ > /tmp/p6.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p6.out: EST5EDT,M3.2.0,M11.1.0",
+    },
+    qemu::Step::Type("ls /home > /tmp/p7.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p7.out: carol",
+    },
+];
+
+/// The `login-persist` boot's script for boot `second` (false: the first): [`FUDE_LOGIN`],
+/// whose lines on the accounts and homes are the second boot's (five users, six groups, five
+/// homes, none made), the boot's command lines and [`FUDE_LOGOUT`]; the first boot's then
+/// waits [`LOGIN_PERSIST_WAIT_MS`] and ends on a harmless monitor command, which holds the
+/// script open until the wait is over.
+fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
+    let login = FUDE_LOGIN.iter().map(|step| match (*step, second) {
+        (
+            qemu::Step::Seen {
+                tag: "accountd",
+                text: "4 users, 5 groups (from storage)",
+            },
+            true,
+        ) => qemu::Step::Seen {
+            tag: "accountd",
+            text: "5 users, 6 groups (from storage)",
+        },
+        (
+            qemu::Step::Seen {
+                tag: "kurafsd",
+                text: "4 homes (4 made)",
+            },
+            true,
+        ) => qemu::Step::Seen {
+            tag: "kurafsd",
+            text: "5 homes (0 made)",
+        },
+        (step, _) => step,
+    });
+    let lines = if second {
+        LOGIN_PERSIST_2
+    } else {
+        LOGIN_PERSIST_1
+    };
+    let mut script: Vec<qemu::Step> = login.chain(lines.iter().copied()).collect();
+    script.extend_from_slice(FUDE_LOGOUT);
+    if !second {
+        script.push(qemu::Step::Pause(LOGIN_PERSIST_WAIT_MS));
+        script.push(qemu::Step::Monitor("info status"));
+    }
+    script
+}
+
+/// The `login-persist` boot (phase 10 stage 3, Task 14): two boots of the login image on one
+/// Kura disk (`place`'s, made new for the first). The first adds `carol`, writes `~/keep` and
+/// changes the time zone ([`LOGIN_PERSIST_1`]) and is killed after `kurafsd`'s commit; the
+/// second finds the account (`accountd` reads it from its storage), the home, its file and
+/// the time zone in a new session ([`LOGIN_PERSIST_2`]). Then the disk is checked on the Mac
+/// ([`kura::check_image`]).
+fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let fail = fail_on(FUDE_BOOT_FAIL_ON);
+    for (which, second) in [("boot 1 (change, cut)", false), ("boot 2 (read back)", true)] {
+        monitored_login_boot(
+            place,
+            image,
+            &login_persist_boot_script(second),
+            &fail,
+            FUDE_BOOT_TIMEOUT,
+        )
+        .map_err(|e| format!("{which}: {e}"))?;
+    }
+    let disk = place.root.join(&place.files.disk);
+    match kura::check_image(&disk) {
+        Ok(report) if report.is_clean() => Ok(()),
+        Ok(report) => Err(format!("the disk check is not clean: {report:?}")),
+        Err(e) => Err(format!("the disk check failed: {e}")),
+    }
+}
+
 /// The `login-accounts` boot's command lines (phase 7.6 Task 2c, as `login-admin`; named so in
 /// Task 8, which gave that name to the privilege cases, [`LOGIN_ADMIN_BOOT`]; spec §5.2,
 /// pre-flight A2, A3, A4, A5, A6, A19; ruling 76-A1): the account tools on Sumi, through
@@ -7307,6 +7472,22 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
+    // Phase 10 stage 3, Task 14: an account, a home file and the time zone across a reboot.
+    boots.push(boot(
+        root,
+        live,
+        "login-persist".into(),
+        login,
+        move |_, place, o| {
+            match login_persist_boot_check(place, login) {
+                Ok(()) => o.pass(
+                    "xtask: login-persist boot passed (two boots, the disk checks)".into(),
+                ),
+                Err(e) => o.fail(format!("xtask: login-persist boot failed: {e}")),
+            }
+            Ok(())
+        },
+    ));
     // Phase 10 stage 2, Tasks C1 and C2: Kura on Sumi, on a Kura disk of its own; two boots
     // with a cut between them, and the disk checked on the Mac.
     boots.push(boot(root, live, "kura".into(), kura, move |_, place, o| {
