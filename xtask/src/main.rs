@@ -627,14 +627,6 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "initrd",
         text: " files, ",
     },
-    // The system image (phase 7.7 Task 1): the kernel handed `init` the second boot module
-    // as `sysimage`, and its header parses: `system image: <n> KiB, <m> entries`. The other
-    // line `init` can log for it, `system image: unusable (..)`, fails every services boot
-    // ([`SERVICES_FAIL_ON`]).
-    qemu::Step::Expect {
-        tag: "init",
-        text: " entries",
-    },
     qemu::Step::Expect {
         tag: "nsd",
         text: "namespace up",
@@ -676,8 +668,8 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "kurafsd",
         text: "pool on blk0 at commit",
     },
-    // `/sys` and `/bin` from the sealed volume `sys` (phase 10 stage 4, Task 7; `sysfsd`
-    // before), with `/usr` and `/applications`.
+    // `/sys` and `/bin` from the sealed volume `sys` (phase 10 stage 4, Task 7; the system
+    // image's file service before), with `/usr` and `/applications`.
     KURAFSD_SERVING,
     // The second stage from `/sys` (Task 9, R94): `accountd`, `ramfsd`, `logind`, `privd` and
     // the consoles' supervisor, `init`'s children there.
@@ -760,7 +752,7 @@ const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
-/// error starts nothing, a system image `init` or `sysfsd` cannot read serves no `/sys`, and a job that holds anything after its process exited (or whose
+/// error starts nothing, and a job that holds anything after its process exited (or whose
 /// usage cannot be read) may leak.
 const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("kmain", "init: exited with"),
@@ -768,8 +760,6 @@ const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("init", "namespace service nsd ended"),
     ("init", "services.conf:"),
     ("init", "cannot start nsd"),
-    ("init", "system image: unusable"),
-    ("sysfsd", "system image: unusable"),
     ("", "still holds"),
     ("", "job usage unreadable"),
 ];
@@ -8584,8 +8574,9 @@ mod tests {
     }
 
     /// Phase 10 stage 4, Task 7: `/sys` and `/bin` are `kurafsd`'s in the normal, login and
-    /// fude boots, which wait for its line after the pool's; no script waits for `sysfsd`, and
-    /// the login and fude boots fail on `kurafsd` crashing or ending, never on `sysfsd`.
+    /// fude boots, which wait for its line after the pool's, and the login and fude boots fail
+    /// on `kurafsd` crashing or ending. (Task 10: the system image's file service is gone, and
+    /// no script or failing line names it.)
     #[test]
     fn sys_and_bin_are_kurafsds() {
         let serving = "serving /sys /bin /usr /applications";
@@ -8596,10 +8587,6 @@ mod tests {
         };
         for steps in [NORMAL_BOOT, LOGIN_BOOT, FUDE_LOGIN] {
             assert!(seen(steps, "kurafsd", serving));
-            assert!(!steps.iter().any(|s| matches!(
-                s,
-                qemu::Step::Seen { tag: "sysfsd", .. } | qemu::Step::Expect { tag: "sysfsd", .. }
-            )));
         }
         let at = |text: &str| {
             NORMAL_BOOT
@@ -8611,7 +8598,6 @@ mod tests {
         for fail in [LOGIN_BOOT_FAIL_ON, FUDE_BOOT_FAIL_ON] {
             assert!(fail.contains(&("init", "kurafsd crashed")));
             assert!(fail.contains(&("init", "kurafsd ended")));
-            assert!(!fail.iter().any(|(_, text)| text.contains("sysfsd")));
         }
     }
 

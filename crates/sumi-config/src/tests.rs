@@ -738,66 +738,26 @@ fn private_only_for_init_children() {
     );
 }
 
-/// `system_image` (phase 7.7 Task 3): the system image's handle, the one object whose pages
-/// may be mapped executable, goes only to `init`'s direct children, like the authorities. In
-/// the shipped configurations nobody holds it since phase 10 stage 4 (Task 7): `sysfsd`, which
-/// served it, left them, as `/sys` comes from Kura (the grant and the image retire in Task 10).
+/// Phase 10 stage 4, Task 10 (R95): the system image retired with its file service, and its
+/// grant with it: `grants = system_image` is an unknown grant, alone or beside others.
 #[test]
-fn system_image_only_for_inits_children() {
-    let config =
-        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image\n").unwrap();
-    assert_eq!(config.nodes[0].grants, [Grant::SystemImage]);
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = system_image\n";
+fn system_image_grant_unknown() {
     fails(
-        load(&under_supervisor("", child)),
-        8,
-        "grant system_image is only for init's direct children",
-    );
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job system_image\n";
-    fails(load(&under_supervisor("", child)), 8, "system_image");
-    fails(
-        load(
-            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image system_image\n",
-        ),
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image\n"),
         4,
-        "duplicate grant system_image",
+        "unknown grant \"system_image\"",
     );
-    for (name, text, holders) in [
-        (
-            "services.conf",
-            include_str!("../../../user/conf/services.conf"),
-            &[] as &[&str],
-        ),
-        (
-            "testconf/services.conf",
-            include_str!("../../../user/testconf/services.conf"),
-            &[],
-        ),
-        (
-            "consoles.conf",
-            include_str!("../../../user/testconf/consoles.conf"),
-            &[],
-        ),
-        (
-            "login.conf",
-            include_str!("../../../user/testconf/login.conf"),
-            &[],
-        ),
-    ] {
-        let config = whole(text);
-        let got: Vec<&str> = config
-            .nodes
-            .iter()
-            .filter(|n| n.grants.contains(&Grant::SystemImage))
-            .map(|n| n.name.as_str())
-            .collect();
-        assert_eq!(got, holders, "{name}");
-    }
+    fails(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job system_image\n"),
+        4,
+        "unknown grant \"system_image\"",
+    );
+    assert!(grants("system_image").is_err());
 }
 
 /// `code_authority` (phase 7.8 Task 3; phase 10 stage 3 Task 10): the code authority, with
 /// which a holder freezes a memory object into code (`vmo_freeze`), goes only to `init`'s
-/// direct children, as the other authorities and `system_image` do, and only to the file
+/// direct children, as the other authorities do, and only to the file
 /// services that make snapshots, [`CODE_AUTHORITY_HOLDERS`] (`ramfsd` for `/tmp`, `kurafsd`
 /// for the homes): a node of any other name is refused. In the shipped and the login
 /// configuration exactly those two hold it, and the Kura boot's `kurafsd`; the other test
@@ -946,31 +906,30 @@ fn process_list_only_for_privd() {
 #[test]
 fn code_authority_grant_round_trips() {
     let config = load(
-        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\ngrants = job code_authority system_image\n",
+        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\ngrants = job code_authority private\n",
     )
     .unwrap();
     assert_eq!(
         config.nodes[0].grants,
-        [Grant::Job, Grant::CodeAuthority, Grant::SystemImage]
+        [Grant::Job, Grant::CodeAuthority, Grant::Private]
     );
     assert_eq!(Grant::CodeAuthority.word(), "code_authority");
     let words: Vec<&str> = config.nodes[0].grants.iter().map(|g| g.word()).collect();
-    assert_eq!(words, ["job", "code_authority", "system_image"]);
+    assert_eq!(words, ["job", "code_authority", "private"]);
     assert_eq!(grants(&words.join(" ")), Ok(config.nodes[0].grants.clone()));
 }
 
-/// `/sys` and `/bin` (phase 10 stage 4, Task 7; the system image's file service, `sysfsd`,
-/// before), the same in the normal and the login boots: `kurafsd` alone publishes them, from
-/// the sealed volume `sys` (`/bin` is its directory `bin`), and no node is named `sysfsd`. It
-/// starts before `ramfsd`, `logind` and `privd`, whose views keep both paths as before (ruling
-/// H2: a view keeps only what exists when it is derived). The services and consoles boots have
-/// no `sysfsd`, and nothing there keeps either path.
+/// `/sys` and `/bin` (phase 10 stage 4, Task 7; the system image's file service before, retired
+/// in Task 10), the same in the normal and the login boots: `kurafsd` alone publishes them,
+/// from the sealed volume `sys` (`/bin` is its directory `bin`). It starts before `ramfsd`,
+/// `logind` and `privd`, whose views keep both paths as before (ruling H2: a view keeps only
+/// what exists when it is derived). In the services and consoles boots nothing keeps either
+/// path.
 #[test]
 fn sys_and_bin_are_kurafsds() {
     let normal = shipped_normal();
     let login = shipped_login();
     for config in [&normal, &login] {
-        assert!(config.nodes.iter().all(|n| n.name != "sysfsd"));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
         for path in ["/sys", "/bin"] {
             let publishers: Vec<&str> = config
@@ -1000,7 +959,6 @@ fn sys_and_bin_are_kurafsds() {
     ] {
         let config = load(text).unwrap();
         for node in &config.nodes {
-            assert_ne!(node.name, "sysfsd");
             assert!(
                 !node
                     .view_keeps()

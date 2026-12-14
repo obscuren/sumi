@@ -171,7 +171,7 @@ const CASES: &[Case] = &[
     ("tcc_cost", tcc_cost),
 ];
 
-/// The system image's own file, and what it holds (xtask writes it: `image::sysimage`).
+/// The file that names `/sys`'s layout, and what it holds (xtask writes it: `image::sys_files`).
 const IMAGE_FILE: &str = "/sys/etc/image";
 const IMAGE_TEXT: &str = "sumi system image 1\n";
 /// How long a request of the raw cases waits for its answer.

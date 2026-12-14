@@ -33,7 +33,6 @@ use core::fmt;
 use sumi_abi::{
     APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS,
     JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS, MSG_MAX_HANDLES, PROCESS_LIST_RIGHTS,
-    SYSIMAGE_RIGHTS,
 };
 use sumi_config::{
     BOOT, DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
@@ -121,11 +120,6 @@ pub struct Ctx<'a> {
     /// The framebuffer it may pass to its direct children (`init` only): the grant
     /// `framebuffer`, through which a child (the display manager) claims the screen.
     pub framebuffer: Option<Handle>,
-    /// The system image it may pass to its direct children (`init` only, phase 7.7): the
-    /// grant `system_image`, the read-only object the service that serves `/sys` cuts its
-    /// files' slices from. Each such child gets a duplicate named `sysimage`, with
-    /// `SYSIMAGE_RIGHTS` (never write), at every start.
-    pub system_image: Option<Handle>,
     /// The code authority it may pass to its direct children (`init` only, phase 7.8): the
     /// grant `code_authority`, with which a child freezes memory objects into code
     /// (`vmo_freeze`). Each such child gets a duplicate named `code_authority`, with
@@ -670,12 +664,6 @@ fn start_steps(
             ctx.framebuffer,
             FRAMEBUFFER_RIGHTS,
             "framebuffer",
-        ),
-        (
-            Grant::SystemImage,
-            ctx.system_image,
-            SYSIMAGE_RIGHTS,
-            "sysimage",
         ),
         (
             Grant::CodeAuthority,

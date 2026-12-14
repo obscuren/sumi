@@ -104,21 +104,20 @@ fn kmain_thread() {
             files,
             archive.bytes().len().div_ceil(1024)
         );
-        let sysimage = user::sysimage();
-        // Both modules are used in place (phase 7.8 Task 1): no job pays for their pages, so
-        // the root job's usage here, before `init`, stays 0 (before Task 1 it was the two
-        // copies, exactly these page counts). Their size shows in the root job's cap instead
-        // (`root job: … N frames` above); what the boot and the sessions use, `init` logs
-        // later (`root job uses <u> of its <l> frames, <f> free`).
+        // The boot module is used in place (phase 7.8 Task 1): no job pays for its pages, so
+        // the root job's usage here, before `init`, stays 0 (before Task 1 it was the copy,
+        // exactly this page count). Its size shows in the root job's cap instead (`root job:
+        // … N frames` above); what the boot and the sessions use, `init` logs later (`root job
+        // uses <u> of its <l> frames, <f> free`). The ramdisk is the one module since the
+        // system image retired (phase 10 stage 4, Task 10).
         kok!(
             tag: "job",
-            "boot modules in place: ramdisk {} pages, image {} pages, paid by no job ({} used)",
+            "boot modules in place: ramdisk {} pages, paid by no job ({} used)",
             initrd.page_count(),
-            sysimage.page_count(),
             Job::root().usage().frames
         );
         // Init gets the debug log, the root job, the authorities and the ramdisk (spec §8.2).
-        let (handles, names) = user::init_bootstrap(initrd, sysimage);
+        let (handles, names) = user::init_bootstrap(initrd);
         let (_, init) = user::process::spawn(
             &Job::root(),
             init,

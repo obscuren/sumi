@@ -6,7 +6,7 @@
 //!   a rename does not.
 //! - **The request rules** ([`Fs::version_of`](crate::Fs::version_of), R89):
 //!   - [`Ask::Slice`] (`GET_SLICE`) answers on `sys` only, for any file the asker may read
-//!     (no x bit, as `sysfsd`: N11); a refusal by the rule is `ACCESS_DENIED`; off `sys`, or
+//!     (no x bit, as the system image's service before it: N11); a refusal by the rule is `ACCESS_DENIED`; off `sys`, or
 //!     on a directory, `UNSUPPORTED` (`GET_SNAPSHOT` serves those).
 //!   - [`Ask::Snapshot`] (`GET_SNAPSHOT`) answers on every volume under F1's x rule
 //!     ([`Fs::snapshot_allowed`](crate::Fs::snapshot_allowed), unchanged).

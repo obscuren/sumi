@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use sumi_abi::{Error, JobLimits, SYSIMAGE_RIGHTS, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, rights};
+use sumi_abi::{Error, JobLimits, VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS, rights};
 use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
 
@@ -23,7 +23,7 @@ use crate::user::loader::Image;
 use crate::user::process::{self, Process};
 use crate::user::test_hooks::{self, image_file, naming_a_linker};
 use crate::user::{
-    TEST_INTERP_STUB_ELF, TEST_RANGE_RACE_ELF, TEST_RANGE_RULES_ELF, TEST_SPIN_ELF, sysimage,
+    TEST_INTERP_STUB_ELF, TEST_RANGE_RACE_ELF, TEST_RANGE_RULES_ELF, TEST_SPIN_ELF, initrd,
 };
 
 const PAGE: u64 = 4096;
@@ -317,7 +317,7 @@ ktest!(protect_keeps_execute, {
     // (checks from 700; the page tables are read here).
     let job = child_job();
     let code = code_object(&job, 2);
-    let (process, ctl) = start_part(&job, "execute", &[(&code, SYSIMAGE_RIGHTS, "code")]);
+    let (process, ctl) = start_part(&job, "execute", &[(&code, VMO_FROZEN_RIGHTS, "code")]);
     said(&ctl, b"protected", &process);
     // Executable: user-readable, not writable, and no no-execute bit.
     assert_maps(&process, A, &code, 0, USER);
@@ -386,14 +386,14 @@ ktest!(protected_record_stops_counting, {
 });
 
 ktest!(shared_page_never_writable, {
-    // A slice of the system image mapped in two processes: neither can map it writable (by
-    // its handle's rights, and by the slice itself whatever a handle says), and `vm_protect`
-    // on it is 0 and changes nothing (checks from 900). Both show the image's own frame,
-    // never writable, before and after.
+    // A slice of a boot module (the ramdisk's object, frozen from birth) mapped in two
+    // processes: neither can map it writable (by its handle's rights, and by the slice itself
+    // whatever a handle says), and `vm_protect` on it is 0 and changes nothing (checks from
+    // 900). Both show the module's own frame, never writable, before and after.
     let job = child_job();
-    let image = sysimage();
+    let image = initrd().0;
     let slice = image.slice(&job, 0, PAGE).expect("room for a slice");
-    let slice_rights = SYSIMAGE_RIGHTS & VMO_SLICE_RIGHTS;
+    let slice_rights = VMO_FROZEN_RIGHTS & VMO_SLICE_RIGHTS;
     let start = || {
         start_part(
             &job,
@@ -467,7 +467,7 @@ ktest!(loader_record_is_a_loader_page, {
     let job = child_job();
     let data = pages_object(&job, 2, 0x70);
     let code = code_object(&job, 2);
-    let (process, ctl) = start_part(&job, "loader", &[(&code, SYSIMAGE_RIGHTS, "code")]);
+    let (process, ctl) = start_part(&job, "loader", &[(&code, VMO_FROZEN_RIGHTS, "code")]);
     said(&ctl, b"ready", &process);
     {
         let mut space = process.space();
@@ -566,7 +566,7 @@ ktest!(shared_text_never_writable, {
     assert!(records >= 2, "code and read-only data");
     let code = code_object(&job, 2);
     let (ctl, handles, names) =
-        part_bootstrap(&job, "own_text", &[(&code, SYSIMAGE_RIGHTS, "code")]);
+        part_bootstrap(&job, "own_text", &[(&code, VMO_FROZEN_RIGHTS, "code")]);
     let source = Image {
         object: &file,
         share: true,

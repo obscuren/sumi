@@ -7,8 +7,6 @@ publish = false
 
 [dependencies]
 sumi-initrd = { path = "../crates/sumi-initrd", features = ["std"] }
-# The system image (phase 7.7 Task 1): written with the crate whose parser reads it on Sumi.
-sumi-sysimg = { path = "../crates/sumi-sysimg", features = ["alloc"] }
 # The one path of a run-time linker (phase 7.7 Task 6: `INTERP_PATH`), which the build checks
 # every dynamic program names: the constant `std`'s `Command` compares it with.
 sumi-abi = { path = "../crates/sumi-abi" }

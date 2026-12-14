@@ -137,15 +137,6 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/echo", In::Services)),
     },
-    // The system image's file service (phase 7.7 Task 3): where people log in (the shipped,
-    // login and Doom ramdisks), whose configurations start it.
-    Program {
-        package: "sysfsd",
-        bin: "sysfsd",
-        toolchain: Toolchain::Stable,
-        embed: None,
-        place: Some((Where::Boot, "bin/sysfsd", In::Sessions)),
-    },
     // The phase 5 demo: the services boot runs it (no longer the shipped image).
     Program {
         package: "cores",
@@ -1790,12 +1781,12 @@ mod tests {
         for name in ["fude", "grep", "ls", "sessiontest", "chello"] {
             assert!(login.contains(&name), "{name}: {login:?}");
         }
-        for name in ["checker", "logind", "init", "hello-std", "sysfsd"] {
+        for name in ["checker", "logind", "init", "hello-std"] {
             assert!(!login.contains(&name), "{name}: {login:?}");
         }
         assert!(login.windows(2).all(|w| w[0] < w[1]), "{login:?}");
         let boot = boot_bin_names(Ramdisk::Login);
-        for name in ["checker", "kurafsd", "init", "sysfsd", "verifytest"] {
+        for name in ["checker", "kurafsd", "init", "verifytest"] {
             assert!(boot.contains(&name), "{name}: {boot:?}");
         }
         // The second stage's services are in neither `bin/` (phase 10 stage 4, Task 9): in
@@ -1871,7 +1862,7 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 9] = [
+        const HELPERS: [&str; 8] = [
             "init",
             "supervisor",
             "nsd",
@@ -1880,9 +1871,6 @@ mod tests {
             "std-child",
             "rawcrash",
             "borrowtest",
-            // No `.conf` names it since phase 10 stage 4 (Task 7: `/sys` is `kurafsd`'s); it
-            // stays in `/boot/bin` until Task 10 retires its code.
-            "sysfsd",
         ];
         let named = conf_programs("/boot/bin/");
         assert!(named.len() > 15, "{named:?}");
@@ -1939,8 +1927,8 @@ mod tests {
 
     /// Phase 10 stage 4, Task 9 (R94): the shipped boot module holds the early set alone,
     /// `init`, `nsd`, `supervisor`, the device manager and its drivers, `dispd`, `consoled` and
-    /// `kurafsd`; the second stage's services start from `/sys` (and `sysfsd`, whose code
-    /// Task 10 retires, until then: ruling P4).
+    /// `kurafsd`; the second stage's services start from `/sys`. Exactly these ten since Task
+    /// 10 retired the system image's file service.
     #[test]
     fn boot_module_is_the_early_set() {
         let mut early = vec![
@@ -1954,7 +1942,6 @@ mod tests {
             "dispd",
             "consoled",
             "kurafsd",
-            "sysfsd",
         ];
         early.sort_unstable();
         assert_eq!(boot_bin_names(Ramdisk::Normal), early);

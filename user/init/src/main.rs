@@ -12,13 +12,8 @@
 //!    namespace service, through `sumi_rt::serve::Server`. The ramdisk's `private/` is never in
 //!    the tree (plan 7d Task 2, invariant A1): a direct child granted `private` gets its own
 //!    files of `private/<node>/` instead, each as a read-only memory object (`private:<file>`).
-//!    It also takes the system image's handle (`sysimage`, phase 7.7: the one handle with
-//!    `EXECUTE`), reads the image's header and logs `system image: <n> KiB, <m> entries`, or
-//!    `system image: unusable (<why>)` and goes on: what needs the image then fails visibly.
-//!    It keeps the handle and gives a duplicate (`SYSIMAGE_RIGHTS`, never write) to each
-//!    direct child granted `system_image` (`sysfsd`, which serves the image at `/sys`).
 //!    It keeps the code authority (`code_authority`, phase 7.8: `CODE`, with which a holder
-//!    freezes a memory object into code) the same way, for the direct children granted
+//!    freezes a memory object into code), for the direct children granted
 //!    `code_authority`, each of which gets a duplicate (`CODE_AUTHORITY_RIGHTS`) at every
 //!    start. `init` uses it itself for one thing (Task 4: `spawn` runs only code): it freezes
 //!    every copy of a ramdisk file it makes, those it starts its children from (handed to
@@ -124,37 +119,6 @@ fn map_initrd(initrd: Handle) -> Result<&'static [u8], Error> {
     Ok(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
 }
 
-/// Logs what the system image holds (phase 7.7; `image` is init's `sysimage` handle, the
-/// format `sumi-sysimg`'s), from its header alone, read through `vmo_read`:
-/// `system image: <n> KiB, <m> entries`. Without the handle, or with a header that cannot be
-/// read or is refused (a `sumi_sysimg::Bad`), `system image: unusable (<why>)`: init goes on,
-/// and the services that need the image fail visibly.
-fn log_system_image(log: Handle, image: Option<Handle>) {
-    let Some(image) = image else {
-        let _ = debug_write(log, "system image: unusable (no sysimage handle)");
-        return;
-    };
-    let mut header = [0u8; sumi_sysimg::HEADER_LEN];
-    if let Err(e) = vmo_read(image, 0, &mut header) {
-        let _ = debug_format(
-            log,
-            format_args!("system image: unusable (cannot read it: {e:?})"),
-        );
-        return;
-    }
-    let _ = match sumi_sysimg::Header::parse(&header) {
-        Ok(header) => debug_format(
-            log,
-            format_args!(
-                "system image: {} KiB, {} entries",
-                header.total_len / 1024,
-                header.entries
-            ),
-        ),
-        Err(bad) => debug_format(log, format_args!("system image: unusable ({bad:?})")),
-    };
-}
-
 /// The bytes a mapping of `vmo` covers (its size rounded up to a page), given that its first
 /// `len` bytes (`len > 0`) are readable. There is no size query, so it searches for the first
 /// unreadable page: one read when the object ends within the archive's last page, at most
@@ -223,11 +187,6 @@ impl Handler for Boot<'_> {
             }
             Response::GetVmo { header, data } => {
                 return Some(file::answer_get_vmo(&header, data, handles, self.code));
-            }
-            // Never from this tree (made from the archive, it does not share its files).
-            Response::Slice { header, .. } => {
-                close(handles);
-                status_reply(&header, UNSUPPORTED)
             }
         };
         Some(Reply {
@@ -541,11 +500,6 @@ fn main() -> i64 {
         );
     }
     let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
-    // The system image: init says what the kernel handed over and keeps the handle, for
-    // the direct children granted `system_image` (the service that serves it at `/sys`):
-    // each gets a duplicate, and nothing else of init's reaches it.
-    let system_image = boot.take("sysimage");
-    log_system_image(log, system_image);
     // The code authority (phase 7.8): init keeps it and gives a duplicate to each direct
     // child granted `code_authority` (the file service that makes snapshots), and to
     // nothing else; init itself freezes its copies of the ramdisk's files with it.
@@ -621,7 +575,6 @@ fn main() -> i64 {
         identity_authority: Some(identity),
         log_source,
         framebuffer,
-        system_image,
         code_authority,
         process_list,
         elf: Some(&elf),

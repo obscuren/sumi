@@ -232,8 +232,8 @@ pub fn get_vmo(conn: Handle, quota: Handle, deadline_ns: u64) -> Result<(Handle,
 }
 
 /// The object behind the file and the file's size in bytes, from a server that shares its
-/// files (`sysfsd`: a slice of the system image, a whole number of pages, with read, map,
-/// execute, duplicate and transfer and never write). Nothing is copied and no quota is
+/// files (`kurafsd` on `sys`: a frozen version of the file, a whole number of pages, with
+/// read, map, execute, duplicate and transfer and never write). Nothing is copied and no quota is
 /// needed. An empty file has no object: `(None, 0)`. A server that does not share (`/boot`,
 /// `ramfsd`) answers `UNSUPPORTED`: take a copy with [`get_vmo`] then.
 pub fn get_slice(conn: Handle, deadline_ns: u64) -> Result<(Option<Handle>, u64), Status> {
@@ -278,7 +278,7 @@ pub(crate) fn get_slice_with(
 /// mapped executable and shared, and nobody writes it again. An empty file has no object:
 /// `(None, 0)`. `ACCESS_DENIED` if this connection's identity may not execute the file (its
 /// mode's `x` bit) or the connection may not read it; `UNSUPPORTED` from a server that makes
-/// no snapshots (`/boot`, `sysfsd`, or `ramfsd` without the code authority).
+/// no snapshots (`/boot`, or `ramfsd` without the code authority).
 pub fn get_snapshot(
     conn: Handle,
     quota: Handle,

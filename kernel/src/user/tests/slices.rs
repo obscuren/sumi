@@ -1,11 +1,10 @@
-//! Memory-object slices (`vmo_slice`, system call 73) and the system image's handle
-//! (phase 7.7; invariants M12, M5, M6, B2, B3): the kernel's own view (`MemoryObject::slice`)
-//! and a program's (`slice_rules`, in ring 3).
+//! Memory-object slices (`vmo_slice`, system call 73; phase 7.7; invariants M12, M5, M6):
+//! the kernel's own view (`MemoryObject::slice`) and a program's (`slice_rules`, in ring 3).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use sumi_abi::{DMA_RIGHTS, Error, Handle, JobLimits, SYSIMAGE_RIGHTS, rights};
+use sumi_abi::{DMA_RIGHTS, Error, Handle, JobLimits, VMO_FROZEN_RIGHTS, rights};
 
 use super::{Exited, child_job, ended, ended_within, receive, send, start_with};
 use crate::ktest::ktest;
@@ -19,10 +18,7 @@ use crate::object::memory::{self, MemoryObject};
 use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched::ExitStatus;
 use crate::user::process::Process;
-use crate::user::{
-    TEST_SLICE_RULES_ELF, TEST_WX_RULES_ELF, init_bootstrap, initrd, sysimage, sysimage_module,
-    test_hooks,
-};
+use crate::user::{TEST_SLICE_RULES_ELF, TEST_WX_RULES_ELF, test_hooks};
 
 const PAGE: u64 = 4096;
 
@@ -125,8 +121,8 @@ ktest!(slice_rights_never_grow, {
     // rights themselves are read here, in its handle table.
     let job = child_job();
     let full = pages_object(&job, 2);
-    // An object no handle can write, with the system image's rights: only the image's
-    // handle has them outside the tests.
+    // An object no handle can write, with a frozen object's rights (`vmo_freeze` gives them;
+    // the test hands them over without freezing it).
     let exec = pages_object(&job, 2);
     let (ours, theirs) = channel::create(&job).expect("room for a channel");
     let process = start(
@@ -136,7 +132,7 @@ ktest!(slice_rights_never_grow, {
             (Object::DebugLog, DEBUG_LOG_RIGHTS),
             (Object::Channel(theirs), channel::END_RIGHTS),
             (Object::Memory(full.clone()), memory::VMO_RIGHTS),
-            (Object::Memory(exec.clone()), SYSIMAGE_RIGHTS),
+            (Object::Memory(exec.clone()), VMO_FROZEN_RIGHTS),
             (
                 Object::Memory(full.clone()),
                 rights::READ | rights::DUPLICATE
@@ -150,11 +146,11 @@ ktest!(slice_rights_never_grow, {
         // Of `full` (`VMO_RIGHTS`): everything but WRITE; no EXECUTE appears.
         ("of full", SLICE_OF_FULL),
         // Of `exec`: EXECUTE is kept, and WRITE was never there.
-        ("of exec", SYSIMAGE_RIGHTS),
+        ("of exec", VMO_FROZEN_RIGHTS),
         // Of `plain` (`READ | DUPLICATE`): no more than that.
         ("of plain", rights::READ | rights::DUPLICATE),
         // A slice of a slice has what the slice had.
-        ("of the slice of exec", SYSIMAGE_RIGHTS),
+        ("of the slice of exec", VMO_FROZEN_RIGHTS),
         ("of the slice of full", SLICE_OF_FULL),
         // Of a duplicate of `exec` narrowed to `READ | MAP | DUPLICATE`: EXECUTE stays gone.
         (
@@ -417,8 +413,8 @@ ktest!(slice_outlives_parent_handle, {
 ktest!(slice_outlives_its_servers_job, {
     // A server, in a job S, makes an object and two slices of it and hands one to a client
     // in a job C, which maps it read-only. S's job is killed and its process reaped (as when
-    // `sysfsd` ends while its clients hold its files). The client still reads the right bytes
-    // through its handle and its mapping; the object's frames stay, charged to S, with its
+    // a file server ends while its clients hold its files). The client still reads the right
+    // bytes through its handle and its mapping; the object's frames stay, charged to S, with its
     // record and the client's slice's, until the client's last handle and mapping are gone
     // (invariant M12: the parent is charged to whoever made it, a slice's record to the job
     // that asked for it); then everything is back.
@@ -656,44 +652,6 @@ ktest!(slice_charges_its_record, {
     assert_eq!(tight.usage(), JobLimits::default());
     drop(parent);
     assert_eq!(owner.usage(), JobLimits::default());
-});
-
-ktest!(sysimage_handle_rights, {
-    // The system image (invariants B2, B3, M6): the bootloader loaded its module, the
-    // kernel's object holds its bytes (its own frames, phase 7.8), and `init` gets it as `sysimage` with exactly
-    // `SYSIMAGE_RIGHTS`: the one handle the kernel makes with EXECUTE, and never WRITE.
-    let module = sysimage_module().expect("the system image module is loaded");
-    let image = sysimage();
-    assert!(image.size() >= module.len() as u64);
-    let mut copy = alloc::vec![0u8; module.len()];
-    image.read(0, &mut copy).expect("in range");
-    assert!(copy == module, "the object holds the image");
-    assert!(!image.is_slice());
-
-    let (handles, names) = init_bootstrap(initrd().0, image.clone());
-    let names: Vec<&[u8]> = names
-        .split(|&b| b == 0)
-        .filter(|name| !name.is_empty())
-        .collect();
-    assert_eq!(names.len(), handles.len());
-    let at = names
-        .iter()
-        .position(|name| *name == b"sysimage")
-        .expect("init gets a handle named sysimage");
-    let (object, have) = &handles[at];
-    assert!(matches!(object, Object::Memory(vmo) if Arc::ptr_eq(vmo, &image)));
-    assert_eq!(*have, SYSIMAGE_RIGHTS);
-    assert_eq!(
-        SYSIMAGE_RIGHTS,
-        rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER
-    );
-    assert_eq!(have & rights::WRITE, 0);
-    // No other handle of init's carries EXECUTE, and no second handle names the image.
-    for (i, (object, have)) in handles.iter().enumerate() {
-        assert_eq!(have & rights::EXECUTE != 0, i == at, "handle {i}");
-        let image_again = matches!(object, Object::Memory(vmo) if Arc::ptr_eq(vmo, &image));
-        assert_eq!(image_again, i == at, "handle {i}");
-    }
 });
 
 ktest!(wx_counts_through_slices, {

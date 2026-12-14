@@ -12,7 +12,7 @@
 //! - `reads` (an object of four pages): a slice reads its own range of the parent's bytes
 //!   and nothing past it ([`reads`], checks from 200).
 //! - `ctl` (a channel to the test), `full` (an object, with `VMO_RIGHTS`), `exec` (another,
-//!   with `SYSIMAGE_RIGHTS`), `plain` (`READ | DUPLICATE`) and `nodup` (`READ | MAP`): a
+//!   with `VMO_FROZEN_RIGHTS`), `plain` (`READ | DUPLICATE`) and `nodup` (`READ | MAP`): a
 //!   slice's rights ([`rights_part`], checks from 300). It reports the handles of the slices it
 //!   made, so that the test reads their rights in the handle table, and waits for `end`.
 //! - `forged` (a slice whose handle the test gave `WRITE`, which no system call does) and

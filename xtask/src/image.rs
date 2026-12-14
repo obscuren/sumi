@@ -28,9 +28,6 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 /// The ramdisk's path in the ESP (and so `boot():/boot/sumi.initrd` for Limine).
 const INITRD: &str = "boot/sumi.initrd";
 
-/// The system image's path in the ESP (and so `boot():/boot/sumi.sysimg` for Limine).
-const SYSIMG: &str = "boot/sumi.sysimg";
-
 /// The C library as a system image holds it (phase 7.7 Task 6), and the compiler that goes
 /// with it (phase 7.8 Task 10, ruling 78-D16: wherever the library is).
 struct CLibrary {
@@ -181,8 +178,7 @@ fn c_library(root: &Path) -> Result<CLibrary, String> {
 /// A file of a build's `/sys` (phase 10 stage 4, Task 6): its path below `/sys` (`bin/fude`),
 /// its mode and its bytes. The directories it lies in are implied (`0o755`). A file with two
 /// names (`lib/libc.so` and `lib/ld-musl-x86_64.so.1`, `bin/tcc` and `bin/cc`) is two
-/// `SysFile`s of the same bytes: the Kura volume `sys` holds them as two files (R92); the
-/// system image stores them once ([`system_image`]).
+/// `SysFile`s of the same bytes: the Kura volume `sys` holds them as two files (R92).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SysFile {
     pub path: String,
@@ -203,10 +199,6 @@ pub(crate) fn program_mode(path: &str) -> u16 {
         0o644
     }
 }
-
-/// The second names of the system image: `(second, first)`, one file stored once there, two
-/// files on Kura (R92).
-const SECOND_NAMES: [(&str, &str); 2] = [(LINKER, LIBC_SO), (CC, TCC)];
 
 /// The files of a build's `/sys` (phase 7.7's system image; phase 10 stage 4, Task 6, the Kura
 /// volume `sys` too). `programs` is `(path, built file)` for each program of the build
@@ -343,37 +335,6 @@ fn check_version_budget(files: &[SysFile]) -> Result<(), String> {
 fn maps_as_code(file: &SysFile) -> bool {
     let name = file.path.rsplit('/').next().unwrap_or(&file.path);
     file.mode & 0o111 != 0 || name.ends_with(".so") || name.contains(".so.")
-}
-
-/// The system image (phase 7.7; the format is `sumi-sysimg`'s) of a build's `/sys` files
-/// ([`sys_files`]): the read-only files served as `/sys`, and `bin/` as `/bin`. Every build
-/// gets one, with the directory `bin` whatever its files. A second name ([`SECOND_NAMES`]) is
-/// stored once.
-fn system_image(files: &[SysFile]) -> Result<Vec<u8>, String> {
-    use sumi_sysimg::{Data, Source};
-    let mut sources = vec![Source {
-        path: "bin".into(),
-        mode: 0o755,
-        data: Data::Directory,
-    }];
-    for file in files {
-        let first = SECOND_NAMES
-            .iter()
-            .find(|(second, _)| *second == file.path)
-            .and_then(|(_, first)| files.iter().position(|f| f.path == *first))
-            .filter(|&i| files[i].data == file.data);
-        let data = match first {
-            // `sources` is `bin` and then `files`, in order.
-            Some(i) => Data::SameAs(i + 1),
-            None => Data::Bytes(file.data.clone()),
-        };
-        sources.push(Source {
-            path: file.path.clone(),
-            mode: file.mode,
-            data,
-        });
-    }
-    sumi_sysimg::write(&sources).map_err(|e| format!("system image: {e:?}"))
 }
 
 /// Whether the build `which` (with the kernel's tests or not) writes its `/sys` files into the
@@ -598,7 +559,7 @@ fn image_zone(root: &Path) -> Result<String, String> {
     Ok(ZONE.get_or_init(|| rule).clone())
 }
 
-/// The page size: both boot modules are a whole number of pages (invariant B2).
+/// The page size: the boot module, the ramdisk, is a whole number of pages (invariant B2).
 const PAGE: usize = 4096;
 
 /// Runs clippy on the kernel (with the `ktest` feature, so the tests are checked too); any
@@ -616,8 +577,8 @@ pub fn clippy(root: &Path) -> Result<(), String> {
     }
 }
 
-/// A built kernel, ramdisk and system image, ready to be put on any number of ESPs
-/// ([`assemble`]), and the files of its `/sys` for the disks it boots with.
+/// A built kernel and ramdisk, ready to be put on any number of ESPs ([`assemble`]), and the
+/// files of its `/sys` for the disks it boots with.
 pub struct Image {
     /// A copy of the kernel ELF that a later build of another flavour does not overwrite.
     kernel: PathBuf,
@@ -625,8 +586,6 @@ pub struct Image {
     /// `/sys`'s files ([`sys_files`]) when the image holds them on Kura ([`holds_sys`]): each
     /// disk it boots with gets them in its volume `sys` ([`crate::kura::sync_sys`]).
     sys: Option<Vec<SysFile>>,
-    /// The system image ([`system_image`]), the second boot module.
-    sysimg: Vec<u8>,
     /// What a new Kura disk booted with it is seeded with ([`seed_of`] its ramdisk).
     seed: crate::kura::Seed,
 }
@@ -773,7 +732,6 @@ fn compile_with(
         kernel,
         seed: seed_of(&initrd)?,
         initrd,
-        sysimg: system_image(&sys)?,
         sys: holds_sys(which, ktest).then_some(sys),
     })
 }
@@ -836,14 +794,14 @@ fn remove_file(path: &Path) -> Result<(), String> {
 /// in pixels, 32 bpp.
 pub type Resolution = (u32, u32);
 
-/// The text of `limine.conf`: one entry booting the kernel with its two modules, the ramdisk
-/// and the system image (the kernel finds each by the end of its path, and panics without
-/// either: invariant B2), and `cmdline`, in the display mode `resolution` if given (else the
-/// one Limine picks, the firmware's).
+/// The text of `limine.conf`: one entry booting the kernel with its one module, the ramdisk
+/// (the kernel finds it by the end of its path, and panics without it: invariant B2), and
+/// `cmdline`, in the display mode `resolution` if given (else the one Limine picks, the
+/// firmware's).
 fn limine_conf(cmdline: &str, resolution: Option<Resolution>) -> String {
     // `module_path` as Limine v11's CONFIG.md gives it for the Limine protocol.
     let mut conf = format!(
-        "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    module_path: boot():/{SYSIMG}\n    cmdline: {cmdline}\n"
+        "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    cmdline: {cmdline}\n"
     );
     if let Some((width, height)) = resolution {
         conf.push_str(&format!("    resolution: {width}x{height}\n"));
@@ -891,7 +849,6 @@ pub fn assemble(
             .and_then(|mut f| f.write_all(&image.initrd))
             .map_err(io)?;
     }
-    fs::write(esp.join(SYSIMG), &image.sysimg).map_err(io)?;
     fs::write(
         esp.join("boot/limine/limine.conf"),
         limine_conf(cmdline, resolution),
@@ -937,13 +894,18 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<
 mod tests {
     use super::*;
 
-    /// The system image of [`sys_files`] (what the tests of phase 7.7 and 7.8 build).
-    fn sysimage(
-        programs: &[(&str, PathBuf)],
-        made: &[(String, Vec<u8>)],
-        library: Option<&CLibrary>,
-    ) -> Result<Vec<u8>, String> {
-        system_image(&sys_files(programs, made, library)?)
+    /// The paths of `files`, in order.
+    fn paths(files: &[SysFile]) -> Vec<&str> {
+        files.iter().map(|f| f.path.as_str()).collect()
+    }
+
+    /// The file at `path` of `files` (a build's `/sys`, [`sys_files`]).
+    #[track_caller]
+    fn sys_file<'f>(files: &'f [SysFile], path: &str) -> &'f SysFile {
+        files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("{path}: {:?}", paths(files)))
     }
 
     /// The accounts files go into the ramdisk with their directories; the hash file under
@@ -1011,8 +973,8 @@ mod tests {
     }
 
     /// Invariant T6 (final review F-M1): a WAD that cannot be read is named by the file that
-    /// names it, never by its host path; any other file by its path. The WAD is in the system
-    /// image since phase 7.7 Task 4.
+    /// names it, never by its host path; any other file by its path. The WAD is in `/sys` since
+    /// phase 7.7 Task 4.
     #[test]
     fn an_unreadable_wad_is_never_named_by_its_path() {
         let secret =
@@ -1024,46 +986,42 @@ mod tests {
         let dir = scratch("unreadable");
         fs::write(dir.join("init"), crate::pie::testing::static_pie()).unwrap();
         let init = ("bin/init", dir.join("init"));
-        let e = sysimage(&[init, ("share/doom/doom1.wad", wad)], &[], None).unwrap_err();
+        let e = sys_files(&[init, ("share/doom/doom1.wad", wad)], &[], None).unwrap_err();
         assert!(!e.contains("secret-place"), "{e}");
         assert!(e.contains("conf/doom.local"), "{e}");
         let elf = secret.join("doom");
-        let e = sysimage(&[("bin/doom", elf)], &[], None).unwrap_err();
+        let e = sys_files(&[("bin/doom", elf)], &[], None).unwrap_err();
         assert!(e.contains("secret-place/doom"), "{e}");
     }
 
     /// Phase 7.6 (kibi) Task 3: kibi's 52 syntax files, byte for byte as in
-    /// `third_party/kibi/syntax.d`, under `share/kibi/syntax.d/` of the system image
+    /// `third_party/kibi/syntax.d`, under `share/kibi/syntax.d/` of `/sys`
     /// (`/sys/share/kibi/syntax.d/`, where kibi looks after the user's own folder).
     #[test]
     fn kibi_syntax_files_in_the_image() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let bytes = sysimage(&[], &made_sys_files(&root).unwrap(), None).unwrap();
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let syntax: Vec<&str> = image
-            .entries()
-            .map(|e| e.path)
+        let files = sys_files(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        let syntax: Vec<&str> = paths(&files)
+            .into_iter()
             .filter(|p| p.starts_with("share/kibi/syntax.d/"))
             .collect();
         assert_eq!(syntax.len(), 52, "{syntax:?}");
         for lang in ["c", "rust", "bash", "markdown", "toml"] {
             let path = format!("share/kibi/syntax.d/{lang}.ini");
-            let e = image
-                .find(&path)
-                .unwrap_or_else(|| panic!("{path}: {syntax:?}"));
-            let ours = &bytes[e.offset as usize..][..e.len as usize];
+            let ours = sys_file(&files, &path);
             let theirs =
                 fs::read(root.join(format!("third_party/kibi/syntax.d/{lang}.ini"))).unwrap();
-            assert_eq!(ours, &theirs[..], "{path}");
+            assert_eq!(ours.data, theirs, "{path}");
+            assert_eq!(ours.mode, 0o644, "{path}");
         }
     }
 
-    /// Phase 7.8 Task 1 (invariant B2): the kernel backs each module's memory object with
-    /// the module's own frames, so both files xtask writes are whole pages, the ramdisk
-    /// padded with zeros after its end (a tar reader stops at its zero blocks).
+    /// Phase 7.8 Task 1 (invariant B2): the kernel backs the module's memory object with the
+    /// module's own frames, so the file xtask writes, the ramdisk, is whole pages, padded with
+    /// zeros after its end (a tar reader stops at its zero blocks). (The system image, the
+    /// second module, retired in phase 10 stage 4, Task 10.)
     #[test]
-    fn both_modules_are_whole_pages() {
+    fn the_module_is_whole_pages() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
         for size in [0, 1, 1000, 4096, 5000] {
@@ -1084,29 +1042,16 @@ mod tests {
                 "the padding reads as the end"
             );
         }
-        let image = sysimage(&[], &made_sys_files(&root).unwrap(), None).unwrap();
-        assert_eq!(image.len() % 4096, 0, "the system image");
     }
 
     /// Plan 7e Task 5, moved with the tools (phase 7.7 Task 4): Fude's completion files for
-    /// the tools, one a tool, under `share/fude/completions/` of the system image
+    /// the tools, one a tool, under `share/fude/completions/` of `/sys`
     /// (`/sys/share/fude/completions/`), and none in the ramdisk.
     #[test]
     fn the_image_holds_the_completion_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let bytes = sysimage(&[], &made_sys_files(&root).unwrap(), None).unwrap();
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
-        for path in ["share", "share/fude", "share/fude/completions"] {
-            assert!(paths.contains(&path), "{path}: {paths:?}");
-        }
-        let file = |path: &str| {
-            let e = image
-                .find(path)
-                .unwrap_or_else(|| panic!("{path}: {paths:?}"));
-            &bytes[e.offset as usize..][..e.len as usize]
-        };
+        let files = sys_files(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        let file = |path: &str| &sys_file(&files, path).data;
         for tool in crate::completions::tools() {
             let text = file(&format!("share/fude/completions/{tool}"));
             assert!(text.ends_with(b"--help  show this help\n"), "{tool}");
@@ -1121,7 +1066,7 @@ mod tests {
         assert!(made.iter().all(|(path, _)| !path.starts_with("share/")));
     }
 
-    /// Phase 7.7 Task 4: the files of a build's programs go into its image at their own paths,
+    /// Phase 7.7 Task 4: the files of a build's programs go into its `/sys` at their own paths,
     /// the programs in `bin/` executable; a program in `bin/` that is no static-pie is refused
     /// and named.
     #[test]
@@ -1130,28 +1075,22 @@ mod tests {
         fs::write(dir.join("wad"), b"IWAD").unwrap();
         fs::write(dir.join("init"), crate::pie::testing::static_pie()).unwrap();
         let wad = ("share/doom/doom1.wad", dir.join("wad"));
-        let bytes = sysimage(&[("bin/init", dir.join("init")), wad.clone()], &[], None).unwrap();
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let found = image.find("share/doom/doom1.wad").unwrap();
-        assert_eq!(
-            &bytes[found.offset as usize..][..found.len as usize],
-            b"IWAD"
-        );
-        assert!(image.find("share/doom").is_some() && image.find("bin").is_some());
-        assert!(image.find("bin/init").is_some());
+        let files = sys_files(&[("bin/init", dir.join("init")), wad.clone()], &[], None).unwrap();
+        assert_eq!(sys_file(&files, "share/doom/doom1.wad").data, b"IWAD");
+        assert_eq!(sys_file(&files, "share/doom/doom1.wad").mode, 0o644);
+        assert_eq!(sys_file(&files, "bin/init").mode, 0o755);
         // An image with files and no program in `bin/` is refused: its checks would pass
         // over nothing (the 7.7 fix wave; Task 9's review, m4).
-        let e = sysimage(&[wad], &[], None).unwrap_err();
+        let e = sys_files(&[wad], &[], None).unwrap_err();
         assert!(e.contains("is in bin/, so nothing was checked"), "{e}");
 
         fs::write(dir.join("junk"), b"not an elf").unwrap();
-        let e = sysimage(&[("bin/junk", dir.join("junk"))], &[], None).unwrap_err();
+        let e = sys_files(&[("bin/junk", dir.join("junk"))], &[], None).unwrap_err();
         assert!(e.contains("bin/junk"), "{e}");
     }
 
-    /// Phase 7.7 Task 6: the C library in an image. `libc.so` under its own name and under
-    /// the name programs ask for as their run-time linker (one file, two names, both
+    /// Phase 7.7 Task 6: the C library in `/sys`. `libc.so` under its own name and under
+    /// the name programs ask for as their run-time linker (two files of the same bytes, both
     /// executable so that the kernel loads it), the file musl's linker reads its search path
     /// from, the start files and the headers.
     #[test]
@@ -1174,37 +1113,29 @@ mod tests {
             ],
             tcc: dir.join("tcc"),
         };
-        let bytes = sysimage(&[], &[], Some(&library)).unwrap();
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
+        let files = sys_files(&[], &[], Some(&library)).unwrap();
+        let mut sorted = paths(&files);
+        sorted.sort_unstable();
         assert_eq!(
-            paths,
+            sorted,
             [
-                "bin",
                 "bin/cc",
                 "bin/tcc",
-                "etc",
                 "etc/image",
                 "etc/ld-musl-x86_64.path",
-                "include",
                 "include/stdio.h",
-                "lib",
                 "lib/Scrt1.o",
                 "lib/ld-musl-x86_64.so.1",
                 "lib/libc.so",
             ]
         );
-        let data = |path: &str| {
-            let e = image.find(path).unwrap();
-            &bytes[e.offset as usize..][..e.len as usize]
-        };
-        // One file, two names: the bytes are stored once.
+        let data = |path: &str| &sys_file(&files, path).data;
+        // One file, two names: the same bytes (two files of `sys`, R92).
         let (so, linker) = (
-            image.find("lib/libc.so").unwrap(),
-            image.find("lib/ld-musl-x86_64.so.1").unwrap(),
+            sys_file(&files, "lib/libc.so"),
+            sys_file(&files, "lib/ld-musl-x86_64.so.1"),
         );
-        assert_eq!((so.offset, so.len), (linker.offset, linker.len));
+        assert_eq!(so.data, linker.data);
         assert_eq!(data("lib/libc.so"), b"the library");
         assert_eq!((so.mode, linker.mode), (0o755, 0o755));
         // The name a program asks for is the ABI's one path, below `/sys`.
@@ -1214,12 +1145,12 @@ mod tests {
         assert_eq!(data("lib/Scrt1.o"), b"start");
         assert_eq!(data("include/stdio.h"), b"h");
         for path in ["etc/ld-musl-x86_64.path", "lib/Scrt1.o", "include/stdio.h"] {
-            assert_eq!(image.find(path).unwrap().mode, 0o644, "{path}");
+            assert_eq!(sys_file(&files, path).mode, 0o644, "{path}");
         }
         // A library file that is missing fails the image.
         fs::remove_file(dir.join("libc.so")).unwrap();
         assert!(
-            sysimage(&[], &[], Some(&library))
+            sys_files(&[], &[], Some(&library))
                 .unwrap_err()
                 .contains("libc.so")
         );
@@ -1341,21 +1272,21 @@ mod tests {
         }
     }
 
-    /// The bytes of the system image that holds what [`c_library_from`] makes of a fake
-    /// sysroot and a fake TCC build.
-    fn image_with_compiler(name: &str) -> Vec<u8> {
+    /// The files of the `/sys` that holds what [`c_library_from`] makes of a fake sysroot and a
+    /// fake TCC build.
+    fn image_with_compiler(name: &str) -> Vec<SysFile> {
         let dir = scratch(name);
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let sysroot = fake_sysroot(&dir.join("musl"));
         fs::create_dir_all(dir.join("tcc")).unwrap();
         let tcc = fake_tcc(&dir.join("tcc"));
         let library = c_library_from(&root, &sysroot, &tcc).unwrap();
-        sysimage(&[], &[], Some(&library)).unwrap()
+        sys_files(&[], &[], Some(&library)).unwrap()
     }
 
     /// Phase 7.8 Task 10 (spec §5.7; rulings 78-D11, 78-D16, 78-B1): wherever the image holds
     /// the C library, the shipped image and the login image among them, it holds the
-    /// compiler: `bin/tcc` and `bin/cc`, one stored file, both executable; `libtcc1.a` and
+    /// compiler: `bin/tcc` and `bin/cc`, the same bytes, both executable; `libtcc1.a` and
     /// TCC's ten headers under `lib/tcc/`. (The static set: Task 11,
     /// `the_image_holds_the_static_set`.)
     #[test]
@@ -1363,33 +1294,21 @@ mod tests {
         for which in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
             assert!(holds_c_library(which, false), "{which:?}");
         }
-        let bytes = image_with_compiler("compiler");
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
-        let (tcc, cc) = (
-            image.find("bin/tcc").unwrap(),
-            image.find("bin/cc").unwrap(),
-        );
-        assert_eq!(
-            (tcc.offset, tcc.len),
-            (cc.offset, cc.len),
-            "one file, stored once"
-        );
-        assert_eq!(tcc.file_id(), cc.file_id());
+        let files = image_with_compiler("compiler");
+        let (tcc, cc) = (sys_file(&files, "bin/tcc"), sys_file(&files, "bin/cc"));
+        assert_eq!(tcc.data, cc.data, "one file, two names");
         assert_eq!((tcc.mode, cc.mode), (0o755, 0o755));
         let data = |path: &str| {
-            let e = image
-                .find(path)
-                .unwrap_or_else(|| panic!("{path}: {paths:?}"));
-            assert_eq!(e.mode, 0o644, "{path}");
-            &bytes[e.offset as usize..][..e.len as usize]
+            let file = sys_file(&files, path);
+            assert_eq!(file.mode, 0o644, "{path}");
+            &file.data
         };
         assert_eq!(data("lib/tcc/libtcc1.a"), b"!<arch>\n");
-        let tcc_headers: Vec<&str> = paths
-            .iter()
+        let mut tcc_headers: Vec<&str> = paths(&files)
+            .into_iter()
             .filter_map(|p| p.strip_prefix("lib/tcc/include/"))
             .collect();
+        tcc_headers.sort_unstable();
         assert_eq!(
             tcc_headers,
             [
@@ -1426,27 +1345,29 @@ mod tests {
     /// empty archives in `lib/`, each read-only data (`0o644`), each the file it was built as.
     #[test]
     fn the_image_holds_the_static_set() {
-        let bytes = image_with_compiler("static-set");
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let files = image_with_compiler("static-set");
         let data = |path: &str| {
-            let e = image.find(path).unwrap_or_else(|| panic!("{path}"));
-            assert_eq!(e.mode, 0o644, "{path}");
-            &bytes[e.offset as usize..][..e.len as usize]
+            let file = sys_file(&files, path);
+            assert_eq!(file.mode, 0o644, "{path}");
+            &file.data
         };
         assert_eq!(data("lib/libc.a"), b"lib/libc.a");
         assert_eq!(data("lib/crt1-static.o"), b"start");
         // Every file of `lib/` itself that is an empty archive, by its bytes.
-        let empty: Vec<&str> = image
-            .entries()
-            .filter(|e| {
-                e.path
+        let mut empty: Vec<&str> = files
+            .iter()
+            .filter(|f| {
+                f.path
                     .strip_prefix("lib/")
                     .is_some_and(|name| !name.contains('/'))
-                    && bytes[e.offset as usize..][..e.len as usize] == crate::tcc::EMPTY_ARCHIVE[..]
+                    && f.data == crate::tcc::EMPTY_ARCHIVE[..]
             })
-            .map(|e| e.path)
+            .map(|f| f.path.as_str())
             .collect();
+        empty.sort_unstable();
+        for path in &empty {
+            data(path);
+        }
         for path in &empty {
             data(path);
         }
@@ -1470,16 +1391,13 @@ mod tests {
     /// (`sumi/interrupt.h`), under `include/`.
     #[test]
     fn the_headers_are_always_in() {
-        let bytes = image_with_compiler("headers");
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let files = image_with_compiler("headers");
         for path in [
             "include/stdio.h",
             "include/sys/types.h",
             "include/sumi/interrupt.h",
         ] {
-            let e = image.find(path).unwrap_or_else(|| panic!("{path}"));
-            assert_eq!(e.mode, 0o644, "{path}");
+            assert_eq!(sys_file(&files, path).mode, 0o644, "{path}");
         }
     }
 
@@ -1492,25 +1410,20 @@ mod tests {
         assert_eq!(wide, format!("{plain}    resolution: 1920x1200\n"));
     }
 
-    /// Limine loads two modules, the ramdisk and the system image, each by the path the
-    /// kernel finds it by (`/sumi.initrd`, `/sumi.sysimg`; invariant B2): a boot without
-    /// either panics.
+    /// Limine loads one module, the ramdisk, by the path the kernel finds it by
+    /// (`/sumi.initrd`; invariant B2): a boot without it panics. The system image, the
+    /// second module until phase 10 stage 4 (Task 10, R95), is gone: `/sys` is Kura's.
     #[test]
-    fn limine_conf_names_both_modules() {
+    fn limine_conf_has_one_module() {
         for resolution in [None, Some((1280, 800))] {
             let conf = limine_conf("ktest=a", resolution);
             let modules: Vec<&str> = conf
                 .lines()
                 .filter_map(|line| line.trim_start().strip_prefix("module_path: "))
                 .collect();
-            assert_eq!(
-                modules,
-                ["boot():/boot/sumi.initrd", "boot():/boot/sumi.sysimg"],
-                "{conf}"
-            );
+            assert_eq!(modules, ["boot():/boot/sumi.initrd"], "{conf}");
         }
         assert_eq!(INITRD, "boot/sumi.initrd");
-        assert_eq!(SYSIMG, "boot/sumi.sysimg");
     }
 
     /// Phase 10 stage 4, Task 6 (R88; rulings P5, B5): the code of a build's `/sys` fits
@@ -1619,8 +1532,7 @@ mod tests {
 
     /// Phase 10 stage 4, Task 6 (R92; ruling P8): `/sys`'s files and their modes. Programs of
     /// `bin/`, `services/` and `share/test/` and the C library's two names are `0o755`, the
-    /// rest `0o644`; a file with two names is two files of the same bytes (the system image
-    /// stores it once: `the_image_holds_the_c_library`).
+    /// rest `0o644`; a file with two names is two files of the same bytes.
     #[test]
     fn sys_files_have_the_images_modes() {
         let dir = scratch("sys-modes");
@@ -1669,30 +1581,22 @@ mod tests {
         assert_eq!(data("services/accountd"), b"service");
     }
 
-    /// Every build gets a system image (the ktest image and the Doom boot's too), whatever it
-    /// holds: one that parses, is whole pages, and holds the directory `bin` and the made file
-    /// `etc/image`.
+    /// Every build's `/sys` (phase 10 stage 4, Task 10: the volume `sys` of the builds that
+    /// hold one, [`holds_sys`]), whatever its programs, has the made file `etc/image`, and with
+    /// nothing else given that file alone.
     #[test]
-    fn every_build_has_an_image() {
-        let bytes = sysimage(&[], &[], None).unwrap();
-        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
-        assert_eq!(header.total_len, bytes.len() as u64);
-        assert_eq!(bytes.len() % 4096, 0);
-        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let entries: Vec<(&str, sumi_sysimg::Kind)> =
-            image.entries().map(|e| (e.path, e.kind)).collect();
+    fn every_build_with_sys_has_one() {
         assert_eq!(
-            entries,
-            [
-                ("bin", sumi_sysimg::Kind::Directory),
-                ("etc", sumi_sysimg::Kind::Directory),
-                ("etc/image", sumi_sysimg::Kind::File),
-            ],
+            sys_files(&[], &[], None).unwrap(),
+            [SysFile {
+                path: "etc/image".into(),
+                mode: 0o644,
+                data: b"sumi system image 1\n".to_vec(),
+            }]
         );
-        let file = image.find("etc/image").unwrap();
-        let data = &bytes[file.offset as usize..][..file.len as usize];
-        assert_eq!(data, b"sumi system image 1\n");
-        assert_eq!(file.mode, 0o644);
+        for which in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
+            assert!(holds_sys(which, false), "{which:?}");
+        }
     }
 
     #[test]
