@@ -321,6 +321,60 @@ fn reserve_items_parse() {
 }
 
 #[test]
+fn keep_reserve_parses_and_needs_a_reserve() {
+    let text = "[service a]\nkeep_reserve = yes\nlimits = reserve_frames:512\n";
+    assert!(parse(text).unwrap().nodes[0].keep_reserve);
+    let text = "[service a]\nkeep_reserve = yes\nlimits = reserve_kernel_bytes:1M\n";
+    assert!(parse(text).unwrap().nodes[0].keep_reserve);
+    let text = "[service a]\nkeep_reserve = no\nlimits = reserve_frames:512\n";
+    assert!(!parse(text).unwrap().nodes[0].keep_reserve);
+    assert!(!parse("[service a]\n").unwrap().nodes[0].keep_reserve);
+    // A reserve to keep is needed, and a supervisor has none of its own to keep.
+    let need = "keep_reserve needs reserve_frames or reserve_kernel_bytes";
+    fails(parse("[service a]\nkeep_reserve = yes\n"), 2, need);
+    fails(
+        parse("[service a]\nkeep_reserve = yes\nlimits = frames:100\n"),
+        2,
+        need,
+    );
+    fails(
+        parse("[supervisor s]\nkeep_reserve = yes\nlimits = reserve_frames:512\n"),
+        2,
+        "not allowed in a supervisor",
+    );
+    fails(
+        parse("[service a]\nkeep_reserve = maybe\nlimits = reserve_frames:512\n"),
+        2,
+        "bad keep_reserve \"maybe\" (yes or no)",
+    );
+}
+
+#[test]
+fn held_and_instance_split_the_reserve() {
+    let config = parse("[service a]\nlimits = frames:8192 reserve_frames:1024\n").unwrap();
+    let in_force = JobLimits::UNLIMITED;
+    let (held, instance) = config.nodes[0]
+        .limits
+        .held_and_instance(&in_force, Some(50));
+    assert_eq!(held.frames, 8192);
+    assert_eq!(held.reserve_frames, 1024);
+    assert_eq!(instance.frames, 8192);
+    assert_eq!(instance.reserve_frames, 0);
+    // Everything else is the same, and the kernel-bytes reserve goes the same way.
+    let config = parse("[service a]\nlimits = frames:8192 reserve_kernel_bytes:1M\n").unwrap();
+    let (held, instance) = config.nodes[0].limits.held_and_instance(&in_force, None);
+    assert_eq!(held.reserve_kernel_bytes, 1 << 20);
+    assert_eq!(instance.reserve_kernel_bytes, 0);
+    assert_eq!(
+        JobLimits {
+            reserve_kernel_bytes: 0,
+            ..held
+        },
+        instance
+    );
+}
+
+#[test]
 fn exact_reserve_above_cap_is_refused() {
     // services.conf: the error names the `limits` line.
     for limits in [

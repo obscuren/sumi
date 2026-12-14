@@ -16,7 +16,8 @@
 //! supervisor must not hang on a service gone wrong. A step that fails is a [`StartError`],
 //! which the loop treats as a crash of that child (so it follows the restart policy).
 
-use alloc::string::ToString;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -285,6 +286,10 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 /// environment and working directory `/` (consoles spec §11.2), its process handle reduced to
 /// `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
 ///
+/// `held` is the node's held job when it has `keep_reserve` ([`hold_reserve`]): the instance's
+/// job is made below it, with the node's caps and no reserve (the held job owns it), and with
+/// flags 0 (the held job is the app, if `ctx.new_apps`).
+///
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
 /// whatever happens: they go to the child or are closed.
 ///
@@ -299,6 +304,7 @@ pub fn start_child(
     node: &Node,
     key: u64,
     extra: &[(&str, Handle)],
+    held: Option<Handle>,
 ) -> Result<Running, StartError> {
     let mut boot = Bootstrap {
         handles: Vec::new(),
@@ -310,7 +316,7 @@ pub fn start_child(
         job: None,
         leaf: None,
     };
-    let result = start_steps(ctx, node, &mut boot, &mut made);
+    let result = start_steps(ctx, node, held, &mut boot, &mut made);
     let failed = |boot: &Bootstrap, made: Made, e: StartError| {
         close(&boot.handles);
         close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
@@ -373,6 +379,22 @@ pub fn start_child(
     }
 }
 
+/// Makes the held job of a `keep_reserve` node (spec §21 item 8): below `ctx.job`, with the
+/// node's limits (caps and reserves, resolved as [`start_child`]'s job would be) and
+/// `JOB_NEW_APP` if `ctx.new_apps`. Every instance's job is made below it ([`start_child`]'s
+/// `held`), so the reserve stays with the supervisor across restarts, which a per-instance
+/// reserve would not (J9: it goes back to the parent at the instance's exit). Logged once.
+fn hold_reserve(ctx: &Ctx, node: &Node) -> Result<Handle, StartError> {
+    let in_force = job_info(ctx.job).map_err(kernel("held job"))?;
+    let (limits, _) = node
+        .limits
+        .held_and_instance(&in_force, Some(DEFAULT_CHILD_SHARE));
+    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
+    let held = job_create(ctx.job, &limits, flags).map_err(kernel("held job"))?;
+    ctx.log(format_args!("{}: reserve held across restarts", node.name));
+    Ok(held)
+}
+
 /// What [`start_steps`] made for an instance besides its bootstrap handles: its program's
 /// ELF, its job, and its leaf job if it has one.
 struct Made {
@@ -404,6 +426,7 @@ impl Made {
 fn start_steps(
     ctx: &Ctx,
     node: &Node,
+    held: Option<Handle>,
     boot: &mut Bootstrap,
     made: &mut Made,
 ) -> Result<(), StartError> {
@@ -443,11 +466,22 @@ fn start_steps(
     // and the default cap resolve against this supervisor's caps in force (hardening §4.4,
     // §4.5), never against "no limit beyond the parent's".
     let in_force = job_info(ctx.job).map_err(kernel("job"))?;
-    let limits = node
-        .limits
-        .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE));
-    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
-    let j = job_create(ctx.job, &limits, flags).map_err(kernel("job"))?;
+    let (limits, parent, flags) = match held {
+        // Below the held job, which owns the reserve and is the app (see [`hold_reserve`]).
+        Some(held) => {
+            let (_, instance) = node
+                .limits
+                .held_and_instance(&in_force, Some(DEFAULT_CHILD_SHARE));
+            (instance, held, 0)
+        }
+        None => (
+            node.limits
+                .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE)),
+            ctx.job,
+            if ctx.new_apps { JOB_NEW_APP } else { 0 },
+        ),
+    };
+    let j = job_create(parent, &limits, flags).map_err(kernel("job"))?;
     made.job = Some(j);
     // 1a. A supervisor's or a `grants = job` node's own leaf job, in its job's app: its
     // process runs there, on a reserve the children it starts cannot take.
@@ -712,6 +746,23 @@ pub struct NoHooks;
 
 impl Hooks for NoHooks {}
 
+/// The held job of `node` if it has `keep_reserve`, made on the first call ([`hold_reserve`]).
+fn held_job(
+    held: &mut BTreeMap<String, Handle>,
+    ctx: &Ctx,
+    node: &Node,
+) -> Result<Option<Handle>, StartError> {
+    if !node.keep_reserve {
+        return Ok(None);
+    }
+    if let Some(&h) = held.get(&node.name) {
+        return Ok(Some(h));
+    }
+    let h = hold_reserve(ctx, node)?;
+    held.insert(node.name.clone(), h);
+    Ok(Some(h))
+}
+
 /// What the caller of [`Children`] does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -733,6 +784,10 @@ pub struct Children {
     key_base: u64,
     /// Whether giving up on a child escalates (its policy then emits no `GiveUp`).
     escalates: bool,
+    /// The held jobs of the children with `keep_reserve`, by name, made at their first start
+    /// ([`hold_reserve`]). Kept for as long as the `Children` lives: there is no removing a
+    /// node today; when there is, its held job is closed (and killed) then.
+    held: BTreeMap<String, Handle>,
 }
 
 impl Children {
@@ -753,6 +808,7 @@ impl Children {
             timer_watched: false,
             key_base,
             escalates,
+            held: BTreeMap::new(),
         })
     }
 
@@ -888,8 +944,10 @@ impl Children {
                 Action::Start(i) => {
                     let key = self.key_base + 1 + i as u64;
                     let node = &self.nodes[i];
+                    let held = &mut self.held;
                     let started = hooks.before_start(ctx, i, node).and_then(|extra| {
-                        let started = start_child(ctx, node, key, &extra);
+                        let started = held_job(held, ctx, node)
+                            .and_then(|h| start_child(ctx, node, key, &extra, h));
                         if started.is_err() {
                             hooks.ended(ctx, i, node);
                         }

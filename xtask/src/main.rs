@@ -739,6 +739,16 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "nsd",
         text: "namespace up",
     },
+    // `crashy` has `keep_reserve` (spec §21 item 8): its held job is made at its first start,
+    // once, whatever its restarts.
+    qemu::Step::Expect {
+        tag: "init",
+        text: "crashy: reserve held across restarts",
+    },
+    qemu::Step::Forbid {
+        tag: "init",
+        text: "crashy: reserve held across restarts",
+    },
     qemu::Step::Seen {
         tag: "init",
         text: "gave up on flaky",

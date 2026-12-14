@@ -272,6 +272,23 @@ impl Limits {
             reserve_frames: reserve(self.reserve_frames, in_force.frames),
         }
     }
+
+    /// For a node with `keep_reserve`: the limits of its held job (caps and reserves, as
+    /// [`Limits::to_job_limits`]) and of each instance's job below it (the same caps, reserves
+    /// 0: the held job keeps the reserve, so no instance's exit gives it back, invariant J9).
+    pub fn held_and_instance(
+        &self,
+        in_force: &JobLimits,
+        default_share: Option<u8>,
+    ) -> (JobLimits, JobLimits) {
+        let held = self.to_job_limits(in_force, default_share);
+        let instance = JobLimits {
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
+            ..held
+        };
+        (held, instance)
+    }
 }
 
 /// The lines of the keys [`Config::check`] and [`Config::check_drivers`] can complain about,
@@ -285,6 +302,7 @@ pub struct KeyLines {
     pub publish: u32,
     pub grants: u32,
     pub limits: u32,
+    pub keep_reserve: u32,
 }
 
 /// One section of a configuration.
@@ -317,6 +335,11 @@ pub struct Node {
     pub publish: Vec<(String, String)>,
     pub grants: Vec<Grant>,
     pub limits: Limits,
+    /// A service's `keep_reserve = yes`: its supervisor keeps one held job that owns the
+    /// reserve in `limits`, and each instance's job runs below it, so a restart never has to
+    /// find the reserve again (spec §21 item 8). It needs a reserve in `limits`. The held job
+    /// would be closed when a node is removed (nodes are never removed today).
+    pub keep_reserve: bool,
     /// A driver's `match`.
     pub matches: Option<Match>,
     pub key_lines: KeyLines,
@@ -389,10 +412,11 @@ enum Key {
     Limits,
     Match,
     Args,
+    KeepReserve,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 14] = [
+    const ALL: [(&'static str, Key); 15] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -407,6 +431,7 @@ impl Key {
         ("limits", Key::Limits),
         ("match", Key::Match),
         ("args", Key::Args),
+        ("keep_reserve", Key::KeepReserve),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -420,7 +445,7 @@ impl Key {
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Args, k) => k == Kind::Service,
+            (Key::Args | Key::KeepReserve, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
             (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
@@ -695,6 +720,14 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
         }
         Key::Match => node.matches = Some(match_(value)?),
         Key::Args => node.args = args(value)?,
+        Key::KeepReserve => {
+            node.keep_reserve = match value {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("bad keep_reserve \"{value}\" (yes or no)")),
+            };
+            lines.keep_reserve = line;
+        }
     }
     Ok(())
 }
@@ -743,6 +776,15 @@ fn finish(node: &Node) -> Result<(), ConfigError> {
         return error(
             node.line,
             "backoff_min_ms is above backoff_max_ms".to_string(),
+        );
+    }
+    if node.keep_reserve
+        && node.limits.reserve_frames.is_none()
+        && node.limits.reserve_kernel_bytes.is_none()
+    {
+        return error(
+            node.at(node.key_lines.keep_reserve),
+            "keep_reserve needs reserve_frames or reserve_kernel_bytes".to_string(),
         );
     }
     Ok(())
