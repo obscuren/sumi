@@ -24,6 +24,13 @@
 //!   (`/home` itself: volume 0, object [`ROOT_OBJ`]).
 //! - **Statuses** ([`status`]): every library [`Error`](sumi_kurafs::Error) becomes a status,
 //!   and nothing read from a disk panics (K8).
+//! - **Homes and storage** (`homes.rs`): a home is the `File` volume `home/NAME`
+//!   ([`Fs::make_home`], [`Fs::remove_home`] with 7.6's rules, [`Fs::homes_from`] at start); a
+//!   service's storage is the `Service` volume `service/NAME` ([`Fs::open_storage`]).
+//! - **The commit policy** (`policy.rs`): when `kurafsd` commits ([`Fs::commit_due`],
+//!   [`COMMIT_INTERVAL_NS`], [`BATCH_OPS`], [`DIRTY_COMMIT_BLOCKS`], [`Fs::sync`]), and
+//!   [`Fs::with_room`], which every changing call goes through: on `NO_SPACE` it commits once
+//!   and calls again (items 55 and 58).
 #![no_std]
 #![cfg_attr(not(test), deny(clippy::indexing_slicing))]
 
@@ -31,12 +38,16 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod homes;
+mod policy;
 mod status;
 mod tree;
 
 #[cfg(test)]
 mod tests;
 
+pub use homes::SkelEntry;
+pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS};
 pub use status::status;
 pub use sumi_kurafs::{Pool, ROOT_OBJ};
 pub use tree::{Entry, Fs, HOME_PREFIX, Node, Opened, Stat};

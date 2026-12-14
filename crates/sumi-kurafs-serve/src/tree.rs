@@ -21,7 +21,7 @@ pub const HOME_PREFIX: &str = "home/";
 /// `/home` itself to the rule: root's, `rwxr-xr-x`.
 const HOMES_MODE: u16 = 0o755;
 /// The most entries one library `read_dir` call is asked for.
-const PAGE_ENTRIES: usize = 256;
+pub(crate) const PAGE_ENTRIES: usize = 256;
 
 /// A node of the tree: `/home` itself, or an object of a volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,14 +128,23 @@ fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
 
 /// The tree over a pool (crate docs).
 pub struct Fs<D: Disk> {
-    pool: Pool<D>,
-    pool_uuid: [u8; 16],
+    pub(crate) pool: Pool<D>,
+    pub(crate) pool_uuid: [u8; 16],
+    /// The commit policy's count (policy.rs): changing calls since the last commit.
+    pub(crate) changed: u32,
+    /// The commit policy's timer (policy.rs): when the first of those calls was made.
+    pub(crate) first_change: Option<u64>,
 }
 
 impl<D: Disk> Fs<D> {
     /// The tree over `pool`, whose UUID is `pool_uuid` (for [`Stat::service_id`]).
     pub fn new(pool: Pool<D>, pool_uuid: [u8; 16]) -> Self {
-        Fs { pool, pool_uuid }
+        Fs {
+            pool,
+            pool_uuid,
+            changed: 0,
+            first_change: None,
+        }
     }
 
     /// The pool (its usage, its last commit, whether it failed).
@@ -143,7 +152,9 @@ impl<D: Disk> Fs<D> {
         &self.pool
     }
 
-    /// The pool, for what the tree does not do itself (commits, homes, volumes).
+    /// The pool, for what the tree does not do itself. A change made here is not counted by
+    /// the commit policy (policy.rs), though [`Fs::sync`] still sees it; commit through
+    /// [`Fs::commit`], which resets the policy's count and timer.
     pub fn pool_mut(&mut self) -> &mut Pool<D> {
         &mut self.pool
     }

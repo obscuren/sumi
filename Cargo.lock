@@ -512,6 +512,7 @@ name = "sumi-kurafs-serve"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-accounts",
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",

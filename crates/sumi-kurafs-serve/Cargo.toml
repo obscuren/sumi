@@ -11,6 +11,8 @@ license.workspace = true
 
 [dependencies]
 sumi-abi = { path = "../sumi-abi" }
+# `passwd`'s accounts and which of them get a home (`Fs::homes_from`, as `ramfsd`).
+sumi-accounts = { path = "../sumi-accounts" }
 sumi-kurafs = { path = "../sumi-kurafs" }
 sumi-proto = { path = "../sumi-proto" }
 sumi-ramfs = { path = "../sumi-ramfs" }

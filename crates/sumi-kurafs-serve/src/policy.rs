@@ -1,0 +1,96 @@
+//! The commit policy `kurafsd` runs (plan "Commit cadence", items 55 and 58): the library
+//! never commits by itself, so `kurafsd` asks [`Fs::commit_due`] after each request and arms
+//! its timer at [`Fs::next_commit_at`].
+//!
+//! - **A commit is due** when the oldest change since the last commit is
+//!   [`COMMIT_INTERVAL_NS`] old, after [`BATCH_OPS`] changing calls, or once the pool holds
+//!   [`DIRTY_COMMIT_BLOCKS`] dirty blocks ([`Pool::dirty_blocks`](sumi_kurafs::Pool)).
+//!   *Why a batch bound:* every changing call reserves `RESERVE_PER_OP` metadata blocks until
+//!   the next commit, which runs out after about 190 calls on 64 MiB (item 55).
+//! - **`SYNC`** ([`Fs::sync`]) commits if anything changed since the last commit, and answers
+//!   at once otherwise.
+//! - **`NO_SPACE`** ([`Fs::with_room`], items 55 and 58): every changing call goes through it.
+//!   Refused for room, the call may fit after a commit, which gives back what the calls since
+//!   the last one reserved (and shortens the keep under pending pressure): it commits once and
+//!   calls again. A second `NO_SPACE` is the answer: the pool is full, or others'
+//!   reservations, made since that commit, hold the room (58). The pool is not failed.
+//! - **Counting.** A call [`Fs::with_room`] answers `Ok` is a change: it counts toward
+//!   [`BATCH_OPS`] and, the first after a commit, starts the timer. A refused call changed
+//!   nothing (the library's rule, and [`Fs::make_home`]'s). A change made past `with_room`
+//!   (on [`Fs::pool_mut`], or a call not counted) is not counted, but [`Fs::sync`] and the
+//!   dirty bound still see it.
+
+use sumi_kurafs::Disk;
+use sumi_proto::{NO_SPACE, Status};
+
+use crate::{Fs, status};
+
+/// Commit when the pool has changes older than this (5 s).
+pub const COMMIT_INTERVAL_NS: u64 = 5_000_000_000;
+/// Commit after this many changing calls since the last commit (item 55: below the about 190
+/// that `RESERVE_PER_OP` allows on 64 MiB, and below the half of that on a 32 MiB pool).
+pub const BATCH_OPS: u32 = 64;
+/// Commit once `Pool::dirty_blocks()` reaches this (8 MiB held in memory).
+pub const DIRTY_COMMIT_BLOCKS: u64 = 2048;
+
+impl<D: Disk> Fs<D> {
+    /// The changing calls since the last commit (module header, "Counting").
+    pub fn changed_calls(&self) -> u32 {
+        self.changed
+    }
+
+    /// Whether a commit is due at `now` (module header).
+    pub fn commit_due(&self, now: u64) -> bool {
+        self.changed >= BATCH_OPS
+            || self.pool.dirty_blocks() >= DIRTY_COMMIT_BLOCKS
+            || self.next_commit_at().is_some_and(|at| now >= at)
+    }
+
+    /// When the oldest change since the last commit is [`COMMIT_INTERVAL_NS`] old: where
+    /// `kurafsd` arms its timer. `None` with no change counted.
+    pub fn next_commit_at(&self) -> Option<u64> {
+        self.first_change
+            .map(|t| t.saturating_add(COMMIT_INTERVAL_NS))
+    }
+
+    /// Commits the pool, recording `now`: the new commit's number. A failed commit fails the
+    /// pool (library rule) and answers `IO`; `kurafsd` logs it, and every later call answers
+    /// `IO` too.
+    pub fn commit(&mut self, now: u64) -> Result<u64, Status> {
+        let n = self.pool.commit(now).map_err(status)?;
+        self.changed = 0;
+        self.first_change = None;
+        Ok(n)
+    }
+
+    /// `SYNC`: commits if anything changed since the last commit (counted, or dirty in the
+    /// pool), and answers at once otherwise.
+    pub fn sync(&mut self, now: u64) -> Result<(), Status> {
+        if self.changed > 0 || self.pool.dirty_blocks() > 0 {
+            self.commit(now)?;
+        }
+        Ok(())
+    }
+
+    /// Calls `f`, a changing call, by items 55 and 58 (module header): answered `NO_SPACE`, it
+    /// commits once and calls `f` once more, and that answer is the answer. `Ok` counts as a
+    /// change made at `now`. A failed commit is its status (`IO`), and `f` is not called again.
+    pub fn with_room<T>(
+        &mut self,
+        now: u64,
+        mut f: impl FnMut(&mut Self) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        let r = match f(self) {
+            Err(s) if s == NO_SPACE => {
+                self.commit(now)?;
+                f(self)
+            }
+            r => r,
+        };
+        if r.is_ok() {
+            self.changed = self.changed.saturating_add(1);
+            self.first_change.get_or_insert(now);
+        }
+        r
+    }
+}
