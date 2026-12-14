@@ -59,6 +59,7 @@ struct Live {
     title: String,
     shape: bool,
     initial: Option<Geometry>,
+    restore: Option<crate::restore::Placement>,
     activity: Option<Activity>,
     work: Option<Work>,
     mapped: bool,
@@ -248,6 +249,8 @@ pub struct Client {
     expires: u64,
     hello: bool,
     pub initial_offset: (u32, u32),
+    pub identity: Option<crate::restore::Key>,
+    pub saved: Option<crate::restore::Saved>,
     features: u64,
     live: Option<Live>,
 }
@@ -268,6 +271,8 @@ impl Client {
             expires: deadline_after(8_000_000_000),
             hello: false,
             initial_offset: (0, 0),
+            identity: None,
+            saved: None,
             features: 0,
             live: None,
         };
@@ -320,6 +325,7 @@ impl Client {
             title,
             shape: false,
             initial: None,
+            restore: None,
             activity: None,
             work: None,
             mapped: false,
@@ -342,7 +348,7 @@ impl Client {
             width: r.w,
             height: r.h,
             scale: 1,
-            state: NORMAL,
+            state: g.mode,
         };
         s.event(|b| configure.encode(b)).map_err(from_error)?;
         s.focus(seat.enabled && g.takes_keys())
@@ -396,6 +402,8 @@ impl Client {
                     expires: 0,
                     hello: true,
                     initial_offset: (0, 0),
+                    identity: None,
+                    saved: None,
                     features: self.features & FEATURE_ALPHA,
                     live: None,
                 });
@@ -418,7 +426,14 @@ impl Client {
                 r.y =
                     r.y.saturating_add(self.initial_offset.1)
                         .min(l.height - r.h - 4);
+                let restore = self.saved.and_then(|s| s.seat(l)).filter(|_| g.policy);
+                if let Some(p) = restore {
+                    g = p.geometry(g, false).ok_or(BAD_MESSAGE)?;
+                }
                 endpoint = Some(self.install(g, req.title, seat)?);
+                if let Some(s) = self.live.as_mut() {
+                    s.restore = restore;
+                }
                 wire(|b| {
                     Created {
                         surface: self.binding.launch,
@@ -753,6 +768,9 @@ impl Client {
                         )
                         .map_err(|_| Error::Invalid)?;
                         s.read_ns = clock_get().saturating_sub(work.started);
+                        if let Some(p) = s.restore.take() {
+                            desk.restore_membership(s.state.id, p);
+                        }
                         if let Some(normal) = s.initial.take() {
                             desk.remember_normal(s.state.id, normal);
                         }

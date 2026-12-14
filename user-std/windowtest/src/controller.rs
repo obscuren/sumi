@@ -178,7 +178,7 @@ fn launch(
         ALPHA => 8,
         PRESSURE => 6,
         WEDGED => 7,
-        DELEGATE => 4,
+        DELEGATE | REMEMBERED => 4,
         SLOW => 5,
         TRANSFER => 2,
         HOLD => 3,
@@ -306,7 +306,7 @@ fn launch(
         }
     } else if matches!(
         mode,
-        LAUNCH | DELEGATE | SLOW | PRESSURE | ALPHA | START_FULLSCREEN
+        LAUNCH | DELEGATE | SLOW | PRESSURE | ALPHA | START_FULLSCREEN | REMEMBERED
     ) {
         supervise_client(log, report, port, binding, mode, job.0)?;
     } else if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
@@ -416,6 +416,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
             LAUNCH
                 | ALPHA
                 | START_FULLSCREEN
+                | REMEMBERED
                 | DELEGATE
                 | SLOW
                 | KILL_READ

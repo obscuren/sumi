@@ -489,3 +489,56 @@ impl Desk {
             .ok_or(sumi_proto::UNAVAILABLE)
     }
 }
+
+impl Desk {
+    /// Only root windows may contribute an automatic geometry record.
+    pub fn saved(&self, id: u64) -> Option<crate::restore::Saved> {
+        let e = self
+            .spaces
+            .history
+            .iter()
+            .find(|e| e.id == id && e.normal.relative.is_none())?;
+        let layer = e.parked.as_ref().or_else(|| {
+            self.scene
+                .as_ref()?
+                .layers
+                .iter()
+                .find(|l| l.image.surface == id)
+        })?;
+        let g = layer.image.geometry;
+        let n = if g.mode == NORMAL { g } else { e.normal };
+        let r = n.outer();
+        Some(crate::restore::Saved {
+            output: 1,
+            normal: Bounds {
+                x: r.x.try_into().ok()?,
+                y: r.y.try_into().ok()?,
+                w: r.w,
+                h: r.h,
+            },
+            mode: g.mode,
+            prior: e.prior,
+            desktop: e.desktop,
+            minimized: e.minimized,
+        })
+    }
+    pub fn restore_membership(&mut self, id: u64, p: crate::restore::Placement) {
+        let Some(w) = self
+            .spaces
+            .history
+            .iter_mut()
+            .find(|e| e.id == id && e.normal.relative.is_none())
+        else {
+            return;
+        };
+        if let Some(n) = p.geometry(w.normal, true) {
+            w.normal = n;
+        }
+        w.prior = p.prior;
+        w.minimized = p.minimized;
+        w.desktop = p.desktop.min(self.spaces.count);
+        if let Some(s) = self.scene.as_mut() {
+            self.spaces.rebuild(s);
+        }
+    }
+}

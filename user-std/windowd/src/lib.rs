@@ -13,6 +13,7 @@ use layers::{Content, Layer, Store};
 pub mod family;
 pub mod interaction;
 pub mod policy;
+pub mod restore;
 use interaction::{Action, Grab, Routing};
 #[cfg(any(test, target_os = "sumi"))]
 mod outbox;

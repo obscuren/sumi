@@ -155,7 +155,7 @@ against the provisional limits in spec §7 before fixing the defaults.
 4. [ ] Publish filtered snapshots, subscriptions, picking and management.
    Exercise them with narrowly granted test clients. Verify owner death,
    resynchronisation and the distinction between close and forced termination.
-5. [ ] Trace active app, main window, key window and first responder separately.
+5. [x] Trace active app, main window, key window and first responder separately.
    Move focus between a document and inspector. Check ordered transitions,
    visibility, deferred close, obsolete replies and disconnect during close.
    Exercise automatic geometry restoration against synthetic display changes.

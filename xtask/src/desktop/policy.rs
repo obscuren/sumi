@@ -14,6 +14,30 @@ pub(super) fn steps<'a>(
         tag: "windowtest",
         text,
     };
+    s.extend([
+        Pause(250),
+        Monitor("sendkey h"),
+        done("size=480x300 serial=1"),
+        Monitor("sendkey meta_l-left"),
+        done(if large {
+            "size=952x1138 serial=2"
+        } else {
+            "size=632x738 serial=2"
+        }),
+        Monitor("sendkey f4"),
+        client("success=true frames=0 kernel_bytes=0"),
+        Pause(250),
+        Monitor("sendkey h"),
+        done(if large {
+            "size=952x1138 serial=1"
+        } else {
+            "size=632x738 serial=1"
+        }),
+        Monitor("sendkey meta_l-down"),
+        done("size=480x300 serial=2"),
+        Monitor("sendkey f4"),
+        client("success=true frames=0 kernel_bytes=0"),
+    ]);
     for start in ["sendkey d", "sendkey f5"] {
         s.extend([
             Pause(250),

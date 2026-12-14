@@ -39,6 +39,8 @@ pub(super) struct Hub {
     requested: Option<u32>,
     slots: Vec<Slot>,
     erase: Vec<u64>,
+    cache: windowd::restore::Cache,
+    remembered: Vec<(u64, windowd::restore::Key)>,
 }
 impl Hub {
     pub fn new(port: Handle, log: Handle, generation: u64) -> Self {
@@ -55,6 +57,8 @@ impl Hub {
             requested: None,
             slots: Vec::new(),
             erase: Vec::new(),
+            cache: Default::default(),
+            remembered: Vec::new(),
         }
     }
     fn base(&self) -> Binding {
@@ -71,6 +75,9 @@ impl Hub {
                 self.erase.push(aux.id);
             }
             if client.mapped() {
+                if let Some(k) = client.identity {
+                    self.remembered.push((client.id, k));
+                }
                 self.erase.push(s.binding.launch);
             }
             let _ = debug_format(
@@ -163,6 +170,17 @@ impl Hub {
                     || c.expired()
                 {
                     return Err(NOT_FOUND);
+                }
+                if s.mode == REMEMBERED {
+                    // The controller runs one known executable in this private boot.
+                    // Other direct launches have no stable identity and get no record.
+                    let k = windowd::restore::Key {
+                        user: b.uid,
+                        installation: *b"windowtest-bound-identity-v00001",
+                        role: 1,
+                    };
+                    c.identity = Some(k);
+                    c.saved = self.cache.get(k);
                 }
                 c.binding = b;
                 s.binding = b;
@@ -269,6 +287,7 @@ impl Hub {
             return;
         }
         let Some((_, mode)) = [
+            (0x0b, REMEMBERED),
             (0x0f, START_FULLSCREEN),
             (0x10, ALPHA),
             (0x07, DELEGATE),
@@ -354,6 +373,11 @@ impl Hub {
         // Retiring a failed focus recipient can expose the next layer.
         // Each retry removes a live client, so this is bounded by admission.
         loop {
+            for (id, key) in self.remembered.drain(..) {
+                if let Some(value) = desk.saved(id) {
+                    self.cache.remember(key, value)
+                }
+            }
             for id in self.erase.drain(..) {
                 desk.remove_surface(id);
             }

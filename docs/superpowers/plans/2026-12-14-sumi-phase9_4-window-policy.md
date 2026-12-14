@@ -48,10 +48,10 @@
 1. [x] Exercise invalid parent, cyclic ancestry, wrong stamp, exhausted
    aggregate and lost client in tests. Bind each child to the same launch
    through a distinct endpoint and a bounded reservation.
-2. [ ] Implement the role table, decoration policy, work-area reservations,
+2. [x] Implement the application roles, decoration policy,
    clipped regions, outside dismissal and keyboard menu. Test with actual
    frameless and unresponsive clients. Recover the surface independently.
-3. [ ] Extend sumi-app and the windowtest paths for focus within one app,
+3. [x] Extend sumi-app and the windowtest paths for focus within one app,
    separate first responder, visibility and ordered close decisions. Test
    L3, L6, L8 and L11, including stale tokens and parent death. Commit B.
 
@@ -88,7 +88,9 @@ for games. Add this work on the same branch, with a separate verified commit.
    filtering, cancelled picks and revocation. Encode only authorised fields
    in sumi-proto. Expose bounded operations in sumi-window. Check creator
    channel charges before adding endpoints.
-2. [ ] Implement filtering, subscriptions, picking, hotkeys and scoped
+2. [ ] Check grants for desktop, panel, tray and overlay roles and enforce
+   work-area reservations. The tray host arrives in 9.8.
+   Implement filtering, subscriptions, picking, hotkeys and scoped
    management in windowd. Exercise independently launched pet and tiler
    clients. Capture geometry tracking and tiling. Deny title, pixel and
    process access. Remove each owner and repeat seat recovery.
@@ -271,3 +273,19 @@ commit was 1280 × 770 and 1920 × 1170 respectively. It returned to 480 × 300.
 At the larger size that first full buffer took 38,599 µs to read and convert
 and 37,545 µs to submit and present. The API provides fullscreen placement.
 Full-frame software copies at this size remain expensive for animation.
+
+## B5. Automatic session placement
+
+The server remembers at most 128 placements keyed by user, verified
+installation and stable window role. Only the test launcher's designated
+executable and role receive an identity today. Ordinary direct launches
+cannot claim another app's saved position by copying its title or PID.
+The cache lives for one windowd session. Appd supplies installation
+identities in 9.5. Cross-login storage belongs to session restoration.
+
+The 1280 × 800 boot opened a 480 × 300 document, snapped it left, closed
+it, and relaunched it at 632 × 738 on the first configure. Restore returned
+to the original 480 × 300. Tests cover signed origins, display removal,
+scale changes, clamping, identity isolation, revocation and eviction.
+80 protocol, 75 user workspace and four runner tests, focused Clippy,
+configuration checks and the cross-build passed.
