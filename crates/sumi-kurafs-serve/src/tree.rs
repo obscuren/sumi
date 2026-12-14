@@ -134,6 +134,9 @@ pub struct Fs<D: Disk> {
     pub(crate) changed: u32,
     /// The commit policy's timer (policy.rs): when the first of those calls was made.
     pub(crate) first_change: Option<u64>,
+    /// The commit policy's interval (policy.rs): [`COMMIT_INTERVAL_NS`](crate::COMMIT_INTERVAL_NS)
+    /// unless [`Fs::set_commit_interval`] set another.
+    pub(crate) interval_ns: u64,
 }
 
 impl<D: Disk> Fs<D> {
@@ -144,6 +147,7 @@ impl<D: Disk> Fs<D> {
             pool_uuid,
             changed: 0,
             first_change: None,
+            interval_ns: crate::COMMIT_INTERVAL_NS,
         }
     }
 

@@ -1,6 +1,7 @@
-//! Two decisions of the service with no system call in them, host-tested: whether a pool that
+//! The decisions of the service with no system call in them, host-tested: whether a pool that
 //! did not open on `/dev/blk0` sends `kurafsd` to the RAM pool ([`falls_back`], ruling R73),
-//! and what the `SYNC`s of a drain are answered ([`sync_status`]).
+//! what the `SYNC`s of a drain are answered ([`sync_status`]), and its test arguments
+//! ([`test_args`]).
 
 use sumi_kurafs::OpenError;
 use sumi_kurafs::gpt::GptError;
@@ -51,6 +52,49 @@ pub fn sync_status(commit: Result<(), Status>, pool_failed: bool) -> Status {
     }
 }
 
+/// A second in nanoseconds.
+const SECOND_NS: u64 = 1_000_000_000;
+
+/// The test arguments, each given at most once, in any order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TestArgs {
+    /// `exit_after_commit N` (ruling R62; the `kura` boot): exit 0 right after its own N-th
+    /// commit (N at least 1).
+    pub exit_after_commit: Option<u64>,
+    /// `commit_interval_s N` (shutdown Task 7; the shutdown boots): commit changes N seconds
+    /// old instead of 5 (N at least 1), here in nanoseconds.
+    pub commit_interval_ns: Option<u64>,
+}
+
+/// `kurafsd`'s arguments: the test arguments, or why they are refused (it then logs that and
+/// exits with 2).
+pub fn test_args(args: &[String]) -> Result<TestArgs, String> {
+    let mut out = TestArgs::default();
+    for pair in args.chunks(2) {
+        let [key, n] = pair else {
+            return Err(format!("unknown arguments {args:?}"));
+        };
+        let count = n.parse::<u64>().ok().filter(|&n| n > 0);
+        let (slot, value) = match key.as_str() {
+            "exit_after_commit" => (
+                &mut out.exit_after_commit,
+                count.ok_or_else(|| format!("exit_after_commit {n}: not a count"))?,
+            ),
+            "commit_interval_s" => (
+                &mut out.commit_interval_ns,
+                count
+                    .and_then(|s| s.checked_mul(SECOND_NS))
+                    .ok_or_else(|| format!("commit_interval_s {n}: not a count of seconds"))?,
+            ),
+            _ => return Err(format!("unknown arguments {args:?}")),
+        };
+        if slot.replace(value).is_some() {
+            return Err(format!("{key} given twice"));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use sumi_kurafs::{Damage, DamageKind, DiskError};
@@ -96,5 +140,63 @@ mod tests {
         assert_eq!(sync_status(Err(IO), true), IO);
         assert_eq!(sync_status(Ok(()), false), OK);
         assert_eq!(sync_status(Err(IO), false), IO);
+    }
+
+    fn args(words: &[&str]) -> Result<TestArgs, String> {
+        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        test_args(&words)
+    }
+
+    /// `commit_interval_s N` (shutdown Task 7): N seconds, at least 1; alone or with
+    /// `exit_after_commit`, in either order; anything else is a bad argument (exit 2).
+    #[test]
+    fn commit_interval_arg() {
+        const S: u64 = 1_000_000_000;
+        assert_eq!(args(&[]), Ok(TestArgs::default()));
+        assert_eq!(
+            args(&["commit_interval_s", "3600"]),
+            Ok(TestArgs {
+                exit_after_commit: None,
+                commit_interval_ns: Some(3600 * S),
+            })
+        );
+        assert_eq!(
+            args(&["commit_interval_s", "1"]).map(|a| a.commit_interval_ns),
+            Ok(Some(S))
+        );
+        let both = TestArgs {
+            exit_after_commit: Some(2),
+            commit_interval_ns: Some(3600 * S),
+        };
+        assert_eq!(
+            args(&["exit_after_commit", "2", "commit_interval_s", "3600"]),
+            Ok(both)
+        );
+        assert_eq!(
+            args(&["commit_interval_s", "3600", "exit_after_commit", "2"]),
+            Ok(both)
+        );
+        assert_eq!(
+            args(&["exit_after_commit", "3"]).map(|a| a.exit_after_commit),
+            Ok(Some(3))
+        );
+        for bad in [
+            &["commit_interval_s", "0"][..],
+            &["commit_interval_s"],
+            &["commit_interval_s", "soon"],
+            &["commit_interval_s", "-5"],
+            &["commit_interval_s", "1.5"],
+            // Seconds past what nanoseconds hold.
+            &["commit_interval_s", "18446744073709551615"],
+            &["commit_interval_s", "3600", "commit_interval_s", "60"],
+            &["commit_interval_s", "3600", "exit_after_commit"],
+            &["exit_after_commit", "0"],
+            &["exit_after_commit"],
+            &["exit_after_commit", "2", "exit_after_commit", "2"],
+            &["exit_after_commit", "2", "commit_interval_s", "0"],
+            &["sometimes", "1"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
     }
 }
