@@ -2,28 +2,33 @@
 //! changing calls, on `SYNC` only when something changed; and `NO_SPACE` (items 55 and 58):
 //! commit once and retry, a full pool that recovers, a retry others' reservations refuse.
 
+use std::cell::Cell;
 use std::format;
+use std::rc::Rc;
 use std::vec;
 
 use sumi_kurafs::sim::SimDisk;
-use sumi_kurafs::{FormatOptions, Owner, Pool, VolumeKind};
+use sumi_kurafs::{
+    Damage, DamageKind, Disk, DiskError, Error, FormatOptions, Owner, Pool, VolumeKind,
+};
 use sumi_proto::dir::{CREATE, WRITE};
-use sumi_proto::{EXISTS, NO_SPACE, Status};
+use sumi_proto::{EXISTS, IO, NO_SPACE, Status};
 use sumi_ramfs::{CREATE_MODE, Who};
 
 use super::*;
+use crate::policy::commit_status;
 use crate::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS, Node};
 
 const MIB: usize = 1 << 20;
 
 /// A changing call as `kurafsd` makes one: `who` sets the time of `node` to `when`.
-fn touch(fs: &mut Fs<SimDisk>, node: Node, who: &Who, when: u64) -> Result<(), Status> {
+fn touch<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who, when: u64) -> Result<(), Status> {
     fs.set_mtime(node, who, Some(when), false, NOW)
 }
 
 /// Changing calls of `who` on `node`, without a commit, until the pool refuses one: what the
 /// calls since the last commit reserve then holds the pool's room (item 55).
-fn exhaust(fs: &mut Fs<SimDisk>, node: Node, who: &Who) -> u32 {
+fn exhaust<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who) -> u32 {
     for n in 0..10_000 {
         match touch(fs, node, who, NOW + u64::from(n)) {
             Ok(()) => {}
@@ -262,4 +267,118 @@ fn a_retry_may_be_refused_while_others_hold_the_room() {
     assert_eq!(fs.pool().last_commit(), before + 2);
     // With the room back, the call goes through.
     assert_eq!(fs.with_room(NOW, |fs| touch(fs, mine, &test(), 42)), Ok(()));
+}
+
+/// A disk whose flushes fail with `Io` while `fail` is set (the sim's own fault hooks are the
+/// library's tests' alone).
+struct FlushFails {
+    disk: SimDisk,
+    fail: Rc<Cell<bool>>,
+}
+
+impl Disk for FlushFails {
+    fn size(&self) -> u64 {
+        self.disk.size()
+    }
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        self.disk.read(off, buf)
+    }
+    fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
+        self.disk.write(off, buf)
+    }
+    fn flush(&mut self) -> Result<(), DiskError> {
+        if self.fail.get() {
+            return Err(DiskError::Io);
+        }
+        self.disk.flush()
+    }
+}
+
+/// A 64 MiB pool on a [`FlushFails`] disk with `tmp-test` and test's file `f` in it,
+/// committed; the switch that fails its flushes.
+fn flaky_world() -> (Fs<FlushFails>, Node, Rc<Cell<bool>>) {
+    let fail = Rc::new(Cell::new(false));
+    let disk = FlushFails {
+        disk: SimDisk::new(64 << 20),
+        fail: fail.clone(),
+    };
+    let opts = FormatOptions {
+        pool_uuid: POOL_UUID,
+        device_uuid: [7; 16],
+        now_ns: NOW,
+    };
+    let mut pool = Pool::format(disk, &opts).unwrap();
+    let scratch = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o1777,
+    };
+    pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
+        .unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID);
+    let tmp = fs.volume_root("tmp-test").unwrap();
+    let o = fs
+        .open(tmp, "f", WRITE | CREATE, CREATE_MODE, &test(), NOW)
+        .unwrap();
+    fs.commit(NOW).unwrap();
+    (fs, o.node, fail)
+}
+
+/// A commit that fails fails the pool (library rule): `with_room` answers `IO`, never
+/// `NO_SPACE` (which says the pool is not failed), and does not call again.
+#[test]
+fn a_failed_commit_in_with_room_answers_io() {
+    let (mut fs, file, fail) = flaky_world();
+    exhaust(&mut fs, file, &test());
+    fail.set(true);
+    let mut tries = 0;
+    let r = fs.with_room(NOW, |fs| {
+        tries += 1;
+        touch(fs, file, &test(), 42)
+    });
+    assert_eq!((r, tries), (Err(IO), 1));
+    assert!(fs.pool().is_failed());
+    assert_eq!(fs.changed_calls(), 0);
+}
+
+/// `SYNC` answers `IO` when its commit fails, and the pool is failed.
+#[test]
+fn a_failed_sync_answers_io() {
+    let (mut fs, file, fail) = flaky_world();
+    fs.with_room(NOW, |fs| fs.write(file, 0, b"data", NOW))
+        .unwrap();
+    fail.set(true);
+    assert_eq!(fs.sync(NOW), Err(IO));
+    assert!(fs.pool().is_failed());
+    // Every later call answers IO too.
+    assert_eq!(fs.sync(NOW), Err(IO));
+    assert_eq!(
+        fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW)),
+        Err(IO)
+    );
+}
+
+/// Every error a commit fails with is `IO`: the pool failed with it, `NoSpace` after the
+/// shortened keep included (the library's "a failed pool"), so no client is told `NO_SPACE`
+/// for a pool that is gone.
+#[test]
+fn every_commit_error_is_io() {
+    let damage = Damage {
+        addr: 4096,
+        what: DamageKind::Checksum,
+        vol: None,
+        obj: None,
+    };
+    for e in [
+        Error::NoSpace,
+        Error::TooBig,
+        Error::Disk(DiskError::Io),
+        Error::Disk(DiskError::Gone),
+        Error::Damaged(damage),
+        Error::Failed,
+        Error::ReadOnly,
+        Error::Invalid,
+    ] {
+        assert_eq!(commit_status(e), IO, "{e:?}");
+    }
 }

@@ -21,9 +21,9 @@
 //!   dirty bound still see it.
 
 use sumi_kurafs::Disk;
-use sumi_proto::{NO_SPACE, Status};
+use sumi_proto::{IO, NO_SPACE, Status};
 
-use crate::{Fs, status};
+use crate::Fs;
 
 /// Commit when the pool has changes older than this (5 s).
 pub const COMMIT_INTERVAL_NS: u64 = 5_000_000_000;
@@ -32,6 +32,13 @@ pub const COMMIT_INTERVAL_NS: u64 = 5_000_000_000;
 pub const BATCH_OPS: u32 = 64;
 /// Commit once `Pool::dirty_blocks()` reaches this (8 MiB held in memory).
 pub const DIRTY_COMMIT_BLOCKS: u64 = 2048;
+
+/// The status of a failed commit: `IO`, whatever the error. A commit that fails fails the
+/// pool (library rule), `NoSpace` after the shortened keep included, so it is never answered
+/// `NO_SPACE`, which says the pool is not failed (items 55 and 58).
+pub(crate) fn commit_status(_: sumi_kurafs::Error) -> Status {
+    IO
+}
 
 impl<D: Disk> Fs<D> {
     /// The changing calls since the last commit (module header, "Counting").
@@ -54,10 +61,10 @@ impl<D: Disk> Fs<D> {
     }
 
     /// Commits the pool, recording `now`: the new commit's number. A failed commit fails the
-    /// pool (library rule) and answers `IO`; `kurafsd` logs it, and every later call answers
-    /// `IO` too.
+    /// pool (library rule) and answers `IO` whatever its error ([`Fs::sync`] and
+    /// [`Fs::with_room`] too); `kurafsd` logs it, and every later call answers `IO` too.
     pub fn commit(&mut self, now: u64) -> Result<u64, Status> {
-        let n = self.pool.commit(now).map_err(status)?;
+        let n = self.pool.commit(now).map_err(commit_status)?;
         self.changed = 0;
         self.first_change = None;
         Ok(n)
