@@ -197,6 +197,7 @@ fn run(
                             _routing,
                             desk.front(),
                             allow_controls && !desk.menu_open(),
+                            &mut desk,
                         );
                     }
                     _ => return Err(Error::Invalid),

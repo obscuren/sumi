@@ -123,8 +123,30 @@ impl Hub {
                     launch: self.seq,
                     ..self.base()
                 };
+                let target = if matches!(mode, PET | TILER) {
+                    Some(
+                        self.slots
+                            .iter()
+                            .find_map(|s| s.client.as_ref().filter(|c| c.mapped()).map(|c| c.id))
+                            .ok_or(NOT_FOUND)?,
+                    )
+                } else {
+                    None
+                };
                 let (mut client, end) =
                     Client::reserve(self.port, self.log, reservation).map_err(from_error)?;
+                if let Some(target) = target {
+                    use sumi_proto::{screen::mods, window::desktop::*};
+                    let g = &mut client.observer.grants;
+                    g.target = Some(target);
+                    g.fields = GEOMETRY;
+                    if mode == PET {
+                        g.roles = 1 << OVERLAY;
+                    } else {
+                        g.operations = 1 << SET_RECT;
+                        g.hotkey = Some((23, mods::SUPER | mods::SHIFT));
+                    }
+                }
                 if mode == ALPHA {
                     client.initial_offset = (200, 80);
                 }
@@ -241,6 +263,7 @@ impl Hub {
         routing: Vec<(u64, windowd::interaction::Routing)>,
         front: Option<u64>,
         allow_controls: bool,
+        desk: &mut Desk,
     ) {
         for (id, route) in routing {
             let mut route = Some(route);
@@ -256,6 +279,24 @@ impl Hub {
             return;
         }
         let press = |key| super::checks::press(batch, key);
+        if press(0x19) {
+            for i in 0..self.slots.len() {
+                if matches!(self.slots[i].mode, PET | TILER)
+                    && let Some(c) = self.slots[i].client.as_mut()
+                {
+                    let remaining = windowd::observe::Grants {
+                        fields: sumi_proto::window::desktop::GEOMETRY,
+                        ..Default::default()
+                    };
+                    if c.restrict(desk, remaining).is_err() {
+                        self.retire(i);
+                    } else {
+                        let _ = debug_write(self.log, "extension reduced to geometry");
+                    }
+                }
+            }
+            return;
+        }
         if press(0x3d) {
             self.apply(|c| {
                 if Some(c.id) == front {
@@ -287,6 +328,8 @@ impl Hub {
             return;
         }
         let Some((_, mode)) = [
+            (0x12, PET),
+            (0x1c, TILER),
             (0x0b, REMEMBERED),
             (0x0f, START_FULLSCREEN),
             (0x10, ALPHA),
@@ -305,7 +348,19 @@ impl Hub {
         .find(|&(key, _)| press(key)) else {
             return;
         };
-        if self.occupied() && !matches!(mode, LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ)
+        if matches!(mode, PET | TILER)
+            && !self
+                .slots
+                .iter()
+                .any(|s| s.client.as_ref().is_some_and(|c| c.mapped()))
+        {
+            return;
+        }
+        if self.occupied()
+            && !matches!(
+                mode,
+                LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ | PET | TILER
+            )
         {
             return;
         }

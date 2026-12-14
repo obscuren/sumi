@@ -1,6 +1,7 @@
 //! Disposable desktop boots. The interactive run uses the same disk seeding as CI.
 use super::*;
 mod evidence;
+mod extensions;
 mod faults;
 mod layers;
 mod policy;
@@ -149,6 +150,10 @@ pub(super) fn check(
         "screendump {} -f png",
         dir.join("window-menu.png").display()
     );
+    let extension_paths = ["perch", "perch-right", "tile"].map(|s| dir.join(format!("{s}.ppm")));
+    let extension_shots = extension_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
     let policy_shots = policy_paths
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
@@ -581,6 +586,7 @@ pub(super) fn check(
         ]);
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
+        extensions::steps(&mut steps, &extension_shots);
         if large {
             // Console 1 is already authenticated. Keep the two largest legal
             // mappings and the compositor's retained copy alive across the
@@ -735,6 +741,7 @@ pub(super) fn check(
         };
         layers::check(&layer_paths, dimensions)?;
         policy::check(&policy_paths, dimensions)?;
+        extensions::check(&extension_paths, dimensions)?;
         check_desk(
             &fs::read(unmapped).map_err(|e| e.to_string())?,
             dimensions,

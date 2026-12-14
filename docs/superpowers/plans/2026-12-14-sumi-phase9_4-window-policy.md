@@ -360,3 +360,20 @@ Revocation removes a drawing role independently of subscriptions.
 cross-build passed. Coverage includes stale target and generation,
 denied close, idempotent polite close, activation scope, occlusion,
 click-through, desktop switching, panel removal and reservation limits.
+
+## D3. Independent clients
+
+O and Y in the test image each start a new windowprobe ELF process in a
+separate job with only the ordinary surface path. The supervisor binds
+the allowed operation and one target. The pet watches geometry, draws a
+transparent cat on the window edge and follows a snap. The tiler registers
+Super+Shift+T and applies a 520 × 352 outer rectangle. V withdraws their
+extra rights. A subsequent geometry event reaches each. Drawing, tiling
+and shortcut registration then fail. Neither can read titles, request
+inspection, obtain a display connection, pick a window or issue close.
+
+The normal boot checked pixels before and after the pet moved and after
+tiling, and verified zero remaining frames and kernel bytes for each job.
+Focused host tests, Clippy and the Sumi cross-build passed. The wider
+configuration test caught a cap sum of 94,208 before the 16,384-frame
+allowance for other jobs. Resolve this in D4 before closing the stage.
