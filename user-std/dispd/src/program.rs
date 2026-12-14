@@ -178,6 +178,8 @@ struct Device {
 
 /// Everything the loop works on.
 struct Display {
+    #[cfg(feature = "desktop-tests")]
+    desktop_check: Option<Handle>,
     log: Handle,
     view: Handle,
     port: Handle,
@@ -428,6 +430,13 @@ impl Display {
                         .is_some_and(|p| copy::matches(self.fb, stride, &p.image(w, h), w, h));
                     let verdict = if same { "matches" } else { "does not match" };
                     self.say(format_args!("front {screen} {verdict} its buffer"));
+                    #[cfg(feature = "desktop-tests")]
+                    if screen == 2
+                        && same
+                        && let Some(h) = self.desktop_check
+                    {
+                        let _ = channel_write(h, &[2], &[]);
+                    }
                 }
                 Action::Row => self.row(),
                 Action::Bars => self.bars(),
@@ -728,6 +737,8 @@ fn run() -> u8 {
     server.set_log(log);
     let config = settings::config(&settings, info.width, height, info.height);
     let mut d = Display {
+        #[cfg(feature = "desktop-tests")]
+        desktop_check: boot.take("desk_check"),
         log,
         view,
         port,

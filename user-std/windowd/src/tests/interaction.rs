@@ -1,0 +1,144 @@
+use super::*;
+use crate::{
+    interaction::{Action, Routing},
+    state::{Geometry, Image},
+};
+fn mapped() -> (Desk, AttachedDesktop) {
+    let l = AttachedDesktop {
+        width: 1024,
+        height: 690,
+        stride: 1027,
+        ..layout()
+    };
+    let mut d = Desk::default();
+    d.state(state(1, true)).unwrap();
+    let g = Geometry::new((1024, 690), 480, 300).unwrap();
+    d.publish(
+        &l,
+        Image {
+            surface: 9,
+            commit: 1,
+            geometry: g,
+        },
+        "Window",
+        (0..480 * 300).collect(),
+    )
+    .unwrap();
+    (d, l)
+}
+fn run(d: &mut Desk, l: &AttachedDesktop, events: &[(u16, u16, i32)]) -> Routing {
+    d.input(l, &batch(d.current.as_ref().unwrap().epoch, events))
+}
+fn rect(d: &Desk) -> sumi_proto::screen::Rect {
+    d.scene.unwrap().image.unwrap().geometry.outer()
+}
+const DOWN: (u16, u16, i32) = (BUTTON, 1, 1);
+const UP: (u16, u16, i32) = (BUTTON, 1, 0);
+#[test]
+fn offset_survives_edges_and_title_does_not_send_input() {
+    let (mut d, l) = mapped();
+    let r = run(&mut d, &l, &[DOWN, (REL, 0, i32::MIN), (REL, 1, i32::MIN)]);
+    assert!(r.actions.is_empty());
+    assert_eq!((rect(&d).x, rect(&d).y), (0, 0));
+    run(&mut d, &l, &[(REL, 0, i32::MAX), (REL, 1, i32::MAX)]);
+    assert_eq!((rect(&d).x, rect(&d).y), (536, 358));
+    run(&mut d, &l, &[(REL, 0, -683), (REL, 1, -597), UP]);
+    assert_eq!((rect(&d).x, rect(&d).y), (96, 80));
+}
+#[test]
+fn close_requires_matching_press_release() {
+    let (mut d, l) = mapped();
+    let r = run(&mut d, &l, &[(REL, 0, 219), DOWN, (REL, 0, -1), UP]);
+    assert!(r.actions.is_empty());
+    let r = run(&mut d, &l, &[(REL, 0, 1), DOWN, UP, UP]);
+    assert!(matches!(r.actions.as_slice(), [Action::Close]));
+}
+#[test]
+fn content_capture_outside_uses_signed_coordinates_and_event_time_position() {
+    let (mut d, l) = mapped();
+    let r = run(&mut d, &l, &[(REL, 1, 16), DOWN, (REL, 0, -290), UP]);
+    let [Action::Input(e)] = r.actions.as_slice() else {
+        panic!()
+    };
+    assert_eq!(e.len(), 4);
+    assert_eq!(e[1].position, Some((240, 0)));
+    assert_eq!(e[3].position, Some((-50, 0)));
+    assert!(run(&mut d, &l, &[(REL, 0, 1)]).actions.is_empty());
+}
+#[test]
+fn desk_click_retires_focus_until_fresh_press() {
+    let (mut d, l) = mapped();
+    let key = (sumi_proto::window::KEY, 4, 1);
+    let r = run(&mut d, &l, &[(REL, 0, -300), DOWN, UP, key]);
+    assert!(matches!(r.actions.as_slice(), [Action::Focus(false)]));
+    let r = run(&mut d, &l, &[(REL, 0, 300), DOWN, UP, key]);
+    assert!(matches!(
+        r.actions.as_slice(),
+        [Action::Focus(true), Action::Input(_)]
+    ));
+}
+#[test]
+fn reset_cancels_every_grab() {
+    for (x, y) in [(0, 0), (228, 0), (236, 312), (0, 30)] {
+        let (mut d, l) = mapped();
+        run(&mut d, &l, &[(REL, 0, x), (REL, 1, y), DOWN]);
+        d.state(state(2, false)).unwrap();
+        d.state(state(3, true)).unwrap();
+        let before = rect(&d);
+        let r = run(&mut d, &l, &[UP, (REL, 0, 1)]);
+        assert_eq!(rect(&d), before);
+        for a in r.actions {
+            let Action::Input(e) = a else { panic!() };
+            assert!(e.iter().all(|e| e.kind == REL));
+        }
+    }
+}
+#[test]
+fn unanswered_resize_clips_and_pads_while_seat_is_frozen() {
+    let (mut d, l) = mapped();
+    let mut px = vec![0; 1027 * 690];
+    let first = d.paint(&l, &mut px).unwrap().unwrap();
+    let frozen = px.clone();
+    run(
+        &mut d,
+        &l,
+        &[
+            (REL, 0, 236),
+            (REL, 1, 312),
+            DOWN,
+            (REL, 0, 64),
+            (REL, 1, 48),
+        ],
+    );
+    assert_eq!(rect(&d).w, 552);
+    assert!(d.paint(&l, &mut px).unwrap().is_none());
+    assert_eq!(px, frozen);
+    ack(&mut d, first, true);
+    for delta in [0, -90, -1000, 1000] {
+        run(&mut d, &l, &[(REL, 0, delta), (REL, 1, delta)]);
+        let frame = d.paint(&l, &mut px).unwrap().unwrap();
+        assert_eq!(px[109 * 1027 + 100], 480);
+        if rect(&d).w > 488 {
+            assert_eq!(px[109 * 1027 + 580], 0xc9c8c3);
+        }
+        let mut full = vec![0; px.len()];
+        d.scene.unwrap().draw(
+            &l,
+            &mut full,
+            sumi_proto::screen::Rect {
+                x: 0,
+                y: 0,
+                w: l.width,
+                h: l.height,
+            },
+            &d.content,
+            &d.title,
+            #[cfg(feature = "desktop-tests")]
+            &[],
+        );
+        assert!(px == full);
+        ack(&mut d, frame, true);
+        assert!(d.paint(&l, &mut px).unwrap().is_none());
+    }
+    assert_eq!((rect(&d).w, rect(&d).h), (808, 610));
+}

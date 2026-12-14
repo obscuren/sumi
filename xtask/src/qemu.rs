@@ -118,6 +118,20 @@ impl Console {
         })
     }
 
+    /// A snapshot of selected service lines, excluding monitor commands.
+    pub fn service_log(&self, tags: &[&str]) -> String {
+        let kept = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = String::new();
+        for line in kept.lines() {
+            let line = strip_ansi(line);
+            if split_line(&line).is_some_and(|(tag, _)| tags.contains(&tag)) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     /// The lines kept so far (none if live: they were printed), leaving none kept.
     pub fn take(&self) -> String {
         let text = std::mem::take(&mut *self.text.lock().unwrap_or_else(|e| e.into_inner()));

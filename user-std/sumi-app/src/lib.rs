@@ -1,0 +1,363 @@
+//! Single-window application lifecycle. An adapter supplies platform
+//! events. Both delivery styles borrow this same main-thread dispatcher.
+use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Launch {
+    pub generation: u64,
+    pub window: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vote {
+    Allow,
+    Cancel,
+    Defer,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Close,
+    Quit,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    target: Launch,
+    id: u64,
+    kind: Request,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event<E> {
+    WillFinishLaunching(Launch),
+    DidFinishLaunching(Launch),
+    Ready,
+    DidOpen(u64),
+    WillBecomeActive,
+    DidBecomeKey,
+    DidBecomeActive,
+    WillResignActive,
+    DidResignKey,
+    DidResignActive,
+    DidResize {
+        serial: u64,
+        width: u32,
+        height: u32,
+    },
+    Redraw,
+    Source(E),
+    ShouldClose(Token),
+    WillClose,
+    DidClose(u64),
+    LastWindowClosed,
+    ShouldTerminate(Token),
+    WillTerminate,
+    DesktopLost,
+}
+/// The default for an unimplemented close or quit decision is Allow.
+pub trait Delegate<E> {
+    fn will_finish_launching(&mut self, _context: Launch) {}
+    fn did_finish_launching(&mut self, _context: Launch) {}
+    fn should_close(&mut self, _token: Token) -> Vote {
+        Vote::Allow
+    }
+    fn should_terminate(&mut self, _token: Token) -> Vote {
+        Vote::Allow
+    }
+    fn ready(&mut self) {
+        self.notify(Event::Ready)
+    }
+    fn did_open(&mut self, window: u64) {
+        self.notify(Event::DidOpen(window))
+    }
+    fn will_become_active(&mut self) {
+        self.notify(Event::WillBecomeActive)
+    }
+    fn did_become_key(&mut self) {
+        self.notify(Event::DidBecomeKey)
+    }
+    fn did_become_active(&mut self) {
+        self.notify(Event::DidBecomeActive)
+    }
+    fn will_resign_active(&mut self) {
+        self.notify(Event::WillResignActive)
+    }
+    fn did_resign_key(&mut self) {
+        self.notify(Event::DidResignKey)
+    }
+    fn did_resign_active(&mut self) {
+        self.notify(Event::DidResignActive)
+    }
+    fn redraw(&mut self) {
+        self.notify(Event::Redraw)
+    }
+    fn will_close(&mut self) {
+        self.notify(Event::WillClose)
+    }
+    fn did_close(&mut self, window: u64) {
+        self.notify(Event::DidClose(window))
+    }
+    fn last_window_closed(&mut self) {
+        self.notify(Event::LastWindowClosed)
+    }
+    fn will_terminate(&mut self) {
+        self.notify(Event::WillTerminate)
+    }
+    fn desktop_lost(&mut self) {
+        self.notify(Event::DesktopLost)
+    }
+    fn did_resize(&mut self, serial: u64, width: u32, height: u32) {
+        self.notify(Event::DidResize {
+            serial,
+            width,
+            height,
+        })
+    }
+    fn notify(&mut self, _event: Event<E>) {}
+}
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Phase {
+    Launching,
+    Ready,
+    Closing,
+    Empty,
+    Terminating,
+    Ended,
+}
+pub struct Dispatcher<E> {
+    target: Launch,
+    queue: VecDeque<Event<E>>,
+    phase: Phase,
+    pending: Option<Token>,
+    seq: u64,
+    opened: bool,
+    key: bool,
+    // UI state cannot cross threads. Workers only receive owned messages.
+    _main: PhantomData<Rc<()>>,
+}
+impl<E> Dispatcher<E> {
+    pub fn new(target: Launch) -> Self {
+        use Event::*;
+        Self {
+            target,
+            queue: VecDeque::from([
+                WillFinishLaunching(target),
+                DidFinishLaunching(target),
+                Ready,
+            ]),
+            phase: Phase::Launching,
+            pending: None,
+            seq: 0,
+            opened: false,
+            key: false,
+            _main: PhantomData,
+        }
+    }
+    pub fn ended(&self) -> bool {
+        self.phase == Phase::Ended
+    }
+    pub fn opened(&mut self) {
+        if self.phase == Phase::Ready && !self.opened {
+            self.opened = true;
+            self.queue.push_back(Event::DidOpen(self.target.window));
+        }
+    }
+    pub fn focus(&mut self, key: bool) {
+        use Event::*;
+        if self.phase != Phase::Ready || self.key == key {
+            return;
+        }
+        self.key = key;
+        if key {
+            self.queue
+                .extend([WillBecomeActive, DidBecomeKey, DidBecomeActive]);
+        } else {
+            self.queue
+                .extend([WillResignActive, DidResignKey, DidResignActive]);
+        }
+    }
+    /// Only coalesce adjacent updates. Input between configurations
+    /// must still observe the dimensions current when it was sent.
+    pub fn configure(&mut self, serial: u64, width: u32, height: u32) {
+        if self.phase != Phase::Ready {
+            return;
+        }
+        let next = Event::DidResize {
+            serial,
+            width,
+            height,
+        };
+        if let Some(last @ Event::DidResize { .. }) = self.queue.back_mut() {
+            *last = next;
+        } else {
+            self.queue.push_back(next);
+        }
+    }
+    pub fn redraw(&mut self) {
+        if self.phase == Phase::Ready && !matches!(self.queue.back(), Some(Event::Redraw)) {
+            self.queue.push_back(Event::Redraw);
+        }
+    }
+    /// Return undeliverable work to its producer. No stale worker result
+    /// reaches a replacement target.
+    pub fn post(&mut self, target: Launch, item: E) -> Result<(), E> {
+        if self.target != target || self.phase != Phase::Ready || self.queue.len() >= 64 {
+            return Err(item);
+        }
+        self.queue.push_back(Event::Source(item));
+        Ok(())
+    }
+    pub fn close(&mut self) {
+        if self.phase == Phase::Ready && self.opened {
+            self.ask(Request::Close);
+        }
+    }
+    pub fn quit(&mut self) {
+        if matches!(self.phase, Phase::Ready | Phase::Empty) {
+            self.ask(Request::Quit);
+        }
+    }
+    fn ask(&mut self, kind: Request) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(id) = self.seq.checked_add(1) else {
+            return;
+        };
+        self.seq = id;
+        let token = Token {
+            target: self.target,
+            id,
+            kind,
+        };
+        self.pending = Some(token);
+        self.queue.push_back(match kind {
+            Request::Close => Event::ShouldClose(token),
+            Request::Quit => Event::ShouldTerminate(token),
+        });
+    }
+    pub fn decide(&mut self, token: Token, vote: Vote) -> bool {
+        if self.pending != Some(token) {
+            return false;
+        }
+        if vote == Vote::Defer {
+            return true;
+        }
+        self.pending = None;
+        if vote == Vote::Cancel {
+            return true;
+        }
+        // A deferred vote can be answered with callbacks already queued.
+        // Once committed, no new work can target this window. Transport
+        // retirement (leases and acknowledgements) is independent of callbacks.
+        self.queue.retain(|e| {
+            !matches!(
+                e,
+                Event::Source(_) | Event::Redraw | Event::DidResize { .. }
+            )
+        });
+        match token.kind {
+            Request::Close => {
+                self.queue.push_back(Event::WillClose);
+                self.focus(false);
+                self.phase = Phase::Closing;
+            }
+            Request::Quit => {
+                self.queue.push_back(Event::WillTerminate);
+                if self.opened {
+                    self.queue.push_back(Event::WillClose);
+                    self.focus(false);
+                }
+                self.phase = Phase::Terminating;
+            }
+        }
+        true
+    }
+    /// Call only after successful surface destruction.
+    pub fn destroyed(&mut self) {
+        if !matches!(self.phase, Phase::Closing | Phase::Terminating) || !self.opened {
+            return;
+        }
+        self.opened = false;
+        self.queue.push_back(Event::DidClose(self.target.window));
+        if self.phase == Phase::Closing {
+            self.phase = Phase::Empty;
+            self.queue.push_back(Event::LastWindowClosed);
+        }
+    }
+    pub fn lost(&mut self) {
+        if self.ended() {
+            return;
+        }
+        self.pending = None;
+        self.queue.clear();
+        self.phase = Phase::Terminating;
+        self.opened = false;
+        self.queue.push_back(Event::DesktopLost);
+    }
+    /// Explicit-loop delivery. The caller handles the event once and
+    /// answers decisions using decide or default_action.
+    pub fn poll(&mut self) -> Option<Event<E>> {
+        let event = self.queue.pop_front()?;
+        match &event {
+            Event::Ready => self.phase = Phase::Ready,
+            Event::WillTerminate | Event::DidClose(_) | Event::DesktopLost
+                if self.phase == Phase::Terminating && !self.opened && self.queue.is_empty() =>
+            {
+                self.phase = Phase::Ended
+            }
+            _ => {}
+        }
+        Some(event)
+    }
+    pub fn default_action(&mut self, event: &Event<E>) {
+        match event {
+            Event::ShouldClose(t) | Event::ShouldTerminate(t) => {
+                self.decide(*t, Vote::Allow);
+            }
+            Event::LastWindowClosed => self.quit(),
+            _ => {}
+        }
+    }
+    /// Dispatch one callback. The exclusive borrow prevents nested dispatch.
+    pub fn dispatch(&mut self, d: &mut impl Delegate<E>) -> bool {
+        let Some(event) = self.poll() else {
+            return false;
+        };
+        match event {
+            Event::WillFinishLaunching(c) => d.will_finish_launching(c),
+            Event::DidFinishLaunching(c) => d.did_finish_launching(c),
+            Event::ShouldClose(t) => {
+                self.decide(t, d.should_close(t));
+            }
+            Event::ShouldTerminate(t) => {
+                self.decide(t, d.should_terminate(t));
+            }
+            Event::LastWindowClosed => {
+                d.last_window_closed();
+                self.quit();
+            }
+            Event::Ready => d.ready(),
+            Event::DidOpen(window) => d.did_open(window),
+            Event::WillBecomeActive => d.will_become_active(),
+            Event::DidBecomeKey => d.did_become_key(),
+            Event::DidBecomeActive => d.did_become_active(),
+            Event::WillResignActive => d.will_resign_active(),
+            Event::DidResignKey => d.did_resign_key(),
+            Event::DidResignActive => d.did_resign_active(),
+            Event::Redraw => d.redraw(),
+            Event::WillClose => d.will_close(),
+            Event::DidClose(window) => d.did_close(window),
+            Event::WillTerminate => d.will_terminate(),
+            Event::DesktopLost => d.desktop_lost(),
+            Event::DidResize {
+                serial,
+                width,
+                height,
+            } => d.did_resize(serial, width, height),
+            Event::Source(_) => d.notify(event),
+        }
+        true
+    }
+}
+#[cfg(target_os = "sumi")]
+pub mod inbox;
+#[cfg(test)]
+mod tests;

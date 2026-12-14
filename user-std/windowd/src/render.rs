@@ -35,6 +35,8 @@ const ARROW: [&[u8]; 21] = [
 pub(super) struct Scene {
     pub x: u32,
     pub y: u32,
+    pub focused: bool,
+    pub source: (u32, u32),
     pub buttons: u8,
     pub image: Option<crate::state::Image>,
     #[cfg(feature = "desktop-tests")]
@@ -87,6 +89,11 @@ impl Scene {
         } else {
             (pack(PAPER), pack(INK))
         };
+        let (title_bg, title_fg) = if self.focused {
+            (TITLE_ACTIVE, TITLE_ACTIVE_TEXT)
+        } else {
+            (sumi_style::TITLE_INACTIVE, sumi_style::TITLE_INACTIVE_TEXT)
+        };
         let cursor = self.cursor();
         for y in r.y..r.y + r.h {
             let at = (y * l.stride) as usize;
@@ -124,7 +131,13 @@ impl Scene {
                     let bottom = outer.h - v - 1;
                     let rgb = match g.hit(x as u32, y) {
                         Hit::Content => {
-                            row[x] = content[((y - c.y) * c.w + x as u32 - c.x) as usize];
+                            let (sx, sy) = (x as u32 - c.x, y - c.y);
+                            let (w, h) = self.source;
+                            row[x] = if sx < w && sy < h {
+                                content[(sy * w + sx) as usize]
+                            } else {
+                                pack(FACE)
+                            };
                             continue;
                         }
                         Hit::Close => {
@@ -167,14 +180,13 @@ impl Scene {
                                     ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha) / 255)
                                         as u8
                                 };
-                                let (Rgb(a, b, c), Rgb(d, e, f)) =
-                                    (TITLE_ACTIVE, TITLE_ACTIVE_TEXT);
+                                let (Rgb(a, b, c), Rgb(d, e, f)) = (title_bg, title_fg);
                                 Rgb(blend(a, d), blend(b, e), blend(c, f))
                             } else {
-                                TITLE_ACTIVE
+                                title_bg
                             }
                         }
-                        Hit::Title => TITLE_ACTIVE,
+                        Hit::Title => title_bg,
                         _ if u.min(v).min(right).min(bottom) == 0 => OUTLINE,
                         _ if u == 1 || v == 1 => BEVEL_LIGHT,
                         _ if right == 1 || bottom == 1 => BEVEL_SHADOW,

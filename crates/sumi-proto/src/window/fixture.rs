@@ -9,6 +9,12 @@ pub const LAUNCH: u32 = 0x1304;
 pub const TRANSFER: u32 = 0x1305;
 pub const HOLD: u32 = 0x1306;
 pub const EARLY: u32 = 0x1307;
+pub const DELEGATE: u32 = 0x1308;
+pub const SLOW: u32 = 0x1309;
+pub const KILL_READ: u32 = 0x130a;
+pub const KILL_SUBMITTED: u32 = 0x130b;
+pub const PRESSURE: u32 = 0x130c;
+pub const WEDGED: u32 = 0x130d;
 pub const CONTROL: &str = "/test/window-control";
 pub const BASIC: &str = "/test/window";
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

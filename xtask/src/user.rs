@@ -1674,6 +1674,9 @@ fn build_stable(
         .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
         .args(["build", "--target", "x86_64-unknown-none", "--release"])
         .args(["--target-dir", link.target_dir()]);
+    if ramdisk == Ramdisk::Desktop && programs.iter().any(|p| p.package == "init") {
+        cmd.args(["--features", "init/desktop-tests"]);
+    }
     let mut packages: Vec<&str> = programs.iter().map(|p| p.package).collect();
     packages.sort_unstable();
     packages.dedup();

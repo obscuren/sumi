@@ -8,11 +8,11 @@ resize it, switch to a console, come back and close it. Repeat with the other
 event delivery API. Kill the client, stall the compositor and restart the
 display service in separate runs. F1–F5 and F12 must remain recoverable.
 
-**Status.** The [Milestone C application](2026-12-14-sumi-phase9_2-milestone-c.md)
-is ready for hands-on review. The [Milestone A record](2026-12-14-sumi-phase9_2-milestone-a.md)
-covers the seat. The [Milestone B record](2026-12-14-sumi-phase9_2-milestone-b.md)
-covers pointer recovery and damage. Stop before D for review of the real
-client, direct launch and frame ownership.
+**Status.** The owner completed the final hands-on review at
+[Milestone D](2026-12-14-sumi-phase9_2-milestone-d.md). The earlier records
+cover [A, the seat](2026-12-14-sumi-phase9_2-milestone-a.md),
+[B, pointer recovery and damage](2026-12-14-sumi-phase9_2-milestone-b.md)
+and [C, launch and frame ownership](2026-12-14-sumi-phase9_2-milestone-c.md).
 The [master plan](2026-12-14-sumi-phase9-desktop-master.md) sets the stage
 boundary. The [graphical API](../specs/2026-12-14-sumi-phase9_1-graphical-api-design.md)
 and [application lifecycle](../specs/2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
@@ -346,7 +346,7 @@ the first display change. Retain the no-desktop control case for later runs.
   a lost button release, rapid attach/detach, a prompt racing damage
   and overflow during a switch. Check exact action order and final state.
   Keep all pre-existing console, admin and borrow tests passing.
-- [ ] Repeat the lost-button case during a real drag in Task 11.
+- [x] Repeat the lost-button case during a real drag in Task 11.
 
 **Files:** `user-std/dispd/src/{main,program,copy}.rs`, proposed
 `program/desktop.rs`, `program/{devices,prompt,borrow}.rs` as needed.
@@ -473,7 +473,7 @@ and `windowd` input handling. Audit all readers of the existing event batches.
   counters distinct. Test blocked queues at each hop independently.
 - [x] **C, Tasks 8–10.** Repeat this rule for client `Focus` and `Input`
   once the independent client exists.
-- [ ] **D, Task 11.** Cancel capture and drag on the same reset, and
+- [x] **D, Task 11.** Cancel capture and drag on the same reset, and
   require a fresh press before a drag can start.
 - [x] Draw a software pointer with bounded relative motion. Exercise a
   keyboard-controlled colour marker on the desk in the test variant. Verify
@@ -699,25 +699,25 @@ and an empty desk between launches. Capture real read and copy measurements.
 **Files:** `windowd/src/{state,render,damage}.rs`, input adapters and
 `sumi-window` events. Promote the modelled controls into live interactions.
 
-- [ ] Define hit-test order, half-open rectangles and pointer bounds. Sum
+- [x] Define hit-test order, half-open rectangles and pointer bounds. Sum
   relative deltas with wide checked arithmetic. Title drag keeps the original
   grab offset. Grip drag changes preferred size. Clamp the outer rectangle
   inside the usable screen. Press and release on the close target sends
   one close request. Decorator clicks never become content clicks.
-- [ ] Route physical keys and client-relative pointer input only while mapped,
+- [x] Route physical keys and client-relative pointer input only while mapped,
   focused and enabled. A client drag may leave the content area. Cancel all
   grabs on reset, focus loss or detach. Require a new press after cancellation.
   Consume the first release of a button held across a switch without acting.
-- [ ] Issue an initial configure and coalesce resize proposals. Until a new
+- [x] Issue an initial configure and coalesce resize proposals. Until a new
   serial is answered, clip or pad the previous content without stretching.
   Refuse an obsolete submission before acceptance. A superseded accepted
   submission must still finish its release and outcome path. No new buffer
   or serial is needed merely to move the window.
-- [ ] Apply Task 7's old/new damage rules to movement, resize, content,
+- [x] Apply Task 7's old/new damage rules to movement, resize, content,
   focus and removal. During sustained input coalesce positions while retaining
   all exposed damage. Compare final pixels and touched area against a full
   render. Verify an idle pointer never causes another copy.
-- [ ] Complete the interactive script in Task 12 with the polling client
+- [x] Complete the interactive script in Task 12 with the polling client
   first. Keep window motion and frame controls responsive while waiting for
   new content. Repeat with the slow modes once those are available.
 
@@ -737,7 +737,7 @@ wakeups, close decisions and termination. Defer command routing, the notificatio
 centre, documents, restoration, scripting, full permissions and session
 coordination to their master-plan stages. No second dispatcher or nested loop.
 
-- [ ] Implement launch context, the two launch hooks, readiness, window open,
+- [x] Implement launch context, the two launch hooks, readiness, window open,
   key focus, resize, redraw, close, last-window exit, quit and desktop loss.
   Support default actions and scoped allow/cancel/defer tokens. Deliver the
   same events to a delegate or an explicit loop, never to both for one event.
@@ -746,7 +746,7 @@ coordination to their master-plan stages. No second dispatcher or nested loop.
   wakeable source. No worker touches UI state. Check completion while hidden,
   cancellation and destruction before delivery. Keep large pixel storage off
   the main stack. Verify target stack usage without moving callbacks to a worker.
-- [ ] Trace both dispatch paths with synthetic service events. Compare
+- [x] Trace both dispatch paths with synthetic service events. Compare
   required per-endpoint order and final resource counts, ignoring generated
   IDs. Check that close cancellation keeps the window, late deferred replies
   do nothing and generation loss does not synthesize normal last-window exit.
@@ -754,18 +754,18 @@ coordination to their master-plan stages. No second dispatcher or nested loop.
   size, commit, lease counts and close outcome. Never log routine user input,
   passwords or arbitrary buffers. Add a worker completion and a late cancelled
   result. Provide scripted client behaviours for slow, failed and normal exits.
-- [ ] Use a separate fixture-control connection for synchronisation and fault
+- [x] Use a separate fixture-control connection for synchronisation and fault
   injection. Restrict its node to the test controller and compile its handling
   only into the test variant. Associate owner-death reports with the controller's
   actual child handle and current registration. A stale report cannot remove
   a replacement window. Production owner tracking remains a 9.4 review item.
-- [ ] Add `desktop-slow` using the same real client protocol. Hold the
+- [x] Add `desktop-slow` using the same real client protocol. Hold the
   first commit for several seconds, periodically delay redraw and configure
   replies, then deliberately stop reading and resume. Distinguish slow work
   with a live event loop from a blocked event loop. Coordinate each case
   through an out-of-band fixture barrier and bounded controller deadline.
   Do not disable compositor protections or change release rules.
-- [ ] Before first commit expect a responsive desk and no mapped placeholder.
+- [x] Before first commit expect a responsive desk and no mapped placeholder.
   After mapping move the last good image while application work is slow.
   Resize twice, release the older reply first, and verify only current
   dimensions win. Keep a recoverable read pause below the disconnect limit.
@@ -778,16 +778,16 @@ coordination to their master-plan stages. No second dispatcher or nested loop.
 [QEMU runner](../../../xtask/src/qemu.rs). Proposed boot labels below are
 future test identifiers, not current command options.
 
-- [ ] Use `desktop-delegate` and `desktop-loop` with the same scripted input
+- [x] Use `desktop-delegate` and `desktop-loop` with the same scripted input
   and geometry at 1920 × 1200. Repeat the smoke case at the firmware size
   (1280 × 800 at this baseline). Use `Await` for independent readiness,
   ordered `Expect` or `SeenAfter` after each stimulus and `Within` for progress.
   Never let an earlier copy or attach line satisfy a post-restart check.
-- [ ] Use HMP key and relative mouse commands through the real keyboard
+- [x] Use HMP key and relative mouse commands through the real keyboard
   and mouse drivers. Calibrate movement with an observed cursor milestone.
   Avoid assuming host points equal guest device deltas. Send movement in
   bounded steps and require progress before the next button action.
-- [ ] Issue a monitor screendump in the running boot after the matching
+- [x] Issue a monitor screendump in the running boot after the matching
   display completion. Follow the existing Doom PPM capture pattern. Keep
   one path per named frame, wait for a complete file and check dimensions,
   RGB order and bounded file length. Use a host-side pixel oracle independent
@@ -805,7 +805,7 @@ future test identifiers, not current command options.
 | 7 | Close the window | Close request, decision, retirement, last-window policy and one orderly exit. Desk remains healthy. |
 | 8 | Repeat with another child | New ownership, no stale callbacks or old pixels. Return to F1 and authenticate normally. |
 
-- [ ] Compare both traces after normalising identifiers and times. Require
+- [x] Compare both traces after normalising identifiers and times. Require
   the same observable focus, position, dimensions, image samples and lifecycle
   outcomes. Record typed results rather than matching a single success string.
 - [ ] Store serial logs, PPMs, pixel mismatch coordinates, stage timings,
@@ -838,12 +838,12 @@ Allow only the specifically induced failure at the expected step.
 
 **Recovery authority and evidence (R8–R10)**
 
-- [ ] Keep deterministic barriers for “commit accepted, before read”,
+- [x] Keep deterministic barriers for “commit accepted, before read”,
   “seat copy outstanding” and “service stalled” in the isolated variant.
   A short stall may resume by timer. The permanent case cannot use a timer,
   another thread in `windowd` or an acknowledgement from the frozen dispatcher
   to release itself. A host timeout fails the test. A VM reboot is no proof.
-- [ ] For the hang boot only, propose a one-use private bootstrap channel
+- [x] For the hang boot only, propose a one-use private bootstrap channel
   from the controller to a fixture build of [init](../../../user/init/src/main.rs).
   Limit the handler to the configured direct child `windowd` and a previously
   bound live PID. Use [the existing supervisor](../../../user/sumi-rt/src/supervise.rs)
@@ -852,14 +852,14 @@ Allow only the specifically induced failure at the expected step.
   root job. Verify the extra path is absent from ordinary builds. An equally
   narrow external supervisor fixture is acceptable if the implementation
   review selects it. No kernel changes are assumed.
-- [ ] Require host-observed console input and log-screen progress while frozen
+- [x] Require host-observed console input and log-screen progress while frozen
   before permitting the external stop. Coordinate through a test-only signal
   independent of the hung service. Keep the parent on its normal port loop.
   On actual exit let the existing restart policy run. Match a replacement
   PID, fresh generation, successful paint and input. For client-only hangs
   keep the last frame movable and terminate via the controller's retained
   child handle without restarting the compositor.
-- [ ] For the give-up boot configure a small explicit `max_restarts` and
+- [x] For the give-up boot configure a small explicit `max_restarts` and
   `window_s` long enough to contain startup and backoff. Use the existing
   [restart policy](../../../crates/sumi-supervise/src/lib.rs) with non-escalating
   `init`. Count initial attempt plus permitted restarts and check backoff.
@@ -873,7 +873,7 @@ Allow only the specifically induced failure at the expected step.
   refusal instead of accepting any crash or timeout. Observe the creator's
   charges, close every outstanding reference and remeasure. Verify separate
   recovery headroom and the ability to start each console at peak pressure.
-- [ ] Add host coverage for a trusted prompt interrupting seat input and
+- [x] Add host coverage for a trusted prompt interrupting seat input and
   damage, including detach and zero-ticket cancellation. In QEMU exercise
   existing console admin and borrow regressions. Real graphical consent and
   hostile-client tests remain due in 9.5 and 9.9. Never grant the fixture
@@ -883,7 +883,7 @@ Allow only the specifically induced failure at the expected step.
   drain. Repeat open/resize/close to distinguish one-time cache growth from
   accumulating leaks. Record unavailable counters and add narrow fixture
   instrumentation where needed. Check the old job teardown as well as the new startup.
-- [ ] Test the negative checker itself with an altered pixel, a stale log
+- [x] Test the negative checker itself with an altered pixel, a stale log
   milestone and a missing outcome. Verify each mutation fails the right step.
 
 **Exit.** Every injected fault has an observed recovery or deliberate refusal.
@@ -891,7 +891,7 @@ No new path depends on a working graphical client to regain the console.
 
 ### Task 14. Close the stage against recorded evidence
 
-- [ ] Inspect the final graph of handles, nodes, jobs and restart paths.
+- [x] Inspect the final graph of handles, nodes, jobs and restart paths.
   Compare effective views and grants against the baseline. Verify the normal
   image includes no new test binary or endpoint. Repeat normal login, screen
   borrowing, trusted admin, console-switch and log-screen checks.
@@ -899,16 +899,16 @@ No new path depends on a working graphical client to regain the console.
   and under the runner's ordinary concurrency. Record exact commands, test
   names, commit, image mode, boot durations, caps, copy timings, queue peaks
   and any manual checks. Investigate ordering-dependent failures.
-- [ ] Review the visible result with the owner. Demonstrate title drag,
+- [x] Review the visible result with the owner. Demonstrate title drag,
   corner resize, typing, switching, return and close in that order. Compare
   the test image to the intended interaction, without treating temporary
   chrome or the retained console row as final desktop artwork.
-- [ ] Update `docs/invariants.md` only with implemented behaviour. Clearly
+- [x] Update `docs/invariants.md` only with implemented behaviour. Clearly
   distinguish a test-image proof from a shipped invariant. Link tests and
   record residual risks, particularly the test controller's scope and
   recovery after a transferred endpoint. Review the master plan's status
   against evidence before marking tasks complete.
-- [ ] Hand 9.3 the reference renderer, deterministic traces, measured copy
+- [x] Hand 9.3 the reference renderer, deterministic traces, measured copy
   costs, worst-case transient memory and a list of any blockers. Keep the
   full-copy path as an oracle for later damage and occlusion work.
 
@@ -952,8 +952,7 @@ assertions or changing a persistent Kura disk.
 
 ## 8. Verification commands for implementation
 
-Run from the implementation worktree root. These commands are future checks.
-New package selectors apply only after their corresponding tasks land.
+Run from the implementation worktree root.
 Use the workspace's pinned toolchain and the repository's existing xtask
 target builds.
 

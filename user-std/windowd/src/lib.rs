@@ -4,6 +4,8 @@ pub mod buffers;
 #[cfg(target_os = "sumi")]
 pub mod client;
 mod damage;
+pub mod interaction;
+use interaction::{Grab, Routing};
 #[cfg(any(test, target_os = "sumi"))]
 mod outbox;
 mod render;
@@ -26,6 +28,7 @@ pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
 
 #[derive(Default)]
 pub struct Desk {
+    grab: Grab,
     current: Option<SeatState>,
     last: u64,
     outstanding: Option<(u64, u64, Scene)>,
@@ -47,9 +50,23 @@ impl Desk {
     pub fn empty_presented(&self) -> bool {
         self.outstanding.is_none() && self.presented.is_some_and(|s| s.image.is_none())
     }
+    pub fn reset_grab(&mut self) {
+        self.grab = Grab::None;
+        if let Some(scene) = &mut self.scene {
+            scene.buttons = 0;
+        }
+    }
+    pub fn presented_window(&self) -> Option<(state::Geometry, u64, u32, u32, u8)> {
+        let scene = self.presented?;
+        let i = scene.image?;
+        Some((i.geometry, i.commit, scene.x, scene.y, scene.buttons))
+    }
     pub fn remove(&mut self) {
+        self.reset_grab();
         if let Some(scene) = &mut self.scene {
             scene.image = None;
+            scene.source = (0, 0);
+            scene.focused = false;
         }
         self.content = Vec::new();
         self.title.clear();
@@ -67,6 +84,7 @@ impl Desk {
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         if scene.image.is_none() {
+            scene.focused = true;
             let r = image.geometry.outer();
             scene.x = r.x + r.w / 2;
             scene.y = r.y + 12;
@@ -75,6 +93,7 @@ impl Desk {
         {
             scene.marker = 0;
         }
+        scene.source = (c.w, c.h);
         scene.image = Some(image);
         self.title = title.into();
         self.content = pixels;
@@ -89,9 +108,7 @@ impl Desk {
         {
             return Err(BAD_MESSAGE);
         }
-        if let Some(scene) = &mut self.scene {
-            scene.buttons = 0;
-        }
+        self.reset_grab();
         self.suspended = !state.enabled;
         self.presented = None;
         self.current = Some(state);
@@ -104,9 +121,10 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|s| s.epoch == epoch && s.enabled)
     }
-    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) {
+    pub fn input(&mut self, layout: &AttachedDesktop, batch: &SeatInput) -> Routing {
+        let mut routing = Routing::default();
         if !self.accepts(batch.epoch) {
-            return;
+            return routing;
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
@@ -135,7 +153,9 @@ impl Desk {
                 }
                 _ => {}
             }
+            self.grab.route(scene, layout, e, &mut routing);
         }
+        routing
     }
 
     #[cfg(feature = "desktop-tests")]

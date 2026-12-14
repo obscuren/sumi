@@ -49,6 +49,8 @@ pub enum Event {
 }
 
 pub struct Window {
+    generation: u64,
+    id: u64,
     _session: Owned,
     surface: Owned,
     sender: Stamp,
@@ -82,7 +84,7 @@ impl Window {
             deadline_after(TIMEOUT),
         )
         .map_err(from_error)?;
-        Welcome::decode(&buf[..reply.bytes as usize])?;
+        let welcome = Welcome::decode(&buf[..reply.bytes as usize])?;
         let n = CreateSurface {
             role: NORMAL,
             width: w,
@@ -107,8 +109,10 @@ impl Window {
         if info.stamp != reply.stamp {
             return Err(BAD_MESSAGE);
         }
-        Created::decode(&buf[..info.bytes as usize])?;
+        let created = Created::decode(&buf[..info.bytes as usize])?;
         Ok(Self {
+            generation: welcome.generation,
+            id: created.surface,
             _session: session,
             surface,
             sender: info.stamp,
@@ -153,7 +157,7 @@ impl Window {
                 }
                 return Ok(Some((msg.to_vec(), handle)));
             }
-            if handle.is_some() || self.queue.len() >= 64 {
+            if handle.is_some() || self.queue.len() >= 128 {
                 return Err(BAD_MESSAGE);
             }
             let ev = match h.ordinal {
@@ -300,6 +304,44 @@ impl Window {
         }
         Ok(())
     }
+    /// Prepare a pair for the last observed configuration. A newer
+    /// Configure can arrive during any round trip. Leave it to the caller
+    /// to dispatch before attempting a frame for the new size.
+    pub fn prepare(&mut self, serial: u64) -> Result<bool> {
+        if self.pending.is_some() || self.config.as_ref().map(|c| c.serial) != Some(serial) {
+            return Ok(false);
+        }
+        let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
+        let size = (c.width, c.height);
+        while let Some(i) = self
+            .buffers
+            .iter()
+            .position(|b| b.size != size && b.state == LeaseState::Free)
+        {
+            self.forget_buffer(self.buffers[i].id)?;
+            self.buffers.swap_remove(i);
+        }
+        while self.buffers.len() < 2 {
+            if self.config.as_ref().map(|c| c.serial) != Some(serial) {
+                return Ok(false);
+            }
+            match self.register() {
+                // The server can finish a resize between checking the
+                // serial and sending RegisterBuffer (which has no serial).
+                Err(BAD_MESSAGE)
+                    if self.live && self.config.as_ref().map(|c| c.serial) != Some(serial) =>
+                {
+                    return Ok(false);
+                }
+                Err(sumi_proto::UNAVAILABLE) if self.live => return Ok(false),
+                result => result?,
+            }
+        }
+        Ok(self.config.as_ref().map(|c| c.serial) == Some(serial))
+    }
+    pub fn connected(&self) -> bool {
+        self.live
+    }
     pub fn frame(&mut self) -> Option<Frame<'_>> {
         if !self.live || self.pending.is_some() {
             return None;
@@ -316,6 +358,59 @@ impl Window {
             window: self,
             index,
         })
+    }
+    /// Exercise refusals on the same connection used for a later real
+    /// presentation. No accepted lease may be lost on the failure paths.
+    #[cfg(feature = "transfer-tests")]
+    pub fn exercise_limits(&mut self) -> Result<()> {
+        let Event::Configure(config) = self.wait()? else {
+            return Err(BAD_MESSAGE);
+        };
+        let mut b = [0; 128];
+        for (width, pages, status) in [
+            (config.width, 0, from_error(Error::NoMemory)),
+            (config.width + 1, 500, BAD_MESSAGE),
+        ] {
+            let n = RegisterBuffer {
+                width,
+                height: config.height,
+                format: XRGB8888,
+            }
+            .encode(&mut b)?;
+            let q = Owned(quota_create(pages).map_err(from_error)?);
+            if self.request(&mut b[..n], Some(q)).err() != Some(status) {
+                return Err(BAD_MESSAGE);
+            }
+        }
+        self.register()?;
+        self.register()?;
+        if self.register() != Err(sumi_proto::NO_SPACE) {
+            return Err(BAD_MESSAGE);
+        }
+        for (serial, x, status) in [
+            (config.serial + 1, 0, sumi_proto::UNAVAILABLE),
+            (config.serial, config.width, BAD_MESSAGE),
+        ] {
+            let n = Commit {
+                commit: 1,
+                buffer: self.buffers[0].id,
+                serial,
+                damage: Damage {
+                    rects: vec![Rect {
+                        x,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    }],
+                },
+            }
+            .encode(&mut b)?;
+            if self.request(&mut b[..n], None).err() != Some(status) {
+                return Err(BAD_MESSAGE);
+            }
+        }
+        self.queue.push_front(Event::Configure(config));
+        Ok(())
     }
     /// Leave a real owner-stamped request in flight as the owner exits.
     #[cfg(feature = "transfer-tests")]
@@ -356,6 +451,15 @@ impl Window {
             return Err(e);
         }
         Ok(self.queue.pop_front())
+    }
+    pub fn identity(&self) -> (u64, u64) {
+        (self.generation, self.id)
+    }
+    /// Arm one notification only. The port carries readiness, never
+    /// messages. poll() remains the sole reader for the surface.
+    pub fn arm(&self, port: Handle, key: u64) -> Result<()> {
+        sumi_rt::wait_async(self.surface.0, SIG_READABLE | SIG_PEER_CLOSED, port, key)
+            .map_err(from_error)
     }
     pub fn poll(&mut self) -> Result<Option<Event>> {
         self.event(0)

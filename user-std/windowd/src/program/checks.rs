@@ -134,6 +134,31 @@ pub(super) fn press(batch: &SeatInput, code: u16) -> bool {
         .any(|e| e.kind == sumi_proto::input::KEY && e.code == code && e.value == 1 && e.mods == 0)
 }
 
+/// Only shift-modified test controls are allowed to block this process.
+/// A permanently blocked dispatcher never arms a timer or releases itself.
+pub(super) fn fault(batch: &SeatInput, h: Handle, log: Handle) -> Result<(), Error> {
+    for e in &batch.input.events {
+        if e.kind != KEY || e.value != 1 || e.mods != sumi_proto::screen::mods::SHIFT {
+            continue;
+        }
+        match e.code {
+            0x41 => {
+                let _ = debug_write(log, "timed stall started");
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = debug_write(log, "timed stall ended");
+            }
+            0x42 | 0x44 => {
+                channel_write(h, &[if e.code == 0x42 { 1 } else { 2 }], &[])?;
+                let blocked = port_create()?;
+                loop {
+                    port_wait(blocked, WAIT_FOREVER)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 /// All exercise controls and timing live on the disposable image only.
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -186,6 +211,16 @@ impl Diagnostics {
 
     pub fn complete(&mut self, log: Handle, end: u64, desk: &mut Desk) {
         self.completed += 1;
+        if let Some((g, id, x, y, buttons)) = desk.presented_window() {
+            let r = g.outer();
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "shown {},{} {}x{} at {},{} buttons={} commit={}",
+                    r.x, r.y, r.w, r.h, x, y, buttons, id
+                ),
+            );
+        }
         if let Some(start) = self.motion.take() {
             let _ = debug_format(
                 log,

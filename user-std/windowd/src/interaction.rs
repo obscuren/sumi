@@ -1,0 +1,148 @@
+//! Resolve hits at each event's position. A drag remembers the press
+//! geometry, so reversing at a screen edge never changes the grab offset.
+use crate::{
+    render::Scene,
+    state::{Geometry, Hit},
+};
+use sumi_proto::{
+    screen::ScreenInput,
+    window::{AttachedDesktop, BUTTON, KEY, LocalInput, MOTION},
+};
+
+#[derive(Default, Debug)]
+pub struct Routing {
+    pub geometry: Option<Geometry>,
+    pub actions: Vec<Action>,
+}
+#[derive(Debug)]
+pub enum Action {
+    Focus(bool),
+    Close,
+    Input(Vec<LocalInput>),
+}
+impl Routing {
+    fn send(&mut self, e: &ScreenInput, position: Option<(i32, i32)>) {
+        let item = LocalInput {
+            time_ns: e.time_ns,
+            kind: e.kind,
+            code: e.code,
+            value: e.value,
+            mods: e.mods,
+            position,
+        };
+        if let Some(Action::Input(list)) = self.actions.last_mut() {
+            list.push(item)
+        } else {
+            self.actions.push(Action::Input(vec![item]))
+        }
+    }
+}
+#[derive(Debug, Default)]
+pub(super) enum Grab {
+    #[default]
+    None,
+    Frame {
+        part: Hit,
+        x: u32,
+        y: u32,
+        start: Geometry,
+    },
+    Client(u8),
+}
+impl Grab {
+    pub(super) fn route(
+        &mut self,
+        scene: &mut Scene,
+        layout: &AttachedDesktop,
+        e: &ScreenInput,
+        out: &mut Routing,
+    ) {
+        let Some(image) = &mut scene.image else {
+            return;
+        };
+        let (x, y) = (scene.x, scene.y);
+        let g = &mut image.geometry;
+        let hit = g.hit(x, y);
+        let pos = Some((x as i32 - g.content.x as i32, y as i32 - g.content.y as i32));
+        match (e.kind, e.code, e.value) {
+            (KEY, _, _) if scene.focused => out.send(e, None),
+            (BUTTON, 1..=3, 1) => {
+                let bit = 1 << (e.code - 1);
+                match self {
+                    Self::Client(mask) => {
+                        if *mask & bit == 0 {
+                            *mask |= bit;
+                            out.send(e, pos);
+                        }
+                    }
+                    Self::Frame { .. } => {}
+                    Self::None => {
+                        let focus = hit != Hit::Desk;
+                        if scene.focused != focus {
+                            scene.focused = focus;
+                            out.actions.push(Action::Focus(focus));
+                        }
+                        if hit == Hit::Content {
+                            *self = Self::Client(bit);
+                            out.send(e, pos);
+                        } else if e.code == 1 {
+                            *self = Self::Frame {
+                                part: hit,
+                                x,
+                                y,
+                                start: *g,
+                            };
+                        }
+                    }
+                }
+            }
+            (BUTTON, 1..=3, 0) => match self {
+                Self::Client(mask) if *mask & (1 << (e.code - 1)) != 0 => {
+                    *mask &= !(1 << (e.code - 1));
+                    out.send(e, pos);
+                    if *mask == 0 {
+                        *self = Self::None;
+                    }
+                }
+                Self::Frame { part, .. } if e.code == 1 => {
+                    if *part == Hit::Close && hit == Hit::Close {
+                        out.actions.push(Action::Close);
+                    }
+                    *self = Self::None;
+                }
+                _ => {}
+            },
+            (MOTION, _, _) => match *self {
+                Self::Frame {
+                    part,
+                    x: px,
+                    y: py,
+                    start,
+                } => {
+                    let shift = |base: u32, at: u32, from: u32, min: u32, max: u32| {
+                        (i64::from(base) + i64::from(at) - i64::from(from))
+                            .clamp(i64::from(min), i64::from(max)) as u32
+                    };
+                    let r = start.content;
+                    let c = &mut g.content;
+                    match part {
+                        Hit::Title => {
+                            c.x = shift(r.x, x, px, 4, layout.width - r.w - 4);
+                            c.y = shift(r.y, y, py, 28, layout.height - r.h - 4);
+                        }
+                        Hit::Grip => {
+                            c.w = shift(r.w, x, px, 160, 800.min(layout.width - r.x - 4));
+                            c.h = shift(r.h, y, py, 100, 600.min(layout.height - r.y - 4));
+                        }
+                        _ => {}
+                    }
+                    out.geometry = Some(*g);
+                }
+                Self::Client(_) => out.send(e, pos),
+                Self::None if hit == Hit::Content && scene.focused => out.send(e, pos),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}

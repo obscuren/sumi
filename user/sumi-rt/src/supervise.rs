@@ -1030,6 +1030,11 @@ impl Children {
         self.running.get(i)?.as_ref().map(|r| r.pid)
     }
 
+    /// Sample a live instance without lending the supervisor's job handle.
+    pub fn usage(&self, i: usize) -> Option<JobLimits> {
+        job_usage(self.running.get(i)?.as_ref()?.job).ok()
+    }
+
     /// Kills child `i`'s running instance's job (`devd`'s `Restart`): its exit comes as
     /// any other, and its policy decides what follows. `false` if none runs.
     pub fn kill(&mut self, i: usize) -> bool {

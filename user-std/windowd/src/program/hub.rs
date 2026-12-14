@@ -10,6 +10,13 @@ use sumi_rt::{
 };
 use windowd::client::Client;
 
+struct Barrier(Handle);
+impl Drop for Barrier {
+    fn drop(&mut self) {
+        let _ = handle_close(self.0);
+    }
+}
+
 pub(super) struct Hub {
     port: Handle,
     log: Handle,
@@ -21,6 +28,8 @@ pub(super) struct Hub {
     basic: Option<u64>,
     connected: bool,
     requested: bool,
+    mode: u32,
+    barrier: Option<Barrier>,
     binding: Option<Binding>,
     client: Option<Client>,
     retired: bool,
@@ -40,6 +49,8 @@ impl Hub {
             basic: None,
             connected: false,
             requested: false,
+            mode: 0,
+            barrier: None,
             binding: None,
             client: None,
             retired: false,
@@ -53,6 +64,7 @@ impl Hub {
         }
     }
     fn retire(&mut self) {
+        self.barrier = None;
         if let Some(client) = self.client.take() {
             if client.binding.pid == 0 && client.expired() {
                 self.binding = None;
@@ -106,6 +118,16 @@ impl Hub {
                 self.client = Some(client);
                 self.requested = false;
                 handles.push(end);
+                if matches!(self.mode, KILL_READ | KILL_SUBMITTED) {
+                    let (local, remote) = sumi_rt::channel_create().map_err(|e| {
+                        let _ = handle_close(end);
+                        self.retire();
+                        self.binding = None;
+                        from_error(e)
+                    })?;
+                    self.barrier = Some(Barrier(local));
+                    handles.push(remote);
+                }
                 reservation
             }
             BIND if control == conn
@@ -141,13 +163,22 @@ impl Hub {
     pub fn occupied(&self) -> bool {
         self.binding.is_some()
     }
-    pub fn input(&mut self, batch: &SeatInput, server: &Server, desk: &Desk) {
+    pub fn input(
+        &mut self,
+        batch: &SeatInput,
+        server: &Server,
+        routing: windowd::interaction::Routing,
+    ) {
         if let Some(c) = &mut self.client {
-            let result = if super::checks::press(batch, 0x3d) {
-                c.request_close()
-            } else {
-                c.input(batch, desk)
-            };
+            let result = c.input(routing).and_then(|_| {
+                if super::checks::press(batch, 0x3d) {
+                    return c.request_close();
+                }
+                if matches!(self.mode, SLOW | WEDGED) && super::checks::press(batch, 0x40) {
+                    return c.blocked_reader();
+                }
+                Ok(())
+            });
             if result.is_err() {
                 self.retire();
             }
@@ -156,15 +187,24 @@ impl Hub {
             && !self.requested
             && self.erase.is_none()
             && !self.retired
-            && let Some(key) = (0x3a..=0x3e).find(|&k| k != 0x3d && super::checks::press(batch, k))
+            && let Some(key) = [0x1d, 0x1b, 0x13, 0x17, 0x07, 0x16, 0x3a, 0x3b, 0x3c, 0x3e]
+                .into_iter()
+                .find(|&k| k != 0x3d && super::checks::press(batch, k))
             && let Some((conn, _)) = self.control
         {
             let op = match key {
+                0x1d => KILL_READ,
+                0x1b => KILL_SUBMITTED,
+                0x13 => PRESSURE,
+                0x17 => WEDGED,
+                0x07 => DELEGATE,
+                0x16 => SLOW,
                 0x3a => EARLY,
                 0x3b => HOLD,
                 0x3c => TRANSFER,
                 _ => LAUNCH,
             };
+            self.mode = op;
             self.requested = server
                 .send_event(conn, &self.base().encode(Header::new(op)))
                 .is_ok();
@@ -184,6 +224,40 @@ impl Hub {
             self.retire();
         }
     }
+    /// One-use synchronisation with the launcher. No production dispatch
+    /// path can wait at this point. The seat ack stays queued until the
+    /// process handle has signalled exit and the old connection is gone.
+    pub fn barrier(&mut self, submitted: bool) -> Result<(), Error> {
+        if self.barrier.is_none()
+            || submitted != (self.mode == KILL_SUBMITTED)
+            || !self
+                .client
+                .as_ref()
+                .is_some_and(|c| c.at_barrier(submitted))
+        {
+            return Ok(());
+        }
+        let channel = self.barrier.take().ok_or(Error::Invalid)?;
+        let b = self.binding.ok_or(Error::Invalid)?;
+        let bytes = b.encode(Header::new(self.mode));
+        channel_write(channel.0, &bytes, &[])?;
+        sumi_rt::wait_one(
+            channel.0,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(5_000_000_000),
+        )?;
+        let mut reply = [0; 52];
+        let mut info = MsgInfo::default();
+        channel_read(channel.0, &mut reply, &mut [], &mut info)?;
+        if info.bytes != 52
+            || reply != bytes
+            || self.control.map(|(_, stamp)| stamp) != Some(info.stamp)
+        {
+            return Err(Error::AccessDenied);
+        }
+        self.retire();
+        Ok(())
+    }
     pub fn step(&mut self, desk: &mut Desk, layout: &AttachedDesktop, state: &SeatState) {
         if let Some(c) = &mut self.client {
             if c.expired() {
@@ -191,7 +265,10 @@ impl Hub {
                     self.binding = None;
                 }
                 self.retire();
-            } else if c.step(desk, layout, state).is_err() {
+            } else if let Err(e) = c.step(desk, layout, state) {
+                if e == Error::TimedOut {
+                    let _ = debug_write(self.log, "client reader timed out");
+                }
                 self.retire();
             }
         }

@@ -70,7 +70,9 @@ fn run(overflow: bool) {
                 }
                 match Header::decode(bytes).unwrap().ordinal {
                     SeatState::OP => desk.state(SeatState::decode(bytes).unwrap()).unwrap(),
-                    SeatInput::OP => desk.input(&layout, &SeatInput::decode(bytes).unwrap()),
+                    SeatInput::OP => {
+                        desk.input(&layout, &SeatInput::decode(bytes).unwrap());
+                    }
                     _ => panic!(),
                 }
                 Ok(())

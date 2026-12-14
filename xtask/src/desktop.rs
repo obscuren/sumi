@@ -1,5 +1,8 @@
 //! Disposable desktop boots. The interactive run uses the same disk seeding as CI.
 use super::*;
+mod evidence;
+mod faults;
+pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
 
@@ -8,15 +11,21 @@ pub(super) fn launch(
     headless: bool,
     large: bool,
     control: bool,
+    fault: bool,
     timeout: Option<u64>,
 ) -> Result<ExitCode, String> {
+    if fault && (!headless || control || large) {
+        return Err("use desktop --headless --faults alone".into());
+    }
     let disk = if control {
         Ramdisk::DesktopControl
     } else {
         Ramdisk::Desktop
     };
     let image = image::compile(root, false, disk)?;
-    let name = if control {
+    let name = if fault {
+        "desk-faults"
+    } else if control {
         "desk-off"
     } else if large {
         "desk-hd"
@@ -29,6 +38,11 @@ pub(super) fn launch(
         files,
         console: Console::live(),
     };
+    if fault {
+        faults(&place, &image, timeout.unwrap_or(120))?;
+        eprintln!("xtask: desk-faults passed");
+        return Ok(ExitCode::SUCCESS);
+    }
     if headless {
         check(&place, &image, large, control, timeout.unwrap_or(120))?;
         eprintln!("xtask: {name} passed");
@@ -110,6 +124,27 @@ pub(super) fn check(
     let app_shots = app_paths
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
+    let drag_paths = ["drag", "enlarge", "shrink", "cancel"].map(|n| dir.join(format!("{n}.ppm")));
+    let drag_shots = drag_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let resized_png = format!("screendump {} -f png", dir.join("resized.png").display());
+    let delegate_paths = app_paths
+        .each_ref()
+        .map(|p| p.with_extension("delegate.ppm"));
+    let delegate_moves = drag_paths
+        .each_ref()
+        .map(|p| p.with_extension("delegate.ppm"));
+    let delegate_shots = delegate_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let delegate_drags = delegate_moves
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let unmapped = dir.join("unmapped.ppm");
+    let slow = dir.join("slow.ppm");
+    let unmapped_shot = format!("screendump {}", unmapped.display());
+    let slow_shot = format!("screendump {}", slow.display());
     let app_png = format!("screendump {} -f png", dir.join("app.png").display());
     let changed_png = format!("screendump {} -f png", dir.join("changed.png").display());
     let samples = ["moved", "pressed", "returned", "reopened", "released"];
@@ -133,6 +168,10 @@ pub(super) fn check(
             .into_iter()
             .chain(&paths)
             .chain(&app_paths)
+            .chain(&drag_paths)
+            .chain(&delegate_paths)
+            .chain(&delegate_moves)
+            .chain([&unmapped, &slow])
         {
             if path.exists() {
                 fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -270,50 +309,228 @@ pub(super) fn check(
                 tag: "windowtest",
                 text: "controller ready",
             },
-            Monitor("sendkey f5"),
+        ]);
+        for (start, ready, images, drags) in [
+            (
+                "sendkey f5",
+                "loop ready generation=",
+                &app_shots,
+                &drag_shots,
+            ),
+            (
+                "sendkey d",
+                "delegate ready generation=",
+                &delegate_shots,
+                &delegate_drags,
+            ),
+        ] {
+            steps.extend([
+                Monitor(start),
+                Expect {
+                    tag: "windowtest",
+                    text: "unauthorised first Hello refused",
+                },
+                Expect {
+                    tag: "windowtest",
+                    text: ready,
+                },
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 1 pid",
+                },
+                Monitor(&images[0]),
+                Monitor(&app_png),
+                Monitor("sendkey a 300"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 2 pid",
+                },
+                Pause(500),
+                Monitor(&images[1]),
+                Monitor(&changed_png),
+                Monitor("sendkey ctrl-alt-f12"),
+                Expect {
+                    tag: "dispd",
+                    text: "front 12 matches its buffer",
+                },
+                Monitor("sendkey meta_l-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 3 pid",
+                },
+                Monitor(&images[2]),
+                Monitor("mouse_button 1"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 340,92 buttons=1",
+                },
+                Monitor("mouse_move 80 36"),
+                Expect {
+                    tag: "windowd",
+                    text: "shown 176,116 488x332 at 420,128 buttons=1",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 420,128 buttons=0",
+                },
+                Monitor(&drags[0]),
+                Monitor("mouse_move 118 104"),
+                Monitor("mouse_move 118 104"),
+                Monitor("mouse_move 0 104"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 656,440 buttons=0",
+                },
+                Monitor("mouse_button 1"),
+                Monitor("mouse_move 64 48"),
+                Within(5),
+                Expect {
+                    tag: "windowd",
+                    text: "size=544x348 serial=",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 720,488 buttons=0",
+                },
+                Monitor(&drags[1]),
+                Monitor("mouse_button 1"),
+                Monitor("mouse_move -96 -72"),
+                Within(5),
+                Expect {
+                    tag: "windowd",
+                    text: "size=448x276 serial=",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 624,416 buttons=0",
+                },
+                Monitor(&drags[2]),
+                Monitor(&resized_png),
+                Monitor("mouse_move -110 -96"),
+                Monitor("mouse_move -110 -96"),
+                Monitor("mouse_move 0 -96"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 404,128 buttons=0",
+                },
+                Monitor("mouse_button 1"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 404,128 buttons=1",
+                },
+                Monitor("sendkey ctrl-alt-f1"),
+                Expect {
+                    tag: "dispd",
+                    text: "front 1 matches its buffer",
+                },
+                Monitor("mouse_button 0"),
+                Monitor("sendkey ctrl-alt-f12"),
+                Expect {
+                    tag: "dispd",
+                    text: "front 12 matches its buffer",
+                },
+                Monitor("sendkey meta_l-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=448x276 serial=",
+                },
+                Monitor("mouse_move 106 2"),
+                Monitor("mouse_move 106 2"),
+                Expect {
+                    tag: "windowd",
+                    text: "shown 176,116 456x308 at 616,132 buttons=0",
+                },
+                Monitor(&drags[3]),
+                Monitor("mouse_button 1"),
+                Expect {
+                    tag: "windowd",
+                    text: "at 616,132 buttons=1",
+                },
+                Monitor("mouse_button 0"),
+                Expect {
+                    tag: "windowtest",
+                    text: "close allowed last-window quit",
+                },
+                Expect {
+                    tag: "windowtest",
+                    text: "success=true frames=0",
+                },
+                Pause(200),
+                Monitor(&images[3]),
+            ]);
+        }
+        steps.extend([
+            Monitor("sendkey s"),
             Expect {
                 tag: "windowtest",
-                text: "unauthorised first Hello refused",
+                text: "hold first",
             },
-            Await {
-                tag: "windowtest",
-                text: "private view verified",
-            },
+            Monitor("mouse_move -20 -10"),
+            Monitor(&unmapped_shot),
+            Within(8),
             Expect {
                 tag: "windowd",
                 text: "client frame 1 pid",
             },
-            Monitor(&app_shots[0]),
-            Monitor(&app_png),
-            Monitor("sendkey a 300"),
+            Monitor("mouse_button 1"),
+            Monitor("mouse_move 80 36"),
+            Monitor("mouse_button 0"),
             Expect {
                 tag: "windowd",
-                text: "client frame 2 pid",
+                text: "shown 176,116 488x332 at 420,128 buttons=0",
             },
-            Pause(500),
-            Monitor(&app_shots[1]),
-            Monitor(&changed_png),
-            Monitor("sendkey ctrl-alt-f12"),
+            Monitor("mouse_move 118 104"),
+            Monitor("mouse_move 118 104"),
+            Monitor("mouse_move 0 104"),
             Expect {
-                tag: "dispd",
-                text: "front 12 matches its buffer",
+                tag: "windowd",
+                text: "at 656,440 buttons=0",
             },
-            Monitor("sendkey meta_l-f6"),
+            Monitor("mouse_button 1"),
+            Monitor("mouse_move 64 48"),
+            Expect {
+                tag: "windowtest",
+                text: "hold resize",
+            },
+            Monitor("mouse_move -96 -72"),
+            Monitor("mouse_button 0"),
+            Monitor("sendkey f7"),
+            Expect {
+                tag: "windowd",
+                text: "client pressure reset owed",
+            },
+            Within(6),
+            Expect {
+                tag: "windowtest",
+                text: "obsolete frame refused",
+            },
+            Expect {
+                tag: "windowd",
+                text: "size=448x276 serial=",
+            },
+            Await {
+                tag: "windowd",
+                text: "client pressure reset sent",
+            },
+            Await {
+                tag: "windowtest",
+                text: "pressure epoch observed",
+            },
+            Monitor(&slow_shot),
+            Monitor("sendkey a"),
             Expect {
                 tag: "windowd",
                 text: "client frame 3 pid",
             },
-            Monitor(&app_shots[2]),
             Monitor("sendkey f4"),
-            Await {
+            Expect {
                 tag: "windowtest",
                 text: "success=true frames=0",
             },
-            Await {
-                tag: "windowd",
-                text: "empty desk presented",
-            },
-            Monitor(&app_shots[3]),
+            Pause(250),
             Monitor("sendkey f5"),
             Expect {
                 tag: "windowd",
@@ -345,6 +562,95 @@ pub(super) fn check(
                 tag: "windowtest",
                 text: "success=true frames=0",
             },
+        ]);
+        if large {
+            // Console 1 is already authenticated. Keep the two largest legal
+            // mappings and the compositor's retained copy alive across the
+            // remaining starts. Require a live shell and a redraw on return.
+            steps.extend([
+                Pause(250),
+                Monitor("sendkey p"),
+                Expect {
+                    tag: "windowtest",
+                    text: "pressure checks passed",
+                },
+                Expect {
+                    tag: "windowd",
+                    text: "size=800x600 serial=",
+                },
+            ]);
+            for (switch, front, logged, console, user) in [
+                (
+                    "sendkey ctrl-alt-f2",
+                    "front 2 matches",
+                    "shelltest logged in on 2",
+                    "console2",
+                    "screen 2 user shelltest",
+                ),
+                (
+                    "sendkey ctrl-alt-f3",
+                    "front 3 matches",
+                    "shelltest logged in on 3",
+                    "console3",
+                    "screen 3 user shelltest",
+                ),
+                (
+                    "sendkey ctrl-alt-f4",
+                    "front 4 matches",
+                    "shelltest logged in on 4",
+                    "console4",
+                    "screen 4 user shelltest",
+                ),
+                (
+                    "sendkey ctrl-alt-f5",
+                    "front 5 matches",
+                    "shelltest logged in on 5",
+                    "console5",
+                    "screen 5 user shelltest",
+                ),
+            ] {
+                steps.extend([
+                    Monitor(switch),
+                    Expect {
+                        tag: "dispd",
+                        text: front,
+                    },
+                    Type("shelltest\n"),
+                    Expect {
+                        tag: console,
+                        text: "echo off",
+                    },
+                    Type("sumi-test-password\n"),
+                    Within(10),
+                    Expect {
+                        tag: "logind",
+                        text: logged,
+                    },
+                    Await {
+                        tag: "dispd",
+                        text: user,
+                    },
+                ]);
+            }
+            steps.extend([
+                Monitor("sendkey ctrl-alt-f6"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 2 pid",
+                },
+                Monitor("sendkey a"),
+                Expect {
+                    tag: "windowd",
+                    text: "client frame 3 pid",
+                },
+                Monitor("sendkey f4"),
+                Expect {
+                    tag: "windowtest",
+                    text: "success=true frames=0",
+                },
+            ]);
+        }
+        steps.extend([
             Monitor("sendkey f10"),
             Expect {
                 tag: "windowd",
@@ -354,9 +660,15 @@ pub(super) fn check(
                 tag: "dispd",
                 text: "desktop retired",
             },
+            // Recovery restores the last selected console. The pressure
+            // case visited all five immediately before returning to F6.
             Expect {
                 tag: "dispd",
-                text: "front 1 matches its buffer",
+                text: if large {
+                    "front 5 matches its buffer"
+                } else {
+                    "front 1 matches its buffer"
+                },
             },
             Expect {
                 tag: "windowd",
@@ -375,7 +687,7 @@ pub(super) fn check(
             },
         ]);
     }
-    qemu::run_until(
+    let outcome = qemu::run_until(
         cmd,
         &steps,
         &fail_on(&[
@@ -388,20 +700,61 @@ pub(super) fn check(
         Duration::from_secs(timeout),
         Some(&monitor),
         &place.console,
-    )?;
+    );
+    let evidence = evidence::write(&dir, &place.console)?;
+    outcome?;
     if !control {
+        evidence::verify(&evidence)?;
         let dimensions = if large {
             MEASURE_RESOLUTION
         } else {
             (1280, 800)
         };
-        for (index, path) in app_paths.iter().enumerate() {
-            let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if index == 3 {
-                check_desk(&bytes, dimensions, Some((340, 92, false, 0)))?;
-            } else {
-                check_application(&bytes, index == 1 || index == 2)
+        check_desk(
+            &fs::read(unmapped).map_err(|e| e.to_string())?,
+            dimensions,
+            Some((596, 122, false, 0)),
+        )?;
+        check_application(
+            &fs::read(slow).map_err(|e| e.to_string())?,
+            dimensions,
+            false,
+            (176, 116, 448, 276, 624, 416),
+        )?;
+        for (app_paths, drag_paths) in [
+            (&app_paths, &drag_paths),
+            (&delegate_paths, &delegate_moves),
+        ] {
+            for (index, path) in app_paths.iter().enumerate() {
+                if index == 4 && path == &delegate_paths[4] {
+                    continue;
+                }
+                let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if index == 3 {
+                    check_desk(&bytes, dimensions, Some((616, 132, false, 0)))?;
+                } else {
+                    check_application(
+                        &bytes,
+                        dimensions,
+                        index == 1 || index == 2,
+                        (96, 80, 480, 300, 340, 92),
+                    )
                     .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+            }
+            for (path, geometry) in drag_paths.iter().zip([
+                (176, 116, 480, 300, 420, 128),
+                (176, 116, 544, 348, 720, 488),
+                (176, 116, 448, 276, 624, 416),
+                (176, 116, 448, 276, 616, 132),
+            ]) {
+                check_application(
+                    &fs::read(path).map_err(|e| e.to_string())?,
+                    dimensions,
+                    true,
+                    geometry,
+                )
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }
         let center = (0, 0, false, 0);
@@ -437,10 +790,18 @@ pub(super) fn check(
 
 // Compare the real client's entire content and the surrounding desk. The
 // cursor begins over the title and the grip covers the last twelve pixels.
-fn check_application(bytes: &[u8], changed: bool) -> Result<(), String> {
+fn check_application(
+    bytes: &[u8],
+    expected: image::Resolution,
+    changed: bool,
+    (left, top, w, h, cx, cy): (usize, usize, usize, usize, usize, usize),
+) -> Result<(), String> {
     let (width, height, rgb) = qemu::ppm(bytes)?;
-    if width < 584 || height < 442 {
-        return Err("short app capture".into());
+    if (width, height) != (expected.0 as usize, expected.1 as usize)
+        || width < left + w + 8
+        || height < top + h + 62
+    {
+        return Err("invalid app capture".into());
     }
     for (i, p) in rgb
         .as_chunks::<3>()
@@ -450,32 +811,42 @@ fn check_application(bytes: &[u8], changed: bool) -> Result<(), String> {
         .enumerate()
     {
         let (x, y) = (i % width, i / width);
-        let want = match (x, y) {
-            (100..580, 108..408)
-                if !(x >= 568 && y >= 396 || (340..354).contains(&x) && y < 113) =>
-            {
-                match (x, y) {
-                    (100 | 579, _) | (_, 108 | 407) => [36, 37, 33],
-                    (563.., 391..) => [38, 38, 36],
-                    (136..216, 144..224) => {
-                        if changed {
-                            [36, 59, 66]
-                        } else {
-                            [255, 239, 191]
-                        }
-                    }
-                    (100..388, 108..308) => [198, 92, 66],
-                    (100..388, _) => [231, 190, 112],
-                    (_, 108..208) => [233, 225, 203],
-                    _ => [60, 105, 108],
-                }
+        let (a, b) = (x.wrapping_sub(left), y.wrapping_sub(top));
+        let (u, v) = (a.wrapping_sub(4), b.wrapping_sub(28));
+        let want = if (x, y) == (cx, cy) {
+            [216, 215, 210]
+        } else if x.wrapping_sub(cx) < 14 && y.wrapping_sub(cy) < 21 {
+            continue;
+        } else if a >= w + 8 || b >= h + 32 {
+            [143, 142, 137]
+        } else if a == 0 || b == 0 || a == w + 7 || b == h + 31 {
+            [94, 94, 90]
+        } else if (a, b) == (2, 2) {
+            [201, 200, 195]
+        } else if (a, b) == (34, 4) {
+            [74, 74, 71]
+        } else if u >= w || v >= h || u >= w - 12 && v >= h - 12 {
+            continue;
+        } else if u == 0 || v == 0 || u == w - 1 || v == h - 1 {
+            [36, 37, 33]
+        } else if u >= w - 17 && v >= h - 17 {
+            [38, 38, 36]
+        } else if (36..116).contains(&u) && (36..116).contains(&v) {
+            if changed {
+                [36, 59, 66]
+            } else {
+                [255, 239, 191]
             }
-            (96, 80..412) | (583, 80..412) | (96..584, 80 | 411) => [94, 94, 90],
-            (340, 92) => [216, 215, 210],
-            (98, 82) => [201, 200, 195],
-            (130, 84) => [74, 74, 71],
-            (96..584, 80..412) => continue,
-            _ => [143, 142, 137],
+        } else if u < w * 3 / 5 {
+            if v < h * 2 / 3 {
+                [198, 92, 66]
+            } else {
+                [231, 190, 112]
+            }
+        } else if v < h / 3 {
+            [233, 225, 203]
+        } else {
+            [60, 105, 108]
         };
         if *p != want {
             return Err(format!("app pixel {x},{y} {p:?}, expected {want:?}"));

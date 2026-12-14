@@ -50,7 +50,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     )
     .map_err(from_error)?;
     channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
-    if !(1..=4).contains(&gate[0]) {
+    if !(1..=7).contains(&gate[0]) {
         return Err(BAD_MESSAGE);
     }
     channel_write(
@@ -93,8 +93,29 @@ fn run() -> Result<(), sumi_proto::Status> {
         }
     }
     channel_write(report, b"private view verified", &[]).map_err(from_error)?;
-    let mut window = Window::connect(basic, "Colour study", 480, 300)?;
-    if gate[0] != 1 {
+    let (w, h) = if gate[0] == 6 { (800, 600) } else { (480, 300) };
+    let mut window = Window::connect(basic, "Colour study", w, h)?;
+    if gate[0] == 6 {
+        pressure::exercise().map_err(from_error)?;
+        window.exercise_limits()?;
+        channel_write(report, b"pressure checks passed", &[]).map_err(from_error)?;
+    }
+    if gate[0] == 7 {
+        if !matches!(window.wait()?, Event::Configure(_)) {
+            return Err(BAD_MESSAGE);
+        }
+        window.register()?;
+        let mut frame = window.frame().ok_or(BAD_MESSAGE)?;
+        paint(frame.pixels(), (w, h), false);
+        frame.commit()?;
+        while !matches!(window.wait()?, Event::FrameDone(_)) {}
+        channel_write(report, b"wedged", &[]).map_err(from_error)?;
+        let blocked = sumi_rt::port_create().map_err(from_error)?;
+        loop {
+            sumi_rt::port_wait(blocked, sumi_rt::WAIT_FOREVER).map_err(from_error)?;
+        }
+    }
+    if matches!(gate[0], 2 | 3) {
         if gate[0] == 3 {
             // Leave both charged buffers in windowd, with an unread reply
             // queued on the endpoint that outlives this process.
@@ -117,49 +138,13 @@ fn run() -> Result<(), sumi_proto::Status> {
         }
         return Ok(());
     }
-    let mut size = (0, 0);
-    let mut alternate = false;
-    let mut dirty = false;
-    let mut epoch = None;
-    loop {
-        let event = match window.poll()? {
-            Some(e) => e,
-            None => window.wait()?,
-        };
-        match event {
-            Event::Configure(c) => {
-                size = (c.width, c.height);
-                window.register()?;
-                window.register()?;
-                dirty = true;
-            }
-            Event::Focus(f) => epoch = f.focused.then_some(f.epoch),
-            Event::Input(input) if Some(input.epoch) == epoch => {
-                for e in input.events {
-                    if e.kind == sumi_proto::window::KEY && e.code == 4 && e.value == 1 {
-                        alternate = !alternate;
-                        dirty = true;
-                    }
-                }
-            }
-            Event::Redraw => dirty = true,
-            Event::Close => {
-                window.unregister_idle()?;
-                return window.destroy();
-            }
-            _ => {}
-        }
-        if dirty
-            && epoch.is_some()
-            && let Some(mut frame) = window.frame()
-        {
-            paint(frame.pixels(), size, alternate);
-            frame.commit()?;
-            dirty = false;
-        }
-    }
+    application::run(window, report, gate[0])
 }
 
+#[cfg(target_os = "sumi")]
+mod application;
+#[cfg(target_os = "sumi")]
+mod pressure;
 #[cfg(target_os = "sumi")]
 fn paint(pixels: &mut [u32], (w, h): (u32, u32), alternate: bool) {
     // Packed little-endian XRGB. The edge and the far-corner mark make

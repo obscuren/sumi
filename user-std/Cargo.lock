@@ -594,6 +594,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-app"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-args"
 version = "0.1.0"
 
@@ -861,6 +869,7 @@ name = "windowtest"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-app",
  "sumi-proto",
  "sumi-rt",
  "sumi-window",

@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**14 December 2026 · 9.2 in progress · Milestone C ready for review**
+**14 December 2026 · 9.2 in progress · Milestone D reviewed**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -13,7 +13,7 @@ defines the graphical contract and G1–G12 checks. The
 [9.1a application framework and lifecycle design](../specs/2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
 adds the event contract and L1–L11 traces. This plan assigns the work
 and evidence to stages. Individual patches, exact protocol fields and test
-scripts belong in the stage plans. Each graphical milestone needs an interactive review before work continues.
+scripts belong in the stage plans. Each graphical milestone includes an automated interaction check.
 
 ## 1. Design baseline and next review
 
@@ -24,10 +24,14 @@ scripts belong in the stage plans. Each graphical milestone needs an interactive
 - [x] Review the 9.2 plan against the contracts and current services. The
   revised plan assigns R1–R12 to tasks and tests.
 
-**Interactive review rule for the desktop.** Every significant graphical
-milestone must boot, show its result and support hands-on interaction before
-the next milestone begins. Keep a reproducible interactive launch, scripted
-check, capture and observation record. Review responsiveness as well as pixels.
+**Delivery through 9.10.** The owner completed the final hands-on review
+at 9.2 D and authorised continuous work through the Phase 9 release review.
+Keep the same worktree and branch. Verify and commit each milestone before
+moving to the next. Exercise visible changes through real input in QEMU,
+check captures and logs, fix failures and preserve the interactive launch
+recipe. Review design choices against the approved specifications and record
+assumptions. No further owner walkthrough is needed. A failing check remains
+open until there is evidence of a fix.
 
 The same events drive standard application delegates and a low-level loop.
 Installed apps participate even without windows. A direct graphical program
@@ -92,9 +96,9 @@ Never substitute a broad job, device or namespace grant to make a test pass.
 [Milestone A record and launch instructions](2026-12-14-sumi-phase9_2-milestone-a.md).
 [Milestone B record, controls and measurements](2026-12-14-sumi-phase9_2-milestone-b.md).
 [Milestone C record and application controls](2026-12-14-sumi-phase9_2-milestone-c.md).
-A separately launched Rust client now draws through `sumi-window`. Await
-hands-on review before starting D. The 9.1a dispatcher comes in Task 12.
-The Sumi App Bundle and its launcher remain in 9.5.
+[Milestone D record, dispatch paths and failure recovery](2026-12-14-sumi-phase9_2-milestone-d.md).
+The same Rust client runs with a delegate or an explicit loop. It is
+launched directly. The Sumi App Bundle and its launcher remain in 9.5.
 
 1. [x] **A · Desk (1–5).** Establish budgets, authority and protocol tests.
    Boot the isolated QEMU image early. Register a dedicated F6 channel and
@@ -102,10 +106,10 @@ The Sumi App Bundle and its launcher remain in 9.5.
 2. [x] **B · Pointer (6–7).** Prove reliable input reset from driver to seat.
    Measure full copies, add basic damage and compare cursor work and pixels
    with the full redraw path. Record performance targets on the test machine.
-3. [ ] **C · Application (8–10).** Bind one real client to its verified
+3. [x] **C · Application (8–10).** Bind one real client to its verified
    process, isolate its namespace and test distinct buffer, commit and display
    lifetimes. Type in the new window, close it and start another child.
-4. [ ] **D · Window system (11–14).** Demonstrate move, resize, focus and
+4. [x] **D · Window system (11–14).** Demonstrate move, resize, focus and
    close in delegate and explicit-loop modes. Exercise slow clients, real
    resource exhaustion, a permanent compositor hang, independent termination,
    restart exhaustion and recovery with all five consoles and the log screen.
@@ -157,7 +161,7 @@ can be moved and dismissed without ending its parent shell.
 
 ### 9.5 — Sumi App Bundle, launch and permissions
 
-1. [ ] Review the SAB schema with the owner. Define discovery, duplicate IDs,
+1. [ ] Check the SAB schema against the approved application model. Define discovery, duplicate IDs,
    association choice, install, move, upgrade and removal. Bind decisions to
    verified code identity across execution and library loads. Test replacement
    between review and launch. Leave signing and distribution for later.
@@ -198,8 +202,8 @@ the executable cannot inherit its predecessor's privileges by name.
    can unsubscribe or post another change without nested callbacks.
 3. [ ] Review the drawing gallery against the ink palette and approved
    typography. Exercise long translated strings, direction changes, missing
-   glyphs and synthetic 1×/2× outputs. Agree initial font coverage with the
-   owner before making missing-glyph screenshots reference images.
+   glyphs and synthetic 1×/2× outputs. Document initial font coverage and
+   review missing-glyph cases before adopting screenshot baselines.
 
 **Exit.** Standard frames and controls measure and render consistently.
 Theme and scale changes repaint correctly. A custom-skinned client retains
@@ -244,7 +248,7 @@ No protected value appears in the tree or primary selection.
    independently. Confirm Reopen and last-window behaviour, including a
    tray-only app, a background app and termination of a transient action.
    Recover reserved edges and shortcuts. Verify discovery after
-   dropped watch events. Review mockups 06–10 with the owner.
+   dropped watch events. Compare live renders with mockups 06–10.
 
 **Exit.** No component needs a private compositor shortcut to perform its job.
 Restarting a shell program preserves unrelated windows. Losing the bar leaves
@@ -256,7 +260,7 @@ apps available.
 1. [ ] Integrate graphical boot, F6 startup modes, greeter, lock, login,
    administrative prompts and logout with `dispd`, `logind`, `accountd` and
    `privd`. Verify recovery with the desktop off, started on demand and started
-   at boot. Review the normal startup choice and protected UI with the owner.
+   at boot. Document the normal startup choice and verify the protected UI.
 2. [ ] Run the shell under the authenticated user's job. Exercise policy,
    settings and logout across users and reboots. Test prepare, abort, commit
    and force with two participants and a pending save. Reject stale tokens,
@@ -291,7 +295,7 @@ still work. No test account, fixture or test authority enters the shipped image.
 3. [ ] Audit service grants, message validation, protected surfaces, app
    isolation, restart paths and feature negotiation. Record measured limits,
    known gaps and each shipped invariant with a named check.
-4. [ ] Run the complete regression suite and manual acceptance walkthrough.
+4. [ ] Run the complete regression suite and automate the acceptance walkthrough.
    Reconcile the current names and phase references in maintained documentation.
    Hand Phase 10 a list of supported features, explicit omissions and fixtures.
 
@@ -372,8 +376,9 @@ the Phase 9 column. An entry in the final column remains open for Phase 10.
 
 ### How each stage closes
 
-Before a stage starts, write its detailed plan against the actual integration
-commit. Include affected files, ordered test-first tasks, owner decisions,
+Before each stage from 9.3 through 9.10, write and review its own design
+specification and detailed implementation plan against the actual integration
+commit. Keep the approved 9.1 and 9.1a contracts authoritative. Include affected files, ordered test-first tasks, owner decisions,
 failure cases and a rollback path to the previous bootable configuration.
 Review the plan before coding. At close review fixes, record evidence, update
 [the invariant ledger](../../invariants.md) for implemented behaviour only,

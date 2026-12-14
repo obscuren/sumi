@@ -2,8 +2,9 @@
 //! waits. The port loop services at most one candidate strip per turn.
 use crate::Desk;
 use crate::buffers::Candidate;
+use crate::interaction::{Action, Routing};
 use crate::outbox::Outbox;
-use crate::state::{Geometry, Hit, Image, Phase, Surface};
+use crate::state::{Geometry, Image, Phase, Surface};
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::window::fixture::Binding;
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
@@ -58,6 +59,8 @@ struct Live {
     title: String,
     work: Option<Work>,
     mapped: bool,
+    focused: bool,
+    resize_at: Option<u64>,
     redraw: bool,
     offered: bool,
     closing: bool,
@@ -65,6 +68,7 @@ struct Live {
     input_epoch: u64,
     lost: bool,
     submitted: u64,
+    submitted_size: (u32, u32, u64),
     read_ns: u64,
 }
 impl Live {
@@ -117,6 +121,9 @@ impl Live {
         }
         if handle.is_some() != (h.ordinal == RegisterBuffer::OP) {
             return Err(BAD_MESSAGE);
+        }
+        if self.resize_at.is_some() && matches!(h.ordinal, RegisterBuffer::OP | Commit::OP) {
+            return Err(sumi_proto::UNAVAILABLE);
         }
         match h.ordinal {
             RegisterBuffer::OP => {
@@ -196,6 +203,16 @@ impl Client {
         std::mem::forget(other);
         Ok((client, h))
     }
+    #[cfg(feature = "desktop-tests")]
+    pub fn at_barrier(&self, after_submit: bool) -> bool {
+        self.live.as_ref().is_some_and(|s| {
+            if after_submit {
+                matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_)))
+            } else {
+                s.work.is_some()
+            }
+        })
+    }
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)
     }
@@ -211,6 +228,9 @@ impl Client {
                 return 0;
             }
             if let Some(at) = s.output.deadline() {
+                return at;
+            }
+            if let Some(at) = s.resize_at {
                 return at;
             }
         }
@@ -244,6 +264,8 @@ impl Client {
                     title: req.title,
                     work: None,
                     mapped: false,
+                    focused: true,
+                    resize_at: None,
                     redraw: false,
                     offered: false,
                     closing: false,
@@ -251,6 +273,7 @@ impl Client {
                     input_epoch: 0,
                     lost: false,
                     submitted: 0,
+                    submitted_size: (0, 0, 0),
                     read_ns: 0,
                 };
                 let r = g.content;
@@ -343,50 +366,79 @@ impl Client {
         wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, p.key)
     }
 
+    /// In the slow fixture only, exercise a real blocked channel and
+    /// lose the final release. No fake timer or input wakes the retry.
+    #[cfg(feature = "desktop-tests")]
+    pub fn blocked_reader(&mut self) -> Result<(), Error> {
+        for _ in 0..sumi_abi::CHANNEL_QUEUE_MAX + 6 {
+            let events = vec![LocalInput {
+                time_ns: clock_get(),
+                kind: KEY,
+                code: 4,
+                value: 0,
+                mods: 0,
+                position: None,
+            }];
+            self.input(Routing {
+                geometry: None,
+                actions: vec![Action::Input(events)],
+            })?;
+            let s = self.live.as_mut().ok_or(Error::Invalid)?;
+            s.flush()?;
+            if s.lost {
+                let _ = sumi_rt::debug_write(self.log, "client pressure reset owed");
+                return Ok(());
+            }
+        }
+        Err(Error::Invalid)
+    }
     pub fn request_close(&mut self) -> Result<(), Error> {
         if let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) {
             s.event(|b| CloseRequested {}.encode(b))?;
         }
         Ok(())
     }
-    pub fn input(&mut self, batch: &SeatInput, desk: &Desk) -> Result<(), Error> {
+    pub fn input(&mut self, routing: Routing) -> Result<(), Error> {
         let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
             return Ok(());
         };
-        if s.lost || !s.output.can_input() {
-            s.lost = true;
-            return Ok(());
-        }
-        let mut events = vec![];
-        let (x, y) = desk.pointer();
-        let g = s.state.geometry;
-        for e in &batch.input.events {
-            let position = match e.kind {
-                KEY => None,
-                MOTION | BUTTON if g.hit(x, y) == Hit::Content => {
-                    Some(((x - g.content.x) as i32, (y - g.content.y) as i32))
+        if let Some(g) = routing.geometry {
+            let old = s.state.geometry.content;
+            let r = g.content;
+            if (r.w, r.h) != (old.w, old.h) {
+                // Stop a partial read before changing its dimensions. A
+                // submitted seat image is still frozen until SeatShown.
+                if !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
+                    s.discard(RECONFIGURED)?;
                 }
-                _ => continue,
-            };
-            events.push(LocalInput {
-                time_ns: e.time_ns,
-                kind: e.kind,
-                code: e.code,
-                value: e.value,
-                mods: e.mods,
-                position,
-            });
+                s.resize_at
+                    .get_or_insert_with(|| deadline_after(16_000_000));
+            }
+            s.state.geometry = g;
         }
-        if !events.is_empty() {
-            let epoch = s.input_epoch;
-            s.event(|b| WindowInput { epoch, events }.encode(b))?;
+        for action in routing.actions {
+            match action {
+                Action::Focus(on) => {
+                    s.focused = on;
+                    s.focus(on)?;
+                }
+                Action::Close => s.event(|b| CloseRequested {}.encode(b))?,
+                Action::Input(events) => {
+                    if s.lost || !s.output.can_input() {
+                        s.lost = true;
+                        continue;
+                    }
+                    let epoch = s.input_epoch;
+                    s.event(|b| WindowInput { epoch, events }.encode(b))?;
+                }
+            }
         }
         Ok(())
     }
     pub fn state(&mut self, state: &SeatState) -> Result<(), Error> {
         if let Some(s) = &mut self.live {
             s.discard(HIDDEN)?;
-            s.focus(state.enabled)?;
+            s.focus(state.enabled && s.focused)?;
             if state.enabled {
                 s.redraw = true;
                 s.offered = false;
@@ -413,8 +465,29 @@ impl Client {
                 Ok(())
             };
         }
-        if s.lost && s.output.can_input() {
-            s.focus(seat.enabled)?;
+        if s.lost {
+            desk.reset_grab();
+            if s.output.can_input() {
+                s.focus(seat.enabled && s.focused)?;
+                #[cfg(feature = "desktop-tests")]
+                let _ = sumi_rt::debug_write(self.log, "client pressure reset sent");
+            }
+        }
+        if s.resize_at.is_some_and(|at| clock_get() >= at) && s.output.can_admit() {
+            s.resize_at = None;
+            let r = s.state.geometry.content;
+            s.state.serial = s.state.serial.checked_add(1).ok_or(Error::Invalid)?;
+            let serial = s.state.serial;
+            s.event(|b| {
+                Configure {
+                    serial,
+                    width: r.w,
+                    height: r.h,
+                    scale: 1,
+                    state: NORMAL,
+                }
+                .encode(b)
+            })?;
         }
         if s.redraw && seat.enabled && s.state.pending.is_none() && s.output.can_input() {
             s.event(|b| Redraw {}.encode(b))?;
@@ -466,6 +539,9 @@ impl Client {
             && s.state.pending.is_some_and(|p| p.phase == Phase::Ready)
         {
             s.state.submitted(frame.submission, frame.epoch);
+            // Geometry can change again before this submission is shown.
+            let r = s.state.geometry.content;
+            s.submitted_size = (r.w, r.h, s.state.serial);
             s.submitted = clock_get();
         }
     }
@@ -481,11 +557,14 @@ impl Client {
                 let _ = debug_format(
                     self.log,
                     format_args!(
-                        "client frame {} pid {} read+convert={}us submit={}us",
+                        "client frame {} pid {} read+convert={}us submit={}us size={}x{} serial={}",
                         done.commit,
                         self.binding.pid,
                         s.read_ns / 1000,
-                        msg.time_ns.saturating_sub(s.submitted) / 1000
+                        msg.time_ns.saturating_sub(s.submitted) / 1000,
+                        s.submitted_size.0,
+                        s.submitted_size.1,
+                        s.submitted_size.2
                     ),
                 );
                 s.event(|b| done.encode(b))?;

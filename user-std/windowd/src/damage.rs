@@ -15,7 +15,7 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
         return Damage { rects: vec![full] };
     };
     let mut rects = Vec::with_capacity(2);
-    if old.image != new.image {
+    if old.image != new.image || old.focused != new.focused {
         for image in [old.image, new.image].into_iter().flatten() {
             add(&mut rects, full, image.geometry.outer());
         }

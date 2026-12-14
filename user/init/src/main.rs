@@ -75,6 +75,8 @@ use sumi_rt::{
 };
 use sumi_supervise::{AfterPacket, after_packet};
 
+#[cfg(feature = "desktop-tests")]
+mod desktop;
 const PAGE: u64 = 4096;
 /// The largest ramdisk `init` maps (1 GiB).
 const INITRD_MAX: usize = 1 << 30;
@@ -634,10 +636,18 @@ fn main() -> i64 {
         }
     };
     // `init` never escalates.
-    let _ = children.start(&ctx);
+    #[cfg(feature = "desktop-tests")]
+    let mut hooks = desktop::Fixture::default();
+    #[cfg(not(feature = "desktop-tests"))]
+    let mut hooks = sumi_rt::supervise::NoHooks;
+    let _ = children.start_with(&ctx, &mut hooks);
 
     let mut usage = UsageWatch::new(root);
     loop {
+        #[cfg(feature = "desktop-tests")]
+        if clock_get() >= usage.next {
+            hooks.sample(log, &children);
+        }
         usage.look(log);
         // What a start's wait held first, in order.
         let next = held.borrow_mut().pop_front();
@@ -652,6 +662,10 @@ fn main() -> i64 {
                 return 4;
             }
         };
+        #[cfg(feature = "desktop-tests")]
+        if hooks.handle(&ctx, packet.key, &mut children) {
+            continue;
+        }
         let boots = serving.borrow().0.owns(packet.key);
         if boots {
             let mut serving = serving.borrow_mut();
@@ -662,7 +676,7 @@ fn main() -> i64 {
         } else if packet.key == NSD_KEY {
             nsd_ended(log, nsd, system, port);
         } else if children.owns(packet.key) {
-            let _ = children.packet(&ctx, &packet);
+            let _ = children.packet_with(&ctx, &packet, &mut hooks);
         }
     }
 }

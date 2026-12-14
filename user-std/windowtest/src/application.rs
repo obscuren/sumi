@@ -1,0 +1,263 @@
+//! Both entry points use the same event source, main-thread state and paint path.
+use sumi_app::{
+    Delegate, Dispatcher, Event, Launch, Token, Vote,
+    inbox::{Inbox, Wake},
+};
+use sumi_proto::{BAD_MESSAGE, Status, from_error, window::KEY};
+use sumi_rt::{Handle, WAIT_FOREVER, channel_write, deadline_after};
+use sumi_window::{Event as WindowEvent, Window};
+type Result<T> = std::result::Result<T, Status>;
+enum Message {
+    Window(WindowEvent),
+    Worker(String),
+}
+#[derive(Default)]
+struct Model {
+    size: (u32, u32),
+    serial: u64,
+    epoch: Option<u64>,
+    dirty: bool,
+    alternate: bool,
+    closing: bool,
+    terminated: bool,
+    worker: bool,
+    leases: u8,
+    failed: bool,
+    launches: u8,
+}
+impl Model {
+    fn apply(&mut self, event: Event<Message>) {
+        match event {
+            Event::WillFinishLaunching(_) => self.launches += 1,
+            Event::DidFinishLaunching(_) => self.launches += 1,
+            Event::Ready => self.failed |= self.launches != 2,
+            Event::Source(Message::Worker(text)) => self.worker = text == "complete",
+            Event::DidResize {
+                serial,
+                width,
+                height,
+            } => {
+                self.serial = serial;
+                self.size = (width, height);
+                self.dirty = true;
+            }
+            Event::Redraw => self.dirty = true,
+            Event::Source(Message::Window(event)) => match event {
+                WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
+                    for e in input.events {
+                        if e.kind == KEY && e.code == 4 && e.value == 1 {
+                            self.alternate = !self.alternate;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::Released(_) => {
+                    self.failed |= self.leases != 1;
+                    self.leases = 0;
+                }
+                WindowEvent::Discarded(_) => self.dirty = true,
+                _ => {}
+            },
+            Event::WillClose => self.closing = true,
+            Event::WillTerminate => self.terminated = true,
+            Event::DesktopLost => self.failed = true,
+            _ => {}
+        }
+    }
+}
+impl Delegate<Message> for Model {
+    fn will_finish_launching(&mut self, c: Launch) {
+        self.apply(Event::WillFinishLaunching(c))
+    }
+    fn did_finish_launching(&mut self, c: Launch) {
+        self.apply(Event::DidFinishLaunching(c))
+    }
+    fn notify(&mut self, event: Event<Message>) {
+        self.apply(event)
+    }
+    fn should_close(&mut self, _: Token) -> Vote {
+        Vote::Allow
+    }
+}
+fn drain(dispatcher: &mut Dispatcher<Message>, model: &mut Model, delegate: bool) {
+    if delegate {
+        while dispatcher.dispatch(model) {}
+    } else {
+        while let Some(event) = dispatcher.poll() {
+            dispatcher.default_action(&event);
+            model.apply(event);
+        }
+    }
+}
+fn report(h: Handle, text: &str) -> Result<()> {
+    channel_write(h, text.as_bytes(), &[]).map_err(from_error)
+}
+fn resume(h: Handle) -> Result<()> {
+    let mut b = [0];
+    let mut info = sumi_rt::MsgInfo::default();
+    sumi_rt::wait_one(
+        h,
+        sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+        deadline_after(6_000_000_000),
+    )
+    .map_err(from_error)?;
+    sumi_rt::channel_read(h, &mut b, &mut [], &mut info).map_err(from_error)?;
+    if b != [1] {
+        return Err(BAD_MESSAGE);
+    }
+    Ok(())
+}
+pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
+    let (generation, id) = window.identity();
+    let target = Launch {
+        generation,
+        window: id,
+    };
+    let (delegate, slow) = (mode == 4, mode == 5);
+    let mut app = Dispatcher::new(target);
+    let mut model = Model::default();
+    drain(&mut app, &mut model, delegate);
+    report(
+        h,
+        &format!(
+            "{} ready generation={generation} window={id}",
+            if delegate {
+                "delegate"
+            } else if slow {
+                "slow"
+            } else {
+                "loop"
+            }
+        ),
+    )?;
+    let (inbox, sender) = Inbox::new().map_err(from_error)?;
+    let worker = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || sender.send(String::from("complete")))
+        .map_err(|_| BAD_MESSAGE)?;
+    let mut armed = false;
+    let mut hold = slow;
+    let mut delayed = false;
+    if hold {
+        report(h, "hold first")?;
+        sumi_rt::wait_async(
+            h,
+            sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+            inbox.port(),
+            2,
+        )
+        .map_err(from_error)?;
+    }
+    loop {
+        let event = match window.poll() {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                if !armed {
+                    window.arm(inbox.port(), 1)?;
+                    armed = true;
+                }
+                match inbox.wait(WAIT_FOREVER).map_err(from_error)? {
+                    Wake::Ready(1) => {
+                        armed = false;
+                        continue;
+                    }
+                    Wake::Ready(2) => {
+                        resume(h)?;
+                        hold = false;
+                        WindowEvent::Redraw
+                    }
+                    Wake::Ready(_) => return Err(BAD_MESSAGE),
+                    Wake::Message(msg) => {
+                        app.post(target, Message::Worker(msg))
+                            .map_err(|_| BAD_MESSAGE)?;
+                        drain(&mut app, &mut model, delegate);
+                        report(h, "worker complete")?;
+                        WindowEvent::Redraw
+                    }
+                }
+            }
+            Err(e) => {
+                app.lost();
+                drain(&mut app, &mut model, delegate);
+                return Err(e);
+            }
+        };
+        if slow
+            && delayed
+            && matches!(&event,WindowEvent::Focus(f) if f.focused&&f.reset&&f.epoch>1)
+        {
+            report(h, "pressure epoch observed")?;
+        }
+        match event {
+            WindowEvent::Close => app.close(),
+            WindowEvent::Configure(c) => app.configure(c.serial, c.width, c.height),
+            WindowEvent::Redraw => app.redraw(),
+            WindowEvent::Focus(f) => {
+                model.epoch = f.focused.then_some(f.epoch);
+                app.focus(f.focused);
+            }
+            other => {
+                match &other {
+                    WindowEvent::Released(r) => {
+                        report(h, &format!("released {} lease=0", r.commit))?
+                    }
+                    WindowEvent::FrameDone(done) => {
+                        report(h, &format!("presented {}", done.commit))?;
+                        app.opened();
+                    }
+                    _ => {}
+                }
+                app.post(target, Message::Window(other))
+                    .map_err(|_| BAD_MESSAGE)?;
+            }
+        }
+        drain(&mut app, &mut model, delegate);
+        if model.failed {
+            return Err(BAD_MESSAGE);
+        }
+        if model.closing {
+            window.unregister_idle()?;
+            window.destroy()?;
+            app.destroyed();
+            drain(&mut app, &mut model, delegate);
+            worker
+                .join()
+                .map_err(|_| BAD_MESSAGE)?
+                .map_err(from_error)?;
+            if !app.ended() || !model.terminated {
+                return Err(BAD_MESSAGE);
+            }
+            report(h, "close allowed last-window quit")?;
+            return Ok(());
+        }
+        if model.dirty
+            && model.epoch.is_some()
+            && !hold
+            && model.worker
+            && model.leases == 0
+            && window.prepare(model.serial)?
+            && let Some(mut frame) = window.frame()
+        {
+            super::paint(frame.pixels(), model.size, model.alternate);
+            if slow && model.serial > 1 && !delayed {
+                delayed = true;
+                report(h, "hold resize")?;
+                resume(h)?;
+            }
+            match frame.commit() {
+                Ok(commit) => {
+                    model.dirty = false;
+                    model.leases = 1;
+                    report(
+                        h,
+                        &format!("commit {commit} {}x{} lease=1", model.size.0, model.size.1),
+                    )?;
+                }
+                Err(sumi_proto::UNAVAILABLE) if window.connected() => {
+                    report(h, "obsolete frame refused")?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}

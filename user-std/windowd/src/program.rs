@@ -26,7 +26,7 @@ pub fn main() -> ExitCode {
     let (Some(log), Some(view)) = (boot.take("debug_log"), boot.take("ns")) else {
         return ExitCode::from(1);
     };
-    match run(log, view, boot.take("outgoing")) {
+    match run(log, view, boot.take("outgoing"), boot.take("desk_check")) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = debug_format(log, format_args!("desktop stopped: {e:?}"));
@@ -35,7 +35,12 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn run(log: Handle, view: Handle, _outgoing: Option<Handle>) -> Result<(), Error> {
+fn run(
+    log: Handle,
+    view: Handle,
+    _outgoing: Option<Handle>,
+    _check: Option<Handle>,
+) -> Result<(), Error> {
     let deadline = deadline_after(START_NS);
     let (bootstrap, _) = ns::open_wait(view, PATH, 0, deadline).map_err(|status| {
         let _ = debug_format(log, format_args!("desktop open failed: {status}"));
@@ -173,19 +178,25 @@ fn run(log: Handle, view: Handle, _outgoing: Option<Handle>) -> Result<(), Error
                             continue;
                         }
                         #[cfg(feature = "desktop-tests")]
+                        if let Some(check) = _check {
+                            checks::fault(&batch, check, log)?;
+                        }
+                        #[cfg(feature = "desktop-tests")]
                         if !hub.occupied() && diagnostics.input(log, &mut desk, &batch, &layout) {
                             let _ = debug_write(log, "test detach");
                             handle_close(end)?;
                             return Ok(());
                         }
-                        desk.input(&layout, &batch);
+                        let _routing = desk.input(&layout, &batch);
                         #[cfg(feature = "desktop-tests")]
-                        hub.input(&batch, &server, &desk);
+                        hub.input(&batch, &server, _routing);
                     }
                     _ => return Err(Error::Invalid),
                 }
             }
         }
+        #[cfg(feature = "desktop-tests")]
+        hub.barrier(false)?;
         #[cfg(feature = "desktop-tests")]
         hub.step(&mut desk, &layout, &seat);
         #[cfg(feature = "desktop-tests")]
@@ -199,6 +210,8 @@ fn run(log: Handle, view: Handle, _outgoing: Option<Handle>) -> Result<(), Error
                 hub.submitted(&frame);
             }
             channel_write(end, &buf[..n], &[])?;
+            #[cfg(feature = "desktop-tests")]
+            hub.barrier(true)?;
         } else {
             #[cfg(feature = "desktop-tests")]
             diagnostics.no_submission(&desk);

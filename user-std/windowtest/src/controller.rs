@@ -57,8 +57,10 @@ fn launch(
     let (leaf, _) =
         ns::open(view, BASIC, 0, deadline_after(TIMEOUT)).map_err(|_| Error::AccessDenied)?;
     let _leaf = owned(leaf);
-    let mut handle = [Handle(0)];
-    let reserved = command(leaf, TAKE, base, &mut handle)?;
+    let kill = matches!(mode, KILL_READ | KILL_SUBMITTED);
+    let mut handle = [Handle(0); 2];
+    let reserved = command(leaf, TAKE, base, &mut handle[..if kill { 2 } else { 1 }])?;
+    let _barrier = kill.then(|| owned(handle[1]));
     let endpoint = owned(handle[0]);
     // A real first Hello from the wrong process must leave the reservation intact.
     let mut hello = [0; 64];
@@ -168,6 +170,10 @@ fn launch(
         let _ = debug_write(log, "late exit ignored");
     }
     let gate = match mode {
+        PRESSURE => 6,
+        WEDGED => 7,
+        DELEGATE => 4,
+        SLOW => 5,
         TRANSFER => 2,
         HOLD => 3,
         _ => 1,
@@ -247,16 +253,53 @@ fn launch(
             held = Some((session, surface, ends));
         }
     }
-    if port_wait(
-        port,
-        if mode == LAUNCH {
-            WAIT_FOREVER
-        } else {
-            deadline_after(TIMEOUT)
-        },
-    )?
-    .key != 1
-    {
+    if kill {
+        let h = handle[1];
+        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
+        let mut bytes = [0; 52];
+        let mut info = MsgInfo::default();
+        channel_read(h, &mut bytes, &mut [], &mut info)?;
+        if info.bytes != 52 || bytes != binding.encode(Header::new(mode)) {
+            return Err(Error::Invalid);
+        }
+        job_kill(job.0)?;
+        if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
+            return Err(Error::Invalid);
+        }
+        channel_write(h, &bytes, &[])?;
+        let _ = debug_write(
+            log,
+            if mode == KILL_READ {
+                "killed before first read"
+            } else {
+                "killed with submission outstanding"
+            },
+        );
+    } else if mode == WEDGED {
+        wait_one(
+            report,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(TIMEOUT),
+        )?;
+        let mut info = MsgInfo::default();
+        channel_read(report, &mut buf, &mut [], &mut info)?;
+        if !binding.matches(&info.stamp) || &buf[..info.bytes as usize] != b"wedged" {
+            return Err(Error::Invalid);
+        }
+        let _ = debug_write(log, "wedged reader mapped");
+        if !matches!(
+            port_wait(port, deadline_after(3_000_000_000)),
+            Err(Error::TimedOut)
+        ) {
+            return Err(Error::Invalid);
+        }
+        job_kill(job.0)?;
+        if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
+            return Err(Error::Invalid);
+        }
+    } else if matches!(mode, LAUNCH | DELEGATE | SLOW | PRESSURE) {
+        supervise_client(log, report, port, binding, mode, job.0)?;
+    } else if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
         return Err(Error::PeerClosed);
     }
     let status = child.wait().map_err(|_| Error::Invalid)?;
@@ -283,17 +326,26 @@ fn launch(
         }
         let _ = debug_write(log, "death revoked both held endpoints");
     }
+    // wait() caches the exit status. Drop its process and control
+    // handles before measuring charges still retained by other parties.
+    drop(child);
     let usage = job_usage(job.0)?;
-    if usage.frames != 0 || !status.success() {
+    if usage.frames != 0
+        || usage.kernel_bytes != 0
+        || usage.processes != 0
+        || usage.threads != 0
+        || status.success() == (kill || mode == WEDGED)
+    {
         return Err(Error::Invalid);
     }
     let _ = debug_format(
         log,
         format_args!(
-            "child exited pid {} success={} frames={}",
+            "child exited pid {} success={} frames={} kernel_bytes={}",
             p.pid,
             status.success(),
-            usage.frames
+            usage.frames,
+            usage.kernel_bytes
         ),
     );
     Ok(())
@@ -334,13 +386,98 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         let mut info = MsgInfo::default();
         channel_read(control, &mut buf, &mut [], &mut info)?;
         let mode = Header::decode(&buf).map_err(|_| Error::Invalid)?.ordinal;
-        if !matches!(mode, LAUNCH | TRANSFER | HOLD | EARLY)
-            || info.bytes != 52
+        if !matches!(
+            mode,
+            LAUNCH
+                | DELEGATE
+                | SLOW
+                | KILL_READ
+                | KILL_SUBMITTED
+                | PRESSURE
+                | WEDGED
+                | TRANSFER
+                | HOLD
+                | EARLY
+        ) || info.bytes != 52
             || Header::decode(&buf) != Ok(Header::new(mode))
             || Binding::decode(&buf) != Ok(base)
         {
             return Err(Error::Invalid);
         }
         launch(log, view, parent, control, port, base, mode, &mut previous)?;
+    }
+}
+
+fn supervise_client(
+    log: Handle,
+    report: Handle,
+    port: Handle,
+    binding: Binding,
+    mode: u32,
+    job: Handle,
+) -> Result<(), Error> {
+    let mut high = (0, 0);
+    let mut resume = WAIT_FOREVER;
+    let mut exited = false;
+    let mut close = false;
+    let mut worker = false;
+    wait_async(report, SIG_READABLE | SIG_PEER_CLOSED, port, 3)?;
+    loop {
+        if !exited {
+            match port_wait(port, resume) {
+                Ok(p) if p.key == 1 => exited = true,
+                Ok(p) if p.key == 3 => {}
+                Err(Error::TimedOut) if resume != WAIT_FOREVER => {
+                    channel_write(report, &[1], &[])?;
+                    resume = WAIT_FOREVER;
+                    continue;
+                }
+                Err(e) => return Err(e),
+                _ => return Err(Error::PeerClosed),
+            }
+        }
+        let mut b = [0; 128];
+        let mut info = MsgInfo::default();
+        match channel_read(report, &mut b, &mut [], &mut info) {
+            Err(Error::PeerClosed) => {
+                if !exited && port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
+                    return Err(Error::PeerClosed);
+                }
+                return if worker && close {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid)
+                };
+            }
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        if !binding.matches(&info.stamp) {
+            return Err(Error::AccessDenied);
+        }
+        let text = std::str::from_utf8(&b[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
+        match text {
+            "hold first" if mode == SLOW => resume = deadline_after(3_000_000_000),
+            "hold resize" if mode == SLOW => resume = deadline_after(1_650_000_000),
+            "worker complete" => worker = true,
+            "close allowed last-window quit" => close = true,
+            _ => {}
+        }
+        let u = job_usage(job)?;
+        let sample = (u.frames.max(high.0), u.kernel_bytes.max(high.1));
+        if sample != high {
+            high = sample;
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "sample pid {} high_frames={} high_bytes={}",
+                    binding.pid, high.0, high.1
+                ),
+            );
+        }
+        let _ = debug_format(log, format_args!("client {} {text}", binding.pid));
+        if !exited {
+            wait_async(report, SIG_READABLE | SIG_PEER_CLOSED, port, 3)?;
+        }
     }
 }
