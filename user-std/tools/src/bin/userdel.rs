@@ -50,7 +50,7 @@ mod sumi {
     use sumi_rt::{Error, handle_close};
     use tools::account;
     use tools::platform::{Lookup, Names};
-    use tools::system::{PERSISTENCE, system_refusal};
+    use tools::system::system_refusal;
 
     pub fn run(name: &str, files: bool) -> ExitCode {
         match Names::new().user_named(name) {
@@ -103,7 +103,6 @@ mod sumi {
                     "userdel: removed {name}{}",
                     if files { " and his files" } else { "" }
                 );
-                println!("{PERSISTENCE}");
                 ExitCode::SUCCESS
             }
             // The session check follows the password (spec §5.2 step 3).

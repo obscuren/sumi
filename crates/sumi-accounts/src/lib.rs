@@ -10,9 +10,9 @@
 //! - [`check_password`]: a name with no hash (no account, or root's empty one) costs the same
 //!   as a wrong password: a fixed dummy hash ([`dummy_hash`]) is verified and the answer is
 //!   no.
-//! - [`Accounts`]: the users, groups and hashes `accountd` keeps in memory (changes last until
-//!   reboot, spec §16.3), with the queries and the admin changes, and its [`Record`]: the three
-//!   files' texts, the form Kura will store (phase 7.6 spec §5.2, ruling 76-D13).
+//! - [`Accounts`]: the users, groups and hashes `accountd` keeps, with the queries and the admin
+//!   changes, and its [`Record`]: the four files' texts, the form `accountd` stores in its Kura
+//!   storage (phase 7.6 spec §5.2, ruling 76-D13; phase 10 stage 3, decision C4).
 //! - [`limit`]: the rate limit of verifications, per user name.
 #![no_std]
 
@@ -382,24 +382,27 @@ pub struct Accounts {
     /// `(name, PHC string)`; empty for an account that cannot log in. Each hash is zeroed
     /// when it is replaced or removed (final review M1).
     hashes: Vec<(String, Zeroizing<String>)>,
-    /// The uids given or removed in this boot, and the gids of the groups made or removed
-    /// with them: never given again ([`Accounts::add_user`]). Never in the [`Record`]: after a
-    /// reboot the pick starts again from the files, which is right while removed users' files
-    /// do not survive a reboot (until Kura, spec §5.2).
+    /// The uids given or removed, and the gids of the groups made or removed with them: never
+    /// given again ([`Accounts::add_user`]). In the [`Record`] since phase 10 stage 3 (decision
+    /// C5), so they survive a restart and a reboot as the removed users' files do
+    /// ([`Accounts::with_retired`]).
     retired: BTreeSet<u32>,
 }
 
-/// The accounts as the three files' texts (`etc/passwd`, `etc/group`, the hash file), in
-/// exactly the formats xtask writes ([`files::write_passwd`], [`files::write_group`],
-/// [`files::write_hashes`]): the form a later phase hands to Kura unchanged (phase 7.6 spec
-/// §5.2, ruling 76-D13). [`Accounts::load`] of it gives the same accounts back. Its `Debug`
-/// leaves the hashes out, and the hash file's text is zeroed when a record is dropped
-/// (`accountd` makes a new one after every change; final review M1).
+/// The accounts as the four files' texts (`etc/passwd`, `etc/group`, the hash file and the
+/// retired numbers), in exactly the formats xtask writes ([`files::write_passwd`],
+/// [`files::write_group`], [`files::write_hashes`], [`files::write_retired`]): the form
+/// `accountd` keeps in its storage (phase 7.6 spec §5.2, ruling 76-D13; phase 10 stage 3,
+/// decision C4). [`Accounts::load`] of the first three, [`Accounts::with_retired`] of the
+/// fourth, gives the same accounts back. Its `Debug` leaves the hashes out, and the hash file's
+/// text is zeroed when a record is dropped (`accountd` makes a new one after every change;
+/// final review M1).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Record {
     pub passwd: String,
     pub group: String,
     pub hashes: Zeroizing<String>,
+    pub retired: String,
 }
 
 impl core::fmt::Debug for Record {
@@ -408,6 +411,7 @@ impl core::fmt::Debug for Record {
             .field("passwd", &self.passwd)
             .field("group", &self.group)
             .field("hashes", &self.hashes.len())
+            .field("retired", &self.retired)
             .finish()
     }
 }
@@ -492,18 +496,26 @@ impl Accounts {
         })
     }
 
-    /// The numbers never given again in this boot (see [`Accounts::add_user`]).
+    /// The numbers never given again (see [`Accounts::add_user`]).
     pub fn retired(&self) -> &BTreeSet<u32> {
         &self.retired
     }
 
-    /// The accounts as the three files' texts (see [`Record`]); the retired numbers are not in
-    /// it.
+    /// The accounts with `retired` as the numbers never given again: those of a stored
+    /// [`Record`] (`files::parse_retired` of its `retired`; phase 10 stage 3, decision C5).
+    #[must_use]
+    pub fn with_retired(mut self, retired: BTreeSet<u32>) -> Accounts {
+        self.retired = retired;
+        self
+    }
+
+    /// The accounts as the four files' texts (see [`Record`]).
     pub fn record(&self) -> Record {
         Record {
             passwd: files::write_passwd(&self.users),
             group: files::write_group(&self.groups),
             hashes: Zeroizing::new(files::write_hashes(&self.hashes)),
+            retired: files::write_retired(&self.retired),
         }
     }
 
@@ -553,7 +565,7 @@ impl Accounts {
 
     /// Whether `n` may be a new user's uid or gid (phase 7.6, ruling 76-C8 K1): a person's
     /// number ([`FIRST_PERSON`] up to, not including, [`NOBODY`]), no user's uid, no group's
-    /// gid, and not retired in this boot.
+    /// gid, and not retired.
     fn free(&self, n: u32) -> bool {
         (FIRST_PERSON..NOBODY).contains(&n)
             && self.user_by_uid(n).is_none()
@@ -602,10 +614,10 @@ impl Accounts {
     /// its own name, and answers the user as stored (phase 7.6, ruling 76-C8 K1):
     ///
     /// - uid [`PICK`] (0) picks the smallest free n: from [`FIRST_PERSON`],
-    ///   below [`NOBODY`], no user's uid, no group's gid, not retired in this boot;
+    ///   below [`NOBODY`], no user's uid, no group's gid, not retired;
     /// - gid [`PICK`] makes the new group's gid the uid;
     /// - an explicit uid or gid that is not free in the same sense is [`Refused::Invalid`]
-    ///   (a system number, a taken one such as `admin`'s 10, or one retired in this boot);
+    ///   (a system number, a taken one such as `admin`'s 10, or one retired);
     /// - a name a user or a group has is [`Refused::Exists`], and so is a name a group lists
     ///   as a member (only a hand-made `etc/group` lists a name no user has; ruling
     ///   76-T2a-cv: the new user would come with those groups, `admin` among them).
@@ -615,7 +627,7 @@ impl Accounts {
     /// [`Refused::Invalid`]: the record with the new user must load back to exactly the users
     /// there were and the new one (phase 7.6 Task 2b, review I2).
     ///
-    /// The uid and the gid are retired: never given again in this boot. A refused add changes
+    /// The uid and the gid are retired: never given again. A refused add changes
     /// nothing and retires nothing.
     pub fn add_user(&mut self, mut user: User) -> Result<User, Refused> {
         let passwd = files::write_passwd(core::slice::from_ref(&user));

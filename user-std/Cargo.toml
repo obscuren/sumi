@@ -42,6 +42,7 @@ members = [
     "verifytest",
 ]
 default-members = [
+    "accountd",
     "consoled",
     "dispd",
     "elfcheck",

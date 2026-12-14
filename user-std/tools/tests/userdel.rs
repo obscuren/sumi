@@ -3,7 +3,7 @@
 
 mod common;
 use common::{Dir, run};
-use tools::system::{PERSISTENCE, system_refusal};
+use tools::system::system_refusal;
 
 const USERDEL: &str = env!("CARGO_BIN_EXE_userdel");
 
@@ -12,7 +12,7 @@ fn userdel_help_and_usage() {
     common::help_and_usage(USERDEL, "userdel");
     let d = Dir::new();
     let help = common::ok(USERDEL, &d, &["--help"], "");
-    assert!(help.contains(PERSISTENCE), "{help}");
+    assert!(!help.contains("until Kura"), "{help}");
     assert!(help.contains("-r"), "{help}");
 }
 

@@ -282,10 +282,6 @@ pub fn chmod_mode(spec: &str, old: u16) -> Result<u16, String> {
     Ok(mode)
 }
 
-/// The last line of every account tool and a sentence of its `--help` (phase 7.6 spec §5.2):
-/// the accounts are in memory only until Kura keeps them.
-pub const PERSISTENCE: &str = "(until the next start: accounts are kept in memory until Kura)";
-
 /// The home `privd` gives every user it adds (`privd::home_of`; the grant checks it).
 #[must_use]
 pub fn home_of(name: &str) -> String {

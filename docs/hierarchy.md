@@ -39,9 +39,12 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
 | `/etc` | settings people may read and change; public copies `/etc/passwd`, `/etc/group` (no hashes) | root, through `sudo`; `accountd` for its copies | Kura volume `etc` | phase 10 §10.2 [decided] |
+| `/etc/passwd`, `/etc/group` | the public copies of `accountd`'s record (`0644`), written at its every start and after each change; seeded on a new disk | `accountd` | Kura volume `etc` | phase 10 stage 3, decisions C4, C6 [decided] |
+| `/etc/console.conf` | the console settings (`0644`), seeded on a new disk from the image's `console.conf` | root, through `sudo` | Kura volume `etc` | phase 10 stage 3, decision C6 [decided] |
 | `/var/log` | logs, once a log service exists (created empty in phase 10) | the log service | Kura volume `var` | phase 10 §21.10 [proposal] |
 | `/var/state/NAME` | a service's ordinary state, readable by admins like any file | that service | Kura volume `var` | 2026-12-12 [proposal] |
 | `/var/private/NAME` | a service's **own storage** (`storage = own`): present only in that service's own view; empty in every other view, root's included | that service alone | Kura volume `service/NAME`, added to that view by `init` (Derive's `add`, Task 11) | phase 10 §10.1 [decided 2026-12-12; built in stage 3] |
+| `/var/private/accountd` | `accountd`'s record: `passwd`, `group`, `hashes`, `retired` (`0600`); a change goes through `NAME.new` and the empty marker `new.ready`; seeded on a new disk | `accountd` alone | Kura volume `service/accountd` | phase 10 stage 3, decisions C4–C6 [decided] |
 | `/var/lib` | *compatibility*: a view of `/var/state` for ported software | (as `/var/state`) | | phase 13 or later [proposal] |
 
 ## People's files and scratch

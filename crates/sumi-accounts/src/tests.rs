@@ -960,11 +960,54 @@ fn record_of_a_fresh_load_is_the_files() {
     assert_eq!(record.passwd, PASSWD);
     assert_eq!(record.group, group);
     assert_eq!(*record.hashes, hashes);
+    assert_eq!(record.retired, "");
     let shown = std::format!("{record:?}");
     assert!(
         !shown.contains(&phc) && !shown.contains("argon2id"),
         "{shown}"
     );
+}
+
+/// Phase 10 stage 3 (decision C5): the retired numbers' file is one number per line, ascending;
+/// a line that is no number, or not above the one before, is refused on its line.
+#[test]
+fn retired_round_trips() {
+    let set: std::collections::BTreeSet<u32> = [1004, 1003, 2000].into_iter().collect();
+    let text = files::write_retired(&set);
+    assert_eq!(text, "1003\n1004\n2000\n");
+    assert_eq!(files::parse_retired(&text), Ok(set));
+    assert_eq!(files::write_retired(&Default::default()), "");
+    assert_eq!(files::parse_retired(""), Ok(Default::default()));
+    for (bad, line) in [
+        ("1003\nbob\n", 2),
+        ("1003\n-1\n", 2),
+        ("x1003\n", 1),
+        ("1003\n1004\n1004\n", 3),
+        ("1004\n1003\n", 2),
+        ("1003 \n", 1),
+        ("99999999999\n", 1),
+    ] {
+        let e = files::parse_retired(bad).unwrap_err();
+        assert_eq!(e.line, line, "{bad:?}: {e}");
+    }
+}
+
+/// Phase 10 stage 3 (decision C5): the retired numbers survive a reload of the record, so a
+/// uid removed before a restart is never given again after it.
+#[test]
+fn retired_survives_a_load() {
+    let mut a = accounts_with("", "video:1002:\n");
+    assert_eq!(a.add_user(user("bob", 0, 0)).unwrap().uid, 1003);
+    a.remove_user("bob").unwrap();
+    let record = a.record();
+    assert_eq!(record.retired, "1003\n");
+    let retired = files::parse_retired(&record.retired).unwrap();
+    let mut back = Accounts::load(&record.passwd, &record.group, &record.hashes)
+        .unwrap()
+        .with_retired(retired);
+    assert_eq!(back.retired(), a.retired());
+    assert_eq!(back.record(), record);
+    assert_eq!(back.add_user(user("carol", 0, 0)).unwrap().uid, 1004);
 }
 
 /// A small seeded generator for [`record_round_trips`].
@@ -981,7 +1024,8 @@ impl Rng {
 }
 
 /// Spec §5.2 (ruling 76-D13): after random adds, removes, group changes and new hashes, the
-/// record loads back to the same accounts (the retired numbers aside: they are never in it).
+/// record loads back to the same accounts, the retired numbers too (phase 10 stage 3,
+/// decision C5).
 #[test]
 fn record_round_trips() {
     let names = [
@@ -1024,13 +1068,16 @@ fn record_round_trips() {
                 }
             }
             let record = a.record();
-            let back = Accounts::load(&record.passwd, &record.group, &record.hashes)
+            let retired = files::parse_retired(&record.retired)
                 .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:?}"));
+            let back = Accounts::load(&record.passwd, &record.group, &record.hashes)
+                .unwrap_or_else(|e| panic!("seed {seed} step {step}: {e:?}"))
+                .with_retired(retired);
             assert_eq!(back.users, a.users, "seed {seed} step {step}");
             assert_eq!(back.groups, a.groups, "seed {seed} step {step}");
             assert_eq!(back.hashes, a.hashes, "seed {seed} step {step}");
+            assert_eq!(back.retired, a.retired, "seed {seed} step {step}");
             assert_eq!(back.record(), record);
-            assert!(back.retired().is_empty());
         }
         assert!(
             added > 5 && removed > 5 && regrouped > 5,

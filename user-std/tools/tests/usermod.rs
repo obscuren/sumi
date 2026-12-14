@@ -3,7 +3,7 @@
 
 mod common;
 use common::{Dir, run};
-use tools::system::{PERSISTENCE, current_groups, groups_after, too_many_groups};
+use tools::system::{current_groups, groups_after, too_many_groups};
 
 const USERMOD: &str = env!("CARGO_BIN_EXE_usermod");
 
@@ -12,7 +12,7 @@ fn usermod_help_and_usage() {
     common::help_and_usage(USERMOD, "usermod");
     let d = Dir::new();
     let help = common::ok(USERMOD, &d, &["--help"], "");
-    assert!(help.contains(PERSISTENCE), "{help}");
+    assert!(!help.contains("until Kura"), "{help}");
 }
 
 /// `-aG` adds to the supplementary groups (the primary one is not among them: the caller

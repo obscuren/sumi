@@ -1,5 +1,7 @@
 //! The Kura disk on the Mac (phase 10 stage 2, Task B1): `cargo xtask kura-image` makes one,
-//! `cargo xtask kura-check` checks one, with the library the system reads it with.
+//! `cargo xtask kura-check` checks one, with the library the system reads it with. Every new
+//! disk is seeded (phase 10 stage 3, decision C6; [`Seed`]) with the accounts of the image it is
+//! booted with, as `accountd`'s record in its storage, and with `/etc`'s files.
 
 use password_hash::rand_core::{OsRng, RngCore};
 use std::fs::{self, File, TryLockError};
@@ -33,6 +35,35 @@ const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
 
 /// The directories a new pool's `var` volume starts with, each owned by 0/0 with mode 0o755.
 const VAR_DIRS: [&str; 3] = ["log", "state", "private"];
+
+/// `accountd`'s storage volume (`service/` and its name; phase 10 stage 3, Task 11), and its
+/// root's owner and mode.
+const ACCOUNTD_STORAGE: &str = "service/accountd";
+const STORAGE_ROOT: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o700,
+};
+/// The owner and mode of `accountd`'s storage files.
+const PRIVATE_FILE: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o600,
+};
+/// The owner and mode of `/etc`'s files.
+const PUBLIC_FILE: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o644,
+};
+
+/// What a new disk is seeded with (phase 10 stage 3, decision C6): the accounts files and the
+/// `console.conf` of the image it is booted with (`image::Image::seed`, read from that image's
+/// ramdisk), so a first boot finds `accountd`'s record in its storage and `/etc` filled.
+pub struct Seed {
+    pub accounts: crate::accounts::Files,
+    pub console_conf: Vec<u8>,
+}
 
 /// A disk in a file on the Mac.
 pub struct FileDisk {
@@ -139,9 +170,15 @@ fn all_zero(path: &Path) -> Result<bool, String> {
 }
 
 /// Makes the Kura disk at `path`: `bytes` long, a GPT with one pool partition, the system
-/// volumes, one commit. An existing Kura disk is kept (`fresh` false); a file that is not one
-/// and not all zeros is refused, and only `fresh` replaces it.
-pub fn make_image(path: &Path, bytes: u64, fresh: bool, now_ns: u64) -> Result<Made, String> {
+/// volumes, `seed` ([`write_seed`]), one commit. An existing Kura disk is kept (`fresh` false),
+/// unseeded; a file that is not one and not all zeros is refused, and only `fresh` replaces it.
+pub fn make_image(
+    path: &Path,
+    bytes: u64,
+    fresh: bool,
+    now_ns: u64,
+    seed: &Seed,
+) -> Result<Made, String> {
     if !fresh && path.exists() {
         if open_pool(path, Mode::ReadOnly).is_ok() {
             return Ok(Made::Kept);
@@ -198,8 +235,52 @@ pub fn make_image(path: &Path, bytes: u64, fresh: bool, now_ns: u64) -> Result<M
         pool.create(var, ROOT_OBJ, name.as_bytes(), ObjKind::Dir, root, now_ns)
             .map_err(|e| fail(&format!("var/{name}"), &e))?;
     }
+    write_seed(&mut pool, seed, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
     pool.commit(now_ns).map_err(|e| fail("commit", &e))?;
     Ok(Made::Made)
+}
+
+/// Writes `seed` into a new pool (decision C6): the volume `service/accountd` (`0/0/0o700`,
+/// as `kurafsd` makes a storage volume) with `passwd`, `group`, `hashes` and an empty
+/// `retired`, each `0/0/0o600`; and `passwd`, `group` and `console.conf` in the `etc` volume,
+/// each `0/0/0o644`.
+fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(), String> {
+    let a = &seed.accounts;
+    let storage = pool
+        .create_volume(
+            ACCOUNTD_STORAGE,
+            random16(),
+            VolumeKind::Service,
+            STORAGE_ROOT,
+            now_ns,
+        )
+        .map_err(|e| format!("volume {ACCOUNTD_STORAGE}: {e:?}"))?;
+    let etc = pool
+        .volume("etc")
+        .map_err(|e| format!("volume etc: {e:?}"))?
+        .ok_or("volume etc: missing")?;
+    let files: [(_, &str, &[u8], Owner); 7] = [
+        (storage, "passwd", a.passwd.as_bytes(), PRIVATE_FILE),
+        (storage, "group", a.group.as_bytes(), PRIVATE_FILE),
+        (storage, "hashes", a.hashes.as_bytes(), PRIVATE_FILE),
+        (storage, "retired", b"", PRIVATE_FILE),
+        (etc, "passwd", a.passwd.as_bytes(), PUBLIC_FILE),
+        (etc, "group", a.group.as_bytes(), PUBLIC_FILE),
+        (etc, "console.conf", &seed.console_conf, PUBLIC_FILE),
+    ];
+    for (vol, name, data, owner) in files {
+        let at = if vol == storage {
+            ACCOUNTD_STORAGE
+        } else {
+            "etc"
+        };
+        let obj = pool
+            .create(vol, ROOT_OBJ, name.as_bytes(), ObjKind::File, owner, now_ns)
+            .map_err(|e| format!("{at}/{name}: {e:?}"))?;
+        pool.write(vol, obj, 0, data, now_ns)
+            .map_err(|e| format!("{at}/{name}: {e:?}"))?;
+    }
+    Ok(())
 }
 
 /// The main checkout, given the workspace `root` and the output of
@@ -266,9 +347,14 @@ pub fn lock_run_disk(main: &Path) -> Result<File, String> {
 
 /// Makes sure `run/disk.img` under `main` is a Kura disk of this version: kept if it is one,
 /// else (a `SUMI` disk, a disk of an older format) renamed to `run/disk.img.old`, replacing an
-/// older one, and a new [`RUN_DISK_BYTES`] disk made. The path, and the message to print if
-/// the disk was replaced. Call with [`lock_run_disk`] held.
-pub fn keep_run_disk(main: &Path, now_ns: u64) -> Result<(PathBuf, Option<String>), String> {
+/// older one, and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image `run`
+/// boots: decision C6). The path, and the message to print if the disk was replaced. Call with
+/// [`lock_run_disk`] held.
+pub fn keep_run_disk(
+    main: &Path,
+    now_ns: u64,
+    seed: &Seed,
+) -> Result<(PathBuf, Option<String>), String> {
     let path = run_disk_path(main);
     let mut message = None;
     if path.exists() {
@@ -283,7 +369,7 @@ pub fn keep_run_disk(main: &Path, now_ns: u64) -> Result<(PathBuf, Option<String
             ));
         }
     }
-    make_image(&path, RUN_DISK_BYTES, false, now_ns)?;
+    make_image(&path, RUN_DISK_BYTES, false, now_ns, seed)?;
     Ok((path, message))
 }
 
@@ -303,7 +389,8 @@ pub fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// `cargo xtask kura-image [--fresh]`.
+/// `cargo xtask kura-image [--fresh]`: a new disk is seeded as the normal image `cargo xtask
+/// build` makes would seed it ([`crate::image::normal_seed`]).
 pub fn image_command(
     root: &Path,
     args: impl Iterator<Item = String>,
@@ -317,7 +404,8 @@ pub fn image_command(
         }
     }
     let path = root.join(KURA_IMAGE);
-    match make_image(&path, KURA_DISK_BYTES, fresh, now_ns())? {
+    let seed = crate::image::normal_seed(root)?;
+    match make_image(&path, KURA_DISK_BYTES, fresh, now_ns(), &seed)? {
         Made::Made => println!("kura: made {KURA_IMAGE} ({} MiB)", KURA_DISK_BYTES >> 20),
         Made::Kept => println!("kura: kept {KURA_IMAGE}"),
     }
@@ -377,7 +465,7 @@ mod tests {
     fn make_image_writes_a_clean_pool_with_the_system_volumes() {
         let p = temp("make");
         assert_eq!(
-            make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000),
+            make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()),
             Ok(Made::Made)
         );
         assert_eq!(std::fs::metadata(&p).unwrap().len(), KURA_DISK_BYTES);
@@ -388,6 +476,8 @@ mod tests {
             ("applications", VolumeKind::File),
             ("etc", VolumeKind::File),
             ("var", VolumeKind::File),
+            // The seed's (decision C6).
+            ("service/accountd", VolumeKind::Service),
         ]
         .into_iter()
         .map(|(n, k)| (n.to_string(), k))
@@ -399,11 +489,11 @@ mod tests {
     #[test]
     fn make_image_keeps_an_existing_pool() {
         let p = temp("keep");
-        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000).unwrap();
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap();
         let last = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
         let before = std::fs::read(&p).unwrap();
         assert_eq!(
-            make_image(&p, KURA_DISK_BYTES, false, 2_000_000_000),
+            make_image(&p, KURA_DISK_BYTES, false, 2_000_000_000, &seed()),
             Ok(Made::Kept)
         );
         assert_eq!(open_pool(&p, Mode::ReadOnly).unwrap().last_commit(), last);
@@ -414,7 +504,7 @@ mod tests {
     #[test]
     fn make_image_fresh_replaces_it() {
         let p = temp("fresh");
-        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000).unwrap();
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap();
         {
             let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
             let root = sumi_kurafs::Owner {
@@ -428,7 +518,7 @@ mod tests {
         }
         assert!(volumes(&p).iter().any(|(n, _)| n == "extra"));
         assert_eq!(
-            make_image(&p, KURA_DISK_BYTES, true, 2_000_000_000),
+            make_image(&p, KURA_DISK_BYTES, true, 2_000_000_000, &seed()),
             Ok(Made::Made)
         );
         assert!(!volumes(&p).iter().any(|(n, _)| n == "extra"));
@@ -441,7 +531,7 @@ mod tests {
         let files: [Vec<u8>; 2] = [b"SUMI".repeat(1 << 20), vec![0x5A; 1000]];
         for bytes in files {
             std::fs::write(&p, &bytes).unwrap();
-            let e = make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000).unwrap_err();
+            let e = make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap_err();
             assert!(e.contains("--fresh"), "{e}");
             assert!(e.contains(p.to_str().unwrap()), "{e}");
             assert!(std::fs::read(&p).unwrap() == bytes);
@@ -476,7 +566,7 @@ mod tests {
     fn new_pools_have_var_dirs() {
         use sumi_kurafs::{ObjKind, ROOT_OBJ};
         let p = temp("vardirs");
-        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000).unwrap();
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed()).unwrap();
         let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
         let var = pool.volume("var").unwrap().unwrap();
         for name in ["log", "state", "private"] {
@@ -488,6 +578,83 @@ mod tests {
             assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755), "{name}");
         }
         assert!(check_image(&p).unwrap().is_clean());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A seed of root alone (nothing to hash) and a `console.conf`.
+    fn seed() -> Seed {
+        Seed {
+            accounts: crate::accounts::files(&[], || [5; 16]).unwrap(),
+            console_conf: b"timezone = UTC0\n".to_vec(),
+        }
+    }
+
+    /// A seed of the test users (`user/testconf/accounts`) and a `console.conf`.
+    fn test_seed() -> Seed {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let accounts = crate::accounts::read(&root.join(crate::accounts::TEST)).unwrap();
+        Seed {
+            accounts: crate::accounts::files(&accounts, || [5; 16]).unwrap(),
+            console_conf: b"# the image's\ntimezone = UTC0\n".to_vec(),
+        }
+    }
+
+    /// The contents, uid, gid and mode of the file `name` in the root of volume `vol`.
+    fn file(pool: &mut KuraPool, vol: &str, name: &str) -> (Vec<u8>, u32, u32, u32) {
+        use sumi_kurafs::ROOT_OBJ;
+        let vol = pool
+            .volume(vol)
+            .unwrap()
+            .unwrap_or_else(|| panic!("no {vol}"));
+        let obj = pool.lookup(vol, ROOT_OBJ, name.as_bytes()).unwrap();
+        let obj = obj.unwrap_or_else(|| panic!("no {name}"));
+        let st = pool.stat(vol, obj).unwrap();
+        let mut buf = vec![0u8; st.size as usize + 1];
+        let n = pool.read(vol, obj, 0, &mut buf).unwrap();
+        buf.truncate(n);
+        (buf, st.uid, st.gid, st.mode)
+    }
+
+    /// Phase 10 stage 3, decision C6: a new disk holds `accountd`'s record in its storage, the
+    /// four files `0/0/0o600` (`retired` empty), and the public copies and `console.conf` in
+    /// `/etc`, `0o644`.
+    #[test]
+    fn seeded_pool_holds_the_record() {
+        let p = temp("seeded");
+        let seed = test_seed();
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed).unwrap();
+        assert!(check_image(&p).unwrap().is_clean());
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let storage = pool.volume("service/accountd").unwrap().unwrap();
+        let st = pool.stat(storage, sumi_kurafs::ROOT_OBJ).unwrap();
+        assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o700));
+        let kind = pool
+            .volumes()
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name == "service/accountd")
+            .map(|v| v.kind);
+        assert_eq!(kind, Some(VolumeKind::Service));
+        let a = &seed.accounts;
+        for (name, want) in [
+            ("passwd", a.passwd.as_bytes()),
+            ("group", a.group.as_bytes()),
+            ("hashes", a.hashes.as_bytes()),
+            ("retired", &b""[..]),
+        ] {
+            let got = file(&mut pool, "service/accountd", name);
+            assert!(got.0 == want, "{name}");
+            assert_eq!((got.1, got.2, got.3), (0, 0, 0o600), "{name}");
+        }
+        for (name, want) in [
+            ("passwd", a.passwd.as_bytes()),
+            ("group", a.group.as_bytes()),
+            ("console.conf", &seed.console_conf[..]),
+        ] {
+            let got = file(&mut pool, "etc", name);
+            assert!(got.0 == want, "{name}");
+            assert_eq!((got.1, got.2, got.3), (0, 0, 0o644), "{name}");
+        }
         std::fs::remove_file(&p).unwrap();
     }
 
@@ -525,7 +692,7 @@ mod tests {
         let sumi = b"SUMI".repeat(4 << 20 >> 2);
         std::fs::write(&disk, &sumi).unwrap();
         let old = std::fs::read(&disk).unwrap();
-        let (path, message) = keep_run_disk(&main, 1_000_000_000).unwrap();
+        let (path, message) = keep_run_disk(&main, 1_000_000_000, &seed()).unwrap();
         assert_eq!(path, disk);
         let message = message.unwrap();
         assert!(message.contains("run/disk.img.old"), "{message}");
@@ -538,7 +705,7 @@ mod tests {
         assert!(std::fs::read(disk.with_extension("img.old")).unwrap() == old);
         // An older .old is replaced.
         std::fs::write(&disk, b"again").unwrap();
-        keep_run_disk(&main, 2_000_000_000).unwrap();
+        keep_run_disk(&main, 2_000_000_000, &seed()).unwrap();
         assert_eq!(
             std::fs::read(disk.with_extension("img.old")).unwrap(),
             b"again"
@@ -549,10 +716,10 @@ mod tests {
     #[test]
     fn a_kura_run_disk_is_kept() {
         let main = temp_dir("kept-run");
-        let (disk, message) = keep_run_disk(&main, 1_000_000_000).unwrap();
+        let (disk, message) = keep_run_disk(&main, 1_000_000_000, &seed()).unwrap();
         assert_eq!(message, None);
         let before = std::fs::read(&disk).unwrap();
-        let (again, message) = keep_run_disk(&main, 2_000_000_000).unwrap();
+        let (again, message) = keep_run_disk(&main, 2_000_000_000, &seed()).unwrap();
         assert_eq!((again, message), (disk.clone(), None));
         assert!(std::fs::read(&disk).unwrap() == before);
         assert!(!disk.with_extension("img.old").exists());

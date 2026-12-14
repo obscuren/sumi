@@ -147,11 +147,12 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
-            // The kept disk, in the main checkout: locked until QEMU exits.
+            let image = image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
+            // The kept disk, in the main checkout: locked until QEMU exits; a new one is
+            // seeded with the image's accounts (decision C6).
             let main = kura::main_checkout(&root)?;
             let _disk_lock = kura::lock_run_disk(&main)?;
-            let (disk, message) = kura::keep_run_disk(&main, kura::now_ns())?;
+            let (disk, message) = kura::keep_run_disk(&main, kura::now_ns(), image.seed())?;
             if let Some(message) = message {
                 eprintln!("{message}");
             }
@@ -215,12 +216,13 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     }
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
-    image::build(&root, "", false, image::Ramdisk::Normal)?;
+    let image = image::build(&root, "", false, image::Ramdisk::Normal)?;
     kura::make_image(
         &root.join(qemu::DISK_IMAGE),
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
+        image.seed(),
     )?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
@@ -277,8 +279,9 @@ fn boot_name(prefix: &str, test: &str) -> String {
 
 /// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
 /// with a fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition
-/// holds a pool with the system volumes), [`kura::KURA_DISK_BYTES`] long.
-fn boot_files(root: &Path, name: &str) -> Result<Files, String> {
+/// holds a pool with the system volumes, seeded with `image`'s accounts and `console.conf`,
+/// decision C6), [`kura::KURA_DISK_BYTES`] long.
+fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
     let dir = Path::new(BOOTS_DIR).join(name);
     fs::create_dir_all(root.join(&dir))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -288,6 +291,7 @@ fn boot_files(root: &Path, name: &str) -> Result<Files, String> {
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
+        image.seed(),
     )?;
     Ok(files)
 }
@@ -366,10 +370,17 @@ impl<'a, F> Check<'a> for F where
 {
 }
 
-/// A test boot named `name`: `check` boots it in its [`Place`] and records its result in the
-/// outcome. An error from `check` (the files, QEMU not starting) fails the boot with that
-/// error. The serial output is echoed as it comes if `live`, else kept for the report.
-fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> BootTask<'a> {
+/// A test boot named `name` of `image` (its disk is seeded with that image's accounts:
+/// [`boot_files`]): `check` boots it in its [`Place`] and records its result in the outcome.
+/// An error from `check` (the files, QEMU not starting) fails the boot with that error. The
+/// serial output is echoed as it comes if `live`, else kept for the report.
+fn boot<'a>(
+    root: &'a Path,
+    live: bool,
+    name: String,
+    image: &'a image::Image,
+    check: impl Check<'a>,
+) -> BootTask<'a> {
     Box::new(move |spawner| {
         let started = Instant::now();
         let console = if live {
@@ -385,7 +396,7 @@ fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> 
             ok: true,
             placed: None,
         };
-        let result = boot_files(root, &outcome.name).and_then(|files| {
+        let result = boot_files(root, &outcome.name, image).and_then(|files| {
             let place = Place {
                 root,
                 files,
@@ -632,10 +643,11 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: "attached 12",
     },
     // The accounts service (plan 7d Task 2): root alone, as `cargo xtask test` never reads the
-    // owner's accounts (ruling K10).
+    // owner's accounts (ruling K10), from its storage on the boot's Kura disk, which xtask
+    // seeded with the image's record (phase 10 stage 3, decision C6).
     qemu::Step::Seen {
         tag: "accountd",
-        text: "1 users, 2 groups",
+        text: "1 users, 2 groups (from storage)",
     },
     // The system image's file service (phase 7.7 Task 3): `/sys`, and `/bin`.
     qemu::Step::Seen {
@@ -707,9 +719,10 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
         tag: "kurafsd",
         text: "1 homes (1 made)",
     },
+    // An empty storage in the pool in RAM: `/boot`'s record, saved there (decision C5).
     qemu::Step::Seen {
         tag: "accountd",
-        text: "1 users, 2 groups",
+        text: "1 users, 2 groups (from /boot, written to storage)",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -1146,7 +1159,7 @@ fn kurafstest_pattern(i: u64) -> u8 {
 /// failed; else what differed on the disk, a line each (none: the boot passed).
 fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
     // The one fresh image: neither boot below writes the disk file but QEMU.
-    let files = boot_files(place.root, name)?;
+    let files = boot_files(place.root, name, image)?;
     let boots = [
         ("boot 1 (write, cut)", KURA_BOOT_1, KURA_BOOT_1_FAIL_ON),
         ("boot 2 (read back)", KURA_BOOT_2, KURA_BOOT_2_FAIL_ON),
@@ -1762,7 +1775,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "4 users, 5 groups",
+        text: "4 users, 5 groups (from storage)",
     },
     // Phase 7.7 Task 3: the system image's file service, which the sessions' views keep
     // (`/sys`, `/bin`).
@@ -2202,7 +2215,7 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "4 users, 5 groups",
+        text: "4 users, 5 groups (from storage)",
     },
     qemu::Step::Expect {
         tag: "dispd",
@@ -2686,7 +2699,7 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "4 users, 5 groups",
+        text: "4 users, 5 groups (from storage)",
     },
     qemu::Step::Seen {
         tag: "kurafsd",
@@ -4217,10 +4230,6 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "u1.out: useradd: added bob (uid 1003); set a password with passwd bob",
-    },
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "u1.out: (until the next start: accounts are kept in memory until Kura)",
     },
     // u2: `passwd bob`: a box, then the new password twice (echo off, no checker line shows it).
     qemu::Step::Type("passwd bob > /tmp/u2.out\n"),
@@ -6932,7 +6941,7 @@ fn doom_boot<'a>(
     doom: &'a doom::Doom,
     image: &'a image::Image,
 ) -> BootTask<'a> {
-    boot(root, live, "doom".into(), move |_, place, o| {
+    boot(root, live, "doom".into(), image, move |_, place, o| {
         match doom_boot_check(place, image, doom) {
             Ok(summary) => o.pass(format!("xtask: doom boot passed ({summary})")),
             Err(e) => o.fail(format!("xtask: doom boot failed: {e}")),
@@ -7119,21 +7128,28 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
         qemu::Step::Type("exit\n"),
     ]);
     script.extend(FUDE_LOGOUT);
+    let image = &image;
     let ok = run_boots(
         1,
-        vec![boot(root, true, "fude-eye".into(), move |_, place, o| {
-            match monitored_login_boot(
-                place,
-                &image,
-                &script,
-                &fail_on(FUDE_BOOT_FAIL_ON),
-                FUDE_BOOT_TIMEOUT,
-            ) {
-                Ok(()) => o.pass("xtask: fude-eye done".into()),
-                Err(e) => o.fail(format!("xtask: fude-eye failed: {e}")),
-            }
-            Ok(())
-        })],
+        vec![boot(
+            root,
+            true,
+            "fude-eye".into(),
+            image,
+            move |_, place, o| {
+                match monitored_login_boot(
+                    place,
+                    image,
+                    &script,
+                    &fail_on(FUDE_BOOT_FAIL_ON),
+                    FUDE_BOOT_TIMEOUT,
+                ) {
+                    Ok(()) => o.pass("xtask: fude-eye done".into()),
+                    Err(e) => o.fail(format!("xtask: fude-eye failed: {e}")),
+                }
+                Ok(())
+            },
+        )],
     );
     Ok(if ok {
         ExitCode::SUCCESS
@@ -7182,7 +7198,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         doom,
     } = images;
     let mut boots = vec![
-        boot(root, live, "normal".into(), move |_, place, o| {
+        boot(root, live, "normal".into(), normal, move |_, place, o| {
             match normal_boot_check(place, normal) {
                 Ok(()) => o.pass("xtask: normal boot check passed".into()),
                 Err(e) => o.fail(format!("xtask: normal boot check failed: {e}")),
@@ -7190,28 +7206,46 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }),
         // Phase 10 stage 3, Task 10: the normal image on a disk with no Kura pool.
-        boot(root, live, "normal-nopool".into(), move |_, place, o| {
-            match normal_nopool_boot_check(place, normal) {
-                Ok(()) => o.pass("xtask: normal-nopool boot check passed".into()),
-                Err(e) => o.fail(format!("xtask: normal-nopool boot check failed: {e}")),
-            }
-            Ok(())
-        }),
-        boot(root, live, "services".into(), move |_, place, o| {
-            match services_boot_check(place, services) {
-                Ok(()) => o.pass("xtask: services boot passed".into()),
-                Err(e) => o.fail(format!("xtask: services boot failed: {e}")),
-            }
-            Ok(())
-        }),
-        boot(root, live, "consoles".into(), move |_, place, o| {
-            match consoles_boot_check(place, consoles) {
-                Ok(()) => o.pass("xtask: consoles boot passed".into()),
-                Err(e) => o.fail(format!("xtask: consoles boot failed: {e}")),
-            }
-            Ok(())
-        }),
-        boot(root, live, "login".into(), move |_, place, o| {
+        boot(
+            root,
+            live,
+            "normal-nopool".into(),
+            normal,
+            move |_, place, o| {
+                match normal_nopool_boot_check(place, normal) {
+                    Ok(()) => o.pass("xtask: normal-nopool boot check passed".into()),
+                    Err(e) => o.fail(format!("xtask: normal-nopool boot check failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        boot(
+            root,
+            live,
+            "services".into(),
+            services,
+            move |_, place, o| {
+                match services_boot_check(place, services) {
+                    Ok(()) => o.pass("xtask: services boot passed".into()),
+                    Err(e) => o.fail(format!("xtask: services boot failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        boot(
+            root,
+            live,
+            "consoles".into(),
+            consoles,
+            move |_, place, o| {
+                match consoles_boot_check(place, consoles) {
+                    Ok(()) => o.pass("xtask: consoles boot passed".into()),
+                    Err(e) => o.fail(format!("xtask: consoles boot failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
+        boot(root, live, "login".into(), login, move |_, place, o| {
             match login_boot_check(place, login) {
                 Ok(()) => o.pass("xtask: login boot passed".into()),
                 Err(e) => o.fail(format!("xtask: login boot failed: {e}")),
@@ -7219,16 +7253,22 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }),
         // Phase 7.6 Task 8: the login boot's privilege cases, in a boot of their own.
-        boot(root, live, "login-admin".into(), move |_, place, o| {
-            match login_admin_boot_check(place, login) {
-                Ok(()) => o.pass("xtask: login-admin boot passed".into()),
-                Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
-            }
-            Ok(())
-        }),
+        boot(
+            root,
+            live,
+            "login-admin".into(),
+            login,
+            move |_, place, o| {
+                match login_admin_boot_check(place, login) {
+                    Ok(()) => o.pass("xtask: login-admin boot passed".into()),
+                    Err(e) => o.fail(format!("xtask: login-admin boot failed: {e}")),
+                }
+                Ok(())
+            },
+        ),
     ];
     for (name, lines) in FUDE_BOOTS {
-        boots.push(boot(root, live, name.into(), move |_, place, o| {
+        boots.push(boot(root, live, name.into(), login, move |_, place, o| {
             match fude_boot_check(place, login, lines) {
                 Ok(()) => o.pass(format!("xtask: {name} boot passed")),
                 Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
@@ -7238,7 +7278,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
     }
     // Phase 7.6 Task 2c: the account tools, in boots of their own beside the fude boots.
     for (name, lines) in LOGIN_FUDE_BOOTS {
-        boots.push(boot(root, live, name.into(), move |_, place, o| {
+        boots.push(boot(root, live, name.into(), login, move |_, place, o| {
             match fude_boot_check(place, login, lines) {
                 Ok(()) => o.pass(format!("xtask: {name} boot passed")),
                 Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
@@ -7248,7 +7288,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
     }
     // Phase 10 stage 2, Tasks C1 and C2: Kura on Sumi, on a Kura disk of its own; two boots
     // with a cut between them, and the disk checked on the Mac.
-    boots.push(boot(root, live, "kura".into(), move |_, place, o| {
+    boots.push(boot(root, live, "kura".into(), kura, move |_, place, o| {
         match kura_boot_check(place, kura, "kura") {
             Ok(differences) if differences.is_empty() => {
                 o.pass("xtask: kura boot passed (two boots, the disk checks on the Mac)".into())
@@ -7590,7 +7630,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let live = jobs == 1;
 
     let mut tasks = service_boots(root, live, &images);
-    tasks.push(boot(root, live, "ktests".into(), move |spawner, place, o| {
+    tasks.push(boot(root, live, "ktests".into(), kt, move |spawner, place, o| {
         // The kernel lists the `should_panic` tests before it runs any: each one's boot is
         // added as soon as its line comes, to run beside this one.
         let mut add = |line: &str| {
@@ -7621,63 +7661,82 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         }
         Ok(())
     }));
-    tasks.push(boot(root, live, "blit-cost".into(), move |_, place, o| {
-        let cmdline = format!("ktest={BLIT_COST_TEST}");
-        let status = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        match check_blit_cost_boot(&status.output) {
-            Ok(line) => o.pass(format!("xtask: blit_cost {line}")),
-            Err(e) => o.fail(format!("xtask: copy-cost boot: {e}")),
-        }
-        o.ok &= status.success;
-        Ok(())
-    }));
-    tasks.push(boot(root, live, "sip-off".into(), move |_, place, o| {
-        let cmdline = format!("sumi.sip=off ktest={SIP_OFF_TEST}");
-        let sip_off = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        let passed = check_sip_off_boot(&sip_off.output)
-            .inspect_err(|e| o.note(format!("xtask: SIP-off boot: {e}")))
-            .is_ok();
-        o.ok &= sip_off.success && passed;
-        Ok(())
-    }));
-    tasks.push(boot(root, live, "ap-fail".into(), move |_, place, o| {
-        let cmdline = format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}");
-        let ap_fail = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        let passed = check_ap_fail_boot(&ap_fail.output)
-            .inspect_err(|e| o.note(format!("xtask: failed-AP boot: {e}")))
-            .is_ok();
-        o.ok &= ap_fail.success && passed;
-        Ok(())
-    }));
+    tasks.push(boot(
+        root,
+        live,
+        "blit-cost".into(),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("ktest={BLIT_COST_TEST}");
+            let status = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            match check_blit_cost_boot(&status.output) {
+                Ok(line) => o.pass(format!("xtask: blit_cost {line}")),
+                Err(e) => o.fail(format!("xtask: copy-cost boot: {e}")),
+            }
+            o.ok &= status.success;
+            Ok(())
+        },
+    ));
+    tasks.push(boot(
+        root,
+        live,
+        "sip-off".into(),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("sumi.sip=off ktest={SIP_OFF_TEST}");
+            let sip_off = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            let passed = check_sip_off_boot(&sip_off.output)
+                .inspect_err(|e| o.note(format!("xtask: SIP-off boot: {e}")))
+                .is_ok();
+            o.ok &= sip_off.success && passed;
+            Ok(())
+        },
+    ));
+    tasks.push(boot(
+        root,
+        live,
+        "ap-fail".into(),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}");
+            let ap_fail = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            let passed = check_ap_fail_boot(&ap_fail.output)
+                .inspect_err(|e| o.note(format!("xtask: failed-AP boot: {e}")))
+                .is_ok();
+            o.ok &= ap_fail.success && passed;
+            Ok(())
+        },
+    ));
     for (mode, hold) in [("hold", true), ("late", false)] {
         tasks.push(boot(
             root,
             live,
             format!("ap-panic-{mode}"),
+            kt,
             move |_, place, o| {
                 let cmdline = format!("{AP_PANIC_FLAG}={mode}");
                 let status = boot_ap_panic(place, kt, &cmdline)?;
@@ -7688,7 +7747,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
             },
         ));
     }
-    tasks.push(boot(root, live, "smp1".into(), move |_, place, o| {
+    tasks.push(boot(root, live, "smp1".into(), kt, move |_, place, o| {
         let cmdline = format!("ktest={SMP1_TEST}");
         let smp1 = boot_ktest(place, kt, &cmdline, 1, TEST_TIMEOUT, o, &mut |_| {})?;
         let passed = check_alone(&smp1.output, SMP1_TEST)
@@ -7710,7 +7769,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
             PANIC_REBOOT_BOOT,
         ),
     ] {
-        tasks.push(boot(root, live, name.into(), move |_, place, o| {
+        tasks.push(boot(root, live, name.into(), kt, move |_, place, o| {
             match panic_page_boot(place, kt, &cmdline, script) {
                 Ok(()) => o.pass(format!("xtask: {name} boot passed")),
                 Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
@@ -7788,26 +7847,32 @@ fn should_panic_boot<'a>(
     kt: &'a image::Image,
     name: String,
 ) -> BootTask<'a> {
-    boot(root, live, boot_name("panic", &name), move |_, place, o| {
-        let cmdline = format!("ktest={name}");
-        let status = boot_ktest(
-            place,
-            kt,
-            &cmdline,
-            qemu::CORES,
-            TEST_TIMEOUT,
-            o,
-            &mut |_| {},
-        )?;
-        let passed = panicked_as_expected(&status.output, &name);
-        if status.success && !passed {
-            o.note(format!(
-                "xtask: `{name}` exited successfully but did not report passing"
-            ));
-        }
-        o.ok &= status.success && passed;
-        Ok(())
-    })
+    boot(
+        root,
+        live,
+        boot_name("panic", &name),
+        kt,
+        move |_, place, o| {
+            let cmdline = format!("ktest={name}");
+            let status = boot_ktest(
+                place,
+                kt,
+                &cmdline,
+                qemu::CORES,
+                TEST_TIMEOUT,
+                o,
+                &mut |_| {},
+            )?;
+            let passed = panicked_as_expected(&status.output, &name);
+            if status.success && !passed {
+                o.note(format!(
+                    "xtask: `{name}` exited successfully but did not report passing"
+                ));
+            }
+            o.ok &= status.success && passed;
+            Ok(())
+        },
+    )
 }
 
 /// Checks the full boot's `ktest: <n> passed` summary line: `n` must be positive and equal the
@@ -7906,20 +7971,26 @@ fn ktest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     if runs != 1 {
         cmdline.push_str(&format!(" {REPEAT_WORD}={runs}"));
     }
-    let task = boot(&root, true, boot_name("ktest", &name), |_, place, o| {
-        let timeout = repeat_timeout(runs);
-        let status = boot_ktest(place, &image, &cmdline, cores, timeout, o, &mut |_| {})?;
-        let passed = check_repeat(&status.output, &name, runs)
-            .inspect_err(|e| o.note(format!("xtask: {e}")))
-            .is_ok();
-        o.ok &= status.success && passed;
-        if o.ok && runs == 1 {
-            o.pass(format!("xtask: {name} passed"));
-        } else if o.ok {
-            o.pass(format!("xtask: {name} passed {runs} times"));
-        }
-        Ok(())
-    });
+    let task = boot(
+        &root,
+        true,
+        boot_name("ktest", &name),
+        &image,
+        |_, place, o| {
+            let timeout = repeat_timeout(runs);
+            let status = boot_ktest(place, &image, &cmdline, cores, timeout, o, &mut |_| {})?;
+            let passed = check_repeat(&status.output, &name, runs)
+                .inspect_err(|e| o.note(format!("xtask: {e}")))
+                .is_ok();
+            o.ok &= status.success && passed;
+            if o.ok && runs == 1 {
+                o.pass(format!("xtask: {name} passed"));
+            } else if o.ok {
+                o.pass(format!("xtask: {name} passed {runs} times"));
+            }
+            Ok(())
+        },
+    );
     Ok(if run_boots(1, vec![task]) {
         ExitCode::SUCCESS
     } else {
