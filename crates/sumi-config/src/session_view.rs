@@ -12,6 +12,9 @@ use alloc::vec::Vec;
 
 /// The paths a session's view keeps. `/sys` and `/bin` are the system image, read-only
 /// (phase 7.7): the libraries a session's programs are linked to, and the image's programs.
+/// `/etc` and `/var` are `kurafsd`'s (phase 10 stage 3): the settings and the accounts' public
+/// copies, and the logs and state (`/var/private` shows empty: each service's storage is a
+/// volume of its own, added only to that service's view).
 pub const KEEP: &[&str] = &[
     "/boot",
     "/sys",
@@ -22,6 +25,8 @@ pub const KEEP: &[&str] = &[
     "/svc/log",
     "/tmp",
     "/home",
+    "/etc",
+    "/var",
     "/dev/rtc0",
 ];
 

@@ -371,9 +371,9 @@ impl Shared {
     /// and the image's shell if `accountd` has no such account or does not answer.
     fn root_account(&self) -> RootAccount {
         // The system's zone, for the `TZ` of a root program whose asker's is no rule.
-        let zone = sumi_config::console::load(
-            std::fs::read(sumi_config::console::PATH).map_err(|e| e.to_string()),
-        )
+        let zone = sumi_config::console::load(sumi_config::console::read_conf(|path| {
+            std::fs::read(path).map_err(|e| e.to_string())
+        }))
         .0
         .timezone;
         let looked_up = encode(|b| LookupUid { uid: 0 }.encode(b)).and_then(|mut req| {

@@ -32,8 +32,11 @@ use sumi_tz::Rule;
 
 use crate::ConfigError;
 
-/// Where the programs read the file, in their views.
+/// Where the image carries the file, in the programs' views (read when [`ETC_PATH`] is not).
 pub const PATH: &str = "/boot/etc/console.conf";
+/// Where the programs read it first: `kurafsd`'s `/etc` (phase 10 stage 3; xtask seeds a copy
+/// of the image's).
+pub const ETC_PATH: &str = "/etc/console.conf";
 /// The most bytes of it the programs read.
 pub const FILE_MAX: usize = 4096;
 /// The longest host name, in bytes.
@@ -91,6 +94,12 @@ const KEYS: [&str; 6] = [
     "test_crash_key",
     "scrollback",
 ];
+
+/// The file's bytes through `read` (a program's read of a path): [`ETC_PATH`]'s, or on any error
+/// [`PATH`]'s (the image's, before `/etc` has one), whose error is then the one given.
+pub fn read_conf(read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    read(ETC_PATH).or_else(|_| read(PATH))
+}
 
 /// The settings in the file's bytes (or why it could not be read), and the lines to log: one
 /// per line that could not be used (`console.conf:<line>: <reason>`), or one saying the

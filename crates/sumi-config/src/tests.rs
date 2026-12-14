@@ -2116,6 +2116,8 @@ fn logind_is_configured() {
                 "/svc",
                 "/tmp",
                 "/home",
+                "/etc",
+                "/var",
                 "/dev",
                 "/admin/accounts/verify",
                 "/admin/display/marks"
@@ -2166,6 +2168,8 @@ fn privd_is_configured() {
                 "/svc",
                 "/tmp",
                 "/home",
+                "/etc",
+                "/var",
                 "/dev",
                 "/admin/devices",
                 "/admin/accounts",
@@ -2589,6 +2593,30 @@ fn random_texts_never_panic() {
     assert!(parsed > 500, "only {parsed} texts parsed");
 }
 
+/// Phase 10 stage 3 (Task 13): the settings are read from `/etc/console.conf` first, and from
+/// the image's `/boot/etc/console.conf` when that cannot be read.
+#[test]
+fn read_conf_prefers_etc() {
+    use crate::console::{ETC_PATH, PATH, read_conf};
+    assert_eq!(
+        (ETC_PATH, PATH),
+        ("/etc/console.conf", "/boot/etc/console.conf")
+    );
+    let both = |p: &str| match p {
+        ETC_PATH => Ok(b"hostname = etc\n".to_vec()),
+        PATH => Ok(b"hostname = boot\n".to_vec()),
+        _ => Err("no".to_string()),
+    };
+    assert_eq!(read_conf(both), Ok(b"hostname = etc\n".to_vec()));
+    let boot_only = |p: &str| match p {
+        PATH => Ok(b"hostname = boot\n".to_vec()),
+        _ => Err(format!("{p}: not found")),
+    };
+    assert_eq!(read_conf(boot_only), Ok(b"hostname = boot\n".to_vec()));
+    let neither = |p: &str| Err(format!("{p}: not found"));
+    assert_eq!(read_conf(neither), Err(format!("{PATH}: not found")));
+}
+
 /// The console settings file (`/boot/etc/console.conf`, plan 7c ruling H22): every key, the
 /// defaults, and the files the ramdisks carry.
 #[test]
@@ -2994,7 +3022,16 @@ fn session_keeps_sys_and_bin() {
     let (bare, missing) = keeps(|_| Vec::new());
     assert_eq!(
         bare,
-        ["/boot", "/sys", "/bin", "/svc/accounts", "/tmp", "/home"]
+        [
+            "/boot",
+            "/sys",
+            "/bin",
+            "/svc/accounts",
+            "/tmp",
+            "/home",
+            "/etc",
+            "/var"
+        ]
     );
     assert_eq!(
         missing,
@@ -3030,6 +3067,32 @@ fn session_keeps_sys_and_bin() {
                 "{keep} is not in logind's view: {:?}",
                 logind.ns
             );
+        }
+    }
+}
+
+/// Phase 10 stage 3 (Task 13, decision C8): a session keeps `/etc` and `/var` (`kurafsd`'s)
+/// whatever else is bound, neither is optional, and both are in `logind`'s and `privd`'s views
+/// in the shipped and login configurations (`session_keeps_sys_and_bin` and
+/// `privd_view_covers_the_session_keep_list` check the rest of the list).
+#[test]
+fn session_keeps_etc_and_var() {
+    use session_view::{KEEP, OPTIONAL, keeps};
+    for path in ["/etc", "/var"] {
+        assert!(KEEP.contains(&path), "{path}");
+        assert!(!OPTIONAL.iter().any(|&(_, _, p)| p == path), "{path}");
+        assert!(keeps(|_| Vec::new()).0.contains(&path), "{path}");
+    }
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+    ] {
+        let config = parse(text).unwrap();
+        for name in ["logind", "privd"] {
+            let node = config.nodes.iter().find(|n| n.name == name).unwrap();
+            for path in ["/etc", "/var"] {
+                assert!(node.ns.iter().any(|p| p == path), "{name}: {:?}", node.ns);
+            }
         }
     }
 }

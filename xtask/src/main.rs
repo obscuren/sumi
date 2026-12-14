@@ -4215,6 +4215,27 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
         tag: "checker",
         text: "a0.out: /tmp",
     },
+    // e1, e2 (phase 10 stage 3, Task 13): a session's view keeps `/etc` and `/var`, kurafsd's:
+    // the accounts' public copy (`test`, uid 1000), and `/var`'s three directories, `private`
+    // empty (each service's storage is a volume of its own, added only to that service's view).
+    qemu::Step::Type("cat /etc/passwd > /tmp/e1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e1.out: test:1000:1000:",
+    },
+    qemu::Step::Type("ls /var > /tmp/e2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e2.out: log",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e2.out: private",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e2.out: state",
+    },
     // u1: `useradd bob`: the box (`prompt on 2`, then `shelltest`'s password), `privd`'s outcome
     // line, the tool's own lines. The box's words are host-tested (`Wanted::words`; pre-flight A4).
     qemu::Step::Type("useradd bob > /tmp/u1.out\n"),
