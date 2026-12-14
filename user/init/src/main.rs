@@ -68,10 +68,10 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, PROCESS_LIST_RIGHTS, Packet, SIG_EXITED,
-    SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, channel_create, clock_get,
-    debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_info,
-    job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm, vmo_create,
-    vmo_freeze, vmo_read, vmo_write, wait_async,
+    WAIT_FOREVER, bootstrap, channel_create, clock_get, debug_format, debug_write, file,
+    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, port_create,
+    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
+    wait_async,
 };
 use sumi_supervise::{AfterPacket, after_packet};
 
@@ -449,12 +449,15 @@ fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
     }
 }
 
-/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until `h` is readable or its peer
-/// closed, or until `deadline_ns` (`TimedOut`), serving `/boot` meanwhile: the child a start
-/// waits for (`kurafsd`, answering a storage step) may be reading `/boot` as it starts, and
-/// without this both would wait until the deadline. Every other packet is held, in order, for
-/// the loop, which takes them before it waits again. A packet of an earlier wait that timed out
-/// may end this one early; its caller looks at `h` again. The deadline holds under steady
+/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until one of `signals` is asserted
+/// on `h` (a reply's channel end readable or its peer closed; a child's process exited, for
+/// `Children::stop_all`, shutdown Task 5), or until `deadline_ns` (`TimedOut`), serving `/boot`
+/// meanwhile: the child a start waits for (`kurafsd`, answering a storage step) may be reading
+/// `/boot` as it starts, as a child asked to stop may as it stops, and without this both would
+/// wait until the deadline. Every other packet is held, in order, for the loop, which takes
+/// them before it waits again (a stopped child's exit packet among them: `Children::packet`
+/// finds no instance for it). A packet of an earlier wait that timed out may end this one
+/// early; its caller looks at `h` again. The deadline holds under steady
 /// `/boot` traffic (`port_wait` answers a queued packet even past it): once the clock is at or
 /// past it, the packet in hand is served or held and the wait ends `TimedOut`
 /// ([`after_packet`]).
@@ -463,9 +466,10 @@ fn serve_until(
     serving: &RefCell<(Server, Boot<'_>)>,
     held: &RefCell<VecDeque<Packet>>,
     h: Handle,
+    signals: u32,
     deadline_ns: u64,
 ) -> Result<(), Error> {
-    wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, WAIT_KEY)?;
+    wait_async(h, signals, port, WAIT_KEY)?;
     loop {
         let packet = port_wait(port, deadline_ns)?;
         let next = after_packet(packet.key == WAIT_KEY, clock_get(), deadline_ns);
@@ -604,7 +608,9 @@ fn main() -> i64 {
     let nodes = config(&tree, log);
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
-    let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);
+    let wait = |h: Handle, signals: u32, deadline_ns: u64| {
+        serve_until(port, &serving, &held, h, signals, deadline_ns)
+    };
     let ctx = Ctx {
         log,
         job: system,

@@ -7,6 +7,10 @@
 //!   order.
 //! - [`stop`] kills a child's job and waits for it to end; [`after_exit`] cleans up after an
 //!   instance (its job must hold nothing within 1 s, else the `still holds` line).
+//! - Every child gets the start handle `lifecycle`, one end of a channel of its own; its
+//!   supervisor keeps the other in [`Running::lifecycle`] (shutdown spec §6.2;
+//!   [`crate::lifecycle`] is the child's side). [`Children::stop_all`] is the polite stop:
+//!   `STOP` on it, then up to the child's `stop_wait` for the exit, then the kill.
 //! - [`Children`] is the loop helper: one supervisor's children on the caller's port, one
 //!   timer set to [`Supervisor::next_deadline`], and the [`Action`]s applied in order. Its
 //!   [`Hooks`] let a supervisor do more around each instance (`devd` builds a driver's
@@ -41,18 +45,21 @@ use sumi_config::{
 };
 use sumi_ns::admission::node_publication;
 use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::lifecycle::Stop as LifecycleStop;
 use sumi_proto::storage::{self, OpenStorage};
 use sumi_proto::{NOT_DIR, OK, Status, from_error, kind};
 use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
 
 use crate::{
-    Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_SIGNALED, STATUS_EXITED,
-    STATUS_KILLED, channel_create, channel_write, clock_get, deadline_after, debug_format, file,
-    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, ns, process_status,
-    quota_create, rights, spawn, timer_cancel, timer_create, timer_set, wait_async, wait_one,
+    Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED,
+    SIG_READABLE, SIG_SIGNALED, STATUS_EXITED, STATUS_KILLED, channel_create, channel_write,
+    clock_get, deadline_after, debug_format, file, handle_close, handle_duplicate, job_create,
+    job_info, job_kill, job_usage, ns, process_status, quota_create, rights, spawn, timer_cancel,
+    timer_create, timer_set, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
+const S: u64 = 1_000 * MS;
 /// How long one request to the namespace service or `/boot` may take (carried item 7).
 pub const REQUEST_NS: u64 = 5_000 * MS;
 /// How long each storage step waits for `kurafsd` (phase 10 stage 3, decision C1): opening
@@ -141,16 +148,18 @@ pub struct Ctx<'a> {
     /// is published by then: `sumi-config` wants an earlier node to publish it) and kept;
     /// opened again once if its server is gone (`kurafsd` restarted). Starts as `None`.
     pub storage: Cell<Option<Handle>>,
-    /// How it waits for a reply from a child it started (the storage steps wait for
-    /// `kurafsd`); `None` waits with `wait_one`. `init` serves `/boot` meanwhile, which that
-    /// child may be reading as it starts: a plain wait would hold both up until the deadline.
+    /// How it waits for a child it started: for a reply (the storage steps wait for
+    /// `kurafsd`) and for an exit ([`Children::stop_all`]); `None` waits with `wait_one`.
+    /// `init` serves `/boot` meanwhile, which that child may be reading as it starts or as it
+    /// stops: a plain wait would hold both up until the deadline.
     pub wait: Option<&'a Waiter<'a>>,
 }
 
-/// How a supervisor waits for a child ([`Ctx::wait`]): until the channel end `h` is readable
-/// or its peer closed, or until the clock reaches `deadline_ns` (`TimedOut`), doing its own
-/// work meanwhile. It may return early: the caller looks at `h` again and waits again.
-pub type Waiter<'a> = dyn Fn(Handle, u64) -> Result<(), Error> + 'a;
+/// How a supervisor waits for a child ([`Ctx::wait`]): `wait(h, signals, deadline_ns)` waits
+/// until one of `signals` is asserted on `h` (a channel end readable or its peer closed, a
+/// process exited), or until the clock reaches `deadline_ns` (`TimedOut`), doing its own work
+/// meanwhile. It may return early: the caller looks at `h` again and waits again.
+pub type Waiter<'a> = dyn Fn(Handle, u32, u64) -> Result<(), Error> + 'a;
 
 /// Where a supervisor's programs come from instead of `/boot` ([`Ctx::elf`]): a memory object
 /// holding the file at a `/boot` path.
@@ -180,6 +189,9 @@ pub struct Running {
     pub process: Handle,
     /// The port key its exit is watched under.
     pub key: u64,
+    /// The supervisor's end of its lifecycle channel (the child's is its start handle
+    /// `lifecycle`): [`Children::stop_all`] writes `STOP` on it. Closed by [`after_exit`].
+    pub lifecycle: Handle,
 }
 
 /// Why a child could not be started: the step of spec §12.2 that failed, and its status.
@@ -345,6 +357,7 @@ pub fn start_child(
         elf: None,
         job: None,
         leaf: None,
+        lifecycle: None,
     };
     let result = start_steps(ctx, node, held, &mut boot, &mut made);
     let failed = |boot: &Bootstrap, made: Made, e: StartError| {
@@ -353,8 +366,8 @@ pub fn start_child(
         made.discard();
         Err(e)
     };
-    let (job, elf) = match (result, made.job, made.elf) {
-        (Ok(()), Some(job), Some(elf)) => (job, elf),
+    let (job, elf, lifecycle) = match (result, made.job, made.elf, made.lifecycle) {
+        (Ok(()), Some(job), Some(elf), Some(lifecycle)) => (job, elf, lifecycle),
         (Err(e), ..) => return failed(&boot, made, e),
         (Ok(()), ..) => return failed(&boot, made, kernel("job")(Error::Invalid)),
     };
@@ -383,7 +396,7 @@ pub fn start_child(
         Err(e) => {
             close(&boot.handles);
             let _ = job_kill(job);
-            close(&[job]);
+            close(&[job, lifecycle]);
             return Err(kernel("spawn")(e));
         }
     };
@@ -397,13 +410,14 @@ pub fn start_child(
             job,
             process,
             key,
+            lifecycle,
         }),
         Err(e) => {
             if let Ok(p) = kept {
                 close(&[p]);
             }
             let _ = job_kill(job);
-            close(&[job]);
+            close(&[job, lifecycle]);
             Err(kernel("watch")(e))
         }
     }
@@ -426,11 +440,12 @@ fn hold_reserve(ctx: &Ctx, node: &Node) -> Result<Handle, StartError> {
 }
 
 /// What [`start_steps`] made for an instance besides its bootstrap handles: its program's
-/// ELF, its job, and its leaf job if it has one.
+/// ELF, its job, its leaf job if it has one, and the supervisor's end of its lifecycle channel.
 struct Made {
     elf: Option<Handle>,
     job: Option<Handle>,
     leaf: Option<Handle>,
+    lifecycle: Option<Handle>,
 }
 
 impl Made {
@@ -446,6 +461,9 @@ impl Made {
         }
         if let Some(leaf) = self.leaf {
             close(&[leaf]);
+        }
+        if let Some(lifecycle) = self.lifecycle {
+            close(&[lifecycle]);
         }
     }
 }
@@ -672,25 +690,34 @@ fn start_steps(
         }
         boot.push("name", theirs);
     }
+    // 6a. Its lifecycle channel (shutdown spec §6.2): its end as `lifecycle`, ours kept.
+    let (ours, theirs) = channel_create().map_err(kernel("lifecycle"))?;
+    made.lifecycle = Some(ours);
+    boot.push(crate::lifecycle::NAME, theirs);
     Ok(())
 }
 
-/// Waits as `ctx` says ([`Ctx::wait`]) until `h` is readable or its peer closed, or until
+/// Waits as `ctx` says ([`Ctx::wait`]) until one of `signals` is asserted on `h`, or until
 /// `deadline_ns`.
-fn wait_for(ctx: &Ctx, h: Handle, deadline_ns: u64) -> Result<(), Error> {
+fn wait_for(ctx: &Ctx, h: Handle, signals: u32, deadline_ns: u64) -> Result<(), Error> {
     match ctx.wait {
-        Some(wait) => wait(h, deadline_ns),
-        None => ns::wait_readable(h, deadline_ns),
+        Some(wait) => wait(h, signals, deadline_ns),
+        None => wait_one(h, signals, deadline_ns).map(drop),
     }
 }
+
+/// The signals a wait for a reply on a channel end waits for.
+const REPLY_SIGNALS: u32 = SIG_READABLE | SIG_PEER_CLOSED;
 
 /// Opens `path` through `dir`, waiting for `kurafsd` at most [`STORAGE_WAIT_NS`] as `ctx`
 /// says: the storage node (step 1), or a child's storage through its view (step 4, which must
 /// be a directory: `dir_only`).
 fn open_waiting(ctx: &Ctx, dir: Handle, path: &str, dir_only: bool) -> Result<Handle, StartError> {
     let deadline = deadline_after(STORAGE_WAIT_NS);
-    let (conn, got) = ns::open_with(dir, path, 0, 0, deadline, |h, d| wait_for(ctx, h, d))
-        .map_err(protocol("storage"))?;
+    let (conn, got) = ns::open_with(dir, path, 0, 0, deadline, |h, d| {
+        wait_for(ctx, h, REPLY_SIGNALS, d)
+    })
+    .map_err(protocol("storage"))?;
     if dir_only && got != kind::DIR {
         close(&[conn]);
         return Err(protocol("storage")(NOT_DIR));
@@ -748,7 +775,7 @@ fn storage_request(ctx: &Ctx, conn: Handle, name: &str) -> Result<Handle, Status
     let deadline = deadline_after(STORAGE_WAIT_NS);
     let answer =
         crate::call::wait_reply_with(conn, txid, &mut reply, &mut handles, deadline, |h, d| {
-            wait_for(ctx, h, d)
+            wait_for(ctx, h, REPLY_SIGNALS, d)
         })
         .map_err(from_error)
         .and_then(|info| {
@@ -832,7 +859,8 @@ pub fn stop(running: &Running) {
 /// left running there ends too), polls the job's usage every 20 ms for up to 1 s until no
 /// process, thread or frame is left (teardown can trail the exit on another core), logs
 /// `<name>'s job still holds …` if something is (kernel bytes shown, not checked), and closes
-/// the job and the process handle. Returns how the instance ended.
+/// the job, the process handle and the supervisor's end of its lifecycle channel. Returns how
+/// the instance ended.
 pub fn after_exit(ctx: &Ctx, name: &str, running: Running) -> ProcessStatus {
     let _ = job_kill(running.job);
     let deadline = deadline_after(DRAIN_NS);
@@ -853,7 +881,7 @@ pub fn after_exit(ctx: &Ctx, name: &str, running: Running) -> ProcessStatus {
         Err(e) => ctx.log(format_args!("{name}'s job usage unreadable: {e:?}")),
     }
     let status = process_status(running.process).unwrap_or_default();
-    close(&[running.job, running.process]);
+    close(&[running.job, running.process, running.lifecycle]);
     status
 }
 
@@ -864,6 +892,26 @@ pub fn sleep(ns: u64) {
             let _ = wait_one(t, SIG_SIGNALED, deadline_after(ns + STOP_NS));
         }
         close(&[t]);
+    }
+}
+
+/// Waits as `ctx` says ([`Ctx::wait`]) for `process` to exit, until `deadline_ns`: whether it
+/// has. A wait that returns early (`init`'s may) is waited again; one that fails other than by
+/// the deadline falls back to `wait_one`.
+fn wait_exit(ctx: &Ctx, process: Handle, deadline_ns: u64) -> bool {
+    let has_exited = || wait_one(process, SIG_EXITED, 0).is_ok();
+    loop {
+        if has_exited() {
+            return true;
+        }
+        if clock_get() >= deadline_ns {
+            return false;
+        }
+        match wait_for(ctx, process, SIG_EXITED, deadline_ns) {
+            Ok(()) => {}
+            Err(Error::TimedOut) => return has_exited(),
+            Err(_) => return wait_one(process, SIG_EXITED, deadline_ns).is_ok(),
+        }
     }
 }
 
@@ -1037,6 +1085,62 @@ impl Children {
             Some(Some(running)) => job_kill(running.job).is_ok(),
             _ => false,
         }
+    }
+
+    /// The polite stop (shutdown spec §6.4): stops every running child, last started first
+    /// ([`Supervisor::stop_all`]), and from then on starts and restarts nothing. For each: writes
+    /// `STOP { reason }` (`reason` a `sumi_proto::power` action) on its lifecycle channel,
+    /// waits for its exit up to its `stop_wait` ([`Node::stop_wait_s`]) through [`Ctx::wait`]
+    /// (so `init` keeps serving `/boot`; others wait with `wait_one`), and kills its job at the
+    /// deadline. Then [`Hooks::ended`] and [`after_exit`] as for any end, and one line:
+    /// `stopped {name} ({how}) in {ms} ms`, or `{name} did not stop within {s} s; killed`. A
+    /// child that has already exited (its exit packet not handled yet) is found at once, never
+    /// waited for. A child that is not running (ended, waiting for a restart, given up on) is
+    /// not named.
+    ///
+    /// The exit packets of the children it stopped may still come on `ctx.port` (or, for
+    /// `init`, from what its wait held): [`Children::packet`] finds no instance for them and
+    /// does nothing.
+    pub fn stop_all(&mut self, ctx: &Ctx, reason: u8) {
+        self.stop_all_with(ctx, reason, &mut NoHooks);
+    }
+
+    /// [`Children::stop_all`] with `hooks` (`devd`'s drivers).
+    pub fn stop_all_with(&mut self, ctx: &Ctx, reason: u8, hooks: &mut impl Hooks) {
+        for i in self.supervisor.stop_all() {
+            let Some(running) = self.running[i].take() else {
+                continue;
+            };
+            let node = &self.nodes[i];
+            let began = clock_get();
+            let mut msg = [0u8; HEADER_LEN + 1];
+            // A child gone already, or one whose channel is full, is waited for all the same.
+            if let Ok(n) = (LifecycleStop { reason }).encode(&mut msg) {
+                let _ = channel_write(running.lifecycle, &msg[..n], &[]);
+            }
+            let deadline = began.saturating_add(u64::from(node.stop_wait_s) * S);
+            let exited = wait_exit(ctx, running.process, deadline);
+            let took = clock_get().saturating_sub(began) / MS;
+            if !exited {
+                stop(&running);
+            }
+            hooks.ended(ctx, i, node);
+            let status = after_exit(ctx, &node.name, running);
+            if exited {
+                ctx.log(format_args!(
+                    "stopped {} ({}) in {took} ms",
+                    node.name,
+                    How(status)
+                ));
+            } else {
+                ctx.log(format_args!(
+                    "{} did not stop within {} s; killed",
+                    node.name, node.stop_wait_s
+                ));
+            }
+        }
+        // Nothing waits for a restart any more: the timer is cancelled.
+        self.arm(ctx.port);
     }
 
     /// Child `i`'s instance ended: cleans up, logs, and asks the policy.

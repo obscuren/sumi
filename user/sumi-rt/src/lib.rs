@@ -5,8 +5,8 @@
 //! allocator), an allocator of addresses for mappings ([`vm`]), the request-reply helper
 //! ([`call`]), the namespace client ([`ns`]), the file client ([`file`]), the serving helper
 //! ([`serve`]), the privilege service's client ([`privilege`]), the child-starting code of
-//! supervisors ([`supervise`]), the driver library ([`driver`]) and the log reader's records
-//! ([`log`]).
+//! supervisors ([`supervise`]) and the lifecycle channel their children get ([`lifecycle`]),
+//! the driver library ([`driver`]) and the log reader's records ([`log`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
@@ -45,6 +45,7 @@ pub mod driver;
 pub mod file;
 #[cfg(not(feature = "std"))]
 pub mod heap;
+pub mod lifecycle;
 pub mod log;
 pub mod ns;
 pub mod privilege;
@@ -251,6 +252,12 @@ pub fn bootstrap() -> Bootstrap {
         // Relaxed: only the handle value passes through it (see `ns::root`).
         ns::ROOT.store(h.0, Ordering::Relaxed);
     }
+    // So does the lifecycle channel's end, where `lifecycle::take` finds it.
+    if let Some(i) = boot.index(lifecycle::NAME) {
+        let h = core::mem::replace(&mut boot.handles[i], Handle(0));
+        // Relaxed: as `ns` above.
+        lifecycle::HANDLE.store(h.0, Ordering::Relaxed);
+    }
     boot
 }
 
@@ -261,10 +268,14 @@ impl Bootstrap {
     /// names one handle. Taking `debug_log` also makes it the handle the panic handler reports
     /// through.
     ///
-    /// `ns` is [`ns::root`]'s: taking it here takes it there.
+    /// `ns` is [`ns::root`]'s and `lifecycle` [`lifecycle::take`]'s: taking one here takes it
+    /// there.
     pub fn take(&mut self, name: &str) -> Option<Handle> {
         if name == "ns" {
             return ns::root();
+        }
+        if name == lifecycle::NAME {
+            return lifecycle::take();
         }
         let i = self.index(name)?;
         let h = core::mem::replace(&mut self.handles[i], Handle(0));

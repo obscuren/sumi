@@ -415,6 +415,11 @@ pub enum Step<'a> {
     /// comes again after an event, in any order with the steps around it (task 4 review M10:
     /// a dialogue's mark after `dispd` restarts).
     SeenAfter { tag: &'a str, text: &'a str },
+    /// Like `Seen` (it holds no order up), but for lines `(tag, text)` that must come in this
+    /// order, each after the one before, other lines between them: met at the last (shutdown
+    /// Task 5: one supervisor's stops, last started first). A line out of turn counts for
+    /// nothing.
+    InOrder(&'a [(&'a str, &'a str)]),
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
@@ -727,6 +732,8 @@ struct Script<'a> {
     next: usize,
     /// Which steps are met (the `Seen` ones in any order).
     met: Vec<bool>,
+    /// For each `InOrder` step, how many of its lines have come (0 for any other step).
+    in_order: Vec<usize>,
     fail_on: &'a [(&'a str, &'a str)],
     /// How many more of the kernel's `PANIC` lines may pass without failing the run: one if
     /// the script allows a panic (ruling F11: only the panic page's boots, which panic on
@@ -745,6 +752,7 @@ impl<'a> Script<'a> {
             steps,
             next: 0,
             met: vec![false; steps.len()],
+            in_order: vec![0; steps.len()],
             fail_on,
             panics_allowed: usize::from(allow_panic),
             forbidden: Vec::new(),
@@ -759,7 +767,7 @@ impl<'a> Script<'a> {
     fn skip_met(&mut self) {
         loop {
             match self.steps.get(self.next) {
-                Some(Step::Seen { .. } | Step::SeenAfter { .. }) => {}
+                Some(Step::Seen { .. } | Step::SeenAfter { .. } | Step::InOrder(_)) => {}
                 Some(Step::Await { .. }) if self.met[self.next] => {}
                 Some(&Step::Forbid { tag, text }) => {
                     self.forbidden.push((tag, text));
@@ -805,6 +813,13 @@ impl<'a> Script<'a> {
                 && matches(line, tag, text)
             {
                 self.met[i] = true;
+            }
+            if let Step::InOrder(lines) = step
+                && let Some(&(tag, text)) = lines.get(self.in_order[i])
+                && matches(line, tag, text)
+            {
+                self.in_order[i] += 1;
+                self.met[i] = self.in_order[i] == lines.len();
             }
             // Reached: `next` has passed it.
             if let Step::SeenAfter { tag, text } = step
@@ -992,7 +1007,10 @@ impl<'a> Script<'a> {
                     && (i == self.next
                         || matches!(
                             step,
-                            Step::Seen { .. } | Step::Await { .. } | Step::SeenAfter { .. }
+                            Step::Seen { .. }
+                                | Step::Await { .. }
+                                | Step::SeenAfter { .. }
+                                | Step::InOrder(_)
                         ))
             })
             .map(|(i, step)| format!("step {} {step:?}", i + 1))
@@ -1756,6 +1774,47 @@ mod tests {
         assert_eq!(s.feed("  0.300  b  x"), Progress::Waiting);
         assert!(s.waiting_for().starts_with("step 3"));
         assert_eq!(s.feed("  0.400  a  2"), Progress::Done);
+    }
+
+    /// An `InOrder` step holds no order up, as a `Seen`, and is met once its lines came in its
+    /// order, other lines between them (shutdown Task 5: a supervisor's stops, last first).
+    #[test]
+    fn in_order_steps_need_their_order() {
+        let steps: &[Step] = &[
+            Step::InOrder(&[("s", "stop b"), ("s", "stopped b"), ("s", "stopped a")]),
+            Step::Expect {
+                tag: "x",
+                text: "done",
+            },
+        ];
+        let mut s = Script::new(steps, &[], false);
+        // Out of order: `stopped a` before `stop b` counts for nothing.
+        assert_eq!(s.feed("  0.100  s  stopped a"), Progress::Waiting);
+        assert_eq!(s.feed("  0.200  s  stop b"), Progress::Waiting);
+        // It does not hold the `Expect` up.
+        assert_eq!(s.feed("  0.300  x  done"), Progress::Waiting);
+        assert_eq!(
+            s.feed("  0.400  t  stopped b"),
+            Progress::Waiting,
+            "wrong tag"
+        );
+        assert_eq!(s.feed("  0.500  s  stopped b in 3 ms"), Progress::Waiting);
+        assert!(
+            s.waiting_for().starts_with("step 1 InOrder"),
+            "{}",
+            s.waiting_for()
+        );
+        assert_eq!(s.feed("  0.600  s  stopped a in 1 ms"), Progress::Done);
+        // A wrong order never meets it.
+        let steps: &[Step] = &[Step::InOrder(&[("s", "1"), ("s", "2")])];
+        assert_eq!(
+            replay(steps, &[], &["  0.1  s  2", "  0.2  s  1"]),
+            Ok(false)
+        );
+        assert_eq!(
+            replay(steps, &[], &["  0.1  s  1", "  0.2  s  2"]),
+            Ok(true)
+        );
     }
 
     #[test]

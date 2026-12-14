@@ -358,8 +358,9 @@ pub struct Node {
     pub parent: Option<String>,
     /// The ELF to start, a path below `/boot` (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
-    /// A service's `args`: the arguments its supervisor passes after the program's own name
-    /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
+    /// A service's or a supervisor's `args`: the arguments its supervisor passes after the
+    /// program's own name (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no
+    /// quoting). A supervisor's go to `supervisor` (its test argument `stop_after_ms`).
     pub args: Vec<String>,
     pub restart: Restart,
     pub max_restarts: u32,
@@ -495,15 +496,16 @@ impl Key {
     }
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
-    /// `program` and no `args`; only drivers `match`; drivers get an empty namespace, no grants
-    /// and no `args`; only services take `keep_reserve` and `storage`. A driver takes `parent`
-    /// in the grammar only so that `check_drivers` can name the line.
+    /// `program` (its `args` go to `supervisor`: the test argument `stop_after_ms`); only
+    /// drivers `match`; drivers get an empty namespace, no grants and no `args`; only services
+    /// take `keep_reserve` and `storage`. A driver takes `parent` in the grammar only so that
+    /// `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Args | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
+            (Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
-            (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
+            (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
         }
     }

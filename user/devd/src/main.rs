@@ -4,7 +4,12 @@
 //!
 //! Bootstrap: `debug_log`; `ns` (its view: `/boot`); `ns_bind` (its bind scope, `/dev`);
 //! `job` (its own; drivers' jobs go below it); `hardware_authority`; `outgoing` (published at
-//! `/svc/devices`, and its node `admin` at `/admin/devices`).
+//! `/svc/devices`, and its node `admin` at `/admin/devices`); `lifecycle` (its end of its
+//! lifecycle channel, shutdown spec §6.2).
+//!
+//! On a `STOP` on its `lifecycle` (shutdown spec §6.5) it stops its drivers in reverse
+//! `drivers.conf` order the same way (`Children::stop_all_with`, passing the `STOP`'s reason
+//! on; each driver's `stop_wait` from `drivers.conf`), and exits with 0.
 //!
 //! 1. Reads `/boot/etc/drivers.conf` (`sumi_config::parse`, `check_drivers`). On an error it
 //!    logs `drivers.conf:N: reason`, starts no driver, and still serves `/svc/devices` and
@@ -95,9 +100,9 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, Hooks, REQUEST_NS, StartError, StatusName, sleep};
 use sumi_rt::{
     Error, Handle, IRQ_ISA, IRQ_MSI, MsgInfo, WAIT_FOREVER, bootstrap, channel_create,
-    channel_write, clock_get, deadline_after, debug_format, debug_write, dma_create, file,
-    handle_close, handle_duplicate, ioport_create, irq_create, mmio_create, ns, port_create,
-    port_wait, rights,
+    channel_write, clock_get, deadline_after, debug_format, debug_write, dma_create, exit, file,
+    handle_close, handle_duplicate, ioport_create, irq_create, lifecycle, mmio_create, ns,
+    port_create, port_wait, rights,
 };
 use sumi_supervise::{BusyRetry, ChildState};
 use sumi_virtio::pci::Caps;
@@ -109,6 +114,8 @@ const CONFIG_MAX: usize = 64 << 10;
 /// Its drivers' port keys start here (the restart timer's is this one); the server's (for
 /// `/svc/devices`, `/admin/devices` and grants) from `serve::KEY_BASE` up.
 const CHILDREN_KEY: u64 = 1;
+/// Its own lifecycle channel's key: above its drivers', below the server's.
+const LIFECYCLE_KEY: u64 = 1 << 61;
 /// The control node's name on `outgoing` (`publish = … admin:/admin/devices`).
 const ADMIN_NODE: &str = "admin";
 /// The PS/2 controller's data and command/status ports, and its keyboard and mouse lines.
@@ -794,6 +801,7 @@ fn main() -> i64 {
         );
         return 1;
     };
+    let own = lifecycle::take();
     let Ok(port) = port_create() else {
         let _ = debug_write(log, "no port");
         return 2;
@@ -848,6 +856,12 @@ fn main() -> i64 {
     // `devd` never escalates.
     let _ = children.start_with(&ctx, &mut drivers);
     let mut conns = Connections::default();
+    // Its own `STOP` (a failed watch leaves it to be killed at its deadline).
+    if let Some(own) = own
+        && let Err(e) = lifecycle::watch(own, port, LIFECYCLE_KEY)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
 
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
@@ -857,7 +871,18 @@ fn main() -> i64 {
                 return 3;
             }
         };
-        if server.owns(packet.key) {
+        if let (LIFECYCLE_KEY, Some(own)) = (packet.key, own) {
+            match lifecycle::read_stop(own) {
+                Some(reason) => {
+                    children.stop_all_with(&ctx, reason, &mut drivers);
+                    exit(0);
+                }
+                // Not a `STOP`: dropped; watch for the next message.
+                None => {
+                    let _ = lifecycle::watch(own, port, LIFECYCLE_KEY);
+                }
+            }
+        } else if server.owns(packet.key) {
             let mut control = Control {
                 children: &mut children,
                 drivers: &drivers,

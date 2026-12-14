@@ -384,3 +384,15 @@ fn stop_all_after_escalation() {
     assert_eq!(s.stop_all(), []);
     assert_eq!(s.stop_all(), []);
 }
+
+/// A stop that comes before the start (task 4 review m17): `start` then starts nothing, and
+/// every child stays `Stopped`.
+#[test]
+fn start_after_stop_all_starts_nothing() {
+    let mut s = Supervisor::new(vec![child(Restart::Always); 2], false);
+    assert_eq!(s.stop_all(), []);
+    assert_eq!(s.start(0), []);
+    assert_eq!(s.state(0), Stopped);
+    assert_eq!(s.state(1), Stopped);
+    assert_eq!(s.tick(100 * S), []);
+}

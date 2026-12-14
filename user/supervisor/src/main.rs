@@ -3,12 +3,20 @@
 //!
 //! Bootstrap: `debug_log`; `ns` (its view, which always keeps `/boot`); `ns_bind` (its bind
 //! scope, if the config gives it one); `job` (its own job, its children's go below it);
-//! `name` (a channel holding one message: its node name).
+//! `name` (a channel holding one message: its node name); `lifecycle` (its end of its
+//! lifecycle channel, shutdown spec §6.2).
 //!
 //! It reads `/boot/etc/services.conf` through its view, supervises the nodes whose `parent`
 //! is its name (`sumi_rt::supervise`, escalating), and when it gives up on a child stops the
 //! rest and exits with `EXIT_ESCALATE` (3): its own supervisor sees a crash and applies its
 //! policy to the whole subtree.
+//!
+//! On a `STOP` on its `lifecycle` (shutdown spec §6.5) it stops its children the same way, in
+//! reverse order (`Children::stop_all`, passing the `STOP`'s reason on), and exits with 0.
+//!
+//! Its node's `args`: the test argument `stop_after_ms N` makes it do the same by itself N ms
+//! after it started its children, as if a `STOP` (power off) had come (the services boot's
+//! `stoptest` and `stopgone`). Any other word is logged and ignored.
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 2 no name; 3 it escalated; 4 the config did
 //! not load; 5 no port or timer; 6 the port failed.
@@ -21,10 +29,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use sumi_proto::power::ACTION_POWER_OFF;
 use sumi_rt::supervise::{Children, Ctx, Outcome, REQUEST_NS, StatusName};
 use sumi_rt::{
-    MsgInfo, WAIT_FOREVER, bootstrap, channel_read, deadline_after, debug_format, debug_write,
-    exit, file, handle_close, ns, port_create, port_wait,
+    MsgInfo, SIG_SIGNALED, WAIT_FOREVER, bootstrap, channel_read, deadline_after, debug_format,
+    debug_write, exit, file, handle_close, lifecycle, ns, port_create, port_wait, timer_create,
+    timer_set, wait_async,
 };
 use sumi_supervise::EXIT_ESCALATE;
 
@@ -34,6 +44,32 @@ const CONFIG: &str = "/boot/etc/services.conf";
 const CONFIG_MAX: usize = 64 << 10;
 /// Its children's port keys start here (the timer's is this one).
 const CHILDREN_KEY: u64 = 1;
+/// Its own lifecycle channel's key, and the `stop_after_ms` timer's: far above its children's.
+const LIFECYCLE_KEY: u64 = 1 << 61;
+const STOP_AFTER_KEY: u64 = LIFECYCLE_KEY + 1;
+const MS: u64 = 1_000_000;
+
+/// The test argument `stop_after_ms N` in `args` (the program's name first): N, if given.
+/// Anything else is logged and ignored.
+fn stop_after_ms(log: sumi_rt::Handle, args: &[&[u8]]) -> Option<u64> {
+    let mut words = args.iter().skip(1);
+    let mut after = None;
+    while let Some(word) = words.next() {
+        let number = words
+            .next()
+            .and_then(|n| core::str::from_utf8(n).ok()?.parse::<u64>().ok());
+        match (*word, number) {
+            (b"stop_after_ms", Some(n)) => after = Some(n),
+            _ => {
+                let _ = debug_format(
+                    log,
+                    format_args!("args: \"{}\" ignored", String::from_utf8_lossy(word)),
+                );
+            }
+        }
+    }
+    after
+}
 
 /// Its node name, from the `name` channel's one message.
 fn node_name(ch: sumi_rt::Handle) -> Option<String> {
@@ -73,6 +109,8 @@ fn main() -> i64 {
         return 1;
     };
     let scope = boot.take("ns_bind");
+    let own = lifecycle::take();
+    let stop_after = stop_after_ms(log, &boot.startup().args);
     let Some(name) = node_name(name) else {
         let _ = debug_write(log, "no name");
         return 2;
@@ -116,6 +154,22 @@ fn main() -> i64 {
     if children.start(&ctx) == Outcome::Escalate {
         exit(EXIT_ESCALATE);
     }
+    // Its own `STOP` (a supervisor started by hand has no `lifecycle`; a failed watch leaves it
+    // unstoppable but for a kill, which its supervisor does at the deadline).
+    if let Some(own) = own
+        && let Err(e) = lifecycle::watch(own, port, LIFECYCLE_KEY)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
+    if let Some(ms) = stop_after {
+        let armed = timer_create().and_then(|t| {
+            timer_set(t, deadline_after(ms.saturating_mul(MS)))?;
+            wait_async(t, SIG_SIGNALED, port, STOP_AFTER_KEY)
+        });
+        if let Err(e) = armed {
+            let _ = debug_format(log, format_args!("stop_after_ms: no timer: {e:?}"));
+        }
+    }
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,
@@ -124,6 +178,22 @@ fn main() -> i64 {
                 return 6;
             }
         };
+        let reason = match (packet.key, own) {
+            (LIFECYCLE_KEY, Some(own)) => match lifecycle::read_stop(own) {
+                Some(reason) => Some(reason),
+                // Not a `STOP`: dropped; watch for the next message.
+                None => {
+                    let _ = lifecycle::watch(own, port, LIFECYCLE_KEY);
+                    None
+                }
+            },
+            (STOP_AFTER_KEY, _) => Some(ACTION_POWER_OFF),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            children.stop_all(&ctx, reason);
+            exit(0);
+        }
         if children.owns(packet.key) && children.packet(&ctx, &packet) == Outcome::Escalate {
             exit(EXIT_ESCALATE);
         }

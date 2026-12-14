@@ -220,9 +220,10 @@ impl Supervisor {
         }
     }
 
-    /// Starts every child, in order. Only the first call does anything.
+    /// Starts every child, in order. Only the first call does anything, and none once
+    /// [`Supervisor::stop_all`] has run (a stop that came first leaves every child `Stopped`).
     pub fn start(&mut self, _now: u64) -> Vec<Action> {
-        if self.started {
+        if self.started || self.stopping {
             return Vec::new();
         }
         self.started = true;

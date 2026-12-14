@@ -818,6 +818,13 @@ fn normal_nopool_boot_check(place: &Place, image: &image::Image) -> Result<(), S
 /// at a step `supervisor` pays for itself, which `start_steps` runs before the child's job is
 /// made: without its leaf's frames reserve, or without its kernel-bytes reserve, that is where
 /// it fails (`program:`), and it still escalates.
+///
+/// The polite stop (shutdown spec §6.4, Task 5): `stoptest` stops its children 2 s after it
+/// started them (its test argument `stop_after_ms`), last started first: `stopper-b` answers
+/// its `STOP` and exits with 0, `deaf` ignores it and is killed at its 1 s, `stopper-a`
+/// answers; then `stoptest` exits with 0 and `init` does not restart it. `stopgone`'s
+/// `gone-early` ended on its own before the stop: the stop names only `still-up`, and a line of
+/// the stop naming `gone-early` fails the boot ([`SERVICES_BOOT_FAIL_ON`]).
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -872,6 +879,23 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "init",
         text: "hogs crashed (exited with 3)",
     },
+    qemu::Step::InOrder(&[
+        ("stopper-b", "stopper b: stop 1"),
+        ("stoptest", "stopped stopper-b (exited with 0) in"),
+        ("stoptest", "deaf did not stop within 1 s; killed"),
+        ("stopper-a", "stopper a: stop 1"),
+        ("stoptest", "stopped stopper-a (exited with 0) in"),
+        ("init", "stoptest ended (exited with 0); not restarted"),
+    ]),
+    qemu::Step::InOrder(&[
+        (
+            "stopgone",
+            "gone-early ended (exited with 0); not restarted",
+        ),
+        ("still-up", "stopper up: stop 1"),
+        ("stopgone", "stopped still-up (exited with 0) in"),
+        ("init", "stopgone ended (exited with 0); not restarted"),
+    ]),
     I8042_BOUND,
     RTC_BOUND,
     BLK_BOUND,
@@ -1012,6 +1036,15 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("hogs", "cannot start hogcrash: debug_log"),
     ("hogs", "cannot start hogcrash: derive"),
     ("hogs", "cannot start hogcrash: program"),
+    // The polite stop: no line of `stopgone`'s stop names `gone-early`, which ended before it
+    // (the two lines `Children::stop_all` logs for a child, and the child's own); `deaf`
+    // never answers, and the stopping supervisors exit with 0 only.
+    ("stopgone", "stopped gone-early"),
+    ("stopgone", "gone-early did not stop"),
+    ("gone-early", "stopper gone: stop"),
+    ("deaf", "stopper deaf: stop"),
+    ("init", "stoptest crashed"),
+    ("init", "stopgone crashed"),
 ];
 
 /// Seconds the services boot may take.

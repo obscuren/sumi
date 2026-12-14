@@ -633,6 +633,7 @@ name = "supervisor"
 version = "0.1.0"
 dependencies = [
  "sumi-config",
+ "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
 ]

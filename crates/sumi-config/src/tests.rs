@@ -503,8 +503,11 @@ fn args_parse() {
     // None given: no arguments.
     let config = parse("[service a]\nparent = init\n").expect("it parses");
     assert!(config.nodes[0].args.is_empty());
-    // A supervisor takes none (it runs `supervisor`), a driver neither.
-    fails(parse("[supervisor s]\nargs = x\n"), 2, "args");
+    // A supervisor takes them too (`supervisor` reads its test argument `stop_after_ms`,
+    // shutdown Task 5); a driver none.
+    let config =
+        parse("[supervisor s]\nparent = init\nargs = stop_after_ms 2000\n").expect("it parses");
+    assert_eq!(config.nodes[0].args, strings(&["stop_after_ms", "2000"]));
     fails(parse("[driver d]\nargs = x\n"), 2, "args");
     fails(
         parse("[service a]\nargs = x\nargs = y\n"),
@@ -1467,7 +1470,12 @@ fn shipped_configs_load() {
     assert_eq!(echo.parent.as_deref(), Some("tests"));
     assert_eq!(echo.publish, [(String::new(), "/svc/echo".to_string())]);
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
-    assert_eq!(top, ["devd", "crashy", "tests", "flaky", "hogs"]);
+    assert_eq!(
+        top,
+        [
+            "devd", "crashy", "tests", "flaky", "hogs", "stoptest", "stopgone"
+        ]
+    );
     for name in &top[1..] {
         let node = test.nodes.iter().find(|n| n.name == *name).unwrap();
         assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
@@ -1509,6 +1517,26 @@ fn shipped_configs_load() {
     assert_eq!(names, ["hog", "hogcrash"]);
     assert_eq!(hogs[0].limits.frames, Some(Amount::Percent(100)));
     assert_eq!(hogs[0].limits.kernel_bytes, Some(Amount::Percent(100)));
+    // The polite stop (shutdown Task 5): `stoptest` stops itself after 2 s; it started
+    // `stopper-a`, `deaf` and `stopper-b` in that order, so it stops them the other way round.
+    // Its `stop_wait` is worked out: 2 + 1 + 2, + 1. `stopgone`'s first child has ended on its
+    // own before the stop. Neither supervisor comes back.
+    for (name, children, stop_wait) in [
+        ("stoptest", &["stopper-a", "deaf", "stopper-b"][..], 6),
+        ("stopgone", &["gone-early", "still-up"][..], 5),
+    ] {
+        let node = test.nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(node.args, ["stop_after_ms", "2000"], "{name}");
+        assert_eq!(node.restart, Restart::Never, "{name}");
+        assert_eq!(node.stop_wait_s, stop_wait, "{name}");
+        let names: Vec<&str> = test.children_of(name).map(|n| n.name.as_str()).collect();
+        assert_eq!(names, children, "{name}");
+    }
+    let deaf = test.nodes.iter().find(|n| n.name == "deaf").unwrap();
+    assert_eq!(deaf.stop_wait_s, 1);
+    let gone = test.nodes.iter().find(|n| n.name == "gone-early").unwrap();
+    assert_eq!(gone.restart, Restart::Never);
+    assert_eq!(gone.args, ["gone", "exit_after_ms", "500"]);
     // `selftest`'s `default_cap_and_frames_cap` reads the default share: no frames cap.
     let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
     assert_eq!(selftest.limits.frames, None);

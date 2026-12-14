@@ -321,6 +321,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "stopper"
+path = "src/bin/stopper.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "keeper"
 path = "src/bin/keeper.rs"
 test = false
