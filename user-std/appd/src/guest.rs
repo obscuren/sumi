@@ -14,8 +14,10 @@ use sumi_proto::app::{Instance, Packet, SIZE};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
     channel_read, channel_write, clock_get, handle_duplicate, job_create, job_kill, job_list,
-    job_usage, port_create, port_wait, process_info, wait_async, wait_one,
+    process_info, wait_async, wait_one,
 };
+#[cfg(feature = "desktop-tests")]
+use sumi_rt::{job_usage, port_create, port_wait};
 pub fn own(h: Handle) -> OwnedHandle {
     // SAFETY: only called on a fresh handle from a successful syscall.
     unsafe { OwnedHandle::from_raw_handle(h.0) }
@@ -31,12 +33,12 @@ impl Drop for Job {
 }
 pub type Broker = Session<Option<OwnedHandle>>;
 pub struct ChildJob {
-    lease: Option<Lease>,
-    job: Job,
+    _lease: Option<Lease>,
+    _job: Job,
     child: Child,
-    port: OwnedHandle,
     channel: OwnedHandle,
     pub instance: Instance,
+    #[cfg(feature = "desktop-tests")]
     pub owner: Owner,
 }
 impl ChildJob {
@@ -87,9 +89,7 @@ impl ChildJob {
             cmd.handle("window", w);
         }
         let child = cmd.spawn().map_err(|_| Error::Invalid)?;
-        let port = own(port_create()?);
         let proc = Handle(child.process());
-        wait_async(proc, SIG_EXITED, raw(&port), 1)?;
         let mut pids = [0; 2];
         if job_list(j, &mut pids)? != 1 {
             return Err(Error::Invalid);
@@ -110,12 +110,12 @@ impl ChildJob {
             l.bind(owner, until)?;
         }
         let this = Self {
-            lease,
-            job,
+            _lease: lease,
+            _job: job,
             child,
-            port,
             channel,
             instance: ticket.instance,
+            #[cfg(feature = "desktop-tests")]
             owner,
         };
         broker
@@ -147,12 +147,31 @@ impl ChildJob {
             Ok(false)
         }
     }
+    pub fn watch(&self, port: Handle, first: bool) -> Result<(), Error> {
+        let key = self.instance.serial.checked_mul(2).ok_or(Error::Invalid)?;
+        if first {
+            wait_async(Handle(self.child.process()), SIG_EXITED, port, key | 1)?;
+        }
+        wait_async(
+            raw(&self.channel),
+            SIG_READABLE | SIG_PEER_CLOSED,
+            port,
+            key,
+        )
+    }
+    #[cfg(feature = "desktop-tests")]
     pub fn receive(&self, broker: &mut Broker, until: u64) -> Result<(), Error> {
         let h = raw(&self.channel);
-        let port = raw(&self.port);
+        let wait = own(port_create()?);
+        let port = raw(&wait);
+        wait_async(Handle(self.child.process()), SIG_EXITED, port, 1)?;
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, 2)?;
         // A reply already queued when the process exits is still authoritative.
         let _ = port_wait(port, until)?;
+        self.read_reply(broker)
+    }
+    pub fn read_reply(&self, broker: &mut Broker) -> Result<(), Error> {
+        let h = raw(&self.channel);
         let mut b = [0; SIZE];
         let mut info = MsgInfo::default();
         channel_read(h, &mut b, &mut [], &mut info)?;
@@ -161,23 +180,24 @@ impl ChildJob {
             .receive(self.instance, &info.stamp, p, clock_get())
             .map_err(|_| Error::AccessDenied)
     }
+    #[cfg(feature = "desktop-tests")]
     pub fn frames(&self) -> Result<u64, Error> {
-        Ok(job_usage(raw(&self.job.0))?.frames)
+        Ok(job_usage(raw(&self._job.0))?.frames)
     }
+    #[cfg(feature = "desktop-tests")]
     pub fn finish(mut self, broker: &mut Broker, until: u64) -> Result<(), Error> {
         broker.retire(self.instance);
         wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
         if !self.child.wait().map_err(|_| Error::Invalid)?.success() {
             return Err(Error::Invalid);
         }
-        if let Some(l) = self.lease.take() {
+        if let Some(l) = self._lease.take() {
             l.release(until)?;
         }
         drop(self.child);
         drop(self.channel);
-        drop(self.port);
         loop {
-            let u = job_usage(raw(&self.job.0))?;
+            let u = job_usage(raw(&self._job.0))?;
             if u.frames == 0 && u.kernel_bytes == 0 && u.threads == 0 && u.processes == 0 {
                 return Ok(());
             }

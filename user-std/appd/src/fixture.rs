@@ -20,6 +20,62 @@ fn require(b: bool) -> Result<(), String> {
 fn err(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
 }
+fn issuer_test(log: Handle, view: Handle, root: Handle, parent: Handle) -> Result<(), String> {
+    use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
+    use sumi_rt::{
+        MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_create, channel_read, channel_write,
+        wait_one,
+    };
+    let (local, remote) = channel_create().map_err(err)?;
+    let (local, remote) = (own(local), own(remote));
+    let worker = std::thread::spawn(move || -> Result<(), String> {
+        let mut b = [0; SIZE];
+        for (serial, name) in [(1, "Missing.app"), (2, "Notes.app"), (3, "Notes.app")] {
+            let n = Open {
+                serial,
+                target: 0,
+                directory: name,
+                intent: Intent::Launch,
+            }
+            .encode(&mut b)
+            .map_err(err)?;
+            channel_write(raw(&remote), &b[..n], &[]).map_err(err)?;
+        }
+        let mut first = None;
+        for id in 1..=3 {
+            wait_one(
+                raw(&remote),
+                SIG_READABLE | SIG_PEER_CLOSED,
+                deadline_after(STARTUP),
+            )
+            .map_err(err)?;
+            let mut info = MsgInfo::default();
+            channel_read(raw(&remote), &mut b, &mut [], &mut info).map_err(err)?;
+            let a = Answer::decode(&b[..info.bytes as usize]).map_err(err)?;
+            require(a.serial == id)?;
+            match id {
+                1 => require(a.result == ResultCode::Stale)?,
+                2 => {
+                    require(a.result == ResultCode::Handled)?;
+                    first = Some(a.instance);
+                }
+                _ => require(a.result == ResultCode::Handled && first == Some(a.instance))?,
+            }
+        }
+        Ok(())
+    });
+    let result = crate::driver::serve(raw(&local), root, view, parent);
+    drop(local);
+    worker
+        .join()
+        .map_err(|_| "issuer thread failed".to_owned())??;
+    result.map_err(err)?;
+    let _ = debug_write(
+        log,
+        "issuer missing bundle refused and two launches coalesced",
+    );
+    Ok(())
+}
 pub fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), String> {
     let tmp = own(ns::open_wait(view, "/tmp", 0, deadline_after(STARTUP))
         .map_err(err)?
@@ -116,6 +172,9 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), String> {
             format_args!("frozen {intent:?} and reopen pid={pid} resident={resident} drained"),
         );
     }
+    fs::write(&exe, &source).map_err(err)?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    issuer_test(log, view, raw(&root), parent)?;
     drop(root);
     for f in [exe, manifest] {
         fs::remove_file(f).map_err(err)?;

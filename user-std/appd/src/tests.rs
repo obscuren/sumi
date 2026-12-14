@@ -35,6 +35,44 @@ fn ask(s: &mut Session<u64>, intent: Intent, p: u64) -> Ticket {
     s.submit(profile(), None, intent, 1, 100, p).unwrap()
 }
 #[test]
+fn waiting_only_on_real_deadlines_does_not_poll_idle_apps() {
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    assert_eq!(s.deadline(), None);
+    let t = s
+        .submit(profile(), None, Intent::Documents, 1, STARTUP + 30, 1)
+        .unwrap();
+    assert_eq!(s.deadline(), Some(STARTUP + 1));
+    let b = s.submit(profile(), None, Intent::Launch, 2, 7, 2).unwrap();
+    assert_eq!(s.deadline(), Some(7));
+    ready(&mut s, t.instance);
+    s.next(t.instance, 3).unwrap();
+    assert!(s.expire(7).is_empty());
+    assert_eq!(s.take(b.id), Some(Outcome::Expired));
+    assert_eq!(s.deadline(), Some(STARTUP + 30));
+    accept(&mut s, t.instance, Event::Complete(Reply::Handled), t.id).unwrap();
+    assert_eq!(s.deadline(), None);
+}
+#[test]
+fn results_are_bounded_even_when_the_issuer_stops_reading() {
+    let mut s = Session::new(1, 7).unwrap();
+    let first = ask(&mut s, Intent::Action, 1);
+    ready(&mut s, first.instance);
+    assert!(s.cancel(first.id));
+    for _ in 1..MAX_TICKETS {
+        let t = ask(&mut s, Intent::Action, 0);
+        assert!(s.cancel(t.id));
+    }
+    assert_eq!(
+        s.submit(profile(), None, Intent::Action, 1, 100, 23),
+        Err((Refusal::Busy, 23))
+    );
+    assert_eq!(s.take(first.id), Some(Outcome::Cancelled));
+    assert!(
+        s.submit(profile(), None, Intent::Action, 1, 100, 23)
+            .is_ok()
+    );
+}
+#[test]
 fn simultaneous_opens_use_one_startup_and_no_blank_document() {
     let mut s = Session::new(1, 7).unwrap();
     let a = ask(&mut s, Intent::Documents, 1);

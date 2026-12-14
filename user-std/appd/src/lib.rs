@@ -349,6 +349,18 @@ impl<T> Session<T> {
         }
         dead
     }
+    pub fn deadline(&self) -> Option<u64> {
+        self.live
+            .values()
+            .flat_map(|r| {
+                r.pending
+                    .iter()
+                    .map(|w| w.deadline)
+                    .chain(r.sent.map(|(_, d)| d))
+                    .chain(r.handlers.is_none().then_some(r.start_by))
+            })
+            .min()
+    }
     pub fn lock(&mut self, locked: bool) {
         self.locked = locked;
         if locked {

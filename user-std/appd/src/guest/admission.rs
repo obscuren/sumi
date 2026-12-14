@@ -72,6 +72,7 @@ impl Lease {
         self.binding = b;
         Ok(())
     }
+    #[cfg(feature = "desktop-tests")]
     pub fn release(self, until: u64) -> Result<(), Error> {
         let (reply, server, _) = request(raw(&self.connection), EXIT, self.binding, until)?;
         if server != self.server || reply != self.binding {

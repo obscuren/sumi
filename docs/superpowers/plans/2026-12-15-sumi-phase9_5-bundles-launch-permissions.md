@@ -78,17 +78,17 @@ The static path refuses an interpreter until sealed resolution is proven.
 
 ## B. Broker and instance lifecycle
 
-1. [ ] Add codecs to `crates/sumi-proto`, the service and tool under
+1. [x] Add codecs to `crates/sumi-proto`, the service and tool under
    `user-std`, plus `sumi-app` registration and activation delivery. Test
    old versions, malformed messages, handle counts, wrong stamp, generation
    reuse and closure with unread messages. Reuse 9.4's grant checks.
-2. [ ] Test simultaneous cold opens, ready without windows, direct siblings
+2. [x] Test simultaneous cold opens, ready without windows, direct siblings
    in one shell job, documented multi-instance routing, default new, reopen,
    login, restore, action only, tray only, startup timeout and owner death.
    Track every accepted request to one outcome. Refuse queue overflow
    before consuming a caller's transfer. Never retry a mutation after
    dispatch. Exercise both entry points.
-3. [ ] Integrate session admission with job and namespace narrowing.
+3. [x] Integrate session admission with job and namespace narrowing.
    Preserve stamp checks through spawn. Add the immutable executable path
    to the Sumi process overlay if existing handle APIs cannot supply it.
    Exercise independent app and helper failures. Check limits before and
@@ -125,6 +125,21 @@ Clippy passed for the desktop crates. Protocol Clippy required allowing
 the existing manual-is-multiple-of warning at privilege.rs line 213.
 The current boot issuer ends after the test. The durable session dispatch
 loop and failure cleanup are the next step.
+
+**B4 checkpoint.** An inherited issuer and applications directory start
+the broker for one session. The driver binds its issuer's kernel stamp,
+waits for activation messages, process death and the nearest deadline on
+a shared port and retires outstanding jobs on issuer loss. Only the test
+image can supply a synthetic session. The guest exercised the same driver
+on a private channel, rejected a missing app and routed two opens to the
+same verified instance. The full desktop run passed. The previous fault
+run exercised B3 with the additional issuer wire format. Both builds of
+the new driver compiled without warnings. Host checks passed 87 protocol,
+nine session and ten dispatcher tests. The issuer is private. The public
+app tool and action path remain E, and login integration remains 9.9.
+The single approved test root and in-memory records are insufficient for
+shipped installations. Direct siblings and multi-instance routing have
+host coverage only. No privileges or persistent state ship at this point.
 
 ## C. Quiet consent
 
