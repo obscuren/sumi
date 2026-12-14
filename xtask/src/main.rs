@@ -4176,10 +4176,11 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 /// The `login-persist` boot's first boot's command lines (phase 10 stage 3, Task 14): as
 /// `shelltest`, an admin, in Fude on console 2 ([`FUDE_LOGIN`]): `useradd carol` (the box, then
 /// the password), a file `~/keep`, the time zone changed in `/etc/console.conf` (`sudo cp`, a
-/// box), and `/var/private` seen empty from a root program's view (K9). Then [`FUDE_LOGOUT`]
-/// and a wait of one commit interval of `kurafsd` ([`LOGIN_PERSIST_WAIT_MS`]); `accountd`
-/// syncs its own changes, `~/keep` waits for that commit. [`login_persist_boot_check`] kills
-/// QEMU after that, so the second boot starts from the disk a cut leaves.
+/// box), and `/var/private` seen there and empty from a root program's view (K9). Then
+/// [`FUDE_LOGOUT`] and a wait of one commit interval of `kurafsd` ([`LOGIN_PERSIST_WAIT_MS`]);
+/// `accountd` syncs its own changes, `~/keep` waits for that commit.
+/// [`login_persist_boot_check`] kills QEMU after that, so the second boot starts from the disk
+/// a cut leaves.
 const LOGIN_PERSIST_1: &[qemu::Step] = &[
     qemu::Step::Type("useradd carol > /tmp/u-p1.out\n"),
     qemu::Step::Expect {
@@ -4218,10 +4219,13 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
         tag: "checker",
         text: "p2.out: 0",
     },
-    // K9: `/var/private` in a root program's view holds no service's storage: the one line of
-    // `p3.out` is the count of what `ls` lists, so only an empty listing meets `p3.out: 0` (a
-    // listing of n entries gives `p3.out: n`).
-    qemu::Step::Type("sudo ls /var/private | wc -l > /tmp/p3.out\n"),
+    // K9: `/var/private` in a root program's view is there and holds no service's storage:
+    // `p3.out` is the count of what `ls -a` lists (hidden names too) only when it ran, so only
+    // an empty listing meets `p3.out: 0` (n entries give `p3.out: n`; a missing directory or a
+    // refused `sudo`, `p3.out: ls-failed`).
+    qemu::Step::Type(
+        "sudo ls -a /var/private > /tmp/p3.ls && cat /tmp/p3.ls | wc -l > /tmp/p3.out || echo ls-failed > /tmp/p3.out\n",
+    ),
     qemu::Step::Expect {
         tag: "dispd",
         text: "prompt on 2",
@@ -9489,6 +9493,13 @@ mod tests {
         let fail = login_persist_fail_on();
         assert!(fail.contains(&("kurafsd", " failed: ")));
         assert!(fail.contains(&("init", "kurafsd ended")));
+        // K9's step proves `/var/private` is there and empty (the final review's D): `p3.out`
+        // is `0` only when `ls -a` ran and listed nothing; a missing directory or a refused
+        // `sudo` writes `ls-failed`.
+        let k9 = "sudo ls -a /var/private > /tmp/p3.ls && cat /tmp/p3.ls | wc -l > /tmp/p3.out \
+                  || echo ls-failed > /tmp/p3.out";
+        assert!(has(&first, k9) && !has(&second, k9));
+        assert!(has(&first, "p3.out: 0"));
     }
 
     /// Whether `step` forbids the kill line (`Some(false)`), allows it (`Some(true)`), or
