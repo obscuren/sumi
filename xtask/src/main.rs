@@ -4218,8 +4218,10 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
         tag: "checker",
         text: "p2.out: 0",
     },
-    // K9: `/var/private` in a root program's view holds no service's storage.
-    qemu::Step::Type("sudo ls /var/private > /tmp/p3.out; echo $? >> /tmp/p3.out\n"),
+    // K9: `/var/private` in a root program's view holds no service's storage: the one line of
+    // `p3.out` is the count of what `ls` lists, so only an empty listing meets `p3.out: 0` (a
+    // listing of n entries gives `p3.out: n`).
+    qemu::Step::Type("sudo ls /var/private | wc -l > /tmp/p3.out\n"),
     qemu::Step::Expect {
         tag: "dispd",
         text: "prompt on 2",
@@ -4234,6 +4236,15 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
         text: "p3.out: 0",
     },
 ];
+
+/// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`])
+/// and the Kura boot's, a failed commit or an end of `kurafsd`.
+fn login_persist_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = fail_on(FUDE_BOOT_FAIL_ON);
+    fail.push(("kurafsd", " failed: "));
+    fail.push(("init", "kurafsd ended"));
+    fail
+}
 
 /// Milliseconds the first boot of `login-persist` waits after the session ends before its
 /// QEMU is killed: a little over `kurafsd`'s commit interval (5 s), so that `~/keep` is on the
@@ -4319,8 +4330,11 @@ fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
 /// the time zone in a new session ([`LOGIN_PERSIST_2`]). Then the disk is checked on the Mac
 /// ([`kura::check_image`]).
 fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
-    let fail = fail_on(FUDE_BOOT_FAIL_ON);
-    for (which, second) in [("boot 1 (change, cut)", false), ("boot 2 (read back)", true)] {
+    let fail = login_persist_fail_on();
+    for (which, second) in [
+        ("boot 1 (change, cut)", false),
+        ("boot 2 (read back)", true),
+    ] {
         monitored_login_boot(
             place,
             image,
@@ -7480,9 +7494,9 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         login,
         move |_, place, o| {
             match login_persist_boot_check(place, login) {
-                Ok(()) => o.pass(
-                    "xtask: login-persist boot passed (two boots, the disk checks)".into(),
-                ),
+                Ok(()) => {
+                    o.pass("xtask: login-persist boot passed (two boots, the disk checks)".into())
+                }
                 Err(e) => o.fail(format!("xtask: login-persist boot failed: {e}")),
             }
             Ok(())
@@ -9454,6 +9468,27 @@ mod tests {
     /// The steps of `lines` as text, to compare scripts by.
     fn steps_text(steps: &[qemu::Step]) -> Vec<String> {
         steps.iter().map(|step| format!("{step:?}")).collect()
+    }
+
+    /// Phase 10 stage 3 Task 14: the `login-persist` boots' scripts differ in the lines on the
+    /// accounts and homes only: the second boot sees five users, six groups and five homes
+    /// (none made), the first the fixture's four and five (all made).
+    #[test]
+    fn login_persist_scripts_differ_in_the_seen_lines() {
+        let first = steps_text(&login_persist_boot_script(false));
+        let second = steps_text(&login_persist_boot_script(true));
+        let has = |script: &[String], text: &str| script.iter().any(|s| s.contains(text));
+        for text in ["5 users, 6 groups (from storage)", "5 homes (0 made)"] {
+            assert!(has(&second, text) && !has(&first, text), "{text}");
+        }
+        for text in ["4 users, 5 groups (from storage)", "4 homes (4 made)"] {
+            assert!(has(&first, text) && !has(&second, text), "{text}");
+        }
+        // Boot 1 waits a commit interval and ends on a monitor command; boot 2 does not.
+        assert!(has(&first, "Pause(6000)") && !has(&second, "Pause(6000)"));
+        let fail = login_persist_fail_on();
+        assert!(fail.contains(&("kurafsd", " failed: ")));
+        assert!(fail.contains(&("init", "kurafsd ended")));
     }
 
     /// Whether `step` forbids the kill line (`Some(false)`), allows it (`Some(true)`), or
