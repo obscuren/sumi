@@ -226,6 +226,17 @@ fn rename_over_existing_file() {
         fs.rename(home, "test/f", "guest/f", &test(), NOW),
         Err(CROSS_DEVICE)
     );
+    // Within one volume, the destination directory needs write too: test may search guest's
+    // 0755 directory but not move its own file into it, nor into its own 0555 directory.
+    fs.mkdir(tmp, "gd", 0o755, &guest(), NOW).unwrap();
+    fs.mkdir(tmp, "ro", 0o555, &test(), NOW).unwrap();
+    put(&mut fs, tmp, "t", &test(), b"t").unwrap();
+    for dst in ["gd/t", "ro/t"] {
+        assert_eq!(fs.rename(tmp, "t", dst, &test(), NOW), Err(DENIED), "{dst}");
+        assert!(fs.lookup(tmp, "t", &test()).is_ok(), "{dst}");
+        let dir = fs.lookup(tmp, &dst[..2], &test()).unwrap();
+        assert_eq!(fs.read_dir(dir, &test(), 0, 8192), Ok((vec![], 0)), "{dst}");
+    }
     // A renamed directory's children move with it.
     fs.mkdir(tmp, "m", 0o755, &test(), NOW).unwrap();
     put(&mut fs, tmp, "m/in", &test(), b"in").unwrap();
