@@ -5,7 +5,8 @@
 //!
 //! - [`Schedule`] `{ action, delay_s, message }` schedules the action ([`ACTION_POWER_OFF`] or
 //!   [`ACTION_REBOOT`]) `delay_s` seconds from now (0: at once; at most [`DELAY_MAX_S`]) and
-//!   replaces a pending one. `message` is at most [`MESSAGE_MAX`] bytes of UTF-8; the receiver
+//!   replaces a pending one. The codec takes any action byte and any delay: the receiver
+//!   answers an unknown action or a delay over the maximum with `Error::Invalid`'s status. `message` is at most [`MESSAGE_MAX`] bytes of UTF-8; the receiver
 //!   cleans it before it shows it anywhere.
 //! - [`Cancel`] `{ message }` cancels the pending one.
 //!
@@ -54,10 +55,6 @@ impl<'a> Body<'a> for Schedule<'a> {
     const ORDINAL: u32 = SCHEDULE;
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        check_action(self.action)?;
-        if self.delay_s > DELAY_MAX_S {
-            return Err(BAD_MESSAGE);
-        }
         w.u8(self.action)?;
         w.u32(self.delay_s)?;
         w.str8(self.message, MESSAGE_MAX)
@@ -65,11 +62,7 @@ impl<'a> Body<'a> for Schedule<'a> {
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         let action = r.u8()?;
-        check_action(action)?;
         let delay_s = r.u32()?;
-        if delay_s > DELAY_MAX_S {
-            return Err(BAD_MESSAGE);
-        }
         let message = r.str8(MESSAGE_MAX)?;
         Ok(Schedule {
             action,

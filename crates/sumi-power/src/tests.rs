@@ -163,3 +163,11 @@ fn clean_message_cases() {
     assert_eq!(clean_message(" \t ").as_deref(), Ok(""));
     assert_eq!(clean_message(&"a".repeat(200)).map(|s| s.len()), Ok(200));
 }
+
+#[test]
+fn action_from_wire() {
+    assert_eq!(Action::from_wire(1), Some(Action::PowerOff));
+    assert_eq!(Action::from_wire(2), Some(Action::Reboot));
+    assert_eq!(Action::from_wire(0), None);
+    assert_eq!(Action::from_wire(3), None);
+}

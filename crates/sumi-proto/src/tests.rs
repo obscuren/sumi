@@ -4167,7 +4167,7 @@ fn open_storage_round_trips() {
 
 /// The shutdown wire formats (shutdown phase Task 3): `power::{Schedule, Cancel}`,
 /// `lifecycle::Stop`, `screen::{Notice, Broadcast}` round-trip; a message over its limit, not
-/// UTF-8, or with an unknown action or kind is `BAD_MESSAGE`.
+/// UTF-8, or with an unknown `Stop`/`Notice` action or kind is `BAD_MESSAGE` (`Schedule` takes any action and delay).
 #[test]
 fn shutdown_messages_round_trip() {
     use crate::lifecycle::{self, Stop};
@@ -4269,16 +4269,20 @@ fn shutdown_messages_round_trip() {
     .unwrap();
     buf[n - 1] = 0xff;
     assert_eq!(Schedule::decode(&buf[..n]), Err(BAD_MESSAGE));
-    // Delay, action, kind.
-    for (action, delay_s) in [(0, 1), (3, 1), (1, power::DELAY_MAX_S + 1)] {
-        assert_eq!(
+    // Any action byte and any delay round-trip: the receiver refuses them as Invalid.
+    for (seed, action, delay_s) in [
+        (1313, 0, 1),
+        (1314, 3, 1),
+        (1315, 1, power::DELAY_MAX_S + 1),
+    ] {
+        check_message!(
+            seed,
+            Schedule,
             Schedule {
                 action,
                 delay_s,
                 message: ""
             }
-            .encode(&mut buf),
-            Err(BAD_MESSAGE)
         );
     }
     assert_eq!(Stop { reason: 0 }.encode(&mut buf), Err(BAD_MESSAGE));

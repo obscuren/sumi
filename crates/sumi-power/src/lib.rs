@@ -29,6 +29,18 @@ pub enum Action {
     Reboot,
 }
 
+impl Action {
+    /// The action of a wire value (`power::ACTION_*`); `None` for any other byte, which the
+    /// caller refuses as [`Refused::Invalid`].
+    pub fn from_wire(v: u8) -> Option<Action> {
+        match v {
+            sumi_proto::power::ACTION_POWER_OFF => Some(Action::PowerOff),
+            sumi_proto::power::ACTION_REBOOT => Some(Action::Reboot),
+            _ => None,
+        }
+    }
+}
+
 /// The pending shutdown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
