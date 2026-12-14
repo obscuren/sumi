@@ -972,6 +972,42 @@ impl Tree {
         Err(Error::Invalid)
     }
 
+    /// The greatest key in the tree: one descent along its right edge (`None` for an empty tree).
+    pub(crate) fn last_key<D: Disk>(
+        &mut self,
+        cache: &mut NodeCache,
+        store: &mut Store<D>,
+    ) -> Result<Option<Key>, Error> {
+        let end = Key {
+            obj: u64::MAX,
+            ty: u8::MAX,
+            off: u64::MAX,
+        };
+        let mut at = Child {
+            at: self.root,
+            expect: Expect::ROOT,
+        };
+        for _ in 0..=MAX_HEIGHT {
+            at = match at.at {
+                NodeRef::Dirty(i) => match &cache.dirty(i)?.body {
+                    Body::Leaf(items) => return Ok(items.last().map(|(k, _)| *k)),
+                    Body::Interior { level, items } => {
+                        child_at(items, *level, at.expect.hi, child_pos(items, &end), |r| *r)?
+                    }
+                },
+                NodeRef::Disk(ptr) => match load(cache, store, self.id, &ptr, at.expect)? {
+                    Node::Leaf { items, .. } => return Ok(items.last().map(|(k, _)| *k)),
+                    Node::Interior { level, items, .. } => {
+                        child_at(items, *level, at.expect.hi, child_pos(items, &end), |p| {
+                            NodeRef::Disk(*p)
+                        })?
+                    }
+                },
+            };
+        }
+        Err(Error::Invalid)
+    }
+
     /// Sets `key` to `value` and returns the value it replaces. `TooBig` for a value over
     /// `VALUE_MAX`, or when the tree would reach `MAX_HEIGHT` levels; nothing changes then.
     pub(crate) fn insert<D: Disk>(
