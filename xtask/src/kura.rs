@@ -4,6 +4,7 @@
 //! booted with, as `accountd`'s record in its storage, and with `/etc`'s files.
 
 use password_hash::rand_core::{OsRng, RngCore};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -11,12 +12,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sumi_kurafs::gpt::{self, KURA_POOL_TYPE};
 use sumi_kurafs::{
-    CheckReport, Disk, DiskError, FormatOptions, Mode, ObjKind, OpenError, Owner, Partition, Pool,
-    ROOT_OBJ, SECTOR, VolumeKind,
+    CheckReport, DirEntry, Disk, DiskError, Error, FormatOptions, Mode, ObjId, ObjKind, OpenError,
+    Owner, Partition, Pool, ROOT_OBJ, SECTOR, Stat, VolId, VolumeKind,
 };
 
-/// The size of the Kura disk a boot and `kura-image` use: 64 MiB.
-pub const KURA_DISK_BYTES: u64 = 64 << 20;
+/// The size of the Kura disk a boot and `kura-image` use: 128 MiB (phase 10 stage 4: a boot's
+/// disk holds `/sys`, [`sync_sys`]).
+pub const KURA_DISK_BYTES: u64 = 128 << 20;
 /// The image for people, relative to the workspace root.
 pub const KURA_IMAGE: &str = "target/sumi/kura.img";
 /// The disk `cargo xtask run` keeps, relative to the main checkout.
@@ -184,6 +186,329 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
     })
 }
 
+/// How many times [`sync_sys`] commits and tries one step again when the pool is full
+/// (`NoSpace`): each commit lets go of what the steps before replaced, once no kept root holds
+/// it (R18 shortens the keep to 4 commits under pressure).
+pub const SYNC_RETRIES: u32 = 8;
+
+/// What [`sync_sys`] did, in files (directories are not counted): `written` were made or
+/// changed (bytes, mode or owner), `removed` were not in the list and are gone, `kept` were
+/// as the list has them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub written: usize,
+    pub removed: usize,
+    pub kept: usize,
+}
+
+/// The owner and mode of `sys`'s root and of every directory in it.
+const SYS_DIR: Owner = Owner {
+    uid: 0,
+    gid: 0,
+    mode: 0o755,
+};
+
+/// Makes the volume `sys` of the Kura disk at `path` hold `files` and nothing else (phase 10
+/// stage 4, Task 6; R92), on the Mac with the library (the serve crate refuses every change to
+/// a sealed volume, so this is the one way in), the disk not in use. Every other volume is left
+/// as it is: the owner's `run/disk.img` keeps its homes across a rebuild.
+///
+/// - `sys` is made (sealed, its root `0/0/0o755`) if the pool has none.
+/// - What is not in the list goes first, which frees room for what follows: every file (or
+///   anything else) of `sys` whose path is not one of `files`, and every directory no file of
+///   the list lies in, once it is empty.
+/// - Each file of the list whose bytes, mode and owner (`0/0`) are as listed is kept; any
+///   other is made, or its owner and mode set, and its bytes, if they differ, rewritten
+///   (`set_size`, then `write`: a new data generation, so a new version, R87). The
+///   directories it lies in are made `0/0/0o755`. A file with two names is two files.
+/// - [`USR_DIRS`] are made in `usr` where missing.
+/// - One commit at the end.
+///
+/// A step the pool has no room for (`NoSpace`) commits and is tried again, up to
+/// [`SYNC_RETRIES`] times for that step: each commit lets the blocks the steps before replaced
+/// go once no kept root holds them.
+pub fn sync_sys(
+    path: &Path,
+    files: &[crate::image::SysFile],
+    now: u64,
+) -> Result<SyncReport, String> {
+    let mut pool = open_pool(path, Mode::ReadWrite)?;
+    sync_pool(&mut pool, files, now).map_err(|e| format!("{}: /sys: {e}", path.display()))
+}
+
+/// [`sync_sys`] on an open pool.
+fn sync_pool<D: Disk>(
+    pool: &mut Pool<D>,
+    files: &[crate::image::SysFile],
+    now: u64,
+) -> Result<SyncReport, String> {
+    // The listed files by path, and the directories they lie in.
+    let mut listed = BTreeMap::new();
+    let mut dirs = BTreeSet::new();
+    for file in files {
+        if listed.insert(file.path.as_str(), file).is_some() {
+            return Err(format!("{} is listed twice", file.path));
+        }
+        let mut at = file.path.as_str();
+        while let Some((dir, _)) = at.rsplit_once('/') {
+            dirs.insert(dir);
+            at = dir;
+        }
+    }
+    if let Some(both) = listed.keys().find(|path| dirs.contains(*path)) {
+        return Err(format!("{both} is listed as a file and holds files"));
+    }
+    let sys = sys_volume(pool, now)?;
+    let mut sync = Sync {
+        pool,
+        sys,
+        now,
+        report: SyncReport::default(),
+    };
+    sync.remove_unlisted(ROOT_OBJ, "", &listed, &dirs)?;
+    let mut made_dirs = BTreeMap::new();
+    for file in files {
+        sync.put(file, &mut made_dirs)?;
+    }
+    make_usr_dirs_retrying(sync.pool, now, SYNC_RETRIES)?;
+    let report = sync.report;
+    pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
+    Ok(report)
+}
+
+/// The volume `sys`, made (sealed, root `0/0/0o755`) if the pool has none; an error if the
+/// pool's `sys` is not sealed.
+fn sys_volume<D: Disk>(pool: &mut Pool<D>, now: u64) -> Result<VolId, String> {
+    use sumi_kurafs_serve::SYS_VOLUME;
+    let found = pool
+        .volumes()
+        .map_err(|e| format!("volumes: {e:?}"))?
+        .into_iter()
+        .find(|v| v.name == SYS_VOLUME);
+    match found {
+        Some(v) if v.kind == VolumeKind::Sealed => Ok(v.id),
+        Some(v) => Err(format!(
+            "the volume {SYS_VOLUME} is {:?}, not sealed: left as it is",
+            v.kind
+        )),
+        None => retried(pool, now, SYNC_RETRIES, |pool| {
+            pool.create_volume(SYS_VOLUME, random16(), VolumeKind::Sealed, SYS_DIR, now)
+        })
+        .map_err(|e| format!("volume {SYS_VOLUME}: {e:?}")),
+    }
+}
+
+/// Runs `step` on `pool`; while it finds no room (`NoSpace`), commits and runs it again, at
+/// most `retries` times.
+fn retried<D: Disk, T>(
+    pool: &mut Pool<D>,
+    now: u64,
+    retries: u32,
+    mut step: impl FnMut(&mut Pool<D>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut tries = 0;
+    loop {
+        match step(pool) {
+            Err(Error::NoSpace) if tries < retries => {
+                pool.commit(now)?;
+                tries += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// A sync of `sys` under way ([`sync_pool`]).
+struct Sync<'a, D: Disk> {
+    pool: &'a mut Pool<D>,
+    sys: VolId,
+    now: u64,
+    report: SyncReport,
+}
+
+impl<D: Disk> Sync<'_, D> {
+    /// [`retried`] with the sync's pool, time and [`SYNC_RETRIES`]; `what` names the step in
+    /// the error.
+    fn step<T>(
+        &mut self,
+        what: &str,
+        step: impl FnMut(&mut Pool<D>) -> Result<T, Error>,
+    ) -> Result<T, String> {
+        retried(self.pool, self.now, SYNC_RETRIES, step).map_err(|e| format!("{what}: {e:?}"))
+    }
+
+    /// Every entry of directory `dir`.
+    fn entries(&mut self, dir: ObjId, at: &str) -> Result<Vec<DirEntry>, String> {
+        let mut entries = Vec::new();
+        let mut start = 0;
+        loop {
+            let page = self
+                .pool
+                .read_dir(self.sys, dir, start, 256)
+                .map_err(|e| format!("{at}/: {e:?}"))?;
+            entries.extend(page.entries);
+            match page.next {
+                Some(next) => start = next,
+                None => return Ok(entries),
+            }
+        }
+    }
+
+    /// Removes from directory `dir` (at the path `at`, "" for the root) every file that is not
+    /// `listed` and every directory that is not in `dirs`, after what is in it.
+    fn remove_unlisted(
+        &mut self,
+        dir: ObjId,
+        at: &str,
+        listed: &BTreeMap<&str, &crate::image::SysFile>,
+        dirs: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        for entry in self.entries(dir, at)? {
+            let name = String::from_utf8_lossy(&entry.name);
+            let path = if at.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{at}/{name}")
+            };
+            // A name that is not UTF-8 is never listed: its lossy path is only for messages.
+            let utf8 = std::str::from_utf8(&entry.name).is_ok();
+            if entry.kind == ObjKind::Dir {
+                self.remove_unlisted(entry.obj, &path, listed, dirs)?;
+                if utf8 && dirs.contains(path.as_str()) {
+                    continue;
+                }
+            } else if utf8 && listed.contains_key(path.as_str()) {
+                continue;
+            } else {
+                self.report.removed += 1;
+            }
+            let (sys, now) = (self.sys, self.now);
+            self.step(&format!("remove {path}"), |pool| {
+                pool.unlink(sys, dir, &entry.name, now)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The directory `path` of `sys` ("" is the root), made with its parents where missing
+    /// and set to `0/0/0o755` where it is not; `made` remembers those already seen.
+    fn dir(&mut self, path: &str, made: &mut BTreeMap<String, ObjId>) -> Result<ObjId, String> {
+        if path.is_empty() {
+            return Ok(ROOT_OBJ);
+        }
+        if let Some(&obj) = made.get(path) {
+            return Ok(obj);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = self.dir(parent, made)?;
+        let (sys, now) = (self.sys, self.now);
+        let found = self
+            .pool
+            .lookup(sys, parent, name.as_bytes())
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        let obj = match found {
+            Some(obj) => {
+                let st = self
+                    .pool
+                    .stat(sys, obj)
+                    .map_err(|e| format!("{path}: {e:?}"))?;
+                self.set_owner(path, obj, &st, SYS_DIR.mode)?;
+                obj
+            }
+            None => self.step(path, |pool| {
+                pool.create(sys, parent, name.as_bytes(), ObjKind::Dir, SYS_DIR, now)
+            })?,
+        };
+        made.insert(path.to_string(), obj);
+        Ok(obj)
+    }
+
+    /// Sets the owner of object `obj` (at `path`, stat `st`) to `0/0` and its mode to `mode`
+    /// where they differ; whether it changed anything.
+    fn set_owner(&mut self, path: &str, obj: ObjId, st: &Stat, mode: u32) -> Result<bool, String> {
+        let (sys, now) = (self.sys, self.now);
+        let mut changed = false;
+        if (st.uid, st.gid) != (0, 0) {
+            self.step(path, |pool| pool.set_owner(sys, obj, 0, 0, now))?;
+            changed = true;
+        }
+        if st.mode != mode {
+            self.step(path, |pool| pool.set_mode(sys, obj, mode, now))?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Makes `file` of `sys` as listed, its directories with it ([`Sync::dir`]).
+    fn put(
+        &mut self,
+        file: &crate::image::SysFile,
+        made: &mut BTreeMap<String, ObjId>,
+    ) -> Result<(), String> {
+        let path = file.path.as_str();
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = self.dir(parent, made)?;
+        let (sys, now) = (self.sys, self.now);
+        let mode = u32::from(file.mode);
+        let found = self
+            .pool
+            .lookup(sys, parent, name.as_bytes())
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        let (obj, same) = match found {
+            Some(obj) => {
+                let st = self
+                    .pool
+                    .stat(sys, obj)
+                    .map_err(|e| format!("{path}: {e:?}"))?;
+                let same = st.size == file.data.len() as u64 && self.read(path, obj)? == file.data;
+                let owned = self.set_owner(path, obj, &st, mode)?;
+                if same && !owned {
+                    self.report.kept += 1;
+                    return Ok(());
+                }
+                (obj, same)
+            }
+            None => {
+                let owner = Owner { mode, ..SYS_DIR };
+                let obj = self.step(path, |pool| {
+                    pool.create(sys, parent, name.as_bytes(), ObjKind::File, owner, now)
+                })?;
+                (obj, file.data.is_empty())
+            }
+        };
+        if !same {
+            let len = file.data.len() as u64;
+            self.step(path, |pool| pool.set_size(sys, obj, len, now))?;
+            self.step(path, |pool| pool.write(sys, obj, 0, &file.data, now))?;
+        }
+        self.report.written += 1;
+        Ok(())
+    }
+
+    /// The bytes of file `obj` (at `path`).
+    fn read(&mut self, path: &str, obj: ObjId) -> Result<Vec<u8>, String> {
+        let size = self
+            .pool
+            .stat(self.sys, obj)
+            .map_err(|e| format!("{path}: {e:?}"))?
+            .size;
+        let size = usize::try_from(size).map_err(|_| format!("{path}: too big"))?;
+        let mut data = vec![0u8; size];
+        let mut done = 0;
+        while done < size {
+            let n = self
+                .pool
+                .read(self.sys, obj, done as u64, &mut data[done..])
+                .map_err(|e| format!("{path}: {e:?}"))?;
+            if n == 0 {
+                return Err(format!("{path}: shorter than its size"));
+            }
+            done += n;
+        }
+        Ok(data)
+    }
+}
+
 /// What `make_image` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Made {
@@ -289,6 +614,15 @@ pub fn make_image(
 /// Makes each of [`USR_DIRS`] that is missing in the volume `usr`, a directory `0/0/0o755`
 /// (phase 10 stage 4); one that is there is left as it is. Not committed.
 pub fn make_usr_dirs<D: Disk>(pool: &mut Pool<D>, now_ns: u64) -> Result<(), String> {
+    make_usr_dirs_retrying(pool, now_ns, 0)
+}
+
+/// [`make_usr_dirs`], each directory made [`retried`] up to `retries` times.
+fn make_usr_dirs_retrying<D: Disk>(
+    pool: &mut Pool<D>,
+    now_ns: u64,
+    retries: u32,
+) -> Result<(), String> {
     let usr = pool
         .volume("usr")
         .map_err(|e| format!("volume usr: {e:?}"))?
@@ -303,9 +637,10 @@ pub fn make_usr_dirs<D: Disk>(pool: &mut Pool<D>, now_ns: u64) -> Result<(), Str
         for name in path.split('/') {
             at = match pool.lookup(usr, at, name.as_bytes()) {
                 Ok(Some(obj)) => obj,
-                Ok(None) => pool
-                    .create(usr, at, name.as_bytes(), ObjKind::Dir, owner, now_ns)
-                    .map_err(|e| format!("usr/{path}: {e:?}"))?,
+                Ok(None) => retried(pool, now_ns, retries, |pool| {
+                    pool.create(usr, at, name.as_bytes(), ObjKind::Dir, owner, now_ns)
+                })
+                .map_err(|e| format!("usr/{path}: {e:?}"))?,
                 Err(e) => return Err(format!("usr/{path}: {e:?}")),
             };
         }
@@ -778,6 +1113,413 @@ mod tests {
             assert!(got.0 == want, "{name}");
             assert_eq!((got.1, got.2, got.3), (0, 0, 0o644), "{name}");
         }
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    use crate::image::SysFile;
+
+    fn sys_file(path: &str, mode: u16, data: &[u8]) -> SysFile {
+        SysFile {
+            path: path.into(),
+            mode,
+            data: data.to_vec(),
+        }
+    }
+
+    /// Bytes that are not all alike, `len` of them, from `seed`.
+    fn bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31) ^ seed)
+            .collect()
+    }
+
+    /// A `/sys` as a build makes one, small: programs, two files with two names each (R92), a
+    /// file of several extents, an inline one, an empty one, nested folders.
+    fn sys_list() -> Vec<SysFile> {
+        let so = bytes(9000, 1);
+        let tcc = bytes(20000, 2);
+        vec![
+            sys_file("etc/image", 0o644, b"sumi system image 1\n"),
+            sys_file("bin/tool", 0o755, &bytes(300_000, 3)),
+            sys_file("services/accountd", 0o755, &bytes(5000, 4)),
+            sys_file("share/test/prog", 0o755, &bytes(100, 5)),
+            sys_file("share/doc/a/b.txt", 0o644, b"read me\n"),
+            sys_file("share/empty", 0o644, b""),
+            sys_file("lib/libc.so", 0o755, &so),
+            sys_file("lib/ld-musl-x86_64.so.1", 0o755, &so),
+            sys_file("etc/ld-musl-x86_64.path", 0o644, b"/sys/lib\n"),
+            sys_file("bin/tcc", 0o755, &tcc),
+            sys_file("bin/cc", 0o755, &tcc),
+        ]
+    }
+
+    /// One object of a volume, as [`tree`] lists it.
+    struct Item {
+        obj: ObjId,
+        st: Stat,
+        data: Vec<u8>,
+    }
+
+    fn read_all(pool: &mut KuraPool, vol: VolId, obj: ObjId, size: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; size as usize];
+        let n = pool.read(vol, obj, 0, &mut buf).unwrap();
+        assert_eq!(n as u64, size);
+        buf
+    }
+
+    /// Every object of volume `vol` of the disk at `p` below its root, by path.
+    fn tree(p: &Path, vol: &str) -> BTreeMap<String, Item> {
+        let mut pool = open_pool(p, Mode::ReadOnly).unwrap();
+        let vol = pool.volume(vol).unwrap().unwrap();
+        let mut out = BTreeMap::new();
+        let mut dirs = vec![(String::new(), ROOT_OBJ)];
+        while let Some((at, dir)) = dirs.pop() {
+            let mut start = 0;
+            loop {
+                let page = pool.read_dir(vol, dir, start, 64).unwrap();
+                for e in page.entries {
+                    let name = String::from_utf8(e.name).unwrap();
+                    let path = if at.is_empty() {
+                        name
+                    } else {
+                        format!("{at}/{name}")
+                    };
+                    let st = pool.stat(vol, e.obj).unwrap();
+                    let data = if st.kind == ObjKind::File {
+                        read_all(&mut pool, vol, e.obj, st.size)
+                    } else {
+                        dirs.push((path.clone(), e.obj));
+                        Vec::new()
+                    };
+                    out.insert(
+                        path,
+                        Item {
+                            obj: e.obj,
+                            st,
+                            data,
+                        },
+                    );
+                }
+                match page.next {
+                    Some(next) => start = next,
+                    None => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// The files of `tree`, by path.
+    fn files_of(tree: &BTreeMap<String, Item>) -> Vec<&str> {
+        tree.iter()
+            .filter(|(_, i)| i.st.kind == ObjKind::File)
+            .map(|(p, _)| p.as_str())
+            .collect()
+    }
+
+    /// Asserts that `sys` of the disk at `p` holds `files` and nothing else: bytes, mode,
+    /// owner 0/0, each directory `0/0/0o755`; and that the pool checks clean.
+    fn assert_sys_is(p: &Path, files: &[SysFile]) {
+        let got = tree(p, "sys");
+        let mut want: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        want.sort();
+        assert_eq!(files_of(&got), want);
+        for f in files {
+            let item = &got[&f.path];
+            assert!(item.data == f.data, "{}: bytes", f.path);
+            let owner = (item.st.uid, item.st.gid, item.st.mode);
+            assert_eq!(owner, (0, 0, u32::from(f.mode)), "{}", f.path);
+        }
+        for (path, item) in got.iter().filter(|(_, i)| i.st.kind == ObjKind::Dir) {
+            let owner = (item.st.uid, item.st.gid, item.st.mode);
+            assert_eq!(owner, (0, 0, 0o755), "{path}");
+        }
+        assert!(check_image(p).unwrap().is_clean());
+    }
+
+    fn kind_of(p: &Path, name: &str) -> Option<VolumeKind> {
+        volumes(p)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, k)| k)
+    }
+
+    /// Phase 10 stage 4, Task 6: a new pool's `sys` gets every file of the list, with its bytes
+    /// and mode, owner 0/0; a file with two names is two files (R92). The volume is sealed.
+    #[test]
+    fn sync_writes_a_fresh_sys() {
+        let p = temp("sync-fresh");
+        make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &seed()).unwrap();
+        let files = sys_list();
+        let report = sync_sys(&p, &files, 2_000_000_000).unwrap();
+        assert_eq!(
+            report,
+            SyncReport {
+                written: files.len(),
+                removed: 0,
+                kept: 0
+            }
+        );
+        assert_sys_is(&p, &files);
+        assert_eq!(kind_of(&p, "sys"), Some(VolumeKind::Sealed));
+        let got = tree(&p, "sys");
+        assert_ne!(got["bin/cc"].obj, got["bin/tcc"].obj, "two files");
+        assert_ne!(
+            got["lib/libc.so"].obj, got["lib/ld-musl-x86_64.so.1"].obj,
+            "two files"
+        );
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A second sync rewrites only what changed: a file of new bytes gets a new data generation
+    /// (a new version, R87), the others keep theirs; a file whose mode alone changed keeps its
+    /// bytes and generation.
+    #[test]
+    fn sync_rewrites_only_changed_files() {
+        let p = temp("sync-changed");
+        make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &seed()).unwrap();
+        let mut files = sys_list();
+        sync_sys(&p, &files, 2_000_000_000).unwrap();
+        let before = tree(&p, "sys");
+        let changed = "bin/tool";
+        let at = files.iter().position(|f| f.path == changed).unwrap();
+        files[at].data = bytes(250_000, 9);
+        let report = sync_sys(&p, &files, 3_000_000_000).unwrap();
+        let n = files.len();
+        assert_eq!(
+            report,
+            SyncReport {
+                written: 1,
+                removed: 0,
+                kept: n - 1
+            }
+        );
+        assert_sys_is(&p, &files);
+        let after = tree(&p, "sys");
+        assert!(after[changed].st.data_gen > before[changed].st.data_gen);
+        assert_eq!(after[changed].obj, before[changed].obj);
+        for f in files.iter().filter(|f| f.path != changed) {
+            let (a, b) = (&after[&f.path].st, &before[&f.path].st);
+            assert_eq!(
+                (a.data_gen, a.mtime_ns),
+                (b.data_gen, b.mtime_ns),
+                "{}",
+                f.path
+            );
+        }
+        // A mode alone: written, the bytes untouched.
+        let doc = files
+            .iter()
+            .position(|f| f.path == "share/doc/a/b.txt")
+            .unwrap();
+        files[doc].mode = 0o600;
+        let report = sync_sys(&p, &files, 4_000_000_000).unwrap();
+        assert_eq!((report.written, report.kept), (1, n - 1));
+        assert_sys_is(&p, &files);
+        let again = tree(&p, "sys");
+        let doc = &files[doc].path;
+        assert_eq!(again[doc].st.data_gen, after[doc].st.data_gen);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A file left out of the list is gone, and so is each directory it leaves empty; a
+    /// directory that still holds a listed file stays.
+    #[test]
+    fn sync_removes_files_gone_from_the_image() {
+        let p = temp("sync-removed");
+        make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &seed()).unwrap();
+        let mut files = sys_list();
+        sync_sys(&p, &files, 2_000_000_000).unwrap();
+        files.retain(|f| f.path != "share/doc/a/b.txt" && f.path != "bin/cc");
+        let report = sync_sys(&p, &files, 3_000_000_000).unwrap();
+        assert_eq!(
+            report,
+            SyncReport {
+                written: 0,
+                removed: 2,
+                kept: files.len()
+            }
+        );
+        assert_sys_is(&p, &files);
+        let got = tree(&p, "sys");
+        for gone in ["share/doc/a/b.txt", "share/doc/a", "share/doc", "bin/cc"] {
+            assert!(!got.contains_key(gone), "{gone}");
+        }
+        for kept in ["share", "share/test", "bin", "bin/tcc"] {
+            assert!(got.contains_key(kept), "{kept}");
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// The other volumes of a disk are not touched: a home's file and `/etc/passwd` read back
+    /// byte for byte, of the same generation and times.
+    #[test]
+    fn sync_keeps_other_volumes() {
+        let p = temp("sync-others");
+        make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &test_seed()).unwrap();
+        add_home_file(&p, b"the owner's notes\n");
+        let homes_before = tree(&p, "home/jeff");
+        let etc_before = tree(&p, "etc");
+        sync_sys(&p, &sys_list(), 3_000_000_000).unwrap();
+        for (vol, before) in [("home/jeff", &homes_before), ("etc", &etc_before)] {
+            let after = tree(&p, vol);
+            assert_eq!(
+                after.keys().collect::<Vec<_>>(),
+                before.keys().collect::<Vec<_>>()
+            );
+            for (path, item) in &after {
+                let was = &before[path];
+                assert!(item.data == was.data, "{vol}/{path}");
+                assert_eq!(item.st, was.st, "{vol}/{path}");
+            }
+        }
+        assert_eq!(tree(&p, "home/jeff")["notes"].data, b"the owner's notes\n");
+        assert!(tree(&p, "etc")["passwd"].data == test_seed().accounts.passwd.as_bytes());
+        assert!(check_image(&p).unwrap().is_clean());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// Adds the home volume `home/jeff` (`1000/1000/0o700`) with the file `notes`, and commits.
+    fn add_home_file(p: &Path, data: &[u8]) {
+        let mut pool = open_pool(p, Mode::ReadWrite).unwrap();
+        let home = Owner {
+            uid: 1000,
+            gid: 1000,
+            mode: 0o700,
+        };
+        let vol = pool
+            .create_volume("home/jeff", [9; 16], VolumeKind::File, home, 1_500_000_000)
+            .unwrap();
+        let file = Owner {
+            mode: 0o644,
+            ..home
+        };
+        let obj = pool
+            .create(vol, ROOT_OBJ, b"notes", ObjKind::File, file, 1_500_000_000)
+            .unwrap();
+        pool.write(vol, obj, 0, data, 1_500_000_000).unwrap();
+        pool.commit(1_600_000_000).unwrap();
+    }
+
+    /// A disk as stage 3's `make_image` made it (by hand: today's makes [`USR_DIRS`]): the
+    /// system volumes, `sys` empty and `usr` without directories, `var`'s, the seed.
+    fn stage3_image(p: &Path) {
+        let file = File::create(p).unwrap();
+        file.set_len(RUN_DISK_BYTES).unwrap();
+        drop(file);
+        let mut disk = FileDisk::open(p, true).unwrap();
+        let (start, len) = gpt::write_one(&mut disk, &KURA_POOL_TYPE, [1; 16], [2; 16]).unwrap();
+        let part = Partition::new(disk, start, len).unwrap();
+        let now = 1_000_000_000;
+        let opts = FormatOptions {
+            pool_uuid: [3; 16],
+            device_uuid: [4; 16],
+            now_ns: now,
+        };
+        let mut pool = Pool::format(part, &opts).unwrap();
+        let root = Owner {
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        };
+        for (name, kind) in SYSTEM_VOLUMES {
+            pool.create_volume(name, random16(), kind, root, now)
+                .unwrap();
+        }
+        let var = pool.volume("var").unwrap().unwrap();
+        for name in VAR_DIRS {
+            pool.create(var, ROOT_OBJ, name.as_bytes(), ObjKind::Dir, root, now)
+                .unwrap();
+        }
+        write_seed(&mut pool, &test_seed(), now).unwrap();
+        pool.commit(now).unwrap();
+    }
+
+    /// Review Focus 3: the owner's `run/disk.img` from stage 3 (an empty `sys`, no `/usr`
+    /// directories, a home) gets `/sys` and [`USR_DIRS`], and the home is unchanged.
+    #[test]
+    fn sync_on_a_stage3_pool() {
+        let p = temp("sync-stage3");
+        stage3_image(&p);
+        assert!(tree(&p, "sys").is_empty() && tree(&p, "usr").is_empty());
+        add_home_file(&p, b"kept across the rebuild\n");
+        let home_before = tree(&p, "home/jeff");
+        let files = sys_list();
+        let report = sync_sys(&p, &files, 2_000_000_000).unwrap();
+        assert_eq!(
+            (report.written, report.removed, report.kept),
+            (files.len(), 0, 0)
+        );
+        assert_sys_is(&p, &files);
+        let usr = tree(&p, "usr");
+        for path in USR_DIRS {
+            let st = usr[*path].st;
+            assert_eq!(st.kind, ObjKind::Dir, "{path}");
+            assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755), "{path}");
+        }
+        let home = tree(&p, "home/jeff");
+        assert_eq!(home.len(), home_before.len());
+        assert!(home["notes"].data == b"kept across the rebuild\n");
+        assert_eq!(home["notes"].st, home_before["notes"].st);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A pool without the volume `sys` gets one: sealed, its root `0/0/0o755`.
+    #[test]
+    fn sync_makes_a_missing_sys() {
+        let p = temp("sync-missing");
+        make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &seed()).unwrap();
+        {
+            let mut pool = open_pool(&p, Mode::ReadWrite).unwrap();
+            let sys = pool.volume("sys").unwrap().unwrap();
+            pool.remove_volume(sys).unwrap();
+            pool.commit(1_500_000_000).unwrap();
+        }
+        assert_eq!(kind_of(&p, "sys"), None);
+        let files = sys_list();
+        sync_sys(&p, &files, 2_000_000_000).unwrap();
+        assert_eq!(kind_of(&p, "sys"), Some(VolumeKind::Sealed));
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let sys = pool.volume("sys").unwrap().unwrap();
+        let st = pool.stat(sys, ROOT_OBJ).unwrap();
+        assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755));
+        drop(pool);
+        assert_sys_is(&p, &files);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A sync whose changes do not fit the pool's free space before a commit (every file
+    /// rewritten while the old bytes are still kept) commits and tries again, and succeeds
+    /// within [`SYNC_RETRIES`].
+    #[test]
+    fn sync_retries_when_full() {
+        let p = temp("sync-full");
+        make_image(&p, 40 << 20, true, 1_000_000_000, &seed()).unwrap();
+        let usable = {
+            let pool = open_pool(&p, Mode::ReadOnly).unwrap();
+            let u = pool.usage();
+            (u.free_blocks - u.margin_blocks) * 4096
+        };
+        // Six files of a tenth of the free space each: one sync fits, two do not.
+        let each = (usable / 10) as usize;
+        let list = |seed: u8| -> Vec<SysFile> {
+            (0..6u8)
+                .map(|i| sys_file(&format!("share/big{i}"), 0o644, &bytes(each, seed ^ i)))
+                .collect()
+        };
+        let first = list(0x10);
+        sync_sys(&p, &first, 2_000_000_000).unwrap();
+        assert_sys_is(&p, &first);
+        let before = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
+        let second = list(0x80);
+        let report = sync_sys(&p, &second, 3_000_000_000).unwrap();
+        assert_eq!((report.written, report.kept), (6, 0));
+        assert_sys_is(&p, &second);
+        let after = open_pool(&p, Mode::ReadOnly).unwrap().last_commit();
+        assert!(
+            after > before + 1,
+            "no commit before the last: {before} {after}"
+        );
         std::fs::remove_file(&p).unwrap();
     }
 

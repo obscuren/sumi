@@ -156,6 +156,17 @@ fn run() -> Result<ExitCode, String> {
             if let Some(message) = message {
                 eprintln!("{message}");
             }
+            // `/sys` into the kept disk, every other volume (the homes) as it is (R92).
+            if let Some(sys) = image.sys() {
+                let r = kura::sync_sys(&disk, sys, kura::now_ns())?;
+                println!(
+                    "xtask: {}: /sys synced ({} written, {} removed, {} kept)",
+                    kura::RUN_DISK,
+                    r.written,
+                    r.removed,
+                    r.kept
+                );
+            }
             let files = Files {
                 disk,
                 ..Files::shared()
@@ -217,13 +228,18 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
     let image = image::build(&root, "", false, image::Ramdisk::Normal)?;
+    let disk = root.join(qemu::DISK_IMAGE);
     kura::make_image(
-        &root.join(qemu::DISK_IMAGE),
+        &disk,
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
         image.seed(),
     )?;
+    // The shipped image's `/sys`, as every disk it boots with holds it (R92).
+    if let Some(sys) = image.sys() {
+        kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
@@ -280,19 +296,24 @@ fn boot_name(prefix: &str, test: &str) -> String {
 /// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
 /// with a fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition
 /// holds a pool with the system volumes, seeded with `image`'s accounts and `console.conf`,
-/// decision C6), [`kura::KURA_DISK_BYTES`] long.
+/// decision C6), [`kura::KURA_DISK_BYTES`] long, its volume `sys` holding `image`'s `/sys`
+/// when the image has one ([`kura::sync_sys`]; phase 10 stage 4, R92).
 fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
     let dir = Path::new(BOOTS_DIR).join(name);
     fs::create_dir_all(root.join(&dir))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let files = Files::in_dir(&dir);
+    let disk = root.join(&files.disk);
     kura::make_image(
-        &root.join(&files.disk),
+        &disk,
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
         image.seed(),
     )?;
+    if let Some(sys) = image.sys() {
+        kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
     Ok(files)
 }
 
@@ -582,7 +603,7 @@ const BLK_BOUND: qemu::Step = qemu::Step::Seen {
 };
 const BLK_UP: qemu::Step = qemu::Step::Seen {
     tag: "virtio-blk",
-    text: "blk0: 131072 sectors of 512 bytes",
+    text: "blk0: 262144 sectors of 512 bytes",
 };
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -881,7 +902,7 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     // GPT header, and a call to `/svc/echo`.
     qemu::Step::Seen {
         tag: "devdemo",
-        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
+        text: "blk0: 262144 sectors, sector 1 \"EFI PART\"",
     },
     qemu::Step::Seen {
         tag: "devdemo",
@@ -8449,10 +8470,12 @@ mod tests {
         };
         assert!(seen(
             SERVICES_BOOT,
-            "blk0: 131072 sectors, sector 1 \"EFI PART\""
+            "blk0: 262144 sectors, sector 1 \"EFI PART\""
         ));
-        assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
-        assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
+        assert!(seen(NORMAL_BOOT, "blk0: 262144 sectors of 512 bytes"));
+        assert!(seen(SERVICES_BOOT, "blk0: 262144 sectors of 512 bytes"));
+        // The disk xtask writes for each boot (128 MiB since phase 10 stage 4, Task 6).
+        assert_eq!(262_144 * 512, kura::KURA_DISK_BYTES);
     }
 
     /// The shipped image carries no demo programs: the demos' lines (`devdemo`'s disk read
@@ -8469,7 +8492,7 @@ mod tests {
             })
         };
         let lines = [
-            ("devdemo", "blk0: 131072 sectors, sector 1 \"EFI PART\""),
+            ("devdemo", "blk0: 262144 sectors, sector 1 \"EFI PART\""),
             ("devdemo", "echo replied"),
             ("cores", "counter 400000 exact"),
         ];

@@ -178,30 +178,60 @@ fn c_library(root: &Path) -> Result<CLibrary, String> {
     c_library_from(root, &sysroot, &tcc)
 }
 
-/// The system image of a build (phase 7.7; the format is `sumi-sysimg`'s): the read-only
-/// files that will be served as `/sys`, and `bin/` as `/bin`. `programs` is
-/// `(image path, built file)` for each program of the build (`bin/<name>`, Doom's and its WAD
-/// included), `made` the files xtask makes for it (Fude's completion files,
-/// [`made_sys_files`]). Every build gets one: the directory `bin` and the made file
-/// `etc/image`, which names the image's layout. Every program in `bin/` must be
-/// position-independent and laid out as its kind must be ([`crate::pie::check_image`],
-/// invariant M9), and an image that is given files must have a program there (every build's
-/// has the tools at least; with none the checks would pass over nothing).
+/// A file of a build's `/sys` (phase 10 stage 4, Task 6): its path below `/sys` (`bin/fude`),
+/// its mode and its bytes. The directories it lies in are implied (`0o755`). A file with two
+/// names (`lib/libc.so` and `lib/ld-musl-x86_64.so.1`, `bin/tcc` and `bin/cc`) is two
+/// `SysFile`s of the same bytes: the Kura volume `sys` holds them as two files (R92); the
+/// system image stores them once ([`system_image`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SysFile {
+    pub path: String,
+    pub mode: u16,
+    pub data: Vec<u8>,
+}
+
+/// The folders whose files are programs, mode `0o755` in `/sys` (the rest is `0o644`, but for
+/// the C library's two names: ruling P8): `bin/`, `services/` (phase 10 stage 4) and the test
+/// program of `share/test/` (phase 7.7 Task 9).
+const PROGRAM_DIRS: [&str; 3] = ["bin/", "services/", "share/test/"];
+
+/// The mode of the program or file `path` of a build in `/sys` ([`PROGRAM_DIRS`]).
+fn program_mode(path: &str) -> u16 {
+    if PROGRAM_DIRS.iter().any(|dir| path.starts_with(dir)) {
+        0o755
+    } else {
+        0o644
+    }
+}
+
+/// The second names of the system image: `(second, first)`, one file stored once there, two
+/// files on Kura (R92).
+const SECOND_NAMES: [(&str, &str); 2] = [(LINKER, LIBC_SO), (CC, TCC)];
+
+/// The files of a build's `/sys` (phase 7.7's system image; phase 10 stage 4, Task 6, the Kura
+/// volume `sys` too). `programs` is `(path, built file)` for each program of the build
+/// (`bin/<name>`, Doom's and its WAD included), `made` the files xtask makes for it (Fude's
+/// completion files, [`made_sys_files`]). Every build gets the made file `etc/image`, which
+/// names the system image's layout. Every program in `bin/` must be position-independent and
+/// laid out as its kind must be ([`crate::pie::check_image`], invariant M9), and a build that
+/// is given files must have a program there (every build's has the tools at least; with none
+/// the checks would pass over nothing).
 ///
-/// With `library` (phase 7.7 Task 6) the image also holds the C library: `lib/libc.so` and
-/// its second name `lib/ld-musl-x86_64.so.1` (one file, stored once; both executable, as
-/// the kernel is handed the file under that name as a program's run-time linker), the
-/// linker's path file ([`LINKER_PATH_FILE`]), the start files in `lib/` and the headers in
-/// `include/`; and (phase 7.8 Task 10) the compiler: `bin/tcc`, checked with the programs of
-/// `bin/`, `bin/cc` as its second name (one file, stored once), and TCC's own files in
-/// `lib/tcc/`; and (Task 11) the static set: `lib/libc.a`, `lib/crt1-static.o` and the empty
-/// archives.
-fn sysimage(
+/// With `library` (phase 7.7 Task 6) `/sys` also holds the C library: `lib/libc.so` and its
+/// second name `lib/ld-musl-x86_64.so.1` (both executable, as the kernel is handed the file
+/// under that name as a program's run-time linker; ruling P8), the linker's path file
+/// ([`LINKER_PATH_FILE`]), the start files in `lib/` and the headers in `include/`; and (phase
+/// 7.8 Task 10) the compiler: `bin/tcc`, checked with the programs of `bin/`, `bin/cc` as its
+/// second name, and TCC's own files in `lib/tcc/`; and (Task 11) the static set: `lib/libc.a`,
+/// `lib/crt1-static.o` and the empty archives.
+///
+/// The files must fit `kurafsd`'s budget for `sys`'s versions (R88; ruling P5,
+/// [`check_version_budget`]): an image that does not fails its build.
+fn sys_files(
     programs: &[(&str, PathBuf)],
     made: &[(String, Vec<u8>)],
     library: Option<&CLibrary>,
-) -> Result<Vec<u8>, String> {
-    use sumi_sysimg::{Data, Source};
+) -> Result<Vec<SysFile>, String> {
     let mut in_bin = programs.to_vec();
     if let Some(library) = library {
         in_bin.push((TCC, library.tcc.clone()));
@@ -212,18 +242,11 @@ fn sysimage(
         "xtask: image checks: {pie}, {interpreters}, {first_load} passed over {} files of bin/ ({} dynamic)",
         checked.files, checked.dynamic
     );
-    let mut files = vec![
-        Source {
-            path: "bin".into(),
-            mode: 0o755,
-            data: Data::Directory,
-        },
-        Source {
-            path: "etc/image".into(),
-            mode: 0o644,
-            data: Data::Bytes(b"sumi system image 1\n".to_vec()),
-        },
-    ];
+    let mut files = vec![SysFile {
+        path: "etc/image".into(),
+        mode: 0o644,
+        data: b"sumi system image 1\n".to_vec(),
+    }];
     for (path, src) in programs {
         let data = fs::read(src).map_err(|e| {
             if crate::doom::is_wad(path) {
@@ -233,64 +256,119 @@ fn sysimage(
                 format!("cannot read {}: {e}", src.display())
             }
         })?;
-        // Programs run: `bin/`, and the test program of `share/test/` (phase 7.7 Task 9).
-        let mode = if path.starts_with("bin/") || path.starts_with("share/test/") {
-            0o755
-        } else {
-            0o644
-        };
-        files.push(Source {
+        files.push(SysFile {
             path: (*path).into(),
-            mode,
-            data: Data::Bytes(data),
+            mode: program_mode(path),
+            data,
         });
     }
     for (path, data) in made {
-        files.push(Source {
+        files.push(SysFile {
             path: path.clone(),
             mode: 0o644,
-            data: Data::Bytes(data.clone()),
+            data: data.clone(),
         });
     }
     if let Some(library) = library {
         let read =
             |src: &Path| fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()));
-        let so = files.len();
-        files.push(Source {
+        let so = read(&library.so)?;
+        files.push(SysFile {
             path: LIBC_SO.into(),
             mode: 0o755,
-            data: Data::Bytes(read(&library.so)?),
+            data: so.clone(),
         });
-        files.push(Source {
+        files.push(SysFile {
             path: LINKER.into(),
             mode: 0o755,
-            data: Data::SameAs(so),
+            data: so,
         });
-        files.push(Source {
+        files.push(SysFile {
             path: LINKER_PATH_FILE.0.into(),
             mode: 0o644,
-            data: Data::Bytes(LINKER_PATH_FILE.1.to_vec()),
+            data: LINKER_PATH_FILE.1.to_vec(),
         });
         for (path, src) in &library.files {
-            files.push(Source {
+            files.push(SysFile {
                 path: path.clone(),
                 mode: 0o644,
-                data: Data::Bytes(read(src)?),
+                data: read(src)?,
             });
         }
-        let tcc = files.len();
-        files.push(Source {
+        let tcc = read(&library.tcc)?;
+        files.push(SysFile {
             path: TCC.into(),
             mode: 0o755,
-            data: Data::Bytes(read(&library.tcc)?),
+            data: tcc.clone(),
         });
-        files.push(Source {
+        files.push(SysFile {
             path: CC.into(),
             mode: 0o755,
-            data: Data::SameAs(tcc),
+            data: tcc,
         });
     }
-    sumi_sysimg::write(&files).map_err(|e| format!("system image: {e:?}"))
+    check_version_budget(&files)?;
+    Ok(files)
+}
+
+/// Whether `files` fit `kurafsd`'s budget for `sys`'s versions (R88; ruling P5): at most
+/// `SYS_VERSION_FRAMES` pages (each file rounded up to whole pages) and at most
+/// `SYS_VERSIONS_MAX` files. A file with two names counts twice: on Kura they are two files,
+/// two versions (R92).
+fn check_version_budget(files: &[SysFile]) -> Result<(), String> {
+    use sumi_kurafs_serve::versions::{SYS_VERSION_FRAMES, SYS_VERSIONS_MAX};
+    let pages: u64 = files
+        .iter()
+        .map(|f| (f.data.len() as u64).div_ceil(PAGE as u64))
+        .sum();
+    if pages > SYS_VERSION_FRAMES || files.len() > SYS_VERSIONS_MAX {
+        return Err(format!(
+            "/sys is over its version budget: {pages} pages in {} files, where kurafsd keeps \
+             at most {SYS_VERSION_FRAMES} pages in {SYS_VERSIONS_MAX} files (R88)",
+            files.len()
+        ));
+    }
+    Ok(())
+}
+
+/// The system image (phase 7.7; the format is `sumi-sysimg`'s) of a build's `/sys` files
+/// ([`sys_files`]): the read-only files served as `/sys`, and `bin/` as `/bin`. Every build
+/// gets one, with the directory `bin` whatever its files. A second name ([`SECOND_NAMES`]) is
+/// stored once.
+fn system_image(files: &[SysFile]) -> Result<Vec<u8>, String> {
+    use sumi_sysimg::{Data, Source};
+    let mut sources = vec![Source {
+        path: "bin".into(),
+        mode: 0o755,
+        data: Data::Directory,
+    }];
+    for file in files {
+        let first = SECOND_NAMES
+            .iter()
+            .find(|(second, _)| *second == file.path)
+            .and_then(|(_, first)| files.iter().position(|f| f.path == *first))
+            .filter(|&i| files[i].data == file.data);
+        let data = match first {
+            // `sources` is `bin` and then `files`, in order.
+            Some(i) => Data::SameAs(i + 1),
+            None => Data::Bytes(file.data.clone()),
+        };
+        sources.push(Source {
+            path: file.path.clone(),
+            mode: file.mode,
+            data,
+        });
+    }
+    sumi_sysimg::write(&sources).map_err(|e| format!("system image: {e:?}"))
+}
+
+/// Whether the build `which` (with the kernel's tests or not) writes its `/sys` files into the
+/// Kura volume `sys` of the disks it boots with (phase 10 stage 4, Task 6): the images whose
+/// `kurafsd` serves `/sys` from it (the shipped one, the login boots' and Doom's). Not the
+/// kernel's test build, which starts nothing from `/sys`, nor the services, consoles and Kura
+/// boots.
+fn holds_sys(which: Ramdisk, ktest: bool) -> bool {
+    !ktest && matches!(which, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom)
 }
 
 /// Which ramdisk a build packs (plan 7c ruling H21): its programs (`user::In`) and its
@@ -523,18 +601,27 @@ pub fn clippy(root: &Path) -> Result<(), String> {
 }
 
 /// A built kernel, ramdisk and system image, ready to be put on any number of ESPs
-/// ([`assemble`]).
+/// ([`assemble`]), and the files of its `/sys` for the disks it boots with.
 pub struct Image {
     /// A copy of the kernel ELF that a later build of another flavour does not overwrite.
     kernel: PathBuf,
     initrd: Vec<u8>,
-    /// The system image ([`sysimage`]), the second boot module.
+    /// `/sys`'s files ([`sys_files`]) when the image holds them on Kura ([`holds_sys`]): each
+    /// disk it boots with gets them in its volume `sys` ([`crate::kura::sync_sys`]).
+    sys: Option<Vec<SysFile>>,
+    /// The system image ([`system_image`]), the second boot module.
     sysimg: Vec<u8>,
     /// What a new Kura disk booted with it is seeded with ([`seed_of`] its ramdisk).
     seed: crate::kura::Seed,
 }
 
 impl Image {
+    /// The files of the volume `sys` of each disk this image boots with (phase 10 stage 4,
+    /// Task 6); `None` for an image that does not hold `/sys` on Kura ([`holds_sys`]).
+    pub fn sys(&self) -> Option<&[SysFile]> {
+        self.sys.as_deref()
+    }
+
     /// What a new Kura disk booted with this image is seeded with (phase 10 stage 3, decision
     /// C6): its ramdisk's accounts files and `console.conf`.
     pub fn seed(&self) -> &crate::kura::Seed {
@@ -656,18 +743,21 @@ fn compile_with(
     let mut made_sys = made_sys_files(root)?;
     made_sys.extend(crate::user::test_sources(root, which)?);
     let initrd = ramdisk(root, &programs, which, &made)?;
+    let sys = sys_files(
+        &sys_programs,
+        &made_sys,
+        holds_c_library(which, ktest)
+            .then(|| c_library(root))
+            .transpose()?
+            .as_ref(),
+    )
+    .map_err(|e| format!("the {which:?} image: {e}"))?;
     Ok(Image {
         kernel,
         seed: seed_of(&initrd)?,
         initrd,
-        sysimg: sysimage(
-            &sys_programs,
-            &made_sys,
-            holds_c_library(which, ktest)
-                .then(|| c_library(root))
-                .transpose()?
-                .as_ref(),
-        )?,
+        sysimg: system_image(&sys)?,
+        sys: holds_sys(which, ktest).then_some(sys),
     })
 }
 
@@ -806,6 +896,15 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system image of [`sys_files`] (what the tests of phase 7.7 and 7.8 build).
+    fn sysimage(
+        programs: &[(&str, PathBuf)],
+        made: &[(String, Vec<u8>)],
+        library: Option<&CLibrary>,
+    ) -> Result<Vec<u8>, String> {
+        system_image(&sys_files(programs, made, library)?)
+    }
 
     /// The accounts files go into the ramdisk with their directories; the hash file under
     /// `private/accountd/`, which `/boot` never serves (invariant A1).
@@ -1367,6 +1466,114 @@ mod tests {
         }
         assert_eq!(INITRD, "boot/sumi.initrd");
         assert_eq!(SYSIMG, "boot/sumi.sysimg");
+    }
+
+    /// Phase 10 stage 4, Task 6 (R88; ruling P5): a build's `/sys` fits `kurafsd`'s budget
+    /// for `sys`'s versions, `SYS_VERSION_FRAMES` pages and `SYS_VERSIONS_MAX` files, or the
+    /// build fails. Checked here on made-up lists at the bounds and one past each (`etc/image`,
+    /// one page, is in every list); the real images are checked by every build.
+    #[test]
+    fn sys_fits_its_version_budget() {
+        use sumi_kurafs_serve::versions::{SYS_VERSION_FRAMES, SYS_VERSIONS_MAX};
+        let pages = |files: &[SysFile]| -> u64 {
+            files
+                .iter()
+                .map(|f| (f.data.len() as u64).div_ceil(4096))
+                .sum()
+        };
+        let big = |len: usize| vec![("share/big".to_string(), vec![0x5a; len])];
+        let at = (SYS_VERSION_FRAMES as usize - 1) * 4096;
+        let files = sys_files(&[], &big(at), None).unwrap();
+        assert_eq!(pages(&files), SYS_VERSION_FRAMES);
+        let e = sys_files(&[], &big(at + 1), None)
+            .err()
+            .expect("over by a byte");
+        assert!(e.contains("over its version budget"), "{e}");
+        assert!(
+            e.contains(&format!("{} pages", SYS_VERSION_FRAMES + 1)),
+            "{e}"
+        );
+
+        let many = |n: usize| -> Vec<(String, Vec<u8>)> {
+            (0..n)
+                .map(|i| (format!("share/many/{i}"), vec![1]))
+                .collect()
+        };
+        let files = sys_files(&[], &many(SYS_VERSIONS_MAX - 1), None).unwrap();
+        assert_eq!(files.len(), SYS_VERSIONS_MAX);
+        let e = sys_files(&[], &many(SYS_VERSIONS_MAX), None)
+            .err()
+            .expect("over by a file");
+        assert!(
+            e.contains(&format!("in {} files", SYS_VERSIONS_MAX + 1)),
+            "{e}"
+        );
+    }
+
+    /// Phase 10 stage 4, Task 6: the images whose `kurafsd` serves `/sys` from Kura (the
+    /// shipped one, the login boots' and Doom's) write `/sys` into their disks; the services,
+    /// consoles and Kura boots, and the kernel's test build, do not (`Image::sys` is `None`).
+    #[test]
+    fn only_images_with_sys_get_one() {
+        for which in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
+            assert!(holds_sys(which, false), "{which:?}");
+            assert!(!holds_sys(which, true), "{which:?} with the kernel's tests");
+        }
+        for which in [Ramdisk::Services, Ramdisk::Consoles, Ramdisk::Kura] {
+            assert!(!holds_sys(which, false), "{which:?}");
+        }
+    }
+
+    /// Phase 10 stage 4, Task 6 (R92; ruling P8): `/sys`'s files and their modes. Programs of
+    /// `bin/`, `services/` and `share/test/` and the C library's two names are `0o755`, the
+    /// rest `0o644`; a file with two names is two files of the same bytes (the system image
+    /// stores it once: `the_image_holds_the_c_library`).
+    #[test]
+    fn sys_files_have_the_images_modes() {
+        let dir = scratch("sys-modes");
+        fs::write(dir.join("init"), crate::pie::testing::static_pie()).unwrap();
+        fs::write(dir.join("svc"), b"service").unwrap();
+        fs::write(dir.join("t"), b"test").unwrap();
+        fs::write(dir.join("wad"), b"IWAD").unwrap();
+        fs::write(dir.join("libc.so"), b"the library").unwrap();
+        fs::write(dir.join("stdio.h"), b"h").unwrap();
+        fs::write(dir.join("tcc"), crate::pie::testing::static_pie()).unwrap();
+        let library = CLibrary {
+            so: dir.join("libc.so"),
+            files: vec![("include/stdio.h".into(), dir.join("stdio.h"))],
+            tcc: dir.join("tcc"),
+        };
+        let programs = [
+            ("bin/init", dir.join("init")),
+            ("services/accountd", dir.join("svc")),
+            ("share/test/t", dir.join("t")),
+            ("share/doom/doom1.wad", dir.join("wad")),
+        ];
+        let made = [("share/fude/completions/ls".to_string(), b"-a".to_vec())];
+        let files = sys_files(&programs, &made, Some(&library)).unwrap();
+        let got: Vec<(&str, u16)> = files.iter().map(|f| (f.path.as_str(), f.mode)).collect();
+        assert_eq!(
+            got,
+            [
+                ("etc/image", 0o644),
+                ("bin/init", 0o755),
+                ("services/accountd", 0o755),
+                ("share/test/t", 0o755),
+                ("share/doom/doom1.wad", 0o644),
+                ("share/fude/completions/ls", 0o644),
+                ("lib/libc.so", 0o755),
+                ("lib/ld-musl-x86_64.so.1", 0o755),
+                ("etc/ld-musl-x86_64.path", 0o644),
+                ("include/stdio.h", 0o644),
+                ("bin/tcc", 0o755),
+                ("bin/cc", 0o755),
+            ]
+        );
+        let data = |path: &str| &files.iter().find(|f| f.path == path).unwrap().data;
+        assert_eq!(data("lib/ld-musl-x86_64.so.1"), b"the library");
+        assert_eq!(data("lib/libc.so"), b"the library");
+        assert_eq!(data("bin/cc"), data("bin/tcc"));
+        assert_eq!(data("services/accountd"), b"service");
     }
 
     /// Every build gets a system image (the ktest image and the Doom boot's too), whatever it

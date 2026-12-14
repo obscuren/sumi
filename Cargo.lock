@@ -722,6 +722,7 @@ dependencies = [
  "sumi-elf",
  "sumi-initrd",
  "sumi-kurafs",
+ "sumi-kurafs-serve",
  "sumi-sysimg",
  "sumi-tz",
 ]

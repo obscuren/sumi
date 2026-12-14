@@ -105,7 +105,7 @@ pub fn check_layout_fixed(elf: &[u8]) -> Result<(), String> {
 }
 
 /// Checks every program of a ramdisk or of a system image (`programs`: `(path in it, built
-/// file)`, as `image::ramdisk` and `image::sysimage` take them, each calling this for its own
+/// file)`, as `image::ramdisk` and `image::sys_files` take them, each calling this for its own
 /// list: phase 7.7 Task 4) that lies in `bin/`: each is position-independent and laid out
 /// as its kind must be. A file that names a run-time linker (`PT_INTERP`) is checked as a
 /// dynamic program ([`check_layout_dynamic`]: it must name the one path), every other as a

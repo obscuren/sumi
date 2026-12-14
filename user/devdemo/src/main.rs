@@ -4,7 +4,7 @@
 //!
 //! 1. Opens `/dev/blk0` with `open_wait` for up to 10 s (the driver may still be coming up),
 //!    sends `GetInfo`, then reads sector 1 into an attached memory object and logs
-//!    `blk0: 131072 sectors, sector 1 "EFI PART"`. Its connection is closed after.
+//!    `blk0: 262144 sectors, sector 1 "EFI PART"`. Its connection is closed after.
 //! 2. Calls `/svc/echo` with `ping` and logs `echo replied "ping"`.
 //! 3. Exits with 0.
 //!
