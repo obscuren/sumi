@@ -172,6 +172,8 @@ can be moved and dismissed without ending its parent shell.
 
 ### 9.5 — Sumi App Bundle, launch and permissions
 
+[Design](../specs/2026-12-15-sumi-phase9_5-bundles-launch-permissions-design.md) · [Implementation plan](2026-12-15-sumi-phase9_5-bundles-launch-permissions.md)
+
 1. [ ] Check the SAB schema against the approved application model. Define discovery, duplicate IDs,
    association choice, install, move, upgrade and removal. Bind decisions to
    verified code identity across execution and library loads. Test replacement
