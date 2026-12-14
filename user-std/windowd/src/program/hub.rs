@@ -381,6 +381,7 @@ impl Hub {
             for id in self.erase.drain(..) {
                 desk.remove_surface(id);
             }
+            desk.reflow(layout);
             self.apply(|c| c.sync(desk, state));
             if self.erase.is_empty() {
                 break;

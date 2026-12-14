@@ -38,6 +38,22 @@ impl Stack {
     fn position(&self, id: u64) -> Option<usize> {
         self.iter().position(|l| l.image.surface == id)
     }
+    pub fn order_roles(&mut self) {
+        use sumi_proto::window::{FULLSCREEN, desktop::*};
+        if !self.iter().any(|w| w.image.geometry.role != 0) {
+            return;
+        }
+        let full = self.iter().any(|w| w.image.geometry.mode == FULLSCREEN);
+        self.slots
+            .sort_by_key(|slot| match slot.map(|l| l.image.geometry.role) {
+                Some(BACKGROUND) => 0,
+                Some(PANEL) if full => 1,
+                Some(PANEL) => 3,
+                Some(OVERLAY) => 4,
+                Some(_) => 2,
+                None => 5,
+            });
+    }
     pub fn set(&mut self, layer: Layer) -> Result<bool, Status> {
         let old = self.position(layer.image.surface);
         let i = old.unwrap_or_else(|| self.iter().count());
@@ -45,6 +61,7 @@ impl Stack {
         if old.is_none() && layer.image.geometry.takes_keys() {
             self.key = Some(layer.image.surface);
         }
+        self.order_roles();
         Ok(old.is_none())
     }
     pub fn remove(&mut self, id: u64) -> bool {
@@ -78,6 +95,7 @@ impl Stack {
             }
         }
         self.key = Some(id);
+        self.order_roles();
         true
     }
     pub fn visible(&self, id: u64) -> bool {

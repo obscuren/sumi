@@ -178,7 +178,7 @@ impl Live {
             return Err(sumi_proto::UNAVAILABLE);
         }
         match h.ordinal {
-            SetShape::OP if features & FEATURE_SHAPE != 0 => {
+            SetShape::OP if features & FEATURE_SHAPE != 0 && self.state.geometry.role == 0 => {
                 let q = SetShape::decode(msg)?;
                 if self.resize_at.is_some() || self.covered {
                     return Err(BUSY);
@@ -296,6 +296,36 @@ impl Client {
                 s.work.is_some()
             }
         })
+    }
+    /// Intersect with broker policy. Old messages already delivered cannot
+    /// be recalled. No future observation, registration or frame can exercise
+    /// a removed grant. Observation survives loss of a drawing role.
+    pub fn restrict(
+        &mut self,
+        desk: &mut Desk,
+        remaining: crate::observe::Grants,
+    ) -> Result<(), Error> {
+        self.observer.revoke(remaining);
+        let grants = self.observer.grants;
+        if grants.hotkey.is_none() {
+            desk.controls.unbind(self.id);
+        }
+        if !grants.pick || grants.fields & desktop::GEOMETRY == 0 {
+            let _ = desk.cancel_pick(self.id);
+        }
+        if let Some(s) = self.live.as_mut() {
+            let role = s.state.geometry.role;
+            if role != 0 && !grants.role(role) {
+                if !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
+                    s.discard(HIDDEN)?;
+                }
+                if s.mapped {
+                    desk.detach_role(self.id);
+                    s.mapped = false;
+                }
+            }
+        }
+        Ok(())
     }
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)
@@ -506,7 +536,51 @@ impl Client {
             if s.closing {
                 return Err(Error::PeerClosed);
             }
-            let result = if matches!(h.ordinal, desktop::Observe::OP | desktop::Hotkey::OP) {
+            let result = if matches!(h.ordinal, desktop::Manage::OP | desktop::Role::OP) {
+                if !given.is_empty() {
+                    Err(BAD_MESSAGE)
+                } else if self.features & desktop::FEATURE_DESKTOP == 0 || self.basic.is_none() {
+                    Err(UNSUPPORTED)
+                } else if !s.output.can_admit() {
+                    Err(BUSY)
+                } else if !seat.enabled {
+                    Err(sumi_proto::UNAVAILABLE)
+                } else if h.ordinal == desktop::Manage::OP {
+                    desktop::Manage::decode(msg)
+                        .and_then(|q| {
+                            desk.manage(l, self.observer.grants, self.binding.generation, &q)
+                        })
+                        .map(|()| (reply(h, OK), None))
+                } else if s.state.pending.is_some()
+                    || s.restore.is_some()
+                    || s.mapped && s.state.geometry.role == 0
+                {
+                    Err(BUSY)
+                } else {
+                    match desktop::Role::decode(msg).and_then(|q| {
+                        desk.role(
+                            l,
+                            self.observer.grants,
+                            self.binding.generation,
+                            &q,
+                            s.state.geometry,
+                        )
+                    }) {
+                        Ok(g) => {
+                            s.configure(g)?;
+                            if s.focused {
+                                s.focused = false;
+                                s.focus(false)?
+                            }
+                            if s.mapped {
+                                desk.apply_shape(s.state.id, g);
+                            }
+                            Ok((reply(h, OK), None))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            } else if matches!(h.ordinal, desktop::Observe::OP | desktop::Hotkey::OP) {
                 use desktop::*;
                 if !given.is_empty() {
                     Err(BAD_MESSAGE)
@@ -600,6 +674,11 @@ impl Client {
                     }
                     Err(e) => Err(e),
                 }
+            } else if h.ordinal == Commit::OP
+                && s.state.geometry.role != 0
+                && !self.observer.grants.role(s.state.geometry.role)
+            {
+                Err(sumi_proto::UNAVAILABLE)
             } else if h.ordinal == SetShape::OP
                 && desk.focused(s.state.id)
                 && desk.pointer.mode != FREE_POINTER
@@ -745,6 +824,9 @@ impl Client {
         let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
             return Ok(());
         };
+        if let Some(g) = desk.placements.remove(&self.id) {
+            s.configure(g)?;
+        }
         let key = desk.focused(s.state.id);
         if key != s.focused {
             s.focused = key;
@@ -827,6 +909,14 @@ impl Client {
         let Some(s) = &mut self.live else {
             return Ok(());
         };
+        if !s.closing && s.mapped {
+            if let Some(g) = desk.placements.remove(&self.id) {
+                s.configure(g)?;
+            }
+            if desk.close_requests.remove(&self.id) {
+                s.event(|b| CloseRequested {}.encode(b))?;
+            }
+        }
         if std::mem::take(&mut s.shape) && s.mapped {
             desk.apply_shape(s.state.id, s.state.geometry);
         }

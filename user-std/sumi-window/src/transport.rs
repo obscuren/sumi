@@ -556,6 +556,24 @@ impl Window {
         let n = encode(&mut buf)?;
         self.request(&mut buf[..n], None).map(drop)
     }
+    /// Manage a window addressed in this connection's session generation.
+    pub fn manage(&mut self, q: &desktop::Manage) -> Result<()> {
+        if q.generation != self.generation {
+            return Err(BAD_MESSAGE);
+        }
+        self.desktop_call(|b| q.encode(b))
+    }
+    /// Choose a granted role before first commit. Overlays can move between
+    /// frames. For the bottom panel, x must be zero and y is its logical height.
+    pub fn role(&mut self, role: u8, x: u32, y: u32) -> Result<()> {
+        let q = desktop::Role {
+            generation: self.generation,
+            role,
+            x,
+            y,
+        };
+        self.desktop_call(|b| q.encode(b))
+    }
     /// Results and resynchronisation notices arrive as Event::Windows.
     pub fn observe(&mut self, query: u8, fields: u8, x: u32, y: u32) -> Result<()> {
         let q = desktop::Observe {

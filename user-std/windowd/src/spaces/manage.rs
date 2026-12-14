@@ -1,0 +1,201 @@
+//! Management operates on session-local window IDs. No operation accepts
+//! a process ID or a job, including a request for polite close.
+use super::*;
+use crate::observe::Grants;
+use sumi_proto::{BUSY, UNAVAILABLE, window::desktop::*};
+impl Desk {
+    pub fn manage(
+        &mut self,
+        l: &AttachedDesktop,
+        rights: Grants,
+        generation: u64,
+        q: &Manage,
+    ) -> Result<(), Status> {
+        if q.generation != generation || !rights.operation(q.operation, q.target) {
+            return Err(UNAVAILABLE);
+        }
+        q.encode(&mut [0; 96])?;
+        self.check_request(l)?;
+        if self.pointer.mode != 0 || self.controls.picking() {
+            return Err(BUSY);
+        }
+        let id = q.target;
+        let s = self.scene.as_mut().ok_or(UNAVAILABLE)?;
+        let ws = &mut self.spaces;
+        if matches!(q.operation, MOVE_TO | SWITCH) && q.value > ws.count {
+            return Err(UNAVAILABLE);
+        }
+        if q.operation == SWITCH {
+            self.held = [0; 4];
+            ws.current = q.value;
+            ws.rebuild(s);
+            return Ok(());
+        }
+        let row = ws
+            .history
+            .iter()
+            .find(|w| w.id == id && w.normal.relative.is_none() && w.normal.role == 0)
+            .ok_or(UNAVAILABLE)?;
+        let desktop = row.desktop;
+        match q.operation {
+            CLOSE => {
+                self.close_requests.insert(id);
+            }
+            ACTIVATE => {
+                if desktop != ws.current && !rights.operation(SWITCH, 0) {
+                    return Err(UNAVAILABLE);
+                }
+                let key = ws
+                    .history
+                    .iter()
+                    .find(|w| w.normal.relative.is_some_and(|r| r.parent == id && r.modal))
+                    .map_or(id, |w| w.id);
+                self.held = [0; 4];
+                ws.current = desktop;
+                for w in &mut ws.history {
+                    if w.normal.owner(w.id) == id {
+                        w.minimized = false
+                    }
+                }
+                ws.touch(key);
+                ws.rebuild(s);
+                s.layers.raise(key);
+            }
+            MOVE_TO => {
+                self.held = [0; 4];
+                for w in &mut ws.history {
+                    if w.normal.owner(w.id) == id {
+                        w.desktop = q.value
+                    }
+                }
+                ws.rebuild(s);
+            }
+            SET_STATE if q.value == MINIMIZED => {
+                self.held = [0; 4];
+                ws.select(0x10, false, Some(id));
+                ws.rebuild(s);
+            }
+            SET_RECT | SET_STATE => {
+                if desktop != ws.current || row.minimized {
+                    return Err(UNAVAILABLE);
+                }
+                let layer = s
+                    .layers
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|w| w.image.surface == id)
+                    .ok_or(UNAVAILABLE)?;
+                let mut g = layer.image.geometry;
+                if !g.policy {
+                    return Err(UNAVAILABLE);
+                }
+                if q.operation == SET_RECT {
+                    let (x, y) = if g.bare { (0, 0) } else { (4, 28) };
+                    if q.w < 160 + 2 * x
+                        || q.h < 100 + x + y
+                        || q.x + q.w > l.width
+                        || q.y + q.h > l.height - ws.bottom
+                    {
+                        return Err(BAD_MESSAGE);
+                    }
+                    g.mode = NORMAL;
+                    g.content = sumi_proto::screen::Rect {
+                        x: q.x + x,
+                        y: q.y + y,
+                        w: q.w - 2 * x,
+                        h: q.h - x - y,
+                    };
+                    layer.image.geometry = g;
+                    ws.history.iter_mut().find(|w| w.id == id).unwrap().normal = g;
+                } else if g.mode != q.value {
+                    g = ws.place(layer, l, q.value).ok_or(UNAVAILABLE)?;
+                }
+                self.placements.insert(id, g);
+            }
+            _ => return Err(BAD_MESSAGE),
+        }
+        Ok(())
+    }
+    /// A panel claims the bottom edge only. The surface must actually map
+    /// before its reservation changes other applications' work areas.
+    pub fn role(
+        &self,
+        l: &AttachedDesktop,
+        rights: Grants,
+        generation: u64,
+        q: &Role,
+        mut g: Geometry,
+    ) -> Result<Geometry, Status> {
+        if q.generation != generation
+            || !rights.role(q.role)
+            || !g.policy
+            || g.relative.is_some()
+            || g.mode != NORMAL
+            || g.role != 0 && g.role != q.role
+        {
+            return Err(UNAVAILABLE);
+        }
+        if q.role != OVERLAY {
+            self.check_request(l)?;
+        } else if self.suspended || self.menu_open() || self.controls.picking() {
+            return Err(BUSY);
+        }
+        let c = &mut g.content;
+        match q.role {
+            OVERLAY => {
+                c.x = q.x;
+                c.y = q.y;
+            }
+            BACKGROUND if q.x == 0 && q.y == 0 => {
+                c.x = 0;
+                c.y = 0;
+                c.w = l.width;
+                c.h = l.height;
+            }
+            PANEL if q.x == 0 && (16..=96).contains(&q.y) && l.height >= 132 + q.y => {
+                if self.spaces.bottom != 0 && g.role != PANEL {
+                    return Err(BUSY);
+                }
+                c.x = 0;
+                c.y = l.height - q.y;
+                c.w = l.width;
+                c.h = q.y;
+            }
+            // Tray items belong to the separate host, never to a free-standing
+            // overlay with an independent input path.
+            TRAY => return Err(sumi_proto::UNSUPPORTED),
+            _ => return Err(BAD_MESSAGE),
+        }
+        if c.x > l.width.saturating_sub(c.w) || c.y > l.height.saturating_sub(c.h) {
+            return Err(BAD_MESSAGE);
+        }
+        g.bare = true;
+        g.role = q.role;
+        Ok(g)
+    }
+    pub fn reflow(&mut self, l: &AttachedDesktop) {
+        let Some(s) = self.scene.as_mut() else { return };
+        s.layers.order_roles();
+        let bottom = s
+            .layers
+            .iter()
+            .find(|w| w.image.geometry.role == PANEL)
+            .map_or(0, |w| w.image.geometry.content.h);
+        self.spaces.bottom = bottom;
+        for w in s.layers.slots.iter_mut().flatten() {
+            let g = w.image.geometry;
+            if g.role != 0 || g.relative.is_some() || !g.policy || g.mode == FULLSCREEN {
+                continue;
+            }
+            if g.mode == NORMAL && g.outer().y + g.outer().h <= l.height - bottom {
+                continue;
+            }
+            if let Some(new) = self.spaces.place(w, l, g.mode)
+                && g != new
+            {
+                self.placements.insert(w.image.surface, new);
+            }
+        }
+    }
+}

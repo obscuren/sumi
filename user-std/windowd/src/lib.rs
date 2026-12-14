@@ -53,6 +53,8 @@ pub struct Desk {
     scene: Option<Scene>,
     suspended: bool,
     store: Store,
+    placements: std::collections::BTreeMap<u64, state::Geometry>,
+    close_requests: std::collections::BTreeSet<u64>,
     owners: std::collections::BTreeMap<u64, observe::Owner>,
     #[cfg(feature = "desktop-tests")]
     pub fixture: Vec<u32>,
@@ -143,6 +145,10 @@ impl Desk {
         if let Some(child) = self.spaces.child(id) {
             self.remove_surface(child);
         }
+        self.unregister_controls(id);
+        self.detach_role(id);
+    }
+    fn detach_role(&mut self, id: u64) {
         self.pointer.peers.remove(&id);
         if self.pointer.hover == Some(id) {
             self.pointer.hover = None;
@@ -150,7 +156,8 @@ impl Desk {
         self.spaces.forget(id);
         self.store.remove(&id);
         self.owners.remove(&id);
-        self.unregister_controls(id);
+        self.placements.remove(&id);
+        self.close_requests.remove(&id);
         if let Some(s) = &mut self.scene
             && s.layers.remove(id)
             && s.layers.top().is_none()
@@ -187,7 +194,12 @@ impl Desk {
         if c.x < margin
             || c.y < if bare { 0 } else { 28 }
             || !(160..=max_w).contains(&c.w)
-            || !(100..=max_h).contains(&c.h)
+            || !((if g.role == sumi_proto::window::desktop::PANEL {
+                16
+            } else {
+                100
+            })..=max_h)
+                .contains(&c.h)
             || u64::from(c.x) + u64::from(c.w + margin) > u64::from(layout.width)
             || u64::from(c.y) + u64::from(c.h + margin) > u64::from(layout.height)
             || pixels.len() != c.w as usize * c.h as usize
@@ -204,14 +216,14 @@ impl Desk {
             },
             scene,
         )? {
-            self.grab = Grab::None;
             if g.takes_keys() {
+                self.grab = Grab::None;
                 self.pointer.reset();
                 self.held = [0; 4];
                 scene.menu = None;
                 scene.focused = true;
             }
-            if empty {
+            if empty && g.takes_keys() {
                 let r = image.geometry.outer();
                 scene.x = r.x + r.w / 2;
                 scene.y = r.y + 12;

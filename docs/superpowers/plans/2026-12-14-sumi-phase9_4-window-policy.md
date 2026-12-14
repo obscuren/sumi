@@ -339,3 +339,24 @@ invisible to a geometry subscriber, overlay revocation, pick cancellation,
 queue overflow, reserved shortcuts, owner loss and malformed records.
 The initial protocol build passed the fault boot. The management and role
 messages are reserved here. They gain handlers and real consumers in D2–D3.
+
+## D2. Targeted actions and placement roles
+
+Check the peer's operation bit, target and generation before lookup. Window
+IDs refer to ordinary root surfaces. Move, activate, switch, state, rectangle
+and polite close all use the existing workspace and configuration machinery.
+Cross-desktop activation needs switch authority too. No job operation exists
+on this endpoint. Admission, queue limits and buffer leases still apply.
+
+The initial background, overlay and bottom panel are click-through and
+never take key focus. Only a mapped panel reserves space. A full-output
+window covers the panel and teardown reflows maximised and snapped windows.
+The real seat currently allows one bottom edge between 16 and 96 pixels.
+A tray grant cannot create an independent surface. The tray host and
+authorised interactive regions are part of the shell integration in 9.8.
+Revocation removes a drawing role independently of subscriptions.
+
+83 protocol, 93 user workspace and four runner tests, Clippy and the
+cross-build passed. Coverage includes stale target and generation,
+denied close, idempotent polite close, activation scope, occlusion,
+click-through, desktop switching, panel removal and reservation limits.

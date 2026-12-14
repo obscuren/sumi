@@ -45,7 +45,7 @@ impl Desk {
     pub fn unregister_controls(&mut self, id: u64) {
         let _ = self.cancel_pick(id);
         self.controls.answers.remove(&id);
-        self.controls.chords.retain(|_, (owner, _)| *owner != id);
+        self.controls.unbind(id);
     }
     pub fn bind_key(&mut self, id: u64, rights: Grants, q: &Hotkey) -> Result<(), Status> {
         let pair = (q.key, q.mods);
@@ -74,6 +74,12 @@ impl Desk {
     }
 }
 impl Controls {
+    pub fn unbind(&mut self, id: u64) {
+        self.chords.retain(|_, (owner, _)| *owner != id);
+    }
+    pub fn picking(&self) -> bool {
+        self.pick.is_some()
+    }
     pub fn shortcut(&self, e: &ScreenInput) -> Option<(u64, Routing)> {
         if e.kind != KEY || e.value != 1 {
             return None;

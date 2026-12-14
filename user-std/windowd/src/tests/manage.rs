@@ -1,0 +1,205 @@
+use super::*;
+use crate::{
+    observe::Grants,
+    state::{Geometry, Image},
+};
+use sumi_proto::window::{FULLSCREEN, MAXIMIZED, NORMAL, desktop::*};
+fn setup() -> (Desk, AttachedDesktop, Grants) {
+    let (d, l) = super::interaction::map_with_policy(true);
+    (
+        d,
+        l,
+        Grants {
+            fields: GEOMETRY,
+            roles: (1 << BACKGROUND) | (1 << OVERLAY) | (1 << PANEL),
+            operations: u16::MAX,
+            ..Default::default()
+        },
+    )
+}
+fn operation(operation: u8, value: u8) -> Manage {
+    Manage {
+        generation: 7,
+        operation,
+        value,
+        target: if operation == SWITCH { 0 } else { 9 },
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }
+}
+fn rect(d: &Desk) -> sumi_proto::screen::Rect {
+    d.scene
+        .unwrap()
+        .layers
+        .top()
+        .unwrap()
+        .image
+        .geometry
+        .outer()
+}
+fn role(
+    d: &Desk,
+    l: &AttachedDesktop,
+    r: Grants,
+    role: u8,
+    x: u32,
+    y: u32,
+) -> Result<Geometry, Status> {
+    let mut g = Geometry::new((l.width, l.height), 160, 100)?;
+    g.policy = true;
+    d.role(
+        l,
+        r,
+        7,
+        &Role {
+            generation: 7,
+            role,
+            x,
+            y,
+        },
+        g,
+    )
+}
+fn add(d: &mut Desk, l: &AttachedDesktop, geometry: Geometry, id: u64) {
+    let c = geometry.content;
+    d.publish(
+        l,
+        Image {
+            surface: id,
+            commit: 1,
+            geometry,
+        },
+        "role",
+        vec![0; (c.w * c.h) as usize],
+    )
+    .unwrap();
+    d.reflow(l);
+}
+#[test]
+fn tiler_is_bound_to_operation_session_and_target() {
+    let (mut d, l, mut g) = setup();
+    g.operations = 1 << SET_RECT;
+    g.target = Some(9);
+    let request = Manage {
+        x: 20,
+        y: 12,
+        w: 464,
+        h: 280,
+        ..operation(SET_RECT, 0)
+    };
+    let old = rect(&d);
+    for q in [
+        Manage {
+            generation: 6,
+            ..request.clone()
+        },
+        Manage {
+            target: 22,
+            ..request.clone()
+        },
+        Manage {
+            w: 9999,
+            ..request.clone()
+        },
+        operation(CLOSE, 0),
+        operation(ACTIVATE, 0),
+        operation(SET_STATE, MINIMIZED),
+    ] {
+        assert!(d.manage(&l, g, 7, &q).is_err());
+        assert_eq!(rect(&d), old);
+    }
+    d.manage(&l, g, 7, &request).unwrap();
+    let b = rect(&d);
+    assert_eq!((b.x, b.y, b.w, b.h), (20, 12, 464, 280));
+    assert_eq!(d.placements[&9].outer(), b);
+    assert!(d.close_requests.is_empty());
+}
+#[test]
+fn move_switch_minimize_activate_and_close_use_membership_and_never_terminate() {
+    let (mut d, l, g) = setup();
+    d.manage(&l, g, 7, &operation(MOVE_TO, 3)).unwrap();
+    assert!(!d.visible(9));
+    let r = Grants {
+        operations: 1 << ACTIVATE,
+        ..g
+    };
+    assert!(d.manage(&l, r, 7, &operation(ACTIVATE, 0)).is_err());
+    d.manage(&l, g, 7, &operation(SWITCH, 3)).unwrap();
+    assert!(d.focused(9));
+    d.manage(&l, g, 7, &operation(SET_STATE, MINIMIZED))
+        .unwrap();
+    assert!(!d.visible(9));
+    d.manage(&l, r, 7, &operation(ACTIVATE, 0)).unwrap();
+    for _ in 0..2 {
+        d.manage(&l, g, 7, &operation(CLOSE, 0)).unwrap();
+    }
+    assert!(d.focused(9));
+    assert_eq!(d.close_requests.len(), 1);
+}
+#[test]
+fn panel_reserves_only_while_mapped_and_fullscreen_covers_it() {
+    let (mut d, l, g) = setup();
+    d.manage(&l, g, 7, &operation(SET_STATE, MAXIMIZED))
+        .unwrap();
+    let panel = role(&d, &l, g, PANEL, 0, 30).unwrap();
+    assert_eq!(rect(&d).h, l.height);
+    add(&mut d, &l, panel, 21);
+    assert_eq!(rect(&d).h, l.height - 30);
+    assert!(role(&d, &l, g, PANEL, 0, 30).is_err());
+    assert!(d.focused(9) && d.visible(21));
+    d.manage(&l, g, 7, &operation(SET_STATE, FULLSCREEN))
+        .unwrap();
+    d.reflow(&l);
+    assert!(!d.visible(21));
+    assert_eq!(rect(&d).h, l.height);
+    d.manage(&l, g, 7, &operation(SET_STATE, MAXIMIZED))
+        .unwrap();
+    d.detach_role(21);
+    assert!(!d.store.contains_key(&21) && !d.visible(21));
+    d.reflow(&l);
+    assert_eq!(rect(&d).h, l.height);
+}
+#[test]
+fn overlays_and_desktop_are_click_through_outside_ordinary_order() {
+    let (mut d, l, g) = setup();
+    for r in [OVERLAY, BACKGROUND, PANEL, TRAY] {
+        assert!(role(&d, &l, Grants::default(), r, 0, 0).is_err());
+    }
+    let bg = role(&d, &l, g, BACKGROUND, 0, 0).unwrap();
+    let top = role(&d, &l, g, OVERLAY, 130, 130).unwrap();
+    assert!(role(&d, &l, g, OVERLAY, l.width - 1, 0).is_err());
+    add(&mut d, &l, top, 12);
+    add(&mut d, &l, bg, 13);
+    assert!(d.raise(9));
+    assert_eq!(
+        d.scene
+            .unwrap()
+            .layers
+            .iter()
+            .map(|w| w.image.surface)
+            .collect::<Vec<_>>(),
+        [13, 9, 12]
+    );
+    assert_eq!(d.window_at(141, 150), Some(9));
+    assert_eq!(d.enumerate(g, FIELDS).len(), 1);
+    d.manage(&l, g, 7, &operation(SWITCH, 2)).unwrap();
+    assert!(!d.visible(9) && d.visible(12) && d.visible(13));
+    assert_eq!(d.front(), None);
+    d.manage(&l, g, 7, &operation(SWITCH, 1)).unwrap();
+    assert!(d.focused(9));
+    assert!(
+        d.manage(
+            &l,
+            g,
+            7,
+            &Manage {
+                target: 12,
+                ..operation(CLOSE, 0)
+            }
+        )
+        .is_err()
+    );
+    d.manage(&l, g, 7, &operation(SET_STATE, NORMAL)).unwrap();
+}

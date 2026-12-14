@@ -11,6 +11,7 @@ use sumi_proto::{
     screen::{ScreenInput, mods},
     window::{FULLSCREEN, MAXIMIZED, NORMAL, SNAP_LEFT, SNAP_RIGHT},
 };
+mod manage;
 struct Entry {
     id: u64,
     desktop: u8,
@@ -25,11 +26,13 @@ pub(super) struct Spaces {
     // Least recent at the front. Each surface occurs exactly once.
     history: Vec<Entry>,
     consumed: [u64; 4],
+    bottom: u32,
 }
 impl Default for Spaces {
     fn default() -> Self {
         Self {
             current: 1,
+            bottom: 0,
             count: 4,
             history: Vec::new(),
             consumed: [0; 4],
@@ -71,6 +74,14 @@ impl Spaces {
     }
     pub fn mapped(&mut self, layer: Layer, scene: &mut Scene) -> Result<bool, Status> {
         let id = layer.image.surface;
+        if layer.image.geometry.role == sumi_proto::window::desktop::PANEL
+            && self
+                .history
+                .iter()
+                .any(|w| w.id != id && w.normal.role == sumi_proto::window::desktop::PANEL)
+        {
+            return Err(sumi_proto::BUSY);
+        }
         if let Some(w) = self.history.iter_mut().find(|w| w.id == id) {
             if w.parked.is_some() {
                 w.parked = Some(layer);
@@ -122,7 +133,7 @@ impl Spaces {
         }
         s.layers = layers::Stack::default();
         for w in &mut self.history {
-            if w.desktop == self.current && !w.minimized {
+            if (w.normal.role != 0 || w.desktop == self.current) && !w.minimized {
                 let layer = w.parked.take().unwrap();
                 s.layers
                     .set(layer)
@@ -163,12 +174,9 @@ impl Spaces {
                 }
             }
             (0x2b, false) => {
-                if let Some(w) = self
-                    .history
-                    .iter_mut()
-                    .rev()
-                    .find(|w| w.normal.relative.is_none() && Some(w.id) != front)
-                {
+                if let Some(w) = self.history.iter_mut().rev().find(|w| {
+                    w.normal.relative.is_none() && w.normal.role == 0 && Some(w.id) != front
+                }) {
                     self.current = w.desktop;
                     let id = w.id;
                     for w in self
@@ -221,7 +229,7 @@ impl Spaces {
                 h: l.height,
             },
             scale: 1,
-            insets: [0; 4],
+            insets: [0, 0, 0, self.bottom],
         };
         let n = w.normal.outer();
         let b = o.place(
@@ -451,7 +459,7 @@ impl Desk {
         if self.suspended || !self.current.as_ref().is_some_and(|s| s.enabled) {
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if !matches!(self.grab, Grab::None) || self.menu_open() {
+        if !matches!(self.grab, Grab::None) || self.menu_open() || self.controls.picking() {
             return Err(sumi_proto::BUSY);
         }
         if !(168..=sumi_proto::window::MAX_WIDTH).contains(&l.width)
@@ -467,7 +475,8 @@ impl Desk {
         mut normal: Geometry,
     ) -> Result<Geometry, Status> {
         self.check_request(l)?;
-        if self.front().is_some() || !normal.policy || normal.relative.is_some() {
+        if self.front().is_some() || !normal.policy || normal.relative.is_some() || normal.role != 0
+        {
             return Err(sumi_proto::UNAVAILABLE);
         }
         normal.mode = FULLSCREEN;
