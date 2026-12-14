@@ -1,5 +1,6 @@
 //! A single owner serialises reservations for one authenticated session.
 //! Tickets remain charged until the waiting caller takes its outcome.
+pub mod policy;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::{

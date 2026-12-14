@@ -143,7 +143,7 @@ host coverage only. No privileges or persistent state ship at this point.
 
 ## C. Quiet consent
 
-1. [ ] Test grants by user, verified code, operation, scope and instance.
+1. [x] Test grants by user, verified code, operation, scope and instance.
    Cover combined first review, once, remembered approval, quiet denial,
    optional use, review coalescing, rate limits, superseded reviews,
    narrowed rights and changed code. Retain no approval on failed save.
@@ -155,6 +155,13 @@ host coverage only. No privileges or persistent state ship at this point.
    restart, review, reset and immediate revocation while clients are alive.
    Demonstrate no prompt for ordinary launch and only one for an approved
    overlay across two launches. Commit with two-boot evidence.
+
+**C1 checkpoint.** Nine policy tests cover grouped consent, coalescing,
+first-use review, denial, failed writes, rate limiting, target narrowing,
+updates, caller ceilings and stale replies. The full broker and dispatcher
+suites passed 18 and ten tests, respectively, with host Clippy and the
+Sumi cross-build. These checks cover decision logic only. Enforcement,
+trusted rendering and persistence still need guest verification.
 
 ## D. Files and execution isolation
 
