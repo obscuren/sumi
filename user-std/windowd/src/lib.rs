@@ -7,6 +7,7 @@ pub mod buffers;
 pub mod client;
 mod damage;
 mod layers;
+mod menu;
 mod spaces;
 use layers::{Content, Layer, Store};
 pub mod family;
@@ -51,6 +52,9 @@ pub struct Desk {
 }
 
 impl Desk {
+    pub fn menu_open(&self) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.menu.is_some())
+    }
     pub fn pointer(&self) -> (u32, u32) {
         self.scene.map_or((0, 0), |s| (s.x, s.y))
     }
@@ -61,6 +65,7 @@ impl Desk {
         self.grab = Grab::None;
         if let Some(scene) = &mut self.scene {
             scene.buttons = 0;
+            scene.menu = None;
         }
     }
     pub fn presented_window(&self) -> Option<(state::Geometry, u64, u32, u32, u8)> {
@@ -96,6 +101,18 @@ impl Desk {
         self.spaces.touch(id);
         self.reset_grab();
         true
+    }
+    pub fn apply_shape(&mut self, id: u64, g: state::Geometry) {
+        if let Some(scene) = self.scene.as_mut()
+            && let Some(l) = scene
+                .layers
+                .slots
+                .iter_mut()
+                .flatten()
+                .find(|l| l.image.surface == id)
+        {
+            l.image.geometry = g;
+        }
     }
     pub fn remove(&mut self) {
         if let Some(id) = self.front() {
@@ -166,6 +183,7 @@ impl Desk {
         )? {
             self.grab = Grab::None;
             if g.takes_keys() {
+                scene.menu = None;
                 scene.focused = true;
             }
             if empty {
@@ -264,9 +282,24 @@ impl Desk {
                     .rev()
                     .find(|l| {
                         l.image.geometry.takes_keys()
-                            && l.image.geometry.hit(scene.x, scene.y) != state::Hit::Desk
+                            && l.image.geometry.pick(
+                                scene.x,
+                                scene.y,
+                                e.mods == sumi_proto::screen::mods::SUPER,
+                            ) != state::Hit::Desk
                     })
                     .map(|l| l.image.surface);
+                if picked != Some(id)
+                    && scene.layers.top().is_some_and(|l| {
+                        l.image
+                            .geometry
+                            .relative
+                            .is_some_and(|a| a.role == sumi_proto::window::POPUP)
+                    })
+                {
+                    routes.last_mut().unwrap().1.actions.push(Action::Dismiss);
+                    continue;
+                }
                 let modal = picked.and_then(|target| {
                     scene
                         .layers

@@ -147,3 +147,92 @@ fn a_second_child_cannot_replace_the_first_or_a_foreign_window() {
     }
     assert_eq!(d.store.len(), 2);
 }
+
+#[test]
+fn masked_pixels_still_draw_and_only_inside_clipped_regions_hit() {
+    use crate::state::Hit;
+    let mut g = Geometry::new((1024, 690), 480, 300).unwrap();
+    let mut q = SetShape {
+        bare: true,
+        whole: false,
+        regions: vec![sumi_proto::screen::Rect {
+            x: 20,
+            y: 10,
+            w: 900,
+            h: 30,
+        }],
+    };
+    g.shape(&q, (1024, 690)).unwrap();
+    assert_eq!(g.hit(110, 123), Hit::Content);
+    assert_eq!(g.pick(110, 123, false), Hit::Desk);
+    assert_eq!(g.pick(110, 123, true), Hit::Content);
+    assert_eq!(g.pick(120, 118, false), Hit::Content);
+    assert_eq!(g.pick(120, 148, false), Hit::Desk);
+    assert_eq!(g.pick(581, 118, false), Hit::Desk);
+    q.regions.clear();
+    g.shape(&q, (1024, 690)).unwrap();
+    assert_eq!(g.pick(120, 118, false), Hit::Desk);
+}
+
+#[test]
+fn keyboard_menu_is_drawn_by_server_and_detach_is_distinct_from_close() {
+    use sumi_proto::{input::KEY, screen::mods};
+    let (mut d, l) = super::interaction::mapped();
+    let mut px = vec![0; (l.stride * l.height) as usize];
+    let f = d.paint(&l, &mut px).unwrap().unwrap();
+    ack(&mut d, f, true);
+    let base = px.clone();
+    for (key, detach) in [(6, false), (0x1b, true)] {
+        let mut b = batch(1, &[(KEY, 0x29, 1), (KEY, 0x29, 0)]);
+        b.input.events[0].mods = mods::SUPER;
+        assert!(d.input(&l, &b).is_empty());
+        let f = d.paint(&l, &mut px).unwrap().unwrap();
+        ack(&mut d, f, true);
+        assert_ne!(px, base);
+        let actions: Vec<_> = d
+            .input(&l, &batch(1, &[(KEY, key, 1), (KEY, key, 0)]))
+            .into_iter()
+            .flat_map(|(_, r)| r.actions)
+            .collect();
+        assert_eq!(actions.len(), 1);
+        assert!(if detach {
+            matches!(actions[0], Action::Dismiss)
+        } else {
+            matches!(actions[0], Action::Close)
+        });
+        let f = d.paint(&l, &mut px).unwrap().unwrap();
+        ack(&mut d, f, true);
+        assert_eq!(px, base);
+    }
+}
+#[test]
+fn shaped_window_passes_content_press_to_lower_layer_without_using_alpha() {
+    let (mut d, l) = super::interaction::mapped();
+    let mut geometry = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    geometry
+        .shape(
+            &SetShape {
+                bare: true,
+                whole: false,
+                regions: vec![],
+            },
+            (l.width, l.height),
+        )
+        .unwrap();
+    d.publish(
+        &l,
+        Image {
+            surface: 11,
+            commit: 1,
+            geometry,
+        },
+        "shape",
+        vec![0; 480 * 300],
+    )
+    .unwrap();
+    d.input(
+        &l,
+        &batch(1, &[(REL, 1, 80), (sumi_proto::input::BUTTON, 1, 1)]),
+    );
+    assert!(d.focused(9));
+}

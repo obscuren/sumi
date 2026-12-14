@@ -6,6 +6,7 @@ use sumi_proto::{BAD_MESSAGE, BUSY, NO_SPACE, NOT_FOUND, Status, screen::Rect, w
 pub struct Geometry {
     pub content: Rect,
     pub mode: u8,
+    pub mask: Mask,
     pub bare: bool,
     pub policy: bool,
     pub relative: Option<crate::family::Relative>,
@@ -30,6 +31,7 @@ impl Geometry {
         let ch = height.clamp(100, 600.min(h - 32));
         Ok(Self {
             mode: NORMAL,
+            mask: Mask::default(),
             bare: false,
             policy: false,
             relative: None,
@@ -251,5 +253,59 @@ impl<H> Surface<H> {
             commit: p.commit,
             reason,
         })
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mask(Option<[Option<Rect>; 4]>);
+impl Mask {
+    pub fn from_request(q: &SetShape) -> Result<Self, Status> {
+        let mut bytes = [0; 128];
+        q.encode(&mut bytes)?;
+        if q.whole {
+            return Ok(Self(None));
+        }
+        let mut v = [None; 4];
+        for (dst, r) in v.iter_mut().zip(&q.regions) {
+            *dst = Some(*r)
+        }
+        Ok(Self(Some(v)))
+    }
+    fn accepts(self, x: u32, y: u32) -> bool {
+        self.0.is_none_or(|v| {
+            v.iter()
+                .flatten()
+                .any(|r| x.wrapping_sub(r.x) < r.w && y.wrapping_sub(r.y) < r.h)
+        })
+    }
+}
+impl Geometry {
+    pub fn pick(self, x: u32, y: u32, system: bool) -> Hit {
+        let hit = self.hit(x, y);
+        if !self.takes_keys()
+            || (hit == Hit::Content
+                && !system
+                && !self.mask.accepts(x - self.content.x, y - self.content.y))
+        {
+            Hit::Desk
+        } else {
+            hit
+        }
+    }
+    pub fn shape(&mut self, req: &SetShape, screen: (u32, u32)) -> Result<(), Status> {
+        if self.mode != NORMAL || self.relative.is_some() {
+            return Err(BUSY);
+        }
+        let mask = Mask::from_request(req)?;
+        let c = &mut self.content;
+        if !req.bare {
+            if c.w + 8 > screen.0 || c.h + 32 > screen.1 {
+                return Err(NO_SPACE);
+            }
+            c.x = c.x.clamp(4, screen.0 - c.w - 4);
+            c.y = c.y.clamp(28, screen.1 - c.h - 4);
+        }
+        self.bare = req.bare;
+        self.mask = mask;
+        Ok(())
     }
 }

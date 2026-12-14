@@ -164,3 +164,34 @@ The separate control boot, 77 protocol tests, focused user-std suite,
 five family checks, configuration check, cross-build and Clippy passed.
 The remaining B work covers recovery controls and app-level focus
 transitions across endpoints.
+
+## B2. Frameless interaction and recovery
+
+SetShape is optional. Validate at most four nonempty, non-wrapping
+content-local rectangles. Intersect with the current extent at every hit
+test. Whole and explicit masks are separate. An empty explicit mask
+passes through. The renderer still samples the same pixels. Use G in
+the document to toggle a frameless surface with a left-half input region.
+A reserved Super drag can recover it even outside that mask.
+
+Super+Escape opens the windowd menu over the current surface. Arrows and
+Enter select, Escape cancels. R restores, N minimises, F toggles
+fullscreen, C requests close and X detaches the surface. The menu renders
+into the seat after app content and before the cursor. A seat change or
+owner loss cancels it. A popup also dismisses on outside press or Escape.
+Detachment withdraws the endpoint. It carries no job or process authority.
+The hostile-reader fixture has a separate supervisor deadline for its
+own job. Check that the uncovered sibling repaints and accepts A before
+that deadline and survives the other job's termination.
+
+The overlay, desktop, panel and tray grants depend on issuer-side rights
+and filters. They remain part of the 9.4 D grant checks and the public tray
+host in 9.8. The 9.4 B2 API does not grant those roles to a basic caller.
+
+
+The 78 protocol tests, 67 selected user-std tests, configuration test,
+Clippy and Sumi cross-build passed. The normal-size boot showed a redraw
+32 ms after detachment and a keyboard-driven frame before supervisor
+cleanup. The 1920 × 1200 replay passed with separate menu heading and
+selection colours and suppression of the fixture shortcuts in the menu.
+The fault boot passed with the new input mask representation.

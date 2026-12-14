@@ -187,9 +187,17 @@ fn run(
                             handle_close(end)?;
                             return Ok(());
                         }
+                        #[cfg(feature = "desktop-tests")]
+                        let allow_controls = !desk.menu_open();
                         let _routing = desk.input(&layout, &batch);
                         #[cfg(feature = "desktop-tests")]
-                        hub.input(&batch, &server, _routing, desk.front());
+                        hub.input(
+                            &batch,
+                            &server,
+                            _routing,
+                            desk.front(),
+                            allow_controls && !desk.menu_open(),
+                        );
                     }
                     _ => return Err(Error::Invalid),
                 }

@@ -36,6 +36,7 @@ pub(super) struct Scene {
     pub x: u32,
     pub y: u32,
     pub focused: bool,
+    pub menu: Option<crate::menu::Menu>,
     pub layers: crate::layers::Stack,
     pub buttons: u8,
     #[cfg(feature = "desktop-tests")]
@@ -209,6 +210,14 @@ impl Scene {
                         _ => FACE,
                     };
                     row[x] = pack(rgb);
+                }
+            }
+            if let Some(menu) = self.menu {
+                let b = crate::menu::Menu::bounds(l);
+                if let Some(part) = span(r, b, y) {
+                    for x in part {
+                        row[x] = pack(menu.color(x as u32, y, b));
+                    }
                 }
             }
             if let Some(span) = span(r, cursor, y) {

@@ -234,8 +234,17 @@ impl Spaces {
         grab: &mut Grab,
         out: &mut Vec<(u64, Routing)>,
     ) -> bool {
-        if e.kind != KEY || e.code >= 256 {
+        if e.kind != KEY {
+            if s.menu.is_some() {
+                if e.kind == sumi_proto::input::BUTTON && e.value == 1 {
+                    s.menu = None;
+                }
+                return true;
+            }
             return false;
+        }
+        if e.code >= 256 {
+            return s.menu.is_some();
         }
         let word = &mut self.consumed[e.code as usize / 64];
         let bit = 1u64 << (e.code % 64);
@@ -245,8 +254,93 @@ impl Spaces {
             }
             return true;
         }
+        if let Some(menu) = s.menu.as_mut() {
+            if e.value != 1 {
+                return true;
+            }
+            *word |= bit;
+            let id = menu.id;
+            let Some(choice) = menu.choose(e.code) else {
+                return true;
+            };
+            s.menu = None;
+            if s.layers.top().map(|l| l.image.surface) != Some(id) {
+                return true;
+            }
+            match choice {
+                6 | 0x1b => out.push((
+                    id,
+                    Routing {
+                        actions: vec![if choice == 6 {
+                            Action::Close
+                        } else {
+                            Action::Dismiss
+                        }],
+                        ..Default::default()
+                    },
+                )),
+                0x11 => {
+                    self.select(0x10, false, Some(id));
+                    self.rebuild(s);
+                }
+                9 | 0x15 => {
+                    if let Some(layer) = s.layers.top_mut()
+                        && let Some(g) =
+                            self.place(layer, l, if choice == 9 { FULLSCREEN } else { NORMAL })
+                    {
+                        out.push((
+                            id,
+                            Routing {
+                                geometry: Some(g),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if e.value == 1
+            && e.code == 0x29
+            && e.mods == 0
+            && let Some(layer) = s.layers.top()
+            && layer
+                .image
+                .geometry
+                .relative
+                .is_some_and(|r| r.role == sumi_proto::window::POPUP)
+        {
+            *word |= bit;
+            out.push((
+                layer.image.surface,
+                Routing {
+                    actions: vec![Action::Dismiss],
+                    ..Default::default()
+                },
+            ));
+            return true;
+        }
         if e.value != 1 || e.mods & !mods::SHIFT != mods::SUPER {
             return false;
+        }
+        if e.code == 0x29 && e.mods == mods::SUPER {
+            *word |= bit;
+            if let Some(layer) = s.layers.top() {
+                let id = layer.image.surface;
+                if matches!(grab, Grab::Client(_)) {
+                    out.push((
+                        id,
+                        Routing {
+                            actions: vec![Action::Focus(false), Action::Focus(true)],
+                            ..Default::default()
+                        },
+                    ));
+                }
+                *grab = Grab::None;
+                s.menu = Some(crate::menu::Menu { id, selected: 0 });
+            }
+            return true;
         }
         let shift = e.mods & mods::SHIFT != 0;
         let mode = match (e.code, shift) {

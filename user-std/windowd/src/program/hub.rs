@@ -222,6 +222,7 @@ impl Hub {
         server: &Server,
         routing: Vec<(u64, windowd::interaction::Routing)>,
         front: Option<u64>,
+        allow_controls: bool,
     ) {
         for (id, route) in routing {
             let mut route = Some(route);
@@ -232,6 +233,9 @@ impl Hub {
                     Ok(())
                 }
             });
+        }
+        if !allow_controls {
+            return;
         }
         let press = |key| super::checks::press(batch, key);
         if press(0x3d) {

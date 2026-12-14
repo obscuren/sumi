@@ -18,6 +18,7 @@ pub struct Routing {
 pub enum Action {
     Focus(bool),
     Close,
+    Dismiss,
     Input(Vec<LocalInput>),
 }
 impl Routing {
@@ -63,7 +64,7 @@ impl Grab {
         };
         let (x, y) = (scene.x, scene.y);
         let g = &mut image.geometry;
-        let hit = g.hit(x, y);
+        let hit = g.pick(x, y, e.mods == sumi_proto::screen::mods::SUPER);
         let pos = Some((x as i32 - g.content.x as i32, y as i32 - g.content.y as i32));
         match (e.kind, e.code, e.value) {
             (KEY, _, _) if scene.focused => out.send(e, None),

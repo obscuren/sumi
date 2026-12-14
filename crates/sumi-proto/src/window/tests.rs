@@ -413,3 +413,29 @@ fn role_and_modality_are_checked_before_admission() {
         assert!(c.encode(&mut bytes).is_err());
     }
 }
+
+#[test]
+fn input_masks_are_bounded_and_unambiguous() {
+    let mut q = SetShape {
+        bare: true,
+        whole: false,
+        regions: vec![],
+    };
+    let mut b = [0; 160];
+    assert!(q.encode(&mut b).is_ok());
+    for n in 1..=5 {
+        q.regions.push(crate::screen::Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        });
+        assert_eq!(q.encode(&mut b).is_ok(), n <= 4);
+    }
+    q.regions.truncate(1);
+    q.whole = true;
+    assert!(q.encode(&mut b).is_err());
+    q.whole = false;
+    q.regions[0].x = u32::MAX;
+    assert!(q.encode(&mut b).is_err());
+}

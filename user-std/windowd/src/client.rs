@@ -57,6 +57,7 @@ struct Live {
     end: Owned,
     state: Surface<Owned>,
     title: String,
+    shape: bool,
     work: Option<Work>,
     mapped: bool,
     covered: bool,
@@ -116,6 +117,8 @@ impl Live {
         msg: &[u8],
         handle: Option<Owned>,
         seat: &SeatState,
+        layout: &AttachedDesktop,
+        features: u64,
     ) -> Result<(Vec<u8>, Option<Owned>), Status> {
         if !self.output.can_admit() {
             return Err(BUSY);
@@ -130,6 +133,16 @@ impl Live {
             return Err(sumi_proto::UNAVAILABLE);
         }
         match h.ordinal {
+            SetShape::OP if features & FEATURE_SHAPE != 0 => {
+                let q = SetShape::decode(msg)?;
+                if self.resize_at.is_some() || self.covered {
+                    return Err(BUSY);
+                }
+                self.state
+                    .geometry
+                    .shape(&q, (layout.width, layout.height))?;
+                self.shape = true;
+            }
             RegisterBuffer::OP => {
                 let req = RegisterBuffer::decode(msg)?;
                 let quota = handle.ok_or(BAD_MESSAGE)?;
@@ -262,7 +275,8 @@ impl Client {
         let mut s = Live {
             end,
             state: Surface::negotiated(self.id, g, self.features),
-            title: title,
+            title,
+            shape: false,
             work: None,
             mapped: false,
             covered: false,
@@ -429,7 +443,7 @@ impl Client {
             let result = if given.len() > 1 {
                 Err(BAD_MESSAGE)
             } else {
-                s.request(h, msg, given.pop(), seat)
+                s.request(h, msg, given.pop(), seat, l, self.features)
             };
             let (bytes, handle) = result.unwrap_or_else(|e| (reply(h, e), None));
             if s.closing {
@@ -495,6 +509,10 @@ impl Client {
                 Action::Focus(on) => {
                     s.focused = on;
                     s.focus(on)?;
+                }
+                Action::Dismiss => {
+                    let _ = sumi_rt::debug_write(self.log, "surface dismissed");
+                    return Err(Error::PeerClosed);
                 }
                 Action::Close => s.event(|b| CloseRequested {}.encode(b))?,
                 Action::Input(events) => {
@@ -566,6 +584,9 @@ impl Client {
         let Some(s) = &mut self.live else {
             return Ok(());
         };
+        if std::mem::take(&mut s.shape) && s.mapped {
+            desk.apply_shape(s.state.id, s.state.geometry);
+        }
         // A successful retry may unblock an owed reset or redraw. Queue it
         // in this turn, even if the device will send no further input.
         s.flush()?;

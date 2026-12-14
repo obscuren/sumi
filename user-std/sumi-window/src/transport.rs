@@ -81,7 +81,10 @@ impl Window {
         let n = Hello {
             major: MAJOR,
             minor: MINOR,
-            features: FEATURE_POLICY | FEATURE_FAMILY | if alpha { FEATURE_ALPHA } else { 0 },
+            features: FEATURE_POLICY
+                | FEATURE_FAMILY
+                | FEATURE_SHAPE
+                | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
         let reply = call(
@@ -500,6 +503,14 @@ impl Window {
         std::mem::forget(self._session);
         std::mem::forget(self.surface);
         Ok(())
+    }
+    pub fn set_shape(&mut self, shape: &SetShape) -> Result<()> {
+        if self.welcome.features & FEATURE_SHAPE == 0 {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut bytes = [0; 128];
+        let n = shape.encode(&mut bytes)?;
+        self.request(&mut bytes[..n], None).map(drop)
     }
     pub fn request_frame(&mut self) -> Result<()> {
         let mut buf = [0; 16];

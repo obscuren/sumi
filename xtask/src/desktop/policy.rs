@@ -1,6 +1,11 @@
 //! Real key transitions and seat pixels, including the protected bottom row.
 use super::*;
-pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4], large: bool) {
+pub(super) fn steps<'a>(
+    s: &mut Vec<qemu::Step<'a>>,
+    shots: &'a [String; 4],
+    large: bool,
+    menu: &'a str,
+) {
     let done = |text| Expect {
         tag: "windowd",
         text,
@@ -35,6 +40,41 @@ pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4], lar
         Expect {
             tag: "windowtest",
             text: "inspector closed",
+        },
+        Monitor("sendkey g"),
+        Expect {
+            tag: "windowtest",
+            text: "frameless left half",
+        },
+        done("shown 100,108 480x300"),
+        Monitor("sendkey meta_l-esc"),
+        Pause(240),
+        Monitor(menu),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "windowtest",
+            text: "success=true frames=0 kernel_bytes=0",
+        },
+        Pause(250),
+        Monitor("sendkey d"),
+        done("client frame 1 pid"),
+        Monitor("sendkey t"),
+        done("covered=true"),
+        Expect {
+            tag: "windowtest",
+            text: "wedged reader mapped",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(180),
+        Monitor("sendkey x"),
+        done("surface dismissed"),
+        done("covered=false"),
+        done("client frame 2 pid"),
+        Monitor("sendkey a"),
+        done("client frame 3 pid"),
+        Expect {
+            tag: "windowtest",
+            text: "success=false frames=0 kernel_bytes=0",
         },
         Monitor("sendkey f4"),
         Expect {

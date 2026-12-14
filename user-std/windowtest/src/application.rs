@@ -26,6 +26,8 @@ struct Model {
     failed: bool,
     launches: u8,
     inspect: bool,
+    custom: bool,
+    change_shape: bool,
 }
 impl Model {
     fn apply(&mut self, event: Event<Message>) {
@@ -47,6 +49,9 @@ impl Model {
             Event::Source(Message::Window(event)) => match event {
                 WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
                     for e in input.events {
+                        if e.kind == KEY && e.code == 0x0a && e.value == 1 && e.mods == 0 {
+                            self.change_shape = true;
+                        }
                         if e.kind == KEY && e.code == 0x0c && e.value == 1 && e.mods == 0 {
                             self.inspect = true;
                         }
@@ -236,6 +241,33 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             }
         }
         drain(&mut app, &mut model, delegate);
+        if std::mem::take(&mut model.change_shape) {
+            let bare = !model.custom;
+            let regions = if bare {
+                vec![sumi_proto::screen::Rect {
+                    x: 0,
+                    y: 0,
+                    w: model.size.0 / 2,
+                    h: model.size.1,
+                }]
+            } else {
+                Vec::new()
+            };
+            window.set_shape(&sumi_proto::window::SetShape {
+                bare,
+                whole: !bare,
+                regions,
+            })?;
+            model.custom = bare;
+            report(
+                h,
+                if bare {
+                    "frameless left half"
+                } else {
+                    "frame restored"
+                },
+            )?;
+        }
         if model.failed {
             return Err(BAD_MESSAGE);
         }

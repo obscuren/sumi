@@ -34,6 +34,9 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
             }
         }
     }
+    if old.menu != new.menu {
+        add(&mut rects, full, crate::menu::Menu::bounds(l));
+    }
     if old.cursor() != new.cursor() || old.buttons != new.buttons {
         add(&mut rects, full, old.cursor());
         add(&mut rects, full, new.cursor());

@@ -216,7 +216,7 @@ pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const FEATURE_ALPHA: u64 = 1;
 pub const FEATURE_POLICY: u64 = 2;
-pub const FEATURES: u64 = FEATURE_ALPHA | FEATURE_POLICY | FEATURE_FAMILY;
+pub const FEATURES: u64 = FEATURE_ALPHA | FEATURE_POLICY | FEATURE_FAMILY | FEATURE_SHAPE;
 
 // Child creation is sent on the launch session and returns a fresh
 // surface endpoint. Child IDs and transaction IDs are never authority.
@@ -343,5 +343,39 @@ impl Hello {
         })
     }
 }
+
+// The input mask is independent of buffer alpha and in content-local
+// coordinates. Empty explicit masks pass all content clicks through.
+impl Field for Vec<crate::screen::Rect> {
+    fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        require(self.len() <= 4)?;
+        w.u8(self.len() as u8)?;
+        for r in self {
+            w.u32(r.x)?;
+            w.u32(r.y)?;
+            w.u32(r.w)?;
+            w.u32(r.h)?;
+        }
+        Ok(())
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+        let n = r.u8()?;
+        require(n <= 4)?;
+        (0..n)
+            .map(|_| {
+                Ok(crate::screen::Rect {
+                    x: r.u32()?,
+                    y: r.u32()?,
+                    w: r.u32()?,
+                    h: r.u32()?,
+                })
+            })
+            .collect()
+    }
+}
+pub const FEATURE_SHAPE: u64 = 8;
+message!(SetShape,0x1210,false,0,{
+ bare:bool,whole:bool,regions:Vec<crate::screen::Rect>
+},v=>(!v.whole||v.regions.is_empty()) && v.regions.len()<=4 && v.regions.iter().all(|r|r.w>0 && r.h>0 && r.x.checked_add(r.w).is_some() && r.y.checked_add(r.h).is_some()));
 #[cfg(test)]
 mod tests;

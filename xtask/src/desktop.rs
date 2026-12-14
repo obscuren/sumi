@@ -145,6 +145,10 @@ pub(super) fn check(
         .map(|p| format!("screendump {}", p.display()));
     let policy_paths = ["parked", "snapped", "fullscreen", "restored-window"]
         .map(|s| dir.join(format!("{s}.ppm")));
+    let menu = format!(
+        "screendump {} -f png",
+        dir.join("window-menu.png").display()
+    );
     let policy_shots = policy_paths
         .each_ref()
         .map(|p| format!("screendump {}", p.display()));
@@ -576,7 +580,7 @@ pub(super) fn check(
             },
         ]);
         layers::steps(&mut steps, &layer_shots);
-        policy::steps(&mut steps, &policy_shots, large);
+        policy::steps(&mut steps, &policy_shots, large, &menu);
         if large {
             // Console 1 is already authenticated. Keep the two largest legal
             // mappings and the compositor's retained copy alive across the
