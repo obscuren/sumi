@@ -1,0 +1,204 @@
+use super::*;
+fn profile() -> Profile {
+    Profile {
+        installation: [1; 32],
+        multiple: false,
+        document: true,
+        background: false,
+    }
+}
+fn stamp() -> Stamp {
+    Stamp {
+        uid: 7,
+        app: 2,
+        pid: 1 << 40 | 9,
+        ..Default::default()
+    }
+}
+fn accept(s: &mut Session<u64>, i: Instance, e: Event, id: u64) -> Result<(), Refusal> {
+    s.receive(
+        i,
+        &stamp(),
+        Packet {
+            instance: i,
+            request: id,
+            event: e,
+        },
+        3,
+    )
+}
+fn ready(s: &mut Session<u64>, i: Instance) {
+    s.bind(i, Owner::from(&stamp())).unwrap();
+    accept(s, i, Event::Ready(Intent::ALL), 0).unwrap()
+}
+fn ask(s: &mut Session<u64>, intent: Intent, p: u64) -> Ticket {
+    s.submit(profile(), None, intent, 1, 100, p).unwrap()
+}
+#[test]
+fn simultaneous_opens_use_one_startup_and_no_blank_document() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Documents, 1);
+    let b = ask(&mut s, Intent::Documents, 2);
+    let i = a.instance;
+    assert_eq!(a.startup.unwrap().event, Event::Context(Intent::Documents));
+    assert_eq!(b.instance, i);
+    assert!(b.startup.is_none());
+    assert_eq!(s.next(i, 2), None);
+    ready(&mut s, i);
+    let c = ask(&mut s, Intent::Documents, 3);
+    let d = ask(&mut s, Intent::Launch, 4);
+    for (t, n) in [(a, 1), (b, 2), (c, 3), (d, 4)] {
+        let (packet, payload) = s.next(i, 3).unwrap();
+        assert_eq!(packet.request, t.id);
+        assert_eq!(payload, n);
+        assert_eq!(
+            packet.event,
+            Event::Deliver(if n == 4 {
+                Intent::Reopen
+            } else {
+                Intent::Documents
+            })
+        );
+        assert_eq!(s.next(i, 3), None);
+        accept(&mut s, i, Event::Complete(Reply::Handled), t.id).unwrap();
+        assert!(accept(&mut s, i, Event::Complete(Reply::Handled), t.id).is_err());
+        assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Handled)));
+        assert_eq!(s.take(t.id), None);
+    }
+}
+#[test]
+fn defaults_are_only_for_bare_launch() {
+    for kind in [
+        Intent::Launch,
+        Intent::Direct,
+        Intent::Login,
+        Intent::Restore,
+        Intent::Url,
+        Intent::Action,
+    ] {
+        let mut s = Session::new(1, 7).unwrap();
+        let t = ask(&mut s, kind, 0);
+        ready(&mut s, t.instance);
+        assert_eq!(
+            s.next(t.instance, 4).unwrap().0.event,
+            Event::Deliver(if kind == Intent::Launch {
+                Intent::New
+            } else {
+                kind
+            })
+        );
+    }
+}
+#[test]
+fn tray_only_no_windows_and_no_document_factory() {
+    let mut s = Session::new(1, 7).unwrap();
+    let p = Profile {
+        document: false,
+        background: true,
+        ..profile()
+    };
+    let i = s.submit(p, None, Intent::Login, 0, 9, 0).unwrap().instance;
+    let second = s.submit(p, None, Intent::Launch, 0, 9, 0).unwrap();
+    s.bind(i, Owner::from(&stamp())).unwrap();
+    accept(&mut s, i, Event::Ready(Intent::Login.bit()), 0).unwrap();
+    assert_eq!(s.running().collect::<Vec<_>>(), [(i, p, true)]);
+    let (packet, _) = s.next(i, 3).unwrap();
+    accept(&mut s, i, Event::Complete(Reply::Handled), packet.request).unwrap();
+    assert_eq!(s.next(i, 4), None);
+    assert_eq!(
+        s.take(second.id),
+        Some(Outcome::Replied(Reply::Unsupported))
+    );
+}
+#[test]
+fn direct_siblings_have_separate_target_identity() {
+    let mut s = Session::new(1, 7).unwrap();
+    let p = Profile {
+        multiple: true,
+        ..profile()
+    };
+    let a = s.submit(p, None, Intent::Direct, 0, 10, 1).unwrap();
+    let b = s.submit(p, None, Intent::Direct, 0, 10, 2).unwrap();
+    ready(&mut s, a.instance);
+    let sibling = Stamp { pid: 9, ..stamp() };
+    s.bind(b.instance, Owner::from(&sibling)).unwrap();
+    let packet = Packet {
+        instance: b.instance,
+        request: 0,
+        event: Event::Ready(Intent::ALL),
+    };
+    assert!(s.receive(b.instance, &stamp(), packet, 1).is_err());
+    assert!(s.receive(a.instance, &sibling, packet, 1).is_err());
+    s.receive(b.instance, &sibling, packet, 1).unwrap();
+    assert_eq!(
+        s.submit(p, None, Intent::Action, 0, 10, 3),
+        Err((Refusal::Ambiguous, 3))
+    );
+    assert_eq!(
+        s.submit(p, Some(a.instance), Intent::Action, 0, 10, 3)
+            .unwrap()
+            .instance,
+        a.instance
+    );
+}
+#[test]
+fn late_completion_cannot_answer_for_replacement() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Action, 1);
+    let b = ask(&mut s, Intent::Action, 2);
+    ready(&mut s, a.instance);
+    s.next(a.instance, 4).unwrap();
+    assert!(!s.cancel(a.id));
+    s.retire(a.instance);
+    assert_eq!(s.take(a.id), Some(Outcome::Uncertain));
+    assert_eq!(s.take(b.id), Some(Outcome::Lost));
+    let c = ask(&mut s, Intent::Action, 3);
+    assert_ne!(a.instance, c.instance);
+    ready(&mut s, c.instance);
+    assert!(accept(&mut s, a.instance, Event::Complete(Reply::Handled), a.id).is_err());
+    assert_eq!(s.next(c.instance, 4).unwrap().1, 3);
+    assert_eq!(s.expire(100), [c.instance]);
+    assert_eq!(s.take(c.id), Some(Outcome::Uncertain));
+}
+#[test]
+fn full_queue_preserves_ownership_lock_cancels_and_timeout_reaps() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Action, 1);
+    for _ in 1..MAX_PENDING {
+        ask(&mut s, Intent::Action, 2);
+    }
+    assert_eq!(
+        s.submit(profile(), None, Intent::Action, 0, 10, 42),
+        Err((Refusal::Busy, 42))
+    );
+    assert!(s.cancel(a.id));
+    assert_eq!(s.take(a.id), Some(Outcome::Cancelled));
+    s.lock(true);
+    assert_eq!(
+        s.submit(profile(), None, Intent::Action, 0, 10, 42),
+        Err((Refusal::Locked, 42))
+    );
+    assert_eq!(s.take(a.id + 1), Some(Outcome::Cancelled));
+    s.lock(false);
+    let b = ask(&mut s, Intent::Launch, 4);
+    assert_eq!(s.expire(STARTUP + 1), [a.instance]);
+    assert_eq!(s.take(b.id), Some(Outcome::Expired));
+}
+#[test]
+fn retiring_with_unread_requests_closes_every_transfer() {
+    use std::rc::Rc;
+    let mut s = Session::new(1, 7).unwrap();
+    let payload = Rc::new(());
+    let a = s
+        .submit(profile(), None, Intent::Documents, 0, 10, payload.clone())
+        .unwrap();
+    let b = s
+        .submit(profile(), None, Intent::Documents, 0, 10, payload.clone())
+        .unwrap();
+    assert_eq!(Rc::strong_count(&payload), 3);
+    s.retire(a.instance);
+    assert_eq!(Rc::strong_count(&payload), 1);
+    for id in [a.id, b.id] {
+        assert_eq!(s.take(id), Some(Outcome::Lost));
+    }
+}

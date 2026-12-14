@@ -1,0 +1,17 @@
+[package]
+name = "appd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-bundle = { path = "../sumi-bundle" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

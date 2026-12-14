@@ -10,6 +10,7 @@
 resolver = "3"
 members = [
     "accountd",
+    "appd",
     "borrowtest",
     "checker",
     "consoled",
@@ -51,6 +52,7 @@ default-members = [
     "sumi-bundle",
     "sumi-window",
     "accountd",
+    "appd",
     "consoled",
     "dispd",
     "windowd",

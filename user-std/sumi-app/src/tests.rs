@@ -1,5 +1,7 @@
 use super::*;
 const L: Launch = Launch {
+    reason: sumi_proto::app::Intent::Direct,
+    instance: None,
     generation: 10,
     window: 1,
 };

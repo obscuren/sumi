@@ -1,0 +1,369 @@
+//! A single owner serialises reservations for one authenticated session.
+//! Tickets remain charged until the waiting caller takes its outcome.
+use std::collections::{BTreeMap, VecDeque};
+use sumi_bundle::code::Digest;
+use sumi_proto::{
+    Stamp,
+    app::{Event, Instance, Intent, Packet, Reply},
+};
+
+pub const MAX_PENDING: usize = 32;
+pub const MAX_TICKETS: usize = 128;
+pub const MAX_RUNNING: usize = 32;
+pub const STARTUP: u64 = 8_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub installation: Digest,
+    pub multiple: bool,
+    pub document: bool,
+    pub background: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub pid: u64,
+    pub app: u64,
+    pub uid: u32,
+}
+impl From<&Stamp> for Owner {
+    fn from(s: &Stamp) -> Self {
+        Self {
+            pid: s.pid,
+            app: s.app,
+            uid: s.uid,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Busy,
+    Ambiguous,
+    Stale,
+    Locked,
+    Expired,
+    Denied,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Replied(Reply),
+    Cancelled,
+    Expired,
+    Lost,
+    Uncertain,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub instance: Instance,
+    pub id: u64,
+    pub startup: Option<Packet>,
+}
+struct Work<T> {
+    id: u64,
+    deadline: u64,
+    intent: Intent,
+    payload: T,
+}
+struct Running<T> {
+    profile: Profile,
+    owner: Option<Owner>,
+    start_by: u64,
+    handlers: Option<u16>,
+    pending: VecDeque<Work<T>>,
+    sent: Option<(u64, u64)>,
+}
+pub struct Session<T> {
+    generation: u64,
+    user: u32,
+    locked: bool,
+    seq: u64,
+    live: BTreeMap<Instance, Running<T>>,
+    results: BTreeMap<u64, Option<Outcome>>,
+}
+impl<T> Session<T> {
+    pub fn new(generation: u64, user: u32) -> Result<Self, Refusal> {
+        if generation == 0 {
+            return Err(Refusal::Stale);
+        }
+        Ok(Self {
+            generation,
+            user,
+            locked: false,
+            seq: 0,
+            live: BTreeMap::new(),
+            results: BTreeMap::new(),
+        })
+    }
+    pub fn running(&self) -> impl Iterator<Item = (Instance, Profile, bool)> + '_ {
+        self.live
+            .iter()
+            .map(|(i, r)| (*i, r.profile, r.handlers.is_some()))
+    }
+    pub fn submit(
+        &mut self,
+        profile: Profile,
+        target: Option<Instance>,
+        intent: Intent,
+        now: u64,
+        deadline: u64,
+        payload: T,
+    ) -> Result<Ticket, (Refusal, T)> {
+        // Return an untouched payload to the caller on every refusal.
+        let (ticket, first) = match self.reserve(profile, target, intent, now, deadline) {
+            Ok(x) => x,
+            Err(e) => return Err((e, payload)),
+        };
+        self.live
+            .get_mut(&ticket.instance)
+            .unwrap()
+            .pending
+            .push_back(Work {
+                id: ticket.id,
+                deadline,
+                intent: first,
+                payload,
+            });
+        self.results.insert(ticket.id, None);
+        Ok(ticket)
+    }
+    fn reserve(
+        &mut self,
+        profile: Profile,
+        target: Option<Instance>,
+        intent: Intent,
+        now: u64,
+        deadline: u64,
+    ) -> Result<(Ticket, Intent), Refusal> {
+        if self.locked {
+            return Err(Refusal::Locked);
+        }
+        if deadline <= now {
+            return Err(Refusal::Expired);
+        }
+        if self.results.len() >= MAX_TICKETS {
+            return Err(Refusal::Busy);
+        }
+        let id = self.seq.checked_add(1).ok_or(Refusal::Busy)?;
+        let existing = if let Some(i) = target {
+            if self.live.get(&i).is_none_or(|r| r.profile != profile) {
+                return Err(Refusal::Stale);
+            }
+            Some(i)
+        } else if profile.multiple && matches!(intent, Intent::Launch | Intent::Direct) {
+            None
+        } else {
+            let mut choices = self
+                .live
+                .iter()
+                .filter(|(_, r)| r.profile.installation == profile.installation);
+            let first = choices.next();
+            if choices.next().is_some() {
+                return Err(Refusal::Ambiguous);
+            }
+            if first.is_some_and(|(_, r)| r.profile != profile) {
+                return Err(Refusal::Stale);
+            }
+            first.map(|(i, _)| *i)
+        };
+        let mut kind = intent;
+        let (instance, startup) = if let Some(i) = existing {
+            let r = &self.live[&i];
+            if r.pending.len() + usize::from(r.sent.is_some()) >= MAX_PENDING {
+                return Err(Refusal::Busy);
+            }
+            if intent == Intent::Launch {
+                kind = Intent::Reopen
+            }
+            (i, None)
+        } else {
+            if matches!(intent, Intent::Reopen | Intent::Quit) {
+                return Err(Refusal::Stale);
+            }
+            if self.live.len() >= MAX_RUNNING {
+                return Err(Refusal::Busy);
+            }
+            let i = Instance {
+                session: self.generation,
+                serial: id,
+            };
+            if intent == Intent::Launch && profile.document {
+                kind = Intent::New
+            }
+            self.live.insert(
+                i,
+                Running {
+                    profile,
+                    owner: None,
+                    start_by: now.saturating_add(STARTUP),
+                    handlers: None,
+                    pending: VecDeque::new(),
+                    sent: None,
+                },
+            );
+            (
+                i,
+                Some(Packet {
+                    instance: i,
+                    request: id,
+                    event: Event::Context(intent),
+                }),
+            )
+        };
+        self.seq = id;
+        Ok((
+            Ticket {
+                instance,
+                id,
+                startup,
+            },
+            kind,
+        ))
+    }
+    pub fn bind(&mut self, i: Instance, owner: Owner) -> Result<(), Refusal> {
+        if owner.pid == 0
+            || owner.app == 0
+            || owner.uid != self.user
+            || self.live.values().any(|r| r.owner == Some(owner))
+        {
+            return Err(Refusal::Denied);
+        }
+        let r = self.live.get_mut(&i).ok_or(Refusal::Stale)?;
+        if r.owner.is_some() {
+            return Err(Refusal::Stale);
+        }
+        r.owner = Some(owner);
+        Ok(())
+    }
+    pub fn receive(
+        &mut self,
+        connection: Instance,
+        stamp: &Stamp,
+        p: Packet,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        if p.instance != connection {
+            return Err(Refusal::Denied);
+        }
+        let r = self.live.get_mut(&connection).ok_or(Refusal::Stale)?;
+        if r.owner != Some(Owner::from(stamp)) {
+            return Err(Refusal::Denied);
+        }
+        match p.event {
+            Event::Ready(mask)
+                if r.handlers.is_none()
+                    && mask & !Intent::ALL == 0
+                    && p.request == 0
+                    && now < r.start_by =>
+            {
+                r.handlers = Some(mask)
+            }
+            Event::Complete(answer) if r.sent.is_some_and(|(id, _)| id == p.request) => {
+                let (_, deadline) = r.sent.take().unwrap();
+                self.results.insert(
+                    p.request,
+                    Some(if now >= deadline {
+                        Outcome::Uncertain
+                    } else {
+                        Outcome::Replied(answer)
+                    }),
+                );
+            }
+            _ => return Err(Refusal::Stale),
+        }
+        Ok(())
+    }
+    /// Call immediately before writing the payload. On a transport error
+    /// retire the connection. Never issue the same request a second time.
+    pub fn next(&mut self, i: Instance, now: u64) -> Option<(Packet, T)> {
+        if self.locked {
+            return None;
+        }
+        let r = self.live.get_mut(&i)?;
+        let mask = r.handlers?;
+        if r.sent.is_some() {
+            return None;
+        }
+        while let Some(w) = r.pending.pop_front() {
+            let outcome = if w.deadline <= now {
+                Outcome::Expired
+            } else if mask & w.intent.bit() == 0 {
+                Outcome::Replied(Reply::Unsupported)
+            } else {
+                r.sent = Some((w.id, w.deadline));
+                return Some((
+                    Packet {
+                        instance: i,
+                        request: w.id,
+                        event: Event::Deliver(w.intent),
+                    },
+                    w.payload,
+                ));
+            };
+            self.results.insert(w.id, Some(outcome));
+        }
+        None
+    }
+    pub fn cancel(&mut self, id: u64) -> bool {
+        for r in self.live.values_mut() {
+            if let Some(pos) = r.pending.iter().position(|w| w.id == id) {
+                r.pending.remove(pos);
+                self.results.insert(id, Some(Outcome::Cancelled));
+                return true;
+            }
+        }
+        false
+    }
+    pub fn retire(&mut self, i: Instance) {
+        self.end(i, Outcome::Lost)
+    }
+    fn end(&mut self, i: Instance, why: Outcome) {
+        if let Some(r) = self.live.remove(&i) {
+            for w in r.pending {
+                self.results.insert(w.id, Some(why));
+            }
+            if let Some((id, _)) = r.sent {
+                self.results.insert(id, Some(Outcome::Uncertain));
+            }
+        }
+    }
+    /// Return expired instances to the platform owner to close their jobs.
+    pub fn expire(&mut self, now: u64) -> Vec<Instance> {
+        let mut dead = Vec::new();
+        for (&i, r) in &mut self.live {
+            if r.handlers.is_none() && now >= r.start_by
+                || r.sent.is_some_and(|(_, until)| now >= until)
+            {
+                dead.push(i);
+                continue;
+            }
+            r.pending.retain(|w| {
+                if w.deadline <= now {
+                    self.results.insert(w.id, Some(Outcome::Expired));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for i in &dead {
+            self.end(*i, Outcome::Expired)
+        }
+        dead
+    }
+    pub fn lock(&mut self, locked: bool) {
+        self.locked = locked;
+        if locked {
+            for r in self.live.values_mut() {
+                for w in r.pending.drain(..) {
+                    self.results.insert(w.id, Some(Outcome::Cancelled));
+                }
+            }
+        }
+    }
+    pub fn take(&mut self, id: u64) -> Option<Outcome> {
+        let result = (*self.results.get(&id)?)?;
+        self.results.remove(&id);
+        Some(result)
+    }
+}
+#[cfg(test)]
+mod tests;

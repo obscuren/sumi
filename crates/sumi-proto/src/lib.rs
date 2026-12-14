@@ -26,6 +26,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod accounts;
+pub mod app;
 pub mod block;
 pub mod ctl;
 pub mod device;

@@ -11,6 +11,12 @@ use crate::sys::{AsInner, AsInnerMut, IntoInner};
 
 /// Sumi's additions to [`process::Command`].
 pub impl(self) trait CommandExt {
+    /// Runs a frozen static executable from its snapshot on every spawn.
+    /// The program name still supplies argv[0] and the log tag. Neither it
+    /// nor PATH is looked up, even after a failed spawn. Dynamic executables
+    /// need a separately verified loader and are refused here.
+    fn frozen_program(&mut self, snapshot: OwnedHandle, len: u64) -> &mut process::Command;
+
     /// Gives the child `handle` under `name` (at most 32 bytes; not a name the command already
     /// gives: `ctl`, `fd:0`–`fd:2` as its `Stdio` say, or the spawn fails with
     /// `InvalidInput`). `ns` is allowed: it replaces the fresh connection to this process's
@@ -66,6 +72,11 @@ pub impl(self) trait CommandExt {
 }
 
 impl CommandExt for process::Command {
+    fn frozen_program(&mut self, snapshot: OwnedHandle, len: u64) -> &mut process::Command {
+        self.as_inner_mut().set_frozen_program(snapshot.into_inner(), len);
+        self
+    }
+
     fn handle(&mut self, name: &str, handle: OwnedHandle) -> &mut process::Command {
         self.as_inner_mut().add_handle(name, handle.into_inner());
         self

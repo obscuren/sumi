@@ -94,6 +94,13 @@ The static path refuses an interpreter until sealed resolution is proven.
    Exercise independent app and helper failures. Check limits before and
    after in `xtask/src/desktop`. Commit with live evidence.
 
+**B1 checkpoint.** The app protocol and session router have two wire tests
+and seven broker tests. The ten existing dispatcher tests pass alongside
+them. The application connection and the pinned-program extension build
+with the updated Sumi standard library. The console-only control boot
+passed. Registration over a real channel, replacement at spawn and job
+cleanup still require guest evidence in B2.
+
 ## C. Quiet consent
 
 1. [ ] Test grants by user, verified code, operation, scope and instance.

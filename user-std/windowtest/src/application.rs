@@ -164,6 +164,8 @@ fn resume(h: Handle) -> Result<()> {
 pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
     let (generation, id) = window.identity();
     let target = Launch {
+        reason: sumi_proto::app::Intent::Direct,
+        instance: None,
         generation,
         window: id,
     };

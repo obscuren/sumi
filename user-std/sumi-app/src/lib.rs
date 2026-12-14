@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! Application lifecycle. An adapter supplies platform
 //! events. Both delivery styles borrow this same main-thread dispatcher.
 use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
@@ -5,6 +6,8 @@ pub use sumi_proto::window::{Activity, OBSCURED, OFF_DESK, VISIBLE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Launch {
+    pub reason: sumi_proto::app::Intent,
+    pub instance: Option<sumi_proto::app::Instance>,
     pub generation: u64,
     pub window: u64,
 }
@@ -478,6 +481,8 @@ impl<E> Dispatcher<E> {
         true
     }
 }
+#[cfg(target_os = "sumi")]
+pub mod activation;
 #[cfg(target_os = "sumi")]
 pub mod inbox;
 #[cfg(test)]
