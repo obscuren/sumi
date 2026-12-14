@@ -53,6 +53,8 @@ use crate::{
 /// The first port key a [`Server`] uses (bit 62); `outgoing` is watched under it, and its
 /// connections under the keys above it.
 pub const KEY_BASE: u64 = 1 << 62;
+/// The key [`Server::run_until_stop`] watches the program's lifecycle channel under.
+pub const STOP_KEY: u64 = 1 << 61;
 
 /// Writes `OnOpen { status, kind }` on the server end `end` (spec §10.4); if `status` is not
 /// OK, or the write fails, closes `end`. `Err` if the write failed (`end` is then closed).
@@ -299,6 +301,34 @@ impl Server {
             match port_wait(self.port, WAIT_FOREVER) {
                 Ok(packet) => self.dispatch(&packet, handler),
                 Err(e) => return e,
+            }
+        }
+    }
+
+    /// [`Server::run`] for a service that stops on a polite `STOP` (shutdown spec §6.5): it
+    /// watches `lifecycle` (the program's end, if it has one) under [`STOP_KEY`] and returns
+    /// `Ok(reason)` when a `STOP` comes; the program then does its row of the table and exits
+    /// 0. A program with no `lifecycle` behaves as with [`Server::run`] (it only ever returns
+    /// the port's error).
+    pub fn run_until_stop(
+        mut self,
+        handler: &mut impl Handler,
+        lifecycle: Option<Handle>,
+    ) -> Result<u8, Error> {
+        if let Some(own) = lifecycle {
+            // A failed watch leaves the program to be killed at its deadline.
+            let _ = crate::lifecycle::watch(own, self.port, STOP_KEY);
+        }
+        loop {
+            let packet = port_wait(self.port, WAIT_FOREVER)?;
+            match (packet.key, lifecycle) {
+                (STOP_KEY, Some(own)) => match crate::lifecycle::read_stop(own) {
+                    Some(reason) => return Ok(reason),
+                    None => {
+                        let _ = crate::lifecycle::watch(own, self.port, STOP_KEY);
+                    }
+                },
+                _ => self.dispatch(&packet, handler),
             }
         }
     }

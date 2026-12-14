@@ -53,7 +53,7 @@ use sumi_proto::{NOT_FOUND, Status, dir, from_error, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, debug_format, debug_write, file, handle_close,
-    handle_duplicate, port_create, vm, vmo_map_range, vmo_read, vmo_slice,
+    handle_duplicate, lifecycle, port_create, vm, vmo_map_range, vmo_read, vmo_slice,
 };
 use sumi_sysimg::{HEADER_LEN, Header, Image, Kind, PAGE};
 
@@ -287,6 +287,7 @@ fn main() -> i64 {
     if bin.is_none() {
         let _ = debug_write(log, "the image has no bin directory: /bin serves nothing");
     }
+    let own = lifecycle::take();
     let Ok(mut server) = port_create().and_then(|port| Server::new(port, outgoing)) else {
         let _ = debug_write(log, "no port or server");
         return 3;
@@ -304,7 +305,12 @@ fn main() -> i64 {
         log,
         format_args!("serving {entries} entries, {} KiB", bytes.len() / 1024),
     );
-    let error = server.run(&mut handler);
-    let _ = debug_format(log, format_args!("port failed: {error:?}"));
-    3
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): nothing to save; it exits at once.
+    match server.run_until_stop(&mut handler, own) {
+        Ok(_) => 0,
+        Err(error) => {
+            let _ = debug_format(log, format_args!("port failed: {error:?}"));
+            3
+        }
+    }
 }

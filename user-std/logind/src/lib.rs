@@ -4,8 +4,10 @@
 //! - [`dialogue`]: the login dialogue of one console: its prompts, the screen's mark while it
 //!   holds the input, the delay after a wrong password, and the sessions each user may have.
 //! - [`budget`]: what each session's job may take of `logind`'s (ruling T4-I3).
+//! - [`stop`]: which sessions' jobs a `STOP` kills (shutdown spec §6.5).
 //! - [`view`]: what a session's view keeps of `logind`'s.
 
 pub mod budget;
 pub mod dialogue;
+pub mod stop;
 pub mod view;

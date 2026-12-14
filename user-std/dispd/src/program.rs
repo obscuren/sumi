@@ -60,6 +60,8 @@ const KEY_MOUSE: u64 = 2;
 const KEY_MINUTE: u64 = 3;
 const KEY_RETRY: u64 = 4;
 const KEY_RESEND: u64 = 5;
+/// Its lifecycle channel (shutdown spec §6.5).
+const KEY_LIFECYCLE: u64 = 6;
 /// A borrow's channels: its control channel's key is `BORROW_KEYS + 2·k`, its input
 /// channel's the next (below the server's keys).
 const BORROW_KEYS: u64 = 1 << 40;
@@ -585,12 +587,25 @@ impl Handler for Display {
 }
 
 /// One packet: the server's, the minute tick, the retry or resend timer, or a device's.
+/// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5; else it
+/// is watched again).
+fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+    match own {
+        Some(own) if packet.key == KEY_LIFECYCLE => {
+            sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
     if server.owns(packet.key) {
         server.dispatch(packet, d);
         return;
     }
     match packet.key {
+        // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
+        KEY_LIFECYCLE => {}
         KEY_MINUTE => {
             d.row();
             d.arm_minute();
@@ -734,6 +749,14 @@ fn run() -> u8 {
         let _ = debug_write(log, "no port or timer");
         return 2;
     };
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): it exits 0 at once; the framebuffer
+    // keeps its last picture. (The notice, broadcast and log-screen work is shutdown Task 10.)
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
     // Opens of /svc/display and the marks node wait in `outgoing` until the loop runs.
     let Ok(mut server) = Server::new(port, outgoing) else {
         let _ = debug_write(log, "cannot serve /svc/display");
@@ -824,9 +847,13 @@ fn run() -> u8 {
                 return 4;
             }
         };
+        if stop_asked(own, port, &packet) {
+            return 0;
+        }
         handle(&mut d, &mut server, &packet);
         for _ in 0..DRAIN {
             match port_wait(port, 0) {
+                Ok(p) if stop_asked(own, port, &p) => return 0,
                 Ok(p) => handle(&mut d, &mut server, &p),
                 Err(_) => break,
             }

@@ -474,32 +474,67 @@ fn names_found_late() {
 #[test]
 fn one_pending_request_per_session() {
     let mut pending: Pending<&str> = Pending::default();
-    assert_eq!(pending.admit(7, 100, "first"), Ok(()));
+    assert_eq!(pending.admit(7, 100, Header::default(), "first"), Ok(()));
     // The same session, on the same connection or another: refused.
     assert_eq!(
-        pending.admit(7, 100, "again"),
+        pending.admit(7, 100, Header::default(), "again"),
         Err(("again", sumi_proto::BUSY))
     );
     assert_eq!(
-        pending.admit(7, 101, "other"),
+        pending.admit(7, 101, Header::default(), "other"),
         Err(("other", sumi_proto::BUSY))
     );
     // Another session still gets a box.
-    assert_eq!(pending.admit(8, 200, "theirs"), Ok(()));
+    assert_eq!(pending.admit(8, 200, Header::default(), "theirs"), Ok(()));
     assert_eq!(pending.len(), 2);
     // The first requester goes away: its request is cancelled, its place kept.
     assert_eq!(pending.closed(100), vec!["first"]);
     assert_eq!(pending.closed(100), Vec::<&str>::new());
     assert_eq!(
-        pending.admit(7, 102, "later"),
+        pending.admit(7, 102, Header::default(), "later"),
         Err(("later", sumi_proto::BUSY))
     );
     // Its worker is done: the session may ask again.
     assert_eq!(pending.done(7), None);
-    assert_eq!(pending.admit(7, 102, "later"), Ok(()));
+    assert_eq!(pending.admit(7, 102, Header::default(), "later"), Ok(()));
     // A request done before its connection closed gives its token back for the caller.
     assert_eq!(pending.done(8), Some("theirs"));
     assert_eq!(pending.closed(200), Vec::<&str>::new());
+}
+
+/// Shutdown spec §6.5: on `STOP` `privd` answers every request it holds `UNAVAILABLE` (each on
+/// its own connection, with its own `txid`), and its workers' tokens come back to cancel them
+/// (that takes any admin box down). A request whose requester already left has nobody to
+/// answer. Nothing is held afterwards.
+#[test]
+fn pending_answered_unavailable_on_stop() {
+    let at = |txid| Header {
+        txid,
+        ordinal: sumi_proto::privilege::REQUEST,
+        ..Header::default()
+    };
+    let mut pending: Pending<&str> = Pending::default();
+    assert_eq!(pending.admit(7, 100, at(41), "first"), Ok(()));
+    assert_eq!(pending.admit(8, 200, at(42), "second"), Ok(()));
+    assert_eq!(pending.admit(9, 300, at(43), "gone"), Ok(()));
+    // Its requester left before the stop.
+    assert_eq!(pending.closed(300), vec!["gone"]);
+    let mut stopped = pending.stop();
+    stopped.sort_by_key(|s| s.conn);
+    assert_eq!(stopped.len(), 2);
+    for s in &stopped {
+        assert_eq!(s.status, sumi_proto::UNAVAILABLE);
+    }
+    assert_eq!((stopped[0].conn, stopped[0].header.txid), (100, 41));
+    assert_eq!(stopped[0].header.ordinal, sumi_proto::privilege::REQUEST);
+    assert_eq!(stopped[0].token, "first");
+    assert_eq!((stopped[1].conn, stopped[1].header.txid), (200, 42));
+    assert_eq!(stopped[1].token, "second");
+    assert!(pending.is_empty());
+    // Nothing is held, so a second stop answers nobody.
+    assert!(pending.stop().is_empty());
+    // And the places are free again (the loop is about to exit anyway).
+    assert_eq!(pending.admit(7, 101, at(1), "x"), Ok(()));
 }
 
 fn set_password(name: &str, txid: u32) -> Vec<u8> {

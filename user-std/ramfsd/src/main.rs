@@ -558,6 +558,7 @@ fn main() -> ExitCode {
             limits.user_nodes_reachable()
         ),
     );
+    let own = sumi_rt::lifecycle::take();
     let Ok(port) = port_create() else {
         let _ = debug_write(log, "no port");
         return ExitCode::from(3);
@@ -576,7 +577,12 @@ fn main() -> ExitCode {
         service_id: sumi_rt::file::service_id(),
         code,
     };
-    let e = server.run(&mut r);
-    let _ = debug_format(log, format_args!("port failed: {e:?}"));
-    ExitCode::from(4)
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): files in RAM, nothing to save.
+    match server.run_until_stop(&mut r, own) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("port failed: {e:?}"));
+            ExitCode::from(4)
+        }
+    }
 }

@@ -60,6 +60,16 @@ pub fn watch(h: Handle, port: Handle, key: u64) -> Result<(), Error> {
     wait_async(h, SIG_READABLE, port, key)
 }
 
+/// What a program does with the packet of its lifecycle key: [`read_stop`], and if there was
+/// no `STOP`, watch again. `Some(reason)` is the `STOP`: do the row of spec §6.5 and exit.
+pub fn on_packet(h: Handle, port: Handle, key: u64) -> Option<u8> {
+    let stop = read_stop(h);
+    if stop.is_none() {
+        let _ = watch(h, port, key);
+    }
+    stop
+}
+
 /// Reads every message queued on `h` (the lifecycle end) and returns the reason of the first
 /// `STOP` among them; `None` if there is none (nothing queued, or only messages that are not a
 /// well-formed `STOP`, which are dropped, with any handles they carried closed). It never

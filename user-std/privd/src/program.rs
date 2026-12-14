@@ -64,6 +64,8 @@ pub const WORKERS_MAX: usize = 8;
 const WORKER_STACK: usize = 256 << 10;
 /// The port key of a worker's "done" packet (below the server's keys).
 const KEY_DONE: u64 = 1;
+/// Its lifecycle channel (shutdown spec §6.5).
+const KEY_LIFECYCLE: u64 = 2;
 /// The first port key of a process list's channel (phase 7.6 Task 4c: `privd` watches each
 /// one it made for its reader's end, [`Snapshots`]); each gets its own, counting up, below the
 /// server's keys (`serve::KEY_BASE`, 2^62).
@@ -1523,7 +1525,7 @@ impl Privd {
             return refused(BUSY);
         };
         let (app, conn) = (job.who.app, job.conn);
-        if let Err((waker, status)) = self.pending.admit(app, conn, waker) {
+        if let Err((waker, status)) = self.pending.admit(app, conn, header, waker) {
             waker.drop_quietly();
             return refused(status);
         }
@@ -1773,6 +1775,18 @@ fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
     server.send_reply(d.conn, reply, privd);
 }
 
+/// A `STOP` (shutdown spec §6.5): every request it holds is answered `UNAVAILABLE` (the
+/// decision is [`Pending::stop`]) and its worker cancelled, which takes its admin box down,
+/// without waiting for `dispd`. The caller then exits: its handles, grants and the rest close
+/// with it.
+fn stop(server: &mut Server, privd: &mut Privd) {
+    for held in privd.pending.stop() {
+        held.token.cancel();
+        let reply = Reply::status(&held.header, held.status);
+        server.send_reply(held.conn, reply, privd);
+    }
+}
+
 /// The policy file, its names not looked up yet ([`Shared::refresh_names`]); empty (refusing
 /// everything) if it cannot be read or parsed.
 fn load_policy(log: Handle) -> Privilege {
@@ -1853,6 +1867,12 @@ pub fn main() -> ExitCode {
     // The policy's names, waiting up to `START_NS` for `/svc/accounts`; any not found are
     // looked up again later (final review I2).
     privd.shared.refresh_names(START_NS);
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        say(format_args!("cannot watch lifecycle: {e:?}"));
+    }
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,
@@ -1861,7 +1881,16 @@ pub fn main() -> ExitCode {
                 return ExitCode::from(3);
             }
         };
-        if server.owns(packet.key) {
+        if let (KEY_LIFECYCLE, Some(own)) = (packet.key, own) {
+            if sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some() {
+                // Answers already made are written first; the rest are `UNAVAILABLE`.
+                while let Ok(d) = finished.try_recv() {
+                    finish(&mut server, &mut privd, d);
+                }
+                stop(&mut server, &mut privd);
+                return ExitCode::SUCCESS;
+            }
+        } else if server.owns(packet.key) {
             server.dispatch(&packet, &mut privd);
         } else if packet.key >= KEY_LIST_FIRST {
             list_closed(&privd.shared, packet.key);

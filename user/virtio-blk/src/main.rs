@@ -23,6 +23,11 @@
 //! 4. **The loop** (spec §6.3): an interrupt's packet → acknowledge → take every finished
 //!    request (replies, objects to unpin) → send waiting requests → notify → re-arm.
 //!
+//! 5. **`STOP`** (shutdown spec §6.5; `lifecycle`): it takes no new request (`outgoing` and the
+//!    connections are no longer read), finishes the ones it holds (the waiting ones are sent to
+//!    the device as the queue frees, every one is completed and answered), and exits 0. A
+//!    request already in the device is completed, never abandoned.
+//!
 //! Exit codes: 1 a bootstrap handle is missing (or an `ns` one is there: a driver must have
 //! none) or the device is not a virtio block device's;
 //! 2 the device refused its bring-up; 3 no port, memory or server; 4 the port failed.
@@ -43,7 +48,7 @@ use sumi_rt::driver::{
 use sumi_rt::serve::{self, Handler, OpenRequest, Server};
 use sumi_rt::{
     Error, Handle, MAP_WRITE, MsgInfo, WAIT_FOREVER, bootstrap, clock_get, deadline_after,
-    debug_format, debug_write, handle_close, port_create, port_wait, vm, vmo_create,
+    debug_format, debug_write, handle_close, lifecycle, port_create, port_wait, vm, vmo_create,
 };
 use sumi_virtio::pci::{Caps, Region};
 use sumi_virtio::queue::{PAGE, SplitQueue};
@@ -54,6 +59,8 @@ const MS: u64 = 1_000_000;
 const RESET_NS: u64 = 100 * MS;
 /// The port key of the queue's interrupt; the server's keys are from `serve::KEY_BASE` up.
 const KEY_IRQ: u64 = 1;
+/// The port key of its lifecycle channel (shutdown spec §6.5): below the server's.
+const KEY_LIFECYCLE: u64 = 1 << 61;
 /// The device configuration's `capacity` (64 bits, in 512-byte sectors).
 const CAPACITY: u64 = 0;
 /// How often the device configuration is read again while it changes under the reader.
@@ -467,6 +474,7 @@ fn main() -> i64 {
         queue,
         header_page,
         phys[1],
+        lifecycle::take(),
     )
 }
 
@@ -513,6 +521,7 @@ fn serve_disk(
     queue: SplitQueue<'static>,
     header_page: &'static mut [u8; PAGE],
     header_phys: u64,
+    own: Option<Handle>,
 ) -> i64 {
     let Ok(port) = port_create() else {
         let _ = debug_write(log, "no port");
@@ -539,6 +548,11 @@ fn serve_disk(
         unpin_failed: false,
         notify_failed: false,
     };
+    if let Some(own) = own
+        && let Err(e) = lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,
@@ -547,7 +561,13 @@ fn serve_disk(
                 return 4;
             }
         };
-        if packet.key == KEY_IRQ {
+        if let (KEY_LIFECYCLE, Some(own)) = (packet.key, own) {
+            if lifecycle::read_stop(own).is_some() {
+                return finish(port, &irq, &mut server, &mut driver, device);
+            }
+            // Not a `STOP`: dropped; watch for the next message.
+            let _ = lifecycle::watch(own, port, KEY_LIFECYCLE);
+        } else if packet.key == KEY_IRQ {
             // Acknowledge, service, re-arm (spec §6.3).
             let _ = irq.ack();
             driver
@@ -561,6 +581,38 @@ fn serve_disk(
         } else if server.owns(packet.key) {
             server.dispatch(&packet, &mut driver);
             settle(&mut server, &mut driver, device);
+        }
+    }
+}
+
+/// After a `STOP`: takes no new request, and runs the ones it holds to their end (waiting
+/// ones go to the device as the queue frees; each is completed and answered). Only the
+/// interrupt is read. Returns the exit code (0), or 4 if the port fails.
+fn finish(
+    port: Handle,
+    irq: &Irq,
+    server: &mut Server,
+    driver: &mut Driver,
+    device: &Device,
+) -> i64 {
+    loop {
+        settle(server, driver, device);
+        if driver.blk.pending() == (0, 0) {
+            return 0;
+        }
+        match port_wait(port, WAIT_FOREVER) {
+            Ok(p) if p.key == KEY_IRQ => {
+                let _ = irq.ack();
+                driver
+                    .blk
+                    .complete(&mut driver.replies, &mut driver.release);
+                if irq.arm(port, KEY_IRQ).is_err() {
+                    return 4;
+                }
+            }
+            // Anything else (a new request, a connection) is not read.
+            Ok(_) => {}
+            Err(_) => return 4,
         }
     }
 }

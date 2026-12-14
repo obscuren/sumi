@@ -99,6 +99,8 @@ mod program {
     const KEY_MARKS: u64 = 2;
     /// The accounts query connection's port key.
     const KEY_ACCOUNTS: u64 = 3;
+    /// Its lifecycle channel (shutdown spec §6.5).
+    const KEY_LIFECYCLE: u64 = 4;
     /// A console's keys: its number times this, plus the kind (below 16).
     pub const KEYS_PER_CONSOLE: u64 = 16;
     const VERIFY_PATH: &str = "/admin/accounts/verify";
@@ -735,6 +737,12 @@ mod program {
             buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
         };
         logind.make_slots();
+        let own = sumi_rt::lifecycle::take();
+        if let Some(own) = own
+            && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+        {
+            say(format_args!("cannot watch lifecycle: {e:?}"));
+        }
         loop {
             let packet = match port_wait(port, WAIT_FOREVER) {
                 Ok(p) => p,
@@ -743,7 +751,21 @@ mod program {
                     return ExitCode::from(3);
                 }
             };
-            if server.owns(packet.key) {
+            if let (KEY_LIFECYCLE, Some(own)) = (packet.key, own) {
+                if sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some() {
+                    // A `STOP` (shutdown spec §6.5): every session's job is killed.
+                    let jobs = logind::stop::sessions_to_end(
+                        logind
+                            .consoles
+                            .iter()
+                            .map(|(&id, c)| (id, c.session.as_ref().map(|s| s.job))),
+                    );
+                    for job in jobs {
+                        let _ = sumi_rt::job_kill(job);
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            } else if server.owns(packet.key) {
                 server.dispatch(&packet, &mut logind);
             } else {
                 logind.packet(&packet);
