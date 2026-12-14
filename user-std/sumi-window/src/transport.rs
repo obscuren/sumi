@@ -39,6 +39,7 @@ impl Drop for Mapping {
 #[derive(Debug)]
 pub enum Event {
     Focus(Focus),
+    Activity(Activity),
     Input(WindowInput),
     Configure(Configure),
     Redraw,
@@ -84,6 +85,7 @@ impl Window {
             features: FEATURE_POLICY
                 | FEATURE_FAMILY
                 | FEATURE_SHAPE
+                | FEATURE_ACTIVITY
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
@@ -239,6 +241,13 @@ impl Window {
                     }
                     self.config = Some(c.clone());
                     Event::Configure(c)
+                }
+                Activity::OP if self.tracks_activity() => {
+                    let a = Activity::decode(msg)?;
+                    if a.generation != self.generation || a.main != self.id {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::Activity(a)
                 }
                 Focus::OP => Event::Focus(Focus::decode(msg)?),
                 WindowInput::OP => Event::Input(WindowInput::decode(msg)?),
@@ -406,6 +415,9 @@ impl Window {
             }
         }
         Ok(self.config.as_ref().map(|c| c.serial) == Some(serial))
+    }
+    pub fn tracks_activity(&self) -> bool {
+        self._session.is_some() && self.welcome.features & FEATURE_ACTIVITY != 0
     }
     pub fn connected(&self) -> bool {
         self.live

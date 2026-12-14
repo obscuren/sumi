@@ -69,7 +69,7 @@ fn both_paths_deliver_one_ordered_lifecycle() {
             Ready,
             DidOpen(1),
             WillBecomeActive,
-            DidBecomeKey,
+            DidBecomeKey(1),
             DidBecomeActive,
             DidResize {
                 serial: 3,
@@ -81,7 +81,7 @@ fn both_paths_deliver_one_ordered_lifecycle() {
             ShouldClose(_),
             WillClose,
             WillResignActive,
-            DidResignKey,
+            DidResignKey(1),
             DidResignActive,
             DidClose(1),
             LastWindowClosed,
@@ -223,4 +223,85 @@ fn bounded_post_returns_undelivered_work_to_its_producer() {
     for i in 1..=64 {
         assert_eq!(d.poll(), Some(Event::Source(i)));
     }
+}
+
+#[test]
+fn inspector_does_not_deactivate_document_app_and_responder_is_local() {
+    use Event::*;
+    let mut d = running();
+    let mut log = Log::default();
+    let mut a = Activity {
+        generation: 10,
+        serial: 1,
+        main: 1,
+        key: 1,
+        child: 0,
+        main_visibility: VISIBLE,
+        child_visibility: OFF_DESK,
+    };
+    assert!(d.activity(&a));
+    drain(&mut d, &mut log, true);
+    assert_eq!(d.main_window(), Some(1));
+    assert_eq!(d.key_window(), Some(1));
+    assert!(d.active());
+    assert!(d.set_responder(1, Some(12)));
+    assert!(!d.set_responder(7, Some(13)));
+    assert_eq!(d.responder(), Some(12));
+    log.0.clear();
+    drain(&mut d, &mut log, true);
+    assert_eq!(log.0, vec![ResponderChanged(1, Some(12))]);
+    log.0.clear();
+    a.serial += 1;
+    a.key = 2;
+    a.child = 2;
+    a.child_visibility = VISIBLE;
+    assert!(d.activity(&a));
+    assert_eq!(d.main_window(), Some(1));
+    assert_eq!(d.key_window(), Some(2));
+    assert!(d.active());
+    assert_eq!(d.responder(), None);
+    assert!(d.set_responder(2, Some(52)));
+    drain(&mut d, &mut log, true);
+    assert!(log.0.contains(&DidOpen(2)));
+    assert!(log.0.contains(&DidResignKey(1)));
+    assert!(log.0.contains(&DidBecomeKey(2)));
+    assert!(!log.0.contains(&DidBecomeActive) && !log.0.contains(&DidResignActive));
+    assert!(!d.activity(&a));
+    a.serial += 1;
+    a.generation = 11;
+    assert!(!d.activity(&a));
+    a.generation = 10;
+    a.key = 0;
+    a.child_visibility = OFF_DESK;
+    a.main_visibility = OFF_DESK;
+    log.0.clear();
+    assert!(d.activity(&a));
+    drain(&mut d, &mut log, false);
+    assert!(
+        log.0
+            .windows(3)
+            .any(|s| s == [WillResignActive, DidResignKey(2), DidResignActive])
+    );
+    assert!(!d.active());
+    assert_eq!(d.responder(), None);
+    a.serial += 1;
+    a.key = 2;
+    a.child_visibility = VISIBLE;
+    a.main_visibility = VISIBLE;
+    assert!(d.activity(&a));
+    assert_eq!(d.responder(), Some(52));
+    a.serial += 1;
+    a.key = 1;
+    a.child = 0;
+    a.child_visibility = OFF_DESK;
+    assert!(d.activity(&a));
+    assert_eq!(d.responder(), Some(12));
+    log.0.clear();
+    drain(&mut d, &mut log, true);
+    assert!(log.0.contains(&DidClose(2)));
+    assert!(!log.0.contains(&LastWindowClosed));
+    d.lost();
+    assert_eq!(d.main_window(), None);
+    assert_eq!(d.key_window(), None);
+    assert!(!d.activity(&a));
 }

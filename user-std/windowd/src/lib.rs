@@ -87,6 +87,11 @@ impl Desk {
                     .any(|l| l.image.surface == id && l.image.commit == commit)
         })
     }
+    pub fn on_desktop(&self, id: u64) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(|s| s.layers.iter().any(|l| l.image.surface == id))
+    }
     pub fn visible(&self, id: u64) -> bool {
         self.scene.as_ref().is_some_and(|s| s.layers.visible(id))
     }

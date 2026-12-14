@@ -213,3 +213,28 @@ Clippy and Sumi cross-build passed. The normal-size boot showed a redraw
 cleanup. The 1920 × 1200 replay passed with separate menu heading and
 selection colours and suppression of the fixture shortcuts in the menu.
 The fault boot passed with the new input mask representation.
+
+## B3. Activity across surface endpoints
+
+The root receives a negotiated, serialised Activity event whenever the
+app's key window, main or child visibility or family membership changes.
+The dispatcher rejects the wrong generation, a hidden key recipient and
+obsolete serials. It stores a first responder per window, clears retired
+child targets and keeps the document main during inspector interactions.
+Off-desktop and obscured windows differ. A partially exposed background
+surface can draw without keyboard focus. Close decisions keep their original
+target and single-use token. Desktop loss invalidates pending votes.
+
+The 1280 × 800 delegate boot observed document 13 remain main throughout.
+The inspector received responder 2 with activation count one. F1 removed
+the key and responder. Returning to F6 restored the inspector at count two.
+Closing it restored responder 1 on the document at count two. Reopening
+did not increment that count. The same application state machine backs
+explicit polling. Nine sumi-app tests, the protocol suite, focused Clippy
+and the Sumi cross-build passed. Automatic geometry restoration and
+panel integration still need their own checks.
+
+The first run surfaced an obsolete assumption in the trace validator.
+It now requires the exact resignation and reactivation before commits
+three and six for both applications. The replay and four runner tests
+passed, including deliberately corrupted responder, owner and count.

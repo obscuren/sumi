@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 sumi-abi = { path = "../../crates/sumi-abi" }

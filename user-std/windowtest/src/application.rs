@@ -17,6 +17,9 @@ struct Model {
     size: (u32, u32),
     serial: u64,
     epoch: Option<u64>,
+    exposed: Option<bool>,
+    active: bool,
+    activations: u32,
     dirty: bool,
     alternate: bool,
     closing: bool,
@@ -45,6 +48,11 @@ impl Model {
                 self.size = (width, height);
                 self.dirty = true;
             }
+            Event::DidBecomeActive => {
+                self.active = true;
+                self.activations += 1;
+            }
+            Event::DidResignActive => self.active = false,
             Event::Redraw => self.dirty = true,
             Event::Source(Message::Window(event)) => match event {
                 WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
@@ -223,7 +231,35 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             WindowEvent::Redraw => app.redraw(),
             WindowEvent::Focus(f) => {
                 model.epoch = f.focused.then_some(f.epoch);
-                app.focus(f.focused);
+                if !window.tracks_activity() {
+                    app.focus(f.focused);
+                }
+            }
+            WindowEvent::Activity(a) => {
+                if !app.activity(&a) {
+                    return Err(BAD_MESSAGE);
+                }
+                model.exposed = Some(a.main_visibility == sumi_app::VISIBLE);
+                if a.key != 0 && app.responder().is_none() {
+                    app.set_responder(a.key, Some(if a.key == a.main { 1 } else { 2 }));
+                }
+                drain(&mut app, &mut model, delegate);
+                if app.main_window() != Some(id) || model.active != app.active() {
+                    return Err(BAD_MESSAGE);
+                }
+                if a.child != 0 || a.serial > 1 {
+                    report(
+                        h,
+                        &format!(
+                            "activity key={} main={} responder={} starts={} visible={}",
+                            a.key,
+                            a.main,
+                            app.responder().unwrap_or(0),
+                            model.activations,
+                            a.main_visibility
+                        ),
+                    )?;
+                }
             }
             other => {
                 match &other {
@@ -287,7 +323,7 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             return Ok(());
         }
         if model.dirty
-            && model.epoch.is_some()
+            && model.exposed.unwrap_or(model.epoch.is_some())
             && !hold
             && model.worker
             && model.leases == 0

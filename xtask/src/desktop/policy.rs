@@ -24,10 +24,28 @@ pub(super) fn steps<'a>(
             tag: "windowtest",
             text: "inspector frame 2 surface",
         },
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "windowtest",
+            text: "responder=0 starts=1 visible=3",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Expect {
+            tag: "windowtest",
+            text: "responder=2 starts=2 visible=1",
+        },
+        Expect {
+            tag: "windowtest",
+            text: "inspector frame 3 surface",
+        },
         Monitor("sendkey f4"),
         Expect {
             tag: "windowtest",
             text: "inspector closed",
+        },
+        Expect {
+            tag: "windowtest",
+            text: "responder=1 starts=2 visible=1",
         },
         Monitor("sendkey a"),
         done("size=480x300 serial=1"),

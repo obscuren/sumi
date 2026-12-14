@@ -1,6 +1,7 @@
-//! Single-window application lifecycle. An adapter supplies platform
+//! Application lifecycle. An adapter supplies platform
 //! events. Both delivery styles borrow this same main-thread dispatcher.
 use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
+pub use sumi_proto::window::{Activity, OBSCURED, OFF_DESK, VISIBLE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Launch {
@@ -31,10 +32,12 @@ pub enum Event<E> {
     Ready,
     DidOpen(u64),
     WillBecomeActive,
-    DidBecomeKey,
+    DidBecomeKey(u64),
+    ResponderChanged(u64, Option<u64>),
+    VisibilityChanged(u64, u8),
     DidBecomeActive,
     WillResignActive,
-    DidResignKey,
+    DidResignKey(u64),
     DidResignActive,
     DidResize {
         serial: u64,
@@ -70,8 +73,8 @@ pub trait Delegate<E> {
     fn will_become_active(&mut self) {
         self.notify(Event::WillBecomeActive)
     }
-    fn did_become_key(&mut self) {
-        self.notify(Event::DidBecomeKey)
+    fn did_become_key(&mut self, window: u64) {
+        self.notify(Event::DidBecomeKey(window))
     }
     fn did_become_active(&mut self) {
         self.notify(Event::DidBecomeActive)
@@ -79,8 +82,8 @@ pub trait Delegate<E> {
     fn will_resign_active(&mut self) {
         self.notify(Event::WillResignActive)
     }
-    fn did_resign_key(&mut self) {
-        self.notify(Event::DidResignKey)
+    fn did_resign_key(&mut self, window: u64) {
+        self.notify(Event::DidResignKey(window))
     }
     fn did_resign_active(&mut self) {
         self.notify(Event::DidResignActive)
@@ -128,7 +131,9 @@ pub struct Dispatcher<E> {
     pending: Option<Token>,
     seq: u64,
     opened: bool,
-    key: bool,
+    key: Option<u64>,
+    activity: Option<Activity>,
+    responders: [Option<u64>; 2],
     // UI state cannot cross threads. Workers only receive owned messages.
     _main: PhantomData<Rc<()>>,
 }
@@ -146,7 +151,9 @@ impl<E> Dispatcher<E> {
             pending: None,
             seq: 0,
             opened: false,
-            key: false,
+            key: None,
+            activity: None,
+            responders: [None; 2],
             _main: PhantomData,
         }
     }
@@ -159,19 +166,101 @@ impl<E> Dispatcher<E> {
             self.queue.push_back(Event::DidOpen(self.target.window));
         }
     }
-    pub fn focus(&mut self, key: bool) {
+    pub fn main_window(&self) -> Option<u64> {
+        self.opened.then_some(self.target.window)
+    }
+    pub fn key_window(&self) -> Option<u64> {
+        self.key
+    }
+    pub fn active(&self) -> bool {
+        self.key.is_some()
+    }
+    pub fn responder(&self) -> Option<u64> {
+        let key = self.key?;
+        self.responders[usize::from(key != self.target.window)]
+    }
+    pub fn set_responder(&mut self, window: u64, next: Option<u64>) -> bool {
+        if self.phase != Phase::Ready || self.key != Some(window) || next == Some(0) {
+            return false;
+        }
+        let value = &mut self.responders[usize::from(window != self.target.window)];
+        if *value != next {
+            *value = next;
+            self.queue.push_back(Event::ResponderChanged(window, next));
+        }
+        true
+    }
+    fn change_key(&mut self, key: Option<u64>) {
         use Event::*;
-        if self.phase != Phase::Ready || self.key == key {
+        let old = self.key;
+        if old == key {
             return;
         }
-        self.key = key;
-        if key {
-            self.queue
-                .extend([WillBecomeActive, DidBecomeKey, DidBecomeActive]);
-        } else {
-            self.queue
-                .extend([WillResignActive, DidResignKey, DidResignActive]);
+        if old.is_none() {
+            self.queue.push_back(WillBecomeActive);
         }
+        if key.is_none() {
+            self.queue.push_back(WillResignActive);
+        }
+        if let Some(id) = old {
+            self.queue.push_back(DidResignKey(id));
+        }
+        self.key = key;
+        if let Some(id) = key {
+            self.queue.push_back(DidBecomeKey(id));
+        }
+        if old.is_none() {
+            self.queue.push_back(DidBecomeActive);
+        }
+        if key.is_none() {
+            self.queue.push_back(DidResignActive);
+        }
+    }
+    pub fn focus(&mut self, key: bool) {
+        if self.phase == Phase::Ready {
+            self.change_key(key.then_some(self.target.window));
+        }
+    }
+    /// Apply one ordered application snapshot. The root endpoint alone
+    /// supplies it, regardless of which surface currently takes keys.
+    pub fn activity(&mut self, a: &Activity) -> bool {
+        if self.phase != Phase::Ready
+            || a.generation != self.target.generation
+            || a.main != self.target.window
+            || !a.coherent()
+            || self.activity.as_ref().is_some_and(|p| p.serial >= a.serial)
+        {
+            return false;
+        }
+        self.opened();
+        let old = self.activity.replace(a.clone());
+        let prev = old.as_ref().map_or(0, |p| p.child);
+        if prev != a.child && a.child != 0 {
+            self.queue.push_back(Event::DidOpen(a.child));
+        }
+        self.change_key((a.key != 0).then_some(a.key));
+        if prev != a.child {
+            self.responders[1] = None;
+            if prev != 0 {
+                self.queue.push_back(Event::DidClose(prev));
+            }
+        }
+        if old
+            .as_ref()
+            .is_none_or(|p| p.main_visibility != a.main_visibility)
+        {
+            self.queue
+                .push_back(Event::VisibilityChanged(a.main, a.main_visibility));
+        }
+        if a.child != 0
+            && old
+                .as_ref()
+                .is_none_or(|p| p.child != a.child || p.child_visibility != a.child_visibility)
+        {
+            self.queue
+                .push_back(Event::VisibilityChanged(a.child, a.child_visibility));
+        }
+        true
     }
     /// Only coalesce adjacent updates. Input between configurations
     /// must still observe the dimensions current when it was sent.
@@ -276,6 +365,12 @@ impl<E> Dispatcher<E> {
             return;
         }
         self.opened = false;
+        if let Some(a) = self.activity.take()
+            && a.child != 0
+        {
+            self.queue.push_back(Event::DidClose(a.child));
+        }
+        self.responders = [None; 2];
         self.queue.push_back(Event::DidClose(self.target.window));
         if self.phase == Phase::Closing {
             self.phase = Phase::Empty;
@@ -290,6 +385,9 @@ impl<E> Dispatcher<E> {
         self.queue.clear();
         self.phase = Phase::Terminating;
         self.opened = false;
+        self.key = None;
+        self.activity = None;
+        self.responders = [None; 2];
         self.queue.push_back(Event::DesktopLost);
     }
     /// Explicit-loop delivery. The caller handles the event once and
@@ -337,10 +435,10 @@ impl<E> Dispatcher<E> {
             Event::Ready => d.ready(),
             Event::DidOpen(window) => d.did_open(window),
             Event::WillBecomeActive => d.will_become_active(),
-            Event::DidBecomeKey => d.did_become_key(),
+            Event::DidBecomeKey(id) => d.did_become_key(id),
             Event::DidBecomeActive => d.did_become_active(),
             Event::WillResignActive => d.will_resign_active(),
-            Event::DidResignKey => d.did_resign_key(),
+            Event::DidResignKey(id) => d.did_resign_key(id),
             Event::DidResignActive => d.did_resign_active(),
             Event::Redraw => d.redraw(),
             Event::WillClose => d.will_close(),
@@ -352,7 +450,9 @@ impl<E> Dispatcher<E> {
                 width,
                 height,
             } => d.did_resize(serial, width, height),
-            Event::Source(_) => d.notify(event),
+            Event::Source(_) | Event::ResponderChanged(..) | Event::VisibilityChanged(..) => {
+                d.notify(event)
+            }
         }
         true
     }

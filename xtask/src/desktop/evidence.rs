@@ -35,7 +35,7 @@ pub(super) fn verify(text: &str) -> Result<(), String> {
     for mode in ["loop", "delegate"] {
         let (pid, ready) = clients.next().ok_or("missing client trace")?;
         let expected = format!("{mode} ready generation=");
-        let (g, _) = ready
+        let (g, window) = ready
             .strip_prefix(&expected)
             .and_then(|s| s.split_once(" window="))
             .ok_or_else(|| format!("bad {mode} readiness {ready}"))?;
@@ -59,6 +59,16 @@ pub(super) fn verify(text: &str) -> Result<(), String> {
         .enumerate()
         {
             let id = index + 1;
+            if matches!(id, 3 | 6) {
+                let count = id / 3;
+                require(&format!(
+                    "activity key=0 main={window} responder=0 starts={count} visible=3"
+                ))?;
+                require(&format!(
+                    "activity key={window} main={window} responder=1 starts={} visible=1",
+                    count + 1
+                ))?;
+            }
             require(&format!("commit {id} {extent} lease=1"))?;
             require(&format!("released {id} lease=0"))?;
             require(&format!("presented {id}"))?;
@@ -84,6 +94,16 @@ mod tests {
             .enumerate()
             {
                 let id = i + 1;
+                if matches!(id, 3 | 6) {
+                    let count = id / 3;
+                    add(&format!(
+                        "activity key=0 main={pid} responder=0 starts={count} visible=3"
+                    ));
+                    add(&format!(
+                        "activity key={pid} main={pid} responder=1 starts={} visible=1",
+                        count + 1
+                    ));
+                }
                 add(&format!("commit {id} {size} lease=1"));
                 add(&format!("released {id} lease=0"));
                 add(&format!("presented {id}"));
@@ -101,6 +121,9 @@ mod tests {
             good.replace("presented 4", ""),
             good.replace("client 28", "client 27"),
             good.replace("released 1", "released 2"),
+            good.replace("responder=0", "responder=2"),
+            good.replace("starts=2", "starts=3"),
+            good.replace("main=28", "main=27"),
         ] {
             assert!(verify(&bad).is_err());
         }

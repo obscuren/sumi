@@ -58,6 +58,7 @@ struct Live {
     state: Surface<Owned>,
     title: String,
     shape: bool,
+    activity: Option<Activity>,
     work: Option<Work>,
     mapped: bool,
     covered: bool,
@@ -277,6 +278,7 @@ impl Client {
             state: Surface::negotiated(self.id, g, self.features),
             title,
             shape: false,
+            activity: None,
             work: None,
             mapped: false,
             covered: false,
@@ -548,6 +550,48 @@ impl Client {
         if key != s.focused {
             s.focused = key;
             s.focus(seat.enabled && key)?;
+        }
+        // Only the root publishes family activity. Child messages can be
+        // read independently without inventing a second app activation.
+        if self.basic.is_some() && self.features & FEATURE_ACTIVITY != 0 {
+            let id = s.state.id;
+            let child = self
+                .child
+                .as_ref()
+                .filter(|c| c.mapped())
+                .map_or(0, |c| c.id);
+            let key = if !seat.enabled {
+                0
+            } else if desk.focused(id) {
+                id
+            } else if child != 0 && desk.focused(child) {
+                child
+            } else {
+                0
+            };
+            let visibility = |id| {
+                if id == 0 || !seat.enabled || !desk.on_desktop(id) {
+                    OFF_DESK
+                } else if desk.visible(id) {
+                    VISIBLE
+                } else {
+                    OBSCURED
+                }
+            };
+            let mut snapshot = Activity {
+                generation: self.binding.generation,
+                serial: s.activity.as_ref().map_or(0, |a| a.serial),
+                main: id,
+                key,
+                child,
+                main_visibility: visibility(id),
+                child_visibility: visibility(child),
+            };
+            if s.activity.as_ref() != Some(&snapshot) {
+                snapshot.serial = snapshot.serial.checked_add(1).ok_or(Error::Invalid)?;
+                s.event(|b| snapshot.encode(b))?;
+                s.activity = Some(snapshot);
+            }
         }
         let hidden = !desk.visible(s.state.id);
         if hidden != s.covered {

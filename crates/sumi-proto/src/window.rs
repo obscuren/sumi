@@ -216,7 +216,8 @@ pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const FEATURE_ALPHA: u64 = 1;
 pub const FEATURE_POLICY: u64 = 2;
-pub const FEATURES: u64 = FEATURE_ALPHA | FEATURE_POLICY | FEATURE_FAMILY | FEATURE_SHAPE;
+pub const FEATURES: u64 =
+    FEATURE_ALPHA | FEATURE_POLICY | FEATURE_FAMILY | FEATURE_SHAPE | FEATURE_ACTIVITY;
 
 // Child creation is sent on the launch session and returns a fresh
 // surface endpoint. Child IDs and transaction IDs are never authority.
@@ -377,5 +378,26 @@ pub const FEATURE_SHAPE: u64 = 8;
 message!(SetShape,0x1210,false,0,{
  bare:bool,whole:bool,regions:Vec<crate::screen::Rect>
 },v=>(!v.whole||v.regions.is_empty()) && v.regions.len()<=4 && v.regions.iter().all(|r|r.w>0 && r.h>0 && r.x.checked_add(r.w).is_some() && r.y.checked_add(r.h).is_some()));
+pub const FEATURE_ACTIVITY: u64 = 16;
+pub const VISIBLE: u8 = 1;
+pub const OBSCURED: u8 = 2;
+pub const OFF_DESK: u8 = 3;
+message!(Activity,0x1211,true,0,{
+ generation:u64,serial:u64,main:u64,key:u64,child:u64,main_visibility:u8,child_visibility:u8
+},v=>v.coherent());
+impl Activity {
+    pub fn coherent(&self) -> bool {
+        self.generation != 0
+            && self.serial != 0
+            && self.main != 0
+            && self.child != self.main
+            && (VISIBLE..=OFF_DESK).contains(&self.main_visibility)
+            && (VISIBLE..=OFF_DESK).contains(&self.child_visibility)
+            && (self.child != 0 || self.child_visibility == OFF_DESK)
+            && (self.key == 0
+                || (self.key == self.main && self.main_visibility != OFF_DESK)
+                || (self.key == self.child && self.child_visibility != OFF_DESK))
+    }
+}
 #[cfg(test)]
 mod tests;

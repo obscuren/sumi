@@ -598,6 +598,7 @@ name = "sumi-app"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-proto",
  "sumi-rt",
 ]
 

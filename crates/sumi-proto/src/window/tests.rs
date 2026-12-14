@@ -439,3 +439,26 @@ fn input_masks_are_bounded_and_unambiguous() {
     q.regions[0].x = u32::MAX;
     assert!(q.encode(&mut b).is_err());
 }
+
+#[test]
+fn application_activity_does_not_name_a_foreign_key_or_hidden_recipient() {
+    let mut a = Activity {
+        generation: 10,
+        serial: 1,
+        main: 1,
+        key: 1,
+        child: 0,
+        main_visibility: VISIBLE,
+        child_visibility: OFF_DESK,
+    };
+    let mut b = [0; 128];
+    assert!(a.encode(&mut b).is_ok());
+    a.key = 2;
+    assert!(a.encode(&mut b).is_err());
+    a.child = 2;
+    assert!(a.encode(&mut b).is_err());
+    a.child_visibility = VISIBLE;
+    assert!(a.encode(&mut b).is_ok());
+    a.child = 1;
+    assert!(a.encode(&mut b).is_err());
+}
