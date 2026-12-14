@@ -50,6 +50,34 @@ padded. New dimensions supersede old ones without stretching client pixels.
 The server continues to check owner, extent, serial and lease. An allocation
 failure keeps a usable prior frame. Do not spend console startup reserves.
 
+## Fullscreen requested by the application
+
+An ordinary app, including a game, can request fullscreen for its own
+window without a MANAGE grant or a permission dialog. Use the same policy
+as the keyboard command. The direct Rust API is
+`Window::request_fullscreen(enabled)`. The return value reports acceptance.
+A subsequent Configure carries the effective state, size and scale. The
+delegate receives `did_change_fullscreen(window, enabled)` for transitions
+and the explicit loop receives the equivalent event. Read the initial
+window state as normal. Repeating the current request succeeds without
+another transition. Unsupported peers decline through feature negotiation.
+
+The session must be active. A mapped root must be key. Accept before first
+map on an otherwise empty seat, so a game can submit its first frame at
+the correct size. Decline a hidden, background or transient requester.
+Do not raise it, switch desktops or transfer focus. Preserve the previous
+snap, maximised or floating state and the normal rectangle. Leaving via
+the API or Super+Shift+F restores that state, while Super+Down requests
+normal. Reject obsolete-size commits under the existing serial rules.
+Keep keyboard escape and the system window menu available.
+
+Cover one output, including ordinary shell panels. During the isolated
+image stages the protected dispd strip is outside the seat. The full-height
+F6 transition in 9.8 must keep the display manager able to interrupt
+fullscreen for trusted prompts, recovery and console selection. This is
+composited fullscreen. The API confers no raw framebuffer, input grab,
+display mode switching or exclusive hardware ownership.
+
 ## Window families
 
 Keep stacking order distinct from keyboard focus. Within a band maintain

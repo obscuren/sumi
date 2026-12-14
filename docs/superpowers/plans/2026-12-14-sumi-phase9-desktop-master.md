@@ -145,6 +145,7 @@ against the provisional limits in spec §7 before fixing the defaults.
 1. [x] Implement stacking, placement, focus history, minimise, maximise, snap,
    fullscreen and four configurable virtual desktops. Model logical coordinates,
    integer scaling and work areas. Simulate multiple outputs and removal.
+   - [ ] App-requested fullscreen, including startup, granted-state callbacks and user override.
 2. [ ] Add dialogs, helpers, anchored popups, tooltips, panels, tray roles,
    desk drawings and overlays. Test shaped windows, clipped input regions,
    click-through and keyboard recovery for a frameless or hung client.
@@ -238,7 +239,8 @@ No protected value appears in the tree or primary selection.
 
 ### 9.8 — Desktop shell and replaceable components
 
-1. [ ] Build the bottom bar, Sumi menu, workspace and window lists, tray and
+1. [ ] Give F6 the full output, cover ordinary panels in fullscreen and preserve trusted interruption.
+   Build the bottom bar, Sumi menu, workspace and window lists, tray and
    clock as public clients. Add Super+Space, Super+Tab, application discovery,
    background app review and shell-level shortcuts.
 2. [ ] Wire activation, menus, window picking and management through public

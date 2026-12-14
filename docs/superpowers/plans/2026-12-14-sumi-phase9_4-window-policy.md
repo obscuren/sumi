@@ -55,6 +55,24 @@
    separate first responder, visibility and ordered close decisions. Test
    L3, L6, L8 and L11, including stale tokens and parent death. Commit B.
 
+## Application fullscreen amendment
+
+The desktop and graphical designs describe an app request. A implemented
+placement by keyboard only. The owner explicitly confirmed the app path
+for games. Add this work on the same branch, with a separate verified commit.
+
+1. Test authority, startup, identical requests, stale commits and returning
+   to normal, maximised and snapped windows. Check an older peer.
+2. Extend sumi-proto and sumi-window with a negotiated request on the
+   owning surface. Have windowd apply the existing placement policy and
+   resize coalescer. Keep every accepted seat submission frozen.
+3. Route effective transitions through sumi-app in both styles. Drive the
+   example app's own command through QEMU. Verify key release, buffer size,
+   previous state and user override. Include fullscreen in the C binding
+   review in 9.9. Recheck trusted interruption and all pixels at 9.8.
+4. Roll back by disabling the negotiated request. Keep the system gesture
+   and console recovery independent of application participation.
+
 ## C. Input, text and trusted gestures
 
 1. [ ] Test reserved chord precedence, physical repeats, drag cancellation,
