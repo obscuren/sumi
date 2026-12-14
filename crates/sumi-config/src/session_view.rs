@@ -30,6 +30,11 @@ pub const KEEP: &[&str] = &[
     "/dev/rtc0",
 ];
 
+/// What the view `privd` derives for a program it starts as root keeps besides [`KEEP`]
+/// (shutdown spec §5.4): the power node, which no session's view keeps, so `sudo` then
+/// `shutdown` works. `logind` does not keep it; only `privd`'s own view does.
+pub const ROOT_EXTRA: &[&str] = &[crate::POWER_NODE];
+
 /// The ones looked up first (directory, name, path): they may not be bound yet.
 pub const OPTIONAL: &[(&str, &str, &str)] = &[
     ("/svc", "privilege", "/svc/privilege"),

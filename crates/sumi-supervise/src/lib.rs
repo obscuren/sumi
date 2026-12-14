@@ -24,6 +24,9 @@
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
 //!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
 //!
+//! - **Stopping everything:** [`Supervisor::stop_all`] (the system is going down) lists the
+//!   running children, last first, and restarts nothing from then on.
+//!
 //! Every input is accepted: an out-of-range index or the end of a child that is not running
 //! does nothing, and time arithmetic saturates.
 #![no_std]
@@ -190,6 +193,8 @@ pub struct Supervisor {
     started: bool,
     /// It escalated: it stopped everything and answers nothing more.
     escalated: bool,
+    /// [`Supervisor::stop_all`] ran: nothing is restarted any more.
+    stopping: bool,
 }
 
 impl Supervisor {
@@ -211,6 +216,7 @@ impl Supervisor {
             escalates,
             started: false,
             escalated: false,
+            stopping: false,
         }
     }
 
@@ -232,7 +238,7 @@ impl Supervisor {
 
     /// Child `i`'s instance ended at `now`. Nothing if it was not running.
     pub fn exited(&mut self, i: usize, how: Ended, now: u64) -> Vec<Action> {
-        if self.escalated {
+        if self.escalated || self.stopping {
             return Vec::new();
         }
         let Some(child) = self.children.get_mut(i) else {
@@ -288,6 +294,9 @@ impl Supervisor {
 
     /// The time is `now`: starts every child whose restart is due, earliest first.
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
+        if self.stopping {
+            return Vec::new();
+        }
         let mut due: Vec<(u64, usize)> = self
             .children
             .iter()
@@ -304,6 +313,25 @@ impl Supervisor {
                 Action::Start(i)
             })
             .collect()
+    }
+
+    /// The system is going down: the indices of the children that are running, last first, for
+    /// the caller to stop in that order. Every child is `Stopped` from here on (a child
+    /// waiting for its restart is dropped, not listed), the end of a listed child is
+    /// expected ([`Supervisor::exited`] answers nothing), and [`Supervisor::tick`] starts
+    /// nothing. A second call returns no one.
+    pub fn stop_all(&mut self) -> Vec<usize> {
+        self.stopping = true;
+        let mut running = Vec::new();
+        for (i, c) in self.children.iter_mut().enumerate().rev() {
+            if c.state == ChildState::Running {
+                running.push(i);
+            }
+            if matches!(c.state, ChildState::Running | ChildState::Waiting { .. }) {
+                c.state = ChildState::Stopped;
+            }
+        }
+        running
     }
 
     /// The earliest pending restart, for the caller's timer; `None` if there is none.

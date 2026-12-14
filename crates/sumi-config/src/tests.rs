@@ -84,6 +84,8 @@ fn node(kind: Kind, name: &str, line: u32) -> Node {
 fn bare(node: &Node) -> Node {
     Node {
         key_lines: KeyLines::default(),
+        // The grammar tests below do not say it (the `stop_wait` tests do).
+        stop_wait_s: 0,
         ..node.clone()
     }
 }
@@ -3250,4 +3252,234 @@ fn storage_and_var_do_not_mix() {
     assert!(load(&text).is_ok());
     assert_eq!(STORAGE_VIEW_PREFIX, "/var/private/");
     assert_eq!(STORAGE_NODE, "/admin/kurafs-storage");
+}
+
+/// `stop_wait` (shutdown spec §6.4.1): absent it is [`DEFAULT_STOP_WAIT_S`]; written it is 1
+/// to 120 seconds, and anything else is refused at its line.
+#[test]
+fn stop_wait_parsed() {
+    let svc = |keys: &str| format!("[service a]\nparent = init\nprogram = /boot/bin/a\n{keys}\n");
+    assert_eq!(DEFAULT_STOP_WAIT_S, 2);
+    assert_eq!(load(&svc("")).unwrap().nodes[0].stop_wait_s, 2);
+    let config = load(&svc("stop_wait = 20")).unwrap();
+    assert_eq!(config.nodes[0].stop_wait_s, 20);
+    assert_eq!(config.nodes[0].key_lines.stop_wait, 4);
+    assert_eq!(load(&svc("stop_wait = 1")).unwrap().nodes[0].stop_wait_s, 1);
+    assert_eq!(
+        load(&svc("stop_wait = 120")).unwrap().nodes[0].stop_wait_s,
+        120
+    );
+    for bad in ["0", "121", "x", "-3", "2s", "99999999999"] {
+        fails(
+            load(&svc(&format!("stop_wait = {bad}"))),
+            4,
+            "bad stop_wait",
+        );
+    }
+    fails(
+        load(&svc("stop_wait = 2\nstop_wait = 3")),
+        5,
+        "duplicate key",
+    );
+    // A driver takes it too, from drivers.conf.
+    let drivers = "[driver d]\nmatch = isa:rtc\nprogram = /boot/bin/rtc\nstop_wait = 3\n";
+    assert_eq!(load_drivers(drivers).unwrap().nodes[0].stop_wait_s, 3);
+    fails(
+        load_drivers(&drivers.replace("= 3", "= 0")),
+        4,
+        "bad stop_wait",
+    );
+    let plain = "[driver d]\nmatch = isa:rtc\nprogram = /boot/bin/rtc\n";
+    assert_eq!(load_drivers(plain).unwrap().nodes[0].stop_wait_s, 2);
+}
+
+/// `n` services of the supervisor `s`, named `c0`...
+fn children(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("[service c{i}]\nparent = s\nprogram = /boot/bin/a\n\n"))
+        .collect()
+}
+
+/// A supervisor that writes no `stop_wait` gets one more than the sum of its children's,
+/// children first: a nested supervisor counts its own worked-out value.
+#[test]
+fn supervisor_stop_wait_worked_out() {
+    let config = load(&under_supervisor("", &children(5))).unwrap();
+    assert_eq!(config.nodes[0].stop_wait_s, 11);
+    // A child that writes one counts as written.
+    let text = under_supervisor(
+        "",
+        &children(5).replace("/a\n\n[service c4", "/a\nstop_wait = 5\n\n[service c4"),
+    );
+    assert_eq!(load(&text).unwrap().nodes[0].stop_wait_s, 14);
+    // `t` is `s`'s child, with two children of its own (5) and a service of 4: 5 + 4 + 1.
+    let text = "[supervisor s]\nparent = init\n\n\
+        [supervisor t]\nparent = s\n\n\
+        [service a]\nparent = t\nprogram = /boot/bin/a\n\n\
+        [service b]\nparent = t\nprogram = /boot/bin/a\n\n\
+        [service c]\nparent = s\nprogram = /boot/bin/a\nstop_wait = 4\n";
+    let config = load(text).unwrap();
+    assert_eq!(config.nodes[1].stop_wait_s, 5);
+    assert_eq!(config.nodes[0].stop_wait_s, 10);
+    // No children: 1.
+    assert_eq!(
+        load("[supervisor e]\nparent = init\n").unwrap().nodes[0].stop_wait_s,
+        1
+    );
+}
+
+/// A written supervisor `stop_wait` must cover its children's: 11 for five of 2, so 10 is
+/// refused at its line and 12 accepted; and one over 120 is refused.
+#[test]
+fn supervisor_stop_wait_covers_children() {
+    fails(
+        load(&under_supervisor("stop_wait = 10", &children(5))),
+        3,
+        "stop_wait 10 is below 11",
+    );
+    for ok in [11, 12] {
+        let text = under_supervisor(&format!("stop_wait = {ok}"), &children(5));
+        assert_eq!(load(&text).unwrap().nodes[0].stop_wait_s, ok);
+    }
+    // Worked out above the most a wait may be.
+    let big = (0..7)
+        .map(|i| format!("[service c{i}]\nparent = s\nprogram = /boot/bin/a\nstop_wait = 20\n\n"))
+        .collect::<String>();
+    fails(load(&under_supervisor("", &big)), 1, "outside 1 to 120");
+    // A nested supervisor's written value is checked against its children's too.
+    let text = "[supervisor s]\nparent = init\n\n\
+        [supervisor t]\nparent = s\nstop_wait = 2\n\n\
+        [service a]\nparent = t\nprogram = /boot/bin/a\n";
+    fails(load(text), 6, "below 3");
+}
+
+/// `devd`'s children are in drivers.conf, which `Config::check` cannot see: its written
+/// `stop_wait` covers its drivers' (the sum and 1) in every configuration that runs the
+/// shipped drivers.conf, and the other shipped waits are as the spec says.
+#[test]
+fn devd_covers_its_drivers() {
+    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
+    let need: u32 = drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1;
+    assert_eq!(need, 7);
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let wait = |n: &str| {
+            config
+                .nodes
+                .iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .stop_wait_s
+        };
+        assert!(wait("devd") >= need, "{name}");
+        assert_eq!(wait("devd"), 7, "{name}");
+        assert_eq!(wait("kurafsd"), 20, "{name}");
+    }
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let consoles = normal.nodes.iter().find(|n| n.name == "consoles").unwrap();
+    assert_eq!(consoles.stop_wait_s, 11);
+}
+
+/// A configuration with `privd`-like and other nodes, for the power node's rules.
+fn with_ns(name: &str, ns: &str) -> String {
+    format!("[service {name}]\nparent = init\nprogram = /boot/bin/a\nns = {ns}\n")
+}
+
+/// `/admin/power` is `init`'s: no node publishes at, inside or above it; only `privd` keeps it,
+/// and no node keeps `/admin` or `/`, which would hold it.
+#[test]
+fn power_node_rules() {
+    assert_eq!(POWER_NODE, "/admin/power");
+    assert_eq!(POWER_NODE_HOLDER, "privd");
+    for publish in [
+        "/admin/power",
+        "/admin/power/x",
+        "p:/admin/power",
+        "p:/admin/power/x/y",
+        "/admin",
+    ] {
+        let text =
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = {publish}\n");
+        fails(load(&text), 4, "overlaps /admin/power");
+    }
+    assert!(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = p:/admin/powers\n")
+            .is_ok()
+    );
+    // `privd` keeps it, and what lies inside it.
+    assert!(load(&with_ns("privd", "/boot /admin/power")).is_ok());
+    assert!(load(&with_ns("privd", "/admin/power/x")).is_ok());
+    // No other node does.
+    fails(
+        load(&with_ns("logind", "/boot /admin/power")),
+        4,
+        "only privd's view keeps",
+    );
+    fails(
+        load(&with_ns("logind", "/admin/power/x")),
+        4,
+        "/admin/power",
+    );
+    // `/admin` and `/` hold it, for any node (as for the storage node).
+    for name in ["privd", "logind"] {
+        for ns in ["/admin", "/"] {
+            // (`/admin` and `/` also hold the storage node, which is refused first.)
+            fails(load(&with_ns(name, ns)), 4, "which only");
+        }
+    }
+    // A supervisor below `init` that lists none is fine; one that keeps `/` is not.
+    fails(
+        load("[supervisor s]\nparent = init\nns = /\n"),
+        3,
+        "which only",
+    );
+}
+
+/// `/admin/display/notice` is reached from `init`'s view alone: no `ns` keep at, inside or
+/// above it, for any node, `privd` included.
+#[test]
+fn notice_node_kept_by_none() {
+    assert_eq!(NOTICE_NODE, "/admin/display/notice");
+    for name in ["privd", "dispd", "logind"] {
+        for ns in [
+            "/admin/display/notice",
+            "/admin/display/notice/x",
+            "/admin/display",
+            "/admin",
+            "/",
+        ] {
+            let result = load(&with_ns(name, ns));
+            assert!(result.is_err(), "{name} {ns}");
+        }
+    }
+    fails(
+        load(&with_ns("dispd", "/admin/display/notice")),
+        4,
+        "overlaps /admin/display/notice",
+    );
+    // The paths beside it stay as they were.
+    assert!(load(&with_ns("privd", "/admin/display/prompt")).is_ok());
+    assert!(load(&with_ns("logind", "/admin/display/marks")).is_ok());
+}
+
+/// A session's view does not keep the power node; the root programs' view adds it.
+#[test]
+fn session_keep_lacks_power() {
+    for k in session_view::KEEP {
+        assert!(!inside(k, POWER_NODE) && !inside(POWER_NODE, k), "{k}");
+    }
+    assert_eq!(session_view::ROOT_EXTRA, [POWER_NODE]);
 }
