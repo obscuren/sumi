@@ -71,6 +71,7 @@ struct Live {
     closing: bool,
     output: Outbox<Owned>,
     input_epoch: u64,
+    keyboard: crate::keyboard::Keyboard,
     lost: bool,
     submitted: u64,
     submitted_size: (u32, u32, u64),
@@ -129,6 +130,7 @@ impl Live {
     fn focus(&mut self, enabled: bool) -> Result<(), Error> {
         self.input_epoch = self.input_epoch.checked_add(1).ok_or(Error::Invalid)?;
         self.lost = false;
+        self.keyboard.reset();
         let epoch = self.input_epoch;
         self.event(|b| {
             Focus {
@@ -337,6 +339,7 @@ impl Client {
             closing: false,
             output: Outbox::new(),
             input_epoch: 0,
+            keyboard: Default::default(),
             lost: false,
             submitted: 0,
             submitted_size: (0, 0, 0),
@@ -404,7 +407,7 @@ impl Client {
                     initial_offset: (0, 0),
                     identity: None,
                     saved: None,
-                    features: self.features & FEATURE_ALPHA,
+                    features: self.features & (FEATURE_ALPHA | FEATURE_INPUT),
                     live: None,
                 });
                 endpoint = Some(child.install(g, req.title, seat)?);
@@ -500,7 +503,42 @@ impl Client {
             if s.closing {
                 return Err(Error::PeerClosed);
             }
-            let result = if h.ordinal == RequestFullscreen::OP {
+            let result = if matches!(h.ordinal, SetTextInput::OP | SetPointer::OP | Activate::OP) {
+                if !given.is_empty() {
+                    Err(BAD_MESSAGE)
+                } else if self.features & FEATURE_INPUT == 0 {
+                    Err(UNSUPPORTED)
+                } else if !s.output.can_admit() {
+                    Err(BUSY)
+                } else if !seat.enabled
+                    || !s.focused
+                    || !s.mapped
+                    || s.lost
+                    || !desk.focused(s.state.id)
+                {
+                    Err(sumi_proto::UNAVAILABLE)
+                } else {
+                    let mut mode = None;
+                    let status = match h.ordinal {
+                        SetTextInput::OP => SetTextInput::decode(msg).map(|q| {
+                            s.keyboard.set_text(q.enabled);
+                        }),
+                        SetPointer::OP => SetPointer::decode(msg).and_then(|q| {
+                            desk.constrain(s.state.id, q.mode)?;
+                            mode = Some(q.mode);
+                            Ok(())
+                        }),
+                        _ => Activate::decode(msg).and_then(|q| {
+                            s.keyboard.consume(&q, clock_get())?;
+                            desk.activate_family(s.state.id, q.target)
+                        }),
+                    };
+                    if let Some(mode) = mode {
+                        s.event(|b| PointerMode { mode }.encode(b))?;
+                    }
+                    status.map(|()| (reply(h, OK), None))
+                }
+            } else if h.ordinal == RequestFullscreen::OP {
                 let request = if !given.is_empty() {
                     Err(BAD_MESSAGE)
                 } else if self.features & FEATURE_FULLSCREEN == 0 || self.basic.is_none() {
@@ -519,6 +557,11 @@ impl Client {
                     }
                     Err(e) => Err(e),
                 }
+            } else if h.ordinal == SetShape::OP
+                && desk.focused(s.state.id)
+                && desk.pointer.mode != FREE_POINTER
+            {
+                Err(BUSY)
             } else if given.len() > 1 {
                 Err(BAD_MESSAGE)
             } else {
@@ -582,6 +625,7 @@ impl Client {
                     let _ = sumi_rt::debug_write(self.log, "surface dismissed");
                     return Err(Error::PeerClosed);
                 }
+                Action::Pointer(mode) => s.event(|b| PointerMode { mode }.encode(b))?,
                 Action::Close => s.event(|b| CloseRequested {}.encode(b))?,
                 Action::Input(events) => {
                     if s.lost || !s.output.can_input() {
@@ -589,7 +633,23 @@ impl Client {
                         continue;
                     }
                     let epoch = s.input_epoch;
+                    let (edits, gesture) = if self.features & FEATURE_INPUT != 0 && s.focused {
+                        (
+                            s.keyboard.edits(&events),
+                            s.keyboard
+                                .issue(epoch, clock_get(), &events)
+                                .map_err(|_| Error::Invalid)?,
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
                     s.event(|b| WindowInput { epoch, events }.encode(b))?;
+                    if !edits.is_empty() {
+                        s.event(|b| TextInput { epoch, edits }.encode(b))?;
+                    }
+                    if let Some(g) = gesture {
+                        s.event(|b| g.encode(b))?;
+                    }
                 }
             }
         }
@@ -773,6 +833,9 @@ impl Client {
                         }
                         if let Some(normal) = s.initial.take() {
                             desk.remember_normal(s.state.id, normal);
+                        }
+                        if self.features & FEATURE_INPUT != 0 {
+                            desk.pointer.peers.insert(s.state.id);
                         }
                         s.mapped = true;
                         s.release()?;

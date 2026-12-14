@@ -14,6 +14,12 @@ enum Message {
 }
 #[derive(Default)]
 struct Model {
+    editing: bool,
+    preedit: String,
+    inserted: String,
+    composed: bool,
+    try_gesture: bool,
+    relative: bool,
     size: (u32, u32),
     serial: u64,
     epoch: Option<u64>,
@@ -60,6 +66,14 @@ impl Model {
             Event::Source(Message::Window(event)) => match event {
                 WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
                     for e in input.events {
+                        if e.kind == KEY && e.mods == 0 && e.value == 1 {
+                            if e.code == 0x0d {
+                                self.try_gesture = true;
+                            }
+                            if e.code == 0x0e {
+                                self.relative = true;
+                            }
+                        }
                         if e.kind == KEY && e.code == 9 && e.value == 1 && e.mods == 0 {
                             self.toggle_fullscreen = true;
                         }
@@ -72,6 +86,22 @@ impl Model {
                         if e.kind == KEY && e.code == 4 && e.value == 1 {
                             self.alternate = !self.alternate;
                             self.dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::Text(v) if self.epoch == Some(v.epoch) && self.editing => {
+                    use sumi_proto::window::*;
+                    for e in v.edits {
+                        match e.kind {
+                            PREEDIT => self.preedit = e.text,
+                            CANCEL_TEXT => self.preedit.clear(),
+                            COMMIT_TEXT => {
+                                self.inserted.push_str(&e.text);
+                                self.failed |= self.preedit != "´" || self.inserted != "é";
+                                self.preedit.clear();
+                                self.composed = true;
+                            }
+                            _ => self.failed = true,
                         }
                     }
                 }
@@ -251,10 +281,30 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             WindowEvent::Redraw => app.redraw(),
             WindowEvent::Focus(f) => {
                 model.epoch = f.focused.then_some(f.epoch);
+                model.try_gesture = false;
+                model.preedit.clear();
                 if !window.tracks_activity() {
                     app.focus(f.focused);
                 }
             }
+            WindowEvent::Gesture(g) if model.try_gesture && model.epoch == Some(g.epoch) => {
+                model.try_gesture = false;
+                window.activate(g.clone(), id)?;
+                if window.activate(g, id).err() != Some(sumi_proto::UNAVAILABLE) {
+                    return Err(BAD_MESSAGE);
+                }
+                window.set_text_input(true)?;
+                model.editing = true;
+                report(h, "gesture consumed once, text enabled")?;
+            }
+            WindowEvent::Pointer(p) => report(
+                h,
+                match p.mode {
+                    sumi_proto::window::RELATIVE => "relative motion enabled",
+                    sumi_proto::window::FREE_POINTER => "pointer freed",
+                    _ => "confined",
+                },
+            )?,
             WindowEvent::Activity(a) => {
                 if !app.activity(&a) {
                     return Err(BAD_MESSAGE);
@@ -297,6 +347,17 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             }
         }
         drain(&mut app, &mut model, delegate);
+        if std::mem::take(&mut model.composed) {
+            if model.failed {
+                return Err(BAD_MESSAGE);
+            }
+            model.editing = false;
+            window.set_text_input(false)?;
+            report(h, "composed U+00E9 once")?;
+        }
+        if std::mem::take(&mut model.relative) {
+            window.set_pointer_mode(sumi_proto::window::RELATIVE)?;
+        }
         if std::mem::take(&mut model.toggle_fullscreen) {
             window.request_fullscreen(!model.full)?;
             report(h, "app requested fullscreen transition")?;

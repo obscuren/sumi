@@ -75,10 +75,10 @@ for games. Add this work on the same branch, with a separate verified commit.
 
 ## C. Input, text and trusted gestures
 
-1. [ ] Test reserved chord precedence, physical repeats, drag cancellation,
+1. [x] Test reserved chord precedence, physical repeats, drag cancellation,
    confinement escape, scroll, composition and focus loss at each event.
    Audit dispd and sumi-input for lost transitions. Preserve console controls.
-2. [ ] Add negotiated text and pointer events and session-bound activation.
+2. [x] Add negotiated text and pointer events and session-bound activation.
    Test wrong origin, scope, synthetic input, expiry, reuse and revocation.
    Trace a composed character exactly once in both dispatch paths. Commit C.
 
@@ -289,3 +289,31 @@ to the original 480 × 300. Tests cover signed origins, display removal,
 scale changes, clamping, identity isolation, revocation and eviction.
 80 protocol, 75 user workspace and four runner tests, focused Clippy,
 configuration checks and the cross-build passed.
+
+## C. Input evidence
+
+The new feature keeps physical HID batches. A text client opts into UTF-8
+edits with source indices. Only committed edits enter the document. Escape
+or Backspace cancels preedit. A focus reset or disabling text clears it.
+The initial composer uses the existing US table and acute and grave dead
+keys. Other layouts and an input method service remain future work.
+
+An accepted press on a live, stamped surface can authorise one activation
+within its own family for two seconds. Repeats, releases, modifiers and
+injected client messages cannot issue one. Appd must broker any later
+cross-application handoff. No new service, handles or global input feed.
+Corrections during review included rejecting repeats across a round trip
+between desktops and enabling negotiated input on child endpoints too.
+
+Rechecked dispd's held-key ownership, front switch and shortcut interception.
+The desk consumes reserved repeats and releases before client dispatch.
+System Escape frees confined and relative motion. Host tests exercise
+scroll and hover, boundary crossing at maximum batch size, focus loss,
+expiry, scope, modal refusal, consumption and old epochs.
+
+81 protocol, 83 user workspace and four runner tests, Clippy, configuration
+and the Sumi cross-build passed. At both seat sizes, both dispatch styles
+used a real J press, consumed its gesture, rejected reuse, composed U+00E9
+once using Alt+apostrophe then E and released relative mode with Escape.
+The normal-size rerun also checked gesture delivery to the inspector.
+The full stage regression and final fault boot are part of D.

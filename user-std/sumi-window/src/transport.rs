@@ -41,6 +41,11 @@ pub enum Event {
     Focus(Focus),
     Activity(Activity),
     Input(WindowInput),
+    /// Physical input precedes edits. Focus reset or disabling text cancels preedit.
+    Text(TextInput),
+    /// Focus reset returns the pointer to free movement.
+    Pointer(PointerMode),
+    Gesture(Gesture),
     Configure(Configure),
     Redraw,
     Released(Released),
@@ -87,6 +92,7 @@ impl Window {
                 | FEATURE_SHAPE
                 | FEATURE_ACTIVITY
                 | FEATURE_FULLSCREEN
+                | FEATURE_INPUT
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
@@ -251,6 +257,11 @@ impl Window {
                     Event::Activity(a)
                 }
                 Focus::OP => Event::Focus(Focus::decode(msg)?),
+                TextInput::OP if self.input_supported() => Event::Text(TextInput::decode(msg)?),
+                Gesture::OP if self.input_supported() => Event::Gesture(Gesture::decode(msg)?),
+                PointerMode::OP if self.input_supported() => {
+                    Event::Pointer(PointerMode::decode(msg)?)
+                }
                 WindowInput::OP => Event::Input(WindowInput::decode(msg)?),
                 Released::OP => {
                     let r = Released::decode(msg)?;
@@ -516,6 +527,41 @@ impl Window {
         std::mem::forget(self._session);
         std::mem::forget(self.surface);
         Ok(())
+    }
+    pub fn input_supported(&self) -> bool {
+        self.welcome.features & FEATURE_INPUT != 0
+    }
+    /// Enable UTF-8 edits on this surface. Insert only COMMIT_TEXT edits.
+    pub fn set_text_input(&mut self, enabled: bool) -> Result<()> {
+        if !self.input_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut buf = [0; 32];
+        let n = SetTextInput { enabled }.encode(&mut buf)?;
+        self.request(&mut buf[..n], None).map(drop)
+    }
+    /// Request free, confined or relative motion. Escape always belongs to the user.
+    pub fn set_pointer_mode(&mut self, mode: u8) -> Result<()> {
+        if !self.input_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut buf = [0; 32];
+        let n = SetPointer { mode }.encode(&mut buf)?;
+        self.request(&mut buf[..n], None).map(drop)
+    }
+    /// Delegate the last genuine press to this window or a member of its family.
+    pub fn activate(&mut self, gesture: Gesture, target: u64) -> Result<()> {
+        if !self.input_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut buf = [0; 48];
+        let n = Activate {
+            epoch: gesture.epoch,
+            serial: gesture.serial,
+            target,
+        }
+        .encode(&mut buf)?;
+        self.request(&mut buf[..n], None).map(drop)
     }
     /// Ask windowd to enter fullscreen or restore the preceding placement.
     /// Success acknowledges the request, not the presentation. Observe

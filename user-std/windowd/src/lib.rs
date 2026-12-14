@@ -6,8 +6,10 @@ pub mod buffers;
 #[cfg(target_os = "sumi")]
 pub mod client;
 mod damage;
+pub mod keyboard;
 mod layers;
 mod menu;
+mod pointer;
 mod spaces;
 use layers::{Content, Layer, Store};
 pub mod family;
@@ -38,6 +40,8 @@ pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
 #[derive(Default)]
 pub struct Desk {
     grab: Grab,
+    pointer: pointer::Pointer,
+    held: [u64; 4],
     spaces: spaces::Spaces,
     current: Option<SeatState>,
     last: u64,
@@ -63,6 +67,8 @@ impl Desk {
         self.outstanding.is_none() && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
+        self.pointer.reset();
+        self.held = [0; 4];
         self.grab = Grab::None;
         if let Some(scene) = &mut self.scene {
             scene.buttons = 0;
@@ -132,6 +138,10 @@ impl Desk {
         if let Some(child) = self.spaces.child(id) {
             self.remove_surface(child);
         }
+        self.pointer.peers.remove(&id);
+        if self.pointer.hover == Some(id) {
+            self.pointer.hover = None;
+        }
         self.spaces.forget(id);
         self.store.remove(&id);
         if let Some(s) = &mut self.scene
@@ -189,6 +199,8 @@ impl Desk {
         )? {
             self.grab = Grab::None;
             if g.takes_keys() {
+                self.pointer.reset();
+                self.held = [0; 4];
                 scene.menu = None;
                 scene.focused = true;
             }
@@ -241,13 +253,47 @@ impl Desk {
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
+            let key = |s: &Scene| {
+                s.layers
+                    .top()
+                    .filter(|_| s.focused)
+                    .map(|w| w.image.surface)
+            };
+            let old = key(scene);
+            let captured = matches!(self.grab, Grab::Client(_));
+            if self.pointer.escape(scene, e, &mut self.grab, &mut routes) {
+                if captured {
+                    self.held = [0; 4];
+                }
+                self.spaces.consume(e.code);
+                continue;
+            }
             if self
                 .spaces
                 .shortcut(scene, layout, e, &mut self.grab, &mut routes)
             {
+                if old != key(scene)
+                    || scene.menu.is_some()
+                    || captured && matches!(self.grab, Grab::None)
+                {
+                    self.held = [0; 4];
+                }
                 continue;
             }
+            // A repeat or release is private to the focus interval that saw
+            // the press, including a round trip away from and back to the same window.
+            if e.kind == sumi_proto::input::KEY && e.code < 256 && old.is_some() {
+                let word = &mut self.held[e.code as usize / 64];
+                let bit = 1u64 << (e.code % 64);
+                match e.value {
+                    1 => *word |= bit,
+                    0 | 2 if *word & bit == 0 => continue,
+                    0 => *word &= !bit,
+                    _ => (),
+                }
+            }
             match (e.kind, e.code) {
+                (REL, 0 | 1) if self.pointer.mode == sumi_proto::window::RELATIVE => (),
                 (REL, 0) => scene.x = scene.x.saturating_add_signed(e.value).min(layout.width - 1),
                 (REL, 1) => {
                     scene.y = scene
@@ -271,6 +317,9 @@ impl Desk {
                     scene.marker = (scene.marker + 1) % 3;
                 }
                 _ => {}
+            }
+            if self.pointer.motion(scene, e, &self.grab, &mut routes) {
+                continue;
             }
             let Some(top) = scene.layers.top() else {
                 continue;
@@ -328,6 +377,7 @@ impl Desk {
                                 .actions
                                 .push(Action::Focus(false));
                         }
+                        self.held = [0; 4];
                         scene.layers.raise(modal);
                         self.spaces.touch(modal);
                         scene.focused = true;
@@ -359,8 +409,14 @@ impl Desk {
                     routes.push((id, Routing::default()));
                 }
             }
+            if routes.last().is_none_or(|(last, _)| *last != id) {
+                routes.push((id, Routing::default()))
+            }
             self.grab
                 .route(scene, layout, e, &mut routes.last_mut().unwrap().1);
+            if old != key(scene) {
+                self.held = [0; 4];
+            }
         }
         routes
     }

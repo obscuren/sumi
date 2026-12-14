@@ -43,6 +43,16 @@ pub(super) fn steps<'a>(
             Pause(250),
             Monitor(start),
             done("client frame 1 pid"),
+            Monitor("sendkey j"),
+            client("gesture consumed once, text enabled"),
+            Monitor("sendkey alt-apostrophe"),
+            Pause(220),
+            Monitor("sendkey e"),
+            client("composed U+00E9 once"),
+            Monitor("sendkey k"),
+            client("relative motion enabled"),
+            Monitor("sendkey esc"),
+            client("pointer freed"),
             Monitor("sendkey meta_l-right"),
             done(if large {
                 "size=952x1138 serial=2"
@@ -108,6 +118,7 @@ pub(super) fn steps<'a>(
             text: "inspector frame 1 surface",
         },
         Monitor("sendkey a"),
+        client("inspector received its own gesture"),
         Expect {
             tag: "windowtest",
             text: "inspector frame 2 surface",

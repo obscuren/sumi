@@ -60,6 +60,9 @@ impl Inspector {
                         }
                     }
                 }
+                WindowEvent::Gesture(g) if Some(g.epoch) == self.epoch => {
+                    report(h, "inspector received its own gesture")?;
+                }
                 WindowEvent::FrameDone(f) => report(
                     h,
                     &format!(

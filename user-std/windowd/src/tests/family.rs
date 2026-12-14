@@ -77,6 +77,12 @@ fn modal_dialog_blocks_its_own_parent_and_helper_can_yield_keys() {
         )
         .unwrap();
         assert!(d.focused(surface));
+        assert!(d.activate_family(9, surface).is_err());
+        assert!(d.activate_family(surface, 888).is_err());
+        assert_eq!(d.activate_family(surface, 9).is_err(), blocked);
+        if !blocked {
+            d.activate_family(9, surface).unwrap();
+        }
         d.input(
             &l,
             &batch(1, &[(REL, 1, 65), (sumi_proto::input::BUTTON, 1, 1)]),

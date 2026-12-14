@@ -30,6 +30,65 @@ macro_rules! check{
     }
 }
 #[test]
+fn input_extensions_are_bounded_and_unambiguous() {
+    check!(SetTextInput { enabled: true }, 0x1213, 1, 0, [1]);
+    check!(SetPointer { mode: RELATIVE }, 0x1215, 1, 0, [2]);
+    check!(PointerMode { mode: FREE_POINTER }, 0x1216, 0, 0, [0]);
+    check!(
+        TextInput {
+            epoch: 1,
+            edits: vec![Edit {
+                index: 2,
+                kind: COMMIT_TEXT,
+                text: "é".into()
+            }]
+        },
+        0x1214,
+        0,
+        0,
+        [1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 0, 0xc3, 0xa9]
+    );
+    let mut b = [0; 4096];
+    let edit = Edit {
+        index: 0,
+        kind: COMMIT_TEXT,
+        text: "a".into(),
+    };
+    for edits in [
+        vec![],
+        vec![edit.clone(), edit.clone()],
+        vec![Edit {
+            kind: CANCEL_TEXT,
+            ..edit.clone()
+        }],
+        vec![Edit {
+            text: "\n".into(),
+            ..edit
+        }],
+    ] {
+        assert!(TextInput { epoch: 1, edits }.encode(&mut b).is_err())
+    }
+    assert!(SetPointer { mode: 3 }.encode(&mut b).is_err());
+    assert!(
+        Activate {
+            epoch: 1,
+            serial: 1,
+            target: 0
+        }
+        .encode(&mut b)
+        .is_err()
+    );
+    assert!(
+        Gesture {
+            epoch: 0,
+            serial: 1,
+            expires: 1
+        }
+        .encode(&mut b)
+        .is_err()
+    );
+}
+#[test]
 fn golden_fields_and_envelopes() {
     check!(AttachDesktop {}, 0x840, 1, 1, []);
     check!(

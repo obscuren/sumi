@@ -18,11 +18,12 @@ pub struct Routing {
 pub enum Action {
     Focus(bool),
     Close,
+    Pointer(u8),
     Dismiss,
     Input(Vec<LocalInput>),
 }
 impl Routing {
-    fn send(&mut self, e: &ScreenInput, position: Option<(i32, i32)>) {
+    pub(super) fn send(&mut self, e: &ScreenInput, position: Option<(i32, i32)>) {
         let item = LocalInput {
             time_ns: e.time_ns,
             kind: e.kind,
@@ -31,7 +32,9 @@ impl Routing {
             mods: e.mods,
             position,
         };
-        if let Some(Action::Input(list)) = self.actions.last_mut() {
+        if let Some(Action::Input(list)) = self.actions.last_mut()
+            && list.len() < sumi_proto::screen::MAX_INPUTS
+        {
             list.push(item)
         } else {
             self.actions.push(Action::Input(vec![item]))

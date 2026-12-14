@@ -221,7 +221,8 @@ pub const FEATURES: u64 = FEATURE_ALPHA
     | FEATURE_FAMILY
     | FEATURE_SHAPE
     | FEATURE_ACTIVITY
-    | FEATURE_FULLSCREEN;
+    | FEATURE_FULLSCREEN
+    | FEATURE_INPUT;
 pub const FEATURE_FULLSCREEN: u64 = 32;
 message!(RequestFullscreen,0x1212,false,0,{enabled:bool},_v=>true);
 
@@ -411,5 +412,60 @@ impl Activity {
                 || (self.key == self.child && self.child_visibility != OFF_DESK))
     }
 }
+
+/// Text edits refer to earlier physical events by zero-based batch index.
+/// Receiving a physical key alone never authorises text insertion.
+pub const FEATURE_INPUT: u64 = 64;
+pub const PREEDIT: u8 = 1;
+pub const COMMIT_TEXT: u8 = 2;
+pub const CANCEL_TEXT: u8 = 3;
+pub const FREE_POINTER: u8 = 0;
+pub const CONFINED: u8 = 1;
+pub const RELATIVE: u8 = 2;
+pub const SCROLL: u16 = 2;
+pub const ENTER: u16 = 3;
+pub const LEAVE: u16 = 4;
+pub const RELATIVE_X: u16 = 5;
+pub const RELATIVE_Y: u16 = 6;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub index: u8,
+    pub kind: u8,
+    pub text: String,
+}
+impl Field for Vec<Edit> {
+    fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        require(!self.is_empty() && self.len() <= MAX_INPUTS)?;
+        w.u8(self.len() as u8)?;
+        for item in self {
+            w.u8(item.index)?;
+            w.u8(item.kind)?;
+            w.str16(&item.text, 16)?;
+        }
+        Ok(())
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self, Status> {
+        let n = r.u8()?;
+        require((1..=MAX_INPUTS).contains(&usize::from(n)))?;
+        (0..n)
+            .map(|_| {
+                Ok(Edit {
+                    index: r.u8()?,
+                    kind: r.u8()?,
+                    text: r.str16(16)?.into(),
+                })
+            })
+            .collect()
+    }
+}
+message!(SetTextInput,0x1213,false,0,{enabled:bool},_v=>true);
+message!(TextInput,0x1214,true,0,{epoch:u64,edits:Vec<Edit>},v=>
+ v.epoch!=0 && v.edits.windows(2).all(|p|p[0].index<p[1].index)&&v.edits.iter().all(|e|
+ usize::from(e.index)<MAX_INPUTS && match e.kind{PREEDIT|COMMIT_TEXT=> !e.text.is_empty()&&!e.text.chars().any(char::is_control),CANCEL_TEXT=>e.text.is_empty(),_=>false}));
+message!(SetPointer,0x1215,false,0,{mode:u8},v=>v.mode<=RELATIVE);
+message!(PointerMode,0x1216,true,0,{mode:u8},v=>v.mode<=RELATIVE);
+message!(Gesture,0x1217,true,0,{epoch:u64,serial:u64,expires:u64},v=>v.epoch!=0&&v.serial!=0&&v.expires!=0);
+message!(Activate,0x1218,false,0,{epoch:u64,serial:u64,target:u64},v=>v.epoch!=0&&v.serial!=0&&v.target!=0);
+
 #[cfg(test)]
 mod tests;

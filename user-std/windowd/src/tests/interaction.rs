@@ -49,6 +49,85 @@ fn rect(d: &Desk) -> sumi_proto::screen::Rect {
 const DOWN: (u16, u16, i32) = (BUTTON, 1, 1);
 const UP: (u16, u16, i32) = (BUTTON, 1, 0);
 #[test]
+fn hover_scroll_and_relative_motion_keep_local_coordinates() {
+    use sumi_proto::window::{ENTER, LEAVE, RELATIVE, RELATIVE_X, SCROLL};
+    let (mut d, l) = mapped();
+    d.pointer.peers.insert(9);
+    let r = run(
+        &mut d,
+        &l,
+        &[(REL, 1, 16), (REL, SCROLL, -2), (REL, 0, -300)],
+    );
+    let [Action::Input(events)] = r.actions.as_slice() else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        events.iter().map(|e| e.code).collect::<Vec<_>>(),
+        [ENTER, 1, SCROLL, LEAVE]
+    );
+    assert_eq!(events[2].position, Some((240, 0)));
+    assert_eq!(events[2].value, -2);
+    d.constrain(9, RELATIVE).unwrap();
+    let p = d.pointer();
+    let r = run(&mut d, &l, &[(REL, 0, -999)]);
+    assert_eq!(d.pointer(), p);
+    let [Action::Input(events)] = r.actions.as_slice() else {
+        panic!()
+    };
+    assert_eq!((events[1].code, events[1].value), (RELATIVE_X, -999));
+}
+#[test]
+fn escape_releases_confinement_and_swallows_repeat_and_release() {
+    use sumi_proto::window::{CONFINED, FREE_POINTER, KEY};
+    let (mut d, l) = mapped();
+    d.pointer.peers.insert(9);
+    assert!(d.constrain(8, CONFINED).is_err());
+    d.constrain(9, CONFINED).unwrap();
+    run(&mut d, &l, &[(REL, 0, i32::MAX), (REL, 1, i32::MIN)]);
+    let c = d
+        .scene
+        .unwrap()
+        .layers
+        .top()
+        .unwrap()
+        .image
+        .geometry
+        .content;
+    assert_eq!(d.pointer(), (c.x + c.w - 1, c.y));
+    let r = run(
+        &mut d,
+        &l,
+        &[(KEY, 0x29, 1), (KEY, 0x29, 2), (KEY, 0x29, 0)],
+    );
+    assert!(matches!(
+        r.actions.as_slice(),
+        [Action::Pointer(FREE_POINTER)]
+    ));
+    assert_eq!(d.pointer.mode, FREE_POINTER);
+    d.constrain(9, CONFINED).unwrap();
+    d.state(state(2, false)).unwrap();
+    assert!(d.constrain(9, CONFINED).is_err());
+    assert_eq!(d.pointer.mode, FREE_POINTER);
+}
+#[test]
+fn crossing_edges_splits_extended_input_at_the_wire_limit() {
+    let (mut d, l) = mapped();
+    d.pointer.peers.insert(9);
+    let moves = (0..64)
+        .map(|i| (REL, 1, if i % 2 == 0 { 16 } else { -16 }))
+        .collect::<Vec<_>>();
+    let r = run(&mut d, &l, &moves);
+    let sizes = r
+        .actions
+        .iter()
+        .map(|a| match a {
+            Action::Input(e) => e.len(),
+            _ => panic!(),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [64, 32]);
+}
+#[test]
 fn offset_survives_edges_and_title_does_not_send_input() {
     let (mut d, l) = mapped();
     let r = run(&mut d, &l, &[DOWN, (REL, 0, i32::MIN), (REL, 1, i32::MIN)]);

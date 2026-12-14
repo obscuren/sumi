@@ -16,6 +16,31 @@ fn chord(d: &mut Desk, l: &AttachedDesktop, key: u16, shift: bool) -> Vec<(u64, 
     d.input(l, &b)
 }
 #[test]
+fn reserved_shell_keys_eat_the_matching_release_but_not_ctrl_chords() {
+    let (mut d, l) = mapped();
+    for key in [0x28, 0x2c] {
+        assert!(chord(&mut d, &l, key, false).is_empty());
+    }
+    let mut b = batch(1, &[(KEY, 6, 1), (KEY, 6, 2), (KEY, 6, 0)]);
+    for e in &mut b.input.events {
+        e.mods = mods::CTRL;
+    }
+    let r = d.input(&l, &b);
+    assert!(matches!(r[0].1.actions.as_slice(),[Action::Input(v)] if v.len()==3))
+}
+#[test]
+fn repeat_cannot_cross_a_temporary_desktop_switch() {
+    let (mut d, l) = mapped();
+    d.input(&l, &batch(1, &[(KEY, 4, 1)]));
+    chord(&mut d, &l, 0x1f, false);
+    chord(&mut d, &l, 0x1e, false);
+    assert!(d.focused(9));
+    assert!(
+        d.input(&l, &batch(1, &[(KEY, 4, 2), (KEY, 4, 0)]))
+            .is_empty()
+    );
+}
+#[test]
 fn desktop_hides_without_dropping_source_and_migrates_groups() {
     let (mut d, l) = mapped();
     let mut seat = vec![0; (l.stride * l.height) as usize];

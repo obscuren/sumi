@@ -149,7 +149,7 @@ against the provisional limits in spec §7 before fixing the defaults.
 2. [ ] Add dialogs, helpers, anchored popups, tooltips, panels, tray roles,
    desk drawings and overlays. Test shaped windows, clipped input regions,
    click-through and keyboard recovery for a frameless or hung client.
-3. [ ] Separate physical keys from text and composition. Define pointer
+3. [x] Separate physical keys from text and composition. Define pointer
    capture, cancellation, shortcut precedence, focus transfer and activation
    tokens. Reconcile system move/resize and escape gestures with console keys.
 4. [ ] Publish filtered snapshots, subscriptions, picking and management.

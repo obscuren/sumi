@@ -233,6 +233,9 @@ impl Spaces {
         g.mode = mode;
         Some(*g)
     }
+    pub(super) fn consume(&mut self, code: u16) {
+        self.consumed[code as usize / 64] |= 1u64 << (code % 64);
+    }
     pub fn shortcut(
         &mut self,
         s: &mut Scene,
@@ -349,6 +352,10 @@ impl Spaces {
             }
             return true;
         }
+        if matches!(e.code, 0x28 | 0x2c) && e.mods == mods::SUPER {
+            *word |= bit;
+            return true;
+        }
         let shift = e.mods & mods::SHIFT != 0;
         let mode = match (e.code, shift) {
             (0x50, false) => SNAP_LEFT,
@@ -411,6 +418,7 @@ impl Desk {
         if !(1..=16).contains(&count) {
             return Err(BAD_MESSAGE);
         }
+        self.reset_grab();
         self.spaces.count = count;
         self.spaces.current = self.spaces.current.min(count);
         for w in &mut self.spaces.history {
