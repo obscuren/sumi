@@ -71,7 +71,8 @@ Answer these first; most rows below then follow.
     mix verbs (`Open`, `Attach`, `Verify`) and nouns (`Me`, `Echo`, `Grant`, `Time`); events are states (`Shown`,
     `Front`, `Back`, `Lost`), and `Front`/`Back` read like commands.
 12. **Test programs in `/bin`.** In login-boot images `/sys/bin` (= `/bin`) holds `stdfs`, `filler`, `fakelogin`,
-    `ttytest`, `chello`, … beside the real tools, and `devdemo` ships in every boot. Test names have no common style
+    `ttytest`, `chello`, … beside the real tools (since 2026-12-14 the shipped image holds no test or example
+    program: `chello` is the login boot's, `devdemo` and `cores` the services boot's). Test names have no common style
     (`*_rules`, `*test`, `fake*`, `*_child`, `crashy`).
 
 ---
