@@ -7,12 +7,14 @@
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
 //!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
-//!    its last commit: `pool on blk0 at commit {n}`. With no disk, no partition (or no GPT)
-//!    or no Kura pool of this version on it (rulings R49, R64), it formats a pool of
-//!    `RAM_POOL_BYTES` on a `MemDisk` with the system volumes and serves that instead: `no
-//!    pool on blk0 ({why}); serving a pool in RAM, lost at every start`. Any other failure to
-//!    open the pool (a disk error, damage) is logged and it exits with 5: its restart tries
-//!    again.
+//!    its last commit: `pool on blk0 at commit {n}`. Only without a Kura disk (rulings R49,
+//!    R64, R73; `decide::falls_back`): no `/dev/blk0` within the wait, a blank disk (no
+//!    partition table), no Kura partition, no Kura pool or one of another version, it formats
+//!    a pool of `RAM_POOL_BYTES` on a `MemDisk` with the system volumes and serves that
+//!    instead: `no pool on blk0 ({why}); serving a pool in RAM, lost at every start`. Any
+//!    other failure (a busy or refused `/dev/blk0`, a damaged partition table, a disk error,
+//!    a damaged pool) may hide a pool that is there: it is logged and it exits with 5, and its
+//!    restart tries again.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `{h} homes ({m} made)`.
@@ -31,7 +33,8 @@
 //!    `DRAIN` more packets without waiting), then commits if a commit is due
 //!    (`Fs::commit_due`: changes `COMMIT_INTERVAL_NS` old, `BATCH_OPS` calls, or
 //!    `DIRTY_COMMIT_BLOCKS`) or a `SYNC` came: every `SYNC` drained is answered with that one
-//!    commit's result (none needed when nothing changed). A timer is armed at
+//!    commit's result (none needed when nothing changed), and `IO` whenever the pool has
+//!    failed (`decide::sync_status`: what was written may be lost). A timer is armed at
 //!    `Fs::next_commit_at`.
 //! 5. **Failure** (§7.4). A pool that failed (a failed commit, `commit {n} failed: {error}`, or
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
@@ -50,6 +53,7 @@
 mod blk;
 #[cfg(target_os = "sumi")]
 mod conn;
+mod decide;
 #[cfg(target_os = "sumi")]
 mod mem;
 
@@ -61,11 +65,10 @@ mod program {
 
     use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
     use sumi_kurafs::{
-        Disk, DiskError, FormatOptions, Mode, ObjKind, OpenError, Owner, Partition, Pool, ROOT_OBJ,
-        VolumeKind,
+        Disk, DiskError, FormatOptions, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ, VolumeKind,
     };
     use sumi_kurafs_serve::{Fs, SkelEntry};
-    use sumi_proto::{OK, Status};
+    use sumi_proto::Status;
     use sumi_rt::serve::{Reply, Server};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
@@ -76,6 +79,7 @@ mod program {
 
     use crate::blk::{BlkDisk, Channel, open_blk0};
     use crate::conn::Kurafsd;
+    use crate::decide::{NoPool, falls_back, sync_status};
     use crate::mem::MemDisk;
 
     const SECOND: u64 = 1_000_000_000;
@@ -188,27 +192,24 @@ mod program {
         }
     }
 
-    /// The pool on `/dev/blk0`'s Kura partition, read-write. `Err(Ok(why))`: nothing there to
-    /// serve (no disk, no partition, no pool of this version): the fallback. `Err(Err(why))`:
-    /// a pool that could not be opened.
-    fn open_disk_pool() -> Result<Pool<PoolDisk>, Result<String, String>> {
-        let channel =
-            open_blk0(BLK_WAIT_NS).map_err(|s| Ok(format!("no disk: {}", StatusName(s))))?;
-        let mut disk = BlkDisk::open(channel).map_err(Err)?;
+    /// The pool on `/dev/blk0`'s Kura partition, read-write; else why not, with words for
+    /// the log ([`falls_back`] decides what that means).
+    fn open_disk_pool() -> Result<Pool<PoolDisk>, (NoPool, String)> {
+        let channel = open_blk0(BLK_WAIT_NS)
+            .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
+        let mut disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
         let (start, len) = match gpt::find(&mut disk, &KURA_POOL_TYPE) {
             Ok(Some(found)) => found,
-            Ok(None) => return Err(Ok("no Kura partition".into())),
-            Err(GptError::NoGpt) => return Err(Ok("no partition table".into())),
-            Err(GptError::Damaged) => return Err(Ok("a damaged partition table".into())),
-            Err(e) => return Err(Err(format!("partition table: {e:?}"))),
+            Ok(None) => return Err((NoPool::NoPartition, "no Kura partition".into())),
+            Err(GptError::NoGpt) => {
+                return Err((NoPool::Gpt(GptError::NoGpt), "no partition table".into()));
+            }
+            Err(e) => return Err((NoPool::Gpt(e), format!("partition table: {e:?}"))),
         };
-        let part =
-            Partition::new(disk, start, len).map_err(|e| Err(format!("Kura partition: {e:?}")))?;
-        Pool::open(PoolDisk::Blk(part), Mode::ReadWrite).map_err(|e| match e {
-            OpenError::NotKura => Ok("no Kura pool".into()),
-            OpenError::Unsupported => Ok("a Kura pool of another version".into()),
-            e => Err(format!("cannot open the pool: {e:?}")),
-        })
+        let part = Partition::new(disk, start, len)
+            .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
+        Pool::open(PoolDisk::Blk(part), Mode::ReadWrite)
+            .map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
     }
 
     /// The pool in RAM (the fallback): formatted with the system volumes, committed.
@@ -418,7 +419,7 @@ mod program {
                 let _ = debug_format(log, format_args!("pool on blk0 at commit {n}"));
                 pool
             }
-            Err(Ok(why)) => match ram_pool(now()) {
+            Err((no, why)) if falls_back(no) => match ram_pool(now()) {
                 Ok(pool) => {
                     let _ = debug_format(
                         log,
@@ -433,8 +434,11 @@ mod program {
                     return ExitCode::from(5);
                 }
             },
-            Err(Err(why)) => {
-                let _ = debug_format(log, format_args!("blk0: {why}"));
+            Err((_, why)) => {
+                let _ = debug_format(
+                    log,
+                    format_args!("blk0: {why}; stopping (a restart tries again)"),
+                );
                 return ExitCode::from(5);
             }
         };
@@ -513,8 +517,10 @@ mod program {
             {
                 result = cadence.commit(&mut k).map(|s| stop = s);
             }
+            // A pool that failed (before the commit or in it) may have lost what was written.
+            let answer = sync_status(result, k.fs.pool().is_failed());
             for (conn, header) in syncs {
-                let reply = Reply::status(&header, result.err().unwrap_or(OK));
+                let reply = Reply::status(&header, answer);
                 server.send_reply(conn, reply, &mut k);
             }
             if k.fs.pool().is_failed() {
