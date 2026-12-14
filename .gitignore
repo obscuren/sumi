@@ -15,3 +15,6 @@
 # Editor and macOS clutter: Vim undo files and Finder's folder metadata.
 *.un~
 .DS_Store
+
+# `cargo xtask run`'s kept disk, in the main checkout.
+/run/

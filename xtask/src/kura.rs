@@ -2,20 +2,25 @@
 //! `cargo xtask kura-check` checks one, with the library the system reads it with.
 
 use password_hash::rand_core::{OsRng, RngCore};
-use std::fs::File;
+use std::fs::{self, File, TryLockError};
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sumi_kurafs::gpt::{self, KURA_POOL_TYPE};
 use sumi_kurafs::{
-    CheckReport, Disk, DiskError, FormatOptions, Mode, Owner, Partition, Pool, SECTOR, VolumeKind,
+    CheckReport, Disk, DiskError, FormatOptions, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ,
+    SECTOR, VolumeKind,
 };
 
 /// The size of the Kura disk a boot and `kura-image` use: 64 MiB.
 pub const KURA_DISK_BYTES: u64 = 64 << 20;
 /// The image for people, relative to the workspace root.
 pub const KURA_IMAGE: &str = "target/sumi/kura.img";
+/// The disk `cargo xtask run` keeps, relative to the main checkout.
+pub const RUN_DISK: &str = "run/disk.img";
+/// Its size, sparse.
+pub const RUN_DISK_BYTES: u64 = 256 << 20;
 
 /// The system volumes of a new disk, in this order; each is owned by 0/0 with mode 0o755.
 const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
@@ -25,6 +30,9 @@ const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
     ("etc", VolumeKind::File),
     ("var", VolumeKind::File),
 ];
+
+/// The directories a new pool's `var` volume starts with, each owned by 0/0 with mode 0o755.
+const VAR_DIRS: [&str; 3] = ["log", "state", "private"];
 
 /// A disk in a file on the Mac.
 pub struct FileDisk {
@@ -182,8 +190,101 @@ pub fn make_image(path: &Path, bytes: u64, fresh: bool, now_ns: u64) -> Result<M
         pool.create_volume(name, random16(), kind, root, now_ns)
             .map_err(|e| fail(&format!("volume {name}"), &e))?;
     }
+    let var = pool
+        .volume("var")
+        .map_err(|e| fail("volume var", &e))?
+        .ok_or_else(|| fail("volume var", &"missing"))?;
+    for name in VAR_DIRS {
+        pool.create(var, ROOT_OBJ, name.as_bytes(), ObjKind::Dir, root, now_ns)
+            .map_err(|e| fail(&format!("var/{name}"), &e))?;
+    }
     pool.commit(now_ns).map_err(|e| fail("commit", &e))?;
     Ok(Made::Made)
+}
+
+/// The main checkout, given the workspace `root` and the output of
+/// `git rev-parse --git-common-dir` there: the parent of the common `.git` directory (a
+/// relative answer, `.git`, is the checkout `root` itself).
+pub fn main_checkout_of(root: &Path, common_dir: &str) -> PathBuf {
+    let common = root.join(common_dir.trim());
+    common
+        .parent()
+        .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
+}
+
+/// The main checkout of the workspace at `root` (a worktree's runs share its disk).
+pub fn main_checkout(root: &Path) -> Result<PathBuf, String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-parse --git-common-dir: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(main_checkout_of(
+        root,
+        &String::from_utf8_lossy(&out.stdout),
+    ))
+}
+
+/// The run disk's path under the main checkout `main`.
+pub fn run_disk_path(main: &Path) -> PathBuf {
+    main.join(RUN_DISK)
+}
+
+/// Takes `run/disk.img.lock` under `main` exclusively, as `lock_esp` takes the ESP's lock; held
+/// until the file is dropped.
+pub fn lock_run_disk(main: &Path) -> Result<File, String> {
+    let path = PathBuf::from(format!("{}.lock", run_disk_path(main).display()));
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            eprintln!(
+                "xtask: waiting for another run of the run disk ({})",
+                path.display()
+            );
+            file.lock()
+                .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        }
+        Err(TryLockError::Error(e)) => return Err(format!("cannot lock {}: {e}", path.display())),
+    }
+    Ok(file)
+}
+
+/// Makes sure `run/disk.img` under `main` is a Kura disk of this version: kept if it is one,
+/// else (a `SUMI` disk, a disk of an older format) renamed to `run/disk.img.old`, replacing an
+/// older one, and a new [`RUN_DISK_BYTES`] disk made. The path, and the message to print if
+/// the disk was replaced. Call with [`lock_run_disk`] held.
+pub fn keep_run_disk(main: &Path, now_ns: u64) -> Result<(PathBuf, Option<String>), String> {
+    let path = run_disk_path(main);
+    let mut message = None;
+    if path.exists() {
+        if let Err(why) = open_pool(&path, Mode::ReadOnly) {
+            let old = PathBuf::from(format!("{}.old", path.display()));
+            fs::rename(&path, &old).map_err(|e| {
+                format!("cannot rename {} to {}: {e}", path.display(), old.display())
+            })?;
+            message = Some(format!(
+                "xtask: {RUN_DISK} is no Kura disk of this version ({why}); kept as \
+                 {RUN_DISK}.old, made a new one"
+            ));
+        }
+    }
+    make_image(&path, RUN_DISK_BYTES, false, now_ns)?;
+    Ok((path, message))
 }
 
 /// Opens the disk read-only and runs the pool's check.
@@ -369,5 +470,92 @@ mod tests {
         let mut ro = FileDisk::open(&p, false).unwrap();
         assert_eq!(ro.write(0, &[0u8; 512]), Err(DiskError::Io));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn new_pools_have_var_dirs() {
+        use sumi_kurafs::{ObjKind, ROOT_OBJ};
+        let p = temp("vardirs");
+        make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000).unwrap();
+        let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+        let var = pool.volume("var").unwrap().unwrap();
+        for name in ["log", "state", "private"] {
+            let obj = pool.lookup(var, ROOT_OBJ, name.as_bytes()).unwrap();
+            let st = pool
+                .stat(var, obj.unwrap_or_else(|| panic!("no {name}")))
+                .unwrap();
+            assert_eq!(st.kind, ObjKind::Dir, "{name}");
+            assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o755), "{name}");
+        }
+        assert!(check_image(&p).unwrap().is_clean());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = temp(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn main_checkout_from_a_worktree() {
+        let root = Path::new("/x/os/.worktrees/w");
+        assert_eq!(
+            main_checkout_of(root, "/x/os/.git\n"),
+            PathBuf::from("/x/os")
+        );
+        assert_eq!(
+            run_disk_path(&main_checkout_of(root, "/x/os/.git\n")),
+            PathBuf::from("/x/os/run/disk.img")
+        );
+        let main = Path::new("/x/os");
+        assert_eq!(main_checkout_of(main, ".git\n"), PathBuf::from("/x/os"));
+        assert_eq!(
+            run_disk_path(&main_checkout_of(main, ".git\n")),
+            PathBuf::from("/x/os/run/disk.img")
+        );
+    }
+
+    #[test]
+    fn a_foreign_run_disk_is_kept_as_old() {
+        let main = temp_dir("foreign-run");
+        let disk = run_disk_path(&main);
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let sumi = b"SUMI".repeat(4 << 20 >> 2);
+        std::fs::write(&disk, &sumi).unwrap();
+        let old = std::fs::read(&disk).unwrap();
+        let (path, message) = keep_run_disk(&main, 1_000_000_000).unwrap();
+        assert_eq!(path, disk);
+        let message = message.unwrap();
+        assert!(message.contains("run/disk.img.old"), "{message}");
+        assert!(
+            message.contains("no Kura disk of this version"),
+            "{message}"
+        );
+        assert_eq!(std::fs::metadata(&disk).unwrap().len(), RUN_DISK_BYTES);
+        assert!(check_image(&disk).unwrap().is_clean());
+        assert!(std::fs::read(disk.with_extension("img.old")).unwrap() == old);
+        // An older .old is replaced.
+        std::fs::write(&disk, b"again").unwrap();
+        keep_run_disk(&main, 2_000_000_000).unwrap();
+        assert_eq!(
+            std::fs::read(disk.with_extension("img.old")).unwrap(),
+            b"again"
+        );
+        std::fs::remove_dir_all(&main).unwrap();
+    }
+
+    #[test]
+    fn a_kura_run_disk_is_kept() {
+        let main = temp_dir("kept-run");
+        let (disk, message) = keep_run_disk(&main, 1_000_000_000).unwrap();
+        assert_eq!(message, None);
+        let before = std::fs::read(&disk).unwrap();
+        let (again, message) = keep_run_disk(&main, 2_000_000_000).unwrap();
+        assert_eq!((again, message), (disk.clone(), None));
+        assert!(std::fs::read(&disk).unwrap() == before);
+        assert!(!disk.with_extension("img.old").exists());
+        std::fs::remove_dir_all(&main).unwrap();
     }
 }

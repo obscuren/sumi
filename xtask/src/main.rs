@@ -148,8 +148,17 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
-            let files = Files::shared();
-            write_disk(&root.join(&files.disk), false)?;
+            // The kept disk, in the main checkout: locked until QEMU exits.
+            let main = kura::main_checkout(&root)?;
+            let _disk_lock = kura::lock_run_disk(&main)?;
+            let (disk, message) = kura::keep_run_disk(&main, kura::now_ns())?;
+            if let Some(message) = message {
+                eprintln!("{message}");
+            }
+            let files = Files {
+                disk,
+                ..Files::shared()
+            };
             let success = qemu::run(&root, &files, headless, timeout)?;
             Ok(if success {
                 ExitCode::SUCCESS
@@ -207,35 +216,15 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
     image::build(&root, "", false, image::Ramdisk::Normal)?;
-    write_disk(&root.join(qemu::DISK_IMAGE), false)?;
+    kura::make_image(
+        &root.join(qemu::DISK_IMAGE),
+        kura::KURA_DISK_BYTES,
+        true,
+        kura::now_ns(),
+    )?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
-}
-
-/// The virtio disk's size: 4 MiB, 8192 sectors.
-const DISK_BYTES: usize = 4 << 20;
-/// A disk sector.
-const SECTOR: usize = 512;
-
-/// The virtio disk's contents: sector `n` begins with `SUMI` and `n` as a little-endian `u32`,
-/// and the rest is zero.
-fn disk_image() -> Vec<u8> {
-    let mut disk = vec![0u8; DISK_BYTES];
-    for (n, sector) in disk.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
-        sector[..4].copy_from_slice(b"SUMI");
-        sector[4..8].copy_from_slice(&(n as u32).to_le_bytes());
-    }
-    disk
-}
-
-/// Writes the virtio disk's image at `path`: afresh if `fresh` (before every test boot), else
-/// only if it is missing (`run` keeps what an earlier run wrote to [`qemu::DISK_IMAGE`]).
-fn write_disk(path: &Path, fresh: bool) -> Result<(), String> {
-    if !fresh && path.exists() {
-        return Ok(());
-    }
-    fs::write(path, disk_image()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Seconds each test boot may take (QEMU under TCG is slow).
@@ -287,20 +276,9 @@ fn boot_name(prefix: &str, test: &str) -> String {
 }
 
 /// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
-/// with a fresh virtio disk.
+/// with a fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition
+/// holds a pool with the system volumes), [`kura::KURA_DISK_BYTES`] long.
 fn boot_files(root: &Path, name: &str) -> Result<Files, String> {
-    let dir = Path::new(BOOTS_DIR).join(name);
-    fs::create_dir_all(root.join(&dir))
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let files = Files::in_dir(&dir);
-    write_disk(&root.join(&files.disk), true)?;
-    Ok(files)
-}
-
-/// As [`boot_files`], but the virtio disk is a new Kura disk ([`kura::make_image`]: a GPT
-/// whose Kura partition holds a pool with the system volumes), [`kura::KURA_DISK_BYTES`] long,
-/// in place of the `SUMI` disk (phase 10 stage 2, Task C1).
-fn kura_boot_files(root: &Path, name: &str) -> Result<Files, String> {
     let dir = Path::new(BOOTS_DIR).join(name);
     fs::create_dir_all(root.join(&dir))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -593,7 +571,7 @@ const BLK_BOUND: qemu::Step = qemu::Step::Seen {
 };
 const BLK_UP: qemu::Step = qemu::Step::Seen {
     tag: "virtio-blk",
-    text: "blk0: 8192 sectors of 512 bytes",
+    text: "blk0: 131072 sectors of 512 bytes",
 };
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -671,7 +649,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "devdemo",
-        text: "blk0: 8192 sectors",
+        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
     },
     qemu::Step::Seen {
         tag: "devdemo",
@@ -967,7 +945,7 @@ fn kuratest_pattern(i: u64) -> u8 {
 
 /// The Kura boot (phase 10 stage 2, Task C2): two boots of the normal kernel with the Kura
 /// ramdisk (`image`: `user/testconf/kura.conf` and `kuratest`) on one Kura disk. The first gets
-/// a new disk ([`kura_boot_files`], replacing the `SUMI` disk in `place`'s directory) and runs
+/// a new disk ([`boot_files`], in `place`'s directory) and runs
 /// [`KURA_BOOT_1`] to the cut; the second boots from the same disk, untouched in between
 /// ([`image::assemble`] writes only the ESP and the firmware's variables), and runs
 /// [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once both are
@@ -975,7 +953,7 @@ fn kuratest_pattern(i: u64) -> u8 {
 /// else what differed on the disk, a line each (none: the boot passed).
 fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
     // The one fresh image: neither boot below writes the disk file but QEMU.
-    let files = kura_boot_files(place.root, name)?;
+    let files = boot_files(place.root, name)?;
     let boots = [
         ("boot 1 (write, cut)", KURA_BOOT_1, KURA_BOOT_1_FAIL_ON),
         ("boot 2 (read back)", KURA_BOOT_2, KURA_BOOT_2_FAIL_ON),
@@ -7909,15 +7887,18 @@ mod tests {
         "ktest: should_panic_count 0\ntest a::one ... ok\ntest a::two ... ok\nktest: 2 passed\n";
 
     #[test]
-    fn disk_sectors_are_numbered() {
-        let disk = disk_image();
-        assert_eq!(disk.len(), 8192 * SECTOR);
-        for n in [0usize, 7, 100, 8191] {
-            let sector = &disk[n * SECTOR..(n + 1) * SECTOR];
-            assert_eq!(&sector[..4], b"SUMI");
-            assert_eq!(sector[4..8], (n as u32).to_le_bytes());
-            assert!(sector[8..].iter().all(|&b| b == 0));
-        }
+    fn boots_expect_the_kura_disk() {
+        let seen = |steps: &[qemu::Step], text: &str| {
+            steps
+                .iter()
+                .any(|s| matches!(s, qemu::Step::Seen { text: t, .. } if *t == text))
+        };
+        assert!(seen(
+            NORMAL_BOOT,
+            "blk0: 131072 sectors, sector 1 \"EFI PART\""
+        ));
+        assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
+        assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
     }
 
     #[test]
