@@ -383,3 +383,33 @@ fn large_buffers_require_policy_negotiation_and_checked_scale() {
     c.state = 255;
     assert!(c.buffer_size(&modern).is_err());
 }
+
+#[test]
+fn role_and_modality_are_checked_before_admission() {
+    let mut c = CreateChild {
+        parent: 1,
+        modal: false,
+        role: HELPER,
+        x: 0,
+        y: 0,
+        width: 300,
+        height: 180,
+        title: "Inspector".into(),
+    };
+    let mut bytes = [0; 512];
+    for role in 0..=10 {
+        c.role = role;
+        for modal in [false, true] {
+            c.modal = modal;
+            assert_eq!(
+                c.encode(&mut bytes).is_ok(),
+                matches!(role, DIALOG | HELPER | POPUP | TOOLTIP) && (!modal || role == DIALOG)
+            );
+        }
+    }
+    c.role = DIALOG;
+    for width in [0, 159, 481, u32::MAX] {
+        c.width = width;
+        assert!(c.encode(&mut bytes).is_err());
+    }
+}

@@ -1776,7 +1776,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert!(node.grants.is_empty());
                 // Include both retained images, candidates and creator-side queues.
                 assert_eq!(exact(node.limits.frames), 14336);
-                assert_eq!(exact(node.limits.kernel_bytes), 24 << 20);
+                assert_eq!(exact(node.limits.kernel_bytes), 34 << 20);
                 holders += 1;
             } else {
                 for keep in &node.ns {

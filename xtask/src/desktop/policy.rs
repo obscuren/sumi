@@ -9,6 +9,43 @@ pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4], lar
         Pause(250),
         Monitor("sendkey d"),
         done("client frame 1 pid"),
+        Monitor("sendkey i"),
+        Expect {
+            tag: "windowtest",
+            text: "inspector frame 1 surface",
+        },
+        Monitor("sendkey a"),
+        Expect {
+            tag: "windowtest",
+            text: "inspector frame 2 surface",
+        },
+        Monitor("sendkey f4"),
+        Expect {
+            tag: "windowtest",
+            text: "inspector closed",
+        },
+        Monitor("sendkey a"),
+        done("size=480x300 serial=1"),
+        Monitor("sendkey i"),
+        Expect {
+            tag: "windowtest",
+            text: "inspector frame 1 surface",
+        },
+        Monitor("sendkey f4"),
+        Expect {
+            tag: "windowtest",
+            text: "inspector closed",
+        },
+        Monitor("sendkey f4"),
+        Expect {
+            tag: "windowtest",
+            text: "success=true frames=0 kernel_bytes=0",
+        },
+    ]);
+    s.extend([
+        Pause(250),
+        Monitor("sendkey d"),
+        done("client frame 1 pid"),
         Monitor("sendkey meta_l-shift-4"),
         done("covered=true"),
         Pause(180),

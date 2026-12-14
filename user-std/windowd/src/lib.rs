@@ -9,6 +9,7 @@ mod damage;
 mod layers;
 mod spaces;
 use layers::{Content, Layer, Store};
+pub mod family;
 pub mod interaction;
 pub mod policy;
 use interaction::{Action, Grab, Routing};
@@ -105,6 +106,9 @@ impl Desk {
         if self.front() == Some(id) {
             self.reset_grab();
         }
+        if let Some(child) = self.spaces.child(id) {
+            self.remove_surface(child);
+        }
         self.spaces.forget(id);
         self.store.remove(&id);
         if let Some(s) = &mut self.scene
@@ -161,7 +165,9 @@ impl Desk {
             scene,
         )? {
             self.grab = Grab::None;
-            scene.focused = true;
+            if g.takes_keys() {
+                scene.focused = true;
+            }
             if empty {
                 let r = image.geometry.outer();
                 scene.x = r.x + r.w / 2;
@@ -256,8 +262,46 @@ impl Desk {
                     .layers
                     .iter()
                     .rev()
-                    .find(|l| l.image.geometry.hit(scene.x, scene.y) != state::Hit::Desk)
+                    .find(|l| {
+                        l.image.geometry.takes_keys()
+                            && l.image.geometry.hit(scene.x, scene.y) != state::Hit::Desk
+                    })
                     .map(|l| l.image.surface);
+                let modal = picked.and_then(|target| {
+                    scene
+                        .layers
+                        .iter()
+                        .find(|l| {
+                            l.image
+                                .geometry
+                                .relative
+                                .is_some_and(|a| a.parent == target && a.modal)
+                        })
+                        .map(|l| l.image.surface)
+                });
+                if let Some(modal) = modal {
+                    if modal != id {
+                        if scene.focused {
+                            routes
+                                .last_mut()
+                                .unwrap()
+                                .1
+                                .actions
+                                .push(Action::Focus(false));
+                        }
+                        scene.layers.raise(modal);
+                        self.spaces.touch(modal);
+                        scene.focused = true;
+                        routes.push((
+                            modal,
+                            Routing {
+                                actions: vec![Action::Focus(true)],
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    continue;
+                }
                 if let Some(target) = picked
                     && target != id
                 {

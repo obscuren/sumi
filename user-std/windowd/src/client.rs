@@ -183,7 +183,10 @@ impl Live {
 
 pub struct Client {
     pub binding: Binding,
-    basic: Owned,
+    pub id: u64,
+    pub child: Option<Box<Client>>,
+    sequence: u32,
+    basic: Option<Owned>,
     port: Handle,
     log: Handle,
     key: u64,
@@ -199,8 +202,11 @@ impl Client {
         let key = 4 + 2 * binding.launch;
         let (basic, other) = pair(port, key)?;
         let client = Self {
+            id: binding.launch,
+            child: None,
+            sequence: 0,
             binding,
-            basic,
+            basic: Some(basic),
             port,
             log,
             key,
@@ -250,6 +256,43 @@ impl Client {
         }
         WAIT_FOREVER
     }
+    fn install(&mut self, g: Geometry, title: String, seat: &SeatState) -> Result<Owned, Status> {
+        let (end, peer) = pair(self.port, self.key + 1).map_err(from_error)?;
+
+        let mut s = Live {
+            end,
+            state: Surface::negotiated(self.id, g, self.features),
+            title: title,
+            work: None,
+            mapped: false,
+            covered: false,
+            focused: g.takes_keys(),
+            resize_at: None,
+            redraw: false,
+            offered: false,
+            closing: false,
+            output: Outbox::new(),
+            input_epoch: 0,
+            lost: false,
+            submitted: 0,
+            submitted_size: (0, 0, 0),
+            read_ns: 0,
+        };
+        let r = g.content;
+        let configure = Configure {
+            serial: 1,
+            width: r.w,
+            height: r.h,
+            scale: 1,
+            state: NORMAL,
+        };
+        s.event(|b| configure.encode(b)).map_err(from_error)?;
+        s.focus(seat.enabled && g.takes_keys())
+            .map_err(from_error)?;
+        self.live = Some(s);
+
+        Ok(peer)
+    }
     fn bootstrap(
         &mut self,
         h: Header,
@@ -265,6 +308,44 @@ impl Client {
                 self.features = welcome.features;
                 wire(|b| welcome.encode(b))?
             }
+            CreateChild::OP if self.hello && self.features & FEATURE_FAMILY != 0 => {
+                let req = CreateChild::decode(msg)?;
+                let parent = self
+                    .live
+                    .as_ref()
+                    .filter(|s| s.mapped && !s.closing && !s.covered && s.focused && seat.enabled)
+                    .ok_or(sumi_proto::UNAVAILABLE)?;
+                if self.child.is_some() {
+                    return Err(BUSY);
+                }
+                let seq = self.sequence.checked_add(1).ok_or(sumi_proto::NO_SPACE)?;
+                let (id, g) = crate::family::attach(
+                    self.id,
+                    parent.state.geometry,
+                    seq,
+                    &req,
+                    (l.width, l.height),
+                )?;
+                let mut child = Box::new(Client {
+                    binding: self.binding,
+                    id,
+                    child: None,
+                    sequence: 0,
+                    basic: None,
+                    port: self.port,
+                    log: self.log,
+                    key: 4 + 2 * id,
+                    expires: 0,
+                    hello: true,
+                    initial_offset: (0, 0),
+                    features: self.features & FEATURE_ALPHA,
+                    live: None,
+                });
+                endpoint = Some(child.install(g, req.title, seat)?);
+                self.sequence = seq;
+                self.child = Some(child);
+                wire(|b| ChildCreated { surface: id }.encode(b))?
+            }
             CreateSurface::OP if self.hello => {
                 let req = CreateSurface::decode(msg)?;
                 if self.live.is_some() {
@@ -279,38 +360,7 @@ impl Client {
                 r.y =
                     r.y.saturating_add(self.initial_offset.1)
                         .min(l.height - r.h - 4);
-                let (end, peer) = pair(self.port, self.key + 1).map_err(from_error)?;
-                endpoint = Some(peer);
-                let mut s = Live {
-                    end,
-                    state: Surface::negotiated(self.binding.launch, g, self.features),
-                    title: req.title,
-                    work: None,
-                    mapped: false,
-                    covered: false,
-                    focused: true,
-                    resize_at: None,
-                    redraw: false,
-                    offered: false,
-                    closing: false,
-                    output: Outbox::new(),
-                    input_epoch: 0,
-                    lost: false,
-                    submitted: 0,
-                    submitted_size: (0, 0, 0),
-                    read_ns: 0,
-                };
-                let r = g.content;
-                let configure = Configure {
-                    serial: 1,
-                    width: r.w,
-                    height: r.h,
-                    scale: 1,
-                    state: NORMAL,
-                };
-                s.event(|b| configure.encode(b)).map_err(from_error)?;
-                s.focus(seat.enabled).map_err(from_error)?;
-                self.live = Some(s);
+                endpoint = Some(self.install(g, req.title, seat)?);
                 wire(|b| {
                     Created {
                         surface: self.binding.launch,
@@ -329,9 +379,9 @@ impl Client {
         l: &AttachedDesktop,
         seat: &SeatState,
     ) -> Result<(), Error> {
-        let session = p.key == self.key;
+        let session = self.basic.is_some() && p.key == self.key;
         let end = if session {
-            self.basic.0
+            self.basic.as_ref().ok_or(Error::Invalid)?.0
         } else if p.key == self.key + 1
             && let Some(s) = &self.live
         {

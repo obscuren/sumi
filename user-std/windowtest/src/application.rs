@@ -7,6 +7,7 @@ use sumi_proto::{BAD_MESSAGE, Status, from_error, window::KEY};
 use sumi_rt::{Handle, WAIT_FOREVER, channel_write, deadline_after};
 use sumi_window::{Event as WindowEvent, Window};
 type Result<T> = std::result::Result<T, Status>;
+mod inspector;
 enum Message {
     Window(WindowEvent),
     Worker(String),
@@ -24,6 +25,7 @@ struct Model {
     leases: u8,
     failed: bool,
     launches: u8,
+    inspect: bool,
 }
 impl Model {
     fn apply(&mut self, event: Event<Message>) {
@@ -45,6 +47,9 @@ impl Model {
             Event::Source(Message::Window(event)) => match event {
                 WindowEvent::Input(input) if self.epoch == Some(input.epoch) => {
                     for e in input.events {
+                        if e.kind == KEY && e.code == 0x0c && e.value == 1 && e.mods == 0 {
+                            self.inspect = true;
+                        }
                         if e.kind == KEY && e.code == 4 && e.value == 1 {
                             self.alternate = !self.alternate;
                             self.dirty = true;
@@ -148,7 +153,18 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
         )
         .map_err(from_error)?;
     }
+    let mut child: Option<inspector::Inspector> = None;
     loop {
+        if std::mem::take(&mut model.inspect) && child.is_none() {
+            child = Some(inspector::Inspector::open(&mut window)?);
+        }
+        if let Some(i) = child.as_mut()
+            && !i.step(inbox.port(), h)?
+        {
+            let i = child.take().unwrap();
+            i.window.destroy()?;
+            report(h, "inspector closed")?;
+        }
         let event = match window.poll() {
             Ok(Some(e)) => e,
             Ok(None) => {
@@ -165,6 +181,14 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
                         resume(h)?;
                         hold = false;
                         WindowEvent::Redraw
+                    }
+                    Wake::Ready(key) if key > 2 => {
+                        if let Some(i) = child.as_mut()
+                            && i.window.identity().1 == key
+                        {
+                            i.armed = false;
+                        }
+                        continue;
                     }
                     Wake::Ready(_) => return Err(BAD_MESSAGE),
                     Wake::Message(msg) => {

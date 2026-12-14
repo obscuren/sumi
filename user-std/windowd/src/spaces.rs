@@ -39,6 +39,18 @@ impl Spaces {
     pub fn reset(&mut self) {
         self.consumed = [0; 4];
     }
+    pub fn child(&self, id: u64) -> Option<u64> {
+        self.history
+            .iter()
+            .find(|e| e.normal.relative.is_some_and(|r| r.parent == id))
+            .map(|e| e.id)
+    }
+    fn root(&self, id: u64) -> u64 {
+        self.history
+            .iter()
+            .find(|e| e.id == id)
+            .map_or(id, |e| e.normal.owner(id))
+    }
     pub fn forget(&mut self, id: u64) {
         self.history.retain(|w| w.id != id);
     }
@@ -54,6 +66,14 @@ impl Spaces {
         if self.history.len() >= layers::CAPACITY {
             return Err(sumi_proto::NO_SPACE);
         }
+        if let Some(relative) = layer.image.geometry.relative
+            && (self.child(relative.parent).is_some()
+                || !scene.layers.iter().any(|w| {
+                    w.image.surface == relative.parent && w.image.geometry.relative.is_none()
+                }))
+        {
+            return Err(BAD_MESSAGE);
+        }
         scene.layers.set(layer)?;
         self.history.push(Entry {
             id,
@@ -65,9 +85,13 @@ impl Spaces {
         Ok(true)
     }
     pub fn touch(&mut self, id: u64) {
-        if let Some(i) = self.history.iter().position(|w| w.id == id) {
-            let w = self.history.remove(i);
-            self.history.push(w);
+        let root = self.root(id);
+        let child = self.child(root);
+        for target in [Some(root), child].into_iter().flatten() {
+            if let Some(i) = self.history.iter().position(|w| w.id == target) {
+                let w = self.history.remove(i);
+                self.history.push(w);
+            }
         }
     }
     fn rebuild(&mut self, s: &mut Scene) {
@@ -92,6 +116,7 @@ impl Spaces {
         s.focused = s.layers.top().is_some();
     }
     fn select(&mut self, key: u16, shift: bool, front: Option<u64>) {
+        let front = front.map(|id| self.root(id));
         match (key, shift) {
             (0x1e..=0x21, _) => {
                 let n = (key - 0x1d) as u8;
@@ -99,7 +124,11 @@ impl Spaces {
                     return;
                 }
                 if shift {
-                    if let Some(w) = self.history.iter_mut().find(|w| Some(w.id) == front) {
+                    for w in self
+                        .history
+                        .iter_mut()
+                        .filter(|w| Some(w.normal.owner(w.id)) == front)
+                    {
                         w.desktop = n;
                     }
                 } else {
@@ -109,15 +138,30 @@ impl Spaces {
             (0x4f, true) => self.current = self.current % self.count + 1,
             (0x50, true) => self.current = (self.current + self.count - 2) % self.count + 1,
             (0x10, false) => {
-                if let Some(w) = self.history.iter_mut().find(|w| Some(w.id) == front) {
+                for w in self
+                    .history
+                    .iter_mut()
+                    .filter(|w| Some(w.normal.owner(w.id)) == front)
+                {
                     w.minimized = true;
                 }
             }
             (0x2b, false) => {
-                if let Some(w) = self.history.iter_mut().rev().find(|w| Some(w.id) != front) {
-                    w.minimized = false;
+                if let Some(w) = self
+                    .history
+                    .iter_mut()
+                    .rev()
+                    .find(|w| w.normal.relative.is_none() && Some(w.id) != front)
+                {
                     self.current = w.desktop;
                     let id = w.id;
+                    for w in self
+                        .history
+                        .iter_mut()
+                        .filter(|w| w.normal.owner(w.id) == id)
+                    {
+                        w.minimized = false;
+                    }
                     self.touch(id);
                 }
             }

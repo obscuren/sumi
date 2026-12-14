@@ -8,6 +8,7 @@ pub struct Geometry {
     pub mode: u8,
     pub bare: bool,
     pub policy: bool,
+    pub relative: Option<crate::family::Relative>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -31,6 +32,7 @@ impl Geometry {
             mode: NORMAL,
             bare: false,
             policy: false,
+            relative: None,
             content: Rect {
                 x: 96.min(w - cw - 8) + 4,
                 y: 80.min(h - ch - 32) + 28,

@@ -142,11 +142,18 @@ impl Grab {
                     };
                     let r = start.content;
                     let (mx, my) = if start.bare { (0, 0) } else { (4, 28) };
-                    let (maxw, maxh) = sumi_proto::window::image_limit(if start.policy {
-                        sumi_proto::window::FEATURE_POLICY
+                    let (maxw, maxh) = if start.relative.is_some() {
+                        (
+                            sumi_proto::window::CHILD_WIDTH,
+                            sumi_proto::window::CHILD_HEIGHT,
+                        )
                     } else {
-                        0
-                    });
+                        sumi_proto::window::image_limit(if start.policy {
+                            sumi_proto::window::FEATURE_POLICY
+                        } else {
+                            0
+                        })
+                    };
                     let c = &mut g.content;
                     match part {
                         Hit::Title => {

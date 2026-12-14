@@ -1,5 +1,5 @@
 //! Admission is deliberately conservative on the disposable 512 MiB image.
-//! Charge two kernel-created channels per client. Each peer can fill
+//! Charge three kernel-created channels per client. Each peer can fill
 //! the direction into the creator, including transferred handle metadata.
 //! The reply direction is bounded by the 12-entry outbox and the protocol.
 use sumi_proto::{NO_SPACE, Status};
@@ -7,10 +7,11 @@ const SEAT: u64 = crate::MAX_PAGES;
 const IMAGE: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
         .div_ceil(4096);
+const AUX: u64 = (480u64 * 300 * 4).div_ceil(4096);
 const SERVICE_PAGES: u64 = 2048;
 const SERVICE_KERNEL: u64 = 4 << 20;
 const CREATOR_PER_APP: u64 =
-    2 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (2 << 20);
+    3 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (3 << 20);
 pub const CLIENTS: usize = 2;
 pub struct Limits {
     pub pages: u64,
@@ -20,7 +21,7 @@ impl Limits {
     pub fn desktop() -> Self {
         Self {
             pages: 14336,
-            kernel: 24 << 20,
+            kernel: 34 << 20,
         }
     }
     pub fn admit(&self, live: usize) -> Result<(), Status> {
@@ -28,7 +29,7 @@ impl Limits {
             return Err(NO_SPACE);
         }
         let total = live as u64 + 1;
-        if SEAT + SERVICE_PAGES + total * 2 * IMAGE > self.pages
+        if SEAT + SERVICE_PAGES + total * 2 * (IMAGE + AUX) > self.pages
             || SERVICE_KERNEL + total * CREATOR_PER_APP > self.kernel
         {
             return Err(NO_SPACE);
@@ -53,7 +54,7 @@ mod tests {
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
         let short = Limits {
-            pages: SEAT + 4 * IMAGE + SERVICE_PAGES - 1,
+            pages: SEAT + 4 * (IMAGE + AUX) + SERVICE_PAGES - 1,
             ..p
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
@@ -68,8 +69,8 @@ mod tests {
             p.pages
         )));
         const {
-            assert!(5 * IMAGE * 4096 < 48 << 20);
-            assert!(5 * IMAGE * 4096 * 2 < 128 << 20);
+            assert!(5 * (IMAGE + AUX) * 4096 < 48 << 20);
+            assert!(5 * (IMAGE + AUX) * 4096 * 2 < 128 << 20);
         }
     }
 }

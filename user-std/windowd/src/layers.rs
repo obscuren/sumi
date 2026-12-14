@@ -18,6 +18,7 @@ pub(crate) struct Content {
 pub(crate) type Store = BTreeMap<u64, Content>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(crate) struct Stack {
+    key: Option<u64>,
     pub(super) slots: [Option<Layer>; CAPACITY],
 }
 impl Stack {
@@ -25,10 +26,14 @@ impl Stack {
         self.slots.iter().flatten()
     }
     pub fn top(&self) -> Option<&Layer> {
-        self.iter().next_back()
+        self.iter()
+            .find(|l| Some(l.image.surface) == self.key)
+            .or_else(|| self.iter().rev().find(|l| l.image.geometry.takes_keys()))
     }
     pub fn top_mut(&mut self) -> Option<&mut Layer> {
-        self.slots.iter_mut().flatten().next_back()
+        let id = self.top()?.image.surface;
+        let i = self.position(id)?;
+        self.slots[i].as_mut()
     }
     fn position(&self, id: u64) -> Option<usize> {
         self.iter().position(|l| l.image.surface == id)
@@ -37,12 +42,18 @@ impl Stack {
         let old = self.position(layer.image.surface);
         let i = old.unwrap_or_else(|| self.iter().count());
         *self.slots.get_mut(i).ok_or(NO_SPACE)? = Some(layer);
+        if old.is_none() && layer.image.geometry.takes_keys() {
+            self.key = Some(layer.image.surface);
+        }
         Ok(old.is_none())
     }
     pub fn remove(&mut self, id: u64) -> bool {
         let Some(i) = self.position(id) else {
             return false;
         };
+        if self.key == Some(id) {
+            self.key = None;
+        }
         self.slots[i..].rotate_left(1);
         self.slots[CAPACITY - 1] = None;
         true
@@ -51,8 +62,22 @@ impl Stack {
         let Some(i) = self.position(id) else {
             return false;
         };
+        let g = self.slots[i].unwrap().image.geometry;
+        if !g.takes_keys() {
+            return false;
+        }
+        let root = g.owner(id);
+        let child = self
+            .iter()
+            .find(|l| l.image.geometry.relative.is_some_and(|r| r.parent == root))
+            .map(|l| l.image.surface);
         let count = self.iter().count();
-        self.slots[i..count].rotate_left(1);
+        for key in [Some(root), child].into_iter().flatten() {
+            if let Some(at) = self.position(key) {
+                self.slots[at..count].rotate_left(1);
+            }
+        }
+        self.key = Some(id);
         true
     }
     pub fn visible(&self, id: u64) -> bool {

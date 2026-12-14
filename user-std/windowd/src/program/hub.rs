@@ -67,6 +67,9 @@ impl Hub {
         let s = &mut self.slots[i];
         s.barrier = None;
         if let Some(client) = s.client.take() {
+            if let Some(aux) = client.child.as_ref() {
+                self.erase.push(aux.id);
+            }
             if client.mapped() {
                 self.erase.push(s.binding.launch);
             }
@@ -107,7 +110,7 @@ impl Hub {
                 self.seq = self
                     .seq
                     .checked_add(1)
-                    .filter(|n| *n < (sumi_rt::serve::KEY_BASE - 8) / 2)
+                    .filter(|n| *n < windowd::family::ROOT_LIMIT)
                     .ok_or(sumi_proto::NO_SPACE)?;
                 let reservation = Binding {
                     launch: self.seq,
@@ -181,7 +184,12 @@ impl Hub {
     pub fn deadline(&self) -> u64 {
         self.slots
             .iter()
-            .filter_map(|s| s.client.as_ref().map(Client::deadline))
+            .filter_map(|s| {
+                s.client.as_ref().map(|c| {
+                    c.deadline()
+                        .min(c.child.as_ref().map_or(WAIT_FOREVER, |a| a.deadline()))
+                })
+            })
             .min()
             .unwrap_or(WAIT_FOREVER)
     }
@@ -197,6 +205,14 @@ impl Hub {
                     let _ = debug_write(self.log, "client reader timed out");
                 }
                 self.retire(i);
+                continue;
+            }
+            if let Some(c) = &mut self.slots[i].client
+                && let Some(child) = &mut c.child
+                && f(child).is_err()
+            {
+                self.erase.push(child.id);
+                c.child = None;
             }
         }
     }
@@ -208,17 +224,19 @@ impl Hub {
         front: Option<u64>,
     ) {
         for (id, route) in routing {
-            if let Some(i) = self.slots.iter().position(|s| s.binding.launch == id)
-                && let Some(c) = &mut self.slots[i].client
-                && c.input(route).is_err()
-            {
-                self.retire(i);
-            }
+            let mut route = Some(route);
+            self.apply(|c| {
+                if c.id == id {
+                    c.input(route.take().ok_or(Error::Invalid)?)
+                } else {
+                    Ok(())
+                }
+            });
         }
         let press = |key| super::checks::press(batch, key);
         if press(0x3d) {
             self.apply(|c| {
-                if Some(c.binding.launch) == front {
+                if Some(c.id) == front {
                     c.request_close()
                 } else {
                     Ok(())

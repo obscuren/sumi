@@ -52,7 +52,7 @@ pub struct Window {
     welcome: Welcome,
     generation: u64,
     id: u64,
-    _session: Owned,
+    _session: Option<Owned>,
     surface: Owned,
     sender: Stamp,
     tx: u32,
@@ -81,7 +81,7 @@ impl Window {
         let n = Hello {
             major: MAJOR,
             minor: MINOR,
-            features: FEATURE_POLICY | if alpha { FEATURE_ALPHA } else { 0 },
+            features: FEATURE_POLICY | FEATURE_FAMILY | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
         let reply = call(
@@ -126,7 +126,7 @@ impl Window {
             generation: welcome.generation,
             welcome,
             id: created.surface,
-            _session: session,
+            _session: Some(session),
             surface,
             sender: info.stamp,
             tx: 0,
@@ -135,6 +135,58 @@ impl Window {
             buffers: Vec::new(),
             config: None,
             format: if alpha { ARGB8888 } else { XRGB8888 },
+            live: true,
+            pending: None,
+        })
+    }
+
+    /// Create one transient on this application's existing launch. Its
+    /// dedicated surface has the same owner stamp and an independent lease.
+    pub fn child(&mut self, req: CreateChild) -> Result<Self> {
+        let endpoint = self._session.as_ref().ok_or(BAD_MESSAGE)?.0;
+        if !self.live || req.parent != self.id {
+            return Err(BAD_MESSAGE);
+        }
+        if self.welcome.features & FEATURE_FAMILY == 0 {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut buf = [0; 512];
+        let mut bytes = [0; 512];
+        let mut handles = [Handle(0)];
+        let n = req.encode(&mut bytes)?;
+        let info = call(
+            endpoint,
+            &mut bytes[..n],
+            &[],
+            &mut buf,
+            &mut handles,
+            deadline_after(TIMEOUT),
+        )
+        .map_err(from_error)?;
+        let handle = (info.handles == 1).then(|| Owned(handles[0]));
+        let msg = &buf[..info.bytes as usize];
+        let h = Header::decode(msg)?;
+        if info.stamp != self.sender || h.ordinal != ChildCreated::OP || h.flags != 0 {
+            return Err(BAD_MESSAGE);
+        }
+        if h.status != OK {
+            return Err(h.status);
+        }
+        let surface = handle.ok_or(BAD_MESSAGE)?;
+        let created = ChildCreated::decode(msg)?;
+        Ok(Self {
+            generation: self.generation,
+            welcome: self.welcome.clone(),
+            id: created.surface,
+            _session: None,
+            surface,
+            sender: info.stamp,
+            tx: 0,
+            next: 0,
+            queue: VecDeque::new(),
+            buffers: Vec::new(),
+            config: None,
+            format: self.format,
             live: true,
             pending: None,
         })
@@ -439,7 +491,12 @@ impl Window {
     /// endpoints out while the controller still observes our process.
     #[cfg(feature = "transfer-tests")]
     pub fn transfer(self, report: Handle) -> Result<()> {
-        channel_write(report, b"ends", &[self._session.0, self.surface.0]).map_err(from_error)?;
+        channel_write(
+            report,
+            b"ends",
+            &[self._session.as_ref().ok_or(BAD_MESSAGE)?.0, self.surface.0],
+        )
+        .map_err(from_error)?;
         std::mem::forget(self._session);
         std::mem::forget(self.surface);
         Ok(())

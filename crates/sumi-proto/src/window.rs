@@ -216,7 +216,29 @@ pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const FEATURE_ALPHA: u64 = 1;
 pub const FEATURE_POLICY: u64 = 2;
-pub const FEATURES: u64 = FEATURE_ALPHA | FEATURE_POLICY;
+pub const FEATURES: u64 = FEATURE_ALPHA | FEATURE_POLICY | FEATURE_FAMILY;
+
+// Child creation is sent on the launch session and returns a fresh
+// surface endpoint. Child IDs and transaction IDs are never authority.
+pub const DIALOG: u8 = 2;
+pub const HELPER: u8 = 3;
+pub const POPUP: u8 = 4;
+pub const TOOLTIP: u8 = 5;
+pub const DESKTOP_LAYER: u8 = 6;
+pub const OVERLAY: u8 = 7;
+pub const PANEL: u8 = 8;
+pub const TRAY_ITEM: u8 = 9;
+pub const FEATURE_FAMILY: u64 = 4;
+pub const CHILD_WIDTH: u32 = 480;
+pub const CHILD_HEIGHT: u32 = 300;
+message!(CreateChild,0x120f,false,0,{
+ parent:u64,role:u8,modal:bool,x:u32,y:u32,width:u32,height:u32,title:String
+},v=>v.parent!=0 && (DIALOG..=TOOLTIP).contains(&v.role)
+ && (!v.modal||v.role==DIALOG)
+ && (160..=CHILD_WIDTH).contains(&v.width)
+ && (100..=CHILD_HEIGHT).contains(&v.height));
+message!(ChildCreated,0x120f,false,1,{surface:u64},v=>v.surface!=0);
+
 pub const MAX_WIDTH: u32 = 1920;
 pub const MAX_HEIGHT: u32 = 1200;
 pub const MAXIMIZED: u8 = 2;

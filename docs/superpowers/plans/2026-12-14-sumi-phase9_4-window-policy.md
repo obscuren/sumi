@@ -45,7 +45,7 @@
 
 ## B. Families, recovery and dispatch
 
-1. [ ] Exercise invalid parent, cyclic ancestry, wrong stamp, exhausted
+1. [x] Exercise invalid parent, cyclic ancestry, wrong stamp, exhausted
    aggregate and lost client in tests. Bind each child to the same launch
    through a distinct endpoint and a bounded reservation.
 2. [ ] Implement the role table, decoration policy, work-area reservations,
@@ -130,3 +130,37 @@ passed, along with focused Clippy and the Sumi cross-build. The original
 frozen-resize test retains the legacy limit. A separate policy test
 exercises the larger grip extent.
 Both 1280 × 800 and 1920 × 1200 graphical boots passed.
+
+## B1. Dedicated child surfaces
+
+FEATURE_FAMILY adds CreateChild on the original authenticated application
+session. The server verifies the mapped, visible and focused root and its
+stamp before creating a dedicated child surface. A child has no session
+endpoint. Its ID uses a disjoint range, the root and a non-wrapping
+sequence. A port packet left behind after retirement cannot target another
+child. The root and child have independent replies, input epochs, buffer
+leases and frame acknowledgements. On teardown remove both, including
+parked descendants. The single child slot permits a helper, dialog,
+popup or tooltip. Deeper nesting and a second child are refused. A modal
+dialog blocks its own parent. A tooltip takes neither focus nor input.
+
+The current test image allows two roots with one simultaneous child each.
+A child is limited to 480 × 300, or 141 pages per image. Five images of
+each size cost at most 11,955 pages per application, below 48 MiB. The
+windowd job covers 2,194 seat pages, 2,048 service pages and four copies
+of 2,391 pages, within 14,336 pages. Each child adds one 4 MiB inbound
+queue and 1 MiB metadata allowance. The windowd kernel cap becomes 34 MiB.
+Retain the per-client frame bounds. No child is charged to a sibling.
+
+I opens an inspector in the delegate or loop application. A changes the
+inspector when it is key. F4 closes it. Use A again on the document,
+then reopen the inspector. The client also tries to create an extra
+inspector while the first is alive and requires BUSY.
+
+The 1280 × 800 boot showed a 480 × 300 document and two successive
+240 × 160 inspector IDs in one PID. Input after the first close reached
+the original surface. Retirement returned zero frames and kernel bytes.
+The separate control boot, 77 protocol tests, focused user-std suite,
+five family checks, configuration check, cross-build and Clippy passed.
+The remaining B work covers recovery controls and app-level focus
+transitions across endpoints.
