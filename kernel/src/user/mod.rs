@@ -2799,11 +2799,13 @@ pub(crate) mod tests {
         let (object, archive) = initrd();
         let elf = archive.find("bin/init").expect("bin/init in the ramdisk");
         sumi_elf::parse(elf).expect("bin/init is an ELF the loader accepts");
+        // (The shipped ramdisk, which this build's is, carries no demo program since `echo`
+        // and `cores` moved to the services boot's.)
         for path in [
             "bin/nsd",
             "bin/supervisor",
-            "bin/echo",
-            "bin/cores",
+            "bin/devd",
+            "bin/virtio-blk",
             "etc/services.conf",
         ] {
             assert!(archive.find(path).is_some(), "{path} in the ramdisk");

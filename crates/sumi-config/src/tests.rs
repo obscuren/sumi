@@ -1279,11 +1279,7 @@ fn shipped_configs_load() {
             "console2",
             "console3",
             "console4",
-            "console5",
-            "apps",
-            "echo",
-            "devdemo",
-            "cores"
+            "console5"
         ]
     );
     // The device manager as spec §12.3 gives it, in both configurations.
@@ -1447,15 +1443,27 @@ fn shipped_configs_load() {
     assert_eq!(markcheck.program.as_deref(), Some("/boot/bin/screentest"));
     assert_eq!(markcheck.ns, ["/svc/display"]);
     assert_eq!(markcheck.restart, Restart::Never);
-    let apps = normal.nodes.iter().find(|n| n.name == "apps").unwrap();
-    assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
-    // The demo as spec §12.3 gives it: it sees the devices and echo, nothing else.
-    let devdemo = normal.nodes.iter().find(|n| n.name == "devdemo").unwrap();
-    assert_eq!(devdemo.parent.as_deref(), Some("apps"));
+    // The shipped image carries no demo or test program: no `apps` subtree and no `echo`.
+    for name in ["apps", "echo", "devdemo", "cores"] {
+        assert!(!normal.nodes.iter().any(|n| n.name == name), "{name}");
+    }
+    // The demo as spec §12.3 gives it, in the services boot: it sees the devices and echo,
+    // nothing else; `tests`, its supervisor, keeps both and binds `/svc`, where `echo` (before
+    // it) publishes `/svc/echo`.
+    let devdemo = test.nodes.iter().find(|n| n.name == "devdemo").unwrap();
+    assert_eq!(devdemo.parent.as_deref(), Some("tests"));
     assert_eq!(devdemo.program.as_deref(), Some("/boot/bin/devdemo"));
     assert_eq!(devdemo.restart, Restart::Never);
     assert_eq!(devdemo.ns, ["/dev", "/svc/echo"]);
     assert!(devdemo.publish.is_empty() && devdemo.bind.is_none() && devdemo.grants.is_empty());
+    let cores = test.nodes.iter().find(|n| n.name == "cores").unwrap();
+    assert_eq!(cores.parent.as_deref(), Some("tests"));
+    assert_eq!(cores.program.as_deref(), Some("/boot/bin/cores"));
+    assert_eq!(cores.restart, Restart::Never);
+    assert!(cores.view_keeps().is_empty() && cores.grants.is_empty());
+    let echo = test.nodes.iter().find(|n| n.name == "echo").unwrap();
+    assert_eq!(echo.parent.as_deref(), Some("tests"));
+    assert_eq!(echo.publish, [(String::new(), "/svc/echo".to_string())]);
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
     assert_eq!(top, ["devd", "crashy", "tests", "flaky", "hogs"]);
     for name in &top[1..] {
@@ -1470,11 +1478,14 @@ fn shipped_configs_load() {
     let tests: Vec<&str> = test.children_of("tests").map(|n| n.name.as_str()).collect();
     // `hellostd` and `hellostd2`: a `std` program with and without arguments (plan 7b Task 4);
     // `stdrules`: `std`'s threads, locks and time (plan 7b Task 5); `adminprobe`: a second app
-    // holding `/admin/devices` (plan 7d Task 1).
+    // holding `/admin/devices` (plan 7d Task 1); `devdemo` and `cores`, the phase 6 and 5
+    // demos, after `echo`, which `devdemo` calls.
     assert_eq!(
         tests,
         [
             "echo",
+            "devdemo",
+            "cores",
             "keeper",
             "hellostd",
             "hellostd2",
@@ -2328,15 +2339,13 @@ fn display_and_log_reach_only_these_nodes() {
         "console4",
         "console5",
     ];
-    // `apps` keeps `/svc` whole, to bind `/svc` for its children; each child's view holds
-    // only what its own `ns` names, and none names these.
+    // (The `apps` supervisor, which kept `/svc` whole to bind it for its children, is no
+    // longer shipped.)
     let mut with_logind = screens.to_vec();
     with_logind.insert(1, "logind");
     with_logind.insert(2, "privd");
-    let mut with_apps = with_logind.clone();
-    with_apps.push("apps");
-    assert_eq!(holders(normal, "/svc/display"), with_apps);
-    assert_eq!(holders(normal, "/svc/log"), ["logind", "privd", "apps"]);
+    assert_eq!(holders(normal, "/svc/display"), with_logind);
+    assert_eq!(holders(normal, "/svc/log"), ["logind", "privd"]);
     // The test boot: its supervisor and `selftest`, which keep `/svc` for their checks.
     assert_eq!(holders(test, "/svc/display"), ["tests", "selftest"]);
     assert_eq!(holders(test, "/svc/log"), ["tests", "selftest"]);

@@ -588,10 +588,10 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
-/// (`nsd`) that `init` starts, the `cores` demo that the `apps` supervisor starts from
-/// `etc/services.conf`, and (in any order) the device manager's PS/2 and virtio disk drivers,
-/// `dispd` claiming the screen and opening the keyboard, and the `devdemo` lines that show the
-/// disk read through `/dev/blk0` and a call to `/svc/echo`.
+/// (`nsd`) that `init` starts, and (in any order) the device manager's PS/2, clock and virtio
+/// disk drivers, `dispd` claiming the screen and opening the keyboard, the shipped services
+/// and the login prompt. The shipped image carries no demo programs: the `cores` and
+/// `devdemo` lines it checked are the services boot's ([`SERVICES_BOOT`]) since.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -669,19 +669,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "ramfsd",
         text: "/tmp: 64 MiB and at most 43662 files per user",
     },
-    qemu::Step::Seen {
-        tag: "devdemo",
-        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
-    },
     LOGIN_PROMPT,
-    qemu::Step::Seen {
-        tag: "devdemo",
-        text: "echo replied",
-    },
-    qemu::Step::Expect {
-        tag: "cores",
-        text: "counter 400000 exact",
-    },
 ];
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
@@ -888,6 +876,24 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
+    // The phase 6 demo (in the shipped image's boot check until that image carried no demo
+    // programs): the disk read through `/dev/blk0`, sector 1 of the boot's Kura disk being its
+    // GPT header, and a call to `/svc/echo`.
+    qemu::Step::Seen {
+        tag: "devdemo",
+        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
+    },
+    qemu::Step::Seen {
+        tag: "devdemo",
+        text: "echo replied",
+    },
+    // The phase 5 demo: four threads count under the futex mutex, and the total is exact. (A
+    // `Seen`, where the normal boot had an `Expect`: it may come before or after the lines
+    // around it here.)
+    qemu::Step::Seen {
+        tag: "cores",
+        text: "counter 400000 exact",
+    },
     // Plan 7b: a `std` program started by a supervisor, with and without `args`, and (by
     // `selftest`'s `std_without_startup`) with no start-up bytes at all.
     qemu::Step::Seen {
@@ -993,6 +999,10 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("tests", "hellostd crashed"),
     ("tests", "hellostd2 crashed"),
     ("tests", "stdrules crashed"),
+    // The demos: `devdemo` ends with 0 whatever its steps logged (1: a bootstrap handle
+    // missing), `cores` with 0 when its total is exact.
+    ("tests", "devdemo crashed"),
+    ("tests", "cores crashed"),
     // A `std-child` of `stdrules` that panicked (`stdout_reader_gone`: a write to a stdout
     // whose reader is gone must end it quietly with 141, not panic).
     ("std-child", "panicked"),
@@ -8399,11 +8409,44 @@ mod tests {
                 .any(|s| matches!(s, qemu::Step::Seen { text: t, .. } if *t == text))
         };
         assert!(seen(
-            NORMAL_BOOT,
+            SERVICES_BOOT,
             "blk0: 131072 sectors, sector 1 \"EFI PART\""
         ));
         assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
         assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
+    }
+
+    /// The shipped image carries no demo programs: the demos' lines (`devdemo`'s disk read
+    /// and echo call, `cores`' exact count) are the services boot's, and no normal boot
+    /// expects a line of theirs; a demo that ends with an error fails the services boot.
+    #[test]
+    fn the_demos_run_in_the_services_boot() {
+        let tagged = |steps: &[qemu::Step], tag: &str, text: &str| {
+            steps.iter().any(|s| match s {
+                qemu::Step::Seen { tag: g, text: t } | qemu::Step::Expect { tag: g, text: t } => {
+                    *g == tag && *t == text
+                }
+                _ => false,
+            })
+        };
+        let lines = [
+            ("devdemo", "blk0: 131072 sectors, sector 1 \"EFI PART\""),
+            ("devdemo", "echo replied"),
+            ("cores", "counter 400000 exact"),
+        ];
+        for (tag, text) in lines {
+            assert!(tagged(SERVICES_BOOT, tag, text), "{tag}: {text}");
+        }
+        for steps in [NORMAL_BOOT, NORMAL_NOPOOL_BOOT] {
+            assert!(!steps.iter().any(|s| matches!(
+                s,
+                qemu::Step::Seen { tag, .. } | qemu::Step::Expect { tag, .. }
+                    if *tag == "devdemo" || *tag == "cores"
+            )));
+        }
+        for name in ["devdemo crashed", "cores crashed"] {
+            assert!(SERVICES_BOOT_FAIL_ON.contains(&("tests", name)), "{name}");
+        }
     }
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
