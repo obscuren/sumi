@@ -547,6 +547,13 @@ name = "sumi-policy"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-power"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+]
+
+[[package]]
 name = "sumi-proto"
 version = "0.1.0"
 dependencies = [

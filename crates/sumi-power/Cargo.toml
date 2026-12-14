@@ -1,0 +1,12 @@
+[package]
+name = "sumi-power"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The pending shutdown's schedule, its reminders, and cleaning a message (shutdown spec §5.3).
+# `no_std` + `alloc`, no system calls: `init` feeds it requests and the time and applies what
+# it returns.
+
+[dependencies]
+sumi-proto = { path = "../sumi-proto" }

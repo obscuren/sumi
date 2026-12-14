@@ -57,6 +57,10 @@ pub const UNSEEN: u32 = 0x806;
 pub const BORROW: u32 = 0x807;
 /// [`TakeBack`] (an event, both ways: see the module docs).
 pub const TAKE_BACK: u32 = 0x808;
+/// [`Notice`] (an event to `dispd`, shutdown spec §6.3).
+pub const NOTICE: u32 = 0x840;
+/// [`Broadcast`] (an event to a `consoled`, shutdown spec §6.3).
+pub const BROADCAST: u32 = 0x841;
 /// [`Present`] (control channel, an event from the borrower; ruling H3 places the control
 /// channel's messages inside the screen protocol's range).
 pub const PRESENT: u32 = 0x830;
@@ -812,3 +816,83 @@ impl<'a> Body<'a> for PromptReply<'a> {
 }
 
 codec!(PromptReply<'a>);
+
+/// A shutdown notice was scheduled.
+pub const NOTICE_SCHEDULED: u8 = 1;
+/// A reminder that it is coming.
+pub const NOTICE_REMINDER: u8 = 2;
+/// It was cancelled.
+pub const NOTICE_CANCELLED: u8 = 3;
+/// The system is going down now.
+pub const NOTICE_GOING_DOWN: u8 = 4;
+
+/// The longest [`Broadcast`] text, in bytes.
+pub const BROADCAST_MAX: usize = 512;
+
+/// A shutdown notice for `dispd` to show on every screen (shutdown spec §6.3): `kind` is one
+/// of the `NOTICE_*` values, `action` a `power::ACTION_*` value, `deadline_ns` the monotonic
+/// time the action happens at, `message` at most `power::MESSAGE_MAX` bytes. No reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notice<'a> {
+    pub kind: u8,
+    pub action: u8,
+    pub deadline_ns: u64,
+    pub message: &'a str,
+}
+
+impl Notice<'_> {
+    fn check(&self) -> Result<(), Status> {
+        if !(NOTICE_SCHEDULED..=NOTICE_GOING_DOWN).contains(&self.kind) {
+            return Err(BAD_MESSAGE);
+        }
+        crate::power::check_action(self.action)
+    }
+}
+
+impl<'a> Body<'a> for Notice<'a> {
+    const ORDINAL: u32 = NOTICE;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.u8(self.kind)?;
+        w.u8(self.action)?;
+        w.u64(self.deadline_ns)?;
+        w.str8(self.message, crate::power::MESSAGE_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let notice = Notice {
+            kind: r.u8()?,
+            action: r.u8()?,
+            deadline_ns: r.u64()?,
+            message: r.str8(crate::power::MESSAGE_MAX)?,
+        };
+        notice.check()?;
+        Ok(notice)
+    }
+}
+
+codec!(Notice<'a>);
+
+/// Text for a `consoled` to print on its consoles (shutdown spec §6.3), at most
+/// [`BROADCAST_MAX`] bytes. No reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Broadcast<'a> {
+    pub text: &'a str,
+}
+
+impl<'a> Body<'a> for Broadcast<'a> {
+    const ORDINAL: u32 = BROADCAST;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.str16(self.text, BROADCAST_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Broadcast {
+            text: r.str16(BROADCAST_MAX)?,
+        })
+    }
+}
+
+codec!(Broadcast<'a>);

@@ -4164,3 +4164,134 @@ fn open_storage_round_trips() {
     buf[HEADER_LEN + 1..n].copy_from_slice(b"aBc");
     assert_eq!(OpenStorage::decode(&buf[..n]), Err(BAD_MESSAGE));
 }
+
+/// The shutdown wire formats (shutdown phase Task 3): `power::{Schedule, Cancel}`,
+/// `lifecycle::Stop`, `screen::{Notice, Broadcast}` round-trip; a message over its limit, not
+/// UTF-8, or with an unknown action or kind is `BAD_MESSAGE`.
+#[test]
+fn shutdown_messages_round_trip() {
+    use crate::lifecycle::{self, Stop};
+    use crate::power::{self, Cancel, Schedule};
+    use crate::screen::{self, Broadcast, Notice};
+    assert_eq!(power::SCHEDULE, 0x1200);
+    assert_eq!(power::CANCEL, 0x1201);
+    assert_eq!(lifecycle::STOP, 0x1210);
+    assert_eq!(screen::NOTICE, 0x840);
+    assert_eq!(screen::BROADCAST, 0x841);
+    assert_eq!(power::MESSAGE_MAX, 200);
+    assert_eq!(power::DELAY_MAX_S, 604_800);
+    let long = "a".repeat(power::MESSAGE_MAX);
+    for (seed, action, delay_s, message) in [
+        (1300, power::ACTION_POWER_OFF, 0, ""),
+        (1301, power::ACTION_REBOOT, 900, "maintenance"),
+        (1302, power::ACTION_POWER_OFF, power::DELAY_MAX_S, &*long),
+    ] {
+        check_message!(
+            seed,
+            Schedule,
+            Schedule {
+                action,
+                delay_s,
+                message
+            }
+        );
+    }
+    check_message!(1303, Cancel, Cancel { message: "oops" });
+    check_message!(1304, Cancel, Cancel { message: "" });
+    for (seed, reason) in [
+        (1305, power::ACTION_POWER_OFF),
+        (1306, power::ACTION_REBOOT),
+    ] {
+        check_message!(seed, Stop, Stop { reason });
+    }
+    for (seed, kind) in [
+        (1307, screen::NOTICE_SCHEDULED),
+        (1308, screen::NOTICE_REMINDER),
+        (1309, screen::NOTICE_CANCELLED),
+        (1310, screen::NOTICE_GOING_DOWN),
+    ] {
+        check_message!(
+            seed,
+            Notice,
+            Notice {
+                kind,
+                action: power::ACTION_REBOOT,
+                deadline_ns: 900_000_000_000,
+                message: "bye"
+            }
+        );
+    }
+    let text = "x".repeat(screen::BROADCAST_MAX);
+    check_message!(1311, Broadcast, Broadcast { text: &text });
+    check_message!(1312, Broadcast, Broadcast { text: "" });
+
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // Over the limit: refused both ways.
+    let over = "a".repeat(power::MESSAGE_MAX + 1);
+    assert_eq!(
+        Schedule {
+            action: 1,
+            delay_s: 1,
+            message: &over
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(Cancel { message: &over }.encode(&mut buf), Err(BAD_MESSAGE));
+    let over = "a".repeat(screen::BROADCAST_MAX + 1);
+    assert_eq!(Broadcast { text: &over }.encode(&mut buf), Err(BAD_MESSAGE));
+    // A hand-built over-limit Schedule: 201 bytes in a one-byte length.
+    let n = Schedule {
+        action: 1,
+        delay_s: 1,
+        message: &long,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let mut wire = buf[..n].to_vec();
+    wire[HEADER_LEN + 5] = 201;
+    wire.push(b'a');
+    assert_eq!(Schedule::decode(&wire), Err(BAD_MESSAGE));
+    // A Broadcast of 513 bytes by hand.
+    let n = Broadcast { text: "x" }.encode(&mut buf).unwrap();
+    let mut wire = buf[..HEADER_LEN].to_vec();
+    wire.extend_from_slice(&513u16.to_le_bytes());
+    wire.extend(core::iter::repeat_n(b'x', 513));
+    assert!(n > HEADER_LEN);
+    assert_eq!(Broadcast::decode(&wire), Err(BAD_MESSAGE));
+    // Not UTF-8.
+    let n = Schedule {
+        action: 1,
+        delay_s: 1,
+        message: "ab",
+    }
+    .encode(&mut buf)
+    .unwrap();
+    buf[n - 1] = 0xff;
+    assert_eq!(Schedule::decode(&buf[..n]), Err(BAD_MESSAGE));
+    // Delay, action, kind.
+    for (action, delay_s) in [(0, 1), (3, 1), (1, power::DELAY_MAX_S + 1)] {
+        assert_eq!(
+            Schedule {
+                action,
+                delay_s,
+                message: ""
+            }
+            .encode(&mut buf),
+            Err(BAD_MESSAGE)
+        );
+    }
+    assert_eq!(Stop { reason: 0 }.encode(&mut buf), Err(BAD_MESSAGE));
+    for kind in [0, 5] {
+        assert_eq!(
+            Notice {
+                kind,
+                action: 1,
+                deadline_ns: 0,
+                message: ""
+            }
+            .encode(&mut buf),
+            Err(BAD_MESSAGE)
+        );
+    }
+}
