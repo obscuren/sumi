@@ -27,7 +27,7 @@ use sumi_rt::{
     port_wait, random_get, timer_create, timer_set, vmo_read, wait_async,
 };
 
-use crate::store;
+use crate::store::{self, SaveError};
 
 const MS: u64 = 1_000_000;
 /// The timer's port key (below the server's keys).
@@ -141,8 +141,10 @@ struct Accountd {
     record: Record,
     /// Whether it has its own storage ([`store::STORAGE`]; phase 10 stage 3, decision C5).
     storage: bool,
-    /// The storage's server is gone (ruling R75): the loop sends the replies made and exits.
-    gone: bool,
+    /// Why it must exit, as the line to log: the loop sends the replies made, logs it and
+    /// exits with 5 (its storage's server gone, ruling R75; a save that failed at or after
+    /// its marker, ruling R76; the last record not loading back).
+    exit: Option<String>,
     access: BTreeMap<u64, Access>,
     gate: Gate<Pending>,
     /// Checks whose turn has come, waiting for the worker (each counted as running by the
@@ -205,30 +207,71 @@ impl Accountd {
 
     /// The accounts changed: the record is rendered again and, with storage, saved by C4's
     /// sequence and its public copies written, before the change is answered (phase 10 stage
-    /// 3). A save that fails is logged and answered `IO`, and the change is undone: the
-    /// accounts are loaded again from the last record saved. A copy that cannot be written is
-    /// logged (the record is saved, and the copies are written again at the next start).
+    /// 3). A save that fails is answered `IO` (ruling R76):
+    /// - before its marker (`store` left no `.new` file), it is logged and the change undone:
+    ///   the accounts are loaded again from the last record saved, and `accountd` carries on;
+    /// - at or after its marker, the disk holds the old record or the new one and only a start
+    ///   knows which: `accountd` exits once the answer is sent, and `restart = always` loads
+    ///   whichever it is (`store::load`), so memory and disk agree again.
+    ///
+    /// A copy that cannot be written is logged (the record is saved, and the copies are
+    /// written again at the next start).
     fn changed(&mut self) -> Result<(), Status> {
+        if self.exit.is_some() {
+            // Exiting once the replies are sent: no other change is saved, or kept.
+            self.undo();
+            return Err(IO);
+        }
         let record = self.accounts.record();
         if self.storage {
-            if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
-                self.say(format_args!("cannot save the record: {e}"));
-                // A connection whose server is gone (ruling R75).
-                self.gone |= e.kind() == ErrorKind::BrokenPipe;
-                match from_record(&self.record) {
-                    Ok(accounts) => self.accounts = accounts,
-                    Err(why) => {
-                        // The last record was rendered here: it always loads back.
-                        self.say(format_args!("the last record would not load: {why}"));
-                        self.gone = true;
-                    }
+            match store::save(Path::new(store::STORAGE), &record) {
+                Ok(()) => self.copies(&record),
+                Err(e) if e.io().kind() == ErrorKind::BrokenPipe => {
+                    // Its server is gone (ruling R75).
+                    self.say(format_args!("cannot save the record: {e}"));
+                    self.storage_gone();
+                    return Err(IO);
                 }
-                return Err(IO);
+                Err(SaveError::AfterMarker(e)) => {
+                    self.exit = Some(format!(
+                        "cannot save the record past its marker ({e}): exiting to start again \
+                         from what the storage holds"
+                    ));
+                    return Err(IO);
+                }
+                Err(SaveError::BeforeMarker(e)) => {
+                    self.say(format_args!("cannot save the record: {e}"));
+                    self.undo();
+                    return Err(IO);
+                }
             }
-            self.copies(&record);
         }
         self.record = record;
         Ok(())
+    }
+
+    /// Undoes a change not saved: the accounts are loaded again from the last record.
+    fn undo(&mut self) {
+        match from_record(&self.record) {
+            Ok(accounts) => self.accounts = accounts,
+            // The last record was rendered here: it always loads back.
+            Err(why) => {
+                if self.exit.is_none() {
+                    self.exit = Some(format!(
+                        "the last record saved would not load ({why}): exiting"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Its storage's server is gone (ruling R75): it exits, to start with the volume `kurafsd`
+    /// serves now.
+    fn storage_gone(&mut self) {
+        self.exit = Some(
+            "the storage's server is gone (kurafsd restarted): exiting to start with it again"
+                .to_string(),
+        );
     }
 
     /// Writes the public copies of `record` (`/etc/passwd`, `/etc/group`), logging a failure.
@@ -668,7 +711,7 @@ fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
             a.watched = false;
             a.armed = None;
         }
-        KEY_STORAGE => a.gone = true,
+        KEY_STORAGE => a.storage_gone(),
         key if server.owns(key) => server.dispatch(packet, a),
         _ => {}
     }
@@ -747,7 +790,10 @@ fn load(storage: bool, hashes: Handle) -> Result<(Accounts, &'static str), Start
         return Ok((from_record(&record).map_err(bad)?, "from storage"));
     }
     let accounts = load_boot(hashes).map_err(bad)?;
-    store::save(dir, &accounts.record()).map_err(|e| failed("save", e))?;
+    store::save(dir, &accounts.record()).map_err(|e| {
+        let why = format!("cannot save the record in {}: {e}", store::STORAGE);
+        (5, why)
+    })?;
     Ok((accounts, "from /boot, written to storage"))
 }
 
@@ -832,7 +878,7 @@ pub fn main() -> ExitCode {
         accounts,
         record,
         storage: storage.is_some(),
-        gone: false,
+        exit: None,
         access: BTreeMap::new(),
         gate: Gate::new(),
         ready: VecDeque::new(),
@@ -863,10 +909,8 @@ pub fn main() -> ExitCode {
         for (conn, reply) in std::mem::take(&mut a.outbox) {
             server.send_reply(conn, reply, &mut a);
         }
-        if a.gone {
-            a.say(format_args!(
-                "the storage's server is gone (kurafsd restarted): exiting to start with it again"
-            ));
+        if let Some(why) = a.exit.take() {
+            a.say(format_args!("{why}"));
             return ExitCode::from(5);
         }
     }

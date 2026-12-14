@@ -14,6 +14,12 @@
 //! stray of a change cut before its marker, and is removed: the four `NAME` are the last record
 //! saved. A record whose files are half old and half new is never read.
 //!
+//! **A failed save** (ruling R76; [`SaveError`]): one that fails before its marker removes its
+//! `.new` files, and the last record saved stays the one read; one that fails at or after its
+//! marker leaves the disk holding the old record or the new one, and only [`load`] knows which,
+//! so `accountd` exits and starts again. A save that finds a marker an earlier one left finishes
+//! that record first.
+//!
 //! The copies get no sync: `accountd` writes them again at every start ([`write_copies`]).
 
 use std::fs::{self, File, OpenOptions};
@@ -93,8 +99,60 @@ fn read_file(path: &Path) -> io::Result<Zeroizing<String>> {
     })
 }
 
-/// C4 step 1: each `NAME.new` of `record`.
-pub(crate) fn write_new(dir: &Path, record: &Record) -> io::Result<()> {
+/// A step of a save: where the host tests inject a fault ([`save_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Writing `NAME.new`.
+    New(&'static str),
+    /// Making and syncing the marker.
+    Mark,
+    /// Renaming `NAME.new` over `NAME`.
+    Rename(&'static str),
+    /// Removing the marker.
+    Unmark,
+}
+
+/// No fault: what Sumi runs.
+fn no_fault(_: Step) -> io::Result<()> {
+    Ok(())
+}
+
+/// Which side of the marker a save failed on (ruling R76): what `accountd` may do next.
+#[derive(Debug)]
+pub enum SaveError {
+    /// Before the marker was made: no `NAME.new` is left (as far as they could be removed),
+    /// and [`load`] reads the last record saved. `accountd` may go back to it and carry on.
+    BeforeMarker(io::Error),
+    /// At or after making the marker (or finishing a marker an earlier save left): [`load`]
+    /// reads the last record saved or this one. Only a new start ([`load`]) knows which.
+    AfterMarker(io::Error),
+}
+
+impl SaveError {
+    /// The error the save failed with.
+    pub fn io(&self) -> &io::Error {
+        match self {
+            SaveError::BeforeMarker(e) | SaveError::AfterMarker(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let side = match self {
+            SaveError::BeforeMarker(_) => "before",
+            SaveError::AfterMarker(_) => "after",
+        };
+        write!(f, "{} ({side} the marker)", self.io())
+    }
+}
+
+/// C4 step 1: each `NAME.new` of `record`, `fault` asked before each.
+fn write_new_with(
+    dir: &Path,
+    record: &Record,
+    fault: &impl Fn(Step) -> io::Result<()>,
+) -> io::Result<()> {
     let texts: [&str; 4] = [
         &record.passwd,
         &record.group,
@@ -102,13 +160,21 @@ pub(crate) fn write_new(dir: &Path, record: &Record) -> io::Result<()> {
         &record.retired,
     ];
     for (name, text) in FILES.iter().zip(texts) {
+        fault(Step::New(name))?;
         write_file(&dir.join(new_name(name)), text.as_bytes(), PRIVATE)?;
     }
     Ok(())
 }
 
+/// C4 step 1 ([`write_new_with`], no fault).
+#[cfg(test)]
+pub(crate) fn write_new(dir: &Path, record: &Record) -> io::Result<()> {
+    write_new_with(dir, record, &no_fault)
+}
+
 /// C4 steps 2 and 3: the empty marker, synced (one commit of the whole pool on Kura).
-pub(crate) fn mark(dir: &Path) -> io::Result<()> {
+fn mark_with(dir: &Path, fault: &impl Fn(Step) -> io::Result<()>) -> io::Result<()> {
+    fault(Step::Mark)?;
     let marker = OpenOptions::new()
         .write(true)
         .create(true)
@@ -118,35 +184,69 @@ pub(crate) fn mark(dir: &Path) -> io::Result<()> {
     marker.sync_all()
 }
 
+/// C4 steps 2 and 3 ([`mark_with`], no fault).
+#[cfg(test)]
+pub(crate) fn mark(dir: &Path) -> io::Result<()> {
+    mark_with(dir, &no_fault)
+}
+
 /// C4 steps 4 and 5, and the start's recovery: each `NAME.new` there renamed over `NAME`, then
 /// the marker removed.
-pub(crate) fn finish(dir: &Path) -> io::Result<()> {
+fn finish_with(dir: &Path, fault: &impl Fn(Step) -> io::Result<()>) -> io::Result<()> {
     for name in FILES {
         let new = dir.join(new_name(name));
         if present(&new)? {
+            fault(Step::Rename(name))?;
             fs::rename(&new, dir.join(name))?;
         }
     }
+    fault(Step::Unmark)?;
     remove(&dir.join(MARKER))
 }
 
-/// Saves `record` in `dir` by C4's sequence (see the module docs). An error leaves the last
-/// record saved as the one [`load`] reads, or `record` once the marker was synced.
-pub fn save(dir: &Path, record: &Record) -> io::Result<()> {
-    write_new(dir, record)?;
-    mark(dir)?;
-    finish(dir)
+/// Removes every `NAME.new` (a stray of a save cut, or failed, before its marker).
+fn remove_strays(dir: &Path) -> io::Result<()> {
+    for name in FILES {
+        remove(&dir.join(new_name(name)))?;
+    }
+    Ok(())
+}
+
+/// Saves `record` in `dir` by C4's sequence (see the module docs). A marker an earlier save
+/// left is finished first (ruling R76), so this save's `.new` files never lie beside another
+/// record's under a marker. A failure before this save's marker removes its `.new` files. The
+/// error says which side of the marker it failed on ([`SaveError`]).
+pub fn save(dir: &Path, record: &Record) -> Result<(), SaveError> {
+    save_with(dir, record, &no_fault)
+}
+
+/// [`save`], with `fault` asked before each step (the host tests' faults).
+pub(crate) fn save_with(
+    dir: &Path,
+    record: &Record,
+    fault: &impl Fn(Step) -> io::Result<()>,
+) -> Result<(), SaveError> {
+    // A marker left behind: its record is the one a start would read. Finished, or this save
+    // is a failure after a marker.
+    if present(&dir.join(MARKER)).map_err(SaveError::AfterMarker)? {
+        finish_with(dir, fault).map_err(SaveError::AfterMarker)?;
+    }
+    if let Err(e) = write_new_with(dir, record, fault) {
+        // No marker: what was written is a stray (a start would remove it too).
+        let _ = remove_strays(dir);
+        return Err(SaveError::BeforeMarker(e));
+    }
+    mark_with(dir, fault).map_err(SaveError::AfterMarker)?;
+    finish_with(dir, fault).map_err(SaveError::AfterMarker)
 }
 
 /// The record in `dir` after the start's recovery (see the module docs): `None` if there is
 /// none (no `passwd`: a pool made before phase 10 stage 3's seed, or one in RAM).
 pub fn load(dir: &Path) -> io::Result<Option<Texts>> {
     if present(&dir.join(MARKER))? {
-        finish(dir)?;
+        finish_with(dir, &no_fault)?;
     } else {
-        for name in FILES {
-            remove(&dir.join(new_name(name)))?;
-        }
+        remove_strays(dir)?;
     }
     if !present(&dir.join(FILES[0]))? {
         return Ok(None);
@@ -257,6 +357,91 @@ mod tests {
         );
         assert_eq!(load(&dir).unwrap(), Some(record(1004)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fault at `at`: the error a full disk gives.
+    fn fault_at(at: Step) -> impl Fn(Step) -> io::Result<()> {
+        move |step| {
+            if step == at {
+                Err(io::Error::from(ErrorKind::StorageFull))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// The `.new` files in `dir`.
+    fn strays(dir: &Path) -> Vec<String> {
+        names(dir)
+            .into_iter()
+            .filter(|n| n.ends_with(".new"))
+            .collect()
+    }
+
+    /// Ruling R76 (review of Task 12, Important 1): a save that failed after its marker (A's
+    /// `.new` files and the marker left), then a save of B cut part-way: the record read is A
+    /// or B, never a mix of the two.
+    #[test]
+    fn a_marker_left_behind_never_mixes_two_records() {
+        let dir = temp("left");
+        save(&dir, &record(1003)).unwrap();
+        // A's save: `.new` files and the marker, then its renames failed.
+        let a = save_with(&dir, &record(1004), &fault_at(Step::Rename("passwd")));
+        assert!(matches!(a, Err(SaveError::AfterMarker(_))), "{a:?}");
+        // B's save, failed (or cut) after two of its files.
+        let b = save_with(&dir, &record(1005), &fault_at(Step::New("hashes")));
+        assert!(matches!(b, Err(SaveError::BeforeMarker(_))), "{b:?}");
+        let got = load(&dir).unwrap().unwrap();
+        assert!(got == record(1004) || got == record(1005), "a mix: {got:?}");
+        assert_eq!(got, record(1004), "A was finished before B began");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ruling R76: a save that fails before its marker says so and leaves no `.new` file; the
+    /// last record is the one read.
+    #[test]
+    fn a_failure_before_the_marker_leaves_nothing() {
+        for at in [
+            Step::New("passwd"),
+            Step::New("hashes"),
+            Step::New("retired"),
+        ] {
+            let dir = temp("before-fail");
+            save(&dir, &record(1003)).unwrap();
+            let e = save_with(&dir, &record(1004), &fault_at(at));
+            assert!(
+                matches!(e, Err(SaveError::BeforeMarker(_))),
+                "{at:?}: {e:?}"
+            );
+            assert_eq!(strays(&dir), Vec::<String>::new(), "{at:?}");
+            assert_eq!(names(&dir), SAVED, "{at:?}");
+            assert_eq!(load(&dir).unwrap(), Some(record(1003)), "{at:?}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Ruling R76: a save that fails at or after its marker says so; the record read then is
+    /// the old or the new one, whole.
+    #[test]
+    fn a_failure_after_the_marker_says_so() {
+        for at in [
+            Step::Mark,
+            Step::Rename("passwd"),
+            Step::Rename("retired"),
+            Step::Unmark,
+        ] {
+            let dir = temp("after-fail");
+            save(&dir, &record(1003)).unwrap();
+            let e = save_with(&dir, &record(1004), &fault_at(at));
+            assert!(matches!(e, Err(SaveError::AfterMarker(_))), "{at:?}: {e:?}");
+            let got = load(&dir).unwrap().unwrap();
+            assert!(
+                got == record(1003) || got == record(1004),
+                "{at:?}: a mix: {got:?}"
+            );
+            assert_eq!(names(&dir), SAVED, "{at:?}");
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The copies are the record's `passwd` and `group`, readable by anyone (an extra test).

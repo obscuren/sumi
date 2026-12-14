@@ -16,9 +16,11 @@
 //!    its uid) and `accountd` exits; so does a storage it cannot read or write at start. With
 //!    storage it writes the public copies `/etc/passwd` and `/etc/group` (`0o644`) at start.
 //!    After each change it renders its record ([`Record`]), saves it by C4's sequence (one
-//!    commit), writes the copies, and only then answers; a save that fails is logged and
-//!    answered `IO`, and the change is undone (the accounts are loaded again from the last
-//!    record saved). When its storage's server is gone (`kurafsd` restarted: the start handle
+//!    commit), writes the copies, and only then answers. A save that fails is answered `IO`
+//!    (ruling R76): one that failed before its marker is logged and the change undone (the
+//!    accounts are loaded again from the last record saved); one that failed at or after it
+//!    leaves the disk holding the old record or the new one, so `accountd` logs it and exits,
+//!    and its restart loads whichever it is. When its storage's server is gone (`kurafsd` restarted: the start handle
 //!    `storage` is closed, and the volume in its view is dead), it logs it once and exits, so
 //!    that `restart = always` starts it again with the volume `kurafsd` serves now (ruling
 //!    R75).
@@ -57,7 +59,8 @@
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 2 the files would not load; 3 no port, timer,
 //! server, worker or Argon2 memory; 4 the port failed; 5 the storage could not be read or
-//! written at start, or its server is gone.
+//! written at start, its server is gone, a save failed at or after its marker, or the last
+//! record saved would not load back.
 //!
 //! [`Accounts::load`]: sumi_accounts::Accounts::load
 //! [`Record`]: sumi_accounts::Record
