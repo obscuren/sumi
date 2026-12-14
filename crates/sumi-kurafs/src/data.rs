@@ -21,13 +21,14 @@
 //!
 //! # Dirty data
 //!
-//! A write or `set_size` changes the file's inode (size, mtime, ctime) in the volume tree at
-//! once, and its bytes in memory: the 4 KiB pages it touches become *dirty* (a [`Dirt`] per file,
-//! kept on its volume), and reads see them. When a page first becomes dirty, what it holds is
-//! read (from its extent, the inline item, or zeros for a hole) and the extent or inline item
-//! leaves the tree, its blocks released by the next commit (below). A page inside a BIG extent
-//! makes the whole window dirty: the extent is read once and all 32 of its pages kept (decision
-//! 1), so a commit never reads file data, and no dirty page is ever also under an extent.
+//! A write or `set_size` changes the file's inode (size, mtime, ctime, and 1 more `data_gen`,
+//! R87) in the volume tree at once, and its bytes in memory: the 4 KiB pages it touches become
+//! *dirty* (a [`Dirt`] per file, kept on its volume), and reads see them. When a page first
+//! becomes dirty, what it holds is read (from its extent, the inline item, or zeros for a hole)
+//! and the extent or inline item leaves the tree, its blocks released by the next commit
+//! (below). A page inside a BIG extent makes the whole window dirty: the extent is read once and
+//! all 32 of its pages kept (decision 1), so a commit never reads file data, and no dirty page
+//! is ever also under an extent.
 //! Everything a call reads is read before it changes anything: a damaged or unreadable extent
 //! fails the call with nothing changed. A page wholly overwritten is not read.
 //!
@@ -421,7 +422,8 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Writes `data` into file `obj` at `offset`, all of it or nothing: `TooBig` if it would
-    /// pass `MAX_FILE`, `IsDir` for a directory. Sets its `mtime` and `ctime` to `now_ns`.
+    /// pass `MAX_FILE`, `IsDir` for a directory. Sets its `mtime` and `ctime` to `now_ns` and
+    /// adds 1 to its `data_gen` (R87). A zero-length write changes nothing (P13).
     pub fn write(
         &mut self,
         vol: VolId,
@@ -448,13 +450,14 @@ impl<D: Disk> Pool<D> {
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
+        inode.data_gen = inode.data_gen.wrapping_add(1);
         let r = self.apply(st, &inode, None, Some((offset, data)));
         self.settled(r.map(|()| data.len()))
     }
 
     /// Makes file `obj` `size` bytes long: what was past a smaller size is gone, a larger one
     /// reads zeros up to it (`TooBig` past `MAX_FILE`). Sets its `mtime` and `ctime` to
-    /// `now_ns` when the size changes.
+    /// `now_ns` and adds 1 to its `data_gen` (R87) when the size changes.
     pub fn set_size(
         &mut self,
         vol: VolId,
@@ -490,6 +493,7 @@ impl<D: Disk> Pool<D> {
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
+        inode.data_gen = inode.data_gen.wrapping_add(1);
         let r = self.apply(st, &inode, cut, None);
         self.settled(r)
     }

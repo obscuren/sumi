@@ -211,6 +211,23 @@ fn stat_ids_are_stable() {
 }
 
 #[test]
+fn stat_tells_the_data_gen() {
+    let World { mut fs, home, .. } = world();
+    let f = put(&mut fs, home, "test/f", &test(), b"one").unwrap();
+    assert_eq!(fs.stat(f).unwrap().data_gen, 1);
+    fs.write(f, 0, b"two", NOW).unwrap();
+    fs.set_size(f, 1, NOW).unwrap();
+    assert_eq!(fs.stat(f).unwrap().data_gen, 3);
+    fs.set_mode(home, "test/f", 0o700, &test(), NOW).unwrap();
+    let mut fs = reopen(fs);
+    assert_eq!(fs.stat(f).unwrap().data_gen, 3);
+    // /home itself and a directory are never written.
+    assert_eq!(fs.stat(home).unwrap().data_gen, 0);
+    let dir = fs.lookup(home, "test", &test()).unwrap();
+    assert_eq!(fs.stat(dir).unwrap().data_gen, 0);
+}
+
+#[test]
 fn cookies_survive_changes() {
     let World { mut fs, tmp, .. } = world();
     let all: Vec<String> = (0..40).map(|i| format!("name-{i:02}")).collect();

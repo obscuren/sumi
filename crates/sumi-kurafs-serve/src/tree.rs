@@ -63,6 +63,9 @@ pub struct Stat {
     /// The pool UUID's first 8 bytes (little-endian) XOR (volume id << 32); `/home` itself
     /// is volume 0.
     pub service_id: u64,
+    /// The file's data generation (R87): with the volume and `file_id` it names a version of
+    /// the file's bytes. 0 for a directory and for `/home` itself.
+    pub data_gen: u64,
 }
 
 /// A directory entry as [`Fs::read_dir`] lists it: its name and kind.
@@ -569,6 +572,7 @@ impl<D: Disk> Fs<D> {
                 mtime_ns: 0,
                 file_id: ROOT_OBJ.0,
                 service_id: self.service_id(VolId(0)),
+                data_gen: 0,
             });
         };
         let st = self.pool.stat(vol, obj).map_err(status)?;
@@ -581,6 +585,7 @@ impl<D: Disk> Fs<D> {
             mtime_ns: st.mtime_ns,
             file_id: obj.0,
             service_id: self.service_id(vol),
+            data_gen: st.data_gen,
         })
     }
 

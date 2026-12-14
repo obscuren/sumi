@@ -78,6 +78,8 @@ struct MObj {
     btime: u64,
     /// A file's bytes, shared by the models of the commits that have them.
     data: Rc<Vec<u8>>,
+    /// What every write and size change adds 1 to (R87).
+    data_gen: u64,
 }
 
 impl MObj {
@@ -91,6 +93,7 @@ impl MObj {
             ctime: now,
             btime: now,
             data: Rc::new(Vec::new()),
+            data_gen: 0,
         }
     }
 }
@@ -142,6 +145,7 @@ impl MVol {
             mtime_ns: m.mtime,
             ctime_ns: m.ctime,
             btime_ns: m.btime,
+            data_gen: m.data_gen,
         }
     }
 
@@ -955,6 +959,7 @@ impl Soak<'_> {
                     f.resize(end, 0);
                 }
                 f[off as usize..end].copy_from_slice(&data);
+                m.data_gen += 1;
                 m.mtime = now;
                 m.ctime = now;
             }
@@ -991,6 +996,7 @@ impl Soak<'_> {
                 let m = self.m.get_mut(&v).unwrap().objs.get_mut(&o).unwrap();
                 if to != size {
                     Rc::make_mut(&mut m.data).resize(to as usize, 0);
+                    m.data_gen += 1;
                     m.mtime = now;
                     m.ctime = now;
                 }
