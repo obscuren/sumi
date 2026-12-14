@@ -10,6 +10,8 @@ use sumi_proto::{BAD_MESSAGE, BAD_PATH, EXISTS, NOT_EMPTY, NOT_FOUND, kind};
 use sumi_ramfs::{CREATE_MODE, HOME_MODE, SKEL_DIR_MODE, Who};
 
 use super::*;
+use crate::homes::WALK_PAGES;
+use crate::tree::PAGE_ENTRIES;
 use crate::{Node, SkelEntry};
 
 const INIT: &[u8] = b"# Fude's start file\nalias ll='ls -l'\n";
@@ -336,4 +338,80 @@ fn storage_is_made_once() {
     let most = "a-0".repeat(10) + "zz";
     assert_eq!(most.len(), 32);
     fs.open_storage(&most, NOW).unwrap();
+}
+
+/// `n` files named `f0`, `f1`, … owned by `uid`, in the directory `dir` of volume `vol`,
+/// committed every 64 (as `kurafsd`'s `BATCH_OPS`).
+fn fill(
+    fs: &mut Fs<SimDisk>,
+    vol: sumi_kurafs::VolId,
+    dir: sumi_kurafs::ObjId,
+    n: usize,
+    uid: u32,
+) {
+    let o = Owner {
+        uid,
+        gid: uid,
+        mode: 0o644,
+    };
+    for i in 0..n {
+        let name = std::format!("f{i}");
+        fs.pool_mut()
+            .create(vol, dir, name.as_bytes(), ObjKind::File, o, NOW)
+            .unwrap();
+        if i % 64 == 63 {
+            fs.pool_mut().commit(NOW).unwrap();
+        }
+    }
+    fs.pool_mut().commit(NOW).unwrap();
+}
+
+/// The directory pages [`Fs::owns_any`] reads to find uid 1005's files, `n` of them in one
+/// directory of `/tmp`.
+fn pages_to_find(n: usize) -> usize {
+    let World { mut fs, tmp, .. } = world();
+    let Node::In { vol, .. } = tmp else {
+        panic!("/tmp is a volume");
+    };
+    let sys = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    let big = fs
+        .pool_mut()
+        .create(vol, ROOT_OBJ, b"big", ObjKind::Dir, sys, NOW)
+        .unwrap();
+    fill(&mut fs, vol, big, n, 1005);
+    WALK_PAGES.with(|p| p.set(0));
+    assert_eq!(fs.owns_any(1005), Ok(true));
+    WALK_PAGES.with(core::cell::Cell::get)
+}
+
+/// The final review's E: the walks never hold a whole directory (a user's huge one could make
+/// `kurafsd`'s infallible allocation abort on `useradd`): they read it a page at a time and
+/// stop once the answer is known. Finding a uid among the first page of a directory of five
+/// pages reads no more pages than finding it as the only entry.
+#[test]
+fn owns_any_stops_at_the_page_that_answers() {
+    let one = pages_to_find(1);
+    let many = pages_to_find(4 * PAGE_ENTRIES + 1);
+    assert_eq!(many, one);
+}
+
+/// The final review's E, for `REMOVE_HOME`: a home whose root holds five pages of the user's
+/// files is found more than the skeleton on its root's first page.
+#[test]
+fn remove_home_reads_one_page_of_a_full_home() {
+    let World { mut fs, .. } = world();
+    let skel = skel();
+    fs.make_home("bob", 1003, 1003, &skel, false, NOW).unwrap();
+    let vol = fs.pool_mut().volume("home/bob").unwrap().unwrap();
+    fill(&mut fs, vol, ROOT_OBJ, 4 * PAGE_ENTRIES + 1, 1003);
+    WALK_PAGES.with(|p| p.set(0));
+    assert_eq!(
+        fs.remove_home("bob", 1003, false, &skel, NOW),
+        Err(NOT_EMPTY)
+    );
+    assert_eq!(WALK_PAGES.with(core::cell::Cell::get), 1);
 }

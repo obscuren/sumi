@@ -17,8 +17,10 @@
 //!   root `0/0/0o700`, made the first time it is asked for.
 //!
 //! The walks ([`Fs::owns_any`], the skeleton check) keep a stack of their own, never
-//! recursion, so a deep tree cannot fault the service. Each costs a walk of what it reads: a
-//! full walk of the `File` volumes per `useradd`, fine at this size (a Minor for large pools).
+//! recursion, so a deep tree cannot fault the service; they read a directory a page at a time,
+//! never whole, and stop once the answer is known (`Fs::page`). Each costs a walk of what it
+//! reads: a full walk of the `File` volumes per `useradd`, fine at this size (a Minor for large
+//! pools).
 
 use alloc::format;
 use alloc::string::String;
@@ -45,6 +47,12 @@ const STORAGE_ROOT: Owner = Owner {
 };
 /// The bytes of a skeleton file compared at a time.
 const COMPARE_BYTES: usize = 4096;
+
+#[cfg(test)]
+std::thread_local! {
+    /// The directory pages the walks read on this thread (what the host tests measure).
+    pub(crate) static WALK_PAGES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 /// One entry of the skeleton a new home gets (`/boot/share/skel`, read once by `kurafsd`): a
 /// directory, or a file and its bytes, at `path` below the home. The directories above an
@@ -111,38 +119,57 @@ impl<D: Disk> Fs<D> {
         }
     }
 
-    /// Every entry of the directory `dir` of volume `vol`, page by page.
-    fn entries(&mut self, vol: VolId, dir: ObjId) -> Result<Vec<DirEntry>, Status> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        loop {
-            let page = self
-                .pool
-                .read_dir(vol, dir, start, PAGE_ENTRIES)
-                .map_err(status)?;
-            out.extend(page.entries);
-            // Each page moves on; one that does not would be damage (as `Fs::read_dir`).
-            match page.next {
-                None => return Ok(out),
-                Some(next) if next > start => start = next,
-                Some(_) => return Err(IO),
-            }
+    /// One page of the directory `dir` of volume `vol` from the cursor `start`, and the next
+    /// page's cursor (`None` at the end). The walks read a directory a page at a time and hold
+    /// no more of it (a user's huge directory, held whole, could make an allocation that cannot
+    /// fail softly abort `kurafsd`); each page first asks the heap for room
+    /// ([`sumi_ramfs::heap_room`]: `NO_SPACE`, never an abort).
+    fn page(
+        &mut self,
+        vol: VolId,
+        dir: ObjId,
+        start: u64,
+    ) -> Result<(Vec<DirEntry>, Option<u64>), Status> {
+        sumi_ramfs::heap_room()?;
+        let page = self
+            .pool
+            .read_dir(vol, dir, start, PAGE_ENTRIES)
+            .map_err(status)?;
+        #[cfg(test)]
+        WALK_PAGES.with(|n| n.set(n.get() + 1));
+        // Each page moves on; one that does not would be damage (as `Fs::read_dir`).
+        match page.next {
+            Some(next) if next <= start => Err(IO),
+            next => Ok((page.entries, next)),
         }
     }
 
     /// Whether `uid` owns any object in any `File` volume (module header): the volumes'
-    /// roots and everything below them, walked.
+    /// roots and everything below them, walked a page at a time (`Fs::page`) until the
+    /// first object found.
     pub fn owns_any(&mut self, uid: u32) -> Result<bool, Status> {
         let vols = self.pool.volumes().map_err(status)?;
         for v in vols.into_iter().filter(|v| v.kind == VolumeKind::File) {
-            let mut stack = Vec::from([ROOT_OBJ]);
-            while let Some(obj) = stack.pop() {
-                let st = self.pool.stat(v.id, obj).map_err(status)?;
-                if st.uid == uid {
-                    return Ok(true);
+            if self.pool.stat(v.id, ROOT_OBJ).map_err(status)?.uid == uid {
+                return Ok(true);
+            }
+            // The directories being read, each with the cursor of its next page.
+            let mut stack = Vec::from([(ROOT_OBJ, 0u64)]);
+            while let Some(&(dir, start)) = stack.last() {
+                let (entries, next) = self.page(v.id, dir, start)?;
+                if let (Some(next), Some(top)) = (next, stack.last_mut()) {
+                    top.1 = next;
+                } else {
+                    stack.pop();
                 }
-                if st.kind == ObjKind::Dir {
-                    stack.extend(self.entries(v.id, obj)?.into_iter().map(|e| e.obj));
+                for e in entries {
+                    let st = self.pool.stat(v.id, e.obj).map_err(status)?;
+                    if st.uid == uid {
+                        return Ok(true);
+                    }
+                    if st.kind == ObjKind::Dir {
+                        stack.push((e.obj, 0));
+                    }
                 }
             }
         }
@@ -279,25 +306,30 @@ impl<D: Disk> Fs<D> {
     fn is_skeleton_only(&mut self, vol: VolId, skel: &[SkelEntry]) -> Result<bool, Status> {
         let mut stack: Vec<(ObjId, String)> = Vec::from([(ROOT_OBJ, String::new())]);
         while let Some((dir, rel)) = stack.pop() {
-            for e in self.entries(vol, dir)? {
-                let Ok(name) = core::str::from_utf8(&e.name) else {
-                    return Ok(false);
-                };
-                let path = if rel.is_empty() {
-                    String::from(name)
-                } else {
-                    format!("{rel}/{name}")
-                };
-                match e.kind {
-                    ObjKind::Dir if is_skel_dir(skel, &path) => stack.push((e.obj, path)),
-                    ObjKind::File => {
-                        let want = skel.iter().find(|s| !s.dir && s.path == path);
-                        match want {
-                            Some(s) if self.file_is(vol, e.obj, &s.data)? => {}
-                            _ => return Ok(false),
+            let mut at = Some(0);
+            while let Some(start) = at {
+                let (entries, next) = self.page(vol, dir, start)?;
+                at = next;
+                for e in entries {
+                    let Ok(name) = core::str::from_utf8(&e.name) else {
+                        return Ok(false);
+                    };
+                    let path = if rel.is_empty() {
+                        String::from(name)
+                    } else {
+                        format!("{rel}/{name}")
+                    };
+                    match e.kind {
+                        ObjKind::Dir if is_skel_dir(skel, &path) => stack.push((e.obj, path)),
+                        ObjKind::File => {
+                            let want = skel.iter().find(|s| !s.dir && s.path == path);
+                            match want {
+                                Some(s) if self.file_is(vol, e.obj, &s.data)? => {}
+                                _ => return Ok(false),
+                            }
                         }
+                        _ => return Ok(false),
                     }
-                    _ => return Ok(false),
                 }
             }
         }
