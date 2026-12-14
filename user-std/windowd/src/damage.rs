@@ -15,9 +15,23 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
         return Damage { rects: vec![full] };
     };
     let mut rects = Vec::with_capacity(2);
-    if old.image != new.image || old.focused != new.focused {
-        for image in [old.image, new.image].into_iter().flatten() {
-            add(&mut rects, full, image.geometry.outer());
+    let active = |s: &Scene| {
+        if s.focused {
+            s.layers.top().map(|l| l.image.surface)
+        } else {
+            None
+        }
+    };
+    let (from, to) = (active(&old), active(&new));
+    for (a, b) in old.layers.slots.iter().zip(&new.layers.slots) {
+        if a != b
+            || (from != to
+                && a.as_ref()
+                    .is_some_and(|l| Some(l.image.surface) == from || Some(l.image.surface) == to))
+        {
+            for layer in [a, b].into_iter().flatten() {
+                add(&mut rects, full, layer.image.geometry.outer());
+            }
         }
     }
     if old.cursor() != new.cursor() || old.buttons != new.buttons {

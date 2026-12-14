@@ -6,9 +6,13 @@ const STRIP_PIXELS: usize = 16 * 1024;
 pub struct Candidate {
     pixels: Vec<u32>,
     offset: usize,
+    pub(crate) alpha: bool,
 }
 impl Candidate {
     pub fn new(r: Rect) -> Result<Self, Status> {
+        Self::with_alpha(r, false)
+    }
+    pub fn with_alpha(r: Rect, alpha: bool) -> Result<Self, Status> {
         if !(1..=800).contains(&r.w) || !(1..=600).contains(&r.h) {
             return Err(BAD_MESSAGE);
         }
@@ -16,7 +20,11 @@ impl Candidate {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(len).map_err(|_| NO_SPACE)?;
         pixels.resize(len, 0);
-        Ok(Self { pixels, offset: 0 })
+        Ok(Self {
+            pixels,
+            offset: 0,
+            alpha,
+        })
     }
     pub fn step(
         &mut self,
@@ -37,9 +45,11 @@ impl Candidate {
             )
         };
         read((self.offset * 4) as u64, bytes)?;
-        for pixel in strip {
-            let [b, g, r, _] = pixel.to_le_bytes();
-            *pixel = fmt.pixel(r, g, b);
+        if !self.alpha {
+            for pixel in strip {
+                let [b, g, r, _] = pixel.to_le_bytes();
+                *pixel = fmt.pixel(r, g, b);
+            }
         }
         self.offset = end;
         Ok(end == self.pixels.len())
@@ -68,6 +78,29 @@ mod tests {
         green_shift: 24,
         blue_shift: 8,
     };
+    #[test]
+    fn only_alpha_candidates_retain_the_fourth_byte() {
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        for alpha in [false, true] {
+            let mut c = Candidate::with_alpha(r, alpha).unwrap();
+            assert!(
+                c.step(F, |_, b| {
+                    b.copy_from_slice(&[0x03, 0x04, 0x05, 0x80]);
+                    Ok(())
+                })
+                .unwrap()
+            );
+            assert_eq!(
+                c.finish().unwrap(),
+                [if alpha { 0x80050403 } else { F.pixel(5, 4, 3) }]
+            );
+        }
+    }
     #[test]
     fn failed_later_read_never_publishes_a_prefix() {
         let mut c = Candidate::new(rect()).unwrap();

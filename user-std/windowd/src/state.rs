@@ -86,14 +86,19 @@ pub struct Surface<H> {
     pub id: u64,
     pub geometry: Geometry,
     pub serial: u64,
-    buffers: Vec<(u64, H, u32, u32)>,
+    buffers: Vec<(u64, H, u32, u32, u8)>,
+    features: u64,
     last_buffer: u64,
     last_commit: u64,
     pub pending: Option<Pending>,
 }
 impl<H> Surface<H> {
     pub fn new(id: u64, geometry: Geometry) -> Self {
+        Self::negotiated(id, geometry, 0)
+    }
+    pub fn negotiated(id: u64, geometry: Geometry, features: u64) -> Self {
         Self {
+            features,
             id,
             geometry,
             serial: 1,
@@ -109,7 +114,11 @@ impl<H> Surface<H> {
         make: impl FnOnce(u64) -> Result<H, Status>,
     ) -> Result<Registered, Status> {
         let r = self.geometry.content;
-        if req.format != XRGB8888 || (req.width, req.height) != (r.w, r.h) || r.w > 800 || r.h > 600
+        if (req.format != XRGB8888
+            && !(req.format == ARGB8888 && self.features & FEATURE_ALPHA != 0))
+            || (req.width, req.height) != (r.w, r.h)
+            || r.w > 800
+            || r.h > 600
         {
             return Err(BAD_MESSAGE);
         }
@@ -118,7 +127,7 @@ impl<H> Surface<H> {
             || self
                 .buffers
                 .iter()
-                .filter(|(_, _, w, h)| (*w, *h) == (r.w, r.h))
+                .filter(|(_, _, w, h, _)| (*w, *h) == (r.w, r.h))
                 .count()
                 >= 2
         {
@@ -126,12 +135,19 @@ impl<H> Surface<H> {
         }
         let buffer = self.last_buffer.checked_add(1).ok_or(NO_SPACE)?;
         let h = make(u64::from(r.w) * u64::from(r.h) * 4)?;
-        self.buffers.push((buffer, h, r.w, r.h));
+        self.buffers.push((buffer, h, r.w, r.h, req.format));
         self.last_buffer = buffer;
         Ok(Registered {
             buffer,
             stride_bytes: r.w * 4,
         })
+    }
+    pub fn format(&self, id: u64) -> Result<u8, Status> {
+        self.buffers
+            .iter()
+            .find(|b| b.0 == id)
+            .map(|b| b.4)
+            .ok_or(NOT_FOUND)
     }
     pub fn unregister(&mut self, id: u64) -> Result<(), Status> {
         if self
@@ -160,7 +176,7 @@ impl<H> Surface<H> {
         if c.serial != self.serial {
             return Err(sumi_proto::UNAVAILABLE);
         }
-        let (_, h, w, height) = self
+        let (_, h, w, height, _) = self
             .buffers
             .iter()
             .find(|b| b.0 == c.buffer)

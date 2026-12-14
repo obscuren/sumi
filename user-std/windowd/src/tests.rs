@@ -1,5 +1,6 @@
 use super::*;
 mod interaction;
+mod layers;
 fn batch(epoch: u64, events: &[(u16, u16, i32)]) -> SeatInput {
     use sumi_proto::screen::{Input, ScreenInput};
     SeatInput {
@@ -128,7 +129,7 @@ fn seeded_incremental_pixels_match_full_reconstruction() {
             ack(&mut d, frame, true);
         }
         let mut oracle = vec![123; pixels.len()];
-        d.scene.unwrap().draw(
+        d.scene.unwrap().draw::<false>(
             &l,
             &mut oracle,
             sumi_proto::screen::Rect {
@@ -137,8 +138,7 @@ fn seeded_incremental_pixels_match_full_reconstruction() {
                 w: l.width,
                 h: l.height,
             },
-            &[],
-            "",
+            &d.store,
             #[cfg(feature = "desktop-tests")]
             &d.fixture,
         );
@@ -343,6 +343,25 @@ mod application {
         assert_eq!((b.buffer, b.stride_bytes), (1, 1920));
     }
     #[test]
+    fn alpha_requires_negotiation_and_is_stored_per_buffer() {
+        let mut s = Surface::negotiated(1, geometry(), FEATURE_ALPHA);
+        let id = s
+            .register(
+                &RegisterBuffer {
+                    format: ARGB8888,
+                    ..buffer()
+                },
+                Ok,
+            )
+            .unwrap()
+            .buffer;
+        assert_eq!(s.format(id), Ok(ARGB8888));
+        let other = s.register(&buffer(), Ok).unwrap().buffer;
+        assert_eq!(s.format(other), Ok(XRGB8888));
+        s.unregister(id).unwrap();
+        assert!(s.format(id).is_err());
+    }
+    #[test]
     fn resize_never_owns_four_buffers_and_drops_every_handle_once() {
         use std::cell::Cell;
         struct Count<'a>(&'a Cell<u32>);
@@ -507,7 +526,7 @@ mod application {
             }
             let frame = d.paint(&l, &mut pixels[1..=271 * 191]).unwrap().unwrap();
             let mut full = vec![0xfeedface; pixels.len()];
-            d.scene.unwrap().draw(
+            d.scene.unwrap().draw::<false>(
                 &l,
                 &mut full[1..=271 * 191],
                 Rect {
@@ -516,8 +535,7 @@ mod application {
                     w: 257,
                     h: 191,
                 },
-                &d.content,
-                &d.title,
+                &d.store,
                 #[cfg(feature = "desktop-tests")]
                 &[],
             );

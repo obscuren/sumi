@@ -214,7 +214,9 @@ pub mod fixture;
 
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
-pub const FEATURES: u64 = 0;
+pub const FEATURE_ALPHA: u64 = 1;
+pub const FEATURES: u64 = FEATURE_ALPHA;
+pub const ARGB8888: u8 = 2;
 pub const RIGHTS: u64 = 1; // create one ordinary surface
 pub const NORMAL: u8 = 1;
 pub const XRGB8888: u8 = 1;
@@ -225,7 +227,7 @@ message!(Welcome, 0x1200, false, 0, {
     max_width: u32, max_height: u32, max_buffers: u8
 }, v => v.major == MAJOR
     && v.minor == MINOR
-    && v.features == FEATURES
+    && v.features & !FEATURES == 0
     && v.rights == RIGHTS
     && v.generation != 0
     && valid_size(v.max_width, v.max_height)
@@ -242,7 +244,7 @@ message!(Configure, 0x1202, true, 0, {
     && v.state == NORMAL);
 message!(RegisterBuffer, 0x1203, false, 1, {
     width: u32, height: u32, format: u8
-}, v => valid_size(v.width, v.height) && v.format == XRGB8888);
+}, v => valid_size(v.width, v.height) && matches!(v.format,XRGB8888|ARGB8888));
 message!(Registered, 0x1203, false, 1, {
     buffer: u64, stride_bytes: u32
 }, v => v.buffer != 0 && v.stride_bytes != 0 && v.stride_bytes.is_multiple_of(4));
@@ -279,7 +281,7 @@ impl Hello {
         Ok(Welcome {
             major: MAJOR,
             minor: MINOR,
-            features: FEATURES,
+            features: self.features & FEATURES,
             rights: RIGHTS,
             generation,
             max_width: 800,

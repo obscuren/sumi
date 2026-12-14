@@ -149,7 +149,10 @@ impl Live {
             }
             Commit::OP => {
                 let c = Commit::decode(msg)?;
-                let (source, candidate) = self.state.accept(&c, seat.epoch, Candidate::new)?;
+                let alpha = self.state.format(c.buffer)? == ARGB8888;
+                let (source, candidate) = self
+                    .state
+                    .accept(&c, seat.epoch, |r| Candidate::with_alpha(r, alpha))?;
                 let source = source.0;
                 self.offered = false;
                 self.redraw = false;
@@ -182,6 +185,7 @@ pub struct Client {
     key: u64,
     expires: u64,
     hello: bool,
+    features: u64,
     live: Option<Live>,
 }
 
@@ -197,6 +201,7 @@ impl Client {
             key,
             expires: deadline_after(8_000_000_000),
             hello: false,
+            features: 0,
             live: None,
         };
         let h = other.0;
@@ -248,6 +253,7 @@ impl Client {
             Hello::OP if !self.hello => {
                 let welcome = Hello::decode(msg)?.negotiate(self.binding.generation)?;
                 self.hello = true;
+                self.features = welcome.features;
                 wire(|b| welcome.encode(b))?
             }
             CreateSurface::OP if self.hello => {
@@ -260,7 +266,7 @@ impl Client {
                 endpoint = Some(peer);
                 let mut s = Live {
                     end,
-                    state: Surface::new(self.binding.launch, g),
+                    state: Surface::negotiated(self.binding.launch, g, self.features),
                     title: req.title,
                     work: None,
                     mapped: false,
@@ -518,11 +524,13 @@ impl Client {
                             commit: p.commit,
                             geometry: s.state.geometry,
                         };
-                        desk.publish(
+                        let alpha = work.candidate.alpha;
+                        desk.publish_format(
                             layout,
                             image,
                             &s.title,
                             work.candidate.finish().map_err(|_| Error::Invalid)?,
+                            alpha,
                         )
                         .map_err(|_| Error::Invalid)?;
                         s.read_ns = clock_get().saturating_sub(work.started);

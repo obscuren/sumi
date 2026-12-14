@@ -36,9 +36,8 @@ pub(super) struct Scene {
     pub x: u32,
     pub y: u32,
     pub focused: bool,
-    pub source: (u32, u32),
+    pub layers: crate::layers::Stack,
     pub buttons: u8,
-    pub image: Option<crate::state::Image>,
     #[cfg(feature = "desktop-tests")]
     pub marker: u8,
     #[cfg(feature = "desktop-tests")]
@@ -69,13 +68,12 @@ impl Scene {
             h: ARROW.len() as u32,
         }
     }
-    pub fn draw(
+    pub fn draw<const CULL: bool>(
         self,
         l: &AttachedDesktop,
         pixels: &mut [u32],
         r: Rect,
-        content: &[u32],
-        title: &str,
+        store: &crate::layers::Store,
         #[cfg(feature = "desktop-tests")] fixture: &[u32],
     ) {
         let fmt = sumi_blit::Format {
@@ -89,11 +87,15 @@ impl Scene {
         } else {
             (pack(PAPER), pack(INK))
         };
-        let (title_bg, title_fg) = if self.focused {
-            (TITLE_ACTIVE, TITLE_ACTIVE_TEXT)
-        } else {
-            (sumi_style::TITLE_INACTIVE, sumi_style::TITLE_INACTIVE_TEXT)
-        };
+        let mut visible = [None; crate::layers::CAPACITY];
+        for (l, out) in self
+            .layers
+            .iter()
+            .filter(|l| !CULL || self.layers.visible(l.image.surface))
+            .zip(visible.iter_mut())
+        {
+            *out = Some((l, &store[&l.image.surface]));
+        }
         let cursor = self.cursor();
         for y in r.y..r.y + r.h {
             let at = (y * l.stride) as usize;
@@ -119,9 +121,18 @@ impl Scene {
                     row[span.clone()].copy_from_slice(&fixture[start..start + span.len()]);
                 }
             }
-            if let Some(image) = self.image
-                && let Some(range) = span(r, image.geometry.outer(), y)
-            {
+            for &(layer, back) in visible.iter().map_while(Option::as_ref) {
+                let image = layer.image;
+                let Some(range) = span(r, image.geometry.outer(), y) else {
+                    continue;
+                };
+                let title = &back.title;
+                let (title_bg, title_fg) = if self.focused && self.layers.top() == Some(layer) {
+                    (TITLE_ACTIVE, TITLE_ACTIVE_TEXT)
+                } else {
+                    (sumi_style::TITLE_INACTIVE, sumi_style::TITLE_INACTIVE_TEXT)
+                };
+
                 let g = image.geometry;
                 let outer = g.outer();
                 let c = g.content;
@@ -132,9 +143,14 @@ impl Scene {
                     let rgb = match g.hit(x as u32, y) {
                         Hit::Content => {
                             let (sx, sy) = (x as u32 - c.x, y - c.y);
-                            let (w, h) = self.source;
+                            let (w, h) = layer.source;
                             row[x] = if sx < w && sy < h {
-                                content[(sy * w + sx) as usize]
+                                let p = back.pixels[(sy * w + sx) as usize];
+                                if layer.alpha {
+                                    crate::layers::over(fmt, p, row[x])
+                                } else {
+                                    p
+                                }
                             } else {
                                 pack(FACE)
                             };

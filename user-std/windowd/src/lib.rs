@@ -4,6 +4,8 @@ pub mod buffers;
 #[cfg(target_os = "sumi")]
 pub mod client;
 mod damage;
+mod layers;
+use layers::{Content, Layer, Store};
 pub mod interaction;
 use interaction::{Grab, Routing};
 #[cfg(any(test, target_os = "sumi"))]
@@ -35,8 +37,7 @@ pub struct Desk {
     presented: Option<Scene>,
     scene: Option<Scene>,
     suspended: bool,
-    content: Vec<u32>,
-    title: String,
+    store: Store,
     #[cfg(feature = "desktop-tests")]
     pub fixture: Vec<u32>,
     #[cfg(feature = "desktop-tests")]
@@ -48,7 +49,7 @@ impl Desk {
         self.scene.map_or((0, 0), |s| (s.x, s.y))
     }
     pub fn empty_presented(&self) -> bool {
-        self.outstanding.is_none() && self.presented.is_some_and(|s| s.image.is_none())
+        self.outstanding.is_none() && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
         self.grab = Grab::None;
@@ -58,45 +59,98 @@ impl Desk {
     }
     pub fn presented_window(&self) -> Option<(state::Geometry, u64, u32, u32, u8)> {
         let scene = self.presented?;
-        let i = scene.image?;
+        let i = scene.layers.top()?.image;
         Some((i.geometry, i.commit, scene.x, scene.y, scene.buttons))
     }
-    pub fn remove(&mut self) {
-        self.reset_grab();
-        if let Some(scene) = &mut self.scene {
-            scene.image = None;
-            scene.source = (0, 0);
-            scene.focused = false;
+    pub fn front(&self) -> Option<u64> {
+        Some(self.scene.as_ref()?.layers.top()?.image.surface)
+    }
+    pub fn visible(&self, id: u64) -> bool {
+        self.scene.as_ref().is_some_and(|s| s.layers.visible(id))
+    }
+    pub fn raise(&mut self, id: u64) -> bool {
+        let Some(s) = self.scene.as_mut() else {
+            return false;
+        };
+        if !s.layers.raise(id) {
+            return false;
         }
-        self.content = Vec::new();
-        self.title.clear();
+        s.focused = true;
+        self.reset_grab();
+        true
+    }
+    pub fn remove(&mut self) {
+        if let Some(id) = self.front() {
+            self.remove_surface(id);
+        }
+    }
+    pub fn remove_surface(&mut self, id: u64) {
+        if self.front() == Some(id) {
+            self.reset_grab();
+        }
+        if let Some(s) = &mut self.scene
+            && s.layers.remove(id)
+        {
+            if s.layers.top().is_none() {
+                s.focused = false;
+            }
+            self.store.remove(&id);
+        }
     }
     pub fn publish(
+        &mut self,
+        l: &AttachedDesktop,
+        image: state::Image,
+        title: &str,
+        pixels: Vec<u32>,
+    ) -> Result<(), Status> {
+        self.publish_format(l, image, title, pixels, false)
+    }
+    pub fn publish_format(
         &mut self,
         layout: &AttachedDesktop,
         image: state::Image,
         title: &str,
         pixels: Vec<u32>,
+        alpha: bool,
     ) -> Result<(), Status> {
         let c = image.geometry.content;
-        if pixels.len() != c.w as usize * c.h as usize {
+        if c.x < 4
+            || c.y < 28
+            || !(160..=800).contains(&c.w)
+            || !(100..=600).contains(&c.h)
+            || c.x > layout.width.saturating_sub(c.w + 4)
+            || c.y > layout.height.saturating_sub(c.h + 4)
+            || pixels.len() != c.w as usize * c.h as usize
+        {
             return Err(BAD_MESSAGE);
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
-        if scene.image.is_none() {
+        let empty = scene.layers.top().is_none();
+        if scene.layers.set(Layer {
+            image,
+            source: (c.w, c.h),
+            alpha,
+        })? {
+            self.grab = Grab::None;
             scene.focused = true;
-            let r = image.geometry.outer();
-            scene.x = r.x + r.w / 2;
-            scene.y = r.y + 12;
+            if empty {
+                let r = image.geometry.outer();
+                scene.x = r.x + r.w / 2;
+                scene.y = r.y + 12;
+            }
         }
         #[cfg(feature = "desktop-tests")]
         {
             scene.marker = 0;
         }
-        scene.source = (c.w, c.h);
-        scene.image = Some(image);
-        self.title = title.into();
-        self.content = pixels;
+        self.store.insert(
+            image.surface,
+            Content {
+                title: title.into(),
+                pixels,
+            },
+        );
         Ok(())
     }
 
@@ -147,7 +201,7 @@ impl Desk {
                 // Plain F6 and Space. No action on a release or repeat.
                 #[cfg(feature = "desktop-tests")]
                 (sumi_proto::input::KEY, 0x3f | 0x2c)
-                    if e.value == 1 && e.mods == 0 && scene.image.is_none() =>
+                    if e.value == 1 && e.mods == 0 && scene.layers.top().is_none() =>
                 {
                     scene.marker = (scene.marker + 1) % 3;
                 }
@@ -218,12 +272,11 @@ impl Desk {
             return Ok(None);
         }
         for &rect in &damage.rects {
-            scene.draw(
+            scene.draw::<true>(
                 layout,
                 pixels,
                 rect,
-                &self.content,
-                &self.title,
+                &self.store,
                 #[cfg(feature = "desktop-tests")]
                 &self.fixture,
             );

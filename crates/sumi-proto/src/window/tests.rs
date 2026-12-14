@@ -309,7 +309,19 @@ fn reject_invalid_payloads() {
         minor: 99,
         features: u64::MAX,
     };
+    assert_eq!(h.negotiate(1).unwrap().features, FEATURE_ALPHA);
+    h.features = 0;
     assert_eq!(h.negotiate(1).unwrap().features, 0);
+    h.features = 1 << 63;
+    assert_eq!(h.negotiate(1).unwrap().features, 0);
+    for format in [0, XRGB8888, ARGB8888, 3, u8::MAX] {
+        let msg = RegisterBuffer {
+            width: 100,
+            height: 100,
+            format,
+        };
+        assert_eq!(msg.encode(&mut b).is_ok(), matches!(format, 1 | 2));
+    }
     h.major = 2;
     assert_eq!(h.negotiate(1), Err(crate::UNSUPPORTED));
     assert!(!crate::screen::valid_screen(6));

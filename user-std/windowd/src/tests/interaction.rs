@@ -30,7 +30,14 @@ fn run(d: &mut Desk, l: &AttachedDesktop, events: &[(u16, u16, i32)]) -> Routing
     d.input(l, &batch(d.current.as_ref().unwrap().epoch, events))
 }
 fn rect(d: &Desk) -> sumi_proto::screen::Rect {
-    d.scene.unwrap().image.unwrap().geometry.outer()
+    d.scene
+        .unwrap()
+        .layers
+        .top()
+        .unwrap()
+        .image
+        .geometry
+        .outer()
 }
 const DOWN: (u16, u16, i32) = (BUTTON, 1, 1);
 const UP: (u16, u16, i32) = (BUTTON, 1, 0);
@@ -122,7 +129,7 @@ fn unanswered_resize_clips_and_pads_while_seat_is_frozen() {
             assert_eq!(px[109 * 1027 + 580], 0xc9c8c3);
         }
         let mut full = vec![0; px.len()];
-        d.scene.unwrap().draw(
+        d.scene.unwrap().draw::<false>(
             &l,
             &mut full,
             sumi_proto::screen::Rect {
@@ -131,8 +138,7 @@ fn unanswered_resize_clips_and_pads_while_seat_is_frozen() {
                 w: l.width,
                 h: l.height,
             },
-            &d.content,
-            &d.title,
+            &d.store,
             #[cfg(feature = "desktop-tests")]
             &[],
         );

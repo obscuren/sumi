@@ -57,7 +57,7 @@ impl Grab {
         e: &ScreenInput,
         out: &mut Routing,
     ) {
-        let Some(image) = &mut scene.image else {
+        let Some(image) = scene.layers.top_mut().map(|l| &mut l.image) else {
             return;
         };
         let (x, y) = (scene.x, scene.y);

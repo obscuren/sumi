@@ -59,6 +59,7 @@ pub struct Window {
     queue: VecDeque<Event>,
     buffers: Vec<Mapping>,
     config: Option<Configure>,
+    format: u8,
     live: bool,
     pending: Option<u64>,
 }
@@ -66,13 +67,20 @@ pub struct Window {
 impl Window {
     /// Takes ownership of a reserved endpoint, including on failure.
     pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        Self::open(endpoint, title, w, h, false)
+    }
+    /// Request premultiplied BGRA bytes. Never silently interpret them as opaque.
+    pub fn connect_alpha(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        Self::open(endpoint, title, w, h, true)
+    }
+    fn open(endpoint: Handle, title: &str, w: u32, h: u32, alpha: bool) -> Result<Self> {
         let session = Owned(endpoint);
         let mut req = [0; 512];
         let mut buf = [0; 512];
         let n = Hello {
             major: MAJOR,
             minor: MINOR,
-            features: FEATURES,
+            features: if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
         let reply = call(
@@ -85,6 +93,9 @@ impl Window {
         )
         .map_err(from_error)?;
         let welcome = Welcome::decode(&buf[..reply.bytes as usize])?;
+        if alpha && welcome.features & FEATURE_ALPHA == 0 {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
         let n = CreateSurface {
             role: NORMAL,
             width: w,
@@ -121,6 +132,7 @@ impl Window {
             queue: VecDeque::new(),
             buffers: Vec::new(),
             config: None,
+            format: if alpha { ARGB8888 } else { XRGB8888 },
             live: true,
             pending: None,
         })
@@ -260,7 +272,7 @@ impl Window {
         let n = RegisterBuffer {
             width,
             height,
-            format: XRGB8888,
+            format: self.format,
         }
         .encode(&mut buf)?;
         let quota = Owned(quota_create(len.div_ceil(4096)).map_err(from_error)?);

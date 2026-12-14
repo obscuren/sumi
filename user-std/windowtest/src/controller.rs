@@ -329,13 +329,31 @@ fn launch(
     // wait() caches the exit status. Drop its process and control
     // handles before measuring charges still retained by other parties.
     drop(child);
-    let usage = job_usage(job.0)?;
-    if usage.frames != 0
-        || usage.kernel_bytes != 0
-        || usage.processes != 0
-        || usage.threads != 0
-        || status.success() == (kill || mode == WEDGED)
-    {
+    // Exit signalling can precede reclamation on another CPU. Use the
+    // supervisor's one-second drain bound and require the exact zero state.
+    let until = deadline_after(1_000_000_000);
+    let usage = loop {
+        let u = job_usage(job.0)?;
+        if u.frames == 0 && u.kernel_bytes == 0 && u.processes == 0 && u.threads == 0 {
+            break u;
+        }
+        if sumi_rt::clock_get() >= until {
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "job did not drain pid {} frames={} bytes={} processes={} threads={}",
+                    p.pid, u.frames, u.kernel_bytes, u.processes, u.threads
+                ),
+            );
+            return Err(Error::TimedOut);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if status.success() == (kill || mode == WEDGED) {
+        let _ = debug_format(
+            log,
+            format_args!("unexpected exit pid {} status={status:?}", p.pid),
+        );
         return Err(Error::Invalid);
     }
     let _ = debug_format(
