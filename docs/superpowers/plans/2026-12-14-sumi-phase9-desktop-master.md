@@ -164,7 +164,8 @@ The 9.4 test seat supplies two application slots. The 9.8 shell needs
 new admission measurements, interactive regions for panels, a tray host
 and full-height F6. The current tray role cannot mint an independent
 surface. The [stage plan](2026-12-14-sumi-phase9_4-window-policy.md)
-records the pressure limits and observed headroom.
+records the pressure limits and observed headroom. The 9.4 snapshot
+at `16ce32b5` passed the full four-job regression in 546.0 seconds.
 
 **Exit.** Demonstrate a geometry-only desktop pet and an independent tiler.
 The pet sees no titles or pixels. The tiler cannot end processes. A hung window

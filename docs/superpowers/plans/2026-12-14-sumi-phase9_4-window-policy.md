@@ -94,7 +94,7 @@ for games. Add this work on the same branch, with a separate verified commit.
    management in windowd. Exercise independently launched pet and tiler
    clients. Capture geometry tracking and tiling. Deny title, pixel and
    process access. Remove each owner and repeat seat recovery.
-3. [ ] Rerun targeted tests, cross-build, Clippy, both graphical boots,
+3. [x] Rerun targeted tests, cross-build, Clippy, both graphical boots,
    fault boot and cargo xtask test. Record evidence, budgets, recovery and
    any limitations in this plan, the master and docs/invariants.md. Commit D.
 
@@ -408,5 +408,7 @@ the default windowd tests, focused Clippy and the Sumi cross-build.
 The dedicated 1920 × 1200 pressure boot passed, including extension
 captures and five console starts. Observed frame peaks were 384 for devd,
 14,235 for dispd, 8,932 for windowd and 4,645 for the launcher subtree.
-Minimum sampled free root headroom was 29,616 frames. The full regression
-is running against a frozen source snapshot of this milestone.
+Minimum sampled free root headroom was 29,616 frames. The frozen D4 snapshot passed
+`cargo xtask test --jobs 4` in 546.0 seconds, including the 405.1-second
+boot run. Desk-off took 7.2 seconds, desk 76.9, desk-hd 95.4 and
+desk-faults 23.2. The regression excludes 9.5 work.
