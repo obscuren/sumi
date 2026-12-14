@@ -225,8 +225,9 @@ const SECOND_NAMES: [(&str, &str); 2] = [(LINKER, LIBC_SO), (CC, TCC)];
 /// second name, and TCC's own files in `lib/tcc/`; and (Task 11) the static set: `lib/libc.a`,
 /// `lib/crt1-static.o` and the empty archives.
 ///
-/// The files must fit `kurafsd`'s budget for `sys`'s versions (R88; ruling P5,
-/// [`check_version_budget`]): an image that does not fails its build.
+/// Its code (programs and shared libraries, not data files) must fit `kurafsd`'s budget for
+/// `sys`'s versions (R88; rulings P5, B5, [`check_version_budget`]): an image whose code does
+/// not fails its build.
 fn sys_files(
     programs: &[(&str, PathBuf)],
     made: &[(String, Vec<u8>)],
@@ -311,24 +312,37 @@ fn sys_files(
     Ok(files)
 }
 
-/// Whether `files` fit `kurafsd`'s budget for `sys`'s versions (R88; ruling P5): at most
-/// `SYS_VERSION_FRAMES` pages (each file rounded up to whole pages) and at most
-/// `SYS_VERSIONS_MAX` files. A file with two names counts twice: on Kura they are two files,
-/// two versions (R92).
+/// Whether the code of `files` fits `kurafsd`'s budget for `sys`'s versions (R88; rulings P5,
+/// B5): at most `SYS_VERSION_FRAMES` pages (each file rounded up to whole pages) in at most
+/// `SYS_VERSIONS_MAX` files. Code is what a program maps ([`maps_as_code`]): a file with an
+/// execute bit, or a shared library. A data file (Doom's WAD, a font, a configuration file) is
+/// not counted: a `GET_SLICE` the budget refuses answers `UNSUPPORTED` and the reader falls back
+/// to `READ`, so it costs speed, never a start. A file with two names counts twice: on Kura they
+/// are two files, two versions (R92).
 fn check_version_budget(files: &[SysFile]) -> Result<(), String> {
     use sumi_kurafs_serve::versions::{SYS_VERSION_FRAMES, SYS_VERSIONS_MAX};
-    let pages: u64 = files
+    let code: Vec<&SysFile> = files.iter().filter(|f| maps_as_code(f)).collect();
+    let pages: u64 = code
         .iter()
         .map(|f| (f.data.len() as u64).div_ceil(PAGE as u64))
         .sum();
-    if pages > SYS_VERSION_FRAMES || files.len() > SYS_VERSIONS_MAX {
+    if pages > SYS_VERSION_FRAMES || code.len() > SYS_VERSIONS_MAX {
         return Err(format!(
-            "/sys is over its version budget: {pages} pages in {} files, where kurafsd keeps \
-             at most {SYS_VERSION_FRAMES} pages in {SYS_VERSIONS_MAX} files (R88)",
-            files.len()
+            "/sys is over its version budget: code of {pages} pages in {} files, where kurafsd \
+             keeps at most {SYS_VERSION_FRAMES} pages in {SYS_VERSIONS_MAX} files (R88; data \
+             files are not counted)",
+            code.len()
         ));
     }
     Ok(())
+}
+
+/// Whether a program maps `file` as code (ruling B5): it has an execute bit (any of `0o111`),
+/// or it is a shared library, `NAME.so` or `NAME.so.VERSION` (`lib/libc.so` and the linker's
+/// `lib/ld-musl-x86_64.so.1`).
+fn maps_as_code(file: &SysFile) -> bool {
+    let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+    file.mode & 0o111 != 0 || name.ends_with(".so") || name.contains(".so.")
 }
 
 /// The system image (phase 7.7; the format is `sumi-sysimg`'s) of a build's `/sys` files
@@ -1468,46 +1482,66 @@ mod tests {
         assert_eq!(SYSIMG, "boot/sumi.sysimg");
     }
 
-    /// Phase 10 stage 4, Task 6 (R88; ruling P5): a build's `/sys` fits `kurafsd`'s budget
-    /// for `sys`'s versions, `SYS_VERSION_FRAMES` pages and `SYS_VERSIONS_MAX` files, or the
-    /// build fails. Checked here on made-up lists at the bounds and one past each (`etc/image`,
-    /// one page, is in every list); the real images are checked by every build.
+    /// Phase 10 stage 4, Task 6 (R88; rulings P5, B5): the code of a build's `/sys` fits
+    /// `kurafsd`'s budget for `sys`'s versions, `SYS_VERSION_FRAMES` pages and
+    /// `SYS_VERSIONS_MAX` files, or the build fails. Code is a file with an execute bit or a
+    /// shared library (`.so`, the linker's `.so.1` too); a data file (a WAD, a font, `etc/image`)
+    /// is not counted, however big: a slice the budget refuses is read instead. Checked here on
+    /// made-up lists at the bounds and one past each; the real images are checked by every build.
     #[test]
     fn sys_fits_its_version_budget() {
         use sumi_kurafs_serve::versions::{SYS_VERSION_FRAMES, SYS_VERSIONS_MAX};
-        let pages = |files: &[SysFile]| -> u64 {
-            files
-                .iter()
-                .map(|f| (f.data.len() as u64).div_ceil(4096))
-                .sum()
-        };
-        let big = |len: usize| vec![("share/big".to_string(), vec![0x5a; len])];
-        let at = (SYS_VERSION_FRAMES as usize - 1) * 4096;
-        let files = sys_files(&[], &big(at), None).unwrap();
-        assert_eq!(pages(&files), SYS_VERSION_FRAMES);
-        let e = sys_files(&[], &big(at + 1), None)
+        let frames = SYS_VERSION_FRAMES as usize;
+        let one = |path: &str, len: usize| vec![(path.to_string(), vec![0x5a; len])];
+        // Code: a shared library at the page bound, and one byte past it.
+        let at = frames * 4096;
+        sys_files(&[], &one("lib/big.so", at), None).unwrap();
+        let e = sys_files(&[], &one("lib/big.so", at + 1), None)
             .err()
-            .expect("over by a byte");
+            .expect("code over by a byte");
         assert!(e.contains("over its version budget"), "{e}");
         assert!(
             e.contains(&format!("{} pages", SYS_VERSION_FRAMES + 1)),
             "{e}"
         );
+        // The linker's name counts as a library.
+        let e = sys_files(&[], &one("lib/ld-musl-x86_64.so.1", at + 1), None)
+            .err()
+            .expect("the linker over by a byte");
+        assert!(e.contains("over its version budget"), "{e}");
+        // Data: twice the page bound, not counted.
+        let mut made = one("share/doom/big.wad", 2 * at);
+        made.extend(one("lib/big.so", at));
+        sys_files(&[], &made, None).unwrap();
+        // An executable program over the bound is refused (`share/test/` is 0o755; with a
+        // program in `bin/`, as every build has).
+        let dir = scratch("budget");
+        fs::write(dir.join("init"), crate::pie::testing::static_pie()).unwrap();
+        fs::write(dir.join("big"), vec![0x5a; at]).unwrap();
+        let programs = [
+            ("bin/init", dir.join("init")),
+            ("share/test/big", dir.join("big")),
+        ];
+        let e = sys_files(&programs, &[], None)
+            .err()
+            .expect("an executable over by a byte");
+        assert!(e.contains("over its version budget"), "{e}");
 
-        let many = |n: usize| -> Vec<(String, Vec<u8>)> {
+        let many = |n: usize, ext: &str| -> Vec<(String, Vec<u8>)> {
             (0..n)
-                .map(|i| (format!("share/many/{i}"), vec![1]))
+                .map(|i| (format!("lib/many/{i}{ext}"), vec![1]))
                 .collect()
         };
-        let files = sys_files(&[], &many(SYS_VERSIONS_MAX - 1), None).unwrap();
-        assert_eq!(files.len(), SYS_VERSIONS_MAX);
-        let e = sys_files(&[], &many(SYS_VERSIONS_MAX), None)
+        sys_files(&[], &many(SYS_VERSIONS_MAX, ".so"), None).unwrap();
+        let e = sys_files(&[], &many(SYS_VERSIONS_MAX + 1, ".so"), None)
             .err()
-            .expect("over by a file");
+            .expect("over by a library");
         assert!(
             e.contains(&format!("in {} files", SYS_VERSIONS_MAX + 1)),
             "{e}"
         );
+        // As many data files are not counted.
+        sys_files(&[], &many(SYS_VERSIONS_MAX + 1, ".txt"), None).unwrap();
     }
 
     /// Phase 10 stage 4, Task 6: the images whose `kurafsd` serves `/sys` from Kura (the
