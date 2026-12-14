@@ -1,4 +1,5 @@
-//! The phase 5 demo, which init starts at boot: [`THREADS`] threads (one per core of QEMU's
+//! The phase 5 demo, which the services boot starts (and the kernel's tests run, embedded;
+//! the shipped image no longer carries it): [`THREADS`] threads (one per core of QEMU's
 //! `-smp 4`) each add 1 to a shared counter [`INCREMENTS`] times, every time under the
 //! futex-based `sumi_rt::sync::Mutex`, and note the core they start and end on. Once all have
 //! been joined it logs which cores did the work and whether the total is exact, as

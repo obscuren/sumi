@@ -1,5 +1,6 @@
-//! The phase 6 demo (spec §12.3), started at boot by the `apps` supervisor with
-//! `ns = /dev /svc/echo`. It shows the phase's services working together:
+//! The phase 6 demo (spec §12.3), started by the services boot's `tests` supervisor with
+//! `ns = /dev /svc/echo` (the shipped image's `apps` supervisor started it until that image
+//! stopped carrying demo programs). It shows the phase's services working together:
 //!
 //! 1. Opens `/dev/blk0` with `open_wait` for up to 10 s (the driver may still be coming up),
 //!    sends `GetInfo`, then reads sector 1 into an attached memory object and logs

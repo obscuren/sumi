@@ -127,12 +127,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/init", In::All)),
     },
+    // The services boot's echo service (`echo`, `echo2`): since the shipped image carries no
+    // demo programs, in its ramdisk alone, with the two demos below.
     Program {
         package: "echo",
         bin: "echo",
         toolchain: Toolchain::Stable,
         embed: None,
-        place: Some((Where::Boot, "bin/echo", In::All)),
+        place: Some((Where::Boot, "bin/echo", In::Services)),
     },
     // The system image's file service (phase 7.7 Task 3): where people log in (the shipped,
     // login and Doom ramdisks), whose configurations start it.
@@ -143,13 +145,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/sysfsd", In::Sessions)),
     },
+    // The phase 5 demo: the services boot runs it (no longer the shipped image).
     Program {
         package: "cores",
         bin: "cores",
         toolchain: Toolchain::Stable,
         // `cores_demo_counts_exact` runs the embedded copy.
         embed: Some("SUMI_CORES_ELF"),
-        place: Some((Where::Boot, "bin/cores", In::All)),
+        place: Some((Where::Boot, "bin/cores", In::Services)),
     },
     Program {
         package: "nsd",
@@ -194,12 +197,13 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/virtio-blk", In::All)),
     },
+    // The phase 6 demo: the services boot runs it (no longer the shipped image).
     Program {
         package: "devdemo",
         bin: "devdemo",
         toolchain: Toolchain::Stable,
         embed: None,
-        place: Some((Where::Boot, "bin/devdemo", In::All)),
+        place: Some((Where::Boot, "bin/devdemo", In::Services)),
     },
     Program {
         package: "dispd",
@@ -1138,18 +1142,18 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/ttytest", In::Login)),
     },
-    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it.
+    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boots run it.
     // The first dynamic program since phase 7.7 Task 6: it holds neither, and runs on
-    // `libc.so`. In every image people log in to since phase 7.7's final fix wave (ruling
-    // 77-final-I1, which replaces ruling 75-L10 for this one program: under four pages, where
-    // the static file was 32): the shipped image carries `libc.so`, and this is the dynamic
-    // program it can start. The other C programs stay in the login image only.
+    // `libc.so`. Phase 7.7's final fix wave (ruling 77-final-I1) put it in the shipped image
+    // too; it left again when the shipped image stopped carrying example programs, so it is
+    // in the login image only, as the other C programs are. The shipped image still carries
+    // `libc.so` (and the compiler, whose programs run on it).
     Program {
         package: "user/c/hello",
         bin: "chello",
         toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
-        place: Some((Where::Sys, "bin/chello", In::Sessions)),
+        place: Some((Where::Sys, "bin/chello", In::Login)),
     },
     // The same source linked static, as `chello` was (phase 7.7 Task 6): the fude-libs boot
     // runs the two side by side.
@@ -1911,8 +1915,9 @@ mod tests {
 
     /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
     /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm` (and, since
-    /// phase 7.8, `cwait`), are in the login image only (the fude boots run them), in its system image since phase 7.7. All
-    /// but the dynamic `chello` (ruling 77-final-I1, [`the_shipped_image_holds_chello`]).
+    /// phase 7.8, `cwait`), are in the login image only (the fude boots run them), in its system image since phase 7.7. The
+    /// dynamic `chello` was in the shipped image too (ruling 77-final-I1) until that image
+    /// stopped carrying example programs ([`the_shipped_image_holds_no_example_program`]).
     #[test]
     fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
@@ -1947,23 +1952,45 @@ mod tests {
             for other in RAMDISKS {
                 assert_eq!(p.in_ramdisk(other), None);
             }
-            let shipped = (p.bin == "chello").then_some("bin/chello");
-            assert_eq!(p.in_image(Ramdisk::Normal), shipped, "{}", p.bin);
-            for other in [Ramdisk::Services, Ramdisk::Consoles] {
-                assert_eq!(p.in_image(other), None);
+            for other in [
+                Ramdisk::Normal,
+                Ramdisk::Services,
+                Ramdisk::Consoles,
+                Ramdisk::Kura,
+            ] {
+                assert_eq!(p.in_image(other), None, "{} in {other:?}", p.bin);
             }
         }
     }
 
-    /// The final fix wave of phase 7.7 (ruling 77-final-I1; the spec's done-when: "`cargo
-    /// xtask run` gives a login whose shell is `/bin/fude`, and `chello` there is dynamic"):
-    /// the shipped image holds the dynamic `chello`, so `/bin/chello` is a command there and
-    /// the C library that image carries has a program to run. It holds no other C program;
-    /// and every image that holds a dynamic C program holds the C library it runs on (the
-    /// kernel's test build, which starts nothing from its image, holds the shipped image's
-    /// programs without it).
+    /// The shipped image carries no example or test program: not the demos `devdemo` and
+    /// `cores` nor the `echo` service they talk to (the services boot's ramdisk alone holds
+    /// them, and its configuration starts them), and no C program (`chello`, which ruling
+    /// 77-final-I1 had put there, is in the login image only). It still holds the C library
+    /// and the compiler; and every image that holds a dynamic C program holds the C library it
+    /// runs on (the kernel's test build, which starts nothing from its image, holds the
+    /// shipped image's programs without it).
     #[test]
-    fn the_shipped_image_holds_chello() {
+    fn the_shipped_image_holds_no_example_program() {
+        for name in ["echo", "devdemo", "cores"] {
+            for ramdisk in RAMDISKS {
+                assert_eq!(
+                    boot_bin_names(ramdisk).contains(&name),
+                    ramdisk == Ramdisk::Services,
+                    "{name} in {ramdisk:?}"
+                );
+            }
+        }
+        assert!(!bin_names(Ramdisk::Normal).contains(&"chello"));
+        let c = |ramdisk| -> Vec<&str> {
+            PROGRAMS
+                .iter()
+                .filter(|p| matches!(p.toolchain, Toolchain::C(_)))
+                .filter_map(|p| p.in_image(ramdisk))
+                .collect()
+        };
+        assert!(c(Ramdisk::Normal).is_empty(), "{:?}", c(Ramdisk::Normal));
+        assert!(crate::image::holds_c_library(Ramdisk::Normal, false));
         let dynamic = |ramdisk| -> Vec<&str> {
             PROGRAMS
                 .iter()
@@ -1971,10 +1998,7 @@ mod tests {
                 .filter_map(|p| p.in_image(ramdisk))
                 .collect()
         };
-        assert_eq!(dynamic(Ramdisk::Normal), ["bin/chello"]);
-        assert!(bin_names(Ramdisk::Normal).contains(&"chello"));
-        assert!(!bin_names(Ramdisk::Normal).contains(&"chello-static"));
-        // It needs no library but the C library, which the shipped image holds.
+        // `chello` needs no library but the C library.
         assert!(needs("chello").is_empty());
         for ramdisk in RAMDISKS {
             assert!(
@@ -1983,6 +2007,31 @@ mod tests {
             );
         }
         assert!(dynamic(Ramdisk::Services).is_empty() && dynamic(Ramdisk::Consoles).is_empty());
+    }
+
+    /// Every program the configurations of a build's ramdisk start (`program = /boot/bin/X` in
+    /// its `etc/services.conf` and `etc/drivers.conf`) is in that ramdisk: a program moved out
+    /// of a ramdisk (as the demos left the shipped one) takes its configuration's services
+    /// with it.
+    #[test]
+    fn each_ramdisk_holds_what_its_configuration_starts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for ramdisk in RAMDISKS {
+            let held = boot_bin_names(ramdisk);
+            for (path, src) in crate::image::config_files(ramdisk) {
+                if path != "etc/services.conf" && path != "etc/drivers.conf" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(root.join(src)).unwrap();
+                for name in text
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("program = /boot/bin/"))
+                    .map(str::trim)
+                {
+                    assert!(held.contains(&name), "{ramdisk:?}: {src} starts {name}");
+                }
+            }
+        }
     }
 
     /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that

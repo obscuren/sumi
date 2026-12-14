@@ -588,10 +588,10 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
-/// (`nsd`) that `init` starts, the `cores` demo that the `apps` supervisor starts from
-/// `etc/services.conf`, and (in any order) the device manager's PS/2 and virtio disk drivers,
-/// `dispd` claiming the screen and opening the keyboard, and the `devdemo` lines that show the
-/// disk read through `/dev/blk0` and a call to `/svc/echo`.
+/// (`nsd`) that `init` starts, and (in any order) the device manager's PS/2, clock and virtio
+/// disk drivers, `dispd` claiming the screen and opening the keyboard, the shipped services
+/// and the login prompt. The shipped image carries no demo programs: the `cores` and
+/// `devdemo` lines it checked are the services boot's ([`SERVICES_BOOT`]) since.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -662,26 +662,14 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "1 homes (1 made)",
+        text: "homes made: 1",
     },
     // Files in RAM (plan 7d Task 3): `/tmp` alone since phase 10 stage 3.
     qemu::Step::Seen {
         tag: "ramfsd",
         text: "/tmp: 64 MiB and at most 43662 files per user",
     },
-    qemu::Step::Seen {
-        tag: "devdemo",
-        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
-    },
     LOGIN_PROMPT,
-    qemu::Step::Seen {
-        tag: "devdemo",
-        text: "echo replied",
-    },
-    qemu::Step::Expect {
-        tag: "cores",
-        text: "counter 400000 exact",
-    },
 ];
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
@@ -717,7 +705,7 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "1 homes (1 made)",
+        text: "homes made: 1",
     },
     // An empty storage in the pool in RAM: `/boot`'s record, saved there (decision C5).
     qemu::Step::Seen {
@@ -888,6 +876,24 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
+    // The phase 6 demo (in the shipped image's boot check until that image carried no demo
+    // programs): the disk read through `/dev/blk0`, sector 1 of the boot's Kura disk being its
+    // GPT header, and a call to `/svc/echo`.
+    qemu::Step::Seen {
+        tag: "devdemo",
+        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
+    },
+    qemu::Step::Seen {
+        tag: "devdemo",
+        text: "echo replied",
+    },
+    // The phase 5 demo: four threads count under the futex mutex, and the total is exact. (A
+    // `Seen`, where the normal boot had an `Expect`: it may come before or after the lines
+    // around it here.)
+    qemu::Step::Seen {
+        tag: "cores",
+        text: "counter 400000 exact",
+    },
     // Plan 7b: a `std` program started by a supervisor, with and without `args`, and (by
     // `selftest`'s `std_without_startup`) with no start-up bytes at all.
     qemu::Step::Seen {
@@ -993,6 +999,10 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("tests", "hellostd crashed"),
     ("tests", "hellostd2 crashed"),
     ("tests", "stdrules crashed"),
+    // The demos: `devdemo` ends with 0 whatever its steps logged (1: a bootstrap handle
+    // missing), `cores` with 0 when its total is exact.
+    ("tests", "devdemo crashed"),
+    ("tests", "cores crashed"),
     // A `std-child` of `stdrules` that panicked (`stdout_reader_gone`: a write to a stdout
     // whose reader is gone must end it quietly with 141, not panic).
     ("std-child", "panicked"),
@@ -1020,7 +1030,7 @@ const KURA_BOOT_1: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "kurafsd",
-        text: "1 homes (1 made)",
+        text: "homes made: 1",
     },
     qemu::Step::Expect {
         tag: "kurafsd",
@@ -1083,10 +1093,6 @@ const KURA_BOOT_2: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "kurafsd",
-        text: "1 homes (0 made)",
-    },
-    qemu::Step::Expect {
-        tag: "kurafsd",
         text: "storage for kurafstest opened",
     },
     qemu::Step::Expect {
@@ -1125,7 +1131,8 @@ const KURA_BOOT_2: &[qemu::Step] = &[
 
 /// Lines that fail the Kura boot's second boot at once (besides [`SERVICES_FAIL_ON`]): a failed
 /// step or start of `kurafstest`; a pool served from RAM, a failed commit or a crash of
-/// `kurafsd`; and files written again, which means the first boot's commit was lost.
+/// `kurafsd`; files written again, or a home made again, which means the first boot's commit
+/// was lost.
 const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
     ("kurafstest", "FAILED"),
     ("init", "cannot start kurafstest"),
@@ -1133,6 +1140,7 @@ const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
     ("kurafsd", "no pool on blk0"),
     ("kurafsd", " failed: "),
     ("init", "kurafsd crashed"),
+    ("kurafsd", "homes made"),
 ];
 
 /// What `kurafstest` writes (plan Task 8): the home it writes in (root's: the volume
@@ -1787,7 +1795,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "4 homes (4 made)",
+        text: "homes made: 4",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -2703,7 +2711,7 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "kurafsd",
-        text: "4 homes (4 made)",
+        text: "homes made: 4",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -4243,10 +4251,14 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
 
 /// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`])
 /// and the Kura boot's, a failed commit or an end of `kurafsd`.
-fn login_persist_fail_on() -> Vec<(&'static str, &'static str)> {
+fn login_persist_fail_on(second: bool) -> Vec<(&'static str, &'static str)> {
     let mut fail = fail_on(FUDE_BOOT_FAIL_ON);
     fail.push(("kurafsd", " failed: "));
     fail.push(("init", "kurafsd ended"));
+    if second {
+        // A home made again means the first boot's homes were lost.
+        fail.push(("kurafsd", "homes made"));
+    }
     fail
 }
 
@@ -4301,17 +4313,11 @@ fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
             tag: "accountd",
             text: "5 users, 6 groups (from storage)",
         },
-        (
-            qemu::Step::Seen {
-                tag: "kurafsd",
-                text: "4 homes (4 made)",
-            },
-            true,
-        ) => qemu::Step::Seen {
-            tag: "kurafsd",
-            text: "5 homes (0 made)",
-        },
         (step, _) => step,
+    })
+    .filter(move |step| {
+        // The second boot makes no home: `kurafsd` logs a line only when it makes one.
+        !(second && matches!(step, qemu::Step::Seen { tag: "kurafsd", text: "homes made: 4" }))
     });
     let lines = if second {
         LOGIN_PERSIST_2
@@ -4334,7 +4340,6 @@ fn login_persist_boot_script(second: bool) -> Vec<qemu::Step<'static>> {
 /// the time zone in a new session ([`LOGIN_PERSIST_2`]). Then the disk is checked on the Mac
 /// ([`kura::check_image`]).
 fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
-    let fail = login_persist_fail_on();
     for (which, second) in [
         ("boot 1 (change, cut)", false),
         ("boot 2 (read back)", true),
@@ -4343,7 +4348,7 @@ fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), S
             place,
             image,
             &login_persist_boot_script(second),
-            &fail,
+            &login_persist_fail_on(second),
             FUDE_BOOT_TIMEOUT,
         )
         .map_err(|e| format!("{which}: {e}"))?;
@@ -8404,11 +8409,44 @@ mod tests {
                 .any(|s| matches!(s, qemu::Step::Seen { text: t, .. } if *t == text))
         };
         assert!(seen(
-            NORMAL_BOOT,
+            SERVICES_BOOT,
             "blk0: 131072 sectors, sector 1 \"EFI PART\""
         ));
         assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
         assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
+    }
+
+    /// The shipped image carries no demo programs: the demos' lines (`devdemo`'s disk read
+    /// and echo call, `cores`' exact count) are the services boot's, and no normal boot
+    /// expects a line of theirs; a demo that ends with an error fails the services boot.
+    #[test]
+    fn the_demos_run_in_the_services_boot() {
+        let tagged = |steps: &[qemu::Step], tag: &str, text: &str| {
+            steps.iter().any(|s| match s {
+                qemu::Step::Seen { tag: g, text: t } | qemu::Step::Expect { tag: g, text: t } => {
+                    *g == tag && *t == text
+                }
+                _ => false,
+            })
+        };
+        let lines = [
+            ("devdemo", "blk0: 131072 sectors, sector 1 \"EFI PART\""),
+            ("devdemo", "echo replied"),
+            ("cores", "counter 400000 exact"),
+        ];
+        for (tag, text) in lines {
+            assert!(tagged(SERVICES_BOOT, tag, text), "{tag}: {text}");
+        }
+        for steps in [NORMAL_BOOT, NORMAL_NOPOOL_BOOT] {
+            assert!(!steps.iter().any(|s| matches!(
+                s,
+                qemu::Step::Seen { tag, .. } | qemu::Step::Expect { tag, .. }
+                    if *tag == "devdemo" || *tag == "cores"
+            )));
+        }
+        for name in ["devdemo crashed", "cores crashed"] {
+            assert!(SERVICES_BOOT_FAIL_ON.contains(&("tests", name)), "{name}");
+        }
     }
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
@@ -8423,7 +8461,7 @@ mod tests {
             )
         };
         assert!(seen(NORMAL_BOOT, "kurafsd", "pool on blk0 at commit"));
-        assert!(seen(NORMAL_BOOT, "kurafsd", "1 homes (1 made)"));
+        assert!(seen(NORMAL_BOOT, "kurafsd", "homes made: 1"));
         let tmp = "/tmp: 64 MiB and at most 43662 files per user";
         assert!(seen(NORMAL_BOOT, "ramfsd", tmp));
         assert!(seen(
@@ -8432,7 +8470,7 @@ mod tests {
             "session handed to /admin/login"
         ));
         assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
-        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "1 homes (1 made)"));
+        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "homes made: 1"));
         let prompt = "session handed to /admin/login";
         assert!(seen(NORMAL_NOPOOL_BOOT, "console1", prompt));
         assert!(!seen(
@@ -8443,7 +8481,7 @@ mod tests {
         assert!(NORMAL_NOPOOL_FAIL_ON.contains(&("kurafsd", "pool on blk0 at commit")));
         let tmp = "/tmp: 61 MiB and at most 41615 files per user";
         for steps in [LOGIN_BOOT, FUDE_LOGIN] {
-            assert!(seen(steps, "kurafsd", "4 homes (4 made)"));
+            assert!(seen(steps, "kurafsd", "homes made: 4"));
             assert!(seen(steps, "ramfsd", tmp));
         }
     }
@@ -9475,24 +9513,27 @@ mod tests {
     }
 
     /// Phase 10 stage 3 Task 14: the `login-persist` boots' scripts differ in the lines on the
-    /// accounts and homes only: the second boot sees five users, six groups and five homes
-    /// (none made), the first the fixture's four and five (all made).
+    /// accounts and homes only: the second boot sees five users and six groups and makes no
+    /// home, the first the fixture's four and five, and makes the four homes.
     #[test]
     fn login_persist_scripts_differ_in_the_seen_lines() {
         let first = steps_text(&login_persist_boot_script(false));
         let second = steps_text(&login_persist_boot_script(true));
         let has = |script: &[String], text: &str| script.iter().any(|s| s.contains(text));
-        for text in ["5 users, 6 groups (from storage)", "5 homes (0 made)"] {
-            assert!(has(&second, text) && !has(&first, text), "{text}");
-        }
-        for text in ["4 users, 5 groups (from storage)", "4 homes (4 made)"] {
+        let text = "5 users, 6 groups (from storage)";
+        assert!(has(&second, text) && !has(&first, text), "{text}");
+        for text in ["4 users, 5 groups (from storage)", "homes made: 4"] {
             assert!(has(&first, text) && !has(&second, text), "{text}");
         }
         // Boot 1 waits a commit interval and ends on a monitor command; boot 2 does not.
         assert!(has(&first, "Pause(6000)") && !has(&second, "Pause(6000)"));
-        let fail = login_persist_fail_on();
-        assert!(fail.contains(&("kurafsd", " failed: ")));
-        assert!(fail.contains(&("init", "kurafsd ended")));
+        for second in [false, true] {
+            let fail = login_persist_fail_on(second);
+            assert!(fail.contains(&("kurafsd", " failed: ")));
+            assert!(fail.contains(&("init", "kurafsd ended")));
+            // Only the second boot fails on a home made: the first makes the fixture's four.
+            assert_eq!(fail.contains(&("kurafsd", "homes made")), second);
+        }
         // K9's step proves `/var/private` is there and empty (the final review's D): `p3.out`
         // is `0` only when `ls -a` ran and listed nothing; a missing directory or a refused
         // `sudo` writes `ls-failed`.

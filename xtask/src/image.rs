@@ -69,8 +69,9 @@ const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n
 /// C library, and with it (phase 7.8 Task 10, ruling 78-D16) its headers and the compiler:
 /// every image with a session to run C programs in (the shipped one, the login boots' and
 /// Doom's), and not the kernel's test build or the two boots without a shell.
-/// (The kernel's test build takes the shipped image's programs, the dynamic `chello` among
-/// them since ruling 77-final-I1, without the library: it starts nothing from its image.)
+/// (The kernel's test build takes the shipped image's programs without the library: it starts
+/// nothing from its image. Since the shipped image carries no example program it holds no C
+/// program either; the library and the compiler are there for the programs people build.)
 pub(crate) fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
     !ktest && matches!(which, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom)
 }
@@ -349,7 +350,7 @@ const LOGIN_CONFIG_FILES: &[(&str, &str)] = &[
 const KURA_CONFIG_FILES: &[(&str, &str)] = &[("etc/services.conf", "user/testconf/kura.conf")];
 
 /// The configuration files of `ramdisk`.
-fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
+pub(crate) fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
     let swaps = match ramdisk {
         Ramdisk::Normal => &[][..],
         Ramdisk::Services => SERVICES_CONFIG_FILES,
