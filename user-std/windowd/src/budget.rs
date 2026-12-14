@@ -8,7 +8,7 @@ const IMAGE: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
         .div_ceil(4096);
 const AUX: u64 = (480u64 * 300 * 4).div_ceil(4096);
-const SERVICE_PAGES: u64 = 2048;
+const SERVICE_PAGES: u64 = 1500;
 const SERVICE_KERNEL: u64 = 4 << 20;
 const CREATOR_PER_APP: u64 =
     3 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (3 << 20);
@@ -20,7 +20,7 @@ pub struct Limits {
 impl Limits {
     pub fn desktop() -> Self {
         Self {
-            pages: 14336,
+            pages: 11008,
             kernel: 34 << 20,
         }
     }
@@ -29,7 +29,7 @@ impl Limits {
             return Err(NO_SPACE);
         }
         let total = live as u64 + 1;
-        if SEAT + SERVICE_PAGES + total * 2 * (IMAGE + AUX) > self.pages
+        if SEAT + SERVICE_PAGES + total * (IMAGE + AUX) + IMAGE + 2 * AUX > self.pages
             || SERVICE_KERNEL + total * CREATOR_PER_APP > self.kernel
         {
             return Err(NO_SPACE);
@@ -38,6 +38,30 @@ impl Limits {
     }
 }
 
+/// Per-client retained roots and children are charged at admission.
+/// Candidate buffers share the remaining credits across all endpoints.
+/// The last copy releases its credits even on abort, resize or peer death.
+#[derive(Clone, Default)]
+pub struct Copies(std::rc::Rc<std::cell::Cell<u64>>);
+pub struct Credit(Copies, u64);
+impl Copies {
+    pub fn available(&self, pages: u64) -> bool {
+        pages <= IMAGE + 2 * AUX - self.0.get()
+    }
+    pub fn reserve(&self, pages: u64) -> Result<Credit, Status> {
+        if !self.available(pages) {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        self.0.set(self.0.get() + pages);
+        Ok(Credit(self.clone(), pages))
+    }
+}
+impl Drop for Credit {
+    fn drop(&mut self) {
+        let used = &self.0.0;
+        used.set(used.get() - self.1);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,10 +78,23 @@ mod tests {
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
         let short = Limits {
-            pages: SEAT + 4 * (IMAGE + AUX) + SERVICE_PAGES - 1,
+            pages: SEAT + 3 * IMAGE + 4 * AUX + SERVICE_PAGES - 1,
             ..p
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
+    }
+    #[test]
+    fn two_children_can_progress_while_a_full_root_is_copying() {
+        let pool = Copies::default();
+        let other = pool.clone();
+        let root = pool.reserve(IMAGE).unwrap();
+        let a = other.reserve(AUX).unwrap();
+        let b = other.reserve(AUX).unwrap();
+        assert!(other.reserve(1).is_err());
+        drop(root);
+        let next = other.reserve(IMAGE).unwrap();
+        drop((a, b, next));
+        assert!(pool.available(IMAGE + 2 * AUX));
     }
     #[test]
     fn image_constraints_match_the_deployed_fixture() {

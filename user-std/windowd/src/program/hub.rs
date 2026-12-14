@@ -27,6 +27,7 @@ struct Slot {
     barrier: Option<Barrier>,
 }
 pub(super) struct Hub {
+    pool: windowd::budget::Copies,
     port: Handle,
     log: Handle,
     generation: u64,
@@ -45,6 +46,7 @@ pub(super) struct Hub {
 impl Hub {
     pub fn new(port: Handle, log: Handle, generation: u64) -> Self {
         Self {
+            pool: Default::default(),
             port,
             log,
             generation,
@@ -134,7 +136,8 @@ impl Hub {
                     None
                 };
                 let (mut client, end) =
-                    Client::reserve(self.port, self.log, reservation).map_err(from_error)?;
+                    Client::reserve(self.port, self.log, reservation, self.pool.clone())
+                        .map_err(from_error)?;
                 if let Some(target) = target {
                     use sumi_proto::{screen::mods, window::desktop::*};
                     let g = &mut client.observer.grants;

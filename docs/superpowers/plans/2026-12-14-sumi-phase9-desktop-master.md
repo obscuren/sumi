@@ -146,19 +146,25 @@ against the provisional limits in spec §7 before fixing the defaults.
    fullscreen and four configurable virtual desktops. Model logical coordinates,
    integer scaling and work areas. Simulate multiple outputs and removal.
    - [x] App-requested fullscreen, including startup, granted-state callbacks and user override.
-2. [ ] Add dialogs, helpers, anchored popups, tooltips, panels, tray roles,
+2. [x] Add dialogs, helpers, anchored popups, tooltips, panels, tray roles,
    desk drawings and overlays. Test shaped windows, clipped input regions,
    click-through and keyboard recovery for a frameless or hung client.
 3. [x] Separate physical keys from text and composition. Define pointer
    capture, cancellation, shortcut precedence, focus transfer and activation
    tokens. Reconcile system move/resize and escape gestures with console keys.
-4. [ ] Publish filtered snapshots, subscriptions, picking and management.
+4. [x] Publish filtered snapshots, subscriptions, picking and management.
    Exercise them with narrowly granted test clients. Verify owner death,
    resynchronisation and the distinction between close and forced termination.
 5. [x] Trace active app, main window, key window and first responder separately.
    Move focus between a document and inspector. Check ordered transitions,
    visibility, deferred close, obsolete replies and disconnect during close.
    Exercise automatic geometry restoration against synthetic display changes.
+
+The 9.4 test seat supplies two application slots. The 9.8 shell needs
+new admission measurements, interactive regions for panels, a tray host
+and full-height F6. The current tray role cannot mint an independent
+surface. The [stage plan](2026-12-14-sumi-phase9_4-window-policy.md)
+records the pressure limits and observed headroom.
 
 **Exit.** Demonstrate a geometry-only desktop pet and an independent tiler.
 The pet sees no titles or pixels. The tiler cannot end processes. A hung window

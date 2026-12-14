@@ -1758,8 +1758,8 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
         for node in &config.nodes {
             if node.name == "windowtest" {
                 assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window"]);
-                // Two live application jobs and a controller with a watcher for each.
-                assert_eq!(exact(node.limits.frames), 18432);
+                // Shared launcher ceiling across both application jobs and the controller.
+                assert_eq!(exact(node.limits.frames), 8192);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else {
                 for keep in &node.ns {
@@ -1775,7 +1775,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
                 // Include both retained images, candidates and creator-side queues.
-                assert_eq!(exact(node.limits.frames), 14336);
+                assert_eq!(exact(node.limits.frames), 11008);
                 assert_eq!(exact(node.limits.kernel_bytes), 34 << 20);
                 holders += 1;
             } else {
@@ -3064,6 +3064,12 @@ fn consoles_fit_the_memory() {
             "{name}: the supervisor holds its consoles"
         );
         assert_eq!(cap("consoles"), SUPERVISOR_FRAMES, "{name}");
+        if name == "desktop.conf" {
+            // Six 1920 × 1170 screens, two full-size borrow buffers,
+            // service overhead and at least twice the driver reserve.
+            assert!(cap("dispd") >= 6 * 2194 + 2 * 2250 + 1792);
+            assert!(cap("devd") >= 4096);
+        }
         let taken = sum
             + cap("dispd")
             + cap("devd")

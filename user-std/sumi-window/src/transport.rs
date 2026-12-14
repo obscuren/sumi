@@ -439,6 +439,19 @@ impl Window {
                 {
                     return Ok(false);
                 }
+                // A second lease is optional when the shared launch job
+                // cannot allocate another large VMO. Never borrow a busy lease.
+                Err(e)
+                    if self.live
+                        && (e == sumi_proto::NO_SPACE
+                            || e == from_error(sumi_rt::Error::NoMemory))
+                        && self
+                            .buffers
+                            .iter()
+                            .any(|b| b.size == size && b.state == LeaseState::Free) =>
+                {
+                    break;
+                }
                 Err(sumi_proto::UNAVAILABLE) if self.live => return Ok(false),
                 result => result?,
             }

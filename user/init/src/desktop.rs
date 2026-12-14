@@ -12,7 +12,7 @@ pub(super) struct Fixture {
     display: Option<(usize, Handle)>,
     armed: Option<(usize, u64)>,
     fail_start: bool,
-    samples: [(u64, u64); 3],
+    samples: [(u64, u64); 4],
 }
 impl Hooks for Fixture {
     fn before_start(
@@ -67,6 +67,7 @@ impl Fixture {
                 "windowd" => 0,
                 "windowtest" => 1,
                 "dispd" => 2,
+                "devd" => 3,
                 _ => continue,
             };
             let Some(u) = children.usage(i) else { continue };

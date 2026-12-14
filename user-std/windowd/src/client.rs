@@ -49,11 +49,14 @@ fn transfer(end: Handle, msg: &[u8], handle: Option<Owned>) -> Result<(), Error>
 }
 
 struct Work {
+    _credit: crate::budget::Credit,
     source: Handle,
     candidate: Candidate,
     started: u64,
 }
 struct Live {
+    pool: crate::budget::Copies,
+    retry_pages: Option<u64>,
     end: Owned,
     state: Surface<Owned>,
     title: String,
@@ -212,13 +215,20 @@ impl Live {
             Commit::OP => {
                 let c = Commit::decode(msg)?;
                 let alpha = self.state.format(c.buffer)? == ARGB8888;
-                let (source, candidate) = self
-                    .state
-                    .accept(&c, seat.epoch, |r| Candidate::with_alpha(r, alpha))?;
+                let (source, (candidate, credit)) = self.state.accept(&c, seat.epoch, |r| {
+                    let pages = (u64::from(r.w) * u64::from(r.h) * 4).div_ceil(4096);
+                    let credit = self
+                        .pool
+                        .reserve(pages)
+                        .inspect_err(|_| self.retry_pages = Some(pages))?;
+                    Ok((Candidate::with_alpha(r, alpha)?, credit))
+                })?;
+                self.retry_pages = None;
                 let source = source.0;
                 self.offered = false;
                 self.redraw = false;
                 self.work = Some(Work {
+                    _credit: credit,
                     source,
                     candidate,
                     started: clock_get(),
@@ -240,6 +250,7 @@ impl Live {
 }
 
 pub struct Client {
+    pool: crate::budget::Copies,
     pub observer: crate::observe::Observer,
     pub binding: Binding,
     pub id: u64,
@@ -259,10 +270,16 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn reserve(port: Handle, log: Handle, binding: Binding) -> Result<(Self, Handle), Error> {
+    pub fn reserve(
+        port: Handle,
+        log: Handle,
+        binding: Binding,
+        pool: crate::budget::Copies,
+    ) -> Result<(Self, Handle), Error> {
         let key = 4 + 2 * binding.launch;
         let (basic, other) = pair(port, key)?;
         let client = Self {
+            pool,
             id: binding.launch,
             child: None,
             sequence: 0,
@@ -355,6 +372,8 @@ impl Client {
 
         let mut s = Live {
             end,
+            pool: self.pool.clone(),
+            retry_pages: None,
             state: Surface::negotiated(self.id, g, self.features),
             title,
             shape: false,
@@ -426,6 +445,7 @@ impl Client {
                     (l.width, l.height),
                 )?;
                 let mut child = Box::new(Client {
+                    pool: self.pool.clone(),
                     binding: self.binding,
                     id,
                     child: None,
@@ -816,6 +836,14 @@ impl Client {
                     .map_err(|_| Error::Invalid)?
             {
                 s.event(|b| v.encode(b))?;
+            }
+            if seat.enabled
+                && s.retry_pages.is_some_and(|p| s.pool.available(p))
+                && s.output.can_input()
+                && s.state.pending.is_none()
+            {
+                s.retry_pages = None;
+                s.event(|b| Redraw {}.encode(b))?;
             }
             if !s.mapped {
                 return s.flush();

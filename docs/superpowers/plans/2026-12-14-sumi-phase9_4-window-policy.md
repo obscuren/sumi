@@ -88,7 +88,7 @@ for games. Add this work on the same branch, with a separate verified commit.
    filtering, cancelled picks and revocation. Encode only authorised fields
    in sumi-proto. Expose bounded operations in sumi-window. Check creator
    channel charges before adding endpoints.
-2. [ ] Check grants for desktop, panel, tray and overlay roles and enforce
+2. [x] Check grants for desktop, panel, tray and overlay roles and enforce
    work-area reservations. The tray host arrives in 9.8.
    Implement filtering, subscriptions, picking, hotkeys and scoped
    management in windowd. Exercise independently launched pet and tiler
@@ -377,3 +377,36 @@ tiling, and verified zero remaining frames and kernel bytes for each job.
 Focused host tests, Clippy and the Sumi cross-build passed. The wider
 configuration test caught a cap sum of 94,208 before the 16,384-frame
 allowance for other jobs. Resolve this in D4 before closing the stage.
+
+## D4. Desktop memory admission
+
+The broader configuration test failed even though ordinary boots worked.
+The former maxima totalled 94,208 frames before allowing for system
+services. The unchanged assertion requires at least 16,384 frames outside
+the console, display, driver and desktop caps on a 92,000-frame baseline.
+
+| Isolated image | Frames | Bound |
+|---|---:|---|
+| Five consoles and log | 32,768 | Existing history budgets |
+| devd | 4,096 | Twice the unchanged startup reserve |
+| dispd | 19,456 | Six 2,194-page screens, two 2,250-page borrow buffers and 1,792 overhead |
+| windowd | 11,008 | 2,194 seat, 1,500 service, two retained roots, two retained children, 2,532 shared incoming pages |
+| Launcher subtree | 8,192 | Shared ceiling, up to 5,632 per application |
+| Total | 75,520 | Leaves 16,480 for other services |
+
+The shipped configuration is untouched. No startup reserve was reduced.
+The compositor admits incoming copies against one shared pool. A full-size
+candidate and two child candidates can progress together. A second large
+candidate can retry on redraw after the first releases its credits.
+Disconnect, failed read or obsolete resize drop the reservation. An app
+that owns a usable released buffer can present with it when allocation of
+a second fails. The shared cap does not guarantee two simultaneous full
+double-buffered applications.
+
+The focused run passed 402 root tests and 232 desktop workspace tests,
+the default windowd tests, focused Clippy and the Sumi cross-build.
+The dedicated 1920 × 1200 pressure boot passed, including extension
+captures and five console starts. Observed frame peaks were 384 for devd,
+14,235 for dispd, 8,932 for windowd and 4,645 for the launcher subtree.
+Minimum sampled free root headroom was 29,616 frames. The full regression
+is running against a frozen source snapshot of this milestone.
