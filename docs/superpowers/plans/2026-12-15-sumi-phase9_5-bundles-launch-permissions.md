@@ -52,21 +52,29 @@ death after transfer but before a mutating action's result.
 
 ## A. Manifest, catalogue and approved code
 
-1. [ ] Add host-tested `user-std/sumi-bundle` and conformance fixtures.
+1. [x] Add host-tested `user-std/sumi-bundle` and conformance fixtures.
    Use bounded TOML and the portable BLAKE3 dependency already used by
    Kura. Parse the 9.1 sample. Refuse escaping paths, controls, excessive
    input, duplicate fields and incompatible versions. Distinguish invalid,
    unsupported essential and unsupported optional access.
-2. [ ] Implement catalogue refresh and exact association selection. Test
+2. [x] Implement catalogue refresh and exact association selection. Test
    colliding IDs from different origins, renamed copies, disappearance,
    removal, incomplete reads and refresh limits. A refresh must never
    activate code. Expose diagnostics without trusting manifest strings.
-3. [ ] Bind manifest review, versioned installation and immutable code
+3. [x] Bind manifest review, versioned installation and immutable code
    inventory. Test stable ordering, swapped executable, replaced library,
    a changed explanation, a move with verified continuity and an unrelated
    replacement. Verify bounded memory use before reading inputs.
-4. [ ] Run host tests, Clippy, cross-build and fixture checks. Commit the
+4. [x] Run host tests, Clippy, cross-build and fixture checks. Commit the
    catalogue and verification changes independently.
+
+**A verification.** Eight host tests passed, including the approved
+sample, changed code and libraries, collisions, refresh failure and
+pre-read bounds. Clippy passed with warnings denied. The locked host
+suite and pinned Sumi cross-build cover the shared implementation and
+compile the directory and snapshot adapters. The installation registry
+is in memory. Guest launch and durable policy remain B and C respectively.
+The static path refuses an interpreter until sealed resolution is proven.
 
 ## B. Broker and instance lifecycle
 

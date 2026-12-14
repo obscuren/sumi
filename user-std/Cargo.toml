@@ -16,6 +16,7 @@ members = [
     "dispd",
     "windowd",
     "sumi-app",
+    "sumi-bundle",
     "sumi-window",
     "windowtest",
     "doom-sumi",
@@ -47,6 +48,7 @@ members = [
 ]
 default-members = [
     "sumi-app",
+    "sumi-bundle",
     "sumi-window",
     "accountd",
     "consoled",
