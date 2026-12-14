@@ -46,8 +46,17 @@ pub const PROCESS_LIST_HOLDER: &str = "privd";
 pub const CODE_AUTHORITY_HOLDERS: &[&str] = &["ramfsd", "kurafsd"];
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
 pub const NAMESPACE: &str = "nsd";
-/// Where programs come from: a node's `program` lies below it.
+/// Where programs come from: a node's `program` lies below it (or, in the second stage, below
+/// [`SYS`]).
 pub const BOOT: &str = "/boot";
+/// The sealed system (phase 10 stage 4, R93): `kurafsd`'s volume `sys`. A second-stage node's
+/// `program` may lie below it ([`two_stage`]).
+pub const SYS: &str = "/sys";
+/// The first stage of the service configuration (R93): what `init` starts from the ramdisk.
+pub const BOOT_CONFIG: &str = "/boot/etc/services.conf";
+/// The second stage of the service configuration (R93): what `init` starts once the first
+/// stage serves [`SYS`] ([`two_stage`]).
+pub const SYSTEM_CONFIG: &str = "/sys/etc/services.conf";
 /// Where drivers publish: a driver's `publish` paths lie below it.
 pub const DEV: &str = "/dev";
 /// The longest node name, in bytes.
@@ -347,7 +356,8 @@ pub struct Node {
     pub line: u32,
     /// `init` or a supervisor's name (services.conf); a driver has none.
     pub parent: Option<String>,
-    /// The ELF to start, a path below `/boot` (a supervisor runs `supervisor`, so it has none).
+    /// The ELF to start, a path below `/boot`, or in the second stage below `/sys` ([`two_stage`])
+    /// (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
     /// A service's `args`: the arguments its supervisor passes after the program's own name
     /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
@@ -920,6 +930,27 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     Ok(Config { nodes })
 }
 
+/// The two stages of the service configuration (phase 10 stage 4, R93): `first`, the text of
+/// [`BOOT_CONFIG`], and `second`, the text of [`SYSTEM_CONFIG`]. Each is parsed, and the two
+/// are checked as one configuration ([`Config::check`] with `/` as `init`'s bind scope, the
+/// second stage's nodes after the first's), so every rule between nodes (names, the raw disk,
+/// the code authority, storage, publish paths) holds across them; then:
+/// - a first-stage node's `program` lies below `/boot` (it starts before `/sys` is served),
+///   a second-stage node's below `/boot` or [`SYS`];
+/// - a second-stage node's `parent` is `init` or a supervisor of the second stage (a
+///   first-stage supervisor read its children before the second stage existed).
+///
+/// An error's line is in the file of the node it is about. Returns the two stages apart.
+pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigError> {
+    let first = parse(first)?;
+    let second = parse(second)?;
+    let both = Config {
+        nodes: first.nodes.iter().chain(&second.nodes).cloned().collect(),
+    };
+    both.check_stages("/", first.nodes.len())?;
+    Ok((first, second))
+}
+
 /// Where a node's parent stands, for [`Config::check`].
 enum Parent<'a> {
     /// `init`: the whole system view, and the root bind scope.
@@ -955,6 +986,13 @@ impl Config {
     ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
     ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
+        self.check_stages(root_scope, self.nodes.len())
+    }
+
+    /// [`Config::check`] of two stages in one list (R93, [`two_stage`]): the nodes from
+    /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
+    /// whose parents are `init` or a supervisor of their own stage.
+    fn check_stages(&self, root_scope: &str, second_from: usize) -> Result<(), ConfigError> {
         let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
@@ -983,10 +1021,24 @@ impl Config {
                     None => return error(parent_line, format!("unknown parent \"{name}\"")),
                 },
             };
+            let second = at >= second_from;
+            if second
+                && let Parent::Supervisor(p) = parent
+                && !self.nodes[second_from..at].iter().any(|n| n.name == p.name)
+            {
+                return error(
+                    parent_line,
+                    format!(
+                        "parent \"{}\" is a supervisor of the first stage, which has read its \
+                         children before the second stage is read",
+                        p.name
+                    ),
+                );
+            }
             if node.kind == Kind::Service && node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
-            check_program(node)?;
+            check_program(node, second)?;
             check_reserves(node)?;
             // The process list sees every process on the system: `privd` alone, which shows
             // it only as a snapshot after the admin box (spec §5.4).
@@ -1073,7 +1125,7 @@ impl Config {
             if node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
-            check_program(node)?;
+            check_program(node, false)?;
             check_reserves(node)?;
             for (_, path) in &node.publish {
                 if !below(path, DEV) {
@@ -1086,6 +1138,14 @@ impl Config {
             check_publish_overlap(node, &self.nodes[..at])?;
         }
         Ok(())
+    }
+
+    /// Whether a node publishes `path` itself (a bare path or a node pair's path; not a path
+    /// below or above one): `init` reads the second stage only if the first publishes [`SYS`].
+    pub fn publishes(&self, path: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.publish.iter().any(|(_, p)| p == path))
     }
 
     /// The nodes whose `parent` is `name`, in file order.
@@ -1115,11 +1175,17 @@ fn check_name(node: &Node, earlier: &[Node]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn check_program(node: &Node) -> Result<(), ConfigError> {
+/// A node's `program` lies below `/boot`, or with `sys` (a second-stage node, R93) below
+/// `/boot` or [`SYS`].
+fn check_program(node: &Node, sys: bool) -> Result<(), ConfigError> {
     match &node.program {
-        Some(p) if !below(p, BOOT) => error(
+        Some(p) if !below(p, BOOT) && !(sys && below(p, SYS)) => error(
             node.at(node.key_lines.program),
-            format!("program \"{p}\" is not under {BOOT}/"),
+            if sys {
+                format!("program \"{p}\" is not under {BOOT}/ or {SYS}/")
+            } else {
+                format!("program \"{p}\" is not under {BOOT}/")
+            },
         ),
         _ => Ok(()),
     }

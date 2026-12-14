@@ -756,6 +756,7 @@ fn compile_with(
     let made = made_files(root, accounts)?;
     let mut made_sys = made_sys_files(root)?;
     made_sys.extend(crate::user::test_sources(root, which)?);
+    made_sys.extend(system_config_files(root, which)?);
     let initrd = ramdisk(root, &programs, which, &made)?;
     let sys = sys_files(
         &sys_programs,
@@ -795,6 +796,29 @@ fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = crate::completions::files();
     files.extend(crate::kibi::syntax_files(root)?);
     Ok(files)
+}
+
+/// The second stage of a build's service configuration (phase 10 stage 4, R93): its source,
+/// for the builds whose `/sys` is on Kura ([`holds_sys`]), whose first stage has `kurafsd`
+/// publish `/sys`. Doom's ramdisk is the login boot's, and so is its second stage (ruling P7).
+fn system_config(which: Ramdisk) -> Option<&'static str> {
+    match which {
+        Ramdisk::Normal => Some("user/conf/services-system.conf"),
+        Ramdisk::Login | Ramdisk::Doom => Some("user/testconf/login-system.conf"),
+        Ramdisk::Services | Ramdisk::Consoles | Ramdisk::Kura => None,
+    }
+}
+
+/// The made `/sys` file of the second stage ([`system_config`]): `etc/services.conf`, which
+/// `init` reads as `/sys/etc/services.conf` once `kurafsd` serves `/sys` (ruling P2: every build
+/// that publishes `/sys` has one, so `init` never waits for it in vain).
+fn system_config_files(root: &Path, which: Ramdisk) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let Some(src) = system_config(which) else {
+        return Ok(Vec::new());
+    };
+    let path = root.join(src);
+    let data = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(vec![("etc/services.conf".to_string(), data)])
 }
 
 /// Removes the file at `path` if there is one.
@@ -967,7 +991,12 @@ mod tests {
             archive.find("etc/console.conf"),
             Some(&seed.console_conf[..])
         );
-        assert!(seed_of(&[0u8; 4096]).err().unwrap().contains("no etc/passwd"));
+        assert!(
+            seed_of(&[0u8; 4096])
+                .err()
+                .unwrap()
+                .contains("no etc/passwd")
+        );
     }
 
     /// A scratch folder for the tests of the image's files.
@@ -1554,6 +1583,34 @@ mod tests {
             assert!(!holds_sys(which, true), "{which:?} with the kernel's tests");
         }
         for which in [Ramdisk::Services, Ramdisk::Consoles, Ramdisk::Kura] {
+            assert!(!holds_sys(which, false), "{which:?}");
+        }
+    }
+
+    /// Phase 10 stage 4, Task 8 (R93; rulings P2, P7): each build whose `/sys` is on Kura
+    /// carries its second stage as `/sys/etc/services.conf`: the shipped one
+    /// `user/conf/services-system.conf`, the login and Doom boots `user/testconf/login-system.conf`;
+    /// the others none.
+    #[test]
+    fn second_stages_go_into_sys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |src: &str| fs::read(root.join(src)).unwrap();
+        let normal = vec![(
+            "etc/services.conf".to_string(),
+            read("user/conf/services-system.conf"),
+        )];
+        let login = vec![(
+            "etc/services.conf".to_string(),
+            read("user/testconf/login-system.conf"),
+        )];
+        assert_eq!(system_config_files(&root, Ramdisk::Normal).unwrap(), normal);
+        assert_eq!(system_config_files(&root, Ramdisk::Login).unwrap(), login);
+        assert_eq!(system_config_files(&root, Ramdisk::Doom).unwrap(), login);
+        for which in [Ramdisk::Services, Ramdisk::Consoles, Ramdisk::Kura] {
+            assert!(
+                system_config_files(&root, which).unwrap().is_empty(),
+                "{which:?}"
+            );
             assert!(!holds_sys(which, false), "{which:?}");
         }
     }

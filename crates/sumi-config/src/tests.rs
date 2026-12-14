@@ -3437,3 +3437,164 @@ fn shipped_views_keep_no_raw_disk() {
         );
     }
 }
+
+/// A first stage (R93): `devd` and `kurafsd`, which publishes `/sys` (lines 1–10).
+const STAGE_ONE: &str = "[service devd]\nparent = init\nprogram = /boot/bin/devd\nbind = /dev\n\
+                         publish = /svc/devices\n\n\
+                         [service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\n\
+                         publish = sys:/sys bin:/bin\n";
+
+/// A second stage's service `name` below `parent`, run from `/sys/services/NAME` (lines
+/// 1–3), then `rest`.
+fn stage_two(name: &str, parent: &str, rest: &str) -> String {
+    format!("[service {name}]\nparent = {parent}\nprogram = /sys/services/{name}\n{rest}")
+}
+
+/// Asserts that `result` is an error at `line` whose reason contains `reason`.
+#[track_caller]
+fn two_fails(result: Result<(Config, Config), ConfigError>, line: u32, reason: &str) {
+    match result {
+        Ok(_) => panic!("loaded, expected line {line}: {reason}"),
+        Err(e) => {
+            assert_eq!(e.line, line, "{e:?}");
+            assert!(e.reason.contains(reason), "{e:?} lacks {reason:?}");
+        }
+    }
+}
+
+/// R93: the two stages are checked as one configuration and come back apart; a stage-2
+/// program may lie below `/sys` (or `/boot`), and a stage-2 node's parent may be `init`.
+#[test]
+fn two_stage_merges_and_checks() {
+    assert_eq!(BOOT_CONFIG, "/boot/etc/services.conf");
+    assert_eq!(SYSTEM_CONFIG, "/sys/etc/services.conf");
+    assert_eq!(SYS, "/sys");
+    let (first, second) = two_stage(STAGE_ONE, &stage_two("accountd", "init", "")).unwrap();
+    let names = |c: &Config| c.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&first), ["devd", "kurafsd"]);
+    assert_eq!(names(&second), ["accountd"]);
+    assert_eq!(
+        second.nodes[0].program.as_deref(),
+        Some("/sys/services/accountd")
+    );
+    assert_eq!(second.children_of(ROOT).count(), 1);
+    assert!(first.publishes(SYS));
+    assert!(!first.publishes("/bin/x"));
+    assert!(!second.publishes(SYS));
+    // A stage-2 supervisor is a parent of stage 2, and `/boot` programs are fine there too.
+    let tree = "[supervisor consoles]\nparent = init\nns = /boot /sys\n\n\
+                [service console1]\nparent = consoles\nprogram = /boot/bin/consoled\n\n\
+                [service shell]\nparent = consoles\nprogram = /sys/bin/fude\n";
+    let (_, second) = two_stage(STAGE_ONE, tree).unwrap();
+    assert_eq!(second.children_of("consoles").count(), 2);
+    // An empty second stage (the shipped one until Task 9).
+    let (first, second) = two_stage(STAGE_ONE, "# nothing yet\n").unwrap();
+    assert_eq!((first.nodes.len(), second.nodes.len()), (2, 0));
+    // Below `/sys` means below it: not `/sys` itself, nor a name that only starts like it.
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &stage_two("a", "init", "").replace("/sys/services/a", "/sys"),
+        ),
+        3,
+        "is not under /boot/ or /sys/",
+    );
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &stage_two("a", "init", "").replace("/sys/services/a", "/system/a"),
+        ),
+        3,
+        "is not under /boot/ or /sys/",
+    );
+}
+
+/// R93: a name is taken once across both stages.
+#[test]
+fn two_stage_refuses_a_name_twice() {
+    two_fails(
+        two_stage(STAGE_ONE, &stage_two("devd", "init", "")),
+        1,
+        "duplicate name \"devd\"",
+    );
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &format!(
+                "{}\n{}",
+                stage_two("a", "init", ""),
+                stage_two("a", "init", "")
+            ),
+        ),
+        5,
+        "duplicate name \"a\"",
+    );
+}
+
+/// R93: stage 1 runs before `/sys` is served, so its programs lie below `/boot` alone.
+#[test]
+fn two_stage_refuses_sys_program_in_stage_one() {
+    let first = format!("{STAGE_ONE}\n{}", stage_two("early", "init", ""));
+    two_fails(
+        two_stage(&first, ""),
+        14,
+        "program \"/sys/services/early\" is not under /boot/",
+    );
+}
+
+/// R93: a stage-2 node's parent is `init` or a stage-2 supervisor: a stage-1 supervisor has
+/// read its children already when stage 2 is read.
+#[test]
+fn two_stage_refuses_stage_one_parent_of_stage_two() {
+    let first = format!("{STAGE_ONE}\n[supervisor early]\nparent = init\n");
+    two_fails(
+        two_stage(&first, &stage_two("late", "early", "")),
+        2,
+        "parent \"early\" is a supervisor of the first stage",
+    );
+    // A stage-1 node's parent cannot be a stage-2 supervisor either: it is defined later.
+    let first = format!(
+        "{STAGE_ONE}\n{}",
+        "[service x]\nparent = late\nprogram = /boot/bin/x\n"
+    );
+    two_fails(
+        two_stage(&first, "[supervisor late]\nparent = init\n"),
+        13,
+        "parent \"late\" is defined later",
+    );
+}
+
+/// R85, R93: one check over both stages keeps the raw-disk rule global: `raw_disk = yes` in
+/// stage 2 is refused when `kurafsd` is in stage 1.
+#[test]
+fn two_stage_raw_disk_across_stages() {
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &stage_two("probe", "init", "raw_disk = yes\nns = /dev\n"),
+        ),
+        4,
+        "raw disk",
+    );
+    // And a stage-2 view keeping what stage 1 serves is fine: `/sys` is `kurafsd`'s mount.
+    two_stage(STAGE_ONE, &stage_two("reader", "init", "ns = /boot /sys\n")).unwrap();
+}
+
+/// P2 (Task 8): the shipped second stages, `user/conf/services-system.conf` and
+/// `user/testconf/login-system.conf`, load with their first stages.
+#[test]
+fn shipped_two_stages_load() {
+    for (first, second) in [
+        (
+            include_str!("../../../user/conf/services.conf"),
+            include_str!("../../../user/conf/services-system.conf"),
+        ),
+        (
+            include_str!("../../../user/testconf/login.conf"),
+            include_str!("../../../user/testconf/login-system.conf"),
+        ),
+    ] {
+        let (first, _) = two_stage(first, second).unwrap();
+        assert!(first.publishes(SYS));
+    }
+}

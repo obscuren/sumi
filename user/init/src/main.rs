@@ -33,7 +33,7 @@
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
 //!    restarted (§11.7): when it ends, `init` logs it, kills `system` and waits forever.
 //! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
-//!    nothing from it.
+//!    nothing from it. Once it has started that, the second stage from `/sys` ([`system`]).
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
 //!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
 //!    restart timer. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
@@ -54,6 +54,8 @@
 #![no_main]
 
 extern crate alloc;
+
+mod system;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -421,30 +423,29 @@ fn start_nsd(
     Ok(kept)
 }
 
-/// `etc/services.conf`'s direct children of `init`; nothing (and the error logged) if it
-/// does not load.
-fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
+/// `etc/services.conf` and its text; `None` (and the error logged) if it does not load.
+fn config<'t>(tree: &Tree<'t>, log: Handle) -> Option<(sumi_config::Config, &'t str)> {
     let text = tree
         .lookup(Tree::root(), "etc/services.conf")
         .ok()
         .and_then(|n| tree.file(n))
         .map(core::str::from_utf8);
     let config = match text {
-        Some(Ok(text)) => sumi_config::parse(text).and_then(|c| c.check("/").map(|()| c)),
+        Some(Ok(text)) => sumi_config::parse(text).and_then(|c| c.check("/").map(|()| (c, text))),
         Some(Err(_)) => {
             let _ = debug_write(log, "services.conf: not UTF-8");
-            return Vec::new();
+            return None;
         }
         None => {
             let _ = debug_write(log, "services.conf: missing");
-            return Vec::new();
+            return None;
         }
     };
     match config {
-        Ok(config) => config.children_of(ROOT).cloned().collect(),
+        Ok(config) => Some(config),
         Err(e) => {
             let _ = debug_format(log, format_args!("services.conf:{e}"));
-            Vec::new()
+            None
         }
     }
 }
@@ -601,7 +602,10 @@ fn main() -> i64 {
         }
     };
 
-    let nodes = config(&tree, log);
+    let first = config(&tree, log);
+    let nodes = first
+        .as_ref()
+        .map_or_else(Vec::new, |(c, _)| c.children_of(ROOT).cloned().collect());
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
     let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);
@@ -635,6 +639,7 @@ fn main() -> i64 {
     };
     // `init` never escalates.
     let _ = children.start(&ctx);
+    let mut second = first.and_then(|(c, text)| system::second_stage(&ctx, &c, text, log));
 
     let mut usage = UsageWatch::new(root);
     loop {
@@ -663,6 +668,8 @@ fn main() -> i64 {
             nsd_ended(log, nsd, system, port);
         } else if children.owns(packet.key) {
             let _ = children.packet(&ctx, &packet);
+        } else if let Some(second) = second.as_mut().filter(|s| s.owns(packet.key)) {
+            let _ = second.packet(&ctx, &packet);
         }
     }
 }

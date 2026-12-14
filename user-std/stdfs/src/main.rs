@@ -451,8 +451,9 @@ fn sys_tree() -> Result<(), String> {
     }
     // Phase 7.7 Task 6: the image holds the C library, so `/sys/etc` also has the file musl's
     // run-time linker reads its search path from, and `/sys/lib` the library under its two
-    // names, which are one file.
-    if names("/sys/etc")? != ["image", "ld-musl-x86_64.path"] {
+    // names, which are one file. Phase 10 stage 4, Task 8 (R93): and the second stage of the
+    // service configuration, `services.conf`.
+    if names("/sys/etc")? != ["image", "ld-musl-x86_64.path", "services.conf"] {
         return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));
     }
     let path = ok(

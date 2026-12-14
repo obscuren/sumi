@@ -8,7 +8,10 @@
 //! It reads `/boot/etc/services.conf` through its view, supervises the nodes whose `parent`
 //! is its name (`sumi_rt::supervise`, escalating), and when it gives up on a child stops the
 //! rest and exits with `EXIT_ESCALATE` (3): its own supervisor sees a crash and applies its
-//! policy to the whole subtree.
+//! policy to the whole subtree. A supervisor of the second stage (phase 10 stage 4, R93: its
+//! node is not in `/boot/etc/services.conf`) reads `/sys/etc/services.conf` too, through a view
+//! that keeps `/sys`, and takes its children from the two stages checked as one
+//! (`sumi_config::two_stage`); they may run programs below `/sys`.
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 2 no name; 3 it escalated; 4 the config did
 //! not load; 5 no port or timer; 6 the port failed.
@@ -21,6 +24,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use sumi_config::{BOOT_CONFIG, SYSTEM_CONFIG};
 use sumi_rt::supervise::{Children, Ctx, Outcome, REQUEST_NS, StatusName};
 use sumi_rt::{
     MsgInfo, WAIT_FOREVER, bootstrap, channel_read, deadline_after, debug_format, debug_write,
@@ -28,8 +32,6 @@ use sumi_rt::{
 };
 use sumi_supervise::EXIT_ESCALATE;
 
-/// Where the configuration is, in its view.
-const CONFIG: &str = "/boot/etc/services.conf";
 /// The largest configuration it reads.
 const CONFIG_MAX: usize = 64 << 10;
 /// Its children's port keys start here (the timer's is this one).
@@ -46,18 +48,31 @@ fn node_name(ch: sumi_rt::Handle) -> Option<String> {
     Some(String::from(name))
 }
 
-/// The nodes it supervises, from the configuration in its view.
-fn children_of(view: sumi_rt::Handle, name: &str) -> Result<Vec<sumi_config::Node>, String> {
-    let (conn, _) = ns::open(view, CONFIG, 0, deadline_after(REQUEST_NS))
-        .map_err(|s| format!("{CONFIG}: {}", StatusName(s)))?;
+/// The text of the configuration at `path` in its view.
+fn read_config(view: sumi_rt::Handle, path: &str) -> Result<String, String> {
+    let (conn, _) = ns::open(view, path, 0, deadline_after(REQUEST_NS))
+        .map_err(|s| format!("{path}: {}", StatusName(s)))?;
     let text = file::read_all(conn, CONFIG_MAX, deadline_after(REQUEST_NS));
     let _ = handle_close(conn);
-    let text = text.map_err(|s| format!("{CONFIG}: {}", StatusName(s)))?;
-    let text = core::str::from_utf8(&text).map_err(|_| format!("{CONFIG}: not UTF-8"))?;
-    let config = sumi_config::parse(text)
+    let text = text.map_err(|s| format!("{path}: {}", StatusName(s)))?;
+    String::from_utf8(text).map_err(|_| format!("{path}: not UTF-8"))
+}
+
+/// The nodes it supervises, from the configuration in its view: the first stage's
+/// ([`BOOT_CONFIG`]) if its node `name` is there, else the second stage's ([`SYSTEM_CONFIG`]),
+/// the two checked as one.
+fn children_of(view: sumi_rt::Handle, name: &str) -> Result<Vec<sumi_config::Node>, String> {
+    let first = read_config(view, BOOT_CONFIG)?;
+    let config = sumi_config::parse(&first)
         .and_then(|c| c.check("/").map(|()| c))
         .map_err(|e| format!("services.conf:{e}"))?;
-    Ok(config.children_of(name).cloned().collect())
+    if config.nodes.iter().any(|n| n.name == name) {
+        return Ok(config.children_of(name).cloned().collect());
+    }
+    let second = read_config(view, SYSTEM_CONFIG)?;
+    let (_, second) =
+        sumi_config::two_stage(&first, &second).map_err(|e| format!("services.conf:{e}"))?;
+    Ok(second.children_of(name).cloned().collect())
 }
 
 #[unsafe(no_mangle)]

@@ -24,6 +24,7 @@ stage 4; `/sys` and `/bin` too since stage 4, Task 7 (before it, the system imag
 | `/boot` | the boot module's files: the programs that start the system and the rescue system | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided] |
 | `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
+| `/sys/etc/services.conf` | the second stage of the service configuration: the services `init` starts once `kurafsd` serves `/sys` (programs below `/boot` or `/sys`), checked with the first stage, `/boot/etc/services.conf`, as one | (as `/sys`; xtask today) | (as `/sys`) | phase 10 §8.3; stage 4, Task 8 (R93) |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
 | `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (the volume `sys`'s directory `bin`: one file under both names) | 7.7 [decided]; served from Kura since stage 4, Task 7 |
 | `/usr` | shared files added after install, as on Unix (`0755`, root's) | root, through `sudo` | `kurafsd` (Kura volume `usr`), in every session's view | phase 10 [decided]; served since stage 4, Task 5 |

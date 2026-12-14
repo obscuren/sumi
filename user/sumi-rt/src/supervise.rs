@@ -36,7 +36,7 @@ use sumi_abi::{
     SYSIMAGE_RIGHTS,
 };
 use sumi_config::{
-    DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
+    BOOT, DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
     STORAGE_NODE, STORAGE_VIEW_PREFIX, Storage,
 };
 use sumi_ns::admission::node_publication;
@@ -298,11 +298,28 @@ fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
     }
 }
 
-/// The ELF of `path` (below `/boot`) as a memory object: through `ctx.elf`, or with `GetVmo`
+/// The ELF of `path` as a memory object. Below `/boot`: through `ctx.elf`, or with `GetVmo`
 /// from `ctx.view`'s `/boot`, paid for from a quota of the supervisor's sized to the file.
 /// `/boot`'s copy is frozen (phase 7.8 Task 4); it goes to `spawn` without `MAP`
-/// ([`file::run_copied`]), so the loader copies it into the child's job as before.
+/// ([`file::run_copied`]), so the loader copies it into the child's job as before. Anywhere
+/// else (a second-stage program below `/sys`, phase 10 stage 4, R93): the file itself, by
+/// `GetSlice` through `ctx.view` (a frozen version of the sealed volume's file, shared and
+/// never writable), which `spawn` maps as `std` does with it (`program_object`). A server that
+/// shares no files (`UNSUPPORTED`) or an empty file (no object) fails the start.
 fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
+    let in_boot = path
+        .strip_prefix(BOOT)
+        .is_some_and(|rest| rest.starts_with('/'));
+    if !in_boot {
+        let (conn, _) =
+            ns::open(ctx.view, path, 0, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+        let slice = file::get_slice(conn, deadline_after(REQUEST_NS));
+        close(&[conn]);
+        return match slice.map_err(protocol("program"))? {
+            (Some(slice), _) => Ok(slice),
+            (None, _) => Err(protocol("program")(from_error(Error::Invalid))),
+        };
+    }
     if let Some(elf) = ctx.elf {
         return elf(path).map_err(kernel("program"));
     }
@@ -784,6 +801,17 @@ fn wait_for(ctx: &Ctx, h: Handle, deadline_ns: u64) -> Result<(), Error> {
         Some(wait) => wait(h, deadline_ns),
         None => ns::wait_readable(h, deadline_ns),
     }
+}
+
+/// Opens `path` (read-only) in `ctx.view`, waiting for the answer until `deadline_ns` as `ctx`
+/// says ([`Ctx::wait`]): `init` serves `/boot` meanwhile, which the server of `path` may be
+/// reading as it starts (phase 10 stage 4, R93: the second stage's configuration, from
+/// `kurafsd`). One try: the caller retries what it retries.
+pub fn open_in_view(ctx: &Ctx, path: &str, deadline_ns: u64) -> Result<Handle, Status> {
+    ns::open_with(ctx.view, path, 0, 0, deadline_ns, |h, d| {
+        wait_for(ctx, h, d)
+    })
+    .map(|(c, _)| c)
 }
 
 /// Opens `path` through `dir`, waiting for `kurafsd` at most [`STORAGE_WAIT_NS`] as `ctx`
