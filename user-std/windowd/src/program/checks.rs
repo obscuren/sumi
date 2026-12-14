@@ -125,7 +125,7 @@ pub(super) fn after(log: Handle, view: Handle, deadline: u64) -> Result<(), Erro
 
     Ok(())
 }
-fn press(batch: &SeatInput, code: u16) -> bool {
+pub(super) fn press(batch: &SeatInput, code: u16) -> bool {
     // HID keyboard page. Only an unmodified press.
     batch
         .input

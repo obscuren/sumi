@@ -1,7 +1,13 @@
 //! Single-flight desk compositor. The pending scene may change while the
 //! seat VMO is frozen. Only the matching acknowledgement advances history.
+pub mod buffers;
+#[cfg(target_os = "sumi")]
+pub mod client;
 mod damage;
+#[cfg(any(test, target_os = "sumi"))]
+mod outbox;
 mod render;
+pub mod state;
 use render::Scene;
 use sumi_proto::input::{BUTTON, REL};
 #[cfg(feature = "desktop-tests")]
@@ -26,6 +32,8 @@ pub struct Desk {
     presented: Option<Scene>,
     scene: Option<Scene>,
     suspended: bool,
+    content: Vec<u32>,
+    title: String,
     #[cfg(feature = "desktop-tests")]
     pub fixture: Vec<u32>,
     #[cfg(feature = "desktop-tests")]
@@ -33,6 +41,46 @@ pub struct Desk {
 }
 
 impl Desk {
+    pub fn pointer(&self) -> (u32, u32) {
+        self.scene.map_or((0, 0), |s| (s.x, s.y))
+    }
+    pub fn empty_presented(&self) -> bool {
+        self.outstanding.is_none() && self.presented.is_some_and(|s| s.image.is_none())
+    }
+    pub fn remove(&mut self) {
+        if let Some(scene) = &mut self.scene {
+            scene.image = None;
+        }
+        self.content = Vec::new();
+        self.title.clear();
+    }
+    pub fn publish(
+        &mut self,
+        layout: &AttachedDesktop,
+        image: state::Image,
+        title: &str,
+        pixels: Vec<u32>,
+    ) -> Result<(), Status> {
+        let c = image.geometry.content;
+        if pixels.len() != c.w as usize * c.h as usize {
+            return Err(BAD_MESSAGE);
+        }
+        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
+        if scene.image.is_none() {
+            let r = image.geometry.outer();
+            scene.x = r.x + r.w / 2;
+            scene.y = r.y + 12;
+        }
+        #[cfg(feature = "desktop-tests")]
+        {
+            scene.marker = 0;
+        }
+        scene.image = Some(image);
+        self.title = title.into();
+        self.content = pixels;
+        Ok(())
+    }
+
     pub fn state(&mut self, state: SeatState) -> Result<(), Status> {
         if self
             .current
@@ -80,7 +128,9 @@ impl Desk {
                 }
                 // Plain F6 and Space. No action on a release or repeat.
                 #[cfg(feature = "desktop-tests")]
-                (sumi_proto::input::KEY, 0x3f | 0x2c) if e.value == 1 && e.mods == 0 => {
+                (sumi_proto::input::KEY, 0x3f | 0x2c)
+                    if e.value == 1 && e.mods == 0 && scene.image.is_none() =>
+                {
                     scene.marker = (scene.marker + 1) % 3;
                 }
                 _ => {}
@@ -152,6 +202,8 @@ impl Desk {
                 layout,
                 pixels,
                 rect,
+                &self.content,
+                &self.title,
                 #[cfg(feature = "desktop-tests")]
                 &self.fixture,
             );

@@ -1,0 +1,185 @@
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
+//! The child owns all content. There is no framebuffer or display handle here.
+#[cfg(not(target_os = "sumi"))]
+fn main() {}
+#[cfg(target_os = "sumi")]
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+#[cfg(target_os = "sumi")]
+fn run() -> Result<(), sumi_proto::Status> {
+    use sumi_proto::{BAD_MESSAGE, from_error};
+    use sumi_rt::{MsgInfo, bootstrap, channel_read, channel_write, deadline_after, ns};
+    use sumi_window::{Event, Window};
+    let mut boot = bootstrap();
+    let mut names = std::os::sumi::startup::names();
+    names.sort();
+    let basic = boot.take("window").ok_or(BAD_MESSAGE)?;
+    if std::env::args().nth(1).as_deref() == Some("helper") {
+        let mut buf = [0; 64];
+        let mut req = [0; 16];
+        sumi_proto::window::RequestFrame {}.encode(&mut req)?;
+        let info = sumi_rt::call(
+            basic,
+            &mut req,
+            &[],
+            &mut buf,
+            &mut [],
+            deadline_after(2_000_000_000),
+        )
+        .map_err(from_error)?;
+        return if sumi_proto::Header::decode(&buf[..info.bytes as usize])?.status
+            == from_error(sumi_rt::Error::AccessDenied)
+        {
+            Ok(())
+        } else {
+            Err(BAD_MESSAGE)
+        };
+    }
+    let report = boot.take("report").ok_or(BAD_MESSAGE)?;
+    let view = boot.take("ns").ok_or(BAD_MESSAGE)?;
+    let mut info = MsgInfo::default();
+    let mut gate = [0; 1];
+    sumi_rt::wait_one(
+        report,
+        sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+        deadline_after(5_000_000_000),
+    )
+    .map_err(from_error)?;
+    channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
+    if !(1..=4).contains(&gate[0]) {
+        return Err(BAD_MESSAGE);
+    }
+    channel_write(
+        report,
+        format!("inventory {}", names.join(",")).as_bytes(),
+        &[],
+    )
+    .map_err(from_error)?;
+    if names != ["ctl", "ns", "report", "window"] || std::os::sumi::startup::terminal_marks() != 0 {
+        return Err(BAD_MESSAGE);
+    }
+    for n in [
+        "job",
+        "debug_log",
+        "session",
+        "tty",
+        "tty:job",
+        "fd:0",
+        "fd:1",
+        "fd:2",
+        "outgoing",
+        "framebuffer",
+        "control",
+    ] {
+        if boot.take(n).is_some() {
+            return Err(BAD_MESSAGE);
+        }
+    }
+    for path in [
+        "/test/window-control",
+        "/test/window",
+        "/admin/display/desktop",
+        "/svc/display",
+        "/dev/kbd0",
+        "/dev/mouse0",
+        "/boot/bin/windowprobe",
+    ] {
+        if ns::open(view, path, 0, deadline_after(1_000_000_000)).is_ok() {
+            return Err(BAD_MESSAGE);
+        }
+    }
+    channel_write(report, b"private view verified", &[]).map_err(from_error)?;
+    let mut window = Window::connect(basic, "Colour study", 480, 300)?;
+    if gate[0] != 1 {
+        if gate[0] == 3 {
+            // Leave both charged buffers in windowd, with an unread reply
+            // queued on the endpoint that outlives this process.
+            if !matches!(window.wait()?, Event::Configure(_)) {
+                return Err(BAD_MESSAGE);
+            }
+            window.register()?;
+            window.register()?;
+            window.queue_before_exit()?;
+        }
+        window.transfer(report)?;
+        if gate[0] == 2 {
+            sumi_rt::wait_one(
+                report,
+                sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+                deadline_after(6_000_000_000),
+            )
+            .map_err(from_error)?;
+            channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
+        }
+        return Ok(());
+    }
+    let mut size = (0, 0);
+    let mut alternate = false;
+    let mut dirty = false;
+    let mut epoch = None;
+    loop {
+        let event = match window.poll()? {
+            Some(e) => e,
+            None => window.wait()?,
+        };
+        match event {
+            Event::Configure(c) => {
+                size = (c.width, c.height);
+                window.register()?;
+                window.register()?;
+                dirty = true;
+            }
+            Event::Focus(f) => epoch = f.focused.then_some(f.epoch),
+            Event::Input(input) if Some(input.epoch) == epoch => {
+                for e in input.events {
+                    if e.kind == sumi_proto::window::KEY && e.code == 4 && e.value == 1 {
+                        alternate = !alternate;
+                        dirty = true;
+                    }
+                }
+            }
+            Event::Redraw => dirty = true,
+            Event::Close => {
+                window.unregister_idle()?;
+                return window.destroy();
+            }
+            _ => {}
+        }
+        if dirty
+            && epoch.is_some()
+            && let Some(mut frame) = window.frame()
+        {
+            paint(frame.pixels(), size, alternate);
+            frame.commit()?;
+            dirty = false;
+        }
+    }
+}
+
+#[cfg(target_os = "sumi")]
+fn paint(pixels: &mut [u32], (w, h): (u32, u32), alternate: bool) {
+    // Packed little-endian XRGB. The edge and the far-corner mark make
+    // incorrect stride, origin and clipped final rows visible.
+    for (y, row) in pixels.chunks_exact_mut(w as usize).enumerate() {
+        for (x, p) in row.iter_mut().enumerate() {
+            let (x, y) = (x as u32, y as u32);
+            *p = if x == 0 || x == w - 1 || y == 0 || y == h - 1 {
+                0x242521
+            } else if x >= w - 17 && y >= h - 17 {
+                0x262624
+            } else if (36..116).contains(&x) && (36..116).contains(&y) {
+                if alternate { 0x243b42 } else { 0xffefbf }
+            } else if x < w * 3 / 5 {
+                if y < h * 2 / 3 { 0xc65c42 } else { 0xe7be70 }
+            } else if y < h / 3 {
+                0xe9e1cb
+            } else {
+                0x3c696c
+            };
+        }
+    }
+}

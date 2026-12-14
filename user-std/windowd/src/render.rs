@@ -1,6 +1,10 @@
 //! Reconstruct each dirty span from the scene. The cursor is always last.
+use crate::state::Hit;
 use sumi_proto::{screen::Rect, window::AttachedDesktop};
-use sumi_style::{DESK, INK, PAPER, Rgb};
+use sumi_style::{
+    BEVEL_LIGHT, BEVEL_SHADOW, DESK, FACE, FACE_PRESSED, INK, OUTLINE, PAPER, Rgb, TITLE_ACTIVE,
+    TITLE_ACTIVE_TEXT,
+};
 
 // Hotspot at (0,0). Paper outline, ink fill, inverted while pressed.
 const ARROW: [&[u8]; 21] = [
@@ -32,6 +36,7 @@ pub(super) struct Scene {
     pub x: u32,
     pub y: u32,
     pub buttons: u8,
+    pub image: Option<crate::state::Image>,
     #[cfg(feature = "desktop-tests")]
     pub marker: u8,
     #[cfg(feature = "desktop-tests")]
@@ -67,6 +72,8 @@ impl Scene {
         l: &AttachedDesktop,
         pixels: &mut [u32],
         r: Rect,
+        content: &[u32],
+        title: &str,
         #[cfg(feature = "desktop-tests")] fixture: &[u32],
     ) {
         let fmt = sumi_blit::Format {
@@ -85,8 +92,7 @@ impl Scene {
             let at = (y * l.stride) as usize;
             let row = &mut pixels[at..at + l.width as usize];
             row[r.x as usize..(r.x + r.w) as usize].fill(pack(DESK));
-            // No client protocol in this milestone. The disposable image can
-            // place one fully opaque surface underneath the pointer.
+            // The benchmark layer is used only on an empty test desk.
             #[cfg(feature = "desktop-tests")]
             {
                 if self.marker != 0
@@ -104,6 +110,77 @@ impl Scene {
                 {
                     let start = ((y - tile.y) * tile.w) as usize + span.start - tile.x as usize;
                     row[span.clone()].copy_from_slice(&fixture[start..start + span.len()]);
+                }
+            }
+            if let Some(image) = self.image
+                && let Some(range) = span(r, image.geometry.outer(), y)
+            {
+                let g = image.geometry;
+                let outer = g.outer();
+                let c = g.content;
+                for x in range {
+                    let (u, v) = (x as u32 - outer.x, y - outer.y);
+                    let right = outer.w - u - 1;
+                    let bottom = outer.h - v - 1;
+                    let rgb = match g.hit(x as u32, y) {
+                        Hit::Content => {
+                            row[x] = content[((y - c.y) * c.w + x as u32 - c.x) as usize];
+                            continue;
+                        }
+                        Hit::Close => {
+                            let (a, b) = (right - 7, v - 7);
+                            if (4..14).contains(&a)
+                                && (4..14).contains(&b)
+                                && (a.abs_diff(b) <= 1 || (a + b).abs_diff(17) <= 1)
+                            {
+                                INK
+                            } else if a == 17 || b == 0 {
+                                BEVEL_LIGHT
+                            } else if a == 0 || b == 17 {
+                                OUTLINE
+                            } else {
+                                FACE
+                            }
+                        }
+                        Hit::Grip if right > 0 && bottom > 0 => match (right + bottom) % 5 {
+                            0 => OUTLINE,
+                            1 => BEVEL_LIGHT,
+                            _ => FACE,
+                        },
+                        Hit::Title if (9..21).contains(&u) && (10..22).contains(&v) => {
+                            if (u < 15) ^ (v < 16) {
+                                BEVEL_LIGHT
+                            } else {
+                                FACE_PRESSED
+                            }
+                        }
+                        Hit::Title if u >= 29 && right >= 32 => {
+                            use sumi_font::{CELL_H, CELL_W, glyph};
+                            let col = (u - 29) as usize;
+                            let line =
+                                (v as usize).wrapping_sub(16usize.saturating_sub(CELL_H / 2));
+                            if line < CELL_H
+                                && let Some(ch) = title.chars().nth(col / CELL_W)
+                            {
+                                let alpha = glyph(ch)[line * CELL_W + col % CELL_W] as u32;
+                                let blend = |a: u8, b: u8| {
+                                    ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha) / 255)
+                                        as u8
+                                };
+                                let (Rgb(a, b, c), Rgb(d, e, f)) =
+                                    (TITLE_ACTIVE, TITLE_ACTIVE_TEXT);
+                                Rgb(blend(a, d), blend(b, e), blend(c, f))
+                            } else {
+                                TITLE_ACTIVE
+                            }
+                        }
+                        Hit::Title => TITLE_ACTIVE,
+                        _ if u.min(v).min(right).min(bottom) == 0 => OUTLINE,
+                        _ if u == 1 || v == 1 => BEVEL_LIGHT,
+                        _ if right == 1 || bottom == 1 => BEVEL_SHADOW,
+                        _ => FACE,
+                    };
+                    row[x] = pack(rgb);
                 }
             }
             if let Some(span) = span(r, cursor, y) {

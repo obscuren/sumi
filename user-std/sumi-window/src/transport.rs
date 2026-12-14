@@ -1,0 +1,416 @@
+//! One reader per surface. Reply matching and queued events are shared
+//! by polling, blocking waits and the exclusive drawing lease.
+use super::LeaseState;
+use std::collections::VecDeque;
+use sumi_proto::{
+    BAD_MESSAGE, Header, OK, Stamp, Status, from_error,
+    header::set_txid,
+    screen::{Damage, Rect},
+    window::*,
+};
+use sumi_rt::{
+    Error, Handle, MAP_WRITE, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, call,
+    channel_read, channel_write, deadline_after, handle_close, quota_create, vm, wait_one,
+};
+
+type Result<T> = std::result::Result<T, Status>;
+const TIMEOUT: u64 = 5_000_000_000;
+
+struct Owned(Handle);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let _ = handle_close(self.0);
+    }
+}
+
+struct Mapping {
+    size: (u32, u32),
+    addr: u64,
+    len: u64,
+    id: u64,
+    state: LeaseState,
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = vm::unmap(self.addr, self.len);
+    }
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Focus(Focus),
+    Input(WindowInput),
+    Configure(Configure),
+    Redraw,
+    Released(Released),
+    FrameDone(FrameDone),
+    Discarded(Discarded),
+    Close,
+}
+
+pub struct Window {
+    _session: Owned,
+    surface: Owned,
+    sender: Stamp,
+    tx: u32,
+    next: u64,
+    queue: VecDeque<Event>,
+    buffers: Vec<Mapping>,
+    config: Option<Configure>,
+    live: bool,
+    pending: Option<u64>,
+}
+
+impl Window {
+    /// Takes ownership of a reserved endpoint, including on failure.
+    pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        let session = Owned(endpoint);
+        let mut req = [0; 512];
+        let mut buf = [0; 512];
+        let n = Hello {
+            major: MAJOR,
+            minor: MINOR,
+            features: FEATURES,
+        }
+        .encode(&mut req)?;
+        let reply = call(
+            endpoint,
+            &mut req[..n],
+            &[],
+            &mut buf,
+            &mut [],
+            deadline_after(TIMEOUT),
+        )
+        .map_err(from_error)?;
+        Welcome::decode(&buf[..reply.bytes as usize])?;
+        let n = CreateSurface {
+            role: NORMAL,
+            width: w,
+            height: h,
+            title: title.into(),
+        }
+        .encode(&mut req)?;
+        let mut handles = [Handle(0)];
+        let info = call(
+            endpoint,
+            &mut req[..n],
+            &[],
+            &mut buf,
+            &mut handles,
+            deadline_after(TIMEOUT),
+        )
+        .map_err(from_error)?;
+        if info.handles != 1 {
+            return Err(BAD_MESSAGE);
+        }
+        let surface = Owned(handles[0]);
+        if info.stamp != reply.stamp {
+            return Err(BAD_MESSAGE);
+        }
+        Created::decode(&buf[..info.bytes as usize])?;
+        Ok(Self {
+            _session: session,
+            surface,
+            sender: info.stamp,
+            tx: 0,
+            next: 0,
+            queue: VecDeque::new(),
+            buffers: Vec::new(),
+            config: None,
+            live: true,
+            pending: None,
+        })
+    }
+
+    fn receive(
+        &mut self,
+        expected: Option<(u32, u32)>,
+        deadline: u64,
+    ) -> Result<Option<(Vec<u8>, Option<Owned>)>> {
+        let mut buf = [0; 4096];
+        let mut handles = [Handle(0)];
+        loop {
+            let mut info = MsgInfo::default();
+            match channel_read(self.surface.0, &mut buf, &mut handles, &mut info) {
+                Err(Error::ShouldWait) if deadline == 0 => return Ok(None),
+                Err(Error::ShouldWait) => {
+                    wait_one(self.surface.0, SIG_READABLE | SIG_PEER_CLOSED, deadline)
+                        .map_err(from_error)?;
+                    continue;
+                }
+                Err(e) => return Err(from_error(e)),
+                Ok(()) => {}
+            }
+            let handle = (info.handles == 1).then(|| Owned(handles[0]));
+            let msg = &buf[..info.bytes as usize];
+            let h = Header::decode(msg)?;
+            if info.stamp != self.sender || h.flags != 0 {
+                return Err(BAD_MESSAGE);
+            }
+            if h.txid != 0 {
+                if Some((h.txid, h.ordinal)) != expected {
+                    return Err(BAD_MESSAGE);
+                }
+                return Ok(Some((msg.to_vec(), handle)));
+            }
+            if handle.is_some() || self.queue.len() >= 64 {
+                return Err(BAD_MESSAGE);
+            }
+            let ev = match h.ordinal {
+                Configure::OP => {
+                    let c = Configure::decode(msg)?;
+                    if self.config.as_ref().is_some_and(|s| s.serial >= c.serial)
+                        || c.width > 800
+                        || c.height > 600
+                    {
+                        return Err(BAD_MESSAGE);
+                    }
+                    self.config = Some(c.clone());
+                    Event::Configure(c)
+                }
+                Focus::OP => Event::Focus(Focus::decode(msg)?),
+                WindowInput::OP => Event::Input(WindowInput::decode(msg)?),
+                Released::OP => {
+                    let r = Released::decode(msg)?;
+                    let b = self
+                        .buffers
+                        .iter_mut()
+                        .find(|b| b.id == r.buffer)
+                        .ok_or(BAD_MESSAGE)?;
+                    b.state.release(r.commit)?;
+                    Event::Released(r)
+                }
+                FrameDone::OP => {
+                    let done = FrameDone::decode(msg)?;
+                    if self.pending.take() != Some(done.commit) {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::FrameDone(done)
+                }
+                Discarded::OP => {
+                    let d = Discarded::decode(msg)?;
+                    if self.pending.take() != Some(d.commit) {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::Discarded(d)
+                }
+                CloseRequested::OP => {
+                    CloseRequested::decode(msg)?;
+                    Event::Close
+                }
+                Redraw::OP => {
+                    Redraw::decode(msg)?;
+                    Event::Redraw
+                }
+                _ => return Err(BAD_MESSAGE),
+            };
+            self.queue.push_back(ev);
+            if expected.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn request(
+        &mut self,
+        bytes: &mut [u8],
+        given: Option<Owned>,
+    ) -> Result<(Vec<u8>, Option<Owned>)> {
+        if !self.live {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        self.tx = self.tx.checked_add(1).ok_or(BAD_MESSAGE)?;
+        let op = Header::decode(bytes)?.ordinal;
+        set_txid(bytes, self.tx)?;
+        let handles = given.as_ref().map(|h| [h.0]);
+        channel_write(
+            self.surface.0,
+            bytes,
+            handles.as_ref().map_or(&[], |a| &a[..]),
+        )
+        .map_err(from_error)?;
+        if let Some(h) = given {
+            std::mem::forget(h);
+        }
+        let reply = self.receive(Some((self.tx, op)), deadline_after(TIMEOUT));
+        let Ok(Some((bytes, h))) = reply else {
+            self.live = false;
+            return Err(sumi_proto::UNAVAILABLE);
+        };
+        let header = Header::decode(&bytes)?;
+        if header.status != OK {
+            return Err(header.status);
+        }
+        if (op == Registered::OP) != h.is_some() || (op != Registered::OP && bytes.len() != 16) {
+            self.live = false;
+            return Err(BAD_MESSAGE);
+        }
+        Ok((bytes, h))
+    }
+
+    pub fn register(&mut self) -> Result<()> {
+        let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
+        let (width, height) = (c.width, c.height);
+        let len = u64::from(width) * u64::from(height) * 4;
+        let mut buf = [0; 64];
+        let n = RegisterBuffer {
+            width,
+            height,
+            format: XRGB8888,
+        }
+        .encode(&mut buf)?;
+        let quota = Owned(quota_create(len.div_ceil(4096)).map_err(from_error)?);
+        let (bytes, vmo) = self.request(&mut buf[..n], Some(quota))?;
+        let registered = Registered::decode(&bytes)?;
+        if registered.stride_bytes != width * 4 {
+            return Err(BAD_MESSAGE);
+        }
+        let addr = match vm::map_anywhere(vmo.ok_or(BAD_MESSAGE)?.0, len, MAP_WRITE) {
+            Ok(addr) => addr,
+            Err(e) => {
+                if self.forget_buffer(registered.buffer).is_err() {
+                    self.live = false;
+                }
+                return Err(from_error(e));
+            }
+        };
+        self.buffers.push(Mapping {
+            size: (width, height),
+            addr,
+            len,
+            id: registered.buffer,
+            state: LeaseState::Free,
+        });
+        Ok(())
+    }
+    fn forget_buffer(&mut self, buffer: u64) -> Result<()> {
+        let mut b = [0; 32];
+        let n = Unregister { buffer }.encode(&mut b)?;
+        self.request(&mut b[..n], None).map(drop)
+    }
+    /// Release idle mappings before replacing a buffer pair.
+    pub fn unregister_idle(&mut self) -> Result<()> {
+        while let Some(i) = self
+            .buffers
+            .iter()
+            .position(|b| b.state == LeaseState::Free)
+        {
+            self.forget_buffer(self.buffers[i].id)?;
+            self.buffers.swap_remove(i);
+        }
+        Ok(())
+    }
+    pub fn frame(&mut self) -> Option<Frame<'_>> {
+        if !self.live || self.pending.is_some() {
+            return None;
+        }
+        let c = self.config.as_ref()?;
+        let count = self.buffers.len();
+        let index = (0..count)
+            .map(|i| (self.next as usize % count + i) % count)
+            .find(|&i| {
+                let b = &self.buffers[i];
+                b.state == LeaseState::Free && b.size == (c.width, c.height)
+            })?;
+        Some(Frame {
+            window: self,
+            index,
+        })
+    }
+    /// Leave a real owner-stamped request in flight as the owner exits.
+    #[cfg(feature = "transfer-tests")]
+    pub fn queue_before_exit(&mut self) -> Result<()> {
+        let mut bytes = [0; 16];
+        RequestFrame {}.encode(&mut bytes)?;
+        self.tx = self.tx.checked_add(1).ok_or(BAD_MESSAGE)?;
+        set_txid(&mut bytes, self.tx)?;
+        channel_write(self.surface.0, &bytes, &[]).map_err(from_error)
+    }
+    /// Negative test only. Consume the connection and move the two raw
+    /// endpoints out while the controller still observes our process.
+    #[cfg(feature = "transfer-tests")]
+    pub fn transfer(self, report: Handle) -> Result<()> {
+        channel_write(report, b"ends", &[self._session.0, self.surface.0]).map_err(from_error)?;
+        std::mem::forget(self._session);
+        std::mem::forget(self.surface);
+        Ok(())
+    }
+    pub fn request_frame(&mut self) -> Result<()> {
+        let mut buf = [0; 16];
+        RequestFrame {}.encode(&mut buf)?;
+        self.request(&mut buf, None).map(drop)
+    }
+    pub fn destroy(mut self) -> Result<()> {
+        let mut buf = [0; 16];
+        Destroy {}.encode(&mut buf)?;
+        self.request(&mut buf, None).map(drop)
+    }
+    fn event(&mut self, deadline: u64) -> Result<Option<Event>> {
+        if !self.live {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        if self.queue.is_empty()
+            && let Err(e) = self.receive(None, deadline)
+        {
+            self.live = false;
+            return Err(e);
+        }
+        Ok(self.queue.pop_front())
+    }
+    pub fn poll(&mut self) -> Result<Option<Event>> {
+        self.event(0)
+    }
+    pub fn wait(&mut self) -> Result<Event> {
+        self.event(WAIT_FOREVER)?.ok_or(BAD_MESSAGE)
+    }
+}
+
+/// Exclusive borrow prevents unmapping, dispatch or a second lease. Dropping
+/// before commit leaves the buffer free. No slice escapes the borrow.
+pub struct Frame<'a> {
+    window: &'a mut Window,
+    index: usize,
+}
+impl Frame<'_> {
+    pub fn pixels(&mut self) -> &mut [u32] {
+        let b = &self.window.buffers[self.index];
+        // SAFETY: checked packed length and alignment, unique lease and mapping.
+        unsafe { std::slice::from_raw_parts_mut(b.addr as *mut u32, b.len as usize / 4) }
+    }
+    pub fn commit(self) -> Result<u64> {
+        let w = self.window;
+        let c = w.config.as_ref().ok_or(BAD_MESSAGE)?;
+        let commit = w.next.checked_add(1).ok_or(BAD_MESSAGE)?;
+        let buffer = w.buffers[self.index].id;
+        let mut buf = [0; 80];
+        let n = Commit {
+            commit,
+            buffer,
+            serial: c.serial,
+            damage: Damage {
+                rects: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: c.width,
+                    h: c.height,
+                }],
+            },
+        }
+        .encode(&mut buf)?;
+        w.buffers[self.index].state = LeaseState::Submitted(commit);
+        w.pending = Some(commit);
+        match w.request(&mut buf[..n], None) {
+            Ok(_) => {
+                w.next = commit;
+                Ok(commit)
+            }
+            Err(e) => {
+                if w.live {
+                    w.buffers[self.index].state = LeaseState::Free;
+                    w.pending = None;
+                }
+                Err(e)
+            }
+        }
+    }
+}

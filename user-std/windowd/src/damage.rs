@@ -15,6 +15,11 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
         return Damage { rects: vec![full] };
     };
     let mut rects = Vec::with_capacity(2);
+    if old.image != new.image {
+        for image in [old.image, new.image].into_iter().flatten() {
+            add(&mut rects, full, image.geometry.outer());
+        }
+    }
     if old.cursor() != new.cursor() || old.buttons != new.buttons {
         add(&mut rects, full, old.cursor());
         add(&mut rects, full, new.cursor());

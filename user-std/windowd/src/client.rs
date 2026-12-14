@@ -1,0 +1,496 @@
+//! One application connection, one dedicated surface channel. No blocking
+//! waits. The port loop services at most one candidate strip per turn.
+use crate::Desk;
+use crate::buffers::Candidate;
+use crate::outbox::Outbox;
+use crate::state::{Geometry, Hit, Image, Phase, Surface};
+use sumi_abi::MSG_MAX_HANDLES;
+use sumi_proto::window::fixture::Binding;
+use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
+use sumi_proto::{Header, window::*};
+use sumi_rt::{
+    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, channel_read,
+    channel_write, deadline_after, debug_format, handle_close, handle_duplicate, rights,
+    wait_async,
+};
+use sumi_rt::{Packet, channel_create, clock_get, vmo_create_charged, vmo_read};
+
+struct Owned(Handle);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let _ = handle_close(self.0);
+    }
+}
+fn pair(port: Handle, key: u64) -> Result<(Owned, Owned), Error> {
+    let (a, b) = channel_create()?;
+    let ends = (Owned(a), Owned(b));
+    wait_async(a, SIG_READABLE | SIG_PEER_CLOSED, port, key)?;
+    Ok(ends)
+}
+fn wire(f: impl FnOnce(&mut [u8]) -> Result<usize, Status>) -> Result<Vec<u8>, Status> {
+    let mut b = vec![0; 4096];
+    let n = f(&mut b)?;
+    b.truncate(n);
+    Ok(b)
+}
+fn reply(h: Header, status: Status) -> Vec<u8> {
+    let mut b = vec![0; 16];
+    h.reply(status).encode(&mut b).unwrap();
+    b
+}
+fn transfer(end: Handle, msg: &[u8], handle: Option<Owned>) -> Result<(), Error> {
+    let list = handle.as_ref().map(|h| [h.0]);
+    channel_write(end, msg, list.as_ref().map_or(&[], |l| &l[..]))?;
+    if let Some(h) = handle {
+        std::mem::forget(h);
+    }
+    Ok(())
+}
+
+struct Work {
+    source: Handle,
+    candidate: Candidate,
+    started: u64,
+}
+struct Live {
+    end: Owned,
+    state: Surface<Owned>,
+    title: String,
+    work: Option<Work>,
+    mapped: bool,
+    redraw: bool,
+    offered: bool,
+    closing: bool,
+    output: Outbox<Owned>,
+    input_epoch: u64,
+    lost: bool,
+    submitted: u64,
+    read_ns: u64,
+}
+impl Live {
+    fn event(&mut self, f: impl FnOnce(&mut [u8]) -> Result<usize, Status>) -> Result<(), Error> {
+        self.output.push(wire(f).map_err(|_| Error::Invalid)?, None)
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        self.output.flush(clock_get(), |bytes, handle| {
+            let list = handle.map(|h| [h.0]);
+            channel_write(self.end.0, bytes, list.as_ref().map_or(&[], |l| &l[..]))
+        })
+    }
+    fn focus(&mut self, enabled: bool) -> Result<(), Error> {
+        self.input_epoch = self.input_epoch.checked_add(1).ok_or(Error::Invalid)?;
+        self.lost = false;
+        let epoch = self.input_epoch;
+        self.event(|b| {
+            Focus {
+                epoch,
+                focused: enabled,
+                reset: true,
+            }
+            .encode(b)
+        })
+    }
+    fn release(&mut self) -> Result<(), Error> {
+        if let Some(r) = self.state.release() {
+            self.event(|b| r.encode(b))?;
+        }
+        Ok(())
+    }
+    fn discard(&mut self, reason: u8) -> Result<(), Error> {
+        self.work = None;
+        self.release()?;
+        if let Some(d) = self.state.discard(reason) {
+            self.event(|b| d.encode(b))?;
+        }
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        h: Header,
+        msg: &[u8],
+        handle: Option<Owned>,
+        seat: &SeatState,
+    ) -> Result<(Vec<u8>, Option<Owned>), Status> {
+        if !self.output.can_admit() {
+            return Err(BUSY);
+        }
+        if handle.is_some() != (h.ordinal == RegisterBuffer::OP) {
+            return Err(BAD_MESSAGE);
+        }
+        match h.ordinal {
+            RegisterBuffer::OP => {
+                let req = RegisterBuffer::decode(msg)?;
+                let quota = handle.ok_or(BAD_MESSAGE)?;
+                let mut writer = None;
+                let registered = self.state.register(&req, |len| {
+                    let original = Owned(vmo_create_charged(quota.0, len).map_err(from_error)?);
+                    let read =
+                        Owned(handle_duplicate(original.0, rights::READ).map_err(from_error)?);
+                    writer = Some(Owned(
+                        handle_duplicate(
+                            original.0,
+                            rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER,
+                        )
+                        .map_err(from_error)?,
+                    ));
+                    Ok(read)
+                })?;
+                let mut b = wire(|b| registered.encode(b))?;
+                set_txid(&mut b, h.txid)?;
+                return Ok((b, writer));
+            }
+            Commit::OP => {
+                let c = Commit::decode(msg)?;
+                let (source, candidate) = self.state.accept(&c, seat.epoch, Candidate::new)?;
+                let source = source.0;
+                self.offered = false;
+                self.redraw = false;
+                self.work = Some(Work {
+                    source,
+                    candidate,
+                    started: clock_get(),
+                });
+            }
+            Unregister::OP => self.state.unregister(Unregister::decode(msg)?.buffer)?,
+            Destroy::OP => {
+                Destroy::decode(msg)?;
+                self.closing = true;
+            }
+            RequestFrame::OP => {
+                RequestFrame::decode(msg)?;
+                self.redraw = !self.offered;
+            }
+            _ => return Err(UNSUPPORTED),
+        }
+        Ok((reply(h, OK), None))
+    }
+}
+
+pub struct Client {
+    pub binding: Binding,
+    basic: Owned,
+    port: Handle,
+    log: Handle,
+    key: u64,
+    expires: u64,
+    hello: bool,
+    live: Option<Live>,
+}
+
+impl Client {
+    pub fn reserve(port: Handle, log: Handle, binding: Binding) -> Result<(Self, Handle), Error> {
+        let key = 4 + 2 * binding.launch;
+        let (basic, other) = pair(port, key)?;
+        let client = Self {
+            binding,
+            basic,
+            port,
+            log,
+            key,
+            expires: deadline_after(8_000_000_000),
+            hello: false,
+            live: None,
+        };
+        let h = other.0;
+        std::mem::forget(other);
+        Ok((client, h))
+    }
+    pub fn mapped(&self) -> bool {
+        self.live.as_ref().is_some_and(|s| s.mapped)
+    }
+    pub fn expired(&self) -> bool {
+        !self.hello && clock_get() >= self.expires
+    }
+    pub fn deadline(&self) -> u64 {
+        if !self.hello {
+            return self.expires;
+        }
+        if let Some(s) = &self.live {
+            if s.work.is_some() {
+                return 0;
+            }
+            if let Some(at) = s.output.deadline() {
+                return at;
+            }
+        }
+        WAIT_FOREVER
+    }
+    fn bootstrap(
+        &mut self,
+        h: Header,
+        msg: &[u8],
+        l: &AttachedDesktop,
+        seat: &SeatState,
+    ) -> Result<(Vec<u8>, Option<Owned>), Status> {
+        let mut endpoint = None;
+        let mut bytes = match h.ordinal {
+            Hello::OP if !self.hello => {
+                let welcome = Hello::decode(msg)?.negotiate(self.binding.generation)?;
+                self.hello = true;
+                wire(|b| welcome.encode(b))?
+            }
+            CreateSurface::OP if self.hello => {
+                let req = CreateSurface::decode(msg)?;
+                if self.live.is_some() {
+                    return Err(BUSY);
+                }
+                let g = Geometry::new((l.width, l.height), req.width, req.height)?;
+                let (end, peer) = pair(self.port, self.key + 1).map_err(from_error)?;
+                endpoint = Some(peer);
+                let mut s = Live {
+                    end,
+                    state: Surface::new(self.binding.launch, g),
+                    title: req.title,
+                    work: None,
+                    mapped: false,
+                    redraw: false,
+                    offered: false,
+                    closing: false,
+                    output: Outbox::new(),
+                    input_epoch: 0,
+                    lost: false,
+                    submitted: 0,
+                    read_ns: 0,
+                };
+                let r = g.content;
+                let configure = Configure {
+                    serial: 1,
+                    width: r.w,
+                    height: r.h,
+                    scale: 1,
+                    state: NORMAL,
+                };
+                s.event(|b| configure.encode(b)).map_err(from_error)?;
+                s.focus(seat.enabled).map_err(from_error)?;
+                self.live = Some(s);
+                wire(|b| {
+                    Created {
+                        surface: self.binding.launch,
+                    }
+                    .encode(b)
+                })?
+            }
+            _ => return Err(UNSUPPORTED),
+        };
+        set_txid(&mut bytes, h.txid)?;
+        Ok((bytes, endpoint))
+    }
+    pub fn packet(
+        &mut self,
+        p: &Packet,
+        l: &AttachedDesktop,
+        seat: &SeatState,
+    ) -> Result<(), Error> {
+        let session = p.key == self.key;
+        let end = if session {
+            self.basic.0
+        } else if p.key == self.key + 1
+            && let Some(s) = &self.live
+        {
+            s.end.0
+        } else {
+            return Ok(());
+        }; // retired key
+        if p.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {
+            return Err(Error::PeerClosed);
+        }
+        let mut buf = [0; 2048];
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut info = MsgInfo::default();
+        // An oversized message stays queued. Terminate this client on any
+        // read error, so the unread handles die with the channel.
+        channel_read(end, &mut buf, &mut handles, &mut info)?;
+        let mut given = handles[..info.handles as usize]
+            .iter()
+            .copied()
+            .map(Owned)
+            .collect::<Vec<_>>();
+        let msg = &buf[..info.bytes as usize];
+        let h = Header::decode(msg).map_err(|_| Error::Invalid)?;
+        if h.txid == 0 || h.flags != 0 || h.status != OK {
+            return Err(Error::Invalid);
+        }
+        if !self.binding.matches(&info.stamp) {
+            channel_write(end, &reply(h, from_error(Error::AccessDenied)), &[])?;
+            if self.hello || !session {
+                return Err(Error::AccessDenied);
+            }
+        } else if session {
+            let result = if given.is_empty() {
+                self.bootstrap(h, msg, l, seat)
+            } else {
+                Err(BAD_MESSAGE)
+            };
+            let (bytes, handle) = result.unwrap_or_else(|e| (reply(h, e), None));
+            transfer(end, &bytes, handle)?;
+        } else {
+            let s = self.live.as_mut().unwrap();
+            if s.closing {
+                return Err(Error::PeerClosed);
+            }
+            let result = if given.len() > 1 {
+                Err(BAD_MESSAGE)
+            } else {
+                s.request(h, msg, given.pop(), seat)
+            };
+            let (bytes, handle) = result.unwrap_or_else(|e| (reply(h, e), None));
+            if s.closing {
+                s.discard(HIDDEN)?;
+            }
+            s.output.push(bytes, handle)?;
+        }
+        wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, p.key)
+    }
+
+    pub fn request_close(&mut self) -> Result<(), Error> {
+        if let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) {
+            s.event(|b| CloseRequested {}.encode(b))?;
+        }
+        Ok(())
+    }
+    pub fn input(&mut self, batch: &SeatInput, desk: &Desk) -> Result<(), Error> {
+        let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
+            return Ok(());
+        };
+        if s.lost || !s.output.can_input() {
+            s.lost = true;
+            return Ok(());
+        }
+        let mut events = vec![];
+        let (x, y) = desk.pointer();
+        let g = s.state.geometry;
+        for e in &batch.input.events {
+            let position = match e.kind {
+                KEY => None,
+                MOTION | BUTTON if g.hit(x, y) == Hit::Content => {
+                    Some(((x - g.content.x) as i32, (y - g.content.y) as i32))
+                }
+                _ => continue,
+            };
+            events.push(LocalInput {
+                time_ns: e.time_ns,
+                kind: e.kind,
+                code: e.code,
+                value: e.value,
+                mods: e.mods,
+                position,
+            });
+        }
+        if !events.is_empty() {
+            let epoch = s.input_epoch;
+            s.event(|b| WindowInput { epoch, events }.encode(b))?;
+        }
+        Ok(())
+    }
+    pub fn state(&mut self, state: &SeatState) -> Result<(), Error> {
+        if let Some(s) = &mut self.live {
+            s.discard(HIDDEN)?;
+            s.focus(state.enabled)?;
+            if state.enabled {
+                s.redraw = true;
+                s.offered = false;
+            }
+        }
+        Ok(())
+    }
+    pub fn step(
+        &mut self,
+        desk: &mut Desk,
+        layout: &AttachedDesktop,
+        seat: &SeatState,
+    ) -> Result<(), Error> {
+        let Some(s) = &mut self.live else {
+            return Ok(());
+        };
+        // A successful retry may unblock an owed reset or redraw. Queue it
+        // in this turn, even if the device will send no further input.
+        s.flush()?;
+        if s.closing {
+            return if s.output.is_empty() {
+                Err(Error::PeerClosed)
+            } else {
+                Ok(())
+            };
+        }
+        if s.lost && s.output.can_input() {
+            s.focus(seat.enabled)?;
+        }
+        if s.redraw && seat.enabled && s.state.pending.is_none() && s.output.can_input() {
+            s.event(|b| Redraw {}.encode(b))?;
+            s.redraw = false;
+            s.offered = true;
+        }
+        if let Some(work) = &mut s.work {
+            // A read handle stays in the busy buffer record for the entire
+            // copy. Candidate storage is never exposed until the last strip.
+            let fmt = sumi_blit::Format {
+                red_shift: layout.red_shift,
+                green_shift: layout.green_shift,
+                blue_shift: layout.blue_shift,
+            };
+            if !seat.enabled {
+                s.discard(HIDDEN)?;
+            } else {
+                match work.candidate.step(fmt, |off, bytes| {
+                    vmo_read(work.source, off, bytes).map_err(from_error)
+                }) {
+                    Err(_) => s.discard(COPY_FAILED)?,
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let work = s.work.take().unwrap();
+                        let p = s.state.pending.unwrap();
+                        let image = Image {
+                            surface: s.state.id,
+                            commit: p.commit,
+                            geometry: s.state.geometry,
+                        };
+                        desk.publish(
+                            layout,
+                            image,
+                            &s.title,
+                            work.candidate.finish().map_err(|_| Error::Invalid)?,
+                        )
+                        .map_err(|_| Error::Invalid)?;
+                        s.read_ns = clock_get().saturating_sub(work.started);
+                        s.mapped = true;
+                        s.release()?;
+                    }
+                }
+            }
+        }
+        s.flush()
+    }
+    pub fn submitted(&mut self, frame: &SeatDamage) {
+        if let Some(s) = &mut self.live
+            && s.state.pending.is_some_and(|p| p.phase == Phase::Ready)
+        {
+            s.state.submitted(frame.submission, frame.epoch);
+            s.submitted = clock_get();
+        }
+    }
+    pub fn shown(&mut self, msg: &SeatShown, current: bool) -> Result<(), Error> {
+        if let Some(s) = &mut self.live
+            && s.state
+                .pending
+                .is_some_and(|p| p.phase == Phase::Submitted(msg.submission))
+        {
+            if !current {
+                s.discard(HIDDEN)?;
+            } else if let Some(done) = s.state.done(msg) {
+                let _ = debug_format(
+                    self.log,
+                    format_args!(
+                        "client frame {} pid {} read+convert={}us submit={}us",
+                        done.commit,
+                        self.binding.pid,
+                        s.read_ns / 1000,
+                        msg.time_ns.saturating_sub(s.submitted) / 1000
+                    ),
+                );
+                s.event(|b| done.encode(b))?;
+            }
+        }
+        Ok(())
+    }
+}

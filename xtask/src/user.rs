@@ -234,6 +234,20 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/windowd", In::Desktop)),
     },
+    Program {
+        package: "windowtest",
+        bin: "windowtest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/windowtest", In::Desktop)),
+    },
+    Program {
+        package: "windowtest",
+        bin: "windowprobe",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/windowprobe", In::Desktop)),
+    },
     // The terminal, one per console (plan 7c Task 5).
     Program {
         package: "consoled",
@@ -1702,10 +1716,13 @@ mod tests {
     #[test]
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {
-            assert_eq!(
-                boot_bin_names(disk).contains(&"windowd"),
-                disk == Ramdisk::Desktop
-            );
+            for binary in ["windowd", "windowtest", "windowprobe"] {
+                assert_eq!(
+                    boot_bin_names(disk).contains(&binary),
+                    disk == Ramdisk::Desktop,
+                    "{binary}"
+                );
+            }
         }
         for disk in [Ramdisk::Desktop, Ramdisk::DesktopControl] {
             assert!(boot_bin_names(disk).contains(&"kurafsd"));
@@ -1912,7 +1929,7 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 8] = [
+        const HELPERS: [&str; 9] = [
             "init",
             "supervisor",
             "nsd",
@@ -1921,6 +1938,7 @@ mod tests {
             "std-child",
             "rawcrash",
             "borrowtest",
+            "windowprobe", // launched by windowtest on Desktop only
         ];
         let named = conf_programs();
         for p in PROGRAMS {

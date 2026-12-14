@@ -1,5 +1,5 @@
 //! Experimental 9.2 wire contract. The seat uses a private, revocable
-//! channel. The window messages below are fixtures until milestone C.
+//! channel. Application sessions use a separate endpoint per surface.
 //! Like other protocols, call() sets txid after encoding.
 use crate::header::{Body, Reader, Writer, codec};
 use crate::screen::{Damage, Input, MAX_INPUTS, mods};
@@ -210,6 +210,8 @@ message!(SeatShown, 0x844, true, 0, {
     submission: u64, presented: bool, time_ns: u64
 }, v => v.submission != 0 && v.presented == (v.time_ns != 0));
 
+pub mod fixture;
+
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const FEATURES: u64 = 0;
@@ -256,9 +258,10 @@ message!(FrameDone, 0x1206, true, 0, {
 }, v => v.commit != 0 && v.time_ns != 0);
 pub const HIDDEN: u8 = 1;
 pub const RECONFIGURED: u8 = 2;
+pub const COPY_FAILED: u8 = 3;
 message!(Discarded, 0x1207, true, 0, {
     commit: u64, reason: u8
-}, v => v.commit != 0 && matches!(v.reason, HIDDEN | RECONFIGURED));
+}, v => v.commit != 0 && matches!(v.reason, HIDDEN | RECONFIGURED | COPY_FAILED));
 message!(Unregister, 0x1208, false, 0, { buffer: u64 }, v => v.buffer != 0);
 message!(Destroy, 0x1209, false, 0, {}, _v => true);
 message!(Focus, 0x120a, true, 0, { focused: bool, reset: bool, epoch: u64 }, v => v.epoch != 0);

@@ -1754,14 +1754,27 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
         let config = load(text).unwrap();
         reserves_fit(&config, &drivers).unwrap();
         let mut holders = 0;
+        assert_eq!(config.nodes.iter().any(|n| n.name == "windowtest"), live);
         for node in &config.nodes {
+            if node.name == "windowtest" {
+                assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window"]);
+                assert_eq!(exact(node.limits.frames), 4096);
+                assert_eq!(exact(node.limits.kernel_bytes), 12 << 20);
+            } else {
+                for keep in &node.ns {
+                    assert!(!matches!(
+                        keep.as_str(),
+                        "/test" | "/test/window" | "/test/window-control"
+                    ));
+                }
+            }
             if node.name == "windowd" {
                 assert!(live);
                 assert_eq!(node.ns, [path]);
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
-                assert_eq!(exact(node.limits.frames), 4096);
-                assert_eq!(exact(node.limits.kernel_bytes), 12 << 20);
+                assert_eq!(exact(node.limits.frames), 5120);
+                assert_eq!(exact(node.limits.kernel_bytes), 16 << 20);
                 holders += 1;
             } else {
                 for keep in &node.ns {
@@ -3053,7 +3066,7 @@ fn consoles_fit_the_memory() {
             + cap("dispd")
             + cap("devd")
             + if name == "desktop.conf" {
-                cap("windowd")
+                cap("windowd") + cap("windowtest")
             } else {
                 0
             };

@@ -136,6 +136,8 @@ fn seeded_incremental_pixels_match_full_reconstruction() {
                 w: l.width,
                 h: l.height,
             },
+            &[],
+            "",
             #[cfg(feature = "desktop-tests")]
             &d.fixture,
         );
@@ -216,4 +218,324 @@ fn channels_and_quota() {
     l.stride = 1280;
     l.height = 770;
     assert_eq!(mapping_len(&l).unwrap().div_ceil(4096), 963);
+}
+
+mod application {
+    use super::{Desk, ack, layout, state as seat};
+    use crate::state::{Geometry, Hit, Image, Phase, Surface};
+    use sumi_proto::{
+        BAD_MESSAGE, BUSY, NO_SPACE, NOT_FOUND, UNAVAILABLE,
+        screen::{Damage, Rect},
+        window::*,
+    };
+    fn geometry() -> Geometry {
+        Geometry::new((1280, 770), 480, 300).unwrap()
+    }
+    fn buffer() -> RegisterBuffer {
+        RegisterBuffer {
+            width: 480,
+            height: 300,
+            format: XRGB8888,
+        }
+    }
+    fn commit(commit: u64) -> Commit {
+        Commit {
+            serial: 1,
+            buffer: 1,
+            commit,
+            damage: Damage {
+                rects: vec![Rect {
+                    x: 0,
+                    y: 0,
+                    w: 480,
+                    h: 300,
+                }],
+            },
+        }
+    }
+    fn surface() -> Surface<u64> {
+        let mut s = Surface::new(1, geometry());
+        s.register(&buffer(), Ok).unwrap();
+        s
+    }
+    fn shown(submission: u64) -> SeatShown {
+        SeatShown {
+            submission,
+            presented: true,
+            time_ns: 7,
+        }
+    }
+    #[test]
+    fn frame_boundaries_and_control_priority() {
+        let g = geometry();
+        assert_eq!(
+            g.outer(),
+            Rect {
+                x: 96,
+                y: 80,
+                w: 488,
+                h: 332
+            }
+        );
+        for (x, y, want) in [
+            (95, 92, Hit::Desk),
+            (96, 80, Hit::Border),
+            (584, 80, Hit::Desk),
+            (100, 107, Hit::Title),
+            (100, 108, Hit::Content),
+            (579, 395, Hit::Content),
+            (559, 87, Hit::Close),
+            (576, 104, Hit::Close),
+            (577, 104, Hit::Title),
+            (567, 396, Hit::Content),
+            (568, 396, Hit::Grip),
+            (583, 411, Hit::Grip),
+            (583, 412, Hit::Desk),
+        ] {
+            assert_eq!(g.hit(x, y), want, "{x} {y}");
+        }
+    }
+    #[test]
+    fn smallest_desk_and_maximum_extent() {
+        assert_eq!(Geometry::new((167, 132), 160, 100), Err(NO_SPACE));
+        assert_eq!(Geometry::new((168, 131), 160, 100), Err(NO_SPACE));
+        assert_eq!(
+            Geometry::new((168, 132), 0, 0).unwrap().outer(),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 168,
+                h: 132
+            }
+        );
+        let m = Geometry::new((1920, 1170), u32::MAX, u32::MAX)
+            .unwrap()
+            .content;
+        assert_eq!((m.w, m.h), (800, 600));
+    }
+    #[test]
+    fn allocation_errors_and_bad_requests_do_not_consume_a_slot() {
+        let mut s = Surface::<u64>::new(1, geometry());
+        for b in [
+            RegisterBuffer {
+                width: u32::MAX,
+                ..buffer()
+            },
+            RegisterBuffer {
+                height: 0,
+                ..buffer()
+            },
+            RegisterBuffer {
+                format: XRGB8888 + 1,
+                ..buffer()
+            },
+        ] {
+            assert_eq!(s.register(&b, |_| panic!()), Err(BAD_MESSAGE));
+        }
+        assert_eq!(s.register(&buffer(), |_| Err(NO_SPACE)), Err(NO_SPACE));
+        let b = s
+            .register(&buffer(), |n| {
+                assert_eq!(n, 576000);
+                Ok(n)
+            })
+            .unwrap();
+        assert_eq!((b.buffer, b.stride_bytes), (1, 1920));
+    }
+    #[test]
+    fn resize_never_owns_four_buffers_and_drops_every_handle_once() {
+        use std::cell::Cell;
+        struct Count<'a>(&'a Cell<u32>);
+        impl Drop for Count<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        let count = Cell::new(0);
+        let alloc = |_| {
+            count.set(count.get() + 1);
+            Ok(Count(&count))
+        };
+        let mut s = Surface::new(1, geometry());
+        for _ in 0..2 {
+            s.register(&buffer(), alloc).unwrap();
+        }
+        assert_eq!(s.register(&buffer(), alloc), Err(NO_SPACE));
+        s.geometry = Geometry::new((1280, 770), 800, 600).unwrap();
+        s.serial = 2;
+        let big = RegisterBuffer {
+            width: 800,
+            height: 600,
+            ..buffer()
+        };
+        s.register(&big, alloc).unwrap();
+        assert_eq!(s.register(&big, alloc), Err(NO_SPACE));
+        assert_eq!(count.get(), 3);
+        assert!(matches!(
+            s.accept(
+                &Commit {
+                    serial: 2,
+                    ..commit(1)
+                },
+                1,
+                |_| Ok(())
+            ),
+            Err(BAD_MESSAGE)
+        ));
+        s.unregister(1).unwrap();
+        assert_eq!(s.unregister(1), Err(NOT_FOUND));
+        assert_eq!(s.register(&big, alloc).unwrap().buffer, 4);
+        drop(s);
+        assert_eq!(count.get(), 0);
+    }
+    #[test]
+    fn refusal_precedes_copy_and_commit_id_consumption() {
+        let mut s = surface();
+        for (c, error) in [
+            (
+                Commit {
+                    buffer: 666,
+                    ..commit(1)
+                },
+                NOT_FOUND,
+            ),
+            (
+                Commit {
+                    serial: 2,
+                    ..commit(1)
+                },
+                UNAVAILABLE,
+            ),
+            (
+                Commit {
+                    damage: Damage {
+                        rects: vec![Rect {
+                            x: u32::MAX,
+                            y: 0,
+                            w: 1,
+                            h: 1,
+                        }],
+                    },
+                    ..commit(1)
+                },
+                BAD_MESSAGE,
+            ),
+            (commit(0), BAD_MESSAGE),
+        ] {
+            assert_eq!(s.accept::<()>(&c, 1, |_| panic!()), Err(error));
+        }
+        assert_eq!(
+            s.accept::<()>(&commit(1), 1, |_| Err(NO_SPACE)),
+            Err(NO_SPACE)
+        );
+        assert_eq!(s.release(), None);
+        assert_eq!(s.discard(COPY_FAILED), None);
+        s.accept(&commit(1), 1, |_| Ok(())).unwrap();
+        assert_eq!(s.unregister(1), Err(BUSY));
+        assert_eq!(s.discard(COPY_FAILED), None);
+        assert_eq!(s.release().unwrap().commit, 1);
+        assert_eq!(s.release(), None);
+        assert_eq!(s.discard(COPY_FAILED).unwrap().commit, 1);
+        assert_eq!(s.discard(COPY_FAILED), None);
+        assert_eq!(
+            s.accept::<()>(&commit(1), 1, |_| panic!()),
+            Err(BAD_MESSAGE)
+        );
+    }
+    #[test]
+    fn release_unlocks_unregister_but_not_commit_credit() {
+        let mut s = surface();
+        s.accept(&commit(1), 1, |_| Ok(())).unwrap();
+        s.release().unwrap();
+        assert_eq!(s.accept::<()>(&commit(2), 1, |_| panic!()), Err(BUSY));
+        s.unregister(1).unwrap();
+        s.submitted(5, 2);
+        assert_eq!(s.pending.unwrap().phase, Phase::Ready);
+        s.submitted(7, 1);
+        assert_eq!(s.done(&shown(6)), None);
+        assert_eq!(s.done(&shown(7)).unwrap().commit, 1);
+        assert_eq!(s.done(&shown(7)), None);
+        assert_eq!(s.discard(HIDDEN), None);
+    }
+    #[test]
+    fn hide_in_each_phase_then_deliver_late_ack() {
+        for step in 0..3 {
+            let mut s = surface();
+            s.accept(&commit(1), 1, |_| Ok(())).unwrap();
+            let mut releases = 0;
+            if step >= 1 {
+                releases += usize::from(s.release().is_some());
+            }
+            if step == 2 {
+                s.submitted(7, 1);
+            }
+            releases += usize::from(s.release().is_some());
+            assert_eq!(releases, 1);
+            assert_eq!(s.discard(HIDDEN).unwrap().commit, 1);
+            s.accept(&commit(2), 3, |_| Ok(())).unwrap();
+            s.release().unwrap();
+            s.submitted(8, 3);
+            assert_eq!(s.done(&shown(7)), None);
+            assert_eq!(s.done(&shown(8)).unwrap().commit, 2);
+        }
+    }
+    #[test]
+    fn all_edges_padded_stride_cursor_and_erase_match_full_redraw() {
+        let l = AttachedDesktop {
+            width: 257,
+            height: 191,
+            stride: 271,
+            ..layout()
+        };
+        let mut d = Desk::default();
+        d.state(seat(1, true)).unwrap();
+        let mut pixels = vec![0xfeedface; 271 * 191 + 2];
+        for i in 0..6 {
+            if i == 5 {
+                d.remove()
+            } else {
+                let mut g = Geometry::new((257, 191), 160, 100).unwrap();
+                g.content.x = 4 + (i % 2) * (257 - 168);
+                g.content.y = 28 + (i / 2 % 2) * (191 - 132);
+                let image = Image {
+                    surface: 9,
+                    commit: u64::from(i + 1),
+                    geometry: g,
+                };
+                d.publish(&l, image, "Frame", vec![0xabc000 + i; 16000])
+                    .unwrap();
+            }
+            let frame = d.paint(&l, &mut pixels[1..=271 * 191]).unwrap().unwrap();
+            let mut full = vec![0xfeedface; pixels.len()];
+            d.scene.unwrap().draw(
+                &l,
+                &mut full[1..=271 * 191],
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 257,
+                    h: 191,
+                },
+                &d.content,
+                &d.title,
+                #[cfg(feature = "desktop-tests")]
+                &[],
+            );
+            assert_eq!(pixels, full);
+            assert!(
+                pixels[1..=271 * 191]
+                    .as_chunks::<271>()
+                    .0
+                    .iter()
+                    .all(|row| row[257..].iter().all(|p| *p == 0xfeedface))
+            );
+            if i == 0 {
+                assert_eq!(pixels[1], 0x5e5e5a);
+                assert_eq!(pixels[1 + 28 * 271 + 4], 0xabc000);
+                assert_eq!(pixels[1 + 12 * 271 + 84], 0xd8d7d2);
+            }
+            ack(&mut d, frame, true);
+            assert_eq!(d.empty_presented(), i == 5);
+            assert_eq!(d.paint(&l, &mut pixels[1..=271 * 191]), Ok(None));
+        }
+    }
 }

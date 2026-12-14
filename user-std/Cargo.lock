@@ -618,6 +618,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-font"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "sumi-style",
+]
+
+[[package]]
 name = "sumi-glyphs"
 version = "0.1.0"
 dependencies = [
@@ -744,6 +752,14 @@ name = "sumi-virtio"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-window"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "termtest"
 version = "0.1.0"
 dependencies = [
@@ -827,6 +843,7 @@ dependencies = [
  "dispd",
  "sumi-abi",
  "sumi-blit",
+ "sumi-font",
  "sumi-input",
  "sumi-proto",
  "sumi-rt",
@@ -838,6 +855,16 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windowtest"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-window",
+]
 
 [[package]]
 name = "zeroize"

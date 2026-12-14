@@ -105,6 +105,13 @@ pub(super) fn check(
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
     let restored = format!("screendump {} -f png", dir.join("restored.png").display());
+    let app_paths =
+        ["app", "changed", "resumed", "empty", "replacement"].map(|n| dir.join(format!("{n}.ppm")));
+    let app_shots = app_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let app_png = format!("screendump {} -f png", dir.join("app.png").display());
+    let changed_png = format!("screendump {} -f png", dir.join("changed.png").display());
     let samples = ["moved", "pressed", "returned", "reopened", "released"];
     let paths = samples.map(|n| dir.join(format!("{n}.ppm")));
     let shots = paths
@@ -122,7 +129,11 @@ pub(super) fn check(
         ]);
     } else {
         // Refuse to accept a stale capture if HMP cannot write a new one.
-        for path in [&ppm, &recovery].into_iter().chain(&paths) {
+        for path in [&ppm, &recovery]
+            .into_iter()
+            .chain(&paths)
+            .chain(&app_paths)
+        {
             if path.exists() {
                 fs::remove_file(path).map_err(|e| e.to_string())?;
             }
@@ -255,6 +266,85 @@ pub(super) fn check(
             Monitor("mouse_button 0"),
             Monitor("sendkey spc"),
             Monitor(&shots[4]),
+            Await {
+                tag: "windowtest",
+                text: "controller ready",
+            },
+            Monitor("sendkey f5"),
+            Expect {
+                tag: "windowtest",
+                text: "unauthorised first Hello refused",
+            },
+            Await {
+                tag: "windowtest",
+                text: "private view verified",
+            },
+            Expect {
+                tag: "windowd",
+                text: "client frame 1 pid",
+            },
+            Monitor(&app_shots[0]),
+            Monitor(&app_png),
+            Monitor("sendkey a 300"),
+            Expect {
+                tag: "windowd",
+                text: "client frame 2 pid",
+            },
+            Pause(500),
+            Monitor(&app_shots[1]),
+            Monitor(&changed_png),
+            Monitor("sendkey ctrl-alt-f12"),
+            Expect {
+                tag: "dispd",
+                text: "front 12 matches its buffer",
+            },
+            Monitor("sendkey meta_l-f6"),
+            Expect {
+                tag: "windowd",
+                text: "client frame 3 pid",
+            },
+            Monitor(&app_shots[2]),
+            Monitor("sendkey f4"),
+            Await {
+                tag: "windowtest",
+                text: "success=true frames=0",
+            },
+            Await {
+                tag: "windowd",
+                text: "empty desk presented",
+            },
+            Monitor(&app_shots[3]),
+            Monitor("sendkey f5"),
+            Expect {
+                tag: "windowd",
+                text: "client frame 1 pid",
+            },
+            Monitor(&app_shots[4]),
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "windowtest",
+                text: "success=true frames=0",
+            },
+            Pause(300),
+            Monitor("sendkey f1"),
+            Expect {
+                tag: "windowtest",
+                text: "pre-registration exit cleared",
+            },
+            Monitor("sendkey f2"),
+            Expect {
+                tag: "windowtest",
+                text: "death revoked both held endpoints",
+            },
+            Monitor("sendkey f3"),
+            Expect {
+                tag: "windowtest",
+                text: "transferred helper refused with owner alive",
+            },
+            Expect {
+                tag: "windowtest",
+                text: "success=true frames=0",
+            },
             Monitor("sendkey f10"),
             Expect {
                 tag: "windowd",
@@ -292,6 +382,7 @@ pub(super) fn check(
             ("dispd", "does not match"),
             ("windowd", "desktop stopped"),
             ("init", "cannot start windowd"),
+            ("windowtest", "controller stopped"),
         ]),
         false,
         Duration::from_secs(timeout),
@@ -299,6 +390,20 @@ pub(super) fn check(
         &place.console,
     )?;
     if !control {
+        let dimensions = if large {
+            MEASURE_RESOLUTION
+        } else {
+            (1280, 800)
+        };
+        for (index, path) in app_paths.iter().enumerate() {
+            let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if index == 3 {
+                check_desk(&bytes, dimensions, Some((340, 92, false, 0)))?;
+            } else {
+                check_application(&bytes, index == 1 || index == 2)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
         let center = (0, 0, false, 0);
         let mut captures = vec![(ppm, center), (recovery, center)];
         captures.extend(paths.into_iter().zip([
@@ -317,9 +422,63 @@ pub(super) fn check(
                 } else {
                     (1280, 800)
                 },
-                Some(scene),
+                Some((
+                    dimensions.0 as usize / 2 + scene.0,
+                    (dimensions.1 as usize - 30) / 2 + scene.1,
+                    scene.2,
+                    scene.3,
+                )),
             )
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+// Compare the real client's entire content and the surrounding desk. The
+// cursor begins over the title and the grip covers the last twelve pixels.
+fn check_application(bytes: &[u8], changed: bool) -> Result<(), String> {
+    let (width, height, rgb) = qemu::ppm(bytes)?;
+    if width < 584 || height < 442 {
+        return Err("short app capture".into());
+    }
+    for (i, p) in rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .take(width * (height - 30))
+        .enumerate()
+    {
+        let (x, y) = (i % width, i / width);
+        let want = match (x, y) {
+            (100..580, 108..408)
+                if !(x >= 568 && y >= 396 || (340..354).contains(&x) && y < 113) =>
+            {
+                match (x, y) {
+                    (100 | 579, _) | (_, 108 | 407) => [36, 37, 33],
+                    (563.., 391..) => [38, 38, 36],
+                    (136..216, 144..224) => {
+                        if changed {
+                            [36, 59, 66]
+                        } else {
+                            [255, 239, 191]
+                        }
+                    }
+                    (100..388, 108..308) => [198, 92, 66],
+                    (100..388, _) => [231, 190, 112],
+                    (_, 108..208) => [233, 225, 203],
+                    _ => [60, 105, 108],
+                }
+            }
+            (96, 80..412) | (583, 80..412) | (96..584, 80 | 411) => [94, 94, 90],
+            (340, 92) => [216, 215, 210],
+            (98, 82) => [201, 200, 195],
+            (130, 84) => [74, 74, 71],
+            (96..584, 80..412) => continue,
+            _ => [143, 142, 137],
+        };
+        if *p != want {
+            return Err(format!("app pixel {x},{y} {p:?}, expected {want:?}"));
         }
     }
     Ok(())
@@ -372,8 +531,8 @@ fn check_desk(
                     _ => want,
                 };
             }
-            let col = x.wrapping_sub(w / 2 + dx);
-            let line = y.wrapping_sub((h - 30) / 2 + dy);
+            let col = x.wrapping_sub(dx);
+            let line = y.wrapping_sub(dy);
             if col < 14 && line < MASK.len() {
                 for (k, mask) in MASK[line].iter().enumerate() {
                     if mask & (1 << col) != 0 {

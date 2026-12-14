@@ -1,5 +1,4 @@
-//! The only channel after registration is the seat. Every failure returns
-//! to main and exits the job, so partial transfers and mappings are reaped.
+//! A seat failure exits the job and reaps partial transfers and mappings.
 //! A normal console switch never reconnects or rewrites an in-flight buffer.
 use std::process::ExitCode;
 use sumi_abi::MSG_MAX_HANDLES;
@@ -15,6 +14,8 @@ use windowd::{Desk, MAX_PAGES, mapping_len};
 mod bench;
 #[cfg(feature = "desktop-tests")]
 mod checks;
+#[cfg(feature = "desktop-tests")]
+mod hub;
 
 const START_NS: u64 = 10_000_000_000;
 const SEAT: u64 = 1;
@@ -25,7 +26,7 @@ pub fn main() -> ExitCode {
     let (Some(log), Some(view)) = (boot.take("debug_log"), boot.take("ns")) else {
         return ExitCode::from(1);
     };
-    match run(log, view) {
+    match run(log, view, boot.take("outgoing")) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = debug_format(log, format_args!("desktop stopped: {e:?}"));
@@ -34,7 +35,7 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn run(log: Handle, view: Handle) -> Result<(), Error> {
+fn run(log: Handle, view: Handle, _outgoing: Option<Handle>) -> Result<(), Error> {
     let deadline = deadline_after(START_NS);
     let (bootstrap, _) = ns::open_wait(view, PATH, 0, deadline).map_err(|status| {
         let _ = debug_format(log, format_args!("desktop open failed: {status}"));
@@ -90,72 +91,113 @@ fn run(log: Handle, view: Handle) -> Result<(), Error> {
     let mut first = true;
     #[cfg(feature = "desktop-tests")]
     let mut diagnostics = checks::Diagnostics::default();
+
+    #[cfg(feature = "desktop-tests")]
+    let mut hub = hub::Hub::new(port, log, layout.generation);
+    #[cfg(feature = "desktop-tests")]
+    let mut server = sumi_rt::serve::Server::new(port, _outgoing.ok_or(Error::Invalid)?)?;
+    #[cfg(feature = "desktop-tests")]
+    let mut seat = SeatState {
+        epoch: 0,
+        foreground: false,
+        enabled: false,
+    };
+    wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
     loop {
-        wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
-        let packet = port_wait(port, if ready { WAIT_FOREVER } else { deadline })?;
-        if packet.key != SEAT || packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {
-            return Err(Error::PeerClosed);
-        }
-        let mut info = MsgInfo::default();
-        channel_read(end, &mut buf, &mut handles, &mut info)?;
-        if info.handles != 0 || info.stamp != reply.stamp {
-            return Err(Error::Invalid);
-        }
-        let msg = &buf[..info.bytes as usize];
+        let until = if ready { WAIT_FOREVER } else { deadline };
+        #[cfg(feature = "desktop-tests")]
+        let until = until.min(hub.deadline());
         let invalid = |_| Error::Invalid;
-        match Header::decode(msg).map_err(invalid)?.ordinal {
-            SeatState::OP => {
-                let state = SeatState::decode(msg).map_err(invalid)?;
-                #[cfg(feature = "desktop-tests")]
-                diagnostics.reset(&mut desk);
-                first = true;
-                desk.state(state).map_err(invalid)?;
-                if !ready {
-                    let _ = debug_format(
-                        log,
-                        format_args!(
-                            "desk ready {}x{} stride {} quota {pages} pages",
-                            layout.width, layout.height, layout.stride
-                        ),
-                    );
-                    ready = true;
+        match port_wait(port, until) {
+            #[cfg(feature = "desktop-tests")]
+            Err(Error::TimedOut) if ready => {}
+            Err(e) => return Err(e),
+            #[cfg(feature = "desktop-tests")]
+            Ok(p) if server.owns(p.key) => server.dispatch(&p, &mut hub),
+            #[cfg(feature = "desktop-tests")]
+            Ok(p) if p.key != SEAT => hub.packet(&p, &layout, &seat),
+            Ok(packet) => {
+                if packet.key != SEAT || packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {
+                    return Err(Error::PeerClosed);
                 }
-            }
-            SeatShown::OP if ready => {
-                let shown = SeatShown::decode(msg).map_err(invalid)?;
-                #[cfg(feature = "desktop-tests")]
-                let end = shown.time_ns;
-                if desk.shown(shown).map_err(invalid)? {
-                    if first {
-                        first = false;
-                        let _ = debug_write(log, "desk presented");
+                let mut info = MsgInfo::default();
+                channel_read(end, &mut buf, &mut handles, &mut info)?;
+                wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
+                if info.handles != 0 || info.stamp != reply.stamp {
+                    return Err(Error::Invalid);
+                }
+                let msg = &buf[..info.bytes as usize];
+
+                match Header::decode(msg).map_err(invalid)?.ordinal {
+                    SeatState::OP => {
+                        let state = SeatState::decode(msg).map_err(invalid)?;
+                        #[cfg(feature = "desktop-tests")]
+                        diagnostics.reset(&mut desk);
+                        first = true;
+                        #[cfg(feature = "desktop-tests")]
+                        {
+                            hub.state(&state);
+                            seat = state.clone();
+                        }
+                        desk.state(state).map_err(invalid)?;
+                        if !ready {
+                            let _ = debug_format(
+                                log,
+                                format_args!(
+                                    "desk ready {}x{} stride {} quota {pages} pages",
+                                    layout.width, layout.height, layout.stride
+                                ),
+                            );
+                            ready = true;
+                        }
                     }
-                    #[cfg(feature = "desktop-tests")]
-                    diagnostics.complete(log, end, &mut desk);
+                    SeatShown::OP if ready => {
+                        let shown = SeatShown::decode(msg).map_err(invalid)?;
+                        #[cfg(feature = "desktop-tests")]
+                        let end = shown.time_ns;
+                        let current = desk.shown(shown.clone()).map_err(invalid)?;
+                        #[cfg(feature = "desktop-tests")]
+                        hub.shown(&shown, current);
+                        if current {
+                            if first {
+                                first = false;
+                                let _ = debug_write(log, "desk presented");
+                            }
+                            #[cfg(feature = "desktop-tests")]
+                            diagnostics.complete(log, end, &mut desk);
+                        }
+                    }
+                    SeatInput::OP if ready => {
+                        let batch = SeatInput::decode(msg).map_err(invalid)?;
+                        if !desk.accepts(batch.epoch) {
+                            continue;
+                        }
+                        #[cfg(feature = "desktop-tests")]
+                        if !hub.occupied() && diagnostics.input(log, &mut desk, &batch, &layout) {
+                            let _ = debug_write(log, "test detach");
+                            handle_close(end)?;
+                            return Ok(());
+                        }
+                        desk.input(&layout, &batch);
+                        #[cfg(feature = "desktop-tests")]
+                        hub.input(&batch, &server, &desk);
+                    }
+                    _ => return Err(Error::Invalid),
                 }
             }
-            SeatInput::OP if ready => {
-                let batch = SeatInput::decode(msg).map_err(invalid)?;
-                if !desk.accepts(batch.epoch) {
-                    continue;
-                }
-                #[cfg(feature = "desktop-tests")]
-                if diagnostics.input(log, &mut desk, &batch, &layout) {
-                    let _ = debug_write(log, "test detach");
-                    handle_close(end)?;
-                    return Ok(());
-                }
-                desk.input(&layout, &batch);
-            }
-            _ => return Err(Error::Invalid),
         }
+        #[cfg(feature = "desktop-tests")]
+        hub.step(&mut desk, &layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(&mut desk, &layout)?;
         if let Some(frame) = desk.paint(&layout, pixels).map_err(invalid)? {
             let n = frame.encode(&mut buf).map_err(invalid)?;
             // One outstanding submission. A failed send retires this seat.
             #[cfg(feature = "desktop-tests")]
-            diagnostics.stream.submit(&frame);
+            {
+                diagnostics.stream.submit(&frame);
+                hub.submitted(&frame);
+            }
             channel_write(end, &buf[..n], &[])?;
         } else {
             #[cfg(feature = "desktop-tests")]

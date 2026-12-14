@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**14 December 2026 · 9.2 in progress · Milestone B ready for review**
+**14 December 2026 · 9.2 in progress · Milestone C ready for review**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -91,13 +91,15 @@ Never substitute a broad job, device or namespace grant to make a test pass.
 
 [Milestone A record and launch instructions](2026-12-14-sumi-phase9_2-milestone-a.md).
 [Milestone B record, controls and measurements](2026-12-14-sumi-phase9_2-milestone-b.md).
-The pointer, recovery and partial redraw path run in QEMU. Await hands-on
-review before starting C.
+[Milestone C record and application controls](2026-12-14-sumi-phase9_2-milestone-c.md).
+A separately launched Rust client now draws through `sumi-window`. Await
+hands-on review before starting D. The 9.1a dispatcher comes in Task 12.
+The Sumi App Bundle and its launcher remain in 9.5.
 
 1. [x] **A · Desk (1–5).** Establish budgets, authority and protocol tests.
    Boot the isolated QEMU image early. Register a dedicated F6 channel and
    demonstrate a switchable empty desk while preserving trusted display control.
-2. [ ] **B · Pointer (6–7).** Prove reliable input reset from driver to seat.
+2. [x] **B · Pointer (6–7).** Prove reliable input reset from driver to seat.
    Measure full copies, add basic damage and compare cursor work and pixels
    with the full redraw path. Record performance targets on the test machine.
 3. [ ] **C · Application (8–10).** Bind one real client to its verified

@@ -1,0 +1,226 @@
+//! Connection-scoped surface state. A seat submission, a lease and a
+//! commit have distinct lifetimes. No kernel objects in the transition rules.
+use sumi_proto::{BAD_MESSAGE, BUSY, NO_SPACE, NOT_FOUND, Status, screen::Rect, window::*};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub content: Rect,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Desk,
+    Title,
+    Border,
+    Close,
+    Grip,
+    Content,
+}
+
+impl Geometry {
+    pub fn new(screen: (u32, u32), width: u32, height: u32) -> Result<Self, Status> {
+        let (w, h) = screen;
+        if w < 168 || h < 132 {
+            return Err(NO_SPACE);
+        }
+        let cw = width.clamp(160, 800.min(w - 8));
+        let ch = height.clamp(100, 600.min(h - 32));
+        Ok(Self {
+            content: Rect {
+                x: 96.min(w - cw - 8) + 4,
+                y: 80.min(h - ch - 32) + 28,
+                w: cw,
+                h: ch,
+            },
+        })
+    }
+    pub fn outer(self) -> Rect {
+        let r = self.content;
+        Rect {
+            x: r.x - 4,
+            y: r.y - 28,
+            w: r.w + 8,
+            h: r.h + 32,
+        }
+    }
+    pub fn hit(self, x: u32, y: u32) -> Hit {
+        let r = self.outer();
+        let (x, y) = (x.wrapping_sub(r.x), y.wrapping_sub(r.y));
+        if x >= r.w || y >= r.h {
+            Hit::Desk
+        } else if x >= r.w - 16 && y >= r.h - 16 {
+            Hit::Grip
+        } else if (r.w - 25..r.w - 7).contains(&x) && (7..25).contains(&y) {
+            Hit::Close
+        } else if x < 4 || x >= r.w - 4 || y < 4 || y >= r.h - 4 {
+            Hit::Border
+        } else if y < 28 {
+            Hit::Title
+        } else {
+            Hit::Content
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Image {
+    pub surface: u64,
+    pub commit: u64,
+    pub geometry: Geometry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Reading,
+    Ready,
+    Submitted(u64),
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    pub buffer: u64,
+    pub commit: u64,
+    pub epoch: u64,
+    pub phase: Phase,
+}
+
+pub struct Surface<H> {
+    pub id: u64,
+    pub geometry: Geometry,
+    pub serial: u64,
+    buffers: Vec<(u64, H, u32, u32)>,
+    last_buffer: u64,
+    last_commit: u64,
+    pub pending: Option<Pending>,
+}
+impl<H> Surface<H> {
+    pub fn new(id: u64, geometry: Geometry) -> Self {
+        Self {
+            id,
+            geometry,
+            serial: 1,
+            buffers: Vec::new(),
+            last_buffer: 0,
+            last_commit: 0,
+            pending: None,
+        }
+    }
+    pub fn register(
+        &mut self,
+        req: &RegisterBuffer,
+        make: impl FnOnce(u64) -> Result<H, Status>,
+    ) -> Result<Registered, Status> {
+        let r = self.geometry.content;
+        if req.format != XRGB8888 || (req.width, req.height) != (r.w, r.h) || r.w > 800 || r.h > 600
+        {
+            return Err(BAD_MESSAGE);
+        }
+        // Two current-size buffers. A previous configure may retain one more.
+        if self.buffers.len() >= 3
+            || self
+                .buffers
+                .iter()
+                .filter(|(_, _, w, h)| (*w, *h) == (r.w, r.h))
+                .count()
+                >= 2
+        {
+            return Err(NO_SPACE);
+        }
+        let buffer = self.last_buffer.checked_add(1).ok_or(NO_SPACE)?;
+        let h = make(u64::from(r.w) * u64::from(r.h) * 4)?;
+        self.buffers.push((buffer, h, r.w, r.h));
+        self.last_buffer = buffer;
+        Ok(Registered {
+            buffer,
+            stride_bytes: r.w * 4,
+        })
+    }
+    pub fn unregister(&mut self, id: u64) -> Result<(), Status> {
+        if self
+            .pending
+            .is_some_and(|p| p.buffer == id && p.phase == Phase::Reading)
+        {
+            return Err(BUSY);
+        }
+        let i = self
+            .buffers
+            .iter()
+            .position(|b| b.0 == id)
+            .ok_or(NOT_FOUND)?;
+        self.buffers.swap_remove(i);
+        Ok(())
+    }
+    pub fn accept<T>(
+        &mut self,
+        c: &Commit,
+        epoch: u64,
+        prepare: impl FnOnce(Rect) -> Result<T, Status>,
+    ) -> Result<(&H, T), Status> {
+        if self.pending.is_some() {
+            return Err(BUSY);
+        }
+        if c.serial != self.serial {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        let (_, h, w, height) = self
+            .buffers
+            .iter()
+            .find(|b| b.0 == c.buffer)
+            .ok_or(NOT_FOUND)?;
+        let r = self.geometry.content;
+        if (*w, *height) != (r.w, r.h)
+            || c.commit <= self.last_commit
+            || !contained(&c.damage, r.w, r.h)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        let candidate = prepare(r)?;
+        self.last_commit = c.commit;
+        self.pending = Some(Pending {
+            buffer: c.buffer,
+            commit: c.commit,
+            epoch,
+            phase: Phase::Reading,
+        });
+        Ok((h, candidate))
+    }
+    pub fn release(&mut self) -> Option<Released> {
+        let p = self.pending.as_mut()?;
+        if p.phase != Phase::Reading {
+            return None;
+        }
+        p.phase = Phase::Ready;
+        Some(Released {
+            buffer: p.buffer,
+            commit: p.commit,
+        })
+    }
+    pub fn submitted(&mut self, submission: u64, epoch: u64) {
+        if let Some(p) = &mut self.pending
+            && p.phase == Phase::Ready
+            && p.epoch == epoch
+        {
+            p.phase = Phase::Submitted(submission);
+        }
+    }
+    pub fn done(&mut self, s: &SeatShown) -> Option<FrameDone> {
+        let p = self.pending?;
+        if !s.presented || p.phase != Phase::Submitted(s.submission) {
+            return None;
+        }
+        self.pending = None;
+        Some(FrameDone {
+            commit: p.commit,
+            time_ns: s.time_ns,
+        })
+    }
+    pub fn discard(&mut self, reason: u8) -> Option<Discarded> {
+        let p = self.pending?;
+        if p.phase == Phase::Reading {
+            return None;
+        }
+        self.pending = None;
+        Some(Discarded {
+            commit: p.commit,
+            reason,
+        })
+    }
+}

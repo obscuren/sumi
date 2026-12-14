@@ -15,6 +15,8 @@ members = [
     "consoled",
     "dispd",
     "windowd",
+    "sumi-window",
+    "windowtest",
     "doom-sumi",
     "elfcheck",
     "fakebox",
@@ -43,6 +45,7 @@ members = [
     "verifytest",
 ]
 default-members = [
+    "sumi-window",
     "accountd",
     "consoled",
     "dispd",

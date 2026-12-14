@@ -8,12 +8,11 @@ resize it, switch to a console, come back and close it. Repeat with the other
 event delivery API. Kill the client, stall the compositor and restart the
 display service in separate runs. F1–F5 and F12 must remain recoverable.
 
-**Status.** The [Milestone B pointer](2026-12-14-sumi-phase9_2-milestone-b.md)
+**Status.** The [Milestone C application](2026-12-14-sumi-phase9_2-milestone-c.md)
 is ready for hands-on review. The [Milestone A record](2026-12-14-sumi-phase9_2-milestone-a.md)
-covers the underlying seat and resource bounds. The B measurements use
-charged synthetic surfaces. Application protocol and lifecycle checks
-remain host fixtures. Client routing, window interactions, pressure and
-fault injection remain open for C and D. Stop here for review.
+covers the seat. The [Milestone B record](2026-12-14-sumi-phase9_2-milestone-b.md)
+covers pointer recovery and damage. Stop before D for review of the real
+client, direct launch and frame ownership.
 The [master plan](2026-12-14-sumi-phase9-desktop-master.md) sets the stage
 boundary. The [graphical API](../specs/2026-12-14-sumi-phase9_1-graphical-api-design.md)
 and [application lifecycle](../specs/2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
@@ -199,7 +198,7 @@ generation. Reject wrap. Session requests precede surface traffic.
 | `1203 RegisterBuffer` | Width, height (u32), format (u8, XRGB8888 only) and one client quota → buffer ID, byte stride (u32) and one writable VMO. |
 | `1204 Commit` | Buffer ID, configure serial, commit ID and damage → accepted or refused. A complete image is required. Full repaint is valid for this stage. |
 | `1205 Released` | Event with buffer and commit IDs. Exactly one for each accepted use while connected. |
-| `1206 FrameDone`, `1207 Discarded` | Terminal outcome for an accepted commit, with commit ID and monotonic presentation time (u64 ns) or discard reason (u8). |
+| `1206 FrameDone`, `1207 Discarded` | Terminal outcome for an accepted commit, with commit ID and monotonic presentation time (u64 ns) or discard reason (u8, hidden 1, reconfigured 2, copy failure 3). |
 | `1208 Unregister`, `1209 Destroy` | Buffer ID → status for an idle buffer. Empty destroy → status then endpoint closure. |
 | `120a Focus`, `120b Input` | Focus/reset flags and epoch. Input carries epoch and local key, pointer or button events as described below. |
 | `120c CloseRequested` | Empty event. Client may close through Destroy. Client disconnect also removes the window. |
@@ -472,7 +471,7 @@ and `windowd` input handling. Audit all readers of the existing event batches.
 - [x] Propagate loss through `dispd` by advancing the seat epoch. Deliver
   the reset before new input. Keep seat-generation, input-epoch and device-reader
   counters distinct. Test blocked queues at each hop independently.
-- [ ] **C, Tasks 8–10.** Repeat this rule for client `Focus` and `Input`
+- [x] **C, Tasks 8–10.** Repeat this rule for client `Focus` and `Input`
   once the independent client exists.
 - [ ] **D, Task 11.** Cancel capture and drag on the same reset, and
   require a fresh press before a drag can start.
@@ -547,40 +546,40 @@ remain in 9.3.
 **Files:** `user-std/windowd/src/{state,render,damage,tests}.rs`. Exercise a
 host model first. Keep synthetic content confined to the fixture.
 
-- [ ] Separate pure scene transitions and emitted effects from channels.
+- [x] Separate pure scene transitions and emitted effects from channels.
   Track generation, owner stamp, client and surface connections, geometry,
-  configure serials, active epoch, pointer, grab, buffer state and one pending
-  seat submission. Namespace IDs by generation and connection.
-- [ ] Use a deterministic test layout at both resolutions. Example fixture:
+  configure serials, active epoch, pointer, buffer state and one pending
+  seat submission. Namespace IDs by generation and connection. Live grabs start with Task 11.
+- [x] Use a deterministic test layout at both resolutions. Example fixture:
   outer origin (96,80), 4 px border, 24 px title area, initial 480 × 300
   content, 160 × 100 minimum and 800 × 600 maximum clamped to work area.
   Place the close target at the upper right and the resize grip at the lower
   right. Start the cursor on the title region outside the close target.
-- [ ] Render an opaque desk, contrasting frame, title marker, close symbol,
+- [x] Render an opaque desk, contrasting frame, title marker, close symbol,
   grip and cursor. Convert XRGB8888 B,G,R,X bytes to the supplied shifts.
   Clip all writes. Never draw below the usable area. Keep the retained image
   independent of writable client storage. Use Task 7 damage and compare
   against a complete redraw. Limit work to one outstanding seat submission.
-- [ ] Check clipping at every output edge, empty states, close target and
+- [x] Check clipping at every output edge, empty states, close target and
   grip hit tests, decoration colour, content origin and pointer layering.
-  Show a static synthetic rectangle in the interactive fixture. Make no
-  claim of an independent client until Task 10.
+  Use the synthetic B surface and host pixel sources for isolation. The
+  interactive decorated window receives its pixels from Task 10.
 
 **Exit.** Rendering and geometry are deterministic. The model accepts
 a pixel source without knowing the application, IPC or test pattern.
 
 ### Task 9. Connect a bounded client and implement frame ownership
 
-**Files:** proposed `windowd/src/{buffers,render}.rs` and host tests.
+**Files:** `windowd/src/{buffers,render}.rs` and host tests.
 Use `sumi-blit` and `sumi-style` for existing operations and colours.
 
-- [ ] Validate buffer format and dimensions before checked multiplication.
+- [x] Validate buffer format and dimensions before checked multiplication.
   Create only ordinary fixed-size objects via `vmo_create_charged`. Never
   import an arbitrary client pixel VMO. Require a writable quota handle and
   consume it on every outcome. Return a reduced writable handle and retain
   only the read access required for copying. Bound registered bytes even
   when a client supplies many different quotas.
-- [ ] Model the lifecycle below with injected I/O failures. Limit to three
+- [x] Model the lifecycle below with injected I/O failures. Limit to three
   registered buffers during resize, one accepted commit being processed
   and one outstanding seat copy. Retire a spare before replacing a pair.
   Avoid holding an unbounded list of missed frames.
@@ -593,39 +592,39 @@ Use `sumi-blit` and `sumi-style` for existing operations and colours.
 | Superseded, hidden or copy failed | Retire outstanding reads, release if owed and send Discarded. Preserve the prior usable content on failure. |
 | Unregister, destroy or disconnect | Reject unregister while busy. Close watches, handles and mappings and invalidate callbacks. A disconnected peer need not receive further events. |
 
-- [ ] Test guard bytes, unusual shifts and pitch, malformed geometry, failed
+- [x] Test guard bytes, unusual shifts and pitch, malformed geometry, failed
   reads, client mutation after release, hidden commits, late acknowledgements
   and three-buffer resize exhaustion. Count every allocation and release.
   No redraw tick while static. On return to F6 request a fresh frame once.
-- [ ] On the fixture control channel, authenticate the controller using
+- [x] On the fixture control channel, authenticate the controller using
   the trusted opener stamp. Associate each fresh basic bootstrap with one
   reserved launch ID before passing it on. The child waits for the controller
   to authorise its actual spawned PID, app and UID for that ID. Match Hello
   against that tuple before allocating any surface. Expire unused reservations
   on timeout, child exit, controller loss or new generation. A different
   sender cannot claim a pending registration by sending Hello first.
-- [ ] Bind CreateSurface and every surface request to the authenticated
+- [x] Bind CreateSurface and every surface request to the authenticated
   owner. Record (desktop generation, app ID, PID, UID, connection ID,
   surface ID). Use a nonduplicable endpoint and reject any new sender even
   within the same app job. Close both application endpoints when either
   goes away and complete cleanup exactly once. Queued packets may outlive
   their sender. Once death is recorded ignore them and close their handles.
   Never reuse a retired port key for a new owner.
-- [ ] Ensure asynchronous configuration cannot race an unpublished surface.
+- [x] Ensure asynchronous configuration cannot race an unpublished surface.
   Send requests and events through one reader per endpoint, match replies
   by transaction and tolerate another endpoint becoming ready first.
   Dispatch bounded batches and return to seat control between strips.
-- [ ] Peer closure, controller-observed owner exit or loss of the display
+- [x] Peer closure, controller-observed owner exit or loss of the display
   invalidates the appropriate state. On `dispd` loss drop the registration and exit for a
   supervised restart with a fresh registration. An unresponsive `windowd`
   can never prevent the user from switching consoles. No production recovery
   depends on a test hook.
-- [ ] Exercise the Task 2 invariants under injected I/O failures. Enforce
+- [x] Exercise the Task 2 invariants under injected I/O failures. Enforce
   admission before allocation. Reserve room for release and terminal events.
   If a raw receive buffer is too small, the kernel leaves the message queued.
   Handle that explicitly by bounded drain or disconnect. Never retry the same
   oversized message indefinitely. Do not consume a disallowed commit on BUSY.
-- [ ] Reject identity mismatch after transfer even if the original process
+- [x] Reject identity mismatch after transfer even if the original process
   is still alive. Pair this with independent death observation in Task 10.
   Verify counters for the previous owner are back to baseline before reuse.
 
@@ -635,30 +634,30 @@ resources under failed sends. Prove real child ownership in the next boot.
 
 ### Task 10. Run a real application with a narrowed view
 
-**Files:** proposed `user-std/windowtest` controller and child,
+**Files:** `user-std/windowtest` controller and child,
 `user-std/sumi-window` polling transport and the Desktop image list. Use
 [CommandExt and ChildExt](../../../third_party/rust-std-sumi/files/std/src/os/sumi/process.rs)
 and [logind's derived view](../../../user-std/logind/src/session.rs). The
 [termtest example](../../../user-std/termtest/src/main.rs) illustrates child
 management only. Copying its default namespace inheritance would leak control.
 
-- [ ] Create a fresh bounded child job. Retain a controller-side handle for
+- [x] Create a fresh bounded child job. Retain a controller-side handle for
   that job and the actual process handle. Derive a minimal loader-only view
   with `ns::derive` and a bounded quota. Explicitly supply `.handle("ns", …)`
   and `.session(None)` on every spawn. Use null standard streams, no terminal
   marks and a known working directory and environment. Fail closed if view
   construction fails. Never fall back to the controller's default root.
-- [ ] Pin the complete startup inventory. Permit the narrowed `ns`, unused
+- [x] Pin the complete startup inventory. Permit the narrowed `ns`, unused
   basic endpoint, private report/control-of-start channel, and required std
   bootstrap such as `ctl`. Document any target loader additions. No parent
   job handle, controller node, session, terminal, debug authority, raw device,
   private display or privileged management endpoint. Passing the spawn job
   to `CommandExt::job` does not give the app a named `job` handle.
-- [ ] From the child test denial of fresh opens of `/test/window-control`,
+- [x] From the child test denial of fresh opens of `/test/window-control`,
   `/test/window`, `/admin/display/desktop`, `/svc/display` and raw devices.
   Inspect startup handles too. Confirm that the controller's authorised
   control channel still works. Never pass it through the report channel.
-- [ ] Arm `SIG_EXITED` on the retained process handle and bind the actual
+- [x] Arm `SIG_EXITED` on the retained process handle and bind the actual
   full-width PID, app and UID to Task 9's reserved endpoint before allowing
   Hello. Use the sole process in the fresh child job and kernel job/process
   information. Reject ambiguous or vanished children. Check the target
@@ -666,23 +665,23 @@ management only. Copying its default namespace inheritance would leak control.
   before using `Child::id()`. Its u32 result alone cannot authenticate a u64
   PID. On exit send the exact generation and binding to `windowd`. On controller
   loss retire that fixture's bindings. Production owner tracking stays in 9.4.
-- [ ] Implement the minimal polling and frame-lease path below now. In Task
+- [x] Implement the minimal polling and frame-lease path below now. In Task
   12 plug it into the shared dispatcher without building a second protocol.
-- [ ] Implement connection negotiation, window creation, configure, focus,
+- [x] Implement connection negotiation, window creation, configure, focus,
   keyboard and pointer events, frame leases, close and disconnect. Start
   with a supplied endpoint. Expose no globally open desktop capability.
   Implement nonblocking poll and wait on the same state machine.
-- [ ] Own a writable mapping for each free buffer. Give a drawing lease
+- [x] Own a writable mapping for each free buffer. Give a drawing lease
   exclusive access only for its lifetime. Cancel on drop before submission.
   After sending a commit wait for refusal or release before granting access
   again. Take care of replies arriving after cancellation. A lost connection
   invalidates all leases before unmap. Never invalidate a live Rust borrow.
-- [ ] Run the explicit-loop payload first. Paint four
+- [x] Run the explicit-loop payload first. Paint four
   unequal coloured regions, a one-pixel contrasting content edge and a patch
   toggled by one physical A press. Put a second marker at the bottom right
   of the current content to prove resizing produced a fresh image. Ignore
   A releases and repeats for the toggle. Leave the image static otherwise.
-- [ ] Test simultaneous controllers, an unauthorised first Hello, owner death
+- [x] Test simultaneous controllers, an unauthorised first Hello, owner death
   before registration, a transferred surface used by a helper, owner exit
   while that helper holds the endpoint, a late death notice after replacement
   and messages queued before death. A controlled negative fixture can broker

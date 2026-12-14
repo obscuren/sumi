@@ -1,0 +1,346 @@
+//! Disposable launcher. The private control connection stays in this
+//! process. The only process in a launch job receives a separate basic end.
+use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
+use std::os::sumi::process::{ChildExt, CommandExt};
+use std::process::{Command, ExitCode, Stdio};
+use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
+use sumi_proto::window::fixture::*;
+use sumi_proto::{Header, OK, window::*};
+use sumi_rt::{
+    Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap,
+    call, channel_create, channel_read, channel_write, deadline_after, debug_format, debug_write,
+    handle_close, handle_duplicate, job_create, job_kill, job_list, job_usage, ns, port_create,
+    port_wait, process_info, quota_create, wait_async, wait_one,
+};
+const TIMEOUT: u64 = 8_000_000_000;
+fn owned(h: Handle) -> OwnedHandle {
+    // SAFETY: all callers give a fresh handle or move their last reference.
+    unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+struct Job(Handle);
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = job_kill(self.0);
+        let _ = handle_close(self.0);
+    }
+}
+
+fn command(conn: Handle, op: u32, b: Binding, handles: &mut [Handle]) -> Result<Binding, Error> {
+    let mut req = b.encode(Header::new(op));
+    let mut buf = [0; 64];
+    let info = call(
+        conn,
+        &mut req,
+        &[],
+        &mut buf,
+        handles,
+        deadline_after(TIMEOUT),
+    )?;
+    let msg = &buf[..info.bytes as usize];
+    let header = Header::decode(msg).map_err(|_| Error::Invalid)?;
+    if header.ordinal != op || header.status != OK || info.handles as usize != handles.len() {
+        return Err(Error::Invalid);
+    }
+    Binding::decode(msg).map_err(|_| Error::Invalid)
+}
+
+fn launch(
+    log: Handle,
+    view: Handle,
+    parent: Handle,
+    control: Handle,
+    port: Handle,
+    base: Binding,
+    mode: u32,
+    previous: &mut Option<Binding>,
+) -> Result<(), Error> {
+    let (leaf, _) =
+        ns::open(view, BASIC, 0, deadline_after(TIMEOUT)).map_err(|_| Error::AccessDenied)?;
+    let _leaf = owned(leaf);
+    let mut handle = [Handle(0)];
+    let reserved = command(leaf, TAKE, base, &mut handle)?;
+    let endpoint = owned(handle[0]);
+    // A real first Hello from the wrong process must leave the reservation intact.
+    let mut hello = [0; 64];
+    let n = Hello {
+        major: MAJOR,
+        minor: MINOR,
+        features: FEATURES,
+    }
+    .encode(&mut hello)
+    .unwrap();
+    let mut buf = [0; 128];
+    let info = call(
+        handle[0],
+        &mut hello[..n],
+        &[],
+        &mut buf,
+        &mut [],
+        deadline_after(TIMEOUT),
+    )?;
+    if Header::decode(&buf[..info.bytes as usize]).unwrap().status
+        != sumi_proto::from_error(Error::AccessDenied)
+    {
+        return Err(Error::Invalid);
+    }
+    let _ = debug_write(log, "unauthorised first Hello refused");
+    let limits = JobLimits {
+        frames: 2048,
+        kernel_bytes: 4 << 20,
+        processes: 1,
+        threads: 2,
+        max_priority: 16,
+        ..JobLimits::UNLIMITED
+    };
+    let job = Job(job_create(parent, &limits, JOB_NEW_APP)?);
+    let narrow = owned(
+        ns::derive(view, &[], &[], quota_create(64)?, deadline_after(TIMEOUT))
+            .map_err(|_| Error::AccessDenied)?,
+    );
+    let (report, child_end) = channel_create()?;
+    let _report = owned(report);
+    let mut child = Command::new("/boot/bin/windowprobe")
+        .current_dir("/")
+        .env_clear()
+        .session(None)
+        .terminal(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .handle("ns", narrow)
+        .handle("window", endpoint)
+        .handle("report", owned(child_end))
+        .job(owned(handle_duplicate(job.0, JOB_RIGHTS)?))
+        .spawn()
+        .map_err(|e| {
+            let _ = debug_format(log, format_args!("spawn failed {e}"));
+            Error::Invalid
+        })?;
+    let proc = Handle(child.process());
+    wait_async(proc, SIG_EXITED, port, 1)?;
+    let mut pids = [0; 2];
+    if job_list(job.0, &mut pids)? != 1 {
+        return Err(Error::Invalid);
+    }
+    let p = process_info(job.0, pids[0])?;
+    if p.pid != pids[0]
+        || p.state != PROCESS_RUNNING
+        || p.pid == 0
+        || p.app == 0
+        || !matches!(wait_one(proc, SIG_EXITED, 0), Err(Error::TimedOut))
+    {
+        return Err(Error::Invalid);
+    }
+    let binding = Binding {
+        pid: p.pid,
+        app: p.app,
+        uid: p.uid,
+        ..reserved
+    };
+    if mode == EARLY {
+        job_kill(job.0)?;
+        if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
+            return Err(Error::Invalid);
+        }
+        child.wait().map_err(|_| Error::Invalid)?;
+        command(control, EXIT, reserved, &mut [])?;
+        let _ = debug_write(log, "pre-registration exit cleared");
+        return Ok(());
+    }
+    command(control, BIND, binding, &mut [])?;
+    if let Some(old) = *previous {
+        let mut req = old.encode(Header::new(EXIT));
+        let info = call(
+            control,
+            &mut req,
+            &[],
+            &mut buf,
+            &mut [],
+            deadline_after(TIMEOUT),
+        )?;
+        if Header::decode(&buf[..info.bytes as usize])
+            .map_err(|_| Error::Invalid)?
+            .status
+            != sumi_proto::NOT_FOUND
+        {
+            return Err(Error::Invalid);
+        }
+        let _ = debug_write(log, "late exit ignored");
+    }
+    let gate = match mode {
+        TRANSFER => 2,
+        HOLD => 3,
+        _ => 1,
+    };
+    channel_write(report, &[gate], &[])?;
+    for _ in 0..2 {
+        wait_one(
+            report,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(TIMEOUT),
+        )?;
+        let mut info = MsgInfo::default();
+        channel_read(report, &mut buf, &mut [], &mut info)?;
+        if !binding.matches(&info.stamp) {
+            return Err(Error::AccessDenied);
+        }
+        let text = std::str::from_utf8(&buf[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
+        let _ = debug_format(log, format_args!("child {} {text}", p.pid));
+    }
+    let _ = debug_format(
+        log,
+        format_args!(
+            "authorised launch {} pid {} app {} uid {}",
+            binding.launch, p.pid, p.app, p.uid
+        ),
+    );
+    let mut held = None;
+    if mode == TRANSFER || mode == HOLD {
+        wait_one(
+            report,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(TIMEOUT),
+        )?;
+        let mut info = MsgInfo::default();
+        let mut ends = [Handle(0); 2];
+        channel_read(report, &mut buf, &mut ends, &mut info)?;
+        if info.handles != 2 || !binding.matches(&info.stamp) {
+            return Err(Error::AccessDenied);
+        }
+        let session = owned(ends[0]);
+        let surface = owned(ends[1]);
+        if mode == TRANSFER {
+            // The helper has no control or report endpoint. Keep the original
+            // process alive until the helper has proved sender rejection.
+            let helper_job = Job(job_create(parent, &limits, JOB_NEW_APP)?);
+            let ns = owned(
+                ns::derive(view, &[], &[], quota_create(64)?, deadline_after(TIMEOUT))
+                    .map_err(|_| Error::AccessDenied)?,
+            );
+            let mut helper = Command::new("/boot/bin/windowprobe")
+                .arg("helper")
+                .current_dir("/")
+                .env_clear()
+                .session(None)
+                .terminal(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .handle("ns", ns)
+                .handle("window", surface)
+                .job(owned(handle_duplicate(helper_job.0, JOB_RIGHTS)?))
+                .spawn()
+                .map_err(|_| Error::Invalid)?;
+            wait_one(
+                Handle(helper.process()),
+                SIG_EXITED,
+                deadline_after(TIMEOUT),
+            )?;
+            if !helper.wait().map_err(|_| Error::Invalid)?.success()
+                || !matches!(wait_one(proc, SIG_EXITED, 0), Err(Error::TimedOut))
+            {
+                return Err(Error::Invalid);
+            }
+            channel_write(report, &[1], &[])?;
+            let _ = debug_write(log, "transferred helper refused with owner alive");
+        } else {
+            held = Some((session, surface, ends));
+        }
+    }
+    if port_wait(
+        port,
+        if mode == LAUNCH {
+            WAIT_FOREVER
+        } else {
+            deadline_after(TIMEOUT)
+        },
+    )?
+    .key != 1
+    {
+        return Err(Error::PeerClosed);
+    }
+    let status = child.wait().map_err(|_| Error::Invalid)?;
+    if let Some((_, _, ends)) = &held {
+        let charged = job_usage(job.0)?.frames;
+        let _ = debug_format(
+            log,
+            format_args!("charges before revocation {charged} frames"),
+        );
+        if charged < 2 * 141 {
+            return Err(Error::Invalid);
+        }
+        for h in ends {
+            if !matches!(wait_one(*h, SIG_PEER_CLOSED, 0), Err(Error::TimedOut)) {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    command(control, EXIT, binding, &mut [])?;
+    *previous = Some(binding);
+    if let Some((_, _, ends)) = &held {
+        for h in ends {
+            wait_one(*h, SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
+        }
+        let _ = debug_write(log, "death revoked both held endpoints");
+    }
+    let usage = job_usage(job.0)?;
+    if usage.frames != 0 || !status.success() {
+        return Err(Error::Invalid);
+    }
+    let _ = debug_format(
+        log,
+        format_args!(
+            "child exited pid {} success={} frames={}",
+            p.pid,
+            status.success(),
+            usage.frames
+        ),
+    );
+    Ok(())
+}
+
+pub fn main() -> ExitCode {
+    let mut boot = bootstrap();
+    let (Some(log), Some(view), Some(parent)) =
+        (boot.take("debug_log"), boot.take("ns"), boot.take("job"))
+    else {
+        return ExitCode::FAILURE;
+    };
+    match run(log, view, parent) {
+        Ok(()) | Err(Error::PeerClosed) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("controller stopped {e:?}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
+    let (control, _) = ns::open_wait(view, CONTROL, 0, deadline_after(TIMEOUT))
+        .map_err(|_| Error::AccessDenied)?;
+    let base = command(control, CONNECT, Binding::default(), &mut [])?;
+    if let Ok((other, _)) = ns::open(view, CONTROL, 0, deadline_after(TIMEOUT)) {
+        handle_close(other)?;
+        return Err(Error::AccessDenied);
+    }
+    let _ = debug_write(log, "controller ready");
+    // The control handle lives across launches. Arm its observer only once.
+    let port = port_create()?;
+    let _port = owned(port);
+    wait_async(control, SIG_PEER_CLOSED, port, 2)?;
+    let mut previous = None;
+    loop {
+        wait_one(control, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
+        let mut buf = [0; 52];
+        let mut info = MsgInfo::default();
+        channel_read(control, &mut buf, &mut [], &mut info)?;
+        let mode = Header::decode(&buf).map_err(|_| Error::Invalid)?.ordinal;
+        if !matches!(mode, LAUNCH | TRANSFER | HOLD | EARLY)
+            || info.bytes != 52
+            || Header::decode(&buf) != Ok(Header::new(mode))
+            || Binding::decode(&buf) != Ok(base)
+        {
+            return Err(Error::Invalid);
+        }
+        launch(log, view, parent, control, port, base, mode, &mut previous)?;
+    }
+}
