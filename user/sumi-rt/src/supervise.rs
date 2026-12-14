@@ -306,14 +306,22 @@ fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
 /// `GetSlice` through `ctx.view` (a frozen version of the sealed volume's file, shared and
 /// never writable), which `spawn` maps as `std` does with it (`program_object`). A server that
 /// shares no files (`UNSUPPORTED`) or an empty file (no object) fails the start.
+///
+/// The open and the `GetSlice` wait for their answers as `ctx` says ([`Ctx::wait`]; ruling
+/// B6): `/sys` is bound in `nsd` before `kurafsd` runs, and a `kurafsd` that is starting again
+/// reads `/boot` (its skeleton files, `/boot/etc/passwd`) before it answers anything. `init`,
+/// restarting a second-stage child meanwhile, must go on serving `/boot`, or both would wait
+/// until [`REQUEST_NS`].
 fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     let in_boot = path
         .strip_prefix(BOOT)
         .is_some_and(|rest| rest.starts_with('/'));
     if !in_boot {
-        let (conn, _) =
-            ns::open(ctx.view, path, 0, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
-        let slice = file::get_slice(conn, deadline_after(REQUEST_NS));
+        let conn =
+            open_in_view(ctx, path, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+        let slice = file::get_slice_with(conn, deadline_after(REQUEST_NS), &|h, d| {
+            wait_for(ctx, h, d)
+        });
         close(&[conn]);
         return match slice.map_err(protocol("program"))? {
             (Some(slice), _) => Ok(slice),
@@ -806,12 +814,25 @@ fn wait_for(ctx: &Ctx, h: Handle, deadline_ns: u64) -> Result<(), Error> {
 /// Opens `path` (read-only) in `ctx.view`, waiting for the answer until `deadline_ns` as `ctx`
 /// says ([`Ctx::wait`]): `init` serves `/boot` meanwhile, which the server of `path` may be
 /// reading as it starts (phase 10 stage 4, R93: the second stage's configuration, from
-/// `kurafsd`). One try: the caller retries what it retries.
+/// `kurafsd`; a second-stage program, [`program`]). One try: the caller retries what it
+/// retries.
 pub fn open_in_view(ctx: &Ctx, path: &str, deadline_ns: u64) -> Result<Handle, Status> {
     ns::open_with(ctx.view, path, 0, 0, deadline_ns, |h, d| {
         wait_for(ctx, h, d)
     })
     .map(|(c, _)| c)
+}
+
+/// The whole file on `conn` ([`file::read_all`], at most `max` bytes), each wait for an answer
+/// as `ctx` says ([`Ctx::wait`]), until `deadline_ns`: as [`open_in_view`], for a file a
+/// child serves while `init` must go on serving `/boot`.
+pub fn read_all_in_view(
+    ctx: &Ctx,
+    conn: Handle,
+    max: usize,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, Status> {
+    file::read_all_with(conn, max, deadline_ns, &|h, d| wait_for(ctx, h, d))
 }
 
 /// Opens `path` through `dir`, waiting for `kurafsd` at most [`STORAGE_WAIT_NS`] as `ctx`

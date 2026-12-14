@@ -16,9 +16,10 @@
 //! `no system on Kura (<status>); nothing more to start` and goes on with the first.
 //!
 //! Lines: `second stage: <n> services from /sys/etc/services.conf` (`n`: its direct children of
-//! `init`); `no system on Kura (<status>); nothing more to start`; and a configuration error as
-//! the first stage's, `services.conf:<line>: <reason>`, after which nothing of the second stage
-//! starts.
+//! `init`); `no system on Kura (<status>); nothing more to start` (the file cannot be opened);
+//! and a configuration error as the first stage's, `services.conf:<line>: <reason>` (or
+//! `services.conf: /sys/etc/services.conf: <status>` for a file opened but not read, such as
+//! one over 64 KiB), after which nothing of the second stage starts.
 
 use alloc::vec::Vec;
 
@@ -26,7 +27,7 @@ use sumi_config::{Config, ROOT, SYS, SYSTEM_CONFIG};
 use sumi_proto::{NOT_FOUND, Status, UNAVAILABLE};
 use sumi_rt::supervise::{self, Children, Ctx, REQUEST_NS, StatusName};
 use sumi_rt::{
-    Handle, clock_get, deadline_after, debug_format, file, handle_close, timer_create, timer_set,
+    Handle, clock_get, deadline_after, debug_format, handle_close, timer_create, timer_set,
 };
 
 use crate::CHILDREN_KEY;
@@ -51,13 +52,20 @@ pub fn second_stage(ctx: &Ctx, first: &Config, first_text: &str, log: Handle) ->
     }
     let text = match read(ctx) {
         Ok(text) => text,
-        Err(status) => {
+        Err(Failed::Open(status)) => {
             let _ = debug_format(
                 log,
                 format_args!(
                     "no system on Kura ({}); nothing more to start",
                     StatusName(status)
                 ),
+            );
+            return None;
+        }
+        Err(Failed::Read(status)) => {
+            let _ = debug_format(
+                log,
+                format_args!("services.conf: {SYSTEM_CONFIG}: {}", StatusName(status)),
             );
             return None;
         }
@@ -97,24 +105,35 @@ pub fn second_stage(ctx: &Ctx, first: &Config, first_text: &str, log: Handle) ->
     Some(children)
 }
 
-/// [`SYSTEM_CONFIG`]'s bytes, waiting for it as the module docs say.
-fn read(ctx: &Ctx) -> Result<Vec<u8>, Status> {
+/// Why [`SYSTEM_CONFIG`] could not be had.
+enum Failed {
+    /// It could not be opened: no system on Kura.
+    Open(Status),
+    /// It was opened but not read (larger than [`SYSTEM_CONFIG_MAX`], or its server failed):
+    /// a configuration error.
+    Read(Status),
+}
+
+/// [`SYSTEM_CONFIG`]'s bytes, waiting for it as the module docs say. Every wait for an answer
+/// goes through `Ctx::wait` (ruling B6).
+fn read(ctx: &Ctx) -> Result<Vec<u8>, Failed> {
     let deadline = deadline_after(SYSTEM_WAIT_NS);
     let conn = loop {
         match supervise::open_in_view(ctx, SYSTEM_CONFIG, deadline) {
             Err(status) if status == NOT_FOUND || status == UNAVAILABLE => {
                 let next = clock_get().saturating_add(RETRY_NS);
                 if next >= deadline {
-                    return Err(status);
+                    return Err(Failed::Open(status));
                 }
                 pause(ctx, next);
             }
-            result => break result?,
+            result => break result.map_err(Failed::Open)?,
         }
     };
-    let text = file::read_all(conn, SYSTEM_CONFIG_MAX, deadline_after(REQUEST_NS));
+    let text =
+        supervise::read_all_in_view(ctx, conn, SYSTEM_CONFIG_MAX, deadline_after(REQUEST_NS));
     let _ = handle_close(conn);
-    text
+    text.map_err(Failed::Read)
 }
 
 /// Waits until `until` as `ctx` says (`init` serves `/boot` meanwhile), on a fresh timer that
