@@ -243,7 +243,7 @@ C3 and D3.
    version, short table, missing callbacks, commit, event polling,
    shutdown, disconnect and duplicate release. Build with TCC and
    execute in Suzuri. Compare Rust delegate and explicit traces.
-3. [ ] Run program discovery and deliberate launches through the
+3. [x] Run program discovery and deliberate launches through the
    session broker. Ensure a direct program cannot impersonate an installed
    bundle, inherit the issuer or request a protected screen.
 
@@ -287,6 +287,17 @@ passed 365 tests, Clippy, C syntax checks and both release builds. The
 first full run caught a stale list of broker paths. All 83 configuration
 tests passed after checking the exact terminal image view. A complete
 rerun is tracked separately.
+
+### C3 evidence
+
+Both 512 MiB terminal boots selected Suzuri via Programs by searching
+for `suz`. The selection uses the same authenticated route as the
+shortcut and menu, checks the current catalogue and pins the system
+record. A home-only issuer cannot supply this role. A direct executable
+was refused panel and background roles and title and geometry queries.
+Both resolutions passed in 68 seconds each. Host checks passed 366
+tests, Clippy and both release builds. The session issuer remains on
+the disposable image pending the login and storage work below.
 
 ## D. Login and protected presentation
 

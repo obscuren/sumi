@@ -30,7 +30,7 @@ impl Route {
     }
     /// Each component has its own channel and sequence. A panel cannot
     /// browse the catalogue or propose command text.
-    pub fn receive(&mut self, owner: Owner, packet: &[u8]) -> Result<Message> {
+    fn receive(&mut self, owner: Owner, packet: &[u8]) -> Result<Message> {
         if owner != self.owner {
             return Err(Error::Invalid);
         }
@@ -90,9 +90,134 @@ pub fn prepare_draft(
     sumi_rt::channel_write(tx, line.as_bytes(), &[])?;
     Ok(receiver)
 }
+
+/// The narrow launch connection contains no issuer methods. Resolve keys
+/// against this connection's last complete scan. Only the pinned system
+/// installation can select a shell profile.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Selection {
+    Scan,
+    Ordinary(crate::programs::Choice),
+    Terminal(Option<String>),
+}
+impl<T> crate::Session<T> {
+    pub fn receive_program(
+        &self,
+        route: &mut Route,
+        book: &crate::programs::Book,
+        owner: Owner,
+        packet: &[u8],
+        terminal: Option<(&Entry, &Record)>,
+    ) -> Result<(
+        u64,
+        core::result::Result<Selection, sumi_proto::app::control::ResultCode>,
+    )> {
+        let request = route.receive(owner, packet)?;
+        Ok((
+            request.serial(),
+            self.program(route, book, request, terminal),
+        ))
+    }
+
+    fn program(
+        &self,
+        route: &Route,
+        book: &crate::programs::Book,
+        request: Message,
+        terminal: Option<(&Entry, &Record)>,
+    ) -> core::result::Result<Selection, sumi_proto::app::control::ResultCode> {
+        use sumi_proto::app::control::ResultCode as Code;
+        if self.locked || self.committed() || route.owner.uid != self.user {
+            return Err(Code::Denied);
+        }
+        if self.preparing().is_some() {
+            return Err(Code::Busy);
+        }
+        if route.last != request.serial() || request.serial() == 0 {
+            return Err(Code::Stale);
+        }
+        let system = terminal.filter(|(e, r)| verifies(e, r));
+        match request {
+            Message::Scan(_) if route.role == Role::Launcher => Ok(Selection::Scan),
+            Message::Open(_, id) if route.role == Role::Launcher => {
+                let choice = book.select(id).ok_or(Code::Stale)?;
+                if let Some((e, r)) = system
+                    && choice.location == e.location
+                {
+                    return if choice.matches(e, r.code) {
+                        Ok(Selection::Terminal(None))
+                    } else {
+                        Err(Code::Stale)
+                    };
+                }
+                if choice.location.origin != Origin::Home {
+                    return Err(Code::Denied);
+                }
+                Ok(Selection::Ordinary(choice.clone()))
+            }
+            Message::Terminal(_, draft)
+                if system.is_some() && (draft.is_none() || route.role == Role::Launcher) =>
+            {
+                Ok(Selection::Terminal(draft))
+            }
+            _ => Err(Code::Denied),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn label_aliases_stale_keys_and_lock_cannot_open_a_system_shell() {
+        use crate::programs::Book;
+        use sumi_bundle::catalogue::Location;
+        use sumi_proto::app::control::ResultCode as Code;
+        let app = Entry::parse(
+            Location::new(Origin::System, "Suzuri.app").unwrap(),
+            include_bytes!("../../suzuri/Suzuri.app/app.toml"),
+        )
+        .unwrap();
+        let mut alias = app.clone();
+        alias.location.origin = Origin::Home;
+        let mut record = Record {
+            installation: [3; 32],
+            id: app.manifest.application.id.clone(),
+            manifest: app.source,
+            code: [1; 32],
+        };
+        let mut book = Book::default();
+        let rows = book
+            .refresh(vec![(&app, Some(record.code)), (&alias, Some(record.code))])
+            .unwrap();
+        let owner = Owner {
+            uid: 7,
+            app: 2,
+            pid: 3,
+        };
+        let mut route = Route::new(owner, Role::Launcher).unwrap();
+        let mut session = crate::Session::<()>::new(6, 7).unwrap();
+        let mut select = |s: &crate::Session<()>, n, id, r: &Record| {
+            let q = route
+                .receive(owner, &Message::Open(n, id).encode().unwrap())
+                .unwrap();
+            s.program(&route, &book, q, Some((&app, r)))
+        };
+        assert!(matches!(
+            select(&session, 1, rows[1].id, &record),
+            Ok(Selection::Ordinary(_))
+        ));
+        assert_eq!(
+            select(&session, 2, rows[0].id, &record),
+            Ok(Selection::Terminal(None))
+        );
+        assert_eq!(select(&session, 3, 200, &record), Err(Code::Stale));
+        record.code[0] ^= 1;
+        assert_eq!(select(&session, 4, rows[0].id, &record), Err(Code::Stale));
+        assert!(session.lock(true).is_empty());
+        assert_eq!(select(&session, 5, rows[0].id, &record), Err(Code::Denied));
+    }
+
     #[test]
     fn panel_is_launch_only_and_issuer_checks_replay_and_peer() {
         let owner = Owner {

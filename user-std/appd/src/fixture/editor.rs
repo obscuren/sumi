@@ -199,7 +199,15 @@ impl Shell {
         let route = appd::terminal::Route::new(task.owner, role).map_err(err)?;
         Ok(Self { task, lease, route })
     }
-    pub fn next(&mut self) -> Check<sumi_exchange::program::Message> {
+    pub fn next(
+        &mut self,
+        broker: &Broker,
+        book: &appd::programs::Book,
+        system: (
+            &sumi_bundle::catalogue::Entry,
+            &sumi_bundle::installation::Record,
+        ),
+    ) -> Check<(u64, appd::terminal::Selection)> {
         use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
         let h = raw(&self.task.h);
         wait_one(
@@ -211,9 +219,16 @@ impl Shell {
         let mut b = [0; 160];
         let mut i = MsgInfo::default();
         channel_read(h, &mut b, &mut [], &mut i).map_err(err)?;
-        self.route
-            .receive(Owner::from(&i.stamp), &b[..i.bytes as usize])
-            .map_err(err)
+        let (serial, selection) = broker
+            .receive_program(
+                &mut self.route,
+                book,
+                Owner::from(&i.stamp),
+                &b[..i.bytes as usize],
+                Some(system),
+            )
+            .map_err(err)?;
+        Ok((serial, selection.map_err(err)?))
     }
     pub fn send(&self, b: &[u8]) -> Check<()> {
         sumi_rt::channel_write(raw(&self.task.h), b, &[]).map_err(err)

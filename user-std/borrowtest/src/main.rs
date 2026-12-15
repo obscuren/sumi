@@ -238,7 +238,19 @@ fn run(mode: &str, tty: Handle) -> Result<(), String> {
 fn direct(name: &str) -> Result<(), sumi_proto::Status> {
     use sumi_window::{Event, Window};
     let mut window = Window::direct("Direct child", 320, 200)?;
-    if Window::direct("Replay", 320, 200).is_ok()
+    use sumi_proto::{UNAVAILABLE, window::desktop::*};
+    if window.role(PANEL, 0, 0) != Err(UNAVAILABLE)
+        || window.role(BACKGROUND, 0, 0) != Err(UNAVAILABLE)
+        || window.observe(LIST, GEOMETRY | TITLES, 0, 0) != Err(UNAVAILABLE)
+        || [
+            "/admin/display/desktop",
+            "/admin/display/consent",
+            "/admin/window/admission",
+            "/dev/fb0",
+        ]
+        .iter()
+        .any(|path| std::fs::metadata(path).is_ok())
+        || Window::direct("Replay", 320, 200).is_ok()
         || [
             "application",
             "app-issuer",

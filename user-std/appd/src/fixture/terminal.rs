@@ -346,7 +346,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Check<()> {
 }
 fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
     use super::editor::Shell;
-    use appd::terminal::Role;
+    use appd::terminal::{Role, Selection};
     use sumi_exchange::program::Message as Request;
     use sumi_proto::app::control::{Answer, ResultCode};
     let mut panel = Shell::launch(login.view, login.parent, Role::Panel)
@@ -354,31 +354,49 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
     let mut launcher = Shell::launch(login.view, login.parent, Role::Launcher)
         .map_err(|why| format!("launcher {why}"))?;
     let mut book = appd::programs::Book::default();
-    let mut list = |l: &mut Shell, login: &Login| -> Check<()> {
-        let Request::Scan(n) = l.next()? else {
+    let list = |l: &mut Shell, login: &Login, book: &mut appd::programs::Book| -> Check<()> {
+        let (n, Selection::Scan) =
+            l.next(&login.broker, book, (&login.entry, &login.installation))?
+        else {
             return Err("missing scan".into());
         };
+        let mut catalogue = Catalogue::default();
+        catalogue
+            .scan(Origin::System, raw(&login.root), until())
+            .map_err(err)?;
+        let entry = catalogue.get(&login.entry.location).map_err(err)?;
+        let pinned = appd::terminal::pin(
+            raw(&login.root),
+            entry,
+            &login.registry,
+            &login.installation,
+            until(),
+        )
+        .is_ok();
         let rows = book
-            .refresh(vec![(&login.entry, Some(login.installation.code))])
+            .refresh(vec![(entry, pinned.then_some(login.installation.code))])
             .map_err(err)?;
         l.send(&Request::List(n, rows).encode().map_err(err)?)
     };
-    list(&mut launcher, login)?;
+    list(&mut launcher, login, &mut book)?;
     let _ = debug_write(log, "terminal routes bound");
     for (name, msg) in [
         ("shortcut", "shortcut ready"),
         ("panel", "menu ready"),
+        ("catalogue", "catalogue ready"),
         ("draft", "draft ready"),
     ] {
-        if name == "draft" {
-            list(&mut launcher, login)?;
+        if matches!(name, "draft" | "catalogue") {
+            list(&mut launcher, login, &mut book)?;
         }
         let route = if name == "panel" {
             &mut panel
         } else {
             &mut launcher
         };
-        let Request::Terminal(serial, draft) = route.next()? else {
+        let (serial, Selection::Terminal(draft)) =
+            route.next(&login.broker, &book, (&login.entry, &login.installation))?
+        else {
             return Err("unexpected terminal route".into());
         };
         require(if name == "draft" {

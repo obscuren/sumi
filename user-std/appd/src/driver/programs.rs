@@ -1,13 +1,16 @@
 //! A replaceable launcher connection. It has no access to the private
 //! issuer protocol. Its death never terminates the user session.
 use super::*;
-use appd::{Owner, programs::Book};
+use appd::{
+    Owner,
+    programs::Book,
+    terminal::{Role, Route, Selection},
+};
 use sumi_exchange::program::{MAX, Message as Request};
 pub(super) const KEY: u64 = 0;
 pub(super) struct Launcher {
     h: OwnedHandle,
-    owner: Owner,
-    last: u64,
+    route: Route,
     book: Book,
 }
 impl Launcher {
@@ -87,9 +90,8 @@ impl Driver {
             return self.answer(serial, 0, Code::Busy);
         }
         let launcher = Launcher {
-            owner,
+            route: Route::new(owner, Role::Launcher).map_err(|_| Error::Invalid)?,
             h: transfer.ok_or(Error::Invalid)?,
-            last: 0,
             book: Book::default(),
         };
         launcher.arm(raw(&self.port))?;
@@ -100,33 +102,33 @@ impl Driver {
         let mut l = self.launcher.take().ok_or(Error::PeerClosed)?;
         let mut buf = vec![0; MAX];
         let (stamp, n, transfer) = read(raw(&l.h), &mut buf)?;
-        if Owner::from(&stamp) != l.owner || transfer.is_some() || self.program_ticket.is_some() {
+        if transfer.is_some() || self.program_ticket.is_some() {
             return Err(Error::AccessDenied);
         }
-        let request = Request::decode(&buf[..n]).map_err(|_| Error::Invalid)?;
-        let serial = request.serial();
-        if serial <= l.last {
-            return Err(Error::Invalid);
-        }
-        l.last = serial;
-        match request {
-            Request::Scan(_) => l.list(self.root, serial)?,
-            Request::Open(_, id) => {
-                let ticket = l.book.select(id).ok_or(Code::Stale).and_then(|choice| {
+        // A home-only issuer never advertises an installed system terminal.
+        let (serial, selection) = self
+            .broker
+            .receive_program(&mut l.route, &l.book, Owner::from(&stamp), &buf[..n], None)
+            .map_err(|_| Error::AccessDenied)?;
+        match selection {
+            Ok(Selection::Scan) => l.list(self.root, serial)?,
+            Ok(Selection::Ordinary(choice)) => {
+                let ticket = {
                     let open = Open {
                         serial,
                         target: 0,
                         directory: &choice.location.directory,
                         intent: Intent::Launch,
                     };
-                    self.submit(open, None, None, Some(choice))
-                });
+                    self.submit(open, None, None, Some(&choice))
+                };
                 match ticket {
                     Ok(t) => self.program_ticket = Some((t.id, serial, t.instance.serial)),
                     Err(why) => l.result(serial, 0, why)?,
                 }
             }
-            _ => return Err(Error::Invalid),
+            Ok(Selection::Terminal(_)) => l.result(serial, 0, Code::Denied)?,
+            Err(why) => l.result(serial, 0, why)?,
         }
         if self.program_ticket.is_none() {
             l.arm(raw(&self.port))?;
