@@ -1,4 +1,4 @@
-# Kura Stage 5 B · Disk layout and ownership
+# Kura Stage 5 B–C · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -8,14 +8,13 @@ a different version. The host leaves a recognised Kura partition in place.
 There is no conversion path in this build. The number describes the disk
 layout independently of the product release.
 
-The ordinary writer emits the new volume value and two clear maintenance
-records. It cannot publish a snapshot, clone or deletion job. Fixtures
-set bit 0 of `ro_compat` (`HISTORY_RO`) in the slot naming the catalogue.
-A writable open, including rewind, rejects the bit on **any retained copy**
-before loading trees or repairing pages. Read-only inspection supports
-the records below. A snapshot without its slot bit fails to load. Unknown
-pool records and unknown kinds and states fail validation. A later writer
-must implement the corresponding retention rules before accepting this bit.
+B introduced the volume header and two clear maintenance records. C uses
+the same development revision and adds an optional feature bit. Ordinary
+B pools can create their first set on C. The B writer refuses the new
+bit on any retained copy. B's read-only fixtures set bit 0 of `ro_compat`
+(`HISTORY_RO`). These may include clone and deletion records and remain
+ineligible for writable open. A snapshot without a history bit fails
+to load. Unknown pool records, kinds and states fail validation.
 
 ## Representation
 
@@ -47,7 +46,7 @@ The last two fields are new. Their initial values are one and zero.
 | Snapshot range | Meaning |
 |---|---|
 | 0..4 | Kind (1 manual, 2 automatic, 3 protected), state (0 active, 1 draining), time valid (0 or 1), label length. |
-| 4..8 | Hold count `u32`. Token ownership belongs to C. |
+| 4..8 | Hold count `u32`. Must equal the number of active tokens in C. |
 | 8..32 | Cut commit, UTC nanoseconds (zero if absent), schedule bucket (zero unless automatic). Automatic requires time. |
 | 32..80 | Volume UUID, snapshot GUID, set GUID, 16 bytes each. |
 | 80..176 | Saved volume root. Required for active rows with birth no later than the cut. Null during deletion. |
@@ -65,6 +64,72 @@ Local zero is reserved. `u64::MAX` as the next number means exhausted.
 Use checked arithmetic for IDs, counts, address ends and total reservations.
 The decoder bounds the record count before insertion and checks lengths
 before copying labels or allocating pending vectors.
+
+## Active sets and holds
+
+The trusted engine takes an authorised principal, random set GUID, member
+volume IDs, label, kind, time and bucket. It validates the whole request
+and reserves space before changing a tree. It rejects duplicate members,
+duplicate nonempty labels within a volume, service volumes, invalid IDs,
+exhaustion and missing allocation evidence. Sealed volumes are eligible
+for authorised system operations. The caller supplies a fresh entropy
+source for member GUIDs. Guest volume creation now uses `sumi_rt::random_get`.
+The host snapshot workload uses `OsRng`. Either source may fail the request.
+
+The first active set selects `SNAPSHOT_RO` (bit 1 of `ro_compat`). Its
+binding records live in the pool tree. The 16-byte request or token
+GUID is split into two little-endian `u64` words for `obj` and `off`.
+
+| Type | Key identity | Value layout |
+|---|---|---|
+| 21 (`TY_SET`) | Set GUID | 40 bytes. Principal at 0..8 and BLAKE3 request digest at 8..40. |
+| 22 (`TY_HOLD`) | Token GUID | 25 bytes. Principal at 0..8, snapshot GUID at 8..24 and active byte at 24 (0 or 1). |
+
+The digest input in order is ASCII `Kura set v1`, set GUID, principal,
+three single bytes for kind, time validity and label length, UTC nanoseconds
+(zero if absent), bucket, label bytes and sorted volume IDs. Each numeric
+field other than the three single bytes is a little-endian `u64`.
+The checker reconstructs each set from the saved rows and verifies that
+digest. A matching retry returns the saved identities without committing
+again. A first publication reports its actual slot number separately from
+the cut. A replay reports no new publication.
+
+At most 4,096 hold records are admitted including released tokens.
+A token binds one principal to one snapshot. Repeating the same transition
+is harmless. Release leaves an inactive record so an old acquisition cannot
+resurrect the hold. Active tokens must reconcile exactly with each header's
+count. In C these records persist for the lifetime of the catalogue.
+Deletion and expiry require a rule for retiring replay evidence before the
+management service can expose these operations.
+
+**Retirement audit.** Data leaves the live tree through `Vol::let_go`,
+including overwrite, truncate, unlink and replacement by rename. Dirty
+pages discarded before publication never acquire a saved identity.
+`write_volumes` sends replaced nodes to the same decision as file data.
+Both supply the volume ID and the tree generation. Before installing new
+rows, the latest prior active cut in that volume receives each replaced
+pointer born no later than its cut. Later births use ordinary pending.
+The insertion-only list reserves for distinct old paths, splits and
+growth in addition to the volume change. The allocator charges both
+metadata stripes. List nodes are written before bitmap capture.
+Replaced list nodes, global trees and bitmap pages use ordinary ring
+retirement. Only transaction-local logged global metadata may use
+`free_now`. A volume with history cannot enter the removed-volume walk.
+Service storage stays outside snapshot sets and keeps its wipe flag.
+
+**Publication and reading.** Flush dirty volume trees, finish the previous
+cuts' lists, install every final root and the operation evidence in the
+pool tree, then use the existing data flush and slot protocol. A slot retry
+can advance the publication number while keeping the tree generation.
+Saved readers use a mount-local shared pin, GUID and immutable root.
+They share the live read implementations but have no dirty-page overlay.
+An old handle fails against a reopened pool, including a rewind.
+
+A writable mount with active history walks retained metadata and checks
+ownership against readable allocation maps before dropping newer roots or
+making pending space reusable. Missing bitmap pages use the reconstruction
+path. An incomplete ownership proof stops this mount. This deliberately
+adds mount work for pools with history. Measure that cost at L.
 
 ## Roots and phases
 
@@ -110,6 +175,6 @@ prevents an explicit rebuild. At open, every chunk requiring reconstruction
 is held fully allocated until proof is available. A held chunk cannot be
 allocated, released, wiped or republished from an incomplete map.
 
-Later milestones must specify additional records for hold tokens, staged
-work, accounting, notices and purge traces before enabling their writers.
+Later milestones must specify additional records for staged work,
+accounting, notices and purge traces before enabling their writers.
 Those states have no encoding admitted by this revision.

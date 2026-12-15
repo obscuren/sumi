@@ -82,32 +82,20 @@ fn storage_name_ok(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// One step of a 64-bit mix (splitmix64's finaliser).
-fn mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 impl<D: Disk> Fs<D> {
-    /// A uuid for the new volume `name` made at `now`. The library takes the caller's, and
-    /// this crate has no random source: it is derived from the pool's uuid, the name, `now`
-    /// and the last commit, so a home made again under its name gets another.
-    fn volume_uuid(&self, name: &str, now: u64) -> [u8; 16] {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &b in self.pool_uuid.iter().chain(name.as_bytes()) {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-        let a = mix(h ^ now);
-        let b = mix(a ^ self.pool.last_commit());
-        let mut uuid = [0u8; 16];
-        for (u, v) in uuid
-            .iter_mut()
-            .zip(a.to_le_bytes().into_iter().chain(b.to_le_bytes()))
+    fn volume_uuid(&mut self) -> Result<[u8; 16], Status> {
+        let id = (self.random_id)()?;
+        if id == [0; 16]
+            || self
+                .pool
+                .volumes()
+                .map_err(status)?
+                .iter()
+                .any(|v| v.uuid == id)
         {
-            *u = v;
+            return Err(IO);
         }
-        uuid
+        Ok(id)
     }
 
     /// The volume `name`, if there is one: `None` too for a name no volume can have.
@@ -203,7 +191,7 @@ impl<D: Disk> Fs<D> {
             gid,
             mode: u32::from(HOME_MODE),
         };
-        let uuid = self.volume_uuid(&vol_name, now);
+        let uuid = self.volume_uuid()?;
         let vol = self
             .pool
             .create_volume(&vol_name, uuid, VolumeKind::File, root, now)
@@ -392,7 +380,7 @@ impl<D: Disk> Fs<D> {
         let vol = match self.volume_id(&vol_name)? {
             Some(vol) => vol,
             None => {
-                let uuid = self.volume_uuid(&vol_name, now);
+                let uuid = self.volume_uuid()?;
                 self.pool
                     .create_volume(&vol_name, uuid, VolumeKind::Service, STORAGE_ROOT, now)
                     .map_err(status)?
@@ -428,7 +416,7 @@ impl<D: Disk> Fs<D> {
             }
             None if !create => return Err(NOT_FOUND),
             None => {
-                let uuid = self.volume_uuid(NAME, now);
+                let uuid = self.volume_uuid()?;
                 self.pool
                     .create_volume(NAME, uuid, VolumeKind::Service, STORAGE_ROOT, now)
                     .map_err(status)?

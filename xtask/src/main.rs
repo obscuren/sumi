@@ -1310,8 +1310,8 @@ fn kurafstest_pattern(i: u64) -> u8 {
 /// directory) and runs [`KURA_BOOT_1`] to the cut; the second boots from the same disk,
 /// untouched in between ([`image::assemble`] writes only the ESP and the firmware's variables),
 /// and runs [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once
-/// both are done the disk is checked on the Mac ([`kura_disk_differences`]). A third boot
-/// uses a separate image with a damaged purge record ([`kura_fence_check`]). `Err` if a boot
+/// both are done the disk is checked on the Mac ([`kura_disk_differences`]). A copy exercises
+/// snapshot retention. A separate boot tests a damaged purge record ([`kura_fence_check`]). `Err` if a boot
 /// failed; else what differed on the disk, a line each (none: the boot passed).
 fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
     // The one fresh image: neither boot below writes the disk file but QEMU.
@@ -1320,7 +1320,7 @@ fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Ve
         ("boot 1 (write, cut)", KURA_BOOT_1, KURA_BOOT_1_FAIL_ON),
         ("boot 2 (read back)", KURA_BOOT_2, KURA_BOOT_2_FAIL_ON),
     ];
-    for (which, script, extra) in boots {
+    for (i, (which, script, extra)) in boots.into_iter().enumerate() {
         image::assemble(place.root, image, "", None, &files)?;
         let cmd = qemu::headless_command(place.root, &files, qemu::CORES);
         qemu::run_until(
@@ -1333,12 +1333,85 @@ fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Ve
             &place.console,
         )
         .map_err(|e| format!("{which}: {e}"))?;
+        if i == 0 {
+            kura_snapshot_check(place, image, name, &files)?;
+        }
     }
     let differences = kura_disk_differences(&place.root.join(&files.disk));
     if differences.is_empty() {
         kura_fence_check(place, image, name)?;
     }
     Ok(differences)
+}
+
+/// Exercise ordinary guest writes to a saved home. Fork the first boot's
+/// powered-off image. The primary recovery test still boots untouched bytes.
+fn kura_snapshot_check(
+    place: &Place,
+    image: &image::Image,
+    name: &str,
+    source: &Files,
+) -> Result<(), String> {
+    use sumi_kurafs::{Mode, ROOT_OBJ, SnapshotKind, SnapshotRequest};
+    let dir = Path::new(BOOTS_DIR).join(format!("{name}-saved"));
+    fs::create_dir_all(place.root.join(&dir)).map_err(|e| e.to_string())?;
+    let files = Files::in_dir(&dir);
+    let path = place.root.join(&files.disk);
+    fs::copy(place.root.join(&source.disk), &path).map_err(|e| e.to_string())?;
+    let mut pool = kura::open_pool(&path, Mode::ReadWrite)?;
+    let vol = pool
+        .volume(KURAFSTEST_VOLUME)
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("snapshot boot missing home")?;
+    let now = kura::now_ns();
+    let request = SnapshotRequest {
+        principal: 0,
+        set: kura::snapshot_guid().map_err(|e| format!("set identity: {e:?}"))?,
+        members: &[vol],
+        kind: SnapshotKind::Manual,
+        label: b"before-append",
+        utc_ns: Some(now),
+        bucket: 0,
+    };
+    let saved = pool
+        .create_snapshot_set(request, now, kura::snapshot_guid)
+        .map_err(|e| format!("snapshot: {e:?}"))?;
+    let [point] = saved.members.as_slice() else {
+        return Err("wrong snapshot count".into());
+    };
+    drop(pool);
+    image::assemble(place.root, image, "", None, &files)?;
+    let cmd = qemu::headless_command(place.root, &files, qemu::CORES);
+    qemu::run_until(
+        cmd,
+        KURA_BOOT_2,
+        &fail_on(KURA_BOOT_2_FAIL_ON),
+        false,
+        Duration::from_secs(SERVICES_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )
+    .map_err(|e| format!("snapshot boot: {e}"))?;
+    let differences = kura_disk_differences(&path);
+    if !differences.is_empty() {
+        return Err(format!("snapshot boot live files: {differences:?}"));
+    }
+    let mut pool = kura::open_pool(&path, Mode::ReadOnly)?;
+    let reader = pool
+        .open_snapshot(*point)
+        .map_err(|e| format!("open snapshot: {e:?}"))?;
+    let obj = pool
+        .snapshot_lookup(&reader, ROOT_OBJ, b"note")
+        .map_err(|e| format!("saved directory: {e:?}"))?
+        .ok_or("missing saved note")?;
+    let mut bytes = vec![0; KURAFSTEST_NOTE_1.len() + 1];
+    let len = pool
+        .snapshot_read(&reader, obj, 0, &mut bytes)
+        .map_err(|e| format!("saved note: {e:?}"))?;
+    if bytes.get(..len) != Some(KURAFSTEST_NOTE_1.as_bytes()) {
+        return Err("the guest append changed the saved note".into());
+    }
+    Ok(())
 }
 
 /// Host and guest must refuse the same torn maintenance record before any
@@ -7914,7 +7987,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
     boots.push(boot(root, live, "kura".into(), kura, move |_, place, o| {
         match kura_boot_check(place, kura, "kura") {
             Ok(differences) if differences.is_empty() => {
-                o.pass("xtask: kura boot passed (two boots, offline check, fenced disk refused)".into())
+                o.pass("xtask: kura boot passed (recovery, saved home, offline check, fenced disk refused)".into())
             }
             Ok(differences) => {
                 for d in differences {

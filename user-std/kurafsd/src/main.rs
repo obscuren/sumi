@@ -452,7 +452,11 @@ mod program {
             }
         };
         let uuid = pool.uuid();
-        let mut fs = Fs::new(pool, uuid);
+        let mut fs = Fs::new(pool, uuid, || {
+            let mut id = [0; 16];
+            sumi_rt::random_get(&mut id).map_err(sumi_proto::from_error)?;
+            Ok(id)
+        });
         if let Some(ns) = commit_interval_ns {
             fs.set_commit_interval(ns);
         }

@@ -268,7 +268,7 @@ fn stat_ids_are_stable() {
         [ids(&mut fs, f2), ids(&mut fs, home), ids(&mut fs, tmp)],
         before
     );
-    let mut fs = Fs::new(fs.into_pool(), POOL_UUID);
+    let mut fs = Fs::new(fs.into_pool(), POOL_UUID, super::test_uuid);
     assert_eq!(
         [ids(&mut fs, f), ids(&mut fs, home), ids(&mut fs, tmp)],
         before
@@ -373,7 +373,7 @@ fn disk_damage_is_a_status() {
         disk.corrupt(at + 9, &[0xFF]);
     }
     let pool = Pool::open(disk, Mode::ReadWrite).unwrap();
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let f = fs.lookup(home, "test/big", &test()).unwrap();
     assert_eq!(fs.read(f, 0, 100), Err(IO));
     assert_eq!(fs.read(f, 4096, 100), Err(IO));

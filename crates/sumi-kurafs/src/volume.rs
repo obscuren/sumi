@@ -31,7 +31,8 @@
 //! the commit's bitmaps. A writable open checks the path to each nonzero removal cursor.
 //! Each changed volume's tree is
 //! written, its `TY_VOLUME` item updated with the new root, and every node it replaced retired
-//! under the commit (pending until no kept root needs it). A [`VolumeKind::Service`] volume's
+//! through the same retention decision as file data. Saved volumes cannot
+//! be removed. A [`VolumeKind::Service`] volume's
 //! blocks are retired with the wipe flag (spec §21.2): every copy is zeroed, and that flushed,
 //! before the block becomes free.
 //!
@@ -554,6 +555,18 @@ impl<D: Disk> Pool<D> {
         if found.is_some() {
             return Err(Error::Exists);
         }
+        if self.ro_compat & crate::format::history::SNAPSHOT_RO != 0
+            && (uuid == [0; 16]
+                || self.vols.live.values().any(|v| v.uuid == uuid)
+                || self
+                    .history
+                    .catalogue
+                    .rows
+                    .values()
+                    .any(|s| s.guid == uuid || s.set == uuid))
+        {
+            return Err(Error::Invalid);
+        }
         let id = self.vols.next_id.max(1);
         let plan = NewVolume {
             cookie: free.ok_or(Error::NoSpace)?,
@@ -651,6 +664,9 @@ impl<D: Disk> Pool<D> {
     /// its blocks are released by the commits after the next one (module header).
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
+        if self.has_history(vol) {
+            return Err(Error::Exists);
+        }
         let name = self.vol(vol)?.name.clone();
         let cookie = self
             .find_volume(&name)?
@@ -801,7 +817,7 @@ impl<D: Disk> Pool<D> {
             self.pool_tree
                 .insert(&mut self.cache, &mut self.store, volume_key(id), &value)?;
             for p in released {
-                self.retire(p, n, wipe)?;
+                self.retire_volume(VolId(id), p, n, wipe)?;
             }
         }
         self.free_dead(n)
@@ -1083,8 +1099,26 @@ impl Catalogue {
     }
 }
 
-#[cfg(test)]
 impl Vol {
+    pub(crate) fn snapshot_number(&self) -> Result<u64, Error> {
+        self.room
+            .next_snapshot
+            .checked_add(1)
+            .ok_or(Error::NoSpace)?;
+        Ok(self.room.next_snapshot)
+    }
+
+    pub(crate) fn advance_snapshot(&mut self, n: u64) -> Result<(), Error> {
+        if self.snapshot_number()? != n {
+            return Err(Error::Invalid);
+        }
+        self.room.newest_snapshot = n;
+        self.room.next_snapshot = n.checked_add(1).ok_or(Error::NoSpace)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_test_history(&mut self, newest: u64, next: u64) {
         self.room.newest_snapshot = newest;
         self.room.next_snapshot = next;

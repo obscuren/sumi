@@ -97,7 +97,7 @@ fn replace(p: &mut Pool<SimDisk>, old: &Files) -> Files {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Mismatch {
+pub(super) enum Mismatch {
     Identity,
     Namespace,
     Stat(ObjId),
@@ -160,14 +160,14 @@ fn protected<D: Disk>(p: &Pool<D>, required: &BTreeSet<u64>) -> Result<(), Misma
 /// For these short runs recent slots never wrap and no timed slot is due.
 /// A write can publish an unacknowledged root. A successful slot flush makes
 /// that root mandatory even if the caller never received its reply.
-struct Window {
+pub(super) struct Window {
     durable: u64,
     possible: u64,
     acknowledged: u64,
 }
 
 impl Window {
-    fn new(base: u64) -> Self {
+    pub(super) fn new(base: u64) -> Self {
         Self {
             durable: base,
             possible: base,
@@ -175,7 +175,7 @@ impl Window {
         }
     }
 
-    fn observe(&mut self, step: &Step) {
+    pub(super) fn observe(&mut self, step: &Step) {
         match step {
             Step::Write { off, bytes } => {
                 let next = self.durable + 1;
@@ -199,7 +199,7 @@ impl Window {
         }
     }
 
-    fn check(&self, n: u64) -> Result<(), Mismatch> {
+    pub(super) fn check(&self, n: u64) -> Result<(), Mismatch> {
         if n < self.acknowledged || !(self.durable..=self.possible).contains(&n) {
             return Err(Mismatch::OutsideWindow(n));
         }

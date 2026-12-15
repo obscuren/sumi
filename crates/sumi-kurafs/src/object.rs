@@ -186,8 +186,16 @@ pub(crate) fn bad_obj(vol: VolId, obj: ObjId) -> Error {
 impl<D: Disk> Pool<D> {
     /// Object `obj`'s inode (`NotFound` if there is none).
     pub(crate) fn inode(&mut self, vol: VolId, obj: ObjId) -> Result<Inode, Error> {
+        self.view_inode(vol.into(), obj)
+    }
+    pub(crate) fn view_inode(
+        &mut self,
+        view: crate::snapshot::View,
+        obj: ObjId,
+    ) -> Result<Inode, Error> {
+        let vol = view.vol;
         let v = self
-            .vget(vol, &inode_key(obj))
+            .view_get(view, &inode_key(obj))
             .map_err(|e| in_vol(e, vol, Some(obj)))?
             .ok_or(Error::NotFound)?;
         Inode::decode(&v).map_err(|_| bad_obj(vol, obj))
@@ -234,6 +242,16 @@ impl<D: Disk> Pool<D> {
     pub fn stat(&mut self, vol: VolId, obj: ObjId) -> Result<Stat, Error> {
         self.usable()?;
         Ok(self.inode(vol, obj)?.stat())
+    }
+
+    /// Attributes in the saved volume, including the saved generation.
+    pub fn snapshot_stat(
+        &mut self,
+        reader: &crate::SnapshotReader,
+        obj: ObjId,
+    ) -> Result<Stat, Error> {
+        let view = self.saved_view(reader)?;
+        Ok(self.view_inode(view, obj)?.stat())
     }
 
     /// Sets the object's mode (cut to `0o7777`) and its `ctime` to `now_ns`.
@@ -289,7 +307,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<(), Error> {
         self.writable()?;
         let mut inode = self.inode(vol, obj)?;
-        self.reserve(Need::call(0, 0), Purpose::Normal)?;
+        self.reserve_volume(vol, Need::call(0, 0), 0, Purpose::Normal)?;
         f(&mut inode);
         let r = self.put_inode(vol, obj, &inode);
         self.settled(r)

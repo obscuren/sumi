@@ -51,6 +51,7 @@ mod dir;
 mod object;
 mod pool;
 mod ring;
+mod snapshot;
 mod space;
 mod store;
 mod volume;
@@ -61,8 +62,12 @@ mod tests;
 pub use check::{CheckReport, DamagedItem};
 pub use dir::{DirEntry, DirPage};
 pub use disk::{Disk, DiskError, Partition};
+pub use format::history::{Guid, Kind as SnapshotKind};
 pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
+pub use snapshot::{
+    HoldToken, SavedSet, SnapshotId, SnapshotInfo, SnapshotReader, SnapshotRequest,
+};
 pub use volume::VolumeInfo;
 
 /// The size of a block, the unit the pool is laid out and checksummed in.

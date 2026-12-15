@@ -128,7 +128,7 @@ fn rd32(b: &[u8], at: usize) -> u32 {
     a.copy_from_slice(b.get(at..at + 4).unwrap_or(&[0; 4]));
     u32::from_le_bytes(a)
 }
-fn rd64(b: &[u8], at: usize) -> u64 {
+pub(crate) fn rd64(b: &[u8], at: usize) -> u64 {
     let mut a = [0u8; 8];
     a.copy_from_slice(b.get(at..at + 8).unwrap_or(&[0; 8]));
     u64::from_le_bytes(a)

@@ -1,6 +1,7 @@
 //! Stage 5 catalogue values. Disk integers are little-endian. Fixed-size arrays
 //! keep all accesses below checked lengths, including the variable label tail.
-//! The checker decodes these records before any history-changing API is enabled.
+//! Stage C writes active sets with the SNAPSHOT_RO feature. Drain and clone
+//! records are still inspection-only under the original HISTORY_RO bit.
 //! Writers must supply fresh nonzero GUIDs from `sumi_rt::random_get` or
 //! the host OS, and fail if entropy or a checked counter increment fails.
 
@@ -16,6 +17,12 @@ pub const MAX_SNAPSHOTS: usize = 4096;
 /// Readers understand these records. A build without retention must never
 /// publish a replacement for a block a saved root might still reach.
 pub const HISTORY_RO: u64 = 1;
+/// Active snapshot sets with durable request bindings. B readers reject
+/// unknown pool items and cannot open these slots for writing.
+pub const SNAPSHOT_RO: u64 = 2;
+pub const HISTORY_BITS: u64 = HISTORY_RO | SNAPSHOT_RO;
+pub const TY_SET: u8 = 21;
+pub const TY_HOLD: u8 = 22;
 pub const SNAPSHOT_BYTES: usize = 384;
 pub const DEAD_TREE: u64 = 3;
 
@@ -63,7 +70,28 @@ fn extent(ptr: &BlockPtr) -> bool {
         && (node_ptr_ok(ptr, None).is_ok() || data(ptr))
 }
 
+fn attributes(
+    kind: Kind,
+    bucket: u64,
+    utc_ns: Option<u64>,
+    label: &[u8],
+) -> Result<(), DamageKind> {
+    if label.len() > MAX_LABEL
+        || !label
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
+        || matches!(label, b"." | b"..")
+        || (kind != Kind::Automatic && bucket != 0)
+        || (kind == Kind::Automatic && utc_ns.is_none())
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
 impl Snapshot {
+    pub(crate) fn validate_attributes(&self) -> Result<(), DamageKind> {
+        attributes(self.kind, self.bucket, self.utc_ns, &self.label)
+    }
     pub fn decode(key: Key, value: &[u8]) -> Result<Self, DamageKind> {
         let v: &[u8; SNAPSHOT_BYTES] = value.try_into().map_err(|_| BAD)?;
         let (label, padding) = v[320..].split_at_checked(usize::from(v[3])).ok_or(BAD)?;
@@ -88,12 +116,10 @@ impl Snapshot {
             _ => return Err(BAD),
         };
         let bucket = rd64(v, 24);
-        if cut == 0
-            || (kind != Kind::Automatic && bucket != 0)
-            || (kind == Kind::Automatic && utc_ns.is_none())
-        {
+        if cut == 0 {
             return Err(BAD);
         }
+        attributes(kind, bucket, utc_ns, label)?;
         let volume: Guid = v[32..48].try_into().map_err(|_| BAD)?;
         let guid: Guid = v[48..64].try_into().map_err(|_| BAD)?;
         let set: Guid = v[64..80].try_into().map_err(|_| BAD)?;
@@ -139,13 +165,6 @@ impl Snapshot {
             }
             _ => return Err(BAD),
         };
-        if !label
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b))
-            || matches!(label, b"." | b"..")
-        {
-            return Err(BAD);
-        }
         Ok(Self {
             volume,
             guid,

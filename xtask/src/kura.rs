@@ -510,6 +510,15 @@ pub enum Made {
     Kept,
 }
 
+/// A failed entropy source must abort set admission.
+pub(crate) fn snapshot_guid() -> Result<sumi_kurafs::Guid, sumi_kurafs::Error> {
+    let mut id = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut id)
+        .map_err(|_| sumi_kurafs::Error::Invalid)?;
+    Ok(id)
+}
+
 fn random16() -> [u8; 16] {
     let mut b = [0u8; 16];
     OsRng.fill_bytes(&mut b);

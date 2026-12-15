@@ -49,8 +49,9 @@
 //! - While a commit writes its own metadata (bitmaps, chunk tree, pool tree: the *metadata
 //!   phase*) the allocator logs what it allocates. A bitmap page records the chunk's bits
 //!   **without** those logged blocks: allocation as it stood before the metadata phase.
-//! - The volume phase allocates with the log off, so the volume trees' blocks are in the
-//!   bitmaps and open never walks a volume tree.
+//! - Volume and retention trees allocate with logging off. Their blocks
+//!   are in the bitmaps. A writable mount with snapshots also verifies
+//!   ownership before rewind, pending release or reuse.
 //! - Open loads the bitmaps, then marks allocated every block the newest root's chunk tree and
 //!   pool tree reach and the bitmap pages themselves (a walk of the two small trees), then
 //!   replays the pending lists. The logged blocks still in use are exactly blocks that walk
@@ -58,8 +59,9 @@
 //!   check it equals what the kept roots reach plus what is pending.
 //! - A block the metadata phase wrote and replaced again (a node of the pool tree written in one
 //!   pass and changed in the next, a bitmap page rewritten on a retry) was never in a durable
-//!   root: it is freed at once, and it is in no bitmap. Every other replaced block is released:
-//!   pending, under a `TY_PENDING` item of `N`.
+//!   root and is freed at once. A replaced volume block covered by an
+//!   earlier cut stays allocated in that cut's list. Other replacements
+//!   go to `TY_PENDING` under `N`.
 //! - The chunk tree and the pool tree are written in rounds: writing them allocates (perhaps a
 //!   new chunk: a `TY_CHUNK` item) and replaces old nodes (more `TY_PENDING` items), so each
 //!   round writes what the last one changed, until a round changes nothing.
@@ -213,7 +215,9 @@ use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::data::Dirt;
-use crate::format::history::{HISTORY_RO, clear_fence, fence_blocks};
+use crate::format::history::{
+    HISTORY_BITS, SNAPSHOT_RO, TY_HOLD, TY_SET, clear_fence, fence_blocks,
+};
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
     Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING,
@@ -237,8 +241,9 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-/// The `ro_compat` bits this build knows (none in v1). Unknown ones: read-only.
-pub(crate) const KNOWN_RO_COMPAT: u64 = 0;
+/// Only C's active sets are writable. B's clone and deletion fixtures
+/// remain fenced until the associated writers are implemented.
+pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -291,6 +296,7 @@ pub struct Pool<D: Disk> {
     pub(crate) pool_tree: Tree,
     /// The volumes, live and dead (volume.rs).
     pub(crate) vols: Volumes,
+    pub(crate) history: crate::snapshot::History,
     pub(crate) label: Label,
     mode: Mode,
     /// What the rings hold on disk.
@@ -507,6 +513,7 @@ impl<D: Disk> Pool<D> {
             chunk_tree,
             pool_tree,
             vols: Volumes::default(),
+            history: crate::snapshot::History::default(),
             label,
             mode: Mode::ReadWrite,
             ring: Ring::new(),
@@ -603,6 +610,7 @@ impl<D: Disk> Pool<D> {
             chunk_tree: Tree::open(CHUNK_TREE, slot.chunk_root),
             pool_tree: Tree::open(POOL_TREE, slot.pool_root),
             vols: Volumes::default(),
+            history: crate::snapshot::History::default(),
             label,
             mode,
             ring: found.ring,
@@ -637,6 +645,10 @@ impl<D: Disk> Pool<D> {
             events: Vec::new(),
         };
         let unreadable = pool.load(&slot).map_err(open_err)?;
+        if mode == Mode::ReadWrite && slot.ro_compat & SNAPSHOT_RO != 0 {
+            pool.validate_history_before_write(&unreadable)
+                .map_err(open_err)?;
+        }
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
         }
@@ -733,6 +745,7 @@ impl<D: Disk> Pool<D> {
         let mut lists: Vec<PendingList> = Vec::new();
         let mut volumes: Vec<(Key, Vec<u8>, u64)> = Vec::new();
         let mut history = crate::volume::Catalogue::default();
+        let mut records = crate::snapshot::Records::default();
         walk_strict(
             &mut self.pool_tree,
             &mut self.cache,
@@ -748,7 +761,10 @@ impl<D: Disk> Pool<D> {
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
-                            TY_SNAPSHOT if slot.ro_compat & HISTORY_RO != 0 => {
+                            TY_SET | TY_HOLD if slot.ro_compat & SNAPSHOT_RO != 0 => {
+                                records.add(*k, v).map_err(w)?
+                            }
+                            TY_SNAPSHOT if slot.ro_compat & HISTORY_BITS != 0 => {
                                 history.add(*k, v).map_err(w)?
                             }
                             TY_VOLUME_NAME => {}
@@ -770,6 +786,14 @@ impl<D: Disk> Pool<D> {
         history
             .validate(&self.vols, self.last, self.label.pool_blocks)
             .map_err(|_| bad(root))?;
+
+        if slot.ro_compat & SNAPSHOT_RO != 0 {
+            records
+                .validate(&history, &self.vols)
+                .map_err(|_| bad(root))?;
+        }
+        self.history.catalogue = history;
+        self.history.records = records;
 
         // The bitmaps: every page of a chunk, or none (a chunk made by the last commit's own
         // metadata, which the walk above covers).
@@ -1354,6 +1378,7 @@ impl<D: Disk> Pool<D> {
         // attempt (and the dead volumes' walk is not run twice).
         self.store.space_mut().set_logging(false);
         self.write_volumes(n)?;
+        self.finish_history(n)?;
         if !self.metadata_due() {
             return Ok(false);
         }

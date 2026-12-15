@@ -358,7 +358,7 @@ mod tests {
         pool.create_volume("home/root", [3; 16], VolumeKind::File, owner, NOW)
             .unwrap();
         pool.commit(NOW).unwrap();
-        let mut fs = Fs::new(pool, [1; 16]);
+        let mut fs = Fs::new(pool, [1; 16], || Ok([4; 16]));
         let root = Who::new(0, 0, &[]);
         fs.open(Node::Homes, "root/note", WRITE | CREATE, 0o644, &root, NOW)
             .unwrap();

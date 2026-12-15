@@ -14,6 +14,22 @@ use crate::homes::WALK_PAGES;
 use crate::tree::PAGE_ENTRIES;
 use crate::{Node, SkelEntry};
 
+#[test]
+fn entropy_refusal_or_collision_never_creates_a_volume() {
+    type Source = fn() -> Result<[u8; 16], sumi_proto::Status>;
+    let sources: [Source; 3] = [|| Err(sumi_proto::IO), || Ok([0; 16]), || Ok([1; 16])];
+    for random in sources {
+        let mut fs = crate::Fs::new(pool(), POOL_UUID, random);
+        assert_eq!(
+            fs.make_home("new", 1010, 1010, &[], false, NOW),
+            Err(sumi_proto::IO)
+        );
+        assert_eq!(fs.open_storage("new", NOW), Err(sumi_proto::IO));
+        assert!(fs.pool_mut().volume("home/new").unwrap().is_none());
+        assert!(fs.pool_mut().volume("service/new").unwrap().is_none());
+    }
+}
+
 const INIT: &[u8] = b"# Fude's start file\nalias ll='ls -l'\n";
 
 /// The skeleton the home tests use: a start file two directories down, and an empty

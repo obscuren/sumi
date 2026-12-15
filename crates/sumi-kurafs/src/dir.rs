@@ -192,7 +192,10 @@ impl<D: Disk> Pool<D> {
     /// Directory `dir`'s inode: `NotFound` if there is no such object, `NotDir` if it is not a
     /// directory.
     fn dir_inode(&mut self, vol: VolId, dir: ObjId) -> Result<Inode, Error> {
-        let inode = self.inode(vol, dir)?;
+        self.dir_inode_in(vol.into(), dir)
+    }
+    fn dir_inode_in(&mut self, view: crate::snapshot::View, dir: ObjId) -> Result<Inode, Error> {
+        let inode = self.view_inode(view, dir)?;
         if inode.kind != ObjKind::Dir {
             return Err(Error::NotDir);
         }
@@ -207,9 +210,18 @@ impl<D: Disk> Pool<D> {
         dir: ObjId,
         name: &[u8],
     ) -> Result<(Option<Found>, Option<u64>), Error> {
+        self.find_in(vol.into(), dir, name)
+    }
+    fn find_in(
+        &mut self,
+        view: crate::snapshot::View,
+        dir: ObjId,
+        name: &[u8],
+    ) -> Result<(Option<Found>, Option<u64>), Error> {
+        let vol = view.vol;
         let h = self.name_hash(name);
         let (from, to) = bucket(dir.0, TY_DIR_ENTRY, h);
-        let items = self.vrange(vol, &from, &to, BUCKET as usize)?;
+        let items = self.view_range(view, &from, &to, BUCKET as usize)?;
         let scan =
             scan_bucket(&items, from.off, name, entry_name).map_err(|_| bad_obj(vol, dir))?;
         let found = match scan.found {
@@ -280,6 +292,19 @@ impl<D: Disk> Pool<D> {
         Ok(self.find(vol, dir, name)?.0.map(|f| f.obj))
     }
 
+    /// Resolve a component using the saved directory and its original name.
+    pub fn snapshot_lookup(
+        &mut self,
+        reader: &crate::SnapshotReader,
+        dir: ObjId,
+        name: &[u8],
+    ) -> Result<Option<ObjId>, Error> {
+        let view = self.saved_view(reader)?;
+        check_name(name)?;
+        self.dir_inode_in(view, dir)?;
+        Ok(self.find_in(view, dir, name)?.0.map(|f| f.obj))
+    }
+
     /// Makes a file or a directory (`Symlink` is `Invalid` in stage 1) named `name` in `dir`,
     /// owned by `owner`, every time `now_ns`; the directory's `mtime` and `ctime` become
     /// `now_ns`. `Exists` if the name is taken.
@@ -337,7 +362,7 @@ impl<D: Disk> Pool<D> {
         parent.ctime = now_ns;
         let inode = Inode::new(kind, owner, nlink, now_ns);
         let obj = ObjId(obj);
-        self.reserve(Need::call(0, 0), Purpose::Normal)?;
+        self.reserve_volume(vol, Need::call(0, 0), 0, Purpose::Normal)?;
         let r = self.create_in(
             vol,
             dir,
@@ -402,7 +427,7 @@ impl<D: Disk> Pool<D> {
         };
         parent.mtime = now_ns;
         parent.ctime = now_ns;
-        self.reserve(Need::call(0, extents), Purpose::Freeing)?;
+        self.reserve_volume(vol, Need::call(0, extents), extents, Purpose::Freeing)?;
         let r = self.unlink_in(vol, dir, &parent, found);
         self.settled(r)
     }
@@ -456,7 +481,7 @@ impl<D: Disk> Pool<D> {
         let (dst, free) = self.find(vol, to_dir, to_name)?;
         let mut dst_dir = false;
         // A rename over a file frees it (and what it held); any other only adds.
-        let mut reserve = (Need::call(0, 0), Purpose::Normal);
+        let mut reserve = (Need::call(0, 0), Purpose::Normal, 0);
         match dst {
             Some(d) if d.obj == src.obj => return Ok(()),
             Some(d) => {
@@ -471,7 +496,7 @@ impl<D: Disk> Pool<D> {
                     (true, true) => reserve.1 = Purpose::Freeing,
                     (false, false) => {
                         let extents = self.count_extents(vol, d.obj, 0)?;
-                        reserve = (Need::call(0, extents), Purpose::Freeing);
+                        reserve = (Need::call(0, extents), Purpose::Freeing, extents);
                     }
                 }
             }
@@ -516,7 +541,7 @@ impl<D: Disk> Pool<D> {
             key,
             moved,
         };
-        self.reserve(reserve.0, reserve.1)?;
+        self.reserve_volume(vol, reserve.0, reserve.2, reserve.1)?;
         let r = self.rename_in(vol, &plan, &parents, to_name);
         self.settled(r)
     }
@@ -552,12 +577,35 @@ impl<D: Disk> Pool<D> {
         max: usize,
     ) -> Result<DirPage, Error> {
         self.usable()?;
+        self.read_dir_in(vol.into(), dir, start, max)
+    }
+
+    /// Page through a saved directory with the usual cookie ordering.
+    pub fn snapshot_read_dir(
+        &mut self,
+        reader: &crate::SnapshotReader,
+        dir: ObjId,
+        start: u64,
+        max: usize,
+    ) -> Result<DirPage, Error> {
+        let view = self.saved_view(reader)?;
+        self.read_dir_in(view, dir, start, max)
+    }
+
+    fn read_dir_in(
+        &mut self,
+        view: crate::snapshot::View,
+        dir: ObjId,
+        start: u64,
+        max: usize,
+    ) -> Result<DirPage, Error> {
+        let vol = view.vol;
         if max == 0 {
             return Err(Error::Invalid);
         }
-        self.dir_inode(vol, dir)?;
-        let items = self.vrange(
-            vol,
+        self.dir_inode_in(view, dir)?;
+        let items = self.view_range(
+            view,
             &entry_key(dir, start),
             &entries_end(dir),
             max.saturating_add(1),

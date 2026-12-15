@@ -66,6 +66,8 @@ pub struct SimDisk {
     writes: u64,
     #[cfg(test)]
     trace: Option<Vec<Step>>,
+    #[cfg(test)]
+    reads: Vec<u64>,
     /// The number of writes after which the disk is gone, once armed.
     cut_at: Option<u64>,
     gone: bool,
@@ -94,6 +96,8 @@ impl SimDisk {
             writes: 0,
             #[cfg(test)]
             trace: None,
+            #[cfg(test)]
+            reads: Vec::new(),
             cut_at: None,
             gone: false,
             bad: BTreeSet::new(),
@@ -109,7 +113,12 @@ impl SimDisk {
             "replay must start at a durable image"
         );
         assert!(self.trace.is_none());
+        self.reads.clear();
         self.trace = Some(Vec::new());
+    }
+    #[cfg(test)]
+    pub(crate) fn take_read_offsets(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.reads)
     }
 
     #[cfg(test)]
@@ -278,6 +287,10 @@ impl Disk for SimDisk {
     }
 
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        #[cfg(test)]
+        if self.trace.is_some() {
+            self.reads.push(off);
+        }
         let at = self.range(off, buf.len())?;
         if !self.bad.is_empty()
             && self

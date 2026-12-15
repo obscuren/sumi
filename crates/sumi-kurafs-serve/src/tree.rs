@@ -138,6 +138,7 @@ fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
 pub struct Fs<D: Disk> {
     pub(crate) pool: Pool<D>,
     pub(crate) pool_uuid: [u8; 16],
+    pub(crate) random_id: fn() -> Result<[u8; 16], Status>,
     /// The commit policy's count (policy.rs): changing calls since the last commit.
     pub(crate) changed: u32,
     /// The commit policy's timer (policy.rs): when the first of those calls was made.
@@ -153,8 +154,14 @@ pub struct Fs<D: Disk> {
 
 impl<D: Disk> Fs<D> {
     /// The tree over `pool`, whose UUID is `pool_uuid` (for [`Stat::service_id`]).
-    pub fn new(pool: Pool<D>, pool_uuid: [u8; 16]) -> Self {
+    /// Supply fresh OS randomness for volume UUIDs, including after rewind.
+    pub fn new(
+        pool: Pool<D>,
+        pool_uuid: [u8; 16],
+        random_id: fn() -> Result<[u8; 16], Status>,
+    ) -> Self {
         Fs {
+            random_id,
             pool,
             pool_uuid,
             changed: 0,

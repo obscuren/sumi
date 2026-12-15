@@ -106,8 +106,14 @@ pub(crate) fn pool() -> Pool<SimDisk> {
     pool
 }
 
+fn test_uuid() -> Result<[u8; 16], sumi_proto::Status> {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    Ok(u128::from(NEXT.fetch_add(1, Ordering::Relaxed)).to_le_bytes())
+}
+
 pub(crate) fn world() -> World {
-    let mut fs = Fs::new(pool(), POOL_UUID);
+    let mut fs = Fs::new(pool(), POOL_UUID, test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     World {
         fs,
@@ -138,5 +144,9 @@ pub(crate) fn read_all(fs: &mut Fs<SimDisk>, node: Node) -> Vec<u8> {
 pub(crate) fn reopen(mut fs: Fs<SimDisk>) -> Fs<SimDisk> {
     fs.pool_mut().commit(NOW + 1).unwrap();
     let disk = fs.into_pool().into_disk();
-    Fs::new(Pool::open(disk, Mode::ReadWrite).unwrap(), POOL_UUID)
+    Fs::new(
+        Pool::open(disk, Mode::ReadWrite).unwrap(),
+        POOL_UUID,
+        test_uuid,
+    )
 }

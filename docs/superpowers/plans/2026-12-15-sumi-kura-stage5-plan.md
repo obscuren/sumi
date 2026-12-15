@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–B verified · C–L pending**
+**15 December 2026 · A–C verified · D–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -218,16 +218,16 @@ KURAFS_SEED=51457 KURAFS_ITERS=256 cargo test --locked --offline --release -p su
 
 ## C · Atomic creation and retention
 
-- [ ] Implement catalogue lookup, snapshot set creation, hold tokens and
+- [x] Implement catalogue lookup, snapshot set creation, hold tokens and
   immutable read handles in `sumi-kurafs`. Preflight every member and roll
   back failed admission. Publish final volume roots and all members through
   one durable commit. Reject every set containing service storage.
-- [ ] Audit every path to `Pool::retire` and `free_now`. Carry volume and
+- [x] Audit every path to `Pool::retire` and `free_now`. Carry volume and
   tree generation through `data.rs`, `volume.rs` and `pool.rs`. Implement
   dead lists and reservation costs for metadata, inline files, small and
   BIG data, extent conversion and dirty-then-removed data. Preserve service
   zero-on-release. Include the case of slot numbers skipped after refusal.
-- [ ] Verify save, overwrite, rename, delete, same-transaction snapshot,
+- [x] Verify save, overwrite, rename, delete, same-transaction snapshot,
   repeated unchanged roots, multiple concurrent readers, hold retry,
   power cut during a protected four-volume set and subsequent rewind.
   Instrument tree reads to show that taking an unchanged snapshot does
@@ -235,6 +235,64 @@ KURAFS_SEED=51457 KURAFS_ITERS=256 cargo test --locked --offline --release -p su
 
 **Exit** — every cut yields either all requested roots or none. Keep writing
 past ring expiry and verify snapshot-only bytes still read correctly.
+
+### C verification · 15 December 2026
+
+Built on `ac7d2a63`. See the [active-set layout and writer contract](../specs/2026-12-15-sumi-kura-stage5-layout.md#active-sets-and-holds).
+The trusted engine exposes set creation, enumeration, owner-bound holds
+and read handles for saved files and directories. No guest management
+request or shell command is enabled. G owns caller authentication, policy,
+expiry and the public CLI. D owns deletion and the next lifetime review.
+
+- Added 13 engine tests and one serving test. Covered same-commit creation,
+  multiple readers during dirty writes, rename, dirty unlink, sparse files,
+  inline and BIG conversion, unchanged cuts, split retention trees, a birth
+  between cuts, low-space refusal, failed entropy, duplicate identity and
+  lost set and hold replies. With both recent copies refusing slot 1, the
+  cut remained 1 and publication was 2. A wrong owner or arguments could
+  not reuse a request. Missing bindings, a false hold count and missing
+  retention metadata prevented writable open.
+- In the four-member protected case, three file volumes and one sealed
+  volume changed together. A separate service volume held the sentinel.
+  The successful trace had 35 steps. At 36 boundaries discard the cache
+  or cut it with either seed `0x5c33 + boundary` or `0x5c34 + boundary`.
+  All 108 recoveries and the 256 sector subsets of the first publication
+  block passed. Each checked the publication window, every member's bytes
+  and identity, the prior cut, pool UUID, sentinel and a second open.
+  A subsequent writable rewind removed the set while preserving the prior
+  point. A handle from the abandoned mount failed.
+- After 90 further commits all four original cuts were outside the ring.
+  The verifier recorded physical pointers directly from live trees at
+  capture and checked their bytes against original hashes, including
+  both metadata stripes. The union of these allocations, remaining list
+  pages, ordinary kept roots and pending blocks matched the allocator.
+  Rebuilding reproduced the same allocation. Service data and both copies
+  of its root were wiped while the saved home bytes remained readable.
+- With the node cache emptied, two unchanged cuts over one extent issued
+  18 disk writes. Two over 384 sparse extents issued 16. Both traces had
+  zero reads from volume nodes or data. The difference reflects the
+  pool metadata needed for each fixture. This measures capture only.
+- The isolated `kura_boot_check` workload passed four QEMU boots. After the
+  first guest sync and power cut, the host saved `home/root` on a separate
+  copy. Sumi appended to `note`, synced and restarted `kurafsd`. The host
+  found both lines live and only the original line in the saved root.
+  The original image also passed the untouched reboot and offline check.
+  A damaged fence still stopped the guest without changing disk bytes.
+- The default suites passed 206 engine, 59 serving, 236 xtask and 10
+  `kurafsd` host tests. Clippy passed for the two libraries and their
+  tests. All 13 snapshot tests also passed in release. The ordinary
+  power-cut workload covered 256 seeds, 20,736 commits, 512 cuts, 1,248
+  reopens, 340 rewinds and 37 shortened keeps. The full boot matrix
+  and complete long suite remain L gates.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd
+cargo test --locked --offline --release -p sumi-kurafs tests::snapshot -- --nocapture
+KURAFS_SEED=51713 KURAFS_ITERS=256 cargo test --locked --offline --release -p sumi-kurafs tests::soak::random_ops_with_power_cuts_long -- --ignored --exact --nocapture
+cargo clippy --locked --offline --no-deps -p sumi-kurafs -p sumi-kurafs-serve -- -D warnings
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -p sumi-kurafs-serve -- -D warnings
+```
 
 ## D · Deletion, recovery and pressure primitives
 

@@ -141,7 +141,7 @@ fn small_world() -> (Fs<SimDisk>, Node) {
     pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
         .unwrap();
     pool.commit(NOW).unwrap();
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     (fs, tmp)
 }
@@ -315,7 +315,7 @@ fn flaky_world() -> (Fs<FlushFails>, Node, Rc<Cell<bool>>) {
     };
     pool.create_volume("tmp-test", [1; 16], VolumeKind::File, scratch, NOW)
         .unwrap();
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     let o = fs
         .open(tmp, "f", WRITE | CREATE, CREATE_MODE, &test(), NOW)
@@ -425,7 +425,7 @@ fn stop_after_answered_write_is_committed() {
     let durable = SimDisk::from_image(fs.into_pool().into_disk().image().to_vec());
     let pool = Pool::open(durable, Mode::ReadWrite).unwrap();
     assert_eq!(pool.last_commit(), before + 1);
-    let mut fs = Fs::new(pool, POOL_UUID);
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let tmp = fs.volume_root("tmp-test").unwrap();
     let o = fs.open(tmp, "kept", 0, CREATE_MODE, &test(), NOW).unwrap();
     assert_eq!(read_all(&mut fs, o.node), b"kept\ntoo\n");

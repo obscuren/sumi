@@ -168,7 +168,7 @@ use crate::btree::{decode_node, node_ptr_ok};
 use crate::chunks::{ChunkKind, ChunkMap};
 use crate::data::decode_extent;
 use crate::dir::decode_entry;
-use crate::format::history::{DEAD_TREE, HISTORY_RO, Shared};
+use crate::format::history::{DEAD_TREE, HISTORY_BITS, SNAPSHOT_RO, Shared, TY_HOLD, TY_SET};
 use crate::format::{
     BlockPtr, CHUNK_TREE, KIND_BITMAP, Key, MAX_HEIGHT, Node, POOL_TREE, PTR_BLOCKS_MAX, TY_CHUNK,
     TY_CLONE, TY_DEAD_VOLUME, TY_DEVICE, TY_DIR_ENTRY, TY_EXTENT, TY_INODE, TY_PENDING,
@@ -241,7 +241,7 @@ pub struct DamagedItem {
 /// A kept root to walk.
 struct Root {
     commit: u64,
-    history: bool,
+    history: u64,
     chunk: BlockPtr,
     pool: BlockPtr,
 }
@@ -352,6 +352,7 @@ struct Walk {
     /// Read the newest root's file data.
     read_data: bool,
     view: u64,
+    allow_clones: bool,
     layout: Option<ChunkMap>,
     uncertain: bool,
     list: Option<(u64, u64)>,
@@ -398,6 +399,7 @@ impl Walk {
             cb,
             read_data,
             view: 0,
+            allow_clones: false,
             layout: None,
             uncertain: false,
             list: None,
@@ -632,6 +634,9 @@ impl Walk {
         self.view = 0;
         self.commit = r.commit;
         self.data = newest && self.read_data;
+        // Only B's inspection-only fixtures can contain clone counts.
+        // C cannot safely break a shared live reference yet.
+        self.allow_clones = r.history == crate::format::history::HISTORY_RO;
         self.layout = None;
         let mut chunks = TreeOut::default();
         self.tree(store, CHUNK_TREE, &r.chunk, Exp::ROOT, None, 0, &mut chunks)?;
@@ -669,6 +674,7 @@ impl Walk {
         let mut vols = Vec::new();
         let mut table = Vec::new();
         let mut catalogue = Catalogue::default();
+        let mut records = crate::snapshot::Records::default();
         for (k, v) in out.leaves.into_iter().flatten() {
             match k.ty {
                 TY_SPACE => match decode_ptr(&v) {
@@ -701,11 +707,16 @@ impl Walk {
                         Ok(None) => {}
                         Err(what) => self.pool_item(what),
                     }
-                    if r.history {
+                    if r.history != 0 {
                         table.push((k, v, r.pool.addr));
                     }
                 }
-                TY_SNAPSHOT if r.history => {
+                TY_SET | TY_HOLD if r.history & SNAPSHOT_RO != 0 => {
+                    if let Err(what) = records.add(k, &v) {
+                        self.pool_item(what);
+                    }
+                }
+                TY_SNAPSHOT if r.history != 0 => {
                     if let Err(what) = catalogue.add(k, &v) {
                         self.pool_item(what);
                     }
@@ -718,9 +729,14 @@ impl Walk {
         }
         let mut holders = history::Holders::default();
         let mut eligible = BTreeSet::new();
-        if r.history {
+        if r.history != 0 {
             match Volumes::load(&table) {
                 Ok(vs) => {
+                    if r.history & SNAPSHOT_RO != 0
+                        && let Err(what) = records.validate(&catalogue, &vs)
+                    {
+                        self.pool_item(what);
+                    }
                     if let Err(what) = catalogue.validate(&vs, r.commit, size) {
                         self.pool_item(what);
                     }
@@ -783,7 +799,7 @@ impl Walk {
                     Some((o, _, name)) => entries.push((k.obj, name.to_vec(), o.0)),
                     None => bad.push((k.obj, DamageKind::Decode)),
                 },
-                TY_CLONE if holders.is_some() => match Shared::decode(k, &v) {
+                TY_CLONE if self.allow_clones && holders.is_some() => match Shared::decode(k, &v) {
                     Ok(c) => {
                         if claims.insert(k.off, (c, 0u32, None)).is_some() {
                             self.pool_item(DamageKind::Tree);
@@ -1166,7 +1182,7 @@ impl<D: Disk> Pool<D> {
     fn roots(&mut self) -> Result<(Vec<Root>, Vec<Missing>), Error> {
         let mut out = vec![Root {
             commit: self.last,
-            history: self.ro_compat & HISTORY_RO != 0,
+            history: self.ro_compat & HISTORY_BITS,
             chunk: written_root(&self.chunk_tree)?,
             pool: written_root(&self.pool_tree)?,
         }];
@@ -1186,7 +1202,7 @@ impl<D: Disk> Pool<D> {
                 match found.slots.get(&c) {
                     Some(s) => out.push(Root {
                         commit: c,
-                        history: s.ro_compat & HISTORY_RO != 0,
+                        history: s.ro_compat & HISTORY_BITS,
                         chunk: s.chunk_root,
                         pool: s.pool_root,
                     }),
@@ -1215,6 +1231,21 @@ impl<D: Disk> Pool<D> {
             }
         }
         Ok((out, missing))
+    }
+
+    /// A C writer must prove that every saved extent is still owned and
+    /// allocated before releasing pending blocks or dropping newer slots.
+    /// Missing bitmap pages are rebuilt separately from the same trees.
+    pub(crate) fn validate_history_before_write(&mut self, missing: &[u64]) -> Result<(), Error> {
+        let w = self.walk_all(false)?;
+        if w.unreadable || self.ring.blind() {
+            return Err(Error::Disk(DiskError::Io));
+        }
+        let skip = missing.iter().copied().collect();
+        if !w.proven() || w.compare(&self.store, &skip).1 != 0 {
+            return Err(crate::pool::damaged(0, DamageKind::Tree));
+        }
+        Ok(())
     }
 
     /// Walks every kept root (reading the newest root's file data with `read_data`) and the

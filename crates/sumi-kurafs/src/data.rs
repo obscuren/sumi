@@ -61,8 +61,9 @@
 //!
 //! Extents leave the tree when overwritten, cut off by `set_size`, or with their file
 //! (`remove_object`: an unlink, a rename over it). Each is kept on its volume until the commit,
-//! whose data phase releases it under that commit (pending until no kept root needs it; a
-//! service volume's with the wipe flag): every such extent is still in the root the volume last
+//! whose data phase assigns it to the latest covering cut or releases it
+//! to pending (with the wipe flag for service storage). Every such extent
+//! is still in the root the volume last
 //! committed, so a volume removed before the commit drops the list, and its walk (volume.rs)
 //! releases them with the rest, once. The walk releases the extents of each leaf it visits, and
 //! its budget counts their blocks. An extent left without being read that does not decode, or
@@ -288,7 +289,10 @@ struct Stage {
 impl<D: Disk> Pool<D> {
     /// Object `obj` as a file: `IsDir` for a directory, `Invalid` for a symlink.
     fn file_inode(&mut self, vol: VolId, obj: ObjId) -> Result<Inode, Error> {
-        let inode = self.inode(vol, obj)?;
+        self.file_inode_in(vol.into(), obj)
+    }
+    fn file_inode_in(&mut self, view: crate::snapshot::View, obj: ObjId) -> Result<Inode, Error> {
+        let inode = self.view_inode(view, obj)?;
         match inode.kind {
             ObjKind::File => Ok(inode),
             ObjKind::Dir => Err(Error::IsDir),
@@ -375,7 +379,29 @@ impl<D: Disk> Pool<D> {
         buf: &mut [u8],
     ) -> Result<usize, Error> {
         self.usable()?;
-        let size = self.file_inode(vol, obj)?.size;
+        self.read_in(vol.into(), obj, offset, buf)
+    }
+
+    /// Read bytes from a pinned cut, even while the live object is dirty or gone.
+    pub fn snapshot_read(
+        &mut self,
+        reader: &crate::SnapshotReader,
+        obj: ObjId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let view = self.saved_view(reader)?;
+        self.read_in(view, obj, offset, buf)
+    }
+    fn read_in(
+        &mut self,
+        view: crate::snapshot::View,
+        obj: ObjId,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, Error> {
+        let vol = view.vol;
+        let size = self.file_inode_in(view, obj)?.size;
         let left = size.saturating_sub(offset);
         let n = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
         let Some(out) = buf.get_mut(..n).filter(|o| !o.is_empty()) else {
@@ -384,7 +410,10 @@ impl<D: Disk> Pool<D> {
         out.fill(0);
         // `offset + n <= size`: no overflow below.
         let end = offset + n as u64;
-        if let Some(v) = self.fget(vol, obj, &inline_key(obj))? {
+        if let Some(v) = self
+            .view_get(view, &inline_key(obj))
+            .map_err(|e| in_vol(e, vol, Some(obj)))?
+        {
             if v.len() > INLINE_MAX {
                 return Err(bad(vol, obj, 0));
             }
@@ -395,7 +424,9 @@ impl<D: Disk> Pool<D> {
         let to = extent_key(obj, end);
         let mut covered = 0u64;
         loop {
-            let items = self.frange(vol, obj, &from, &to, 64)?;
+            let items = self
+                .view_range(view, &from, &to, 64)
+                .map_err(|e| in_vol(e, vol, Some(obj)))?;
             for (k, v) in &items {
                 let p = decode_extent(k.off, v).map_err(|_| bad(vol, obj, 0))?;
                 if k.off < covered {
@@ -413,7 +444,9 @@ impl<D: Disk> Pool<D> {
                 _ => break,
             }
         }
-        if let Some(d) = self.dirt(vol, obj) {
+        if view.root.is_none()
+            && let Some(d) = self.dirt(vol, obj)
+        {
             for (&i, page) in d.pages.range(offset / PAGE..=(end - 1) / PAGE) {
                 copy_overlap(out, offset, i * PAGE, page);
             }
@@ -446,7 +479,12 @@ impl<D: Disk> Pool<D> {
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
         let size = inode.size.max(end);
-        self.reserve(self.need(&st, None, 0), Purpose::Normal)?;
+        self.reserve_volume(
+            vol,
+            self.need(&st, None, 0),
+            st.gone.len() as u64,
+            Purpose::Normal,
+        )?;
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
@@ -481,13 +519,18 @@ impl<D: Disk> Pool<D> {
             let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
             let past = self.count_extents(vol, obj, size)?;
             let need = self.need(&st, Some(size), past.saturating_add(held));
-            self.reserve(need, Purpose::Freeing)?;
+            self.reserve_volume(vol, need, past.saturating_add(held), Purpose::Freeing)?;
             Some(size)
         } else {
             if size > INLINE_MAX as u64 {
                 self.stage_inline(&mut st)?;
             }
-            self.reserve(self.need(&st, None, 0), Purpose::Normal)?;
+            self.reserve_volume(
+                vol,
+                self.need(&st, None, 0),
+                st.gone.len() as u64,
+                Purpose::Normal,
+            )?;
             None
         };
         inode.size = size;
@@ -713,7 +756,13 @@ impl<D: Disk> Pool<D> {
     /// Releases data extent `p` under `commit` (wiped when it comes free if `wipe`), unless the
     /// allocator does not hold it as allocated, not pending, in a DATA chunk: then it leaks
     /// with [`Event::DataSkipped`] (module header).
-    pub(crate) fn free_data(&mut self, p: BlockPtr, commit: u64, wipe: bool) -> Result<(), Error> {
+    pub(crate) fn free_data(
+        &mut self,
+        vol: VolId,
+        p: BlockPtr,
+        commit: u64,
+        wipe: bool,
+    ) -> Result<(), Error> {
         if !self
             .store
             .space()
@@ -722,7 +771,7 @@ impl<D: Disk> Pool<D> {
             self.events.push(Event::DataSkipped { addr: p.addr });
             return Ok(());
         }
-        self.retire(p, commit, wipe)
+        self.retire_volume(vol, p, commit, wipe)
     }
 
     /// The data phase of commit `n` (module header): the extents let go since the last commit
@@ -734,7 +783,7 @@ impl<D: Disk> Pool<D> {
             let vol = self.vol_mut(VolId(id))?;
             let wipe = vol.kind == VolumeKind::Service;
             for p in core::mem::take(&mut vol.let_go) {
-                self.free_data(p, n, wipe)?;
+                self.free_data(VolId(id), p, n, wipe)?;
             }
         }
         let files: Vec<(u64, u64)> = self
