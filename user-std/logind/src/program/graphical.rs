@@ -49,6 +49,9 @@ enum Stage {
 }
 pub(super) struct Desktop {
     graphical: bool,
+    shutdown: Option<std::os::sumi::handle::OwnedHandle>,
+    committed: bool,
+    halted: bool,
     draining: Option<Session>,
     views: Option<Handle>,
     channel: Option<Handle>,
@@ -66,6 +69,9 @@ impl Desktop {
             .is_some_and(|h| wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_VIEW).is_ok());
         Self {
             graphical: views.is_some(),
+            shutdown: None,
+            committed: false,
+            halted: false,
             draining: None,
             views,
             channel: None,
@@ -153,6 +159,9 @@ impl Logind {
         logind::budget::console_pool(cap, self.desk.graphical)
     }
     fn drop_desktop(&mut self) {
+        if !self.desk.committed {
+            self.desk.shutdown = None;
+        }
         if let Some(mut s) = self.desk.session.take() {
             s.broker = None;
             if let Some(h) = s.probe.take() {
@@ -206,6 +215,9 @@ impl Logind {
             }
             let n = s.number;
             self.desk.draining = None;
+            if self.desk.committed {
+                self.approve_stop();
+            }
             self.say(format_args!("desktop session {n} ended, job empty"));
             if self.desk.channel.is_some() {
                 self.notify_desktop(Kind::Ended);
@@ -274,7 +286,7 @@ impl Logind {
         }
     }
     fn desktop_command(&mut self, m: Message<'_>) -> Result<(), ()> {
-        if self.desk.draining.is_some() {
+        if self.desk.draining.is_some() || self.desk.halted {
             return Ok(());
         }
         if matches!(m.kind, Kind::Abort | Kind::Force) {
@@ -403,7 +415,7 @@ impl Logind {
                     .as_mut()
                     .and_then(|s| s.broker.as_mut())
                     .ok_or(())?
-                    .begin()?;
+                    .begin(false)?;
                 self.desk.stage = Stage::Ending;
                 self.desk.until = deadline_after(2 * SECOND);
             }

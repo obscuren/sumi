@@ -15,6 +15,7 @@ pub(super) struct Startup<H> {
     pub inner: H,
     mode: Option<Desktop>,
     waiting: Option<Handle>,
+    inner_requires_login: bool,
     login: Option<Handle>,
     group: Option<Children>,
     started: bool,
@@ -48,6 +49,7 @@ impl<H: Hooks> Startup<H> {
             inner,
             mode,
             waiting: None,
+            inner_requires_login: false,
             login: None,
             group,
             started: false,
@@ -66,6 +68,16 @@ impl<H: Hooks> Startup<H> {
         }
     }
 
+    // Only the private channel to graphical logind can authorize a desktop drain.
+    pub fn login_for_stop(&self) -> Result<Option<Handle>, ()> {
+        if self.started && self.login.is_some() {
+            return Ok(self.login);
+        }
+        if self.started && self.mode.is_some() && self.inner_requires_login {
+            return Err(());
+        }
+        Ok(None)
+    }
     pub fn stop(&mut self, ctx: &Ctx, reason: u8) {
         if let Some(mut group) = self.group.take() {
             group.stop_all(ctx, reason);
@@ -186,6 +198,7 @@ impl<H: Hooks> Hooks for Startup<H> {
             && node.args == ["graphical"]
             && let Ok((a, b)) = channel_create()
         {
+            self.inner_requires_login = true;
             if wait_async(a, SIG_READABLE | SIG_PEER_CLOSED, ctx.port, VIEW).is_ok() {
                 self.login = Some(a);
                 extra.push(("desktop-view", b));

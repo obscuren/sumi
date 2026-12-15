@@ -22,6 +22,7 @@ const CONSOLE: u64 = 3 << 60;
 mod reopen;
 use appd::terminal::{Role, Route, Selection};
 use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
+const POWER: u64 = ending::KEY - 11;
 const PANEL: u64 = ending::KEY - 10;
 const CLIENTS: u64 = 1 << 62;
 struct Panel {
@@ -203,6 +204,54 @@ impl Driver {
             )
             .map_err(|_| Error::Invalid)?;
         panel.arm(raw(&self.port))?;
+        if let Ok(Selection::Session(kind)) = action {
+            use sumi_exchange::program::SessionAction::*;
+            if d.locked || self.broker.preparing().is_some() || d.power.is_some() {
+                return Ok(());
+            }
+            match kind {
+                Lock | Logout => {
+                    let action = if matches!(kind, Lock) {
+                        Kind::RequestLock
+                    } else {
+                        Kind::RequestLogout
+                    };
+                    send(self.issuer, Login::signal(action, 1))?;
+                }
+                Restart | Shutdown => {
+                    // This is a fixed request, never a command or shell line. The
+                    // protected password prompt is the user's confirmation.
+                    let target = if matches!(kind, Restart) {
+                        "reboot"
+                    } else {
+                        "shutdown"
+                    };
+                    let Ok((h, _)) = ns::open(
+                        self.view,
+                        sumi_rt::privilege::PATH,
+                        0,
+                        deadline_after(STARTUP),
+                    ) else {
+                        return Ok(());
+                    };
+                    let peer = own(h);
+                    let mut bytes = [0; 128];
+                    let n = sumi_proto::privilege::Request {
+                        action: sumi_proto::privilege::SYSTEM_POWER,
+                        target,
+                    }
+                    .encode(&mut bytes)
+                    .map_err(|_| Error::Invalid)?;
+                    sumi_proto::header::set_txid(&mut bytes, 1).map_err(|_| Error::Invalid)?;
+                    if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, raw(&self.port), POWER).is_ok()
+                        && channel_write(h, &bytes[..n], &[]).is_ok()
+                    {
+                        d.power = Some(peer)
+                    }
+                }
+            }
+            return Ok(());
+        }
         let start = match action {
             Ok(Selection::Terminal(None)) => TerminalStart::Shell(None),
             Ok(Selection::Shortcut) if d.doom => TerminalStart::Doom,
@@ -219,6 +268,9 @@ impl Driver {
         }
         if let Some(index) = part_index(key) {
             self.restart_component(index)?;
+        } else if key == POWER {
+            // No grant is transferred. A refusal or cancel simply dismisses the box.
+            self.desktop.as_mut().unwrap().power = None;
         } else if key == PANEL {
             if !matches!(self.panel_request(), Ok(()) | Err(Error::ShouldWait)) {
                 self.desktop.as_mut().unwrap().panel = None;
@@ -274,6 +326,7 @@ pub(super) struct Desktop {
     pub(super) entry: Entry,
     pub(super) record: Record,
     panel: Option<Panel>,
+    power: Option<OwnedHandle>,
     pub(super) panel_tickets: Vec<u64>,
     pub(super) clients: clients::Clients,
     parts: Vec<Part>,
@@ -327,6 +380,7 @@ pub(crate) fn serve(
         entry,
         record,
         panel: None,
+        power: None,
         panel_tickets: Vec::new(),
         clients: clients::Clients::new(d.generation, d.owner.uid)?,
         parts: Vec::new(),

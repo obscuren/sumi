@@ -38,8 +38,12 @@ impl Route {
         if request.serial() <= self.last
             || matches!(request, Message::List(..))
             || (self.role == Role::Panel
-                && !matches!(request, Message::Terminal(_, None) | Message::Shortcut(_)))
-            || (self.role != Role::Panel && matches!(request, Message::Shortcut(_)))
+                && !matches!(
+                    request,
+                    Message::Terminal(_, None) | Message::Shortcut(_) | Message::Session(..)
+                ))
+            || (self.role != Role::Panel
+                && matches!(request, Message::Shortcut(_) | Message::Session(..)))
         {
             return Err(Error::Invalid);
         }
@@ -98,6 +102,7 @@ pub fn prepare_draft(
 /// installation can select a shell profile.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Selection {
+    Session(sumi_exchange::program::SessionAction),
     Scan,
     Ordinary(crate::programs::Choice),
     Terminal(Option<String>),
@@ -157,6 +162,9 @@ impl<T> crate::Session<T> {
                     return Err(Code::Denied);
                 }
                 Ok(Selection::Ordinary(choice.clone()))
+            }
+            Message::Session(_, kind) if system.is_some() && route.role == Role::Panel => {
+                Ok(Selection::Session(kind))
             }
             Message::Shortcut(_) if system.is_some() && route.role == Role::Panel => {
                 Ok(Selection::Shortcut)
@@ -250,6 +258,11 @@ mod tests {
         let b = Message::Shortcut(4).encode().unwrap();
         assert!(launcher.receive(owner, &b).is_err());
         assert_eq!(panel.receive(owner, &b), Ok(Message::Shortcut(4)));
+        let msg = Message::Session(5, sumi_exchange::program::SessionAction::Shutdown);
+        let wire = msg.encode().unwrap();
+        assert!(launcher.receive(owner, &wire).is_err());
+        assert_eq!(panel.receive(owner, &wire), Ok(msg));
+        assert!(panel.receive(owner, &wire).is_err());
         assert!(panel.receive(owner, &b).is_err());
     }
     #[test]

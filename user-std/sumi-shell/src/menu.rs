@@ -34,6 +34,17 @@ impl Menu {
                         bar.manage(0, SWITCH, n),
                     ));
                 }
+                if bar.terminal {
+                    use sumi_exchange::program::SessionAction::*;
+                    for (title, action) in [
+                        ("Lock Screen", Lock),
+                        ("Log Out…", Logout),
+                        ("Restart…", Restart),
+                        ("Shut Down…", Shutdown),
+                    ] {
+                        rows.push((title.into(), Action::Session(action)));
+                    }
+                }
                 for i in &bar.items {
                     rows.push((
                         format!("{}   {}", i.desktop, title(i)),

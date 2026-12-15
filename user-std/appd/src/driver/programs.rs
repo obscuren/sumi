@@ -152,7 +152,7 @@ impl Driver {
                     Err(why) => l.result(serial, 0, why)?,
                 }
             }
-            Ok(Selection::Shortcut) => l.result(serial, 0, Code::Denied)?,
+            Ok(Selection::Session(_) | Selection::Shortcut) => l.result(serial, 0, Code::Denied)?,
             Ok(Selection::Terminal(draft)) => match self.open_terminal(draft.as_deref()) {
                 Ok(t) => self.program_ticket = Some((t.id, serial, t.instance.serial)),
                 Err(why) => l.result(serial, 0, why)?,

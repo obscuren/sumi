@@ -54,6 +54,7 @@ impl Layout {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    Session(sumi_exchange::program::SessionAction),
     Terminal,
     Shortcut,
     Manage(Manage),

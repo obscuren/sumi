@@ -210,10 +210,12 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 popup.take().unwrap().dismiss();
                 match action {
                     Action::Manage(q) => manage(&mut w, &q)?,
-                    Action::Terminal | Action::Shortcut if bar.terminal => {
+                    Action::Terminal | Action::Shortcut | Action::Session(_) if bar.terminal => {
                         use sumi_exchange::program::Message;
                         launch_serial = launch_serial.checked_add(1).ok_or(BAD_MESSAGE)?;
-                        let request = if action == Action::Shortcut {
+                        let request = if let Action::Session(kind) = action {
+                            Message::Session(launch_serial, kind)
+                        } else if action == Action::Shortcut {
                             Message::Shortcut(launch_serial)
                         } else {
                             Message::Terminal(launch_serial, None)

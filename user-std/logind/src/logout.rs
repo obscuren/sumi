@@ -35,11 +35,21 @@ impl Logout {
         Ok(Frame::request(self.serial, kind, self.attempt))
     }
     pub fn start(&mut self) -> Result<Frame, Invalid> {
+        self.prepare(false)
+    }
+    pub fn prepare(&mut self, shutdown: bool) -> Result<Frame, Invalid> {
         if self.state != Phase::Idle {
             return Err(Invalid);
         }
         self.attempt = None;
-        self.request(Kind::Logout, Phase::Preparing)
+        self.request(
+            if shutdown {
+                Kind::Shutdown
+            } else {
+                Kind::Logout
+            },
+            Phase::Preparing,
+        )
     }
     pub fn waiting(&mut self) -> bool {
         if self.state != Phase::Preparing || self.attempt.is_none() {
@@ -118,6 +128,23 @@ mod tests {
                 number: 1,
             }),
         )
+    }
+    #[test]
+    fn shutdown_can_be_cancelled_before_commit() {
+        let mut l = Logout::default();
+        assert_eq!(l.prepare(true).unwrap().kind, Kind::Shutdown);
+        let mut p = progress();
+        p.pending = 1;
+        p.blockers = vec![2];
+        assert_eq!(l.receive(&p), Ok(Update::Await));
+        assert!(l.waiting());
+        let q = l.decision(false).unwrap().unwrap();
+        assert_eq!(q.kind, Kind::Abort);
+        assert_eq!(
+            l.receive(&Frame::request(2, Kind::Cancelled, q.attempt)),
+            Ok(Update::Resume)
+        );
+        assert_eq!(l.start().unwrap().kind, Kind::Logout);
     }
     #[test]
     fn only_a_current_empty_vote_set_can_commit() {

@@ -61,6 +61,9 @@ pub const ACCOUNTS_REMOVE: &str = "accounts.remove";
 pub const ACCOUNTS_GROUPS: &str = "accounts.groups";
 /// The action [`RunAsRoot`] asks for.
 pub const RUN_AS_ROOT_ACTION: &str = "run-as-root";
+/// A fixed graphical power action. Uses the run-as-root policy and a fresh
+/// protected password box. Status only, no authority or executable supplied.
+pub const SYSTEM_POWER:&str="system.power";
 /// The action listing every process on the system (phase 7.6 spec §5.4, `ps -a`; target:
 /// empty). The grant carries the list ([`ProcessesPart`]).
 pub const PROCESSES_LIST: &str = "processes.list";

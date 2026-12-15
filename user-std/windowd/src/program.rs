@@ -104,6 +104,11 @@ fn run(
         foreground: false,
         enabled: false,
     };
+    const STOP: u64 = 2;
+    let own = sumi_rt::lifecycle::take();
+    if let Some(h) = own {
+        sumi_rt::lifecycle::watch(h, port, STOP)?;
+    }
     wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
     loop {
         let until = if ready { WAIT_FOREVER } else { deadline };
@@ -115,6 +120,11 @@ fn run(
         match wake {
             Err(Error::TimedOut) if ready => {}
             Err(e) => return Err(e),
+            Ok(p) if p.key == STOP => {
+                if own.is_some_and(|h| sumi_rt::lifecycle::on_packet(h, port, STOP).is_some()) {
+                    return Ok(());
+                }
+            }
             Ok(p) if server.owns(p.key) => server.dispatch(
                 &p,
                 &mut hub::Dispatch {

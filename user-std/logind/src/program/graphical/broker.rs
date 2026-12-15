@@ -32,8 +32,8 @@ impl Broker {
     fn issue(&self, m: &Frame) -> Result<(), ()> {
         channel_write(self.ending(), &m.encode().map_err(|_| ())?, &[]).map_err(|_| ())
     }
-    pub(super) fn begin(&mut self) -> Result<(), ()> {
-        let m = self.end.start().map_err(|_| ())?;
+    pub(super) fn begin(&mut self, shutdown: bool) -> Result<(), ()> {
+        let m = self.end.prepare(shutdown).map_err(|_| ())?;
         self.issue(&m)
     }
     pub(super) fn decide(&mut self, force: bool) -> Result<(), ()> {
@@ -110,6 +110,12 @@ impl Logind {
         if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY_VIEW).is_err() {
             return self.disconnected();
         }
+        if b == [0; 4] && info.bytes == 4 {
+            if let Some(reply) = view {
+                self.prepare_stop(reply);
+            }
+            return;
+        }
         if self.desk.stage == Stage::Starting
             && self
                 .desk
@@ -124,6 +130,38 @@ impl Logind {
                 self.say(format_args!("cannot start desktop broker {why}"));
                 self.terminate_desktop();
             }
+        }
+    }
+    pub(super) fn approve_stop(&mut self) {
+        self.desk.committed = false;
+        if let Some(h) = self.desk.shutdown.take() {
+            self.desk.halted = channel_write(Handle(h.as_raw_handle()), &[1], &[]).is_ok();
+        }
+    }
+    fn prepare_stop(&mut self, reply: OwnedHandle) {
+        if self.desk.draining.is_some() || self.desk.shutdown.is_some() || self.desk.halted {
+            return;
+        }
+        match self.desk.stage {
+            Stage::Idle if self.desk.session.is_none() => {
+                self.desk.shutdown = Some(reply);
+                self.approve_stop();
+            }
+            Stage::Open => {
+                let Some(b) = self.desk.session.as_mut().and_then(|s| s.broker.as_mut()) else {
+                    return;
+                };
+                if b.begin(true).is_err() {
+                    return;
+                }
+                self.desk.shutdown = Some(reply);
+                self.desk.stage = Stage::Ending;
+                self.desk.until = deadline_after(2 * SECOND);
+                self.notify_desktop(Kind::Shutdown);
+            }
+            _ => self.say(format_args!(
+                "shutdown refused while desktop is locked or busy"
+            )),
         }
     }
     fn start_broker(&mut self, view: OwnedHandle) -> Result<(), String> {
@@ -214,11 +252,13 @@ impl Logind {
                 self.say(format_args!("desktop session {number} ready to commit"));
             }
             Update::Resume => {
+                self.desk.shutdown = None;
                 self.desk.stage = Stage::Open;
                 self.desk.until = WAIT_FOREVER;
                 self.notify_desktop(Kind::Refused);
             }
             Update::Finished => {
+                self.desk.committed = self.desk.shutdown.is_some();
                 self.say(format_args!("desktop session {number} logout committed"));
                 self.terminate_desktop();
             }
@@ -255,6 +295,7 @@ impl Logind {
         }
         let number = s.number;
         match (self.desk.stage, m.kind) {
+            (Stage::Open, Kind::RequestLock | Kind::RequestLogout) => self.notify_desktop(m.kind),
             (Stage::Starting | Stage::Unlocking, Kind::Ready) => {
                 s.locked = false;
                 self.desk.stage = Stage::Open;

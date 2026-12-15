@@ -184,10 +184,16 @@ impl Handler for Boot<'_> {
         Ok(self.tree.kind(node))
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], info: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
         if self.power.connections.contains(&conn) {
             close(handles);
-            return self.power.request(info,msg);
+            return self.power.request(info, msg);
         }
         let Some(&(node, node_conn)) = self.conns.get(&conn) else {
             close(handles);
@@ -628,8 +634,11 @@ fn main() -> i64 {
     };
     // `init` never escalates.
     let _ = children.start_with(&ctx, &mut hooks);
-    let needs_system = first.as_ref().is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
-    let mut second = first.and_then(|(c, text)| system::second_stage(&ctx, &c, text, log, &mut hooks));
+    let needs_system = first
+        .as_ref()
+        .is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
+    let mut second =
+        first.and_then(|(c, text)| system::second_stage(&ctx, &c, text, log, &mut hooks));
     if needs_system && second.is_none() {
         hooks.no_system();
     }
@@ -643,7 +652,12 @@ fn main() -> i64 {
                 hooks.inner.sample(log, s);
             }
         }
-        let (stop, deadline) = serving.borrow_mut().1.power.poll(admin_client);
+        let (stop, deadline) =
+            serving
+                .borrow_mut()
+                .1
+                .power
+                .poll(admin_client, port, hooks.login_for_stop());
         if let Some(action) = stop {
             let reason = power::wire(action);
             hooks.stop(&ctx, reason);
@@ -656,7 +670,9 @@ fn main() -> i64 {
         usage.look(log);
         // What a start's wait held first, in order.
         let next = held.borrow_mut().pop_front();
-        let packet: Packet = match next.map_or_else(|| port_wait(port, usage.next.min(deadline)), Ok) {
+        let packet: Packet = match next
+            .map_or_else(|| port_wait(port, usage.next.min(deadline)), Ok)
+        {
             Ok(p) => p,
             // Time to look at the root job's usage again (at the loop's top).
             Err(Error::TimedOut) => continue,
@@ -667,6 +683,9 @@ fn main() -> i64 {
                 return 4;
             }
         };
+        if packet.key == power::VOTE {
+            continue;
+        }
         if hooks.packet(&ctx, &packet) {
             continue;
         }

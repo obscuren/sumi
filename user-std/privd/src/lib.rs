@@ -87,18 +87,30 @@ pub enum Wanted {
     AddUser(String),
     /// `accounts.remove <user>`, or `<user> -r` (`files`: the home is removed whatever it
     /// holds; ruling 76-C2).
-    RemoveUser { name: String, files: bool },
+    RemoveUser {
+        name: String,
+        files: bool,
+    },
     /// `accounts.groups <user> <list>`: the user's supplementary groups become exactly
     /// `groups` (`-` in the target: none; ruling 76-C8 I3).
-    SetGroups { name: String, groups: Vec<String> },
+    SetGroups {
+        name: String,
+        groups: Vec<String>,
+    },
     /// `run-as-root <program>` (only through `RUN_AS_ROOT`): the program as the request names
     /// it (the log's target), and its command line as the box shows it ([`box_command`];
     /// phase 7.6 Task 1, ruling 76-C8 I2, pre-flight A7).
-    RunAsRoot { program: String, command: String },
+    RunAsRoot {
+        program: String,
+        command: String,
+    },
     /// `processes.list` (phase 7.6 spec §5.4, `ps -a`; no target): one snapshot of every
     /// process on the system, through the `process_list` handle only `privd` holds; never the
     /// handle itself.
     ListProcesses,
+    Power {
+        restart: bool,
+    },
 }
 
 impl Wanted {
@@ -106,6 +118,11 @@ impl Wanted {
     /// `BAD_MESSAGE` for a target that action cannot have.
     pub fn from_request(action: &str, target: &str) -> Result<Wanted, Status> {
         match action {
+            sumi_proto::privilege::SYSTEM_POWER => match target {
+                "shutdown" => Ok(Wanted::Power { restart: false }),
+                "reboot" => Ok(Wanted::Power { restart: true }),
+                _ => Err(BAD_MESSAGE),
+            },
             DEVICES_RESTART => {
                 let ok = !target.is_empty()
                     && target.len() <= sumi_proto::NAME_MAX
@@ -196,7 +213,7 @@ impl Wanted {
             Wanted::AddUser(_) => ACCOUNTS_ADD,
             Wanted::RemoveUser { .. } => ACCOUNTS_REMOVE,
             Wanted::SetGroups { .. } => ACCOUNTS_GROUPS,
-            Wanted::RunAsRoot { .. } => RUN_AS_ROOT_ACTION,
+            Wanted::RunAsRoot { .. } | Wanted::Power { .. } => RUN_AS_ROOT_ACTION,
             Wanted::ListProcesses => PROCESSES_LIST,
         }
     }
@@ -216,6 +233,9 @@ impl Wanted {
                 Cow::Owned(format!("{name} {}", groups.join(",")))
             }
             Wanted::RunAsRoot { program, .. } => Cow::Borrowed(program),
+            Wanted::Power { restart } => {
+                Cow::Borrowed(if *restart { "reboot" } else { "shutdown" })
+            }
             Wanted::ListProcesses => Cow::Borrowed(""),
         }
     }
@@ -237,6 +257,12 @@ impl Wanted {
                 format!("set the groups of {name} to {}", groups.join(", "))
             }
             Wanted::RunAsRoot { command, .. } => format!("run {command} as root"),
+            Wanted::Power { restart } => if *restart {
+                "restart this computer now"
+            } else {
+                "shut down this computer now"
+            }
+            .into(),
             Wanted::ListProcesses => "list every process".to_string(),
         }
     }
@@ -391,6 +417,11 @@ impl Privilege {
         wanted: &Wanted,
         now_ns: u64,
     ) -> Decision {
+        if matches!(wanted, Wanted::Power { .. })
+            && session.is_none_or(|s| s.console != sumi_proto::sessions::GRAPHICAL)
+        {
+            return Decision::Refused;
+        }
         let action = wanted.action();
         let groups: Vec<u32> = who
             .all_groups()
@@ -1304,4 +1335,18 @@ pub fn process_list_parts(infos: &[ProcessInfo]) -> Result<Vec<Vec<u8>>, Status>
             Ok(bytes)
         })
         .collect()
+}
+
+#[test]
+fn desktop_power_is_closed_and_uses_the_sudo_rule() {
+    use sumi_proto::privilege::SYSTEM_POWER;
+    for name in ["shutdown", "reboot"] {
+        let w = Wanted::from_request(SYSTEM_POWER, name).unwrap();
+        assert_eq!(w.action(), RUN_AS_ROOT_ACTION);
+        assert_eq!(w.target(), name);
+        assert!(w.words().ends_with("now"));
+    }
+    for name in ["", "poweroff", "shutdown +1", "reboot -f", "/bin/shutdown"] {
+        assert!(Wanted::from_request(SYSTEM_POWER, name).is_err());
+    }
 }

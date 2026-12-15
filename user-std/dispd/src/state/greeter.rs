@@ -388,6 +388,11 @@ impl State {
             }
             (Phase::Linking, Kind::Linked) => g.enter(Phase::Open),
             (Phase::Linking, Kind::Refused) => g.enter(Phase::LinkFailed),
+            (Phase::Open, Kind::RequestLock) => g.request(Kind::Lock, Phase::Locking),
+            (Phase::Open, Kind::RequestLogout) => g.enter(Phase::Confirm),
+            (Phase::Open | Phase::Confirm | Phase::Link | Phase::LinkFailed, Kind::Shutdown) => {
+                g.enter(Phase::Ending)
+            }
             (Phase::Ending, Kind::Waiting) => g.enter(Phase::Waiting),
             (Phase::Waiting | Phase::ForceConfirm | Phase::Ending, Kind::Refused) => {
                 g.enter(Phase::Open)

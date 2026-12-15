@@ -12,7 +12,15 @@ pub struct Program {
     pub available: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SessionAction {
+    Lock,
+    Logout,
+    Restart,
+    Shutdown,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
+    Session(u64, SessionAction),
     Scan(u64),
     Terminal(u64, Option<String>),
     /// Launch the session's fixed terminal shortcut. No command data on the wire.
@@ -43,7 +51,8 @@ pub fn valid_draft(line: &str) -> bool {
 impl Message {
     pub fn serial(&self) -> u64 {
         match self {
-            Self::Terminal(n, _)
+            Self::Session(n, _)
+            | Self::Terminal(n, _)
             | Self::Shortcut(n)
             | Self::Scan(n)
             | Self::Open(n, _)
@@ -57,6 +66,12 @@ impl Message {
         let mut b = b"SP01".to_vec();
         b.extend(self.serial().to_le_bytes());
         match self {
+            Self::Session(_, kind) => b.push(match kind {
+                SessionAction::Lock => 7,
+                SessionAction::Logout => 8,
+                SessionAction::Restart => 9,
+                SessionAction::Shutdown => 10,
+            }),
             Self::Scan(_) => b.push(1),
             Self::Shortcut(_) => b.push(6),
             Self::Terminal(_, None) => b.push(4),
@@ -111,6 +126,10 @@ impl Message {
         }
         let serial = number(&mut b)?;
         let result = match read(&mut b)? {
+            [7] => Self::Session(serial, SessionAction::Lock),
+            [8] => Self::Session(serial, SessionAction::Logout),
+            [9] => Self::Session(serial, SessionAction::Restart),
+            [10] => Self::Session(serial, SessionAction::Shutdown),
             [1] => Self::Scan(serial),
             [6] => Self::Shortcut(serial),
             [4] => Self::Terminal(serial, None),
@@ -162,6 +181,10 @@ mod tests {
     fn request_and_list_reject_truncation_surplus_and_ambiguous_ids() {
         for frame in [
             Message::Scan(1),
+            Message::Session(2, SessionAction::Lock),
+            Message::Session(2, SessionAction::Logout),
+            Message::Session(2, SessionAction::Restart),
+            Message::Session(2, SessionAction::Shutdown),
             Message::Terminal(2, None),
             Message::Shortcut(6),
             Message::Terminal(3, Some("echo hi > output".into())),

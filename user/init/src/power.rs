@@ -5,7 +5,9 @@ use sumi_power::{Action, Answer, Due, Schedule};
 use sumi_proto::{header::Header, power as wire, screen};
 use sumi_rt::{channel_write, deadline_after, ns, system_power};
 
+pub(super) const VOTE: u64 = 7;
 pub(super) struct Power {
+    vote: Option<(Handle, Action, u64)>,
     log: Handle,
     node: Option<u64>,
     pub connections: BTreeSet<u64>,
@@ -30,6 +32,7 @@ impl Power {
     pub fn new(log: Handle) -> Self {
         Self {
             log,
+            vote: None,
             node: None,
             connections: BTreeSet::new(),
             schedule: Schedule::new(),
@@ -102,19 +105,88 @@ impl Power {
     }
 
     // Use the event loop's absolute port deadline. Recheck even if packets are queued.
-    pub fn poll(&mut self, view: Handle) -> (Option<Action>, u64) {
+    pub fn poll(
+        &mut self,
+        view: Handle,
+        port: Handle,
+        login: Result<Option<Handle>, ()>,
+    ) -> (Option<Action>, u64) {
+        if let Some((vote, action, until)) = self.vote {
+            let mut reply = [0];
+            let mut info = MsgInfo::default();
+            match sumi_rt::channel_read(vote, &mut reply, &mut [], &mut info) {
+                Err(Error::ShouldWait) if clock_get() < until => return (None, until),
+                Ok(()) if info.bytes == 1 && info.handles == 0 && reply == [1] => {
+                    return self.stop(view, action);
+                }
+                _ => {
+                    close(&[vote]);
+                    self.vote = None;
+                    return self.cancel(view, action);
+                }
+            }
+        }
         if let Some(n) = self.notice.take() {
             self.notify(view, n);
         }
         if let Some(due) = self.schedule.tick(clock_get()) {
             if let Due::Stop(a) = due {
-                let _ = debug_format(self.log, format_args!("{}: stopping the system", name(a)));
-                self.notify(view, due);
-                return (Some(a), 0);
+                match login {
+                    Ok(None) => return self.stop(view, a),
+                    Ok(Some(h)) => {
+                        // Session numbers are never zero. A zero view response carries
+                        // a fresh reply channel instead of a namespace. A late reply
+                        // therefore cannot approve a different request.
+                        if let Ok((vote, peer)) = channel_create() {
+                            if wait_async(
+                                vote,
+                                sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+                                port,
+                                VOTE,
+                            )
+                            .is_ok()
+                                && channel_write(h, &[0; 4], &[peer]).is_ok()
+                            {
+                                let until = deadline_after(180_000_000_000);
+                                self.vote = Some((vote, a, until));
+                                let _ = debug_write(self.log, "waiting for desktop applications");
+                                return (None, until);
+                            }
+                            close(&[vote, peer]);
+                        }
+                    }
+                    Err(()) => (),
+                }
+                return self.cancel(view, a);
             }
             self.notify(view, due);
         }
         (None, self.schedule.next_deadline().unwrap_or(WAIT_FOREVER))
+    }
+    fn stop(&self, view: Handle, action: Action) -> (Option<Action>, u64) {
+        let _ = debug_format(
+            self.log,
+            format_args!("{}: stopping the system", name(action)),
+        );
+        self.notify(view, Due::Stop(action));
+        (Some(action), 0)
+    }
+    fn cancel(&mut self, view: Handle, action: Action) -> (Option<Action>, u64) {
+        self.schedule = Schedule::new();
+        let _ = debug_format(
+            self.log,
+            format_args!("{} cancelled by desktop", name(action)),
+        );
+        self.notify(
+            view,
+            Due::Notice {
+                kind: screen::NOTICE_CANCELLED,
+                action,
+                deadline_ns: clock_get(),
+                message: String::new(),
+            },
+        );
+        (None, WAIT_FOREVER)
     }
     fn notify(&self, view: Handle, due: Due) {
         let (kind, action, deadline_ns, message) = match due {

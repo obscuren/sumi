@@ -529,6 +529,37 @@ impl Shared {
     }
 
     /// One restart of `driver`, counted for `who`'s app (ruling K4): `devd`'s grant.
+    fn power(&self, restart: bool) -> Result<(), (Status, String)> {
+        use sumi_proto::power::*;
+        let action = if restart {
+            ACTION_REBOOT
+        } else {
+            ACTION_POWER_OFF
+        };
+        let mut bytes = [0; 64];
+        let n = Schedule {
+            action,
+            delay_s: 0,
+            message: "",
+        }
+        .encode(&mut bytes)
+        .map_err(|s| (s, "encode power request".into()))?;
+        let (s, _, handles) = self
+            .call(
+                sumi_config::POWER_NODE,
+                &mut bytes[..n],
+                &[],
+                &mut [0; 64],
+                deadline_after(CALL_NS),
+            )
+            .map_err(|why| (UNAVAILABLE, why))?;
+        close(&handles);
+        if s == OK {
+            Ok(())
+        } else {
+            Err((s, format!("shutdown: {}", StatusName(s))))
+        }
+    }
     fn grant_restart(&self, who: &Who, driver: &str) -> Result<Handle, (Status, String)> {
         let mut req =
             encode(|b| device_grant(who, driver).encode(b)).map_err(|w| (UNAVAILABLE, w))?;
@@ -1367,6 +1398,18 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     }
     let mut adopt = None;
     let granted = match &wanted {
+        Wanted::Power { restart } => {
+            // A lock or session change while the protected prompt was up
+            // invalidates this decision.
+            if !matches!(shared.session_of(who.app),Ok(Some(current)) if session.as_ref().is_some_and(|s|s.ticket==current.ticket && current.console==sumi_proto::sessions::GRAPHICAL))
+            {
+                return ended(&mut run, &user, Outcome::Withdrawn, CANCELLED);
+            }
+            shared
+                .power(*restart)
+                .map(|()| (0, vec![]))
+                .map_err(|(s, why)| (s, why, None))
+        }
         Wanted::Restart(driver) => shared
             .grant_restart(&who, driver)
             .map(|h| (0, vec![h]))
