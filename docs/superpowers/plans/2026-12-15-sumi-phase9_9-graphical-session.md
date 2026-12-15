@@ -45,7 +45,7 @@ dependencies become available. Record exactly which paths were run.
    process. Bind the attempt to the current session, stamp and
    instance. Gate launches during prepare. Test wait, explicit force,
    commit once, lock and loss of the coordinator.
-2. [ ] In `user-std/sumi-app/src` implement separate prepare, abort and
+2. [x] In `user-std/sumi-app/src` implement separate prepare, abort and
    commit delivery for delegates and explicit loops. Keep outstanding
    votes correlated. Verify cancellation clears pending work, readiness
    survives only while data is frozen, and commit skips a second vote.
@@ -73,6 +73,22 @@ The focused run passed 103 protocol and 41 broker tests, lint, both
 Sumi builds and the desktop-off guest. The transaction model is live
 in the session library. Connecting private transport and participants
 is A4.
+
+### A2 evidence
+
+The delegate and explicit loop receive a correlated termination token.
+Prepare holds queued source events after an Allow vote. Abort restores
+delivery and calls termination_cancelled. Commit closes surviving windows
+without asking for a second vote. A last-window opt-in requires the
+broker to confirm the same instance's live tray key, declared background
+lifecycle and handlers for Reopen and Quit. Loss of the registration
+resumes ordinary quit on the next poll.
+
+The focused run passed 101 host tests, strict lint and both builds.
+The 1280 × 800 guest and reboot passed. Meter tried an absent key,
+verified its own key and completed Reopen and Quit through a replacement
+tray host. The last-window transition and prepared-window cancellation
+are covered on the host. A4 must verify the live multi-client transaction.
 
 ## B. Basic Suzuri
 

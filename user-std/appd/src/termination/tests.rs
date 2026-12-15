@@ -177,6 +177,33 @@ fn a_pending_save_resolves_once_and_an_empty_session_can_commit() {
 }
 
 #[test]
+fn staying_needs_a_declared_background_app_live_item_reopen_and_quit() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = open(&mut s, 1);
+    let b = open(&mut s, 2);
+    let mut tray = crate::tray::Tray::default();
+    tray.post(
+        a,
+        sumi_exchange::tray::Item {
+            key: 1,
+            label: "Meter".into(),
+            icon: [0; 12],
+        },
+    )
+    .unwrap();
+    assert!(tray.can_stay(&s, a, 1));
+    assert!(!tray.can_stay(&s, b, 1));
+    assert!(!tray.can_stay(&s, a, 2));
+    s.live.get_mut(&a).unwrap().profile.background = false;
+    assert!(!tray.can_stay(&s, a, 1));
+    s.live.get_mut(&a).unwrap().profile.background = true;
+    s.live.get_mut(&a).unwrap().handlers = Some(Intent::Reopen.bit());
+    assert!(!tray.can_stay(&s, a, 1));
+    s.live.get_mut(&a).unwrap().handlers = Some(Intent::ALL);
+    tray.retire(a);
+    assert!(!tray.can_stay(&s, a, 1));
+}
+#[test]
 fn never_wrap_attempts_or_accept_a_forged_vote_before_prepare() {
     let mut s = Session::new(1, 7).unwrap();
     let a = open(&mut s, 1);

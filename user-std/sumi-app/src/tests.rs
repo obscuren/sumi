@@ -1,4 +1,5 @@
 use super::*;
+mod termination;
 const L: Launch = Launch {
     reason: sumi_proto::app::Intent::Direct,
     instance: None,

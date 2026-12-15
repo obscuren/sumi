@@ -34,6 +34,19 @@ impl Tray {
         }
         Ok(self.last)
     }
+    pub fn can_stay<T>(&self, session: &crate::Session<T>, owner: Instance, key: u32) -> bool {
+        use sumi_proto::app::Intent;
+        let required = Intent::Reopen.bit() | Intent::Quit.bit();
+        !session.locked
+            && !session.ending.busy()
+            && session.live.get(&owner).is_some_and(|r| {
+                r.profile.background && r.handlers.is_some_and(|h| h & required == required)
+            })
+            && self
+                .items
+                .iter()
+                .any(|(i, _, v)| *i == owner && v.key == key)
+    }
     pub fn remove(&mut self, owner: Instance, key: u32) -> bool {
         let n = self.items.len();
         self.items

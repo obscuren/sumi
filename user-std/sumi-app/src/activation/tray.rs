@@ -9,7 +9,26 @@ impl Connection {
     pub fn publish_tray_item(&self, item: Item, until: u64) -> Result<(), Error> {
         self.update_tray(Message::Post(item), until)
     }
+    /// Elect to stay after closing the final window. The broker checks
+    /// the live item and the application's background and quit contracts.
+    pub fn stay_after_last_window<E>(
+        &self,
+        d: &mut Dispatcher<E>,
+        key: u32,
+        until: u64,
+    ) -> Result<(), Error> {
+        if d.target.instance != Some(self.instance) || d.phase != Phase::Ready {
+            return Err(Error::Invalid);
+        }
+        self.update_tray(Message::Stay(key), until)?;
+        self.presence.set(Some(key));
+        d.presence = Some(Rc::downgrade(&self.presence));
+        Ok(())
+    }
     pub fn remove_tray_item(&self, key: u32, until: u64) -> Result<(), Error> {
+        if self.presence.get() == Some(key) {
+            self.presence.set(None)
+        }
         self.update_tray(Message::Remove(key), until)
     }
     pub fn post_notice(&self, notice: Notice, until: u64) -> Result<(), Error> {

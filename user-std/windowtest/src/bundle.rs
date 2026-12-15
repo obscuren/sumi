@@ -148,6 +148,10 @@ fn tray(mut c: Connection, start: Launch) -> Result<(), Error> {
                 },
                 deadline,
             )?;
+            if expected == Intent::Login {
+                check(c.stay_after_last_window(&mut d, 2, deadline).is_err())?;
+                c.stay_after_last_window(&mut d, 1, deadline)?;
+            }
         }
         c.complete(work.request, Reply::Handled)?;
         if expected == Intent::Reopen {

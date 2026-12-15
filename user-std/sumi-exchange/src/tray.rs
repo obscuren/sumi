@@ -54,6 +54,7 @@ fn read<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
 pub enum Message {
     Post(Item),
     Remove(u32),
+    Stay(u32),
     Snapshot(Vec<(u64, Item)>),
     Activate(u64),
     Quit(u64),
@@ -66,6 +67,10 @@ impl Message {
             Self::Post(item) => {
                 b.push(1);
                 item.put(&mut b)?;
+            }
+            Self::Stay(k) if *k != 0 => {
+                b.push(7);
+                b.extend(k.to_le_bytes());
             }
             Self::Remove(k) if *k != 0 => {
                 b.push(2);
@@ -107,6 +112,7 @@ impl Message {
         }
         let result = match read(&mut b)? {
             [1] => Self::Post(Item::read(&mut b)?),
+            [7] => Self::Stay(u32::from_le_bytes(read(&mut b)?)),
             [2] => Self::Remove(u32::from_le_bytes(read(&mut b)?)),
             [3] => {
                 let [n] = read(&mut b)?;
@@ -150,6 +156,7 @@ mod tests {
         for m in [
             Message::Post(item()),
             Message::Remove(1),
+            Message::Stay(1),
             Message::Snapshot(vec![(1, item())]),
             Message::Activate(1),
             Message::Quit(1),

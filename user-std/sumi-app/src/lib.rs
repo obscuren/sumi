@@ -3,6 +3,8 @@
 //! events. Both delivery styles borrow this same main-thread dispatcher.
 use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
 pub mod notifications;
+mod termination;
+pub use sumi_proto::app::termination::{Attempt, Reason};
 pub use sumi_proto::window::{Activity, OBSCURED, OFF_DESK, VISIBLE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,7 @@ pub enum Vote {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
+    Prepare(Reason, Attempt),
     Close,
     Quit,
 }
@@ -63,6 +66,7 @@ pub enum Event<E> {
     DidClose(u64),
     LastWindowClosed,
     ShouldTerminate(Token),
+    TerminationCancelled(Attempt),
     WillTerminate,
     DesktopLost,
 }
@@ -75,6 +79,9 @@ pub trait Delegate<E> {
     }
     fn should_terminate(&mut self, _token: Token) -> Vote {
         Vote::Allow
+    }
+    fn termination_cancelled(&mut self, attempt: Attempt) {
+        self.notify(Event::TerminationCancelled(attempt))
     }
     fn ready(&mut self) {
         self.notify(Event::Ready)
@@ -149,6 +156,10 @@ enum Phase {
     Ended,
 }
 pub struct Dispatcher<E> {
+    ballot: termination::Ballot,
+    held: VecDeque<E>,
+    presence: Option<std::rc::Weak<std::cell::Cell<Option<u32>>>>,
+    staying: bool,
     target: Launch,
     queue: VecDeque<Event<E>>,
     phase: Phase,
@@ -167,6 +178,10 @@ impl<E> Dispatcher<E> {
     pub fn new(target: Launch) -> Self {
         use Event::*;
         Self {
+            ballot: Default::default(),
+            held: VecDeque::new(),
+            presence: None,
+            staying: false,
             target,
             queue: VecDeque::from([
                 WillFinishLaunching(target),
@@ -183,6 +198,18 @@ impl<E> Dispatcher<E> {
             activity: None,
             responders: [None; 2],
             _main: PhantomData,
+        }
+    }
+    fn visible_background(&self) -> bool {
+        self.presence
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_some_and(|p| p.get().is_some())
+    }
+    fn after_last(&mut self) {
+        self.staying = self.visible_background();
+        if !self.staying {
+            self.quit()
         }
     }
     pub fn ended(&self) -> bool {
@@ -348,19 +375,23 @@ impl<E> Dispatcher<E> {
     /// Return undeliverable work to its producer. No stale worker result
     /// reaches a replacement target.
     pub fn post(&mut self, target: Launch, item: E) -> Result<(), E> {
-        if self.target != target || self.phase != Phase::Ready || self.queue.len() >= 64 {
+        if self.target != target
+            || self.phase != Phase::Ready
+            || self.prepared()
+            || self.queue.len() >= 64
+        {
             return Err(item);
         }
         self.queue.push_back(Event::Source(item));
         Ok(())
     }
     pub fn close(&mut self) {
-        if self.phase == Phase::Ready && self.opened {
+        if self.phase == Phase::Ready && self.opened && !self.ballot.active() {
             self.ask(Request::Close);
         }
     }
     pub fn quit(&mut self) {
-        if matches!(self.phase, Phase::Ready | Phase::Empty) {
+        if matches!(self.phase, Phase::Ready | Phase::Empty) && !self.ballot.active() {
             self.ask(Request::Quit);
         }
     }
@@ -380,12 +411,34 @@ impl<E> Dispatcher<E> {
         self.pending = Some(token);
         self.queue.push_back(match kind {
             Request::Close => Event::ShouldClose(token),
-            Request::Quit => Event::ShouldTerminate(token),
+            Request::Quit | Request::Prepare(..) => Event::ShouldTerminate(token),
         });
     }
     pub fn decide(&mut self, token: Token, vote: Vote) -> bool {
         if self.pending != Some(token) {
             return false;
+        }
+        if token.termination().is_some() {
+            if !self.ballot.vote(vote) {
+                return false;
+            }
+            if vote == Vote::Allow {
+                // Freeze now, even when Abort arrives before the next poll.
+                self.queue = std::mem::take(&mut self.queue)
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        Event::Source(v) => {
+                            self.held.push_back(v);
+                            None
+                        }
+                        other => Some(other),
+                    })
+                    .collect();
+            }
+            if vote != Vote::Defer {
+                self.pending = None
+            }
+            return true;
         }
         if vote == Vote::Defer {
             return true;
@@ -394,6 +447,11 @@ impl<E> Dispatcher<E> {
         if vote == Vote::Cancel {
             return true;
         }
+        self.commit(token.kind);
+        true
+    }
+    fn commit(&mut self, kind: Request) {
+        self.held.clear();
         // A deferred vote can be answered with callbacks already queued.
         // Once committed, no new work can target this window. Transport
         // retirement (leases and acknowledgements) is independent of callbacks.
@@ -403,7 +461,8 @@ impl<E> Dispatcher<E> {
                 Event::Source(_) | Event::Changed(_) | Event::Redraw | Event::DidResize { .. }
             )
         });
-        match token.kind {
+        match kind {
+            Request::Prepare(..) => unreachable!("prepare cannot commit locally"),
             Request::Close => {
                 self.queue.push_back(Event::WillClose);
                 self.focus(false);
@@ -411,14 +470,13 @@ impl<E> Dispatcher<E> {
             }
             Request::Quit => {
                 self.queue.push_back(Event::WillTerminate);
-                if self.opened {
+                if self.opened && self.phase != Phase::Closing {
                     self.queue.push_back(Event::WillClose);
                     self.focus(false);
                 }
                 self.phase = Phase::Terminating;
             }
         }
-        true
     }
     /// Call only after successful surface destruction.
     pub fn destroyed(&mut self) {
@@ -443,6 +501,8 @@ impl<E> Dispatcher<E> {
             return;
         }
         self.pending = None;
+        self.ballot = Default::default();
+        self.held.clear();
         self.queue.clear();
         self.phase = Phase::Terminating;
         self.opened = false;
@@ -454,6 +514,14 @@ impl<E> Dispatcher<E> {
     /// Explicit-loop delivery. The caller handles the event once and
     /// answers decisions using decide or default_action.
     pub fn poll(&mut self) -> Option<Event<E>> {
+        if self.staying
+            && self.phase == Phase::Empty
+            && !self.ballot.active()
+            && !self.visible_background()
+        {
+            self.staying = false;
+            self.quit()
+        }
         let event = self.queue.pop_front()?;
         match &event {
             Event::Ready => self.phase = Phase::Ready,
@@ -471,7 +539,7 @@ impl<E> Dispatcher<E> {
             Event::ShouldClose(t) | Event::ShouldTerminate(t) => {
                 self.decide(*t, Vote::Allow);
             }
-            Event::LastWindowClosed => self.quit(),
+            Event::LastWindowClosed => self.after_last(),
             _ => {}
         }
     }
@@ -491,8 +559,9 @@ impl<E> Dispatcher<E> {
             }
             Event::LastWindowClosed => {
                 d.last_window_closed();
-                self.quit();
+                self.after_last();
             }
+            Event::TerminationCancelled(a) => d.termination_cancelled(a),
             Event::Ready => d.ready(),
             Event::DidOpen(window) => d.did_open(window),
             Event::WillBecomeActive => d.will_become_active(),

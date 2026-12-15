@@ -13,6 +13,7 @@ use sumi_rt::{
 pub mod actions;
 pub mod tray;
 pub struct Connection {
+    presence: Rc<std::cell::Cell<Option<u32>>>,
     exports: Option<Vec<actions::Method>>,
     action_result: Option<actions::Type>,
     endpoint: OwnedHandle,
@@ -52,6 +53,7 @@ impl Connection {
         Ok((
             Self {
                 endpoint,
+                presence: Default::default(),
                 broker,
                 instance: p.instance,
                 last: p.request - 1,

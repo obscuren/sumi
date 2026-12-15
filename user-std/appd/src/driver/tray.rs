@@ -55,7 +55,11 @@ impl Registry {
     pub(super) fn settle(&mut self, broker: &mut Broker) {
         self.pending.retain(|id| broker.take(*id).is_none());
     }
-    pub(super) fn post(&mut self, i: Instance, m: M, reply: OwnedHandle) {
+    pub(super) fn post(&mut self, i: Instance, m: M, reply: OwnedHandle, broker: &super::Broker) {
+        if let M::Stay(key) = m {
+            let _ = send(raw(&reply), M::Ack(self.entries.can_stay(broker, i, key)));
+            return;
+        }
         let ok = match m {
             M::Post(item) => self.entries.post(i, item).is_ok(),
             M::Remove(id) => self.entries.remove(i, id),

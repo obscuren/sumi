@@ -394,7 +394,7 @@ impl Driver {
                 Ok(Incoming::Tray(m, reply))
                     if !lost && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
                 {
-                    self.tray.post(i, m, reply)
+                    self.tray.post(i, m, reply, &self.broker)
                 }
                 Ok(Incoming::Optional(q, reply)) if !lost => self.optional(i, q, reply),
                 Ok(Incoming::Action(stamp, m, d)) => {
