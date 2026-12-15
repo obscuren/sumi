@@ -318,7 +318,10 @@ impl Hub {
                     component: None,
                     owner: conn,
                     #[cfg(feature = "desktop-tests")]
-                    kill_resize: mode == KILL_READ && !self.slots.is_empty(),
+                    // The resize case has a mapped sibling admitted by this
+                    // controller. A concurrent broker reservation at boot
+                    // must not change the first-read barrier into a resize.
+                    kill_resize: mode == KILL_READ && self.slots.iter().any(|slot|slot.owner==conn && slot.client.as_ref().is_some_and(|c|c.mapped())),
                     #[cfg(feature = "desktop-tests")]
                     mode,
                     binding: reservation,

@@ -35,6 +35,10 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
             tag: "dispd",
             text: "keyboard open",
         },
+        Await {
+            tag: "appd",
+            text: "bundle replacement and both entry points passed",
+        },
         Monitor("sendkey ctrl-alt-f6"),
         desk("desk presented"),
         Monitor("sendkey z"),

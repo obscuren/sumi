@@ -490,6 +490,17 @@ known fourth pattern. Check its exact origin, interior, final pixel and
 borders before and after resize. Both terminal boots passed. This checks
 a stable complete image. It makes no claim of tear-free scanout.
 
+### Fault boot synchronization
+
+The concurrent run exposed a race in the disposable controller. A
+short-lived broker reservation could turn the first-frame kill case
+into the resize case. Require a mapped sibling from the same controller
+for the resize case. Also wait for the broker's startup checks to
+finish before driving the separate crash sequence. The isolated fault
+boot passed, including both kill barriers, stalled input, restart,
+give-up and return to the console. The previous full run remains a
+failed run until a repeat passes.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.
