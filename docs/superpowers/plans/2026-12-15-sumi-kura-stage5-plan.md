@@ -1,0 +1,365 @@
+# Kura Stage 5 — implementation and verification plan
+
+**For review · 15 December 2026 · no implementation started**
+
+[Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
+[Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
+[Stage 4 follow-ups](2026-12-14-sumi-phase10-followups.md)
+
+Work on `codex/kura-desktop-integration` from `08a33e98`. Keep `main`
+separate. Stage 5 may require a fresh development pool. Backward compatibility
+starts with KuraFS v2. No upgrade or old-format support work is planned.
+
+**First review.** Agree on the five choices in design section 1 and the
+failure cases below before writing code. Review the proof of block lifetime
+again at D and the purge protocol at K. Milestones run in order. Verify and
+commit each separately, recording the revision, commands, results, seeds,
+measurements and remaining defects in this plan. No manual guest test is
+required from the owner. Never mark an unrun gate green.
+
+| Milestone | What should be demonstrable at its end |
+|---|---|
+| A | Detect a lost acknowledged file even when the disk checker says clean. |
+| B | Decode the new records and reject inconsistent sharing or allocation. |
+| C | Save one home or a set of volumes, overwrite data and reopen every cut. |
+| D | Drop any cut and survive a crash in any reclamation batch. |
+| E | Clone, modify either copy, remove the original and retain the correct history. |
+| F | Enforce quotas and reserves while preserving progress on a full disk. |
+| G | Browse and copy back history in Fude with the right permissions. |
+| H | Run automatic retention and see durable warnings at login. |
+| I | Follow a directory and recover the exact listing after overflow. |
+| J | Approve a precise administrative clean and see the owner's notice. |
+| K | Interrupt purge at each phase, recover and verify both survivors and wipe targets. |
+| L | Run the combined host, fault, reboot and desktop qualification. |
+
+## Test discipline for every milestone
+
+- Use `SimDisk` and unique disposable images under the test output directory.
+  Never exercise failure or reformat paths against `run/disk.img`, a user's
+  `conf/` seed, or a disk shared with a running QEMU. Reopen the **same**
+  image without host reseeding between crash and inspection. Verify the pool
+  UUID and a random sentinel outside the operation under test.
+- For each short scenario record the successful write and flush trace.
+  Re-run from identical starting bytes with a cut before and after each
+  write, flush, publication and reply boundary, including recovery itself.
+  Enumerate sector subsets for small torn writes. Use seeded drop, reorder
+  and torn-sector cases for larger batches. Include flush refusal, stale
+  twins and both copies of a refusing slot. Retain the smallest failing
+  image and replayable seed on failure.
+- The model records an ordered transaction history, last acknowledged
+  durable boundary and any in-flight operation. Accept only states matching
+  a legal complete publication prefix consistent with successful flushes
+  and replies. An unacknowledged commit may be present. Reject a mixed
+  result even when every checksum matches. A documented maintenance state
+  must converge after faults stop. Repeat a second open with no new work.
+- Compare path, identity, modes, complete bytes, holes, saved views, held
+  references, quota, unique and reusable space, notices and work state.
+  Independently enumerate physical extents and check both duplicate stripes.
+  Force allocation churn after reopening, then compare survivors again.
+  Include the shortest pressure keep and a run beyond both normal keep
+  thresholds. Verify progress or a specific persistent fault reason.
+- Run the fast affected suites on every change. Add each new regression to
+  the default path unless its cost warrants the named long suite. Compile
+  changed guest services in the actual Sumi build. Keep the public command
+  or request unavailable until the server, authority checks, accounting,
+  recovery and negative tests all exist.
+
+## A · Establish an independent recovery baseline
+
+- [ ] Extend `crates/sumi-kurafs/src/sim.rs` and `tests/{cut,soak,space}.rs`
+  with boundary tracing, explicit flush and acknowledgement markers and
+  deterministic replay. Keep the reference model independent of production
+  retirement, indexing, accounting and checker routines.
+- [ ] Capture Stage 4 behaviour on newly created pools. Cover create, dirty
+  overwrite, fsync, rename over a target, unlink, shrink, service wipe,
+  shortening, writable rewind and lost replies. Measure peak guest heap,
+  mount work and normal write amplification for comparison at L.
+- [ ] Separate unsupported development layout from blank input in
+  `xtask/src/kura.rs`. Check all automatic host refresh paths. Inject a
+  mismatched revision in a new test image. An attempted open must leave
+  the image, its name and any existing backup intact. Keep deliberate fresh
+  creation available.
+- [ ] Prove the tests fail for a valid but stale root after acknowledged
+  fsync, one missing model entry and one incorrectly reusable block. Use
+  test-only fixtures. Do not retain a production fault switch.
+
+**Exit** — show a clean but stale image rejected by the model, plus a
+reproducible passing baseline. Resolve unexpected failures before changing
+block ownership.
+
+## B · Layout, validation and reachability
+
+- [ ] In `format.rs`, `volume.rs` and `pool.rs` specify the revision, item
+  keys, fixed widths, limits, GUID source, overflow rules and reachable
+  trees for every operation phase. Reserve an independent durable location
+  for purge fencing. Check bounds before allocation. Include golden bytes,
+  truncated fields, duplicates, unknown tags and fuzzed input.
+- [ ] In `check.rs` implement reference enumeration per
+  selected view and physical mapping. Share the pointer decoder with
+  production. Keep the reachability calculation independent of dead lists.
+  Update the bitmap and pending encodings in `space.rs` as needed.
+  Preserve separate reasons for current ownership and earlier ring reach.
+  Make bitmap reconstruction conservative on partial reads.
+- [ ] Test constructed trees with one legitimate shared leaf across cuts,
+  one missing live clone count, a loop, conflicting pointer checksums and
+  births, false tree IDs, a partial BIG overlap, a corrupt cursor, damaged
+  bitmap, missing metadata twin and blind ring sectors. Check host and
+  guest agreement on refusal or protected space.
+
+**Exit** — reconstruction equals the model for all valid fixtures. With
+missing proof, no test permits allocation over an uncertain extent. No
+public snapshot writer yet.
+
+## C · Atomic creation and retention
+
+- [ ] Implement catalogue lookup, snapshot set creation, hold tokens and
+  immutable read handles in `sumi-kurafs`. Preflight every member and roll
+  back failed admission. Publish final volume roots and all members through
+  one durable commit. Reject every set containing service storage.
+- [ ] Audit every path to `Pool::retire` and `free_now`. Carry volume and
+  tree generation through `data.rs`, `volume.rs` and `pool.rs`. Implement
+  dead lists and reservation costs for metadata, inline files, small and
+  BIG data, extent conversion and dirty-then-removed data. Preserve service
+  zero-on-release. Include the case of slot numbers skipped after refusal.
+- [ ] Verify save, overwrite, rename, delete, same-transaction snapshot,
+  repeated unchanged roots, multiple concurrent readers, hold retry,
+  power cut during a protected four-volume set and subsequent rewind.
+  Instrument tree reads to show that taking an unchanged snapshot does
+  not walk the volume or write a reference count per block.
+
+**Exit** — every cut yields either all requested roots or none. Keep writing
+past ring expiry and verify snapshot-only bytes still read correctly.
+
+## D · Deletion, recovery and pressure primitives
+
+- [ ] Implement durable work ownership, bounded cursor steps and restart.
+  Transfer each entry to the previous eligible holder or current pending
+  queue. Charge the job until settlement. Make membership change conflicts
+  explicit. Check the publication order of source removal and destination.
+- [ ] Exercise every deletion ordering of three cuts, including the example
+  in design section 4, births on both sides of each cut, an empty list,
+  held and pinned points, ordinary writes during drain and another power
+  cut on the first recovery batch. Force one-entry batches.
+- [ ] Extend dead-volume drain and large-file unlink and truncate. Test
+  deep and sparse files, partial BIG tails, truncate then regrow, old
+  handles, refusal to drop a retained volume and an unreadable work page.
+  Verify both normal release and shortening with an older timed twin.
+
+**Review gate** — produce a per-extent trace from live through retained,
+pending and reusable. Check the three-cut permutations against independent
+reachability, including the first reused address. No double-free, permanent
+leak on a healthy disk or time-only release. Review before exposing history.
+
+## E · Shared live data
+
+- [ ] Implement same-volume regular-file cloning in the pool and serving
+  layer with private staging for large files. Add checked `CLONE` messages
+  in `sumi-proto` and exercise guest request routing and `cp` in tests.
+  Enable the public operation after F verifies the accounting.
+  Fall back to an ordinary copy only for explicitly unsupported cases.
+- [ ] Test inline, sparse and BIG extents, partial-page CoW, clone of a
+  clone, concurrent source modification, deletion in either order, quota
+  reservation hooks, snapshot before and after cloning and a cut between
+  increment and publication. Run the D matrix again with a live clone.
+- [ ] Use sharing for eligible host `SameAs` image entries. Retain independent
+  object IDs and modes. Reboot after changing only one alias. Recheck
+  sealed writes, executable version keys, libraries and host refresh.
+
+**Exit** — counts agree with the live walk and each saved view. Source
+removal, copy mutation and snapshot expiry cannot alter another file.
+
+## F · Quotas, capacity and account lifecycle
+
+- [ ] Build birth-range sums, live and retained usage, exception support,
+  unique bytes, owner index and limits. Compare every transition to full
+  set arithmetic. Include removal of an older manual point that changes
+  charges on younger automatic lists without freeing a block.
+- [ ] Recompute `Need`, `RESERVE_PER_OP`, `COMMIT_RESERVE` and the freeing
+  margin in `alloc.rs` from worst-case splits, bitmap pages, duplicate
+  stripes, work batches and outstanding writers. Separate system capability,
+  per-volume guarantee and freeing headroom. Reject overcommit before
+  mutation. Test simultaneous reservations against the same last block.
+- [ ] Carry `storage = own SIZE` through `sumi-config`, service startup and
+  storage provisioning. Prove an ordinary UID 0 connection cannot spend
+  the system reserve. Exercise account updates, restart, service cap and
+  service zeroing on a full pool.
+- [ ] Replace `homes.rs::owns_any` walks with the checked index. Coordinate
+  reversible removal in `privd`, `accountd` and `kurafsd` before boot-time
+  home creation. Test refusal, lost reply after commit, same-name reuse,
+  login race, held history, `again` and a crash at every service boundary.
+- [ ] Fill fragmented 128 and 256 MiB images, including metadata pressure
+  from tiny files and repeated manual snapshots. Demonstrate deletion of
+  a file larger than the margin can process in one step. Measure batches,
+  minimum free space and time until a new small write succeeds.
+
+**Exit** — no acknowledged mutation can become an uncommittable dirty
+batch due to reservation error. No failed account removal loses the original
+home. No quota-only failure consumes automatic history.
+
+## G · History in ordinary guest programs
+
+- [ ] Define typed history, usage, snapshot, volume and quota messages,
+  cursor invalidation and error mapping in `sumi-proto`. Implement view
+  identity in `sumi-kurafs-serve/src/tree.rs` and guest connection dispatch.
+  Keep the existing `versions.rs` executable cache isolated. Test malformed
+  messages, stale IDs, transferred handles and peer death.
+- [ ] Build `kura` in `user-std/tools` with `sumi-args`, register its boot
+  module and ordinary command view in `xtask`. Implement the one-use
+  `/admin/kurafs` policy through `privd`, retaining `/admin/homes`. Test
+  denied, replayed and substituted requests. Never accept a raw UID field
+  from an untrusted client as authority.
+- [ ] Verify quota and volume changes in the guest. Lose a management
+  reply, resend the same operation ID and prove that only one snapshot
+  or charge exists. Reject reuse with altered arguments or a different
+  identity. Exercise expiry and a service restart during the retry.
+- [ ] In Fude create a file, save it, replace it, delete it, find it through
+  the parent history and copy it back. Verify the bytes after reboot.
+  Compare `VERSIONS` and directory results for rename, delete and recreate,
+  unchanged adjacent snapshots, chmod, identical clock times and invisible
+  intermediate states. Test denied ancestor traversal and every mutation
+  entry point, including both sides of rename and executable requests.
+
+**Exit** — ordinary programs use the public interface and the same stamped
+authority in both console and desktop sessions. A live history reader pins
+only its authorised view and releases it on disconnect.
+
+## H · Time, pressure and durable events
+
+- [ ] Extend `user-std/kurafsd/src/main.rs` cadence with an injectable clock.
+  Test invalid RTC, DST, repeated midnight, leap day, month ends, backward
+  movement, large jumps, long shutdown and duplicate wakeup after restart.
+  Prove the 24-hour, 14-day and two-calendar-month selections independently.
+- [ ] Build the private event record and acknowledged owner notices. Hook
+  login warnings into text and graphical sessions. Fill and wrap the
+  10,000-entry record. Verify a pending notice survives wrap and a crash
+  either side of acknowledgement without leaking to another login.
+- [ ] Test simultaneous low space and expiry across multiple homes, ties,
+  oldest held point, delayed release, no eligible point, writer retry and
+  protected four-volume sets. Verify pressure trimming cannot consume all
+  history while a single blocked release is outstanding. Exercise clean
+  STOP, restart and interrupted background work.
+
+**Exit** — each automatic creation, expiry or pressure decision matches
+the reference calendar and is durably explained. Every service volume
+remains absent from all snapshot paths.
+
+## I · Directory watches
+
+- [ ] Add `WATCH` to the directory protocol, `kurafsd` and the ordinary
+  client API. Specify bounded message sizes, sequence wrap, overflow
+  acknowledgement, revocation and cleanup on either peer's death.
+- [ ] Test registration during mutation, enumeration across pages, same-
+  and cross-directory rename, replacement, chmod, permission loss, a
+  stalled receiver, final overflow with no subsequent write and reconnect
+  after `kurafsd` restarts. Include per-user and total memory exhaustion.
+- [ ] Run a guest consumer against an application directory. Install,
+  rename and remove disposable bundles. Compare its converged names and
+  identities with a fresh listing. Leave shell integration to 9.11 H.
+
+**Exit** — the client converges after quiescence without polling. A denied
+or slow watcher cannot obtain private names or prevent commits.
+
+## J · Approved cleaning
+
+- [ ] Implement size and ownership preview, canonical plan binding and
+  single-use grants for paths and automatic snapshot sets. Reuse D for
+  bounded release and H for durable event and notice delivery.
+- [ ] Race the protected box with replacement, a new descendant, rename,
+  changed credentials, a new snapshot, a new hold and a second client
+  replaying the grant. Exercise denial, partial success across multiple
+  paths, close during approval, disk full and crash before success reply.
+- [ ] Verify recursive scope, sticky directories, multiple owners, exact
+  exclusive date cutoff and no effect on unrelated or manual history.
+
+**Exit** — only the approved targets disappear. Each affected owner can
+read their notice at next login. Unrelated sessions see no path details.
+
+## K · Purge, separately reviewed
+
+**Before any destructive code**, write down the exact fence locations,
+redundancy, sequence numbers and behaviour if either copy is torn, stale
+or unreadable. Model each transition including re-entry during recovery.
+Prove every writable opener honours the same barrier. Review the bounds on
+scratch space, maintenance time, scope of rewind loss and erasure wording.
+A fault that makes the state unknowable must block destructive progress.
+
+| Last durable boundary | Permitted recovery | Prohibited result |
+|---|---|---|
+| Preview or preparation only | Original complete state, discard private staging safely | Any original bytes overwritten |
+| Interlock set, publication uncertain | Resolve the durable phase under maintenance authority | Guessing a fallback from one readable slot |
+| New roots published, fence incomplete | Finish fencing with quarantine held | Normal writable mount, wipe or false success |
+| Fence verified | Resume from verified exclusive ranges | Any selectable old view of the target |
+| A wipe flushed, cursor uncertain | Repeat only on still-quarantined space | Zeroing live or reallocated storage |
+| Wipe complete, stale work roots possible | Remove replay paths before reuse | Returning addresses to ordinary allocation |
+| Completion durable, reply lost | Query completion by operation ID | Reapplying purge to a replacement at that name |
+
+- [ ] Implement preview, authority, survivor walk and staged rewrite first.
+  Compare candidate targets to independent physical address sets. Include
+  deleted-only paths, kept-only bytes, different historical owners, hidden
+  siblings, inline data in shared leaves, duplicate metadata, clones,
+  non-contiguous holders, pending ranges, held points and new GUIDs. Test
+  that owning the file and passing `-f` cannot authorise discarding other
+  users' rewind history. Verify unaffected data remains unchanged.
+- [ ] Exercise the transition table with a write-recording simulated disk.
+  Reject any write outside the permitted work or exclusive ranges. Cut on
+  every fence copy, flush, readback and progress update. Inject permanent
+  refusal, blind slots and a second failure during restart. Try guest mount,
+  host refresh, check and every rewind position at each stage.
+- [ ] Inspect raw targeted sectors for zeroes **before reuse** and compare
+  survivors byte-for-byte. Then force reuse, reboot and test that no stale
+  cursor can wipe the new owner. Confirm the trace and owner-visible result
+  survive reply loss. Repeat on an isolated guest disk.
+
+**Exit** — no unresolved fence or survivor case, no overstatement of
+erasure and no success before the last required flush. Any unproven case
+keeps the command disabled and the milestone open.
+
+## L · Combined qualification and Stage 6 handoff
+
+- [ ] Extend random model runs with mixed create, write, rename, clone,
+  snapshot, hold, trim, limits, home removal, purge and restart. Include
+  data corruption as well as valid but inconsistent indexes. Repeat the
+  original deep-tree, random image, power-cut and space-pressure suites.
+- [ ] Run a disposable two-user guest through console, graphical login,
+  Fude, copy-back, quota, pressure, watch overflow, logout and shutdown.
+  Kill QEMU during a large staged copy and restart without reseeding.
+  Verify an atomically published destination is complete or absent.
+  Ordinary streamed writes have only the documented fsync guarantee.
+  Run the existing home-built executable after reboot. Check every used
+  image offline after QEMU stops.
+- [ ] On the 512 MiB machine measure mount and reboot times, heap high-water
+  mark, maximum batch duration, write amplification, history list latency,
+  clone savings, commit latency during frees and reserve headroom. Compare
+  with A under five console sessions and the desktop. Record the numerical
+  limits and evidence for the `READ` cache decision. Reject unbounded
+  growth, event-loop starvation or reservation fallback on a healthy disk.
+- [ ] Run the complete regression and the ignored release tests below.
+  Repeat full boots for nondeterministic failures. Preserve seed, failing
+  image, operation sequence and gate status. Re-run every fixed failure.
+- [ ] Update filesystem invariants, operator help, the roadmap and open
+  follow-ups. Hand Stage 6 the reference walker, protected damage cases,
+  purge state table, event schema and boot-module command. Carry no silent
+  dependency on future repair to protect live blocks today.
+
+### Existing commands to extend
+
+Run from the integration worktree with the project's pinned dependencies.
+Use a clean disposable checkout of that revision for the full boot suite
+when local configuration is present. Use the runner's automated accounts.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
+cargo test --locked --offline --release -p sumi-kurafs -- --ignored --test-threads=1
+cargo xtask test --jobs 4
+cargo xtask kura-check "$DISPOSABLE_IMAGE"
+```
+
+Set `DISPOSABLE_IMAGE` to each stopped test disk explicitly. Record new
+targeted invocations with the milestones that introduce them. Cross-check
+[Stage 4's verification record](2026-12-14-sumi-phase10-stage4-system-on-kura.md)
+for coverage, including shutdown, login, sealed execution and missing-pool
+behaviour. Its passing results do not qualify the new format.
+
+**Stage 5 is complete only when A–L have recorded evidence.** Scrub, repair,
+`kura status` and the independent rescue boot require a separate Stage 6
+design and plan.

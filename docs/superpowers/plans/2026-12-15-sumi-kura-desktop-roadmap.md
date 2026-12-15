@@ -52,21 +52,25 @@ now covers both service stages and the authenticated desktop. The
 `shutdown-boot` and `desktop-power` with the Stage 4 changes.
 The greeter, physical power button and rescue path remain separate work.
 
-### Proposed order after Stage 4
+### Order after Stage 4
 
 1. Review the combined branch, including accounts, both boot modes,
    the service graph and the disk migration. Keep review fixes on the
    integration line. The development default is independent of release
    approval.
-2. Complete **Kura Stage 5** — snapshots, `.versions`, scheduling, the
-   `kura` tool, limits and reserves, cleaning and purging, directory
-   watches and events. Test dropped events and recovery by rescan.
+2. Review the [Kura Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md)
+   and [milestones A–L](2026-12-15-sumi-kura-stage5-plan.md). Establish crash
+   recovery and safe block reuse first. Then complete history, clones,
+   limits, scheduling, watches, administration and purge. Fresh development
+   pools are acceptable until KuraFS v2.
 3. Complete **Kura Stage 6** — integrity checks, repair from a second
    copy, scrub, `kura status` and rescue boot. Verify degraded storage
    and recovery to a working console independently of the desktop.
-4. Finish **9.11** and its release checks, then build **Phase 10**.
-   Several shell and toolkit tasks can proceed independently. The proposed
-   priority changed to Kura first when the storage work paused.
+4. Finish **9.11** and its release checks. Keep graphical login in a
+   protected session and make its fullscreen presentation, pointer and
+   redraw behaviour consistent with the desktop.
+5. Prioritise networking, then software distribution and package management.
+   Build the **Phase 10** applications before the installer.
 
 Write and review each remaining stage's design and implementation plan
 before coding. Verify and commit each milestone separately. Kura Stage 7,
