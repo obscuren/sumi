@@ -1785,7 +1785,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
                 // Include both retained images, candidates and creator-side queues.
-                assert_eq!(exact(node.limits.frames), 11960);
+                assert_eq!(exact(node.limits.frames), 11576);
                 assert_eq!(exact(node.limits.kernel_bytes), 34 << 20);
                 holders += 1;
             } else {
@@ -3090,7 +3090,7 @@ fn consoles_fit_the_memory() {
             };
         // The extra guest binaries in the disposable desktop image occupy
         // physical frames. Check its measured floor separately from normal.
-        let floor = if name == "desktop.conf" { 91_648 } else { ROOT_FRAMES };
+        let floor = if name == "desktop.conf" { 91_264 } else { ROOT_FRAMES };
         assert!(
             taken + OTHERS_MIN <= floor,
             "{name}: {taken} frames of {floor}"

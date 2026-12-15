@@ -1016,9 +1016,20 @@ impl Client {
                     } else {
                         (Vec::new(), None)
                     };
-                    s.event(|b| WindowInput { epoch, events }.encode(b))?;
-                    if !edits.is_empty() {
-                        s.event(|b| TextInput { epoch, edits }.encode(b))?;
+                    if self.features & FEATURE_ORDERED != 0 && !edits.is_empty() {
+                        s.event(|b| {
+                            OrderedInput {
+                                epoch,
+                                events,
+                                edits,
+                            }
+                            .encode(b)
+                        })?;
+                    } else {
+                        s.event(|b| WindowInput { epoch, events }.encode(b))?;
+                        if !edits.is_empty() {
+                            s.event(|b| TextInput { epoch, edits }.encode(b))?;
+                        }
                     }
                     if let Some(g) = gesture {
                         s.event(|b| g.encode(b))?;

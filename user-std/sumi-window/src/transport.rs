@@ -41,6 +41,8 @@ pub enum Event {
     Focus(Focus),
     Activity(Activity),
     Input(WindowInput),
+    /// A physical batch with its text edits, only for connect_ordered.
+    Ordered(OrderedInput),
     /// Physical input precedes edits. Focus reset or disabling text cancels preedit.
     Text(TextInput),
     /// Focus reset returns the pointer to free movement.
@@ -123,13 +125,24 @@ impl Window {
     }
     /// Takes ownership of a reserved endpoint, including on failure.
     pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
-        Self::open(endpoint, title, w, h, false)
+        Self::open(endpoint, title, w, h, false, false)
+    }
+    /// Require inline text edits for applications that interleave control keys and text.
+    pub fn connect_ordered(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        Self::open(endpoint, title, w, h, false, true)
     }
     /// Request premultiplied BGRA bytes. Never silently interpret them as opaque.
     pub fn connect_alpha(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
-        Self::open(endpoint, title, w, h, true)
+        Self::open(endpoint, title, w, h, true, false)
     }
-    fn open(endpoint: Handle, title: &str, w: u32, h: u32, alpha: bool) -> Result<Self> {
+    fn open(
+        endpoint: Handle,
+        title: &str,
+        w: u32,
+        h: u32,
+        alpha: bool,
+        ordered: bool,
+    ) -> Result<Self> {
         let session = Owned(endpoint);
         let mut req = [0; 512];
         let mut buf = [0; 512];
@@ -145,6 +158,7 @@ impl Window {
                 | desktop::FEATURE_DESKTOP
                 | watch::FEATURE_WATCH
                 | desktop::FEATURE_WORKSPACE
+                | if ordered { FEATURE_ORDERED } else { 0 }
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
@@ -158,7 +172,11 @@ impl Window {
         )
         .map_err(from_error)?;
         let welcome = Welcome::decode(&buf[..reply.bytes as usize])?;
-        if alpha && welcome.features & FEATURE_ALPHA == 0 {
+        if ordered
+            && welcome.features & (FEATURE_INPUT | FEATURE_ORDERED)
+                != (FEATURE_INPUT | FEATURE_ORDERED)
+            || alpha && welcome.features & FEATURE_ALPHA == 0
+        {
             return Err(sumi_proto::UNSUPPORTED);
         }
         let n = CreateSurface {
@@ -369,6 +387,9 @@ impl Window {
                 Gesture::OP if self.input_supported() => Event::Gesture(Gesture::decode(msg)?),
                 PointerMode::OP if self.input_supported() => {
                     Event::Pointer(PointerMode::decode(msg)?)
+                }
+                OrderedInput::OP if self.welcome.features & FEATURE_ORDERED != 0 => {
+                    Event::Ordered(OrderedInput::decode(msg)?)
                 }
                 WindowInput::OP => Event::Input(WindowInput::decode(msg)?),
                 Released::OP => {

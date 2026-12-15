@@ -228,7 +228,8 @@ pub const FEATURES: u64 = FEATURE_ALPHA
     | FEATURE_INPUT
     | desktop::FEATURE_DESKTOP
     | desktop::FEATURE_WORKSPACE
-    | watch::FEATURE_WATCH;
+    | watch::FEATURE_WATCH
+    | FEATURE_ORDERED;
 pub const FEATURE_FULLSCREEN: u64 = 32;
 message!(RequestFullscreen,0x1212,false,0,{enabled:bool},_v=>true);
 
@@ -350,6 +351,11 @@ impl Hello {
             minor: MINOR,
             features: self.features
                 & FEATURES
+                & if self.features & FEATURE_INPUT == 0 {
+                    !FEATURE_ORDERED
+                } else {
+                    u64::MAX
+                }
                 & if self.features & FEATURE_POLICY == 0 {
                     !FEATURE_FULLSCREEN
                 } else {
@@ -422,6 +428,9 @@ impl Activity {
 /// Text edits refer to earlier physical events by zero-based batch index.
 /// Receiving a physical key alone never authorises text insertion.
 pub const FEATURE_INPUT: u64 = 64;
+/// When a batch contains edits, deliver the keys and edits atomically.
+/// Terminals need to preserve the order of Enter relative to typed text.
+pub const FEATURE_ORDERED: u64 = 1024;
 pub const PREEDIT: u8 = 1;
 pub const COMMIT_TEXT: u8 = 2;
 pub const CANCEL_TEXT: u8 = 3;
@@ -465,9 +474,23 @@ impl Field for Vec<Edit> {
     }
 }
 message!(SetTextInput,0x1213,false,0,{enabled:bool},_v=>true);
-message!(TextInput,0x1214,true,0,{epoch:u64,edits:Vec<Edit>},v=>
- v.epoch!=0 && v.edits.windows(2).all(|p|p[0].index<p[1].index)&&v.edits.iter().all(|e|
- usize::from(e.index)<MAX_INPUTS && match e.kind{PREEDIT|COMMIT_TEXT=> !e.text.is_empty()&&!e.text.chars().any(char::is_control),CANCEL_TEXT=>e.text.is_empty(),_=>false}));
+fn valid_edits(edits: &[Edit]) -> bool {
+    edits.windows(2).all(|p| p[0].index < p[1].index)
+        && edits.iter().all(|e| {
+            usize::from(e.index) < MAX_INPUTS
+                && match e.kind {
+                    PREEDIT | COMMIT_TEXT => {
+                        !e.text.is_empty() && !e.text.chars().any(char::is_control)
+                    }
+                    CANCEL_TEXT => e.text.is_empty(),
+                    _ => false,
+                }
+        })
+}
+message!(TextInput,0x1214,true,0,{epoch:u64,edits:Vec<Edit>},v=>v.epoch!=0 && valid_edits(&v.edits));
+message!(OrderedInput,0x1225,true,0,{epoch:u64,events:Vec<LocalInput>,edits:Vec<Edit>},v=>
+ v.epoch!=0 && valid_edits(&v.edits) && v.edits.iter().all(|e|
+ v.events.get(usize::from(e.index)).is_some_and(|k|k.kind==KEY && matches!(k.value,1|2))));
 message!(SetPointer,0x1215,false,0,{mode:u8},v=>v.mode<=RELATIVE);
 message!(PointerMode,0x1216,true,0,{mode:u8},v=>v.mode<=RELATIVE);
 message!(Gesture,0x1217,true,0,{epoch:u64,serial:u64,expires:u64},v=>v.epoch!=0&&v.serial!=0&&v.expires!=0);

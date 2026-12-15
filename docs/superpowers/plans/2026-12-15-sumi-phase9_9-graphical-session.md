@@ -123,7 +123,7 @@ image left 91,649 root frames. Reprice before enlarging the image.
 
 ## B. Basic Suzuri
 
-1. [ ] Build a regular `user-std/suzuri` client. Test grid sizing, damage,
+1. [x] Build a regular `user-std/suzuri` client. Test grid sizing, damage,
    selection, scrollback bounds and terminal rendering with `sumi-term`
    and the shared console jobs. Cover raw mode, cooked input, committed
    text, Ctrl+C and resize without double delivery.
@@ -136,6 +136,26 @@ image left 91,649 root frames. Reprice before enlarging the image.
 4. [ ] Route Super+Enter and the Sumi menu to the verified terminal.
    Distinguish application search and deliberate typed commands.
    Check the terminal's file view and the startup handles of children.
+
+### B1 evidence
+
+The Suzuri library uses the console grid, history budget, glyphs,
+line discipline and job routing. Seven tests cover reflow, stable
+size notifications, scrollback, concealed and wide cells, bracketed
+paste, foreground interruption, raw and cooked input and damage across
+rotating leases. An idle callback originally caused the cursor cell to
+be painted on every frame. The bounded terminal now distinguishes
+mutations and expiring synchronised updates from idle callbacks.
+
+A new negotiated input event keeps edits and control keys from the
+same batch in order. Other clients retain their original event stream.
+The focused run passed 423 host tests including protocol and budget
+checks. The large guest and reboot passed with the existing clients.
+Lazy glyph rendering allowed a 384-page reduction to windowd's service
+allocation. The measured high was 9,175 of 11,576 pages. The image
+floor for the capacity test drops by the same 384 pages to 91,264.
+The 16,384-page reserve is unchanged. The application executable and
+the real shell are B2.
 
 ## C. Direct execution and C
 

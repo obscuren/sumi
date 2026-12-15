@@ -916,6 +916,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "suzuri"
+version = "0.1.0"
+dependencies = [
+ "consoled",
+ "sumi-blit",
+ "sumi-glyphs",
+ "sumi-proto",
+ "sumi-style",
+ "sumi-term",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"

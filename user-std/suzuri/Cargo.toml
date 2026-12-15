@@ -1,0 +1,16 @@
+[package]
+name = "suzuri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+consoled = { path = "../consoled" }
+sumi-term = { path = "../sumi-term" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-blit = { path = "../../crates/sumi-blit" }
+sumi-glyphs = { path = "../sumi-glyphs" }
+sumi-style = { path = "../../crates/sumi-style" }
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

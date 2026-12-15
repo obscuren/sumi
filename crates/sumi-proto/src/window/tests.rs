@@ -30,6 +30,47 @@ macro_rules! check{
     }
 }
 #[test]
+fn ordered_input_validates_each_edit_against_its_physical_key() {
+    let mut hello = Hello {
+        major: MAJOR,
+        minor: MINOR,
+        features: FEATURE_ORDERED,
+    };
+    assert_eq!(hello.negotiate(1).unwrap().features, 0);
+    hello.features |= FEATURE_INPUT;
+    assert_eq!(hello.negotiate(1).unwrap().features, hello.features);
+    let mut b = [0; 4096];
+    let mut m = OrderedInput {
+        epoch: 3,
+        events: vec![
+            LocalInput {
+                time_ns: 1,
+                kind: KEY,
+                code: 4,
+                value: 1,
+                mods: 0,
+                position: None
+            };
+            MAX_INPUTS
+        ],
+        edits: (0..MAX_INPUTS)
+            .map(|i| Edit {
+                index: i as u8,
+                kind: COMMIT_TEXT,
+                text: "abcdefghijklmnop".into(),
+            })
+            .collect(),
+    };
+    let n = m.encode(&mut b).unwrap();
+    assert_eq!(OrderedInput::decode(&b[..n]), Ok(m.clone()));
+    assert!(OrderedInput::decode(&b[..n - 1]).is_err());
+    m.events[5].value = 0;
+    assert!(m.encode(&mut b).is_err());
+    m.events[5].value = 1;
+    m.events.pop();
+    assert!(m.encode(&mut b).is_err());
+}
+#[test]
 fn input_extensions_are_bounded_and_unambiguous() {
     check!(SetTextInput { enabled: true }, 0x1213, 1, 0, [1]);
     check!(SetPointer { mode: RELATIVE }, 0x1215, 1, 0, [2]);
