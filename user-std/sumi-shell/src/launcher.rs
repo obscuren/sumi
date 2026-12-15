@@ -7,6 +7,8 @@ pub struct Launcher {
     matches: Vec<usize>,
     pub(crate) query: String,
     pub(crate) selected: usize,
+    pub(crate) terminal: bool,
+    pub(crate) drafting: bool,
     explicit: bool,
     stale: bool,
 }
@@ -14,6 +16,10 @@ impl Launcher {
     pub const WIDTH: u32 = 448;
     pub const HEIGHT: u32 = 304;
     fn filter(&mut self) {
+        if self.drafting {
+            self.matches.clear();
+            return;
+        }
         let s = self.query.trim().to_lowercase();
         let rank = |p: &Program| {
             [&p.title, &p.directory, &p.bundle]
@@ -44,7 +50,23 @@ impl Launcher {
         self.explicit = false;
         self.stale = false;
     }
+    pub fn toggle_mode(&mut self) {
+        if self.terminal {
+            self.drafting = !self.drafting;
+            self.query.clear();
+            self.filter();
+        }
+    }
+    pub fn selection(&self, serial: u64) -> Option<sumi_exchange::program::Message> {
+        use sumi_exchange::program::{Message, valid_draft};
+        if self.drafting {
+            return valid_draft(&self.query)
+                .then(|| Message::Terminal(serial, Some(self.query.clone())));
+        }
+        self.chosen().map(|id| Message::Open(serial, id))
+    }
     pub fn reset(&mut self) {
+        self.drafting = false;
         self.query.clear();
         self.filter();
     }
@@ -65,6 +87,9 @@ impl Launcher {
         }
     }
     pub fn insert(&mut self, s: &str) {
+        if self.drafting && !s.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return;
+        }
         if self.query.len() + s.len() <= 128 && !s.chars().any(char::is_control) {
             self.query.push_str(s);
             self.filter();

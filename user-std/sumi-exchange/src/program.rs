@@ -1,5 +1,5 @@
 //! Dedicated list and launch connection. Opaque keys are scoped to one
-//! connection. Requests carry no paths, command strings or authority.
+//! connection. Open carries only a key. Terminal may carry one unsubmitted editor line.
 use super::{Error, Result};
 pub const MAX: usize = 48 * 1024;
 pub const COUNT: usize = 256;
@@ -14,6 +14,7 @@ pub struct Program {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
     Scan(u64),
+    Terminal(u64, Option<String>),
     Open(u64, u64),
     List(u64, Vec<Program>),
 }
@@ -32,10 +33,15 @@ fn string(b: &mut &[u8]) -> Result<String> {
         .map_err(|_| Error::Invalid)?;
     Ok(s.into())
 }
+/// Restrict drafts to visible characters on the current keyboard layout.
+/// Never allow line terminators, invisible formatting or terminal escapes.
+pub fn valid_draft(line: &str) -> bool {
+    !line.trim().is_empty() && line.len() <= 128 && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
 impl Message {
     pub fn serial(&self) -> u64 {
         match self {
-            Self::Scan(n) | Self::Open(n, _) | Self::List(n, _) => *n,
+            Self::Terminal(n, _) | Self::Scan(n) | Self::Open(n, _) | Self::List(n, _) => *n,
         }
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -46,6 +52,12 @@ impl Message {
         b.extend(self.serial().to_le_bytes());
         match self {
             Self::Scan(_) => b.push(1),
+            Self::Terminal(_, None) => b.push(4),
+            Self::Terminal(_, Some(line)) if valid_draft(line) => {
+                b.push(5);
+                b.push(line.len() as u8);
+                b.extend(line.as_bytes());
+            }
             Self::Open(_, id) if *id != 0 => {
                 b.push(2);
                 b.extend(id.to_le_bytes());
@@ -93,6 +105,8 @@ impl Message {
         let serial = number(&mut b)?;
         let result = match read(&mut b)? {
             [1] => Self::Scan(serial),
+            [4] => Self::Terminal(serial, None),
+            [5] => Self::Terminal(serial, Some(string(&mut b)?)),
             [2] => Self::Open(serial, number(&mut b)?),
             [3] => {
                 let count = u16::from_le_bytes(read(&mut b)?) as usize;
@@ -140,6 +154,8 @@ mod tests {
     fn request_and_list_reject_truncation_surplus_and_ambiguous_ids() {
         for frame in [
             Message::Scan(1),
+            Message::Terminal(2, None),
+            Message::Terminal(3, Some("echo hi > output".into())),
             Message::Open(2, 1),
             Message::List(3, vec![item()]),
         ] {
@@ -150,6 +166,17 @@ mod tests {
             }
             b.push(0);
             assert!(Message::decode(&b).is_err());
+        }
+        for bad in [
+            "",
+            "  ",
+            "ls\n",
+            "a\r",
+            "\x1b[A",
+            "a\u{202e}",
+            &"a".repeat(129),
+        ] {
+            assert!(Message::Terminal(1, Some(bad.into())).encode().is_err());
         }
         assert!(Message::Scan(0).encode().is_err());
         assert!(Message::Open(1, 0).encode().is_err());

@@ -9,6 +9,7 @@ pub mod notices;
 pub mod picker;
 pub mod policy;
 pub mod programs;
+pub mod terminal;
 pub mod termination;
 pub mod tray;
 use std::collections::{BTreeMap, VecDeque};

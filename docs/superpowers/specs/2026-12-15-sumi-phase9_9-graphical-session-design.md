@@ -107,6 +107,10 @@ the actual child stamp. Inherit only the intended user view and
 terminal context. A console requires explicit authority to target F6.
 Super+Enter selects verified Suzuri. A typed command requires a separate
 deliberate action. A label must never become a shell command.
+Tab in Programs starts a separate empty command draft. Enter opens it
+for review in Fude. The user can edit, cancel or press Enter to submit.
+The initial keyboard layout supports printable ASCII drafts up to 128
+bytes. Pass them once through a private channel into the line editor.
 
 ## 6. Interoperation and release
 

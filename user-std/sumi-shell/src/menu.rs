@@ -22,6 +22,9 @@ impl Menu {
         let desktop = bar.workspace.desktop;
         let heading = match target {
             Target::Start => {
+                if bar.terminal {
+                    rows.push(("New Terminal    Super+Enter".into(), Action::Terminal));
+                }
                 for n in 1..=bar.workspace.count {
                     rows.push((
                         format!("Desktop {n}{}", if n == desktop { "   •" } else { "" }),

@@ -30,7 +30,8 @@ pub(crate) fn check(
     let resized = dir.join("loan-resized.ppm");
     let before = format!("screendump {}", pixels.display());
     let after = format!("screendump {}", resized.display());
-    let steps = [
+    let (menu, draft, command) = (shot("menu"), shot("draft"), shot("command"));
+    let mut steps = vec![
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
@@ -173,6 +174,82 @@ pub(crate) fn check(
             tag: "appd",
             text: "first Suzuri drained",
         },
+        Expect {
+            tag: "appd",
+            text: "terminal routes bound",
+        },
+        Pause(300),
+        Monitor("sendkey meta_l-ret"),
+        Expect {
+            tag: "appd",
+            text: "shortcut ready",
+        },
+        Pause(420),
+        Type("./borrowtest view\n"),
+        Expect {
+            tag: "appd",
+            text: "child view checked",
+        },
+        Type("exit\n"),
+        Expect {
+            tag: "appd",
+            text: "shortcut terminal drained",
+        },
+    ];
+    for _ in 0..18 {
+        steps.push(Monitor("mouse_move -110 110"))
+    }
+    steps.extend([
+        Pause(180),
+        Monitor("mouse_move 25 -14"),
+        Pause(150),
+        Monitor("mouse_button 1"),
+        Pause(100),
+        Monitor("mouse_button 0"),
+        Pause(360),
+        Monitor(&menu),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "appd",
+            text: "menu ready",
+        },
+        Pause(420),
+        Type("exit\n"),
+        Expect {
+            tag: "appd",
+            text: "panel terminal drained",
+        },
+        Monitor("sendkey meta_l-spc"),
+        Pause(420),
+        Monitor("sendkey tab"),
+        Pause(200),
+        Type("echo reviewed > draft"),
+        Pause(300),
+        Monitor(&command),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "appd",
+            text: "draft ready",
+        },
+        Expect {
+            tag: "appd",
+            text: "draft awaiting confirmation",
+        },
+        Monitor(&draft),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "appd",
+            text: "draft confirmed",
+        },
+        Type("exit\n"),
+        Expect {
+            tag: "appd",
+            text: "draft terminal drained",
+        },
+        Expect {
+            tag: "appd",
+            text: "shell components drained",
+        },
         Monitor("sendkey ctrl-alt-f12"),
         Expect {
             tag: "dispd",
@@ -183,7 +260,7 @@ pub(crate) fn check(
             tag: "dispd",
             text: "front 1 matches its buffer",
         },
-    ];
+    ]);
     qemu::run_until(
         cmd,
         &steps,

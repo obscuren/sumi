@@ -133,7 +133,7 @@ image left 91,649 root frames. Reprice before enlarging the image.
 3. [x] Add bounded pixel loans. Exercise a drawing client, resize,
    centre and scale, malformed dimensions, lost borrower and escape
    from a hung job. Verify a second window keeps rendering.
-4. [ ] Route Super+Enter and the Sumi menu to the verified terminal.
+4. [x] Route Super+Enter and the Sumi menu to the verified terminal.
    Distinguish application search and deliberate typed commands.
    Check the terminal's file view and the startup handles of children.
 
@@ -211,6 +211,27 @@ observed loss and recovery. A second loan stalled. The other terminal
 ran a command while it was stalled. Reclaim restored text and both jobs
 drained. The higher resolution sampled 3,192 pages for the second job.
 The focused run passed 430 tests, lint and both builds.
+
+### B4 evidence
+
+Super+Enter and New Terminal in the Sumi menu use separate stamped
+component channels. Only the launcher may propose a line. Tab switches
+between application search and an empty draft. The broker pins the
+system installation and sends the draft once to the Fude editor.
+The draft is limited to 128 printable ASCII bytes. It is never a
+startup command or environment entry. A second Enter in Fude submits it.
+
+Both terminal boots passed. Each launched two shell component jobs,
+opened a terminal by shortcut, checked a child could read the machine
+name and could neither edit it nor see broker handles or service paths,
+opened another via the menu, and checked a draft created no file until
+confirmed. The test broker uses its private display endpoint for the
+panel clock. Neither component has a filesystem view. The image had at
+least 91,432 root frames. Reviewed the menu, launcher and prompt captures.
+621 focused tests passed across the user programs, xtask and Fude.
+Clippy and both Sumi builds passed. The isolated issuer drives this
+sequence. Authenticated startup and ordinary catalogue routing remain
+C3 and D3.
 
 ## C. Direct execution and C
 

@@ -54,11 +54,13 @@ impl Layout {
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Action {
+    Terminal,
     Manage(Manage),
     Menu(Target),
     Redraw,
 }
 pub struct Bar {
+    terminal: bool,
     workspace: Workspace,
     revision: u64,
     items: Vec<Item>,
@@ -68,6 +70,7 @@ pub struct Bar {
 impl Bar {
     pub fn new(generation: u64) -> Self {
         Self {
+            terminal: false,
             workspace: Workspace {
                 generation,
                 desktop: 1,

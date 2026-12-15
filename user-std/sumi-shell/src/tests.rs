@@ -1,4 +1,40 @@
 use super::*;
+#[test]
+fn command_entry_is_explicit_and_never_uses_an_application_label() {
+    use sumi_exchange::program::{Message, Program};
+    let mut l = Launcher::default();
+    l.refresh(vec![Program {
+        id: 43,
+        title: "echo surprise".into(),
+        bundle: "org.text".into(),
+        directory: "Text.app".into(),
+        available: true,
+    }]);
+    l.insert("echo");
+    l.toggle_mode();
+    assert_eq!(l.selection(1), Some(Message::Open(1, 43)));
+    l.terminal = true;
+    l.toggle_mode();
+    assert!(l.selection(2).is_none());
+    l.insert("echo hi");
+    l.insert("\n");
+    assert_eq!(
+        l.selection(3),
+        Some(Message::Terminal(3, Some("echo hi".into())))
+    );
+    l.reset();
+    assert_eq!(l.selection(4), Some(Message::Open(4, 43)));
+    let mut b = model(1);
+    assert_ne!(
+        Menu::open(&b, Target::Start).unwrap().choose(&b),
+        Some(Action::Terminal)
+    );
+    b.terminal = true;
+    assert_eq!(
+        Menu::open(&b, Target::Start).unwrap().choose(&b),
+        Some(Action::Terminal)
+    );
+}
 use sumi_proto::window::desktop::*;
 #[test]
 fn hostile_titles_are_one_bounded_label_and_long_names_do_not_cover_the_clock() {

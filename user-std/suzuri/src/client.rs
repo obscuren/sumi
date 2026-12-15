@@ -85,6 +85,9 @@ impl Shell {
             .handle("fd:2", error)
             .handle("job", dup()?)
             .job(dup()?);
+        if let Some(line) = startup::take("editor-draft") {
+            cmd.handle("editor-draft", line);
+        }
         let child = cmd.spawn().map_err(bad)?;
         let shell = Self { job, child };
         wait_async(Handle(shell.child.process()), SIG_EXITED, tty.port, CHILD)?;

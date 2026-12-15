@@ -235,6 +235,43 @@ fn run(mode: &str, tty: Handle) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "view" {
+        let mut b = bootstrap();
+        let private = [
+            "application",
+            "app-issuer",
+            "window",
+            "editor-draft",
+            "exchange",
+            "shell-job",
+            "session-control",
+            "bar",
+            "launcher",
+            "debug_log",
+            "admission",
+            "outgoing",
+        ];
+        if private.iter().all(|name| b.take(name).is_none())
+            && b.take("tty").is_some()
+            && [
+                "/admin",
+                "/boot",
+                "/var/private",
+                "/dev",
+                "/applications",
+                "/etc/services.conf",
+            ]
+            .iter()
+            .all(|p| std::fs::metadata(p).is_err())
+            && std::fs::read("/etc/console.conf").is_ok()
+            && std::fs::metadata("/bin/fude").is_ok()
+            && std::fs::write("/etc/forbidden", b"no").is_err()
+            && std::fs::write("/tmp/checked", b"ok").is_ok()
+        {
+            return ExitCode::SUCCESS;
+        }
+        return ExitCode::FAILURE;
+    }
     if !matches!(mode.as_str(), "present" | "crash" | "stuck") {
         say(&format!(
             "FAILED: usage: borrowtest present|crash|stuck, not {mode:?}"

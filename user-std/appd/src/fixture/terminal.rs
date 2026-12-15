@@ -46,14 +46,21 @@ struct Login {
     root: OwnedHandle,
     entry: sumi_bundle::catalogue::Entry,
     registry: Registry,
+    installation: sumi_bundle::installation::Record,
     broker: Broker,
 }
 impl Login {
     fn start(&mut self, home: &str) -> Check<App> {
-        let code = pin_static(raw(&self.root), &self.entry, 4 << 20, until()).map_err(err)?;
-        let at = &self.entry.location;
-        let r = self.registry.get(at).ok_or("installation absent")?;
-        let program = self.registry.launch_static(at, r, code).map_err(err)?;
+        self.open(home, None)
+    }
+    fn open(&mut self, home: &str, line: Option<&str>) -> Check<App> {
+        let draft = line
+            .map(appd::terminal::prepare_draft)
+            .transpose()
+            .map_err(err)?;
+        let r = &self.installation;
+        let program = appd::terminal::pin(raw(&self.root), &self.entry, &self.registry, r, until())
+            .map_err(err)?;
         let profile = Profile {
             installation: r.installation,
             multiple: true,
@@ -107,6 +114,7 @@ impl Login {
         let (a, b) = channel_create().map_err(err)?;
         let channel = own(a);
         let role = Terminal {
+            draft,
             exchange: own(b),
             user: "root".into(),
             home: "/tmp".into(),
@@ -190,6 +198,10 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Check<()> {
     ns[..8].copy_from_slice(&generation.to_le_bytes());
     let mut registry = Registry::new(0, ns).map_err(err)?;
     registry.install(&entry, &code).map_err(err)?;
+    let installation = registry
+        .get(&entry.location)
+        .ok_or("installation absent")?
+        .clone();
     drop(code);
     let broker = Broker::new(generation, 0).map_err(err)?;
     let mut login = Login {
@@ -199,6 +211,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Check<()> {
         root,
         entry,
         registry,
+        installation,
         broker,
     };
     let mut clipboard = Transfers::new(generation, 0).map_err(err)?;
@@ -298,5 +311,80 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Check<()> {
         .finish(&mut login.broker, until())
         .map_err(|e| format!("first drain {e:?}"))?;
     let _ = debug_write(log, "first Suzuri drained");
+    desktop(log, &path, &mut login)
+}
+fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
+    use super::editor::Shell;
+    use appd::terminal::Role;
+    use sumi_exchange::program::Message as Request;
+    use sumi_proto::app::control::{Answer, ResultCode};
+    let mut panel = Shell::launch(login.view, login.parent, Role::Panel)
+        .map_err(|why| format!("panel {why}"))?;
+    let mut launcher = Shell::launch(login.view, login.parent, Role::Launcher)
+        .map_err(|why| format!("launcher {why}"))?;
+    let mut book = appd::programs::Book::default();
+    let mut list = |l: &mut Shell, login: &Login| -> Check<()> {
+        let Request::Scan(n) = l.next()? else {
+            return Err("missing scan".into());
+        };
+        let rows = book
+            .refresh(vec![(&login.entry, Some(login.installation.code))])
+            .map_err(err)?;
+        l.send(&Request::List(n, rows).encode().map_err(err)?)
+    };
+    list(&mut launcher, login)?;
+    let _ = debug_write(log, "terminal routes bound");
+    for (name, msg) in [
+        ("shortcut", "shortcut ready"),
+        ("panel", "menu ready"),
+        ("draft", "draft ready"),
+    ] {
+        if name == "draft" {
+            list(&mut launcher, login)?;
+        }
+        let route = if name == "panel" {
+            &mut panel
+        } else {
+            &mut launcher
+        };
+        let Request::Terminal(serial, draft) = route.next()? else {
+            return Err("unexpected terminal route".into());
+        };
+        require(if name == "draft" {
+            draft.as_deref() == Some("echo reviewed > draft")
+        } else {
+            draft.is_none()
+        })?;
+        let home = format!("{path}/{name}");
+        let app = login.open(&home, draft.as_deref())?;
+        if name != "panel" {
+            let mut b = [0; 64];
+            let n = Answer {
+                serial,
+                instance: app.child.instance.serial,
+                result: ResultCode::Handled,
+            }
+            .encode(&mut b)
+            .map_err(err)?;
+            route.send(&b[..n])?;
+        }
+        let _ = debug_write(log, msg);
+        if name == "shortcut" {
+            written(&home, "checked", "ok")?;
+            let _ = debug_write(log, "child view checked");
+        }
+        if name == "draft" {
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            require(!std::path::Path::new(&format!("{home}/draft")).exists())?;
+            let _ = debug_write(log, "draft awaiting confirmation");
+            written(&home, "draft", "reviewed\n")?;
+            let _ = debug_write(log, "draft confirmed");
+        }
+        app.child.finish(&mut login.broker, until()).map_err(err)?;
+        let _ = debug_format(log, format_args!("{name} terminal drained"));
+    }
+    launcher.stop()?;
+    panel.stop()?;
+    let _ = debug_write(log, "shell components drained");
     Ok(())
 }

@@ -56,6 +56,7 @@ pub struct ChildJob {
 /// Only a verified system terminal receives a private shell subtree.
 /// The program name and the manifest alone never select this profile.
 pub struct Terminal {
+    pub draft: Option<OwnedHandle>,
     pub exchange: OwnedHandle,
     pub user: String,
     pub home: String,
@@ -145,6 +146,9 @@ impl ChildJob {
             cmd.handle("window", w);
         }
         if let Some(t) = terminal {
+            if let Some(line) = t.draft {
+                cmd.handle("editor-draft", line);
+            }
             let shell = own(job_create(
                 j,
                 &JobLimits {

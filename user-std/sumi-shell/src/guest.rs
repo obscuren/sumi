@@ -66,6 +66,8 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
         app.default_action(&e);
     }
     let mut bar = Bar::new(generation);
+    bar.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
+    let mut launch_serial = 0u64;
     let mut text = Text::default();
     let style = Appearance::new(generation).snapshot();
     let mut config: Option<Configure> = None;
@@ -195,8 +197,16 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
             };
             if let Some(action) = action {
                 popup.take().unwrap().dismiss();
-                if let Action::Manage(q) = action {
-                    manage(&mut w, &q)?;
+                match action {
+                    Action::Manage(q) => manage(&mut w, &q)?,
+                    Action::Terminal if bar.terminal => {
+                        launch_serial = launch_serial.checked_add(1).ok_or(BAD_MESSAGE)?;
+                        let msg = sumi_exchange::program::Message::Terminal(launch_serial, None)
+                            .encode()
+                            .map_err(|_| BAD_MESSAGE)?;
+                        sumi_rt::channel_write(startup, &msg, &[]).map_err(from_error)?;
+                    }
+                    _ => (),
                 }
                 dirty = true;
                 continue;

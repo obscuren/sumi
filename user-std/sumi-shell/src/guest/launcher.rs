@@ -30,19 +30,17 @@ struct Link {
     outstanding: Option<bool>,
 }
 impl Link {
-    fn request(&mut self, port: Handle, id: Option<u64>) -> Result<()> {
+    fn request(&mut self, port: Handle, q: Message) -> Result<()> {
         if self.outstanding.is_some() {
             return Err(sumi_proto::BUSY);
         }
         self.serial = self.serial.checked_add(1).ok_or(BAD_MESSAGE)?;
-        let q = if let Some(id) = id {
-            Message::Open(self.serial, id)
-        } else {
-            Message::Scan(self.serial)
-        };
+        if self.serial != q.serial() {
+            return Err(BAD_MESSAGE);
+        }
         let bytes = q.encode().map_err(|_| BAD_MESSAGE)?;
         channel_write(self.h, &bytes, &[]).map_err(from_error)?;
-        self.outstanding = Some(id.is_some());
+        self.outstanding = Some(!matches!(q, Message::Scan(_)));
         wait_async(self.h, SIG_READABLE | SIG_PEER_CLOSED, port, 2).map_err(from_error)
     }
     fn receive(&mut self, model: &mut Launcher) -> Result<Option<Answer>> {
@@ -95,6 +93,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
         outstanding: None,
     };
     let mut model = Launcher::default();
+    model.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
     let mut text = Text::default();
     let style = Appearance::new(generation).snapshot();
     let mut config = None;
@@ -106,7 +105,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let mut pending = None;
     let mut ready = false;
     let mut scan = false;
-    link.request(port.0, None)?;
+    link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
     loop {
         while let Some(e) = w.poll()? {
             match e {
@@ -141,9 +140,9 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                             && ready
                             && !scan
                             && link.outstanding.is_none()
-                            && let Some(id) = model.chosen()
+                            && let Some(req) = model.selection(link.serial.saturating_add(1))
                         {
-                            link.request(port.0, Some(id))?;
+                            link.request(port.0, req)?;
                         }
                         showing = false;
                         ready = false;
@@ -155,7 +154,14 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                     }
                     // A terminal needs a trusted system binding. Never
                     // resolve this shortcut by an untrusted display name.
-                    TERMINAL => (),
+                    TERMINAL => {
+                        if model.terminal && link.outstanding.is_none() {
+                            link.request(
+                                port.0,
+                                Message::Terminal(link.serial.saturating_add(1), None),
+                            )?;
+                        }
+                    }
                     _ => return Err(BAD_MESSAGE),
                 },
                 Event::Input(input) if showing && focus == Some(input.epoch) => {
@@ -164,6 +170,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                             continue;
                         }
                         match k.code {
+                            0x2b if k.value == 1 && k.mods == 0 => model.toggle_mode(),
                             0x51 => model.step(1),
                             0x52 => model.step(-1),
                             0x2a => model.backspace(),
@@ -223,7 +230,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             app.default_action(&e);
         }
         if showing && scan && link.outstanding.is_none() {
-            link.request(port.0, None)?;
+            link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
             scan = false;
         }
         if showing

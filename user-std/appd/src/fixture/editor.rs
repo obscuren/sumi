@@ -57,10 +57,21 @@ impl Task {
         window: Option<OwnedHandle>,
         channel_name: &str,
     ) -> Check<Self> {
+        Self::spawn(view, parent, window, channel_name, false)
+    }
+    fn spawn(
+        view: Handle,
+        parent: Handle,
+        window: Option<OwnedHandle>,
+        channel_name: &str,
+        standalone: bool,
+    ) -> Check<Self> {
         let component = matches!(channel_name, "bar" | "switcher" | "launcher" | "tray");
         let graphical = (window.is_some() || component)
             && !matches!(channel_name, "watch-owner" | "watch-target");
-        let program = if graphical {
+        let program = if standalone {
+            "/boot/bin/sumi-shell"
+        } else if graphical {
             "/boot/bin/gallery"
         } else {
             "/boot/bin/windowprobe"
@@ -96,6 +107,9 @@ impl Task {
             .handle("ns", narrow)
             .handle(channel_name, own(right))
             .job(own(handle_duplicate(j, JOB_RIGHTS).map_err(err)?));
+        if standalone {
+            c.env("SUMI_TERMINAL", "1");
+        }
         if channel_name == "bar" {
             let epoch = crate::consent::clock_sample(view).map_err(err)?;
             let zone =
@@ -166,6 +180,52 @@ pub(super) fn watches(log: Handle, view: Handle, parent: Handle) -> Check<()> {
     watch::exercise(log, view, parent)
 }
 pub(super) mod tray;
+pub(super) struct Shell {
+    task: Task,
+    lease: Lease,
+    route: appd::terminal::Route,
+}
+impl Shell {
+    pub fn launch(view: Handle, parent: Handle, role: appd::terminal::Role) -> Check<Self> {
+        use appd::terminal::Role;
+        use sumi_proto::window::admission::Component;
+        let (name, profile) = match role {
+            Role::Launcher => ("launcher", Component::Launcher),
+            Role::Panel => ("bar", Component::Panel),
+        };
+        let task = Task::spawn(view, parent, None, name, true)?;
+        let lease =
+            Lease::component(view, raw(&task.h), task.owner, profile, until()).map_err(err)?;
+        let route = appd::terminal::Route::new(task.owner, role).map_err(err)?;
+        Ok(Self { task, lease, route })
+    }
+    pub fn next(&mut self) -> Check<sumi_exchange::program::Message> {
+        use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
+        let h = raw(&self.task.h);
+        wait_one(
+            h,
+            SIG_PEER_CLOSED | SIG_READABLE,
+            deadline_after(30_000_000_000),
+        )
+        .map_err(err)?;
+        let mut b = [0; 160];
+        let mut i = MsgInfo::default();
+        channel_read(h, &mut b, &mut [], &mut i).map_err(err)?;
+        self.route
+            .receive(Owner::from(&i.stamp), &b[..i.bytes as usize])
+            .map_err(err)
+    }
+    pub fn send(&self, b: &[u8]) -> Check<()> {
+        sumi_rt::channel_write(raw(&self.task.h), b, &[]).map_err(err)
+    }
+    pub fn stop(self) -> Check<()> {
+        drop(self.task._guard);
+        let mut child = self.task.child;
+        wait_one(Handle(child.process()), SIG_EXITED, until()).map_err(err)?;
+        let _ = child.wait().map_err(err)?;
+        self.lease.release(until()).map_err(err)
+    }
+}
 pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) -> Check<()> {
     use std::os::sumi::handle::IntoRawHandle;
     use sumi_proto::{

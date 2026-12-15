@@ -2,10 +2,17 @@
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
-    let Some(h) = sumi_rt::bootstrap().take("bar") else {
+    let mut startup = sumi_rt::bootstrap();
+    // A common executable keeps one copy of the fonts in the boot image.
+    // The broker starts a separate job and grants only one role per launch.
+    let result = if let Some(h) = startup.take("launcher") {
+        sumi_shell::guest::launcher(h, |_| Ok(()))
+    } else if let Some(h) = startup.take("bar") {
+        sumi_shell::guest::bar(h, |_| Ok(()))
+    } else {
         return std::process::ExitCode::FAILURE;
     };
-    match sumi_shell::guest::bar(h, |_| Ok(())) {
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
     }

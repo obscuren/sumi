@@ -152,7 +152,17 @@ impl Launcher {
         };
         b.field(Rect::new(0, 0, w, h), false, false);
         let rgb = Color::rgb;
-        b.label(Rect::new(14, 6, 260, 22), "Programs", true, false, false)?;
+        b.label(
+            Rect::new(14, 6, 260, 22),
+            if self.drafting {
+                "Command draft"
+            } else {
+                "Programs"
+            },
+            true,
+            false,
+            false,
+        )?;
         b.label(
             Rect::new(w as i32 - 109, 6, 99, 22),
             "Esc   Cancel",
@@ -166,7 +176,11 @@ impl Launcher {
         b.label(
             Rect::new(18, 33, w - 34, 26),
             if self.query.is_empty() {
-                "Search applications…"
+                if self.drafting {
+                    "Type a command for Fude…"
+                } else {
+                    "Search applications…"
+                }
             } else {
                 &self.query
             },
@@ -198,7 +212,11 @@ impl Launcher {
         if empty {
             b.label(
                 Rect::new(12, 116, w - 24, 28),
-                "No matching applications",
+                if self.drafting {
+                    "Review and press Enter in Suzuri to run."
+                } else {
+                    "No matching applications"
+                },
                 false,
                 true,
                 false,
@@ -208,7 +226,11 @@ impl Launcher {
             .fill(Rect::new(10, 276, w - 20, 1), rgb(theme.shadow));
         b.label(
             Rect::new(14, 278, w - 28, 22),
-            if self.chosen().is_some() {
+            if self.drafting {
+                "Tab   Programs         Enter   Edit in Suzuri"
+            } else if self.terminal {
+                "↑ ↓   Select         Enter   Open         Tab   Command"
+            } else if self.chosen().is_some() {
                 "↑ ↓   Select         Enter   Open"
             } else {
                 "↑ ↓   Select an available application"
