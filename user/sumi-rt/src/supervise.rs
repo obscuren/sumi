@@ -485,7 +485,7 @@ fn start_steps(
         let storage = match node.storage {
             Some(Storage::Own) => {
                 let path = alloc::format!("{STORAGE_VIEW_PREFIX}{}", node.name);
-                Some((path, open_storage(ctx, &node.name)?))
+                Some((path, open_storage(ctx, StorageTarget::Service(&node.name))?))
             }
             None => None,
         };
@@ -698,12 +698,24 @@ fn open_waiting(ctx: &Ctx, dir: Handle, path: &str, dir_only: bool) -> Result<Ha
     Ok(conn)
 }
 
+/// Only init has access to the storage publisher. Give the resulting
+/// node to nsd in Derive, never to the login or the broker directly.
+pub fn desktop_storage(ctx: &Ctx, uid: u32) -> Result<Handle, StartError> {
+    open_storage(ctx, StorageTarget::Desktop(uid))
+}
+
+#[derive(Clone, Copy)]
+enum StorageTarget<'a> {
+    Service(&'a str),
+    Desktop(u32),
+}
+
 /// Decision C1, steps 1 and 2, for the node `name`: `OpenStorage { name }` on the kept storage
 /// connection ([`Ctx::storage`], opened in `ctx.view` first if there is none) with the server
 /// end of a new channel; the client end once `kurafsd` answers `OK`, a node connection on the
 /// volume `service/NAME`. A kept connection whose server is gone is closed and opened again,
 /// once.
-fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
+fn open_storage(ctx: &Ctx, target: StorageTarget<'_>) -> Result<Handle, StartError> {
     let gone = from_error(Error::PeerClosed);
     let mut fresh = false;
     loop {
@@ -716,7 +728,7 @@ fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
                 conn
             }
         };
-        match storage_request(ctx, conn, name) {
+        match storage_request(ctx, conn, target) {
             Err(status) if status == gone => {
                 ctx.storage.set(None);
                 close(&[conn]);
@@ -732,9 +744,16 @@ fn open_storage(ctx: &Ctx, name: &str) -> Result<Handle, StartError> {
 
 /// Step 2 on the storage connection `conn`: sends `OpenStorage { name }` with the server end of
 /// a new channel and waits for its bare status; the client end on `OK` (else it is closed).
-fn storage_request(ctx: &Ctx, conn: Handle, name: &str) -> Result<Handle, Status> {
+fn storage_request(
+    ctx: &Ctx,
+    conn: Handle,
+    target: StorageTarget<'_>,
+) -> Result<Handle, Status> {
     let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX];
-    let n = OpenStorage { name }.encode(&mut msg)?;
+    let n = match target {
+        StorageTarget::Service(name) => OpenStorage { name }.encode(&mut msg)?,
+        StorageTarget::Desktop(uid) => storage::OpenDesktop { uid }.encode(&mut msg)?,
+    };
     let (client, server) = channel_create().map_err(from_error)?;
     let txid = match crate::call::send(conn, &mut msg[..n], &[server]) {
         Ok(txid) => txid,

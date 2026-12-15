@@ -58,9 +58,10 @@ impl<H: Hooks> Startup<H> {
         if p.key == VIEW {
             let Some(h) = self.login else { return true };
             let mut info = MsgInfo::default();
-            let mut number = [0; 4];
+            let mut request = [0; 8];
             let mut quota = [Handle(0)];
-            let result = sumi_rt::channel_read(h, &mut number, &mut quota, &mut info);
+            let result = sumi_rt::channel_read(h, &mut request, &mut quota, &mut info);
+            let number = &request[..4];
             if result == Err(Error::ShouldWait) {
                 return true;
             }
@@ -69,7 +70,7 @@ impl<H: Hooks> Startup<H> {
                 close(&[h]);
                 return true;
             }
-            if info.handles == 1 && info.bytes == 4 && number != [0; 4] && self.started {
+            if info.handles == 1 && info.bytes == 8 && number != [0; 4] && self.started {
                 let paths = [
                     "/boot",
                     "/bin",
@@ -82,15 +83,25 @@ impl<H: Hooks> Startup<H> {
                     "/admin/window/admission",
                     "/admin/display/consent",
                 ];
+                // Only logind can send this request. The storage node
+                // passes directly to nsd. Losing storage must not
+                // prevent recovery through a fresh, stateless session.
+                let uid = u32::from_le_bytes(request[4..].try_into().unwrap());
+                let store = sumi_rt::supervise::desktop_storage(ctx, uid)
+                    .ok()
+                    .map(|h| ("/var/private/appd", h));
+                if store.is_none() {
+                    ctx.log(format_args!("desktop state unavailable"))
+                }
                 match sumi_rt::ns::derive(
                     ctx.view,
                     &paths,
-                    &[],
+                    store.as_slice(),
                     quota[0],
                     sumi_rt::deadline_after(2_000_000_000),
                 ) {
                     Ok(v) => {
-                        if sumi_rt::channel_write(h, &number, &[v]).is_err() {
+                        if sumi_rt::channel_write(h, number, &[v]).is_err() {
                             close(&[v])
                         }
                     }
@@ -99,12 +110,12 @@ impl<H: Hooks> Startup<H> {
                             "cannot supply desktop view {}",
                             sumi_rt::supervise::StatusName(e)
                         ));
-                        let _ = sumi_rt::channel_write(h, &number, &[]);
+                        let _ = sumi_rt::channel_write(h, number, &[]);
                     }
                 }
             } else {
                 close(&quota[..info.handles as usize]);
-                let _ = sumi_rt::channel_write(h, &number, &[]);
+                let _ = sumi_rt::channel_write(h, number, &[]);
             }
             if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, ctx.port, VIEW).is_err() {
                 self.login = None;

@@ -56,3 +56,33 @@ impl<'a> Body<'a> for OpenStorage<'a> {
 }
 
 codec!(OpenStorage<'a>);
+
+/// Only init's storage connection accepts this request. A successful
+/// reply binds the supplied server end to one user's desktop state.
+/// No path or other service name can be supplied.
+pub const OPEN_DESKTOP: u32 = 0x1101;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenDesktop {
+    pub uid: u32,
+}
+impl<'a> Body<'a> for OpenDesktop {
+    const ORDINAL: u32 = OPEN_DESKTOP;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u32(self.uid)
+    }
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Self { uid: r.u32()? })
+    }
+}
+codec!(OpenDesktop);
+#[cfg(test)]
+#[test]
+fn desktop_storage_is_not_a_named_service() {
+    let d = OpenDesktop { uid: 1001 };
+    let mut b = [0; 64];
+    let n = d.encode(&mut b).unwrap();
+    assert_eq!(OpenDesktop::decode(&b[..n]), Ok(d));
+    assert!(OpenStorage::decode(&b[..n]).is_err());
+    assert!(OpenDesktop::decode(&b[..n - 1]).is_err());
+    assert!(OpenDesktop::decode(&b[..n + 1]).is_err());
+}

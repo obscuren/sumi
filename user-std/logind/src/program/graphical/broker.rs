@@ -66,7 +66,10 @@ impl Logind {
         let h = self.desk.views.ok_or("no issuer")?;
         let quota =
             quota_create(logind::view::VIEW_QUOTA_PAGES).map_err(|e| format!("quota {e:?}"))?;
-        if let Err(e) = channel_write(h, &s.number.to_le_bytes(), &[quota]) {
+        let mut request = [0; 8];
+        request[..4].copy_from_slice(&s.number.to_le_bytes());
+        request[4..].copy_from_slice(&s.account.uid.to_le_bytes());
+        if let Err(e) = channel_write(h, &request, &[quota]) {
             close(&[quota]);
             return Err(format!("view request {e:?}"));
         }

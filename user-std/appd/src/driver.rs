@@ -93,7 +93,7 @@ pub fn serve_session(
     wait_one(issuer, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
     let mut b = vec![0; action::MAX];
     let (owner, n, transfer) = read(issuer, &mut b)?;
-    let mut d = Driver::new(issuer, root, view, parent, control, owner)?;
+    let mut d = Driver::new(issuer, root, view, parent, control, owner, false)?;
     d.command(&b[..n], transfer)?;
     d.run()
 }
@@ -105,11 +105,12 @@ impl Driver {
         parent: Handle,
         control: Option<OwnedHandle>,
         owner: Stamp,
+        desktop: bool,
     ) -> Result<Self, Error> {
         let mut nonce = [0; 32];
         random_get(&mut nonce)?;
         let generation = u64::from_le_bytes(nonce[..8].try_into().unwrap()).max(1);
-        let (access, registry) = access::Access::start(owner.uid, generation, nonce)?;
+        let (access, registry) = access::Access::start(owner.uid, generation, nonce, desktop)?;
         let d = Driver {
             desktop: None,
             ending: control.map(ending::Control::new),

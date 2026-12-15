@@ -400,4 +400,68 @@ impl<D: Disk> Fs<D> {
         };
         Ok(Node::In { vol, obj: ROOT_OBJ })
     }
+    /// One Service volume for desktop state. nsd receives only the
+    /// leaf, never the parent. UIDs are allocated once by accountd.
+    /// No normal mount points into this volume. Do not repair an
+    /// unexpected entry or relax its mode on behalf of a login.
+    pub fn desktop_state(&mut self, uid: u32, now: u64) -> Result<Node, Status> {
+        match self.open_desktop_leaf(uid, now, false) {
+            Err(NOT_FOUND) => self.with_room(now, |s| s.open_desktop_leaf(uid, now, true)),
+            r => r,
+        }
+    }
+
+    fn open_desktop_leaf(&mut self, uid: u32, now: u64, create: bool) -> Result<Node, Status> {
+        const NAME: &str = "desktop/state";
+        let vol = match self.volume_id(NAME)? {
+            Some(id) => {
+                if !self
+                    .pool
+                    .volumes()
+                    .map_err(status)?
+                    .iter()
+                    .any(|v| v.id == id && v.kind == VolumeKind::Service)
+                {
+                    return Err(IO);
+                }
+                id
+            }
+            None if !create => return Err(NOT_FOUND),
+            None => {
+                let uuid = self.volume_uuid(NAME, now);
+                self.pool
+                    .create_volume(NAME, uuid, VolumeKind::Service, STORAGE_ROOT, now)
+                    .map_err(status)?
+            }
+        };
+        let name = format!("user-{uid}");
+        let obj = match self
+            .pool
+            .lookup(vol, ROOT_OBJ, name.as_bytes())
+            .map_err(status)?
+        {
+            Some(id) => id,
+            None if !create => return Err(NOT_FOUND),
+            None => self
+                .pool
+                .create(
+                    vol,
+                    ROOT_OBJ,
+                    name.as_bytes(),
+                    ObjKind::Dir,
+                    Owner {
+                        uid,
+                        gid: 0,
+                        mode: 0o700,
+                    },
+                    now,
+                )
+                .map_err(status)?,
+        };
+        let st = self.pool.stat(vol, obj).map_err(status)?;
+        if (st.kind, st.uid, st.gid, st.mode) != (ObjKind::Dir, uid, 0, 0o700) {
+            return Err(IO);
+        }
+        Ok(Node::In { vol, obj })
+    }
 }

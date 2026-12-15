@@ -528,6 +528,24 @@ only, 3,072 pages move from dispd to the desktop, now 16,384 and
 fit. Startup reserves, five console caps and the 16,384-page margin
 are unchanged. Both sizes passed including F12 and full job drain.
 
+### D5a evidence
+
+Only the private logind connection may ask init for a desktop view.
+It names the verified UID alongside the session number. Only init can
+ask the Kura storage publisher for that user's directory. The private
+desktop/state service volume has a root-owned parent. Each leaf is
+0700 and owned by its UID. UIDs are never reissued by accountd.
+The leaf goes straight to nsd and appears at /var/private/appd only
+in the broker's view. The broker fails closed on state or registry
+errors. It can still start a fresh terminal from verified boot code.
+The startup node, parent and sibling leaves never reach user jobs.
+
+The 43 Kura service tests include writing two policies, denial between
+users, persistence after remount and refusal of an unexpected mode.
+The protocol rejects mismatched operations and sizes. The graphical HD
+boot opened the two distinct user stores, ran both sessions and drained
+them. No installed-code or dynamic loading path is enabled by this.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

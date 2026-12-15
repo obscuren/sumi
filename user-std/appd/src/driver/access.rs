@@ -26,9 +26,20 @@ pub(super) struct Access {
     pub(super) optional: Option<super::optional::Optional>,
 }
 impl Access {
-    pub fn start(user: u32, generation: u64, nonce: [u8; 32]) -> Result<(Self, Registry), Error> {
+    pub fn start(
+        user: u32,
+        generation: u64,
+        nonce: [u8; 32],
+        desktop: bool,
+    ) -> Result<(Self, Registry), Error> {
         let dir = PathBuf::from(store::DIRECTORY).join(user.to_string());
-        let recovered = if std::os::sumi::startup::names()
+        let recovered = if desktop {
+            // Only the dedicated login path gets a private, already scoped
+            // Kura directory. Require that binding even for the first login.
+            std::fs::read_dir(store::DIRECTORY)
+                .and_then(|_| std::fs::create_dir_all(&dir))
+                .and_then(|_| store::load(&dir, user))
+        } else if std::os::sumi::startup::names()
             .iter()
             .any(|name| name == "storage")
         {

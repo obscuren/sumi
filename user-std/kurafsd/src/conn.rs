@@ -12,7 +12,7 @@ use sumi_proto::file::{
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
-use sumi_proto::storage::{OPEN_STORAGE, OpenStorage};
+use sumi_proto::storage::{OPEN_DESKTOP, OPEN_STORAGE, OpenDesktop, OpenStorage};
 use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
@@ -231,6 +231,31 @@ impl Kurafsd {
         msg: &[u8],
         handles: &[Handle],
     ) -> Option<Reply> {
+        if header.ordinal == OPEN_DESKTOP {
+            let (request, end) = match (OpenDesktop::decode(msg), handles) {
+                (Ok(request), &[end]) => (request, end),
+                _ => {
+                    close(handles);
+                    return Some(Reply::status(header, BAD_MESSAGE));
+                }
+            };
+            return match self.fs.desktop_state(request.uid, now()) {
+                Ok(node) => {
+                    self.adopting.push(Adopting {
+                        conn,
+                        header: *header,
+                        end,
+                        name: "desktop".into(),
+                        node,
+                    });
+                    None
+                }
+                Err(s) => {
+                    close(&[end]);
+                    Some(Reply::status(header, s))
+                }
+            };
+        }
         if header.ordinal != OPEN_STORAGE {
             close(handles);
             return Some(Reply::status(header, UNSUPPORTED));

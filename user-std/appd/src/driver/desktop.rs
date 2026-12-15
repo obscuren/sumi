@@ -41,10 +41,18 @@ fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
     let loc = Location::new(Origin::System, "Suzuri.app").map_err(|_| Error::Invalid)?;
     let entry = list.get(&loc).map_err(|_| Error::Invalid)?.clone();
     let code = pin_boot(d.root, &entry, 4 << 20, until).map_err(|_| Error::AccessDenied)?;
-    if d.registry.get(&loc).is_none() {
+    if d.registry
+        .get(&loc)
+        .is_none_or(|old| !appd::terminal::verifies(&entry, old) || old.code != code.digest())
+    {
         d.registry
             .install(&entry, &code)
             .map_err(|_| Error::Invalid)?;
+        if let Some(ledger) = d.access.policy.list()
+            && appd::policy::store::save(&d.access.dir, &d.registry, ledger).is_err()
+        {
+            d.access.policy.storage_lost();
+        }
     }
     let record = d.registry.get(&loc).ok_or(Error::Invalid)?.clone();
     if !appd::terminal::verifies(&entry, &record) || code.digest() != record.code {
@@ -234,7 +242,7 @@ pub(crate) fn serve(
     )
     .map_err(|_| Error::AccessDenied)?
     .0);
-    let mut d = Driver::new(login, raw(&root), view, parent, Some(control), owner)?;
+    let mut d = Driver::new(login, raw(&root), view, parent, Some(control), owner, true)?;
     let (entry, record) = system(&mut d).inspect_err(|_| {
         let _ = send(login, Login::signal(Kind::Refused, 10));
     })?;
