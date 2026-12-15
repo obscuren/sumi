@@ -90,7 +90,7 @@ fn launch(
     }
     let _ = debug_write(log, "unauthorised first Hello refused");
     let limits = JobLimits {
-        frames: 5056,
+        frames: 4824,
         kernel_bytes: 4 << 20,
         processes: 1,
         threads: 2,

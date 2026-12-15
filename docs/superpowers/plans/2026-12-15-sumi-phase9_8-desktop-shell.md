@@ -50,7 +50,7 @@ Current findings from the service boundaries and tests follow.
    Redraw the desktop on resume. Update the seat and geometry acceptance
    cases and capture the entire fullscreen output. Run the control, fault,
    ordinary and large guests. Commit the verified change.
-3. [ ] Budget the small surface class. Bind grants to leases, reject
+3. [x] Budget the small surface class. Bind grants to leases, reject
    ungranted roles and excess size, bound the copy pool and keep the
    minimum console allowance. Test stale leases and release under stress.
 
@@ -71,6 +71,34 @@ boot windowd peaked at 9,751 frames. The smallest sampled number of
 free root frames was 29,163. Reassigned 56 frames from the test launcher
 to the compositor for the extra seat pixels. The console budgets and
 the system headroom requirement remain unchanged.
+
+### A3 evidence
+
+A single unrestricted client can fill three 64-entry inbound queues
+with 64 KiB messages. Two such families plus service and reply costs
+already use the 34 MiB kernel allowance. Even one extra pair charged to
+the server exceeds it. Keep the kernel unchanged. On the private startup
+channel each component supplies two fresh channel pairs. The creator
+pays for queues. Only the authenticated issuer chooses the profile
+and binds the process from its job. A successful join returns the
+usual window endpoint. Generic scope messages refuse component leases.
+
+Reserve 80 pages for the bar, 16 for the tray, 192 for the launcher
+and 96 for the switcher. There is one slot per profile. Reject child
+creation, ordinary maps, oversized roles, shape and fullscreen. Keep
+the two ordinary families and the full candidate pool. The revised
+limits are 11,960 pages for windowd, 4,920 for the launcher test
+subtree and 2,064 for the isolated broker subtree. The console budgets,
+root floor and 16,384-frame margin are unchanged.
+
+Both guest sizes and their reboots passed. Each joined three new
+panel jobs, denied fullscreen, resize past the cap, unrelated roles,
+identity and generic scope access, checked a permitted list and
+retired the leases. The large boot reported 91,740 root frames with
+at least 29,442 sampled free. The focused run passed 461 root, 349
+desktop and 88 default windowd tests, strict desktop Clippy and
+both Sumi builds. The issuer is still a fixture. The installed session
+must supply trusted profiles independently of bundle manifests.
 
 ## B. Public shell clients
 

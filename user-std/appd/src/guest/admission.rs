@@ -39,6 +39,88 @@ fn request(
     ))
 }
 impl Lease {
+    /// Only the issuer selects the profile. The process identity comes
+    /// from its job. A fresh channel per join keeps transfer errors local.
+    #[cfg(feature = "desktop-tests")]
+    pub fn component(
+        view: Handle,
+        startup: Handle,
+        owner: Owner,
+        profile: Component,
+        until: u64,
+    ) -> Result<Self, Error> {
+        use std::os::sumi::handle::IntoRawHandle;
+        use sumi_rt::{
+            MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one,
+        };
+        let receive = |h, bytes: &mut [u8], n| -> Result<_, Error> {
+            wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, until)?;
+            let mut info = MsgInfo::default();
+            let mut hs = [Handle(0); 4];
+            channel_read(h, bytes, &mut hs, &mut info)?;
+            let owned = hs
+                .into_iter()
+                .take(info.handles as usize)
+                .map(own)
+                .collect::<Vec<_>>();
+            if info.bytes as usize != bytes.len() || owned.len() != n {
+                return Err(Error::Invalid);
+            }
+            Ok((info.stamp, owned))
+        };
+        let mut request = [0; 16];
+        let mut join = Header::new(JOIN);
+        join.txid = 1;
+        let (sender, handles) = receive(startup, &mut request, 4)?;
+        if Owner::from(&sender) != owner || Header::decode(&request) != Ok(join) {
+            return Err(Error::AccessDenied);
+        }
+        let (conn, node) = ns::open_wait(view, PATH, 0, until).map_err(|_| Error::AccessDenied)?;
+        let connection = own(conn);
+        if node != kind::SERVICE {
+            return Err(Error::Invalid);
+        }
+        let b = Binding {
+            pid: owner.pid,
+            app: owner.app,
+            uid: owner.uid,
+            ..Default::default()
+        };
+        let mut header = Header::new(profile as u32);
+        header.txid = 1;
+        channel_write(
+            conn,
+            &b.encode(header),
+            &handles.iter().map(raw).collect::<Vec<_>>(),
+        )?;
+        for h in handles {
+            let _ = h.into_raw_handle();
+        }
+        let mut answer = [0; 52];
+        let (server, mut reply) = receive(conn, &mut answer, 1)?;
+        let binding = Binding::decode(&answer).map_err(|_| Error::Invalid)?;
+        if server.pid == 0
+            || Header::decode(&answer) != Ok(header)
+            || binding.generation == 0
+            || binding.launch == 0
+            || (Binding {
+                generation: 0,
+                launch: 0,
+                ..binding
+            }) != b
+        {
+            return Err(Error::AccessDenied);
+        }
+        let endpoint = reply.pop().ok_or(Error::Invalid)?;
+        channel_write(startup, &request, &[raw(&endpoint)])?;
+        let _ = endpoint.into_raw_handle();
+        Ok(Self {
+            connection,
+            server,
+            binding,
+        })
+    }
+
     pub fn reserve(view: Handle, until: u64) -> Result<(Self, OwnedHandle), Error> {
         let (conn, node) = ns::open_wait(view, PATH, 0, until).map_err(|_| Error::AccessDenied)?;
         let connection = own(conn);

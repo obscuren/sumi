@@ -4,10 +4,38 @@
 mod bundle;
 #[cfg(target_os = "sumi")]
 mod reader;
+#[cfg(target_os = "sumi")]
+fn component() -> Result<(), sumi_proto::Status> {
+    use sumi_proto::window::desktop::*;
+    let h = sumi_rt::bootstrap()
+        .take("component")
+        .ok_or(sumi_proto::BAD_MESSAGE)?;
+    let mut w = sumi_window::Window::join_component(h, "Admission", 160, 36)?;
+    if w.request_fullscreen(true).is_ok()
+        || w.role(OVERLAY, 0, 0).is_ok()
+        || w.role(PANEL, 0, 96).is_ok()
+        || w.observe(LIST, GEOMETRY | IDENTITY, 0, 0).is_ok()
+    {
+        return Err(sumi_proto::BAD_MESSAGE);
+    }
+    w.observe(LIST, GEOMETRY | TITLES, 0, 0)?;
+    w.destroy()
+}
+
 #[cfg(not(target_os = "sumi"))]
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
+    if std::os::sumi::startup::names()
+        .iter()
+        .any(|s| s == "component")
+    {
+        return if component().is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     if std::os::sumi::startup::names()
         .iter()
         .any(|s| s == "exchange")

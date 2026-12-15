@@ -1759,12 +1759,12 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
             if node.name == "windowtest" {
                 assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window", "/test/review"]);
                 // Shared launcher ceiling across both application jobs and the controller.
-                assert_eq!(exact(node.limits.frames), 5064);
+                assert_eq!(exact(node.limits.frames), 4920);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" {
                 assert!(live);
                 assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
-                assert_eq!(exact(node.limits.frames), 2304);
+                assert_eq!(exact(node.limits.frames), 2064);
             } else {
                 for keep in &node.ns {
                     assert!(!matches!(
@@ -1785,7 +1785,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
                 // Include both retained images, candidates and creator-side queues.
-                assert_eq!(exact(node.limits.frames), 11576);
+                assert_eq!(exact(node.limits.frames), 11960);
                 assert_eq!(exact(node.limits.kernel_bytes), 34 << 20);
                 holders += 1;
             } else {

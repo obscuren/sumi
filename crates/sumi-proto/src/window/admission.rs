@@ -1,6 +1,29 @@
 //! Private broker admission. One connection reserves one surface family.
 //! The launch binding is valid only for the lifetime of that connection.
 use crate::{BAD_MESSAGE, Header, Status};
+/// Issuer-only component reservations. The issuer authenticates the
+/// applicant and selects the profile. Four ends (session pair followed by
+/// surface pair) must accompany this operation. Their creator pays for
+/// queued data. No user manifest permission implies any of these profiles.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum Component {
+    Panel = 0x1320,
+    Tray = 0x1321,
+    Launcher = 0x1322,
+    Switcher = 0x1323,
+}
+impl Component {
+    pub const ALL: [Self; 4] = [Self::Panel, Self::Tray, Self::Launcher, Self::Switcher];
+
+    pub fn from_op(op: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| *c as u32 == op)
+    }
+}
+/// Request on the component's private startup channel. The request
+/// carries no choice of privilege or identity.
+pub const JOIN: u32 = 0x1324;
+
 pub const PATH: &str = "/admin/window/admission";
 pub const TAKE: u32 = 0x1301;
 pub const BIND: u32 = 0x1302;

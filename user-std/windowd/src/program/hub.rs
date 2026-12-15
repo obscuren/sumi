@@ -25,6 +25,7 @@ impl Drop for Barrier {
 
 use windowd::budget::Limits;
 struct Slot {
+    component: Option<Component>,
     owner: u64,
     #[cfg(feature = "desktop-tests")]
     kill_resize: bool,
@@ -122,6 +123,89 @@ impl Hub {
         self.retire(i);
         self.slots.swap_remove(i);
     }
+    fn normal(&self) -> usize {
+        self.slots.iter().filter(|s| s.component.is_none()).count()
+    }
+    fn component(
+        &mut self,
+        conn: u64,
+        header: Header,
+        stamp: Stamp,
+        msg: &[u8],
+        profile: Component,
+        handles: &[Handle],
+    ) -> Result<(Binding, Vec<Handle>), Status> {
+        // Only a private broker may select a profile. Do not look up a
+        // PID supplied by a shell process on an ordinary surface channel.
+        let mut incoming = Some(handles);
+        let result = (|| {
+            if header.flags != 0 || header.status != OK || header.txid == 0 || handles.len() != 4 {
+                return Err(BAD_MESSAGE);
+            }
+            if self.brokers.get(&conn) != Some(&stamp) {
+                return Err(from_error(Error::AccessDenied));
+            }
+            let b = Binding::decode(msg)?;
+            if b.pid == 0
+                || b.app == 0
+                || b.pid == stamp.pid
+                || b.app == stamp.app
+                || b.launch != 0
+                || b.generation != 0
+            {
+                return Err(BAD_MESSAGE);
+            }
+            if self
+                .slots
+                .iter()
+                .any(|s| s.owner == conn || s.binding.pid == b.pid || s.binding.app == b.app)
+            {
+                return Err(BUSY);
+            }
+            Limits::desktop().component(self.slots.iter().map(|s| s.component), profile)?;
+            self.seq = self
+                .seq
+                .checked_add(1)
+                .filter(|n| *n < windowd::family::ROOT_LIMIT)
+                .ok_or(sumi_proto::NO_SPACE)?;
+            let binding = Binding {
+                launch: self.seq,
+                generation: self.generation,
+                ..b
+            };
+            let ends = incoming.take().unwrap().try_into().unwrap();
+            let (client, endpoint) = Client::component(
+                self.port,
+                self.log,
+                binding,
+                self.pool.clone(),
+                profile,
+                ends,
+            )
+            .map_err(from_error)?;
+            self.slots.push(Slot {
+                component: Some(profile),
+                owner: conn,
+                binding,
+                scope: None,
+                proof: None,
+                client: Some(client),
+                #[cfg(feature = "desktop-tests")]
+                kill_resize: false,
+                #[cfg(feature = "desktop-tests")]
+                mode: 0,
+                #[cfg(feature = "desktop-tests")]
+                barrier: None,
+            });
+            Ok((binding, vec![endpoint]))
+        })();
+        if let Some(ends) = incoming {
+            for end in ends {
+                let _ = handle_close(*end);
+            }
+        }
+        result
+    }
     fn command(
         &mut self,
         conn: u64,
@@ -173,7 +257,7 @@ impl Hub {
                 } else {
                     self.requested.ok_or(NOT_FOUND)?
                 };
-                Limits::desktop().admit(self.slots.len())?;
+                Limits::desktop().admit(self.normal())?;
                 self.seq = self
                     .seq
                     .checked_add(1)
@@ -228,6 +312,7 @@ impl Hub {
                     handles.push(remote);
                 }
                 self.slots.push(Slot {
+                    component: None,
                     owner: conn,
                     #[cfg(feature = "desktop-tests")]
                     kill_resize: mode == KILL_READ && !self.slots.is_empty(),
@@ -311,7 +396,7 @@ impl Hub {
     }
     #[cfg(feature = "desktop-tests")]
     pub fn occupied(&self) -> bool {
-        !self.slots.is_empty() || self.requested.is_some()
+        self.normal() != 0 || self.requested.is_some()
     }
     fn apply(&mut self, mut f: impl FnMut(&mut Client) -> Result<(), Error>) {
         for i in 0..self.slots.len() {
@@ -454,7 +539,7 @@ impl Hub {
         {
             return;
         }
-        if Limits::desktop().admit(self.slots.len()).is_err() {
+        if Limits::desktop().admit(self.normal()).is_err() {
             let _ = debug_write(self.log, "application admission full");
             return;
         }
@@ -566,7 +651,7 @@ impl Handler for Hub {
             return Err(NOT_FOUND);
         }
         if o.from == self.broker_node {
-            if self.brokers.len() >= windowd::budget::CLIENTS {
+            if self.brokers.len() >= windowd::budget::SLOTS {
                 return Err(BUSY);
             }
             self.brokers.insert(o.conn, stamp);
@@ -599,11 +684,17 @@ impl Handler for Hub {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
-        for h in handles {
-            let _ = handle_close(*h);
+        let header = Header::decode(msg).ok();
+        let profile = header.and_then(|h| Component::from_op(h.ordinal));
+        if profile.is_none() {
+            for h in handles {
+                let _ = handle_close(*h);
+            }
         }
-        let h = Header::decode(msg).ok()?;
-        let result = if !handles.is_empty() || h.txid == 0 || h.flags != 0 || h.status != OK {
+        let h = header?;
+        let result = if let Some(c) = profile {
+            self.component(conn, h, info.stamp, msg, c, handles)
+        } else if !handles.is_empty() || h.txid == 0 || h.flags != 0 || h.status != OK {
             Err(BAD_MESSAGE)
         } else {
             Binding::decode(msg).and_then(|b| self.command(conn, h, info.stamp, b))

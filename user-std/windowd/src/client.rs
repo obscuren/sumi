@@ -6,7 +6,7 @@ use crate::interaction::{Action, Routing};
 use crate::outbox::Outbox;
 use crate::state::{Geometry, Image, Phase, Surface};
 use sumi_abi::MSG_MAX_HANDLES;
-use sumi_proto::window::admission::Binding;
+use sumi_proto::window::admission::{Binding, Component};
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
 use sumi_proto::{Header, window::*};
 use sumi_rt::{
@@ -250,6 +250,8 @@ impl Live {
 }
 
 pub struct Client {
+    component: Option<Component>,
+    supplied: Option<(Owned, Owned)>,
     pool: crate::budget::Copies,
     pub observer: crate::observe::Observer,
     pub binding: Binding,
@@ -278,7 +280,43 @@ impl Client {
     ) -> Result<(Self, Handle), Error> {
         let key = 4 + 2 * binding.launch;
         let (basic, other) = pair(port, key)?;
+        Ok(Self::from_pair(port, log, binding, pool, basic, other))
+    }
+    /// The caller passes ownership of both pairs, even on failure. Never
+    /// replace an invalid pair with a queue owned by the display service.
+    pub fn component(
+        port: Handle,
+        log: Handle,
+        binding: Binding,
+        pool: crate::budget::Copies,
+        profile: Component,
+        ends: [Handle; 4],
+    ) -> Result<(Self, Handle), Error> {
+        let [a, b, c, d] = ends.map(Owned);
+        wait_async(
+            a.0,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            port,
+            4 + 2 * binding.launch,
+        )?;
+        let (mut client, end) = Self::from_pair(port, log, binding, pool, a, b);
+        client.supplied = Some((c, d));
+        client.component = Some(profile);
+        client.observer.grants = crate::budget::grants(profile);
+        Ok((client, end))
+    }
+    fn from_pair(
+        port: Handle,
+        log: Handle,
+        binding: Binding,
+        pool: crate::budget::Copies,
+        basic: Owned,
+        other: Owned,
+    ) -> (Self, Handle) {
+        let key = 4 + 2 * binding.launch;
         let client = Self {
+            component: None,
+            supplied: None,
             pool,
             id: binding.launch,
             child: None,
@@ -299,7 +337,7 @@ impl Client {
         };
         let h = other.0;
         std::mem::forget(other);
-        Ok((client, h))
+        (client, h)
     }
     #[cfg(feature = "desktop-tests")]
     pub fn at_barrier(&self, after_submit: bool, require_resize: bool) -> bool {
@@ -403,7 +441,15 @@ impl Client {
         WAIT_FOREVER
     }
     fn install(&mut self, g: Geometry, title: String, seat: &SeatState) -> Result<Owned, Status> {
-        let (end, peer) = pair(self.port, self.key + 1).map_err(from_error)?;
+        let (end, peer) = if let Some(profile) = self.component {
+            crate::budget::check(profile, g)?;
+            let (a, b) = self.supplied.take().ok_or(BAD_MESSAGE)?;
+            wait_async(a.0, SIG_READABLE | SIG_PEER_CLOSED, self.port, self.key + 1)
+                .map_err(from_error)?;
+            (a, b)
+        } else {
+            pair(self.port, self.key + 1).map_err(from_error)?
+        };
 
         let mut s = Live {
             end,
@@ -456,7 +502,15 @@ impl Client {
         let mut endpoint = None;
         let mut bytes = match h.ordinal {
             Hello::OP if !self.hello => {
-                let welcome = Hello::decode(msg)?.negotiate(self.binding.generation)?;
+                let mut welcome = Hello::decode(msg)?.negotiate(self.binding.generation)?;
+                if self.component.is_some() {
+                    if welcome.features & (FEATURE_POLICY | desktop::FEATURE_DESKTOP)
+                        != FEATURE_POLICY | desktop::FEATURE_DESKTOP
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    welcome.features &= !(FEATURE_FULLSCREEN | FEATURE_FAMILY | FEATURE_SHAPE);
+                }
                 self.hello = true;
                 self.features = welcome.features;
                 wire(|b| welcome.encode(b))?
@@ -480,6 +534,8 @@ impl Client {
                     (l.width, l.height),
                 )?;
                 let mut child = Box::new(Client {
+                    component: None,
+                    supplied: None,
                     pool: self.pool.clone(),
                     binding: self.binding,
                     id,
@@ -508,15 +564,21 @@ impl Client {
                 if self.live.is_some() {
                     return Err(BUSY);
                 }
-                let mut g = Geometry::new((l.width, l.height), req.width, req.height)?;
+                let mut g = if let Some(profile) = self.component {
+                    crate::budget::initial(profile, (l.width, l.height), (req.width, req.height))?
+                } else {
+                    Geometry::new((l.width, l.height), req.width, req.height)?
+                };
                 g.policy = self.features & FEATURE_POLICY != 0;
-                let r = &mut g.content;
-                r.x =
-                    r.x.saturating_add(self.initial_offset.0)
-                        .min(l.width - r.w - 4);
-                r.y =
-                    r.y.saturating_add(self.initial_offset.1)
-                        .min(l.height - r.h - 4);
+                if self.component.is_none() {
+                    let r = &mut g.content;
+                    r.x =
+                        r.x.saturating_add(self.initial_offset.0)
+                            .min(l.width - r.w - 4);
+                    r.y =
+                        r.y.saturating_add(self.initial_offset.1)
+                            .min(l.height - r.h - 4);
+                }
                 let restore = self.saved.and_then(|s| s.seat(l)).filter(|_| g.policy);
                 if let Some(p) = restore {
                     g = p.geometry(g, false).ok_or(BAD_MESSAGE)?;
@@ -620,6 +682,12 @@ impl Client {
                             &q,
                             s.state.geometry,
                         )
+                        .and_then(|g| {
+                            if let Some(profile) = self.component {
+                                crate::budget::check(profile, g)?;
+                            }
+                            Ok(g)
+                        })
                     }) {
                         Ok(g) => {
                             s.configure(g)?;
@@ -888,6 +956,9 @@ impl Client {
             return Ok(());
         };
         if let Some(g) = desk.placements.remove(&self.id) {
+            if let Some(profile) = self.component {
+                crate::budget::check(profile, g).map_err(|_| Error::Invalid)?;
+            }
             s.configure(g)?;
         }
         let key = desk.focused(s.state.id);

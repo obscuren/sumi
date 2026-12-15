@@ -74,6 +74,45 @@ pub struct Window {
 }
 
 impl Window {
+    /// Join through the private startup channel supplied by the session.
+    /// No role, PID or grant is chosen by this call. Both pairs are
+    /// charged to this job and the ordinary window API takes over.
+    /// The caller retains the startup channel.
+    pub fn join_component(startup: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        use sumi_proto::window::admission::JOIN;
+        let pair = || {
+            sumi_rt::channel_create()
+                .map(|(a, b)| [Owned(a), Owned(b)])
+                .map_err(from_error)
+        };
+        let [a, b] = pair()?;
+        let [c, d] = pair()?;
+        let mut bytes = [0; 16];
+        let mut request = Header::new(JOIN);
+        request.txid = 1;
+        request.encode(&mut bytes)?;
+        channel_write(startup, &bytes, &[a.0, b.0, c.0, d.0]).map_err(from_error)?;
+        std::mem::forget((a, b, c, d));
+        wait_one(
+            startup,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(TIMEOUT),
+        )
+        .map_err(from_error)?;
+        let mut recv = [Handle(0)];
+        let mut info = MsgInfo::default();
+        channel_read(startup, &mut bytes, &mut recv, &mut info).map_err(from_error)?;
+        let end = (info.handles == 1)
+            .then(|| Owned(recv[0]))
+            .ok_or(BAD_MESSAGE)?;
+        let header = Header::decode(&bytes[..info.bytes as usize])?;
+        if header != request || info.stamp.pid == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        let endpoint = end.0;
+        std::mem::forget(end);
+        Self::connect(endpoint, title, w, h)
+    }
     /// Takes ownership of a reserved endpoint, including on failure.
     pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
         Self::open(endpoint, title, w, h, false)

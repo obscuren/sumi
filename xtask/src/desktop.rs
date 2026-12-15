@@ -875,6 +875,10 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
+                text: "component queues and three lease lifetimes verified",
+            },
+            Expect {
+                tag: "appd",
                 text: "Fude app commands and background discovery passed",
             },
             Expect {

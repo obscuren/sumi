@@ -49,6 +49,14 @@ struct Task {
 }
 impl Task {
     fn start(view: Handle, parent: Handle, window: Option<OwnedHandle>) -> Check<Self> {
+        Self::launch(view, parent, window, "exchange")
+    }
+    fn launch(
+        view: Handle,
+        parent: Handle,
+        window: Option<OwnedHandle>,
+        channel_name: &str,
+    ) -> Check<Self> {
         let program = if window.is_some() {
             "/boot/bin/gallery"
         } else {
@@ -77,7 +85,7 @@ impl Task {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .handle("ns", narrow)
-            .handle("exchange", own(right))
+            .handle(channel_name, own(right))
             .job(own(handle_duplicate(j, JOB_RIGHTS).map_err(err)?));
         if let Some(window) = window {
             c.handle("window", window);
@@ -126,6 +134,21 @@ impl Task {
         wait_one(Handle(self.child.process()), SIG_EXITED, until()).map_err(err)?;
         require(self.child.wait().map_err(err)?.success())
     }
+}
+pub(super) fn components(view: Handle, parent: Handle) -> Check<()> {
+    use sumi_proto::window::admission::Component;
+    let mut previous = None;
+    for _ in 0..3 {
+        let task = Task::launch(view, parent, None, "component")?;
+        let lease = Lease::component(view, raw(&task.h), task.owner, Component::Panel, until())
+            .map_err(err)?;
+        require(lease.scope(0, until()).is_err())?;
+        require(previous != Some(lease.identity()))?;
+        previous = Some(lease.identity());
+        task.join()?;
+        lease.release(until()).map_err(err)?;
+    }
+    Ok(())
 }
 fn invoke(reader: &mut Task, route: &mut Route, app: &Task, lease: &Lease) -> Check<()> {
     let active = || {
