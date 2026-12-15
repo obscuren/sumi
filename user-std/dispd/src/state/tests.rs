@@ -477,6 +477,7 @@ fn unseen_from_the_log_screen_only() {
 
 mod borrow;
 
+mod login;
 mod prompt;
 
 #[test]

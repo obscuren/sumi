@@ -127,7 +127,7 @@ impl State {
                 None => return NOT_FOUND,
             }
         };
-        if n == super::DESKTOP && self.reviewing() {
+        if n == super::DESKTOP && (self.reviewing() || self.protected()) {
             return BUSY;
         }
         let waiting: usize = self.screens.iter().map(|s| s.boxes.len()).sum();

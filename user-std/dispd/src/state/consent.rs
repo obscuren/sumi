@@ -316,7 +316,12 @@ impl State {
         self.present_review(Consent::picker(q, self.whole(), cell))
     }
     fn present_review(&mut self, form: Option<Consent>) -> Result<(), Status> {
-        if self.front != DESKTOP || !self.has_desktop() || self.boxed(DESKTOP) || self.reviewing() {
+        if self.protected()
+            || self.front != DESKTOP
+            || !self.has_desktop()
+            || self.boxed(DESKTOP)
+            || self.reviewing()
+        {
             return Err(BUSY);
         }
         self.consent = Some(form.ok_or(UNSUPPORTED)?);

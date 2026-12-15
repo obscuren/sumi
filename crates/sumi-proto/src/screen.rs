@@ -34,6 +34,7 @@
 //! Esc, by [`PromptReply`]; `NOT_FOUND` for a ticket no attached screen has, `BUSY` if too many
 //! boxes wait already.
 
+pub mod login;
 use alloc::vec::Vec;
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};

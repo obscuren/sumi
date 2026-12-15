@@ -56,6 +56,8 @@ mod borrow;
 mod consent;
 pub use consent::Consent;
 mod desktop;
+mod greeter;
+pub use greeter::{Form, Phase};
 mod prompt;
 mod startup;
 pub use desktop::DESKTOP;
@@ -271,6 +273,7 @@ pub struct State {
     config: Config,
     screens: [Screen; SLOTS.len()],
     desktop: desktop::Desktop,
+    gate: Option<greeter::Gate>,
     startup: startup::Startup,
     consent: Option<Consent>,
     front: u8,
@@ -298,6 +301,7 @@ impl State {
             config,
             screens: Default::default(),
             desktop: Default::default(),
+            gate: None,
             startup: Default::default(),
             consent: None,
             front: 1,
@@ -381,6 +385,9 @@ impl State {
 
     /// Screen `n`'s mark: `Admin` while an admin box is shown on it.
     pub fn mark(&self, n: u8) -> Mark {
+        if n == DESKTOP && self.protected() {
+            return Mark::Login;
+        }
         match self.screen(n) {
             Some(s) if !s.boxes.is_empty() => Mark::Admin,
             Some(s) => s.mark,
@@ -390,6 +397,9 @@ impl State {
 
     /// Screen `n`'s user (empty: none).
     pub fn user(&self, n: u8) -> &str {
+        if n == DESKTOP {
+            return self.login_user().unwrap_or("");
+        }
         self.screen(n).map_or("", |s| s.user.as_str())
     }
 
@@ -505,6 +515,9 @@ impl State {
         self.last_ns = e.time_ns;
         let boxed = self.boxed(self.front) || self.reviewing();
         if e.kind != input::KEY {
+            if self.front == DESKTOP && self.protected() {
+                return;
+            }
             if e.kind == input::BUTTON {
                 if !(1..=3).contains(&e.code) {
                     return;
@@ -571,6 +584,10 @@ impl State {
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
                     }
+                    return;
+                }
+                if self.login_key(e) {
+                    self.hold(e.code, None);
                     return;
                 }
                 if self.start_deadline().is_some() && !boxed {
@@ -719,6 +736,9 @@ impl State {
                     event: Event::Lost,
                 });
             }
+        }
+        if old == DESKTOP {
+            self.interrupt_login();
         }
         self.front = n;
         if n == DESKTOP || old == DESKTOP {

@@ -78,7 +78,7 @@ impl State {
             epoch: self.desktop.epoch,
             foreground,
             watch: self.watch(),
-            enabled: foreground && !self.boxed(DESKTOP) && !self.reviewing(),
+            enabled: foreground && !self.protected() && !self.boxed(DESKTOP) && !self.reviewing(),
         })
     }
     /// With a new decoder, a typematic make may be tagged as a press.
@@ -98,6 +98,7 @@ impl State {
         self.device_lost();
     }
     pub fn device_lost(&mut self) {
+        self.interrupt_login();
         self.cancel_start();
         self.cancel_review();
         self.release_held(self.front, self.last_ns);
@@ -121,7 +122,7 @@ impl State {
         d.changed = true;
     }
     pub(super) fn desktop_input(&mut self, e: ScreenInput) {
-        if !self.boxed(DESKTOP) && !self.reviewing() {
+        if !self.protected() && !self.boxed(DESKTOP) && !self.reviewing() {
             if self.desktop.input.len() >= MAX_INPUTS {
                 self.input_lost();
             } else {

@@ -1,0 +1,281 @@
+//! Seat-local login and lock. No typed byte enters the window input
+//! queue. A successful response is useful only on this connection, for
+//! the current unbroken interaction, and while F6 is still in front.
+use super::*;
+use crate::keys::usage;
+use sumi_input::layout::{Layout, Mods};
+use sumi_proto::{
+    accounts::{NAME_LEN_MAX, PASSWORD_MAX},
+    screen::{
+        login::{CAP, Kind, Message},
+        mods,
+    },
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const IDLE: u64 = 60_000_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Offline,
+    Entry,
+    Checking,
+    Refused,
+    Open,
+    Locking,
+    Confirm,
+    Ending,
+}
+pub struct Form<'a> {
+    pub name: &'a str,
+    pub phase: Phase,
+    pub dots: usize,
+    pub password: bool,
+    pub locked: bool,
+}
+pub(super) struct Gate {
+    serial: u64,
+    phase: Phase,
+    user: Option<String>,
+    name: Zeroizing<String>,
+    secret: Zeroizing<String>,
+    password: bool,
+    armed: bool,
+    dirty: bool,
+    until: Option<u64>,
+    next: Option<Kind>,
+}
+impl Gate {
+    fn new() -> Self {
+        Self {
+            serial: 0,
+            phase: Phase::Offline,
+            user: None,
+            name: Zeroizing::new(String::with_capacity(NAME_LEN_MAX)),
+            secret: Zeroizing::new(String::with_capacity(PASSWORD_MAX)),
+            password: false,
+            armed: false,
+            dirty: true,
+            until: None,
+            next: None,
+        }
+    }
+    fn enter(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.secret.zeroize();
+        self.until = None;
+        self.armed = false;
+        self.dirty = true;
+        self.password = self.user.is_some();
+        if self.user.is_none() {
+            self.name.zeroize();
+        }
+    }
+    fn interrupt(&mut self) {
+        self.armed = false;
+        self.dirty = true;
+        match self.phase {
+            Phase::Checking => {
+                self.next = Some(Kind::Cancel);
+                self.enter(Phase::Entry);
+            }
+            Phase::Refused | Phase::Entry => self.enter(Phase::Entry),
+            Phase::Confirm => self.enter(Phase::Open),
+            _ => {}
+        }
+    }
+    fn request(&mut self, kind: Kind, phase: Phase) {
+        let Some(n) = self.serial.checked_add(1) else {
+            self.enter(Phase::Offline);
+            return;
+        };
+        self.serial = n;
+        self.next = Some(kind);
+        self.phase = phase;
+        self.until = None;
+        self.armed = false;
+        self.dirty = true;
+    }
+    fn key(&mut self, code: u16, held: u16, now: u64) {
+        if !self.armed {
+            return;
+        }
+        if self.phase == Phase::Confirm {
+            match code {
+                usage::ESCAPE => self.enter(Phase::Open),
+                usage::ENTER | usage::KP_ENTER => self.request(Kind::Logout, Phase::Ending),
+                _ => {}
+            }
+            return;
+        }
+        if !matches!(self.phase, Phase::Entry | Phase::Refused) {
+            return;
+        }
+        self.phase = Phase::Entry;
+        self.dirty = true;
+        if held & (mods::CTRL | mods::ALT | mods::SUPER) != 0 {
+            return;
+        }
+        self.until = Some(now.saturating_add(IDLE));
+        match code {
+            usage::ESCAPE => self.enter(Phase::Entry),
+            0x2b if self.user.is_none() => self.password = !self.password,
+            usage::ENTER | usage::KP_ENTER => {
+                if self.user.is_none() && self.name.is_empty() {
+                    self.password = false;
+                } else if self.password {
+                    self.request(Kind::Verify, Phase::Checking)
+                } else {
+                    self.password = true;
+                }
+            }
+            _ => {
+                let (s, max) = if self.password {
+                    (&mut self.secret, PASSWORD_MAX)
+                } else if self.user.is_none() {
+                    (&mut self.name, NAME_LEN_MAX)
+                } else {
+                    return;
+                };
+                if code == usage::BACKSPACE {
+                    s.pop();
+                    return;
+                }
+                let shift = if held & mods::SHIFT != 0 {
+                    Mods::SHIFT
+                } else {
+                    Mods::NONE
+                };
+                if let Some(c) = Layout::by_name("us").and_then(|l| l.char_for(code, shift))
+                    && !c.is_control()
+                    && s.len() + c.len_utf8() <= max
+                {
+                    s.push(c);
+                }
+            }
+        }
+    }
+}
+impl State {
+    pub fn require_login(&mut self) {
+        self.gate = Some(Gate::new());
+        self.reset_desktop();
+    }
+    pub fn protected(&self) -> bool {
+        self.gate.as_ref().is_some_and(|g| g.phase != Phase::Open)
+    }
+    pub fn login_user(&self) -> Option<&str> {
+        self.gate.as_ref()?.user.as_deref()
+    }
+    pub fn login_deadline(&self) -> Option<u64> {
+        self.gate.as_ref()?.until
+    }
+    pub fn poll_login(&mut self, now: u64) {
+        if self.login_deadline().is_some_and(|t| t <= now) {
+            self.interrupt_login();
+        }
+    }
+    pub fn form(&self) -> Option<Form<'_>> {
+        let g = self.gate.as_ref()?;
+        (self.front == DESKTOP && g.phase != Phase::Open && g.dirty).then(|| Form {
+            name: g.user.as_deref().unwrap_or(&g.name),
+            phase: g.phase,
+            dots: g.secret.chars().count(),
+            password: g.password,
+            locked: g.user.is_some(),
+        })
+    }
+    pub fn login_painted(&mut self) {
+        if let Some(g) = self.gate.as_mut()
+            && self.front == DESKTOP
+        {
+            g.armed = true;
+            g.dirty = false;
+        }
+    }
+    pub(super) fn interrupt_login(&mut self) {
+        if let Some(g) = self.gate.as_mut() {
+            g.interrupt()
+        }
+    }
+    pub(super) fn login_key(&mut self, e: &InputEvent) -> bool {
+        if self.front != DESKTOP {
+            return false;
+        }
+        let held = self.mods.bits();
+        let Some(g) = self.gate.as_mut() else {
+            return false;
+        };
+        let previous = g.phase;
+        if g.phase == Phase::Open {
+            if held != mods::CTRL | mods::ALT {
+                return false;
+            }
+            match e.code {
+                0x0f => g.request(Kind::Lock, Phase::Locking),
+                0x14 => g.enter(Phase::Confirm),
+                _ => return false,
+            }
+        } else {
+            g.key(e.code, held, e.time_ns);
+        }
+        if previous != g.phase
+            && matches!(
+                g.phase,
+                Phase::Confirm | Phase::Locking | Phase::Ending | Phase::Open
+            )
+        {
+            self.cancel_review();
+            self.cancel_desktop_boxes();
+            self.reset_desktop();
+            self.out.push(Action::Clear);
+            self.out.push(Action::Row);
+        }
+        true
+    }
+    pub fn login_message(&mut self, buf: &mut [u8; CAP]) -> Result<Option<usize>, Status> {
+        let Some(g) = self.gate.as_mut() else {
+            return Ok(None);
+        };
+        let Some(kind) = g.next.take() else {
+            return Ok(None);
+        };
+        let mut m = Message::signal(kind, g.serial);
+        if kind == Kind::Verify {
+            m.name = g.user.as_deref().unwrap_or(&g.name);
+            m.secret = g.secret.as_bytes();
+        }
+        let result = m.encode(buf);
+        g.secret.zeroize();
+        g.name.zeroize();
+        result.map(Some)
+    }
+    pub fn login_reply(&mut self, m: Message<'_>) -> Result<bool, Status> {
+        let g = self.gate.as_mut().ok_or(sumi_proto::UNAVAILABLE)?;
+        if m.serial != g.serial {
+            return Ok(false);
+        }
+        match (g.phase, m.kind) {
+            (Phase::Offline, Kind::Ready) => g.enter(Phase::Entry),
+            (Phase::Checking, Kind::Refused) => g.enter(Phase::Refused),
+            (Phase::Checking, Kind::Accepted)
+                if self.front == DESKTOP && g.user.as_deref().is_none_or(|u| u == m.name) =>
+            {
+                g.user = Some(m.name.to_owned());
+                g.enter(Phase::Open);
+            }
+            (Phase::Locking, Kind::Locked) => g.enter(Phase::Entry),
+            (_, Kind::Ended) => {
+                g.user = None;
+                g.enter(Phase::Entry);
+            }
+            _ => return Ok(false),
+        }
+        self.reset_desktop();
+        if self.front == DESKTOP {
+            self.out.push(Action::Clear);
+            self.out.push(Action::Row);
+        }
+        Ok(true)
+    }
+}
