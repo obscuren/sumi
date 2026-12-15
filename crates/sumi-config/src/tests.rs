@@ -1763,7 +1763,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" {
                 assert!(live);
-                assert_eq!(node.ns, ["/boot", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
+                assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
                 assert_eq!(exact(node.limits.frames), 1792);
             } else {
                 for keep in &node.ns {

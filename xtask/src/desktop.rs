@@ -739,6 +739,10 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
+                text: "Fude app commands and background discovery passed",
+            },
+            Expect {
+                tag: "appd",
                 text: "typed exports, cold action and quit passed",
             },
             Pause(200),

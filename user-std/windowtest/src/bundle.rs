@@ -54,7 +54,7 @@ fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {
     while d.poll().is_some() {}
     c.register_actions(
         &d,
-        Intent::Quit.bit(),
+        Intent::Quit.bit() | Intent::Reopen.bit(),
         vec![Method {
             name: "double".into(),
             arguments: vec![Type::Integer],
@@ -62,8 +62,18 @@ fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {
             policy: Caller::User,
         }],
     )?;
-    for _ in 0..2 {
+    let mut count = 0;
+    loop {
         let w = c.receive(until)?;
+        match w.intent {
+            Intent::Quit if count == 2 => return c.complete(w.request, Reply::Handled),
+            Intent::Reopen => {
+                c.complete(w.request, Reply::Handled)?;
+                continue;
+            }
+            Intent::Action if count < 2 => count += 1,
+            _ => return Err(Error::Invalid),
+        }
         let a = c.invocation(w, until)?;
         check(a.caller == Caller::User && a.call.name == "double" && a.document.is_none())?;
         let [Value::Integer(x)] = a.call.arguments.as_slice() else {
@@ -79,9 +89,6 @@ fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {
             None,
         )?;
     }
-    let w = c.receive(until)?;
-    check(w.intent == Intent::Quit)?;
-    c.complete(w.request, Reply::Handled)
 }
 pub fn run() -> Result<(), Error> {
     use std::os::sumi::startup;

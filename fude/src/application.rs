@@ -1,0 +1,459 @@
+//! Typed I2 commands. Only the shell started with the session's issuer
+//! can reach appd. The endpoint stays in this process.
+use sumi_proto::app::{
+    Instance, Intent,
+    action::{Body, Call, MAX, MAX_ARGS, Message, Value},
+    consent::{BACKGROUND, GEOMETRY, OVERLAY},
+    control::{Answer, Open, ResultCode as Code},
+    permissions::{Operation, Query, Record},
+};
+const NONE: Instance = Instance {
+    session: 0,
+    serial: 0,
+};
+const USAGE: &str = "app list --running | run NAME | activate NAME | quit NAME | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
+fn directory(s: &str) -> Result<String, String> {
+    let s = s.strip_suffix(".app").unwrap_or(s);
+    if s.is_empty()
+        || s.len() > 251
+        || s.starts_with('.')
+        || s.contains(['/', '\\'])
+        || s.chars().any(char::is_control)
+    {
+        return Err("invalid bundle name".into());
+    }
+    Ok(format!("{s}.app"))
+}
+fn value(s: &str) -> Result<Value, String> {
+    if let Some(v) = s.strip_prefix("str=") {
+        return Ok(Value::String(v.into()));
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    match s {
+        "true" | "false" => Ok(Value::Boolean(s == "true")),
+        _ if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) => s
+            .parse()
+            .map(Value::Integer)
+            .map_err(|_| "invalid integer".into()),
+        _ => Ok(Value::String(s.into())),
+    }
+}
+fn scopes(bits: u16) -> String {
+    let names = [
+        (OVERLAY, "overlay"),
+        (GEOMETRY, "geometry"),
+        (BACKGROUND, "desktop"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, name)| (bits & bit != 0).then_some(name))
+    .collect::<Vec<_>>();
+    if names.is_empty() {
+        "-".into()
+    } else {
+        names.join(",")
+    }
+}
+fn safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+enum Reply {
+    Answer(Answer),
+    Action(Message),
+    Record(Vec<u8>),
+}
+struct Client<F> {
+    serial: u64,
+    exchange: F,
+}
+impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
+    fn ask(
+        &mut self,
+        encode: impl FnOnce(u64, &mut [u8]) -> Result<usize, sumi_proto::Status>,
+    ) -> Result<Reply, String> {
+        let id = self.serial.checked_add(1).ok_or("session expired")?;
+        let mut b = vec![0; MAX];
+        let n = encode(id, &mut b).map_err(|_| "invalid or oversized request")?;
+        self.serial = id;
+        let response = (self.exchange)(&b[..n])?;
+        if let Ok(a) = Answer::decode(&response)
+            && a.serial == id
+        {
+            return Ok(Reply::Answer(a));
+        }
+        if let Ok(m) = Message::decode(&response, 0)
+            && m.serial == id
+        {
+            return Ok(Reply::Action(m));
+        }
+        if let Ok(r) = Record::decode(&response)
+            && r.serial == id
+        {
+            return Ok(Reply::Record(response));
+        }
+        Err("invalid broker reply, outcome unknown".into())
+    }
+    fn action(&mut self, target: Instance, body: Body) -> Result<Reply, String> {
+        self.ask(|serial, b| {
+            Message {
+                serial,
+                target,
+                body,
+            }
+            .encode(b)
+        })
+    }
+    fn each(&mut self, mut visit: impl FnMut(Instance, &str, bool, bool)) -> Result<(), String> {
+        for n in 0..=32 {
+            match self.action(NONE, Body::List(n))? {
+                Reply::Answer(a) if a.result == Code::Stale => return Ok(()),
+                Reply::Action(Message {
+                    target,
+                    body:
+                        Body::Running {
+                            directory,
+                            background,
+                            ready,
+                        },
+                    ..
+                }) => visit(target, &directory, background, ready),
+                other => return Err(failure(other)),
+            }
+        }
+        Err("running list changed".into())
+    }
+    fn execute(&mut self, args: &[String]) -> Result<String, String> {
+        use std::fmt::Write;
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut out = String::new();
+        match args.as_slice() {
+            ["list", "--running"] => self.each(|id, name, bg, ready| {
+                let _ = writeln!(
+                    out,
+                    "{} {} {} {}",
+                    id.serial,
+                    safe(name),
+                    if bg { "background" } else { "foreground" },
+                    if ready { "ready" } else { "starting" }
+                );
+            })?,
+            [verb @ ("run" | "activate" | "quit"), name] => {
+                let directory = directory(name)?;
+                let intent = match *verb {
+                    "run" => Intent::Launch,
+                    "activate" => Intent::Reopen,
+                    _ => Intent::Quit,
+                };
+                match self.ask(|serial, b| {
+                    Open {
+                        serial,
+                        target: 0,
+                        directory: &directory,
+                        intent,
+                    }
+                    .encode(b)
+                })? {
+                    Reply::Answer(a) if a.result == Code::Handled => {
+                        out = format!("{}\n", a.instance)
+                    }
+                    other => return Err(failure(other)),
+                }
+            }
+            ["actions", name] => {
+                let directory = directory(name)?;
+                let mut choices = Vec::new();
+                self.each(|id, d, _, ready| {
+                    if d == directory && ready {
+                        choices.push(id)
+                    }
+                })?;
+                let [target] = choices.as_slice() else {
+                    return Err("need one ready instance".into());
+                };
+                for n in 0..=64 {
+                    match self.action(*target, Body::Describe(n))? {
+                        Reply::Answer(a) if a.result == Code::Unsupported => break,
+                        Reply::Action(Message {
+                            target: id,
+                            body: Body::Description { method, label },
+                            ..
+                        }) if *target == id => {
+                            let _ = writeln!(
+                                out,
+                                "{} {:?} -> {:?}  {}",
+                                method.name,
+                                method.arguments,
+                                method.result,
+                                safe(&label)
+                            );
+                        }
+                        other => return Err(failure(other)),
+                    }
+                }
+            }
+            ["send", name, method, rest @ ..] if rest.len() <= MAX_ARGS => {
+                let call = Call {
+                    name: (*method).into(),
+                    arguments: rest.iter().map(|s| value(s)).collect::<Result<_, _>>()?,
+                };
+                match self.action(
+                    NONE,
+                    Body::Send {
+                        directory: directory(name)?,
+                        call,
+                    },
+                )? {
+                    Reply::Action(Message {
+                        body: Body::Result(v),
+                        ..
+                    }) => match v {
+                        Value::Unit => (),
+                        Value::String(s) => out = format!("{}\n", safe(&s)),
+                        Value::Integer(i) => out = format!("{i}\n"),
+                        Value::Boolean(b) => out = format!("{b}\n"),
+                        Value::Document => return Err("document requires a receiver".into()),
+                    },
+                    other => return Err(failure(other)),
+                }
+            }
+            ["permissions"] | ["reset", _, _] => {
+                let reset = if args.len() == 3 {
+                    Some((
+                        directory(args[1])?,
+                        match args[2] {
+                            "overlay" => OVERLAY,
+                            "geometry" => GEOMETRY,
+                            "desktop" => BACKGROUND,
+                            _ => return Err("expected overlay, geometry or desktop".into()),
+                        },
+                    ))
+                } else {
+                    None
+                };
+                let mut identity = None;
+                for index in 0..=1024 {
+                    match self.ask(|serial, b| {
+                        Query {
+                            serial,
+                            op: Operation::List(index),
+                        }
+                        .encode(b)
+                    })? {
+                        Reply::Answer(a) if a.result == Code::Stale => break,
+                        Reply::Record(bytes) => {
+                            let r = Record::decode(&bytes).map_err(|_| "bad record")?;
+                            if let Some((name, _)) = &reset {
+                                if name == r.directory && identity.replace(r.identity).is_some() {
+                                    return Err("ambiguous installation".into());
+                                }
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "{} {} allowed={} denied={} live={}",
+                                    if r.system { "system" } else { "home" },
+                                    safe(r.directory),
+                                    scopes(r.allowed),
+                                    scopes(r.denied),
+                                    scopes(r.live)
+                                );
+                            }
+                        }
+                        other => return Err(failure(other)),
+                    }
+                }
+                if let Some((_, bits)) = reset {
+                    let id = identity.ok_or("installation unavailable")?;
+                    match self.ask(|serial, b| {
+                        Query {
+                            serial,
+                            op: Operation::Reset(id, bits),
+                        }
+                        .encode(b)
+                    })? {
+                        Reply::Answer(a) if a.result == Code::Reset => (),
+                        other => return Err(failure(other)),
+                    }
+                }
+            }
+            _ => return Err(USAGE.into()),
+        }
+        Ok(out)
+    }
+}
+fn failure(reply: Reply) -> String {
+    match reply {
+        Reply::Answer(a) => format!("{:?}", a.result),
+        _ => "unexpected broker reply".into(),
+    }
+}
+#[cfg(target_os = "sumi")]
+pub(crate) fn execute(args: &[String]) -> Result<String, String> {
+    use std::{
+        os::sumi::{
+            handle::{AsRawHandle, OwnedHandle},
+            startup,
+        },
+        sync::{Mutex, OnceLock},
+    };
+    use sumi_rt::{
+        Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write,
+        deadline_after, handle_close, wait_one,
+    };
+    struct Issuer {
+        channel: OwnedHandle,
+        serial: u64,
+        stamp: Option<sumi_proto::Stamp>,
+    }
+    static SESSION: OnceLock<Mutex<Option<Issuer>>> = OnceLock::new();
+    let mut slot = SESSION
+        .get_or_init(|| {
+            Mutex::new(startup::take("app-issuer").map(|channel| Issuer {
+                channel,
+                serial: 0,
+                stamp: None,
+            }))
+        })
+        .lock()
+        .map_err(|_| "session unavailable")?;
+    let issuer = slot.as_mut().ok_or("no authorised desktop session")?;
+    let mut failed = false;
+    let mut client = Client {
+        serial: issuer.serial,
+        exchange: |bytes: &[u8]| -> Result<Vec<u8>, String> {
+            failed = true;
+            let h = Handle(issuer.channel.as_raw_handle());
+            channel_write(h, bytes, &[]).map_err(|_| "cannot send to desktop")?;
+            let unknown = "desktop connection lost, outcome unknown";
+            wait_one(
+                h,
+                SIG_READABLE | SIG_PEER_CLOSED,
+                deadline_after(125_000_000_000),
+            )
+            .map_err(|_| unknown)?;
+            let mut b = vec![0; MAX];
+            let mut info = MsgInfo::default();
+            let mut handles = [Handle(0)];
+            channel_read(h, &mut b, &mut handles, &mut info).map_err(|_| unknown)?;
+            if info.handles == 1 {
+                let _ = handle_close(handles[0]);
+            }
+            if info.stamp.pid == 0 || issuer.stamp.is_some_and(|s| s != info.stamp) {
+                return Err("desktop session changed".into());
+            }
+            issuer.stamp = Some(info.stamp);
+            failed = false;
+            if info.handles != 0 {
+                return Err("document results require a file receiver".into());
+            }
+            b.truncate(info.bytes as usize);
+            Ok(b)
+        },
+    };
+    let result = client.execute(args);
+    issuer.serial = client.serial;
+    if failed {
+        *slot = None
+    }
+    result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn words(s: &[&str]) -> Vec<String> {
+        s.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn typed_arguments_are_data_and_text_cannot_control_the_terminal() {
+        let mut c = Client {
+            serial: 13,
+            exchange: |b: &[u8]| {
+                let m = Message::decode(b, 0).unwrap();
+                assert_eq!(m.serial, 14);
+                assert_eq!(m.target, NONE);
+                assert_eq!(
+                    m.body,
+                    Body::Send {
+                        directory: "Meter.app".into(),
+                        call: Call {
+                            name: "mix".into(),
+                            arguments: vec![
+                                Value::Integer(-7),
+                                Value::Boolean(true),
+                                Value::String("42".into()),
+                                Value::String("$(run)".into())
+                            ]
+                        }
+                    }
+                );
+                let mut b = vec![0; MAX];
+                let n = Message {
+                    serial: m.serial,
+                    target: Instance {
+                        session: 1,
+                        serial: 9,
+                    },
+                    body: Body::Result(Value::String("\x1b[2J\n".into())),
+                }
+                .encode(&mut b)
+                .unwrap();
+                b.truncate(n);
+                Ok(b)
+            },
+        };
+        let s = c
+            .execute(&words(&[
+                "send", "Meter", "mix", "-7", "true", "str=42", "$(run)",
+            ]))
+            .unwrap();
+        assert_eq!(s, "\\u{1b}[2J\\n\n");
+    }
+    #[test]
+    fn invalid_commands_send_nothing() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |_: &[u8]| panic!("unexpected message"),
+        };
+        for args in [
+            &["run", "../bad"][..],
+            &["reset", "Notes", "all"],
+            &["send", "A", "Bad"],
+            &["send", "A", "open", "9223372036854775808"],
+            &["send", "A", "open", &"a".repeat(4097)],
+        ] {
+            assert!(c.execute(&words(args)).is_err());
+        }
+    }
+    #[test]
+    fn uncertain_results_are_never_retried() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |b: &[u8]| {
+                let o = Open::decode(b, 0).unwrap();
+                assert_eq!(o.intent, Intent::Reopen);
+                assert_eq!(o.serial, 1);
+                let mut buf = vec![0; MAX];
+                let n = Answer {
+                    serial: 1,
+                    instance: 2,
+                    result: Code::Uncertain,
+                }
+                .encode(&mut buf)
+                .unwrap();
+                buf.truncate(n);
+                Ok(buf)
+            },
+        };
+        assert_eq!(
+            c.execute(&words(&["activate", "A.app"])),
+            Err("Uncertain".into())
+        );
+        assert_eq!(c.serial, 1);
+    }
+}

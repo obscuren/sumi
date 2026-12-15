@@ -296,7 +296,7 @@ Sumi builds.
    results, target and caller policies on both sides. Test unexported
    commands, ambiguous target, early exit, cancellation and uncertain
    completion. Keep I3 unadvertised.
-2. [ ] Exercise the `app` tool in Fude for running and background instances,
+2. [x] Exercise the `app` tool in Fude for running and background instances,
    activate, send and quit. Compare authorised and unauthorised callers.
    Preserve direct unbundled launches and the separate authorisation
    requirement for other consoles.
@@ -315,6 +315,32 @@ The 1920×1200 run also includes cleanup of abandoned action-only launches.
 Host checks passed 99 protocol, 29 broker and ten dispatcher tests including
 ambiguous targeting, cancellation before dispatch and death after dispatch.
 Both Sumi builds passed along with scoped Clippy. I3 remains unavailable.
+
+**E2 checkpoint.** Fude provides the Sumi-only `app` builtin. Only a
+shell started with the private `app-issuer` endpoint can issue commands.
+The shell serializes exchanges and binds replies to the first broker stamp.
+It passes no issuer handle on to executables. Typed input accepts booleans,
+integers and strings. Use `str=42` to send the text 42. A file path cannot
+stand in for a document. File results require a separate receiver. An
+uncertain result is never retried. Examples for an authorised shell follow.
+
+    app run Notes
+    app list --running
+    app actions Meter
+    app send Meter double 21
+    app activate Meter
+    app permissions
+    app reset Meter geometry
+    app quit Meter
+
+The 1280×800 guest and reboot passed. Two real Fude jobs ran with empty
+file views under the same test UID. The unbound one refused enumeration.
+The issuer saw the live background entry, discovered just the registered
+action, got 42 and −14, activated, inspected, reset and quit. No console
+login was granted this authority. The isolated test supervisor now has
+/bin to start Fude, one extra process slot and five more threads under its
+existing memory ceiling. An authenticated Suzuri shell receives its
+connection in 9.9. The host Fude suite passed 172 tests.
 
 ## Failure and rollback
 
