@@ -1619,3 +1619,79 @@ fn a_rewind_whose_supersede_is_refused_changes_nothing() {
     assert_eq!(slot_commit(q.disk_mut(), 1, t), Some(71));
     clean(&mut q, "the rewind refused");
 }
+
+/// One valid but conflicting copy cannot be discarded just because the other
+/// was read first. A disk that grew still has its second label at the old end.
+#[test]
+fn conflicting_labels_stop_open_before_writing() {
+    use crate::format::Label;
+    let p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    let mut image = p.into_disk().image().to_vec();
+    let first = Label::decode(image[..BLOCK].try_into().unwrap()).unwrap();
+    image.resize(image.len() + BLOCK, 0);
+    for block in [0, POOL_BLOCKS - 1] {
+        for revision in [false, true] {
+            let mut label = first;
+            if revision {
+                label.version += 1;
+            } else {
+                label.pool_uuid[0] ^= 1;
+            }
+            let mut disk = SimDisk::from_image(image.clone());
+            disk.write(block * BLOCK as u64, &label.encode()).unwrap();
+            disk.flush().unwrap();
+            let writes = disk.writes();
+            for mode in [Mode::ReadOnly, Mode::ReadWrite] {
+                let err = Pool::open(&mut disk, mode).err();
+                if revision {
+                    assert_eq!(err, Some(OpenError::Unsupported));
+                } else {
+                    assert!(matches!(err, Some(OpenError::Damaged(_))), "{err:?}");
+                }
+                assert_eq!(disk.writes(), writes);
+            }
+        }
+    }
+}
+
+#[test]
+fn opening_or_rewinding_checks_all_counting_slot_copies() {
+    let mut p = Pool::format(SimDisk::new(POOL), &opts(0)).unwrap();
+    p.test_put(tkey(1), b"keep").unwrap();
+    assert_eq!(p.commit(S), Ok(1));
+    let image = p.into_disk().image().to_vec();
+    // Only the second copy of one root carries the unknown requirement.
+    // In particular a rewind to 0 must not erase a newer unsupported 1.
+    for commit in [0, 1] {
+        for incompatible in [false, true] {
+            let mut disk = SimDisk::from_image(image.clone());
+            let pos = recent_pos(commit);
+            let mut slot = read_slot(&mut disk, POOL_BLOCKS, 1, pos).unwrap();
+            if incompatible {
+                slot.incompat |= 1 << 40;
+            } else {
+                slot.ro_compat |= 1 << 40;
+            }
+            disk.write(
+                slot_block(POOL_BLOCKS, 1, pos) * BLOCK as u64,
+                &slot.encode().unwrap(),
+            )
+            .unwrap();
+            disk.flush().unwrap();
+            let writes = disk.writes();
+            assert_eq!(
+                Pool::open_at(&mut disk, 0, Mode::ReadWrite).err(),
+                Some(OpenError::Unsupported)
+            );
+            assert_eq!(
+                Pool::open(&mut disk, Mode::ReadWrite).err(),
+                Some(OpenError::Unsupported)
+            );
+            assert_eq!(
+                Pool::open(&mut disk, Mode::ReadOnly).err(),
+                incompatible.then_some(OpenError::Unsupported)
+            );
+            assert_eq!(disk.writes(), writes);
+        }
+    }
+}

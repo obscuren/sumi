@@ -13,7 +13,7 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
 
 ## Stage 3: original migration notes
 
-- **The first `cargo xtask run` in a checkout creates and seeds `run/disk.img`** (R61 as amended in Stage 4). If it is no Kura disk of this version (no partition table, no Kura partition or label, a format this build does not know) it is renamed `run/disk.img.old`. A disk that does not open for another reason (a read or permission error, damage) is left as it is, and an existing `run/disk.img.old` is never replaced: xtask stops and says what to move (the final fix wave closed T3-m2).
+- **The first `cargo xtask run` in a checkout creates and seeds `run/disk.img`** (R61, amended in Stage 4 and Stage 5 A). A disk without a partition table or Kura partition is moved to `run/disk.img.old` unless that backup already exists. Once a Kura partition is recognised, missing labels, an unsupported revision or any other open failure stop startup with the disk in place.
 - **After the first `cargo xtask run`, two inputs on the Mac no longer reach the running system** (C5, C7): edits to `conf/accounts.local` (the accounts live in `accountd`'s storage on `run/disk.img`; the file seeds only a new disk) and to the image's `console.conf` timezone (`/etc/console.conf` on the disk wins over `/boot/etc/console.conf`). Change them on Sumi (`useradd`, `passwd`, `sudo` over `/etc/console.conf`), or start a new disk.
 - **`/home` lost `ramfsd`'s per-user quarter** (F2) until stage 5's system reserve: one user can fill the pool, after which `useradd` and `passwd` answer `IO` (`accountd`'s save fails) and the `/etc` copies fail to be written.
 - The former raw-disk and RAM fallback gaps were closed in Stage 4.

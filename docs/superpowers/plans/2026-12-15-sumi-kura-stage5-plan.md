@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**For review · 15 December 2026 · no implementation started**
+**15 December 2026 · A verified · B–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -10,8 +10,8 @@ Work on `codex/kura-desktop-integration` from `08a33e98`. Keep `main`
 separate. Stage 5 may require a fresh development pool. Backward compatibility
 starts with KuraFS v2. No upgrade or old-format support work is planned.
 
-**First review.** Agree on the five choices in design section 1 and the
-failure cases below before writing code. Review the proof of block lifetime
+**First review.** The owner approved the design and sequence on
+15 December 2026. Review the proof of block lifetime
 again at D and the purge protocol at K. Milestones run in order. Verify and
 commit each separately, recording the revision, commands, results, seeds,
 measurements and remaining defects in this plan. No manual guest test is
@@ -66,26 +66,88 @@ required from the owner. Never mark an unrun gate green.
 
 ## A · Establish an independent recovery baseline
 
-- [ ] Extend `crates/sumi-kurafs/src/sim.rs` and `tests/{cut,soak,space}.rs`
+- [x] Extend `crates/sumi-kurafs/src/sim.rs` and `tests/recovery.rs`
   with boundary tracing, explicit flush and acknowledgement markers and
   deterministic replay. Keep the reference model independent of production
   retirement, indexing, accounting and checker routines.
-- [ ] Capture Stage 4 behaviour on newly created pools. Cover create, dirty
+- [x] Capture Stage 4 behaviour on newly created pools. Cover create, dirty
   overwrite, fsync, rename over a target, unlink, shrink, service wipe,
   shortening, writable rewind and lost replies. Measure peak guest heap,
   mount work and normal write amplification for comparison at L.
-- [ ] Separate unsupported development layout from blank input in
+- [x] Separate unsupported development layout from blank input in
   `xtask/src/kura.rs`. Check all automatic host refresh paths. Inject a
   mismatched revision in a new test image. An attempted open must leave
   the image, its name and any existing backup intact. Keep deliberate fresh
   creation available.
-- [ ] Prove the tests fail for a valid but stale root after acknowledged
+- [x] Prove the tests fail for a valid but stale root after acknowledged
   fsync, one missing model entry and one incorrectly reusable block. Use
   test-only fixtures. Do not retain a production fault switch.
 
 **Exit** — show a clean but stale image rejected by the model, plus a
 reproducible passing baseline. Resolve unexpected failures before changing
 block ownership.
+
+### A · Results on 15 December 2026
+
+**Passed on the integration branch, starting at `2ca0fccd`.** Eleven new
+tests. The layout and the normal allocation and retirement rules are
+unchanged. No real user disk or account seed was used.
+
+- The new [recovery model](../../../crates/sumi-kurafs/src/tests/recovery.rs)
+  rejects an older whole image after the recorded acknowledgement, although
+  `check` reports that image clean. It also detects an unexpected unlink,
+  changed bytes and a live extent deliberately marked reusable in memory.
+  Expected names, contents and ownership come from the client scenario.
+  Physical allocation checks reuse the separate kept-root walk. B still
+  needs the independent sharing and reachability logic for snapshots.
+- Two transactions yielded 31 writes, four flushes and two replies.
+  Replaying each of the 38 boundaries with the cache discarded and two
+  seeded power cuts (`0x513b6d92` and the next seed) gave 114 recoveries.
+  All 256 sector subsets of the first publication block passed separately.
+  The simulated caller acknowledges a successful pool commit. The guest
+  test separately exercises real `sync_all`. Also covered flush refusal
+  and a second crash during wipe recovery, including both metadata copies.
+- The host regression initially reproduced a silent replacement of a
+  recognised Kura disk. The fix leaves that partition and any `.old` file
+  untouched when open fails. A sys refresh, image check and normal image
+  creation refused the same invalid disk. The two pool regressions also
+  failed before the fix. Conflicting valid labels now stop open, and every
+  retained slot copy participates in the feature check before rewind.
+- 128 separately committed 4 KiB overwrites on a 32 MiB pool issued
+  9,879,552 bytes of disk writes for 524,288 bytes of caller data
+  (18.84× including metadata and slots). First reuse of the original
+  data address occurred at commit 66. Recheck at L with the same workload.
+
+| Disposable two-boot Kura workload | Stage 4 baseline | A |
+|---|---:|---:|
+| Initial open, bytes read | 645,120 | 649,216 |
+| Second boot, bytes read at open | 649,216 | 653,312 |
+| Initial open, guest time | 35.82 ms | 36.76 ms |
+| Second open, guest time | 37.86 ms | 38.91 ms |
+| Highest observed heap through a commit | 427,408 B | 427,408 B |
+
+Each open pays one additional 4 KiB label read. Timings are single QEMU
+samples. For these measurements only, the disposable build used the
+`consoled` counting allocator in `kurafsd`, summed `BlkDisk::read` request
+bytes around `open_disk_pool`, sampled `clock_get` there and read the
+allocator peak after each commit. This measures allocated heap through
+those sample points, excluding mapped objects. Repeated the two boots
+and offline check successfully with uninstrumented guest sources.
+
+**Reproduction.** The default three-package command below passed 473 tests
+(179 engine, 58 serving, 236 xtask). Ten more `kurafsd` host tests passed.
+The extra release run covered 256 seeds, 20,736 commits, 512 cuts, 311
+rewinds and 41 shortened keeps. Clippy passed for the engine with warnings
+denied. The two-boot check used the `kura_boot_check` workload alone in a
+disposable runner. It is included in `cargo xtask test --boots`. Full boot
+coverage and the complete seven-test long suite remain for L.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs tests::recovery -- --nocapture
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd
+KURAFS_SEED=51201 KURAFS_ITERS=256 cargo test --locked --offline --release -p sumi-kurafs tests::soak::random_ops_with_power_cuts_long -- --ignored --exact --nocapture
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -- -D warnings
+```
 
 ## B · Layout, validation and reachability
 

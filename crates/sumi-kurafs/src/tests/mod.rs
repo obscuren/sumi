@@ -7,6 +7,7 @@ mod disk;
 mod format;
 mod gpt;
 mod pool;
+mod recovery;
 mod soak;
 mod space;
 mod store;

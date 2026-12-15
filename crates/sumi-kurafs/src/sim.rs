@@ -48,12 +48,24 @@ impl Rng {
     }
 }
 
+/// Successful I/O in issue order, with replies supplied by the test at the client boundary.
+/// Opt in for short replays only. Neither the guest nor long-running soak tests copy writes.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    Write { off: u64, bytes: Vec<u8> },
+    Flush,
+    Acknowledged(u64),
+}
+
 /// An in-memory disk with a volatile write cache.
 pub struct SimDisk {
     durable: Vec<u8>,
     /// Writes since the last flush, in the order they were made.
     cache: Vec<(usize, Vec<u8>)>,
     writes: u64,
+    #[cfg(test)]
+    trace: Option<Vec<Step>>,
     /// The number of writes after which the disk is gone, once armed.
     cut_at: Option<u64>,
     gone: bool,
@@ -80,12 +92,64 @@ impl SimDisk {
             durable: image,
             cache: Vec::new(),
             writes: 0,
+            #[cfg(test)]
+            trace: None,
             cut_at: None,
             gone: false,
             bad: BTreeSet::new(),
             deaf: BTreeSet::new(),
             flush_fails_after: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_trace(&mut self) {
+        assert!(
+            self.cache.is_empty(),
+            "replay must start at a durable image"
+        );
+        assert!(self.trace.is_none());
+        self.trace = Some(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acknowledge(&mut self, commit: u64) {
+        self.trace
+            .as_mut()
+            .unwrap()
+            .push(Step::Acknowledged(commit));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_trace(&mut self) -> Vec<Step> {
+        self.trace.take().unwrap()
+    }
+
+    /// Apply a recorded prefix to another disk. The reply is an observation, never a flush.
+    #[cfg(test)]
+    pub(crate) fn replay(&mut self, step: &Step) {
+        match step {
+            Step::Write { off, bytes } => self.write(*off, bytes).unwrap(),
+            Step::Flush => self.flush().unwrap(),
+            Step::Acknowledged(_) => {}
+        }
+    }
+
+    /// Enumerate small torn writes independently of the seeded cache reordering model.
+    #[cfg(test)]
+    pub(crate) fn cut_single_write(&self, sectors: u64) -> SimDisk {
+        let [(at, bytes)] = self.cache.as_slice() else {
+            panic!("expected exactly one cached write");
+        };
+        assert!(bytes.len() <= 64 * SECTOR);
+        let mut disk = Self::from_image(self.durable.clone());
+        for (i, sector) in bytes.as_chunks::<SECTOR>().0.iter().enumerate() {
+            if sectors & (1 << i) != 0 {
+                let start = at + i * SECTOR;
+                disk.durable[start..start + SECTOR].copy_from_slice(sector);
+            }
+        }
+        disk
     }
 
     /// The durable bytes (what a power cut right now keeps for sure).
@@ -260,6 +324,13 @@ impl Disk for SimDisk {
         {
             return Err(DiskError::Io);
         }
+        #[cfg(test)]
+        if let Some(trace) = &mut self.trace {
+            trace.push(Step::Write {
+                off,
+                bytes: buf.to_vec(),
+            });
+        }
         self.writes += 1;
         if !self.bad.is_empty() {
             let hit: Vec<u64> = self
@@ -286,6 +357,10 @@ impl Disk for SimDisk {
             }
             Some(k) => self.flush_fails_after = Some(k - 1),
             None => {}
+        }
+        #[cfg(test)]
+        if let Some(trace) = &mut self.trace {
+            trace.push(Step::Flush);
         }
         for (start, data) in core::mem::take(&mut self.cache) {
             if let Some(dst) = self.durable.get_mut(start..start + data.len()) {

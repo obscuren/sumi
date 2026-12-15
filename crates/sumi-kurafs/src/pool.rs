@@ -181,9 +181,10 @@
 //!
 //! # Open and rewind
 //!
-//! `open` reads label A (else label B at the disk's last block), takes the pool's size from it
-//! (rings and label B are found from the recorded size; a shorter disk is `Damaged`), reads both
-//! rings and takes the valid slot with the highest commit. `open_at` takes a given kept root (a
+//! `open` reads label A and checks label B at the recorded pool end. If A is unreadable,
+//! it tries B at the disk's last block. Valid labels must agree and a shorter disk is
+//! `Damaged`. Both rings are read, and every counting copy contributes its format requirements
+//! before any write. `open` selects the highest commit. `open_at` takes a given kept root (a
 //! valid slot that does not count is `NoSuchRoot`); in `ReadWrite` it first deals with every
 //! copy that does not count but would once the newer slots are gone (left by a refused write):
 //! a recent one is zeroed, and a timed one is kept out by writing the opened root's slot over
@@ -418,27 +419,42 @@ fn walk_strict<D: Disk>(
     })
 }
 
-/// The label at block 0, else the one at the disk's last block.
+/// A missing or unreadable label can be recovered from its twin. Two
+/// checksum-valid labels must agree before the pool can be opened.
 fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
     let blocks = disk.size() / BLOCK as u64;
     if blocks == 0 {
         return Err(OpenError::NotKura);
     }
-    let mut buf = [0u8; BLOCK];
-    for at in [0, blocks - 1] {
+    let mut read = |at: u64| -> Result<Option<Label>, OpenError> {
+        let mut buf = [0u8; BLOCK];
         match disk.read(at * BLOCK as u64, &mut buf) {
             Ok(()) => {}
-            Err(DiskError::Io) => continue,
+            Err(DiskError::Io) => return Ok(None),
             Err(e) => return Err(OpenError::Disk(e)),
         }
-        if let Ok(label) = Label::decode(&buf) {
-            if label.version != FORMAT_VERSION {
-                return Err(OpenError::Unsupported);
-            }
-            return Ok(label);
+        let Ok(label) = Label::decode(&buf) else {
+            return Ok(None);
+        };
+        if label.version != FORMAT_VERSION {
+            return Err(OpenError::Unsupported);
         }
+        Ok(Some(label))
+    };
+    let Some(primary) = read(0)? else {
+        return read(blocks - 1)?.ok_or(OpenError::NotKura);
+    };
+    // A partition may have grown. Never follow an unchecked size off the device.
+    if primary.pool_blocks == 0 || primary.pool_blocks > blocks {
+        return Err(open_damaged(0));
     }
-    Err(OpenError::NotKura)
+    let last = primary.pool_blocks - 1;
+    if let Some(other) = read(last)?
+        && primary != other
+    {
+        return Err(open_damaged(last));
+    }
+    Ok(primary)
 }
 
 impl<D: Disk> Pool<D> {
@@ -556,10 +572,11 @@ impl<D: Disk> Pool<D> {
             .get(&chosen)
             .ok_or(OpenError::NoSuchRoot)?
             .clone();
-        if slot.incompat & !KNOWN_INCOMPAT != 0 {
-            return Err(OpenError::Unsupported);
-        }
-        if mode == Mode::ReadWrite && slot.ro_compat & !KNOWN_RO_COMPAT != 0 {
+        // A writable rewind can erase newer roots. Check every retained
+        // copy before loading trees, repairing blocks or dropping slots.
+        if found.incompat & !KNOWN_INCOMPAT != 0
+            || (mode == Mode::ReadWrite && found.ro_compat & !KNOWN_RO_COMPAT != 0)
+        {
             return Err(OpenError::Unsupported);
         }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;

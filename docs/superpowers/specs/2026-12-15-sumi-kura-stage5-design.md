@@ -1,14 +1,14 @@
 # Kura Stage 5 — snapshots, space and recovery of earlier files
 
-**Draft for review · 15 December 2026 · integration baseline `08a33e98`**
+**Design approved · 15 December 2026 · integration baseline `08a33e98`**
 
-This document proposes the Stage 5 contract. The [milestone plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
+This document defines the Stage 5 contract. The [milestone plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
 defines how to test it. The [Kura design](2026-12-11-sumi-phase10-kurafs-design.md)
 §§5–7, 13, 19, 21–23 and the [Stage 4 rulings](../plans/2026-12-14-sumi-phase10-stage4-system-on-kura.md#rulings-made-during-the-build)
 are the starting point. The older documents call Kura Phase 10. Use stage
 numbers here.
 
-## 1. Decisions for review
+## 1. Design decisions
 
 **Development policy agreed with the owner.** Until KuraFS v2 we may break the
 disk format and start with a fresh pool. No upgrade path, dual readers, old
@@ -34,8 +34,8 @@ any of this must have a defined result, including on a nearly full disk.
 
 The schedule, default of no home quota, manual charge, automatic exemption,
 capability reserve, service isolation and one-use administrator approvals
-already follow the parent design. Proposed numbers and the handling of purge
-limits below are review decisions. Stage 6 owns integrity reporting, scrub,
+already follow the parent design. Validate the proposed numbers by measurement. Review the detailed
+purge protocol before destructive work. Stage 6 owns integrity reporting, scrub,
 repair and rescue boot. Stage 7 owns the updater, multiple pools and backup
 transport. Interactive `kura restore` belongs to v2.
 

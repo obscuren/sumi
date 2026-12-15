@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sumi_kurafs::gpt::{self, KURA_POOL_TYPE};
 use sumi_kurafs::{
-    CheckReport, DirEntry, Disk, DiskError, Error, FormatOptions, Mode, ObjId, ObjKind, OpenError,
-    Owner, Partition, Pool, ROOT_OBJ, SECTOR, Stat, VolId, VolumeKind,
+    CheckReport, DirEntry, Disk, DiskError, Error, FormatOptions, Mode, ObjId, ObjKind, Owner,
+    Partition, Pool, ROOT_OBJ, SECTOR, Stat, VolId, VolumeKind,
 };
 
 /// The size of the Kura disk a boot and `kura-image` use: 128 MiB (phase 10 stage 4: a boot's
@@ -135,8 +135,7 @@ pub type KuraPool = Pool<Partition<FileDisk>>;
 /// Why [`open_pool`] did not open a file's pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolError {
-    /// The file holds no Kura pool of this version: no partition table, no Kura partition, no
-    /// Kura label, or a label or commit of a format this build does not know.
+    /// No partition table or no Kura partition. Only this permits archiving a foreign disk.
     NotKura(String),
     /// Anything else: the file did not open or read, or what looks like a Kura disk is damaged.
     Other(String),
@@ -175,15 +174,10 @@ pub fn open_pool(path: &Path, mode: Mode) -> Result<KuraPool, PoolError> {
     };
     let part = Partition::new(disk, start, len)
         .map_err(|e| PoolError::Other(format!("{}: Kura partition: {e:?}", path.display())))?;
-    Pool::open(part, mode).map_err(|e| {
-        let why = format!("{}: cannot open the pool: {e:?}", path.display());
-        match e {
-            OpenError::NotKura | OpenError::Unsupported => PoolError::NotKura(why),
-            OpenError::NoSuchRoot | OpenError::Damaged(_) | OpenError::Disk(_) => {
-                PoolError::Other(why)
-            }
-        }
-    })
+    // A Kura partition may contain recoverable data even when both labels have been
+    // lost or this build cannot read its format. Never turn either into a fresh pool.
+    Pool::open(part, mode)
+        .map_err(|e| PoolError::Other(format!("{}: cannot open the pool: {e:?}", path.display())))
 }
 
 /// How many times [`sync_sys`] commits and tries one step again when the pool is full
@@ -550,14 +544,16 @@ pub fn make_image(
     seed: &Seed,
 ) -> Result<Made, String> {
     if !fresh && path.exists() {
-        if open_pool(path, Mode::ReadOnly).is_ok() {
-            return Ok(Made::Kept);
-        }
-        if !all_zero(path)? {
-            return Err(format!(
-                "{} is not a Kura disk: cargo xtask kura-image --fresh replaces it",
-                path.display()
-            ));
+        match open_pool(path, Mode::ReadOnly) {
+            Ok(_) => return Ok(Made::Kept),
+            Err(PoolError::Other(why)) => return Err(why),
+            Err(PoolError::NotKura(_)) if all_zero(path)? => {}
+            Err(PoolError::NotKura(_)) => {
+                return Err(format!(
+                    "{} is not a Kura disk: cargo xtask kura-image --fresh replaces it",
+                    path.display()
+                ));
+            }
         }
     }
     if let Some(dir) = path.parent() {
@@ -725,8 +721,8 @@ pub fn lock_run_disk(root: &Path) -> Result<File, String> {
 }
 
 /// Makes sure `run/disk.img` under `root` is a Kura disk of this version: kept if it is one;
-/// renamed to `run/disk.img.old` if it is none ([`PoolError::NotKura`]: a `SUMI` disk, a disk
-/// of an older format), and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
+/// renamed to `run/disk.img.old` only for [`PoolError::NotKura`] (e.g. a pre-Kura `SUMI`
+/// disk), and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
 /// `run` boots: decision C6). It is the owner's only persistent data, so nothing is lost
 /// unasked: a disk that did not open for another reason (a read or permission error, damage) is
 /// left as it is, and an existing `run/disk.img.old` is never replaced; both are an error that
@@ -1506,6 +1502,52 @@ mod tests {
         let root = Path::new("/x/os/.worktrees/w");
         assert_eq!(run_disk_path(root), root.join("run/disk.img"));
         assert_ne!(run_disk_path(root), run_disk_path(Path::new("/x/os")));
+    }
+
+    #[test]
+    fn recognised_kura_partition_is_never_reseeded_on_open_failure() {
+        use sumi_kurafs::BLOCK;
+        use sumi_kurafs::format::Label;
+
+        let root = temp_dir("unsupported-run");
+        let path = run_disk_path(&root);
+        let old = path.with_extension("img.old");
+        make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+        let mut disk = FileDisk::open(&path, true).unwrap();
+        let (start, len) = gpt::find(&mut disk, &KURA_POOL_TYPE).unwrap().unwrap();
+        let mut bytes = [0; BLOCK];
+        disk.read(start, &mut bytes).unwrap();
+        let mut label = Label::decode(&bytes).unwrap();
+        label.version += 1;
+        for (replacement, reason) in [(label.encode(), "Unsupported"), ([0; BLOCK], "NotKura")] {
+            for at in [start, start + len - BLOCK as u64] {
+                disk.write(at, &replacement).unwrap();
+            }
+            disk.flush().unwrap();
+            let before = fs::read(&path).unwrap();
+            for backup in [false, true] {
+                if backup {
+                    fs::write(&old, b"existing backup").unwrap();
+                }
+                let error = keep_run_disk(&root, 2, &seed()).unwrap_err();
+                assert!(
+                    error.contains("left as it is") && error.contains(reason),
+                    "{error}"
+                );
+                assert!(sync_sys(&path, &[], 2).unwrap_err().contains(reason));
+                assert!(check_image(&path).unwrap_err().contains(reason));
+                assert!(make_image(&path, KURA_DISK_BYTES, false, 2, &seed()).is_err());
+                assert!(fs::read(&path).unwrap() == before);
+                if backup {
+                    assert_eq!(fs::read(&old).unwrap(), b"existing backup");
+                    fs::remove_file(&old).unwrap();
+                } else {
+                    assert!(!old.exists());
+                }
+            }
+        }
+        drop(disk);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
