@@ -97,10 +97,13 @@ configuration and respect the user's fullscreen override.
 
 ## Play Doom
 
-When configured, **Sumi → Doom** opens a dedicated Suzuri window after
-login. The broker starts the game in the foreground with the terminal's
-pixel surface. Quit with Esc, Up, Enter, Y. The game is excluded from
-session restore. You can also type `doom` in a terminal or text console.
+Press **Super+Enter** to open Suzuri and type `doom` at the Fude prompt,
+just as on a text console. The game borrows the terminal's pixel surface.
+Quit with Esc, Up, Enter, Y to return to the same shell.
+
+**Sumi → Doom** runs the same executable in a dedicated Suzuri window.
+That window closes when the game exits. Session restore never relaunches
+the game.
 
 On a new checkout run `cargo xtask fetch-doom` for the pinned engine and
 put a line such as `wad = /path/to/doom1.wad` in `conf/doom.local`, pointing
@@ -145,7 +148,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |
 | `cargo xtask desktop --faults --headless` | Supervision, stalled services, loss of display and console recovery |
 | `cargo xtask desktop --control --headless` | Console-only comparison |
-| `cargo xtask doom-boot` | Configured game on the desktop and console with test accounts |
+| `cargo xtask doom-boot` | Fude in Suzuri, the menu shortcut and the text console with test accounts |
 | `cargo xtask test --jobs 4` | Full project regression |
 
 The default desktop command without `--login` exercises the isolated

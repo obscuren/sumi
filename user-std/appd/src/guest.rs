@@ -170,7 +170,10 @@ impl ChildJob {
             let shell = own(job_create(
                 j,
                 &JobLimits {
-                    frames: 2304,
+                    // Fude stays resident while a foreground program runs.
+                    // Give the shell subtree 16 MiB within the terminal's
+                    // 22 MiB cap, leaving 6 MiB for Suzuri at full usage.
+                    frames: 4096,
                     kernel_bytes: 8 << 20,
                     processes: 6,
                     threads: 16,
