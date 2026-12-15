@@ -168,6 +168,24 @@ impl Records {
                 return Err(bad);
             }
         }
+        // A multi-cut clean can only publish a group of automatic
+        // tombstones from one principal in one generation. Drain in
+        // ascending local order before permitting any younger transfer.
+        let mut jobs = BTreeMap::new();
+        for (&(vol, _), s) in &c.rows {
+            if let Some(d) = s.drain {
+                let t = self.removals.get(&d.operation).ok_or(bad)?;
+                let key = (t.state.started, t.principal, s.kind);
+                if let Some(prior) = jobs.insert(vol, key)
+                    && (prior != key
+                        || s.kind != Kind::Automatic
+                        || t.principal >> 32 != 2
+                        || d.cursor.is_some())
+                {
+                    return Err(bad);
+                }
+            }
+        }
         let mut gone = BTreeSet::new();
         let mut rows = BTreeSet::new();
         let mut cuts = BTreeMap::new();
@@ -355,8 +373,21 @@ impl<D: Disk> Pool<D> {
         operation: Guid,
         now_ns: u64,
     ) -> Result<Removal, Error> {
+        self.start_removal(point, principal, operation, now_ns, false)
+    }
+    pub(super) fn start_removal(
+        &mut self,
+        point: SnapshotId,
+        principal: u64,
+        operation: Guid,
+        now_ns: u64,
+        batch: bool,
+    ) -> Result<Removal, Error> {
         self.writable()?;
         if let Some(t) = self.history.records.removals.get(&operation) {
+            if batch {
+                return Err(Error::Exists);
+            }
             if (t.principal, t.point) != (principal, point) {
                 return Err(Error::Exists);
             }
@@ -366,7 +397,7 @@ impl<D: Disk> Pool<D> {
         if s.kind == Kind::Protected {
             return Err(Error::ReadOnly);
         }
-        if self.changing_membership(point.volume)
+        if (!batch && self.changing_membership(point.volume))
             || s.holds > 0
             || self
                 .history
@@ -395,7 +426,7 @@ impl<D: Disk> Pool<D> {
         }
         // A dirty live tree might still retire into this list. Close that
         // generation first and reload the descriptor, including its new root.
-        if self.uncommitted() {
+        if !batch && self.uncommitted() {
             self.commit(now_ns)?;
         }
         let mut s = self.saved(point)?.clone();
@@ -458,7 +489,9 @@ impl<D: Disk> Pool<D> {
             Ok(())
         })();
         self.settled(change)?;
-        self.commit(now_ns)?;
+        if !batch {
+            self.commit(now_ns)?;
+        }
         Ok(state)
     }
     fn put_receipt(&mut self, op: Guid, t: Receipt) -> Result<(), Error> {
@@ -628,7 +661,7 @@ impl<D: Disk> Pool<D> {
             .catalogue
             .rows
             .range((row.0, 0)..row)
-            .next_back()
+            .rfind(|(_, s)| s.drain.is_none())
             .map(|(&r, s)| (r, s.clone()));
         for (k, v) in batch.items {
             let e = Retained::decode(k, &v).map_err(|_| bad)?;

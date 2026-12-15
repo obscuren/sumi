@@ -122,10 +122,12 @@ impl Wanted {
     /// `BAD_MESSAGE` for a target that action cannot have.
     pub fn from_request(action: &str, target: &str) -> Result<Wanted, Status> {
         match action {
-            "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" => Ok(Self::Kura {
-                request: sumi_proto::kura::Request::from_target(action, target)?,
-                pid: 0,
-            }),
+            "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" | "kura.clean" => {
+                Ok(Self::Kura {
+                    request: sumi_proto::kura::Request::from_target(action, target)?,
+                    pid: 0,
+                })
+            }
             sumi_proto::privilege::SYSTEM_POWER => match target {
                 "shutdown" => Ok(Wanted::Power { restart: false }),
                 "reboot" => Ok(Wanted::Power { restart: true }),
@@ -512,6 +514,8 @@ pub enum How {
 /// How a request ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// A valid request resolved to no eligible target before approval.
+    NoTarget,
     Granted(How),
     RefusedPolicy,
     RefusedPassword,
@@ -531,6 +535,7 @@ pub enum Outcome {
 /// The line logged: `devices.restart i8042 for test: granted (password)`.
 pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
     let what = match outcome {
+        Outcome::NoTarget => "no eligible target".to_string(),
         Outcome::Granted(How::Password) => "granted (password)".to_string(),
         Outcome::Granted(How::Confirmed) => "granted (confirmed)".to_string(),
         Outcome::Granted(How::Remembered) => "granted (remembered)".to_string(),

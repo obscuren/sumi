@@ -57,6 +57,7 @@ impl Records {
     }
 }
 pub enum Edit<'a> {
+    Clean(&'a CleanPlan),
     Save {
         vol: VolId,
         label: &'a [u8],
@@ -113,6 +114,7 @@ impl<D: Disk> Pool<D> {
             return Err(Error::Busy);
         }
         let id = match change {
+            Edit::Clean(p) => p.uuid,
             Edit::Create(_, id, _) | Edit::Save { id, .. } => id,
             Edit::Drop(p) => p.guid,
             Edit::Limits(v, _) | Edit::Remove(v) => self.vol(v)?.uuid,
@@ -120,7 +122,10 @@ impl<D: Disk> Pool<D> {
         if id == [0; 16] {
             return Err(Error::Invalid);
         }
-        let freeing = matches!(change, Edit::Drop(_) | Edit::Remove(_) | Edit::Limits(_, _));
+        let freeing = matches!(
+            change,
+            Edit::Clean(_) | Edit::Drop(_) | Edit::Remove(_) | Edit::Limits(_, _)
+        );
         let result = Outcome {
             id,
             commit: self.next_commit()?,
@@ -144,6 +149,7 @@ impl<D: Disk> Pool<D> {
             },
         ));
         let done = match change {
+            Edit::Clean(p) => self.clean(p, op, principal as u32, now),
             Edit::Save {
                 vol,
                 label,

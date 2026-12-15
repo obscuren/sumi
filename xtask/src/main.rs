@@ -4558,6 +4558,8 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
     // The four freshly seeded homes share a group commit before the
     // scheduler can select each owner's first hourly root.
     qemu::Step::Pause(LOGIN_PERSIST_WAIT_MS),
+    qemu::Step::Type("kura --help > /tmp/kh.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "kh.out:   usage [VOLUME]" },
     qemu::Step::Type("kura snap --list > /tmp/ka.out 2>&1\n"),
     qemu::Step::Expect { tag: "checker", text: " automatic " },
     qemu::Step::Type("cd ~; echo original > note; kura snap sample > /tmp/ks.out 2>&1\n"),
@@ -4566,6 +4568,12 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
     qemu::Step::Expect { tag: "checker", text: "-sample-" },
     qemu::Step::Type("cp .versions/*-sample-*/note restored; cat restored > /tmp/kr.out\n"),
     qemu::Step::Expect { tag: "checker", text: "kr.out: original" },
+    qemu::Step::Type("mkdir old; echo expired > old/temp; kura clean old absent > /tmp/kc.out 2>&1\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "kc.out: kura clean \"absent\" failed" },
+    qemu::Step::Type("test ! -e old && echo cleaned > /tmp/kd.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "kd.out: cleaned" },
     qemu::Step::Type("kura volume create docs > /tmp/km.out 2>&1\n"),
     qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
     qemu::Step::Type("sumi-test-password\n"),

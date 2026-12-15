@@ -6,12 +6,12 @@ pub fn notice(view: Handle, id: u64, until: u64) -> Result<Option<Notice>, Statu
     let len = Notice {
         id,
         kind: 0,
-        number: 0,
+        ..Default::default()
     }
     .encode(&mut msg)?;
     let input = msg.get_mut(..len).ok_or(BAD_MESSAGE)?;
     let (h, _) = ns::open(view, "/home", dir::DIRECTORY, until)?;
-    let mut b = [0; 64];
+    let mut b = [0; 256];
     let result = call(h, input, &[], &mut b, &mut [], until);
     let _ = handle_close(h);
     let info = result.map_err(from_error)?;

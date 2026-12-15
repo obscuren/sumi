@@ -1257,7 +1257,7 @@ impl Catalogue {
         let bad = DamageKind::Decode;
         let mut guids = BTreeSet::new();
         let mut sets = BTreeMap::new();
-        let mut jobs = BTreeSet::new();
+        // validate_work checks the shared admission of same-volume removals.
         let mut operations = BTreeSet::new();
         let mut reserved = 0u64;
         let mut previous = BTreeMap::new();
@@ -1277,7 +1277,7 @@ impl Catalogue {
             }
             if let Some(d) = s.drain {
                 reserved = reserved.checked_add(d.reserved_blocks).ok_or(bad)?;
-                if !jobs.insert(id) || !operations.insert(d.operation) || reserved > blocks {
+                if !operations.insert(d.operation) || reserved > blocks {
                     return Err(bad);
                 }
             } else {

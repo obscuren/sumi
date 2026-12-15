@@ -1,4 +1,4 @@
-# Kura Stage 5 B–I · Disk layout and ownership
+# Kura Stage 5 B–J · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -417,6 +417,34 @@ and stays readable until successful rescan and ACK. Permission loss and
 detachment discard queued names and invalidate the stream. Persist no
 registration or sequence on disk.
 
+## Approved cleanup
+
+The privileged connection holds an immutable, bounded selection under
+the observed volume UUID and commit. Live plans have at most 256 entries
+and 16 owners. Automatic plans name up to 256 GUIDs in one home and
+exclude held or pinned points. The date is midnight UTC, exclusive.
+Require a single unambiguous ASCII path at most 160 bytes long, and
+refuse any prompt that cannot display the complete trusted summary.
+The box names the owners by numeric UID. Recursive approval includes
+sticky directories. Ordinary removal rules are unchanged.
+
+Each path is independently approved. A private trial must admit all
+unlinks or all tombstones plus receipts and notices, including the final
+commit. Oversized selections or insufficient headroom fail intact.
+Only publish the live change, owner records and operation result together.
+Notices can append up to 160 UTF-8 bytes to the fixed 64-byte value.
+Only the owner of the selected root gets the path. Other affected
+owners receive a private notice without that enclosing path. The
+diagnostic ring and public log never contain the raw path.
+
+An automatic cleanup can retire multiple points of one volume in a
+single generation. The removal principal stores class 2 in bits 32–63
+and the actor in the low word. Require the same principal and generation
+for all concurrent drains of that volume and require automatic type.
+Only the oldest may carry a nonempty cursor. Transfer always selects
+a surviving older point. Conflicting membership changes stay blocked
+until all work drains. No reordering by local clock.
+
 ## Roots and phases
 
 1. **Ordinary commit.** Start from the chosen slot and earlier retained
@@ -432,7 +460,7 @@ registration or sequence on disk.
    in `[birth, retirement)`, or through the newest cut if still live.
    The newest saved holder owns the list entry for a retired extent.
 3. **Deletion.** A draining row has zero holds, a nonempty list root and
-   positive reserved space. At most one snapshot deletion per volume. Walk its list
+   positive reserved space. Allow one ordinary removal or one jointly approved automatic batch per volume. Walk each list
    tree and protect each remaining allocation. Ignore the deleted root.
    Never descend through a retired node into children already processed.
    Remaining keys must follow the cursor. An entry awaiting transfer can

@@ -275,7 +275,7 @@ async fn run_sumi(
             let Ok(Some(note)) = sumi_rt::kura::notice(view, 0, until) else { break };
             let Some(title) = note.summary() else { break };
             let mut out = std::io::stderr().lock();
-            if writeln!(out, "Kura #{}  {title} (item {})", note.id, note.number).is_err()
+            if writeln!(out, "Kura #{}  {title} {} (item {}, time {})", note.id, note.detail, note.number, note.utc).is_err()
                 || out.flush().is_err()
                 || sumi_rt::kura::notice(view, note.id, until).is_err()
             {

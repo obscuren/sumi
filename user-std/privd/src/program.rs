@@ -1256,7 +1256,7 @@ fn kura_prepare(
     who: &Who,
     pid: u64,
     request: &sumi_proto::kura::Request,
-) -> Result<KuraGrant, Status> {
+) -> Result<(KuraGrant, String), Status> {
     let mut msg = [0; sumi_proto::kura::MAX];
     let len = sumi_proto::kura::Prepare {
         uid: who.uid,
@@ -1267,7 +1267,7 @@ fn kura_prepare(
     .encode(&mut msg)?;
     let (h, _) = ns::open(shared.view, "/admin/kurafs", 0, deadline_after(CALL_NS))?;
     let grant = KuraGrant(Some(h));
-    let mut b = [0; sumi_proto::HEADER_LEN];
+    let mut b = [0; sumi_proto::kura::MAX];
     let info = call(
         h,
         &mut msg[..len],
@@ -1277,8 +1277,9 @@ fn kura_prepare(
         deadline_after(CALL_NS),
     )
     .map_err(|_| UNAVAILABLE)?;
-    let reply = Header::decode(&b)?;
-    if info.bytes as usize != b.len()
+    let bytes = b.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
+    let reply = Header::decode(bytes)?;
+    if reply.txid != Header::decode(&msg)?.txid
         || info.handles != 0
         || reply.flags != 0
         || reply.ordinal != sumi_proto::kura::PREPARE
@@ -1288,7 +1289,7 @@ fn kura_prepare(
     if reply.status != OK {
         return Err(reply.status);
     }
-    Ok(grant)
+    Ok((grant, sumi_proto::kura::Preview::decode(bytes)?.0))
 }
 
 fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
@@ -1339,7 +1340,7 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     // The requester's groups as `accountd` has them now: the group test needs a group there
     // too (phase 7.6 Task 1, ruling 76-C8 I10; no answer passes none).
     let current = shared.groups_of(who.uid);
-    let decision = match shared.privilege.lock() {
+    let mut decision = match shared.privilege.lock() {
         Ok(p) => p.decide(
             &who,
             current.as_deref(),
@@ -1374,14 +1375,24 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
         );
     }
     let mut approval =
-        if let (Wanted::Kura { request, pid }, Decision::Ask(_)) = (&wanted, &decision) {
+        if let (Wanted::Kura { request, pid }, Decision::Ask(ask)) = (&wanted, &mut decision) {
             match kura_prepare(shared, &who, *pid, request) {
-                Ok(p) => Some(p),
+                Ok((p, text)) => {
+                    if !privd::box_shows(&ask.program, &text) {
+                        return ended(&mut run, &user, Outcome::TooLong, NO_SPACE);
+                    }
+                    ask.action = text;
+                    Some(p)
+                }
                 Err(s) => {
                     return ended(
                         &mut run,
                         &user,
-                        Outcome::Failed("Kura plan rejected".into()),
+                        if s == NOT_FOUND {
+                            Outcome::NoTarget
+                        } else {
+                            Outcome::Failed("Kura plan rejected".into())
+                        },
                         s,
                     );
                 }

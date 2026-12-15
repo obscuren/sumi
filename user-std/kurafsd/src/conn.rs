@@ -688,9 +688,10 @@ impl Handler for Kurafsd {
                                 now(),
                                 sumi_rt::clock_get(),
                             )?;
+                            let preview = grant.preview();
                             c.permit = Some(Box::new(grant));
                             c.at = At::Approved;
-                            Ok(Reply::status(&header, OK))
+                            Ok(reply_with(&header, kura::MAX, |b| preview.encode(b)))
                         }
                         (At::Approved, kura::MANAGE) => {
                             let grant = c.permit.take().ok_or_else(denied)?;
@@ -772,11 +773,7 @@ impl Handler for Kurafsd {
                         if q.kind != 0 {
                             return Err(BAD_MESSAGE);
                         }
-                        let mut out = kura::Notice {
-                            id: 0,
-                            kind: 0,
-                            number: 0,
-                        };
+                        let mut out = kura::Notice::default();
                         if q.id != 0 {
                             self.fs.sync(now())?;
                             self.fs
@@ -793,9 +790,11 @@ impl Handler for Kurafsd {
                                 id: a.seq,
                                 kind: a.reason as u8,
                                 number: a.number,
+                                utc: a.utc,
+                                detail: self.fs.pool().notice_detail(c.who.uid, a.seq).into(),
                             };
                         }
-                        return Ok(reply_with(&header, 64, |b| out.encode(b)));
+                        return Ok(reply_with(&header, 256, |b| out.encode(b)));
                     }
                     let q = kura::Request::decode(msg)?;
                     let page = self.fs.personal(c.who.uid, &q, now())?;

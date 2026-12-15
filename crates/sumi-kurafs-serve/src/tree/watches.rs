@@ -229,7 +229,7 @@ impl<D: Disk> Fs<D> {
             .get(&key)
             .is_none_or(|s| s.revoked || s.overflow || !s.queue.is_empty())
     }
-    pub(super) fn watch_name(&mut self, dir: Node, op: u8, id: ObjId, name: &str, to: &str) {
+    pub(crate) fn watch_name(&mut self, dir: Node, op: u8, id: ObjId, name: &str, to: &str) {
         for s in self.watches.0.values_mut().filter(|s| s.node == dir) {
             s.emit(op, id.0, name, to);
         }
@@ -244,7 +244,7 @@ impl<D: Disk> Fs<D> {
             }
         }
     }
-    pub(super) fn watch_removed(&mut self, node: Node) {
+    pub(crate) fn watch_removed(&mut self, node: Node) {
         for stream in self.watches.0.values_mut().filter(|s| s.node == node) {
             stream.revoke();
         }

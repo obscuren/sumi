@@ -135,6 +135,7 @@ pub(super) struct Ledger {
     last: BTreeMap<u64, u64>,
     events: Arc<BTreeMap<u64, Audit>>,
     notices: Arc<BTreeMap<(u32, u64), Audit>>,
+    details: Arc<BTreeMap<(u32, u64), Vec<u8>>>,
 }
 fn item(ty: u8, obj: u64, off: u64) -> Key {
     Key { ty, obj, off }
@@ -178,7 +179,21 @@ impl Records {
                 }
             }
             TY_NOTICE if l.notices.len() < NOTICES => {
-                let a = Audit::decode(bytes)?;
+                let a = Audit::decode(bytes.get(..64).ok_or(BAD)?)?;
+                let detail = bytes.get(64..).ok_or(BAD)?;
+                if !detail.is_empty() {
+                    let path = core::str::from_utf8(detail).map_err(|_| BAD)?;
+                    if detail.len() > 160
+                        || path.chars().any(|c| c.is_control())
+                        || !matches!(
+                            a.reason,
+                            Reason::CleanFile | Reason::CleanPoint | Reason::Purge
+                        )
+                    {
+                        return Err(BAD);
+                    }
+                    Arc::make_mut(&mut l.details).insert((a.owner, a.seq), detail.to_vec());
+                }
                 if !a.reason.warns()
                     || k.obj != u64::from(a.owner)
                     || k.off != a.seq
@@ -239,6 +254,7 @@ pub(super) struct Pending {
     meta: u64,
     water: Water,
     event: Option<Audit>,
+    batch: Vec<(Audit, Vec<u8>)>,
     mark: Option<(u64, u64)>,
     ack: Option<(u32, u64)>,
     gc: Option<(Guid, Guid)>,
@@ -334,10 +350,25 @@ impl<D: Disk> Pool<D> {
             meta: 0,
             water: self.history.records.ledger.water,
             event: None,
+            batch: Vec::new(),
             mark: None,
             ack: None,
             gc: None,
         }
+    }
+    pub fn notice_detail(&self, uid: u32, seq: u64) -> &str {
+        self.history
+            .records
+            .ledger
+            .details
+            .get(&(uid, seq))
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or_default()
+    }
+    pub(super) fn queue_clean(&mut self, notices: Vec<(Audit, Vec<u8>)>) -> Result<(), Error> {
+        let mut p = self.begin_event();
+        p.batch = notices;
+        self.queue_event(p)
     }
     fn queue_event(&mut self, mut p: Pending) -> Result<(), Error> {
         self.writable()?;
@@ -346,12 +377,14 @@ impl<D: Disk> Pool<D> {
         }
         let r = &self.history.records;
         let mut writes = 1 + u64::from(p.ack.is_some()) + u64::from(p.mark.is_some());
-        if let Some(a) = &mut p.event {
+        let mut count = r.ledger.notices.len();
+        for a in p.event.iter_mut().chain(p.batch.iter_mut().map(|(a, _)| a)) {
             p.water.seq = p.water.seq.checked_add(1).ok_or(Error::TooBig)?;
             a.seq = p.water.seq;
             writes += 1;
             if a.reason.warns() {
-                if r.ledger.notices.len() >= NOTICES {
+                count += 1;
+                if count > NOTICES {
                     return Err(Error::NoSpace);
                 }
                 writes += 1;
@@ -438,8 +471,9 @@ impl<D: Disk> Pool<D> {
             t.remove(c, d, &item(TY_NOTICE, u64::from(uid), seq))?
                 .ok_or(Error::Invalid)?;
             Arc::make_mut(&mut l.notices).remove(&(uid, seq));
+            Arc::make_mut(&mut l.details).remove(&(uid, seq));
         }
-        if let Some(a) = p.event {
+        for (a, detail) in p.event.into_iter().map(|a| (a, Vec::new())).chain(p.batch) {
             let b = a.encode();
             t.insert(c, d, item(TY_EVENT, a.seq % KEEP, 0), &b)?;
             let ring = Arc::make_mut(&mut l.events);
@@ -448,7 +482,12 @@ impl<D: Disk> Pool<D> {
             }
             ring.insert(a.seq, a);
             if a.reason.warns() {
-                t.insert(c, d, item(TY_NOTICE, u64::from(a.owner), a.seq), &b)?;
+                let mut notice = b.to_vec();
+                if !detail.is_empty() {
+                    notice.extend_from_slice(&detail);
+                    Arc::make_mut(&mut l.details).insert((a.owner, a.seq), detail);
+                }
+                t.insert(c, d, item(TY_NOTICE, u64::from(a.owner), a.seq), &notice)?;
                 Arc::make_mut(&mut l.notices).insert((a.owner, a.seq), a);
             }
         }

@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–I verified · J–L pending**
+**15 December 2026 · A–J verified · K–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -728,18 +728,49 @@ catalogue integration remains with 9.11 H.
 
 ## J · Approved cleaning
 
-- [ ] Implement size and ownership preview, canonical plan binding and
+- [x] Implement size and ownership preview, canonical plan binding and
   single-use grants for paths and automatic snapshot sets. Reuse D for
   bounded release and H for durable event and notice delivery.
-- [ ] Race the protected box with replacement, a new descendant, rename,
+- [x] Race the protected box with replacement, a new descendant, rename,
   changed credentials, a new snapshot, a new hold and a second client
   replaying the grant. Exercise denial, partial success across multiple
   paths, close during approval, disk full and crash before success reply.
-- [ ] Verify recursive scope, sticky directories, multiple owners, exact
+- [x] Verify recursive scope, sticky directories, multiple owners, exact
   exclusive date cutoff and no effect on unrelated or manual history.
 
 **Exit** — only the approved targets disappear. Each affected owner can
 read their notice at next login. Unrelated sessions see no path details.
+
+### J verification · 15 December 2026
+
+Based on I (`a542937b`). Locked offline release filesystem tests,
+serving, protocol, policy, config, account, xtask, guest service host
+tests, tool parser and copy tests. Ran Clippy on both Kura libraries
+and their tests. Checked lost replies with a replacement at the original
+name, substituted caller, duplicate grant, nested sticky ownership,
+pending approvals during rename and child creation, pinned readers,
+holds, a leap-day cutoff and adjacent manual points.
+
+An initial two-cut test failed on writable reopen because the validator
+still enforced D's single-deletion rule. Defined and enforced same-
+generation automatic groups and tested reopening after every one-entry
+drain batch. Replayed cuts through live and four-point publications
+(seed families `0x5ca0` and `0x5da0`). An oversized reservation failed
+before any of the 95 children or the owner record changed. The simulated
+old root and the saved contents were checked separately.
+
+The disposable Fude login test exercises a protected password prompt
+and checks that an approved directory vanishes. The multi-path variant
+also requires an error for a second, absent path. Reboot checks restored
+bytes and limits, followed by the offline image check.
+
+The shared help formatter lists command syntax separately from flags.
+Kura and devctl use the command table. Host tests for `sumi-args`
+exercise all 37 tools, including command sections, complete flag help,
+Fude completion definitions and a 79-column limit. The disposable guest
+ran `kura --help` from Fude and logged the usage, command and option
+rows separately. Desktop timing diagnostics are tracked as Phase 9.11
+cleanup. No window server change here.
 
 ## K · Purge, separately reviewed
 

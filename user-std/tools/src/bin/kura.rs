@@ -23,6 +23,7 @@ fn size(s: &str) -> Option<u64> {
 }
 enum Command {
     Manage(Request),
+    Paths(Vec<String>),
     Versions(String),
 }
 fn managed(s: &str) -> String {
@@ -41,6 +42,24 @@ fn parse(a: &Parsed) -> Option<Command> {
         .filter(|s| a.has(s))
         .count();
     if flags > 1 || (flags != 0 && cmd != "snap") || (a.has("warn") && cmd != "quota") {
+        return None;
+    }
+    if cmd == "clean" {
+        if a.has("snapshots") {
+            let [v] = tail else { return None };
+            let mut q = Request::new(Op::Trim);
+            q.volume = v.clone();
+            if let Some(date) = a.value("before") {
+                q.value = sumi_proto::kura::parse_date(date).ok()?;
+            }
+            return Some(Command::Manage(q));
+        }
+        if tail.is_empty() || a.has("before") {
+            return None;
+        }
+        return Some(Command::Paths(tail.to_vec()));
+    }
+    if a.has("snapshots") || a.has("before") {
         return None;
     }
     let mut q = Request::new(Op::Usage);
@@ -137,6 +156,7 @@ fn main() -> ExitCode {
     {
         match cmd {
             Command::Manage(q) => drop(q),
+            Command::Paths(paths) => drop(paths),
             Command::Versions(path) => drop(path),
         }
         eprintln!("kura: requires a running Sumi system");
@@ -270,7 +290,42 @@ mod guest {
     }
     pub fn run(cmd: Command) -> Result<(), Status> {
         let view = ns::root().ok_or(UNAVAILABLE)?;
+        let result = run_on(view, cmd);
+        let _ = handle_close(view);
+        result
+    }
+    fn run_on(view: Handle, cmd: Command) -> Result<(), Status> {
         match cmd {
+            Command::Paths(paths) => {
+                let mut failed = None;
+                for path in paths {
+                    let attempt = (|| {
+                        if path.is_empty() || path.split('/').any(|s| s == "..") {
+                            return Err(BAD_MESSAGE);
+                        }
+                        let p = std::path::absolute(&path).map_err(|_| BAD_MESSAGE)?;
+                        let mut q = Request::new(Op::Clean);
+                        q.volume = p.to_str().ok_or(BAD_MESSAGE)?.trim_end_matches('/').into();
+                        if !sumi_proto::kura::clean_path(&q.volume) {
+                            return Err(BAD_MESSAGE);
+                        }
+                        run_on(view, Command::Manage(q))
+                    })();
+                    match attempt {
+                        Ok(()) => println!("cleaned {path:?}"),
+                        Err(s) => {
+                            eprintln!(
+                                "kura clean {path:?} failed {}",
+                                sumi_rt::supervise::StatusName(s)
+                            );
+                            failed = Some(s);
+                        }
+                    }
+                }
+                if let Some(s) = failed {
+                    return Err(s);
+                }
+            }
             Command::Manage(mut q) => {
                 if q.op.changes() {
                     let mut b = [0; 8];
@@ -344,6 +399,13 @@ mod tests {
     }
     #[test]
     fn commands() {
+        assert_eq!(
+            q("clean --snapshots home/test --before 2024-02-29")
+                .unwrap()
+                .value,
+            20240229
+        );
+        assert!(q("clean --snapshots home/test --before 2025-02-29").is_none());
         assert_eq!(q("snap checkpoint").unwrap().label, "checkpoint");
         assert_eq!(q("snap --remove 123").unwrap().value, 123);
         assert_eq!(q("quota test 5MiB --warn 2M").unwrap().warning, 2 << 20);

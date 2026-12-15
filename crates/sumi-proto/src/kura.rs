@@ -18,14 +18,16 @@ pub const VERSIONS: u32 = 0x1122;
 /// On a stamped personal /home connection only. A zero ID fetches
 /// the oldest outstanding notice. A nonzero ID acknowledges just that row.
 pub const NOTICE: u32 = 0x1123;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct Notice {
+    pub detail: String,
+    pub utc: u64,
     pub id: u64,
     pub kind: u8,
     pub number: u64,
 }
 impl Notice {
-    pub fn summary(self) -> Option<&'static str> {
+    pub fn summary(&self) -> Option<&'static str> {
         match self.kind {
             3 => Some("Snapshot trimmed"),
             11 => Some("File cleaned"),
@@ -41,7 +43,9 @@ impl<'a> Body<'a> for Notice {
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         w.u64(self.id)?;
         w.u8(self.kind)?;
-        w.u64(self.number)
+        w.u64(self.number)?;
+        w.u64(self.utc)?;
+        w.str8(&self.detail, 160)
     }
     fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         if h.status != OK {
@@ -51,8 +55,13 @@ impl<'a> Body<'a> for Notice {
             id: r.u64()?,
             kind: r.u8()?,
             number: r.u64()?,
+            utc: r.u64()?,
+            detail: r.str8(160)?.into(),
         };
-        if (n.kind == 0 && n.number != 0) || (n.kind != 0 && (n.id == 0 || n.summary().is_none())) {
+        if n.detail.chars().any(|c| c.is_control())
+            || (n.kind == 0 && (n.number != 0 || n.utc != 0 || !n.detail.is_empty()))
+            || (n.kind != 0 && (n.id == 0 || n.summary().is_none()))
+        {
             return Err(BAD_MESSAGE);
         }
         Ok(n)
@@ -77,6 +86,8 @@ pub enum Op {
     Limit,
     Reserve,
     Remove,
+    Clean,
+    Trim,
 }
 impl Op {
     pub fn action(self) -> &'static str {
@@ -84,6 +95,7 @@ impl Op {
             Self::Usage | Self::Volumes => "kura.usage",
             Self::Save | Self::Drop | Self::Points | Self::Info => "kura.snap",
             Self::Quota => "kura.quota",
+            Self::Clean | Self::Trim => "kura.clean",
             _ => "kura.volume",
         }
     }
@@ -106,10 +118,12 @@ impl Op {
             Self::Limit => "limit",
             Self::Reserve => "reserve",
             Self::Remove => "remove",
+            Self::Clean => "clean",
+            Self::Trim => "trim",
         }
     }
 }
-const OPS: [Op; 11] = [
+const OPS: [Op; 13] = [
     Op::Usage,
     Op::Volumes,
     Op::Points,
@@ -121,7 +135,84 @@ const OPS: [Op; 11] = [
     Op::Limit,
     Op::Reserve,
     Op::Remove,
+    Op::Clean,
+    Op::Trim,
 ];
+
+/// Exclusive UTC midnight. Reject dates which cannot fit the disk clock.
+pub fn cutoff(date: u64) -> Result<u64, Status> {
+    if date == 0 {
+        return Ok(u64::MAX);
+    }
+    let y = date / 10000;
+    let m = date / 100 % 100;
+    let d = date % 100;
+    if !(1970..=2554).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let month = |y: u64, m: u64| match m {
+        2 if y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)) => 29u64,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > month(y, m) {
+        return Err(BAD_MESSAGE);
+    }
+    let days = (1970..y).map(|year| 337 + month(year, 2)).sum::<u64>()
+        + (1..m).map(|mo| month(y, mo)).sum::<u64>()
+        + d
+        - 1;
+    days.checked_mul(86_400_000_000_000).ok_or(BAD_MESSAGE)
+}
+pub fn parse_date(text: &str) -> Result<u64, Status> {
+    let b = text.as_bytes();
+    if b.len() != 10
+        || b.iter().enumerate().any(|(i, &c)| {
+            if i == 4 || i == 7 {
+                c != b'-'
+            } else {
+                !c.is_ascii_digit()
+            }
+        })
+    {
+        return Err(BAD_MESSAGE);
+    }
+    let date = text.replace('-', "").parse().map_err(|_| BAD_MESSAGE)?;
+    if date == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    cutoff(date)?;
+    Ok(date)
+}
+pub fn clean_path(path: &str) -> bool {
+    path.len() <= 160
+        && path.strip_prefix('/').is_some_and(|s| {
+            s.split('/').all(|c| {
+                !matches!(c, "" | "." | ".." | ".versions")
+                    && c.trim() == c
+                    && c.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" ._-+".contains(&b))
+            })
+        })
+}
+#[derive(Clone, Debug)]
+pub struct Preview(pub String);
+impl<'a> Body<'a> for Preview {
+    const ORDINAL: u32 = PREPARE;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.str16(&self.0, 672)
+    }
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let s = r.str16(672)?;
+        if h.status != OK || s.is_empty() || s.chars().any(|c| c.is_control()) {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Self(s.into()))
+    }
+}
+codec!(Preview);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Request {
     pub op: Op,
@@ -163,7 +254,11 @@ impl Request {
     pub fn validate(&self) -> Result<(), Status> {
         use Op::*;
         let vol = &self.volume;
-        if (!vol.is_empty() && (vol.len() > 64 || !vol.split('/').all(component)))
+        if (self.op == Clean && (!clean_path(vol) || self.value != 0))
+            || (self.op == Trim && (cutoff(self.value).is_err() || !vol.starts_with("home/")))
+            || (self.op != Clean
+                && !vol.is_empty()
+                && (vol.len() > 64 || !vol.split('/').all(component)))
             || (!self.label.is_empty() && (self.op != Save || !component(&self.label)))
             || (self.warning != 0
                 && (self.op != Quota || self.value != 0 && self.warning > self.value))
@@ -187,6 +282,7 @@ impl Request {
             &self.volume
         };
         match self.op {
+            Op::Clean | Op::Trim => String::from("approved cleanup"),
             Op::Save => format!("save {name} {}", self.label),
             Op::Drop | Op::Info => format!("{} {name} #{}", self.op.verb(), self.value),
             Op::Quota => format!("quota {name} {} bytes warning {}", self.value, self.warning),
@@ -244,7 +340,7 @@ impl<'a> Body<'a> for Request {
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         self.validate()?;
         w.u8(self.op as u8)?;
-        w.str8(&self.volume, 64)?;
+        w.str8(&self.volume, 160)?;
         w.str8(&self.label, 64)?;
         for n in [
             self.value,
@@ -263,7 +359,7 @@ impl<'a> Body<'a> for Request {
         }
         let q = Self {
             op: *OPS.get(usize::from(r.u8()?)).ok_or(BAD_MESSAGE)?,
-            volume: r.str8(64)?.into(),
+            volume: r.str8(160)?.into(),
             label: r.str8(64)?.into(),
             value: r.u64()?,
             warning: r.u64()?,

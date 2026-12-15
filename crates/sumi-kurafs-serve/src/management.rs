@@ -1,8 +1,13 @@
 //! Management flows through a live /home connection or a single-use
 //! approval prepared on privd's private node. All authority comes from
 //! the opener, the sender stamp or the private control capability.
-use crate::{Fs, point_name, status};
+use crate::{Fs, Node, point_name, status};
 use alloc::vec::Vec;
+use alloc::{
+    format,
+    string::{String, ToString},
+};
+use sumi_kurafs::CleanPlan;
 use sumi_kurafs::{Disk, Edit, Owner, ROOT_OBJ, SnapshotKind, VolumeInfo, VolumeKind};
 use sumi_proto::{
     BAD_MESSAGE, BUSY, EXISTS, IO, NOT_EMPTY, NOT_FOUND, Status, from_error,
@@ -20,11 +25,100 @@ fn managed(name: &str) -> bool {
 #[derive(Debug)]
 pub struct Approval {
     grant: Prepare,
+    clean: Option<CleanPlan>,
     revision: u64,
     uuid: Option<[u8; 16]>,
     retry: bool,
     expires: u64,
 }
+impl Approval {
+    pub fn preview(&self) -> sumi_proto::kura::Preview {
+        let q = &self.grant.request;
+        let Some(p) = &self.clean else {
+            return sumi_proto::kura::Preview(if self.retry {
+                String::from("read prior Kura result")
+            } else {
+                format!("Kura {}", q.description())
+            });
+        };
+        let owners = p
+            .owners()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let text = if p.points().is_empty() {
+            let scope = if p.recursive() { "tree" } else { "file" };
+            format!(
+                "remove {scope} '{}' ({} items, {} B, uid {owners})",
+                q.volume,
+                p.entries().len(),
+                p.bytes()
+            )
+        } else {
+            let when = if q.value == 0 {
+                String::new()
+            } else {
+                format!(
+                    " before {}-{:02}-{:02} UTC",
+                    q.value / 10000,
+                    q.value / 100 % 100,
+                    q.value % 100
+                )
+            };
+            format!(
+                "remove {} automatic cuts of {}{when} ({} unique B, uid {owners})",
+                p.points().len(),
+                q.volume,
+                p.bytes()
+            )
+        };
+        sumi_proto::kura::Preview(text)
+    }
+}
+impl<D: Disk> Fs<D> {
+    fn selection(&mut self, q: &Request) -> Result<Option<CleanPlan>, Status> {
+        if !matches!(q.op, Op::Clean | Op::Trim) {
+            return Ok(None);
+        }
+        let v = self.target(0, q, true)?.ok_or(NOT_FOUND)?;
+        if v.kind != VolumeKind::File
+            || v.name.starts_with("service/")
+            || matches!(
+                q.volume.as_str(),
+                "/var/private" | "/var/state" | "/var/state/kurafsd"
+            )
+            || q.volume.starts_with("/var/private/")
+            || q.volume.starts_with("/var/state/kurafsd/")
+        {
+            return Err(denied());
+        }
+        let cutoff = if q.op == Op::Trim {
+            Some(sumi_proto::kura::cutoff(q.value)?)
+        } else {
+            None
+        };
+        self.pool
+            .clean_plan(v.id, &q.volume, cutoff)
+            .map(Some)
+            .map_err(status)
+    }
+    fn cleaned(&mut self, p: &CleanPlan) {
+        let vol = p.volume();
+        for e in p.entries() {
+            if let Ok(name) = core::str::from_utf8(&e.name) {
+                self.watch_name(
+                    Node::In { vol, obj: e.parent },
+                    sumi_proto::dir::watch::REMOVE,
+                    e.object,
+                    name,
+                    "",
+                );
+            }
+            self.watch_removed(Node::In { vol, obj: e.object });
+        }
+    }
+}
+
 impl<D: Disk> Fs<D> {
     fn target(&mut self, uid: u32, q: &Request, admin: bool) -> Result<Option<VolumeInfo>, Status> {
         let mut own = None;
@@ -33,7 +127,18 @@ impl<D: Disk> Fs<D> {
             if v.kind == VolumeKind::Service {
                 continue;
             }
-            if v.name == q.volume {
+            if q.op == Op::Clean {
+                if q.volume
+                    .strip_prefix('/')
+                    .and_then(|s| s.strip_prefix(&v.name))
+                    .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    if named.is_some() {
+                        return Err(denied());
+                    }
+                    named = Some(v.clone());
+                }
+            } else if v.name == q.volume {
                 named = Some(v.clone());
             }
             if v.name.starts_with("home/")
@@ -98,7 +203,9 @@ impl<D: Disk> Fs<D> {
         if !retry && q.revision != 0 && revision != q.revision {
             return Err(BUSY);
         }
+        let clean = if retry { None } else { self.selection(q)? };
         Ok(Approval {
+            clean,
             grant: p,
             retry,
             revision,
@@ -127,6 +234,32 @@ impl<D: Disk> Fs<D> {
             || !approval.retry && self.target(s.uid, q, true)?.map(|v| v.uuid) != approval.uuid
         {
             return Err(BUSY);
+        }
+        if let Some(plan) = approval.clean {
+            if self.selection(q)?.as_ref() != Some(&plan) {
+                return Err(BUSY);
+            }
+            let result = self
+                .pool
+                .apply_management(
+                    q.id(),
+                    u64::from(s.uid) | (1 << 32),
+                    q.target().as_bytes(),
+                    Edit::Clean(&plan),
+                    now,
+                )
+                .map_err(status)?;
+            self.cleaned(&plan);
+            self.changed = 0;
+            self.first_change = self.pool.has_background_work().then_some(now);
+            return Ok(Page {
+                revision: result.commit,
+                next: 0,
+                row: Row::Applied {
+                    id: result.id,
+                    commit: result.commit,
+                },
+            });
         }
         self.manage(s.uid, q, now, true)
     }

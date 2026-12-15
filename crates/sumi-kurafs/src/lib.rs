@@ -75,8 +75,8 @@ pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
 pub use snapshot::timing::{Audit, Cadence, Reason};
 pub use snapshot::{
-    Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId, SnapshotInfo,
-    SnapshotReader, SnapshotRequest,
+    CleanEntry, CleanPlan, Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId,
+    SnapshotInfo, SnapshotReader, SnapshotRequest,
 };
 pub use volume::VolumeInfo;
 

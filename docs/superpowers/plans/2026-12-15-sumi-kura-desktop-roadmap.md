@@ -138,6 +138,7 @@ quit cleanly without a per-application change to the OS.
 
 | Milestone | Work and evidence |
 |---|---|
+| Cleanup · Frame diagnostics | On returning to desktop work after Kura, make per-frame timings opt-in. In `windowd::Client::shown` deliver the frame callback without a normal-session log write. Skip timing-only clock reads and bookkeeping while disabled. Preserve errors. Move `xtask/src/desktop.rs` frame assertions to explicit test diagnostics. Exercise continuous redraw and resize with logging off and on, check callback delivery and compare latency and serial output. |
 | A · General launch | Generalise the authenticated broker beyond Suzuri. Use one launch path for Fude, the launcher and other apps. Verify single and multiple instances, reopen, activation, clean exit, crash reporting and standalone ELF execution. |
 | B · Discovery and management | Make `/applications/Suzuri.app` and per-user installations browsable. Handle installation, replacement, removal, duplicate identities, default associations and grant invalidation. Support explicit refresh before live watches. Requires the Stage 4 views for installed apps. |
 | C · Window capacity | Replace the two-family cap with measured admission and per-app accounting. Exercise multiple windows per app, overlapping apps, workspace transfers, hidden windows and reclamation after crashes. Publish a capacity target from measurements on 512 MiB. |

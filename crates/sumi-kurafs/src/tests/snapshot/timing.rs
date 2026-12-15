@@ -121,6 +121,141 @@ fn crash_each_side_of_publication_and_acknowledgement() {
     }
 }
 #[test]
+fn clean_cut_never_splits_receipt_notice_or_directory() {
+    let mut p = fresh();
+    let v = home(&mut p, 1);
+    let dir = p
+        .create(v, ROOT_OBJ, b"old", ObjKind::Dir, ROOT, T)
+        .unwrap();
+    let f = p.create(v, dir, b"f", ObjKind::File, ROOT, T).unwrap();
+    p.write(v, f, 0, &[7; 8192], T).unwrap();
+    let point = save(&mut p, v, 19);
+    p.commit(T).unwrap();
+    let plan = p.clean_plan(v, "/home/u1/old", None).unwrap();
+    let mut op = [17u8; 16];
+    op[..8].copy_from_slice(&p.last_commit().to_le_bytes());
+    let mut replay = SimDisk::from_image(p.disk_mut().image().to_vec());
+    p.disk_mut().start_trace();
+    let result = p
+        .apply_management(op, 1 << 32, b"args", Edit::Clean(&plan), T)
+        .unwrap();
+    let steps = p.disk_mut().take_trace();
+    for i in 0..=steps.len() {
+        let disk = replay.power_cut(&mut Rng::new(0x5ca0 + i as u64));
+        let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+        let done = q.last_commit() >= result.commit;
+        assert_eq!(
+            q.outcome(op, 1 << 32, b"args").unwrap(),
+            done.then_some(result)
+        );
+        assert_eq!(q.notice(0).is_some(), done);
+        assert_eq!(
+            q.lookup(v, ROOT_OBJ, b"old").unwrap(),
+            (!done).then_some(dir)
+        );
+        if !done {
+            assert_eq!(q.lookup(v, dir, b"f").unwrap(), Some(f));
+        }
+        let saved = q.open_snapshot(point).unwrap();
+        let mut bytes = [0; 8192];
+        assert_eq!(q.snapshot_read(&saved, f, 0, &mut bytes).unwrap(), 8192);
+        assert_eq!(bytes, [7; 8192]);
+        if let Some(s) = steps.get(i) {
+            replay.replay(s);
+        }
+    }
+}
+#[test]
+fn cleaning_cannot_spend_an_unavailable_reservation() {
+    let mut p = fresh();
+    let v = home(&mut p, 1);
+    let dir = p
+        .create(v, ROOT_OBJ, b"old", ObjKind::Dir, ROOT, T)
+        .unwrap();
+    for i in 0..95 {
+        p.create(v, dir, format!("f{i}").as_bytes(), ObjKind::File, ROOT, T)
+            .unwrap();
+        if i % 10 == 0 {
+            p.commit(T).unwrap();
+        }
+    }
+    p.commit(T).unwrap();
+    let plan = p.clean_plan(v, "/home/u1/old", None).unwrap();
+    let mut op = [18u8; 16];
+    op[..8].copy_from_slice(&p.last_commit().to_le_bytes());
+    let before = p.last_commit();
+    assert_eq!(
+        p.apply_management(op, 1 << 32, b"large", Edit::Clean(&plan), T),
+        Err(Error::NoSpace)
+    );
+    assert!(!p.dirty());
+    assert_eq!(p.last_commit(), before);
+    assert!(p.notice(0).is_none());
+    for i in 0..95 {
+        assert!(
+            p.lookup(v, dir, format!("f{i}").as_bytes())
+                .unwrap()
+                .is_some()
+        );
+    }
+    clean(&mut p, "atomic refusal");
+}
+#[test]
+fn same_generation_clean_can_reopen_every_drain() {
+    let mut p = fresh();
+    let v = home(&mut p, 1);
+    p.commit(T).unwrap();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, T).unwrap();
+    p.write(v, f, 0, &[1; 8192], T).unwrap();
+    let survivor = save(&mut p, v, 17);
+    let mut c = Cadence::default();
+    for i in 1..=4 {
+        p.write(v, f, 0, &[i as u8; 8192], T).unwrap();
+        p.commit(T).unwrap();
+        assert_eq!(
+            sample(&mut p, &mut c, T + i * H, i * H),
+            Some(Reason::Created)
+        );
+    }
+    p.write(v, f, 0, &[9; 8192], T).unwrap();
+    p.commit(T).unwrap();
+    let plan = p.clean_plan(v, "home/u1", Some(u64::MAX)).unwrap();
+    let mut op = [21u8; 16];
+    op[..8].copy_from_slice(&p.last_commit().to_le_bytes());
+    let mut replay = SimDisk::from_image(p.disk_mut().image().to_vec());
+    p.disk_mut().start_trace();
+    let result = p
+        .apply_management(op, 1 << 32, b"cuts", Edit::Clean(&plan), T)
+        .unwrap();
+    let steps = p.disk_mut().take_trace();
+    for i in 0..=steps.len() {
+        let disk = replay.power_cut(&mut Rng::new(0x5da0 + i as u64));
+        let q = Pool::open(disk, Mode::ReadWrite).unwrap();
+        let done = q.last_commit() >= result.commit;
+        assert_eq!(q.snapshots(v).unwrap().len(), if done { 1 } else { 5 });
+        assert_eq!(q.notice(0).is_some(), done);
+        if let Some(s) = steps.get(i) {
+            replay.replay(s);
+        }
+    }
+    for _ in 0..128 {
+        let mut next = reopen(p);
+        clean(&mut next, "simultaneous automatic tombstones");
+        let r = next.open_snapshot(survivor).unwrap();
+        let mut b = [0; 8192];
+        next.snapshot_read(&r, f, 0, &mut b).unwrap();
+        assert_eq!(b, [1; 8192]);
+        drop(r);
+        if !next.has_background_work() {
+            return;
+        }
+        next.history.batch = Some(1);
+        next.commit(T).unwrap();
+        p = next;
+    }
+    panic!("did not finish");
+}
+#[test]
 fn updater_has_one_cut_and_no_service() {
     let mut p = fresh();
     for (i, name) in ["sys", "usr", "applications", "etc", "service/private"]
