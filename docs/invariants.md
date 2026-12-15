@@ -998,6 +998,24 @@ tests text within one editor and a cross-job semantic action. Persistent
 assistive grants, cross-application offers, primary selection and drag
 and drop still require live session integration.
 
+**D7i. A shell component has one role and cannot silence trusted stop.**
+The unprotected F6 seat uses all output rows. Only the admission
+broker can bind a panel, launcher, switcher or tray profile. Each is
+bound to the actual process, surface limits and a revocable channel.
+Losing a role releases its reservation and temporary input routing.
+The broker retains live tray registrations across host loss. Notice
+replacement invalidates the previous action.
+
+A protected review can enable one scoped operation on an exact pair
+of live admissions. The display service clips compositor writes above
+its stop row and handles Ctrl+Alt+Esc itself. Capture copies only
+committed client content. A synthetic command requires a receiver
+opt-in and cannot create input proofs. An epoch change withdraws both.
+
+*Checked by* the seat, client, broker and shell tests and by both
+desktop boots on the isolated image. Those boots use the test issuer
+and do not establish user login or long-lived capture permission.
+
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).
 *Why:* `■ login` and `■ admin` tell the user that the system, not a program, is asking for a password; a program that could set them could fake that prompt.

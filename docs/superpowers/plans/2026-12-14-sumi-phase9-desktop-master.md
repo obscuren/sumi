@@ -291,6 +291,13 @@ Restarting a shell program preserves unrelated windows. Losing the bar leaves
 keyboard recovery, active permission indicators and a way to stop background
 apps available.
 
+**9.8 integration.** The isolated shell, notifications, one-window
+capture and synthetic commands passed the complete d9b07b97 regression.
+The 9.9 login owns the remaining joint component startup, available
+destinations, user selection of sensitive targets, long-lived background
+policy and logout cleanup. Automatic discovery still needs Kura watch
+recovery. The normal image remains console-only.
+
 ### 9.9 — Graphical session and basic Suzuri
 
 [Design](../specs/2026-12-15-sumi-phase9_9-graphical-session-design.md) · [Implementation plan](2026-12-15-sumi-phase9_9-graphical-session.md)

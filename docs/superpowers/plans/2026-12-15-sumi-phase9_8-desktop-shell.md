@@ -302,7 +302,7 @@ root frames and a 9,174 frame peak for windowd.
    Replace each while an application keeps presenting. Verify focus,
    tray state, work area, input and shortcuts with the old job gone.
    Capture mockups 06–10 equivalents at 1280×800 and 1920×1200.
-2. [ ] Compare captures and memory samples. Recheck all consoles,
+2. [x] Compare captures and memory samples. Recheck all consoles,
    foreground borrowers, protected review and keyboard recovery. Run
    host tests, Clippy, release builds and the full four-job regression.
    Update invariant and master ledgers. Identify any blocked integration
@@ -318,6 +318,31 @@ with Left, Right and clickable arrows. The host checks a multibyte
 title, combining marks, a cancelled click and stable menu bounds.
 The focused suites passed 472 root, 389 desktop and 99 default window
 tests. Strict desktop Clippy and both Sumi builds passed.
+
+### D2 regression and visual review
+
+The frozen d9b07b97 checkout passed `cargo xtask test --jobs 4` in
+545.1 seconds. Guest checks used 420.0 seconds across four jobs.
+Desktop, large desktop, off and fault checks took 121.3, 143.8, 6.8
+and 23.1 seconds respectively. Both desktop checks exercised replacement
+of the launcher with a running instance, both sensitive grants, and
+the reboot. The large image started with 91,670 frames. The smallest
+sample across desktop runs was 29,665 free. The maximum measured
+window server footprint was 9,176 frames.
+
+| Reference | Actual capture | Review |
+|---|---|---|
+| 06 | bar.png | Full output, occupied workspace, pressed task, inset clock and tray area. The isolated image uses Colour study for the open application. |
+| 07 | sumi-menu.png | Upward menu and selection highlight. Only available desktop and window destinations are present. |
+| 08 | switcher.png | Centred keyboard list with desktop numbers and distinct prefixes for two identically titled windows. |
+| 09 | gallery.png, controls.png | The drawing and controls fixtures show type and bevels. There is no interactive Settings sheet yet. |
+| 10 | programs.png, filtered.png | Search, list and keyboard hints. Typed commands and a trusted terminal depend on 9.9. |
+
+The display-off and fault runs, login and admin checks and console
+borrow tests passed. These captures exercise separate client lifetimes.
+They do not yet show all four roles alive in a signed-in user session.
+Keep B4 and D1 integration open for the 9.9 background and login
+tests. Route final comparison and reproducible release evidence to 9.10.
 
 ## Failure and rollback
 
