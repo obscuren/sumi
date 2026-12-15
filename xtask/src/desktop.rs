@@ -129,6 +129,8 @@ pub(super) fn check(
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
     let editor = format!("screendump {} -f png", dir.join("editor.png").display());
+    let trusted = dir.join("consent.ppm");
+    let trusted_shot = format!("screendump {}", trusted.display());
     let review = format!("screendump {} -f png", dir.join("consent.png").display());
     let restored = format!("screendump {} -f png", dir.join("restored.png").display());
     let app_paths =
@@ -621,6 +623,7 @@ pub(super) fn check(
                 text: "protected review shown",
             },
             Monitor(&review),
+            Monitor(&trusted_shot),
             // These normally launch a client and toggle a desktop shortcut.
             // Neither must reach the compositor during exclusive consent.
             Monitor("sendkey f5"),
@@ -898,7 +901,7 @@ pub(super) fn check(
                 Monitor("sendkey meta_l-shift-f"),
                 Expect {
                     tag: "windowd",
-                    text: "size=1920x1170 serial=2",
+                    text: "size=1920x1200 serial=2",
                 },
             ]);
             for (switch, front, logged, console, user) in [
@@ -1077,6 +1080,7 @@ pub(super) fn check(
         } else {
             (1280, 800)
         };
+        check_trusted_row(&fs::read(trusted).map_err(|e| e.to_string())?, dimensions)?;
         layers::check(&layer_paths, dimensions)?;
         policy::check(&policy_paths, dimensions)?;
         extensions::check(&extension_paths, dimensions)?;
@@ -1148,7 +1152,7 @@ pub(super) fn check(
                 },
                 Some((
                     dimensions.0 as usize / 2 + scene.0,
-                    (dimensions.1 as usize - 30) / 2 + scene.1,
+                    dimensions.1 as usize / 2 + scene.1,
                     scene.2,
                     scene.3,
                 )),
@@ -1170,7 +1174,7 @@ fn check_application(
     let (width, height, rgb) = qemu::ppm(bytes)?;
     if (width, height) != (expected.0 as usize, expected.1 as usize)
         || width < left + w + 8
-        || height < top + h + 62
+        || height < top + h + 32
     {
         return Err("invalid app capture".into());
     }
@@ -1178,7 +1182,7 @@ fn check_application(
         .as_chunks::<3>()
         .0
         .iter()
-        .take(width * (height - 30))
+        .take(width * height)
         .enumerate()
     {
         let (x, y) = (i % width, i / width);
@@ -1227,7 +1231,7 @@ fn check_application(
 }
 
 // Independently pin the design palette and geometry. Check the entire desk,
-// including the final scanline. The row needs both a face and the trusted seal.
+// including the final scanline normally occupied by the console row.
 fn check_desk(
     bytes: &[u8],
     expected: image::Resolution,
@@ -1237,7 +1241,7 @@ fn check_desk(
     if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
         return Err(format!("unexpected screen {w}x{h}"));
     }
-    let (desk, row) = rgb.split_at(w * (h - 30) * 3);
+    let desk = rgb;
     // Independent golden masks, one pair of paper / ink bitsets per row.
     const MASK: [[u16; 2]; 21] = [
         [1, 0],
@@ -1291,6 +1295,15 @@ fn check_desk(
             return Err(format!("pixel {x},{y} {p:?}, expected {want:?}"));
         }
     }
+    Ok(())
+}
+
+fn check_trusted_row(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    let (w, h, rgb) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || h <= 30 {
+        return Err("unexpected protected output".into());
+    }
+    let row = &rgb[w * (h - 30) * 3..];
     for (name, c) in [
         ("face", [0xc9, 0xc8, 0xc3]),
         ("seal", [0xb8, 0x43, 0x2e]),
@@ -1307,14 +1320,20 @@ fn check_desk(
 mod tests {
     use super::*;
     #[test]
-    fn detects_missing_row_and_one_bad_desk_pixel() {
+    fn requires_the_last_scanline_and_reclaims_the_trusted_row_for_consent() {
         let mut ppm = b"P6\n4 32\n255\n".to_vec();
         let start = ppm.len();
         ppm.extend([0x8f, 0x8e, 0x89].repeat(4 * 32));
+        assert!(check_desk(&ppm, (4, 32), None).is_ok());
+        assert!(check_trusted_row(&ppm, (4, 32)).is_err());
+        let last = ppm.len() - 1;
+        ppm[last] ^= 1;
         assert!(check_desk(&ppm, (4, 32), None).is_err());
+        ppm[last] ^= 1;
         ppm[start + 24..start + 33]
             .copy_from_slice(&[0xc9, 0xc8, 0xc3, 0xb8, 0x43, 0x2e, 0xd3, 0xd2, 0xcd]);
-        assert!(check_desk(&ppm, (4, 32), None).is_ok());
+        assert!(check_trusted_row(&ppm, (4, 32)).is_ok());
+        assert!(check_desk(&ppm, (4, 32), None).is_err());
         ppm[start + 23] ^= 1;
         assert!(check_desk(&ppm, (4, 32), None).is_err());
     }

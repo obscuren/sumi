@@ -87,7 +87,7 @@ impl Display {
         let layout = AttachedDesktop {
             generation: u64::from_le_bytes(seed).max(1),
             width: self.width,
-            height: self.height,
+            height: self.info.height,
             stride: self.width,
             red_shift: self.format.red_shift,
             green_shift: self.format.green_shift,
@@ -97,7 +97,7 @@ impl Display {
         let len = layout.encode(&mut bytes)?;
         set_txid(&mut bytes, header.txid)?;
         bytes.truncate(len);
-        let size = u64::from(self.width) * 4 * u64::from(self.height);
+        let size = u64::from(self.width) * 4 * u64::from(self.info.height);
         let [pixels, end, theirs, peer] = acquire(
             || vmo_create_charged(*quota, size).map(Owned),
             |v| handle_duplicate(v.0, rights::READ).map(Owned),
@@ -160,7 +160,13 @@ impl Display {
         let epoch = self.state.desktop_state().unwrap().epoch;
         if p.data[1] & u64::from(SIG_PEER_CLOSED) != 0
             || seat
-                .read(&mut self.buf, self.port, self.width, self.height, epoch)
+                .read(
+                    &mut self.buf,
+                    self.port,
+                    self.width,
+                    self.info.height,
+                    epoch,
+                )
                 .is_err()
         {
             self.retire();

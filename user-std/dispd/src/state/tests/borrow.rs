@@ -471,7 +471,8 @@ fn desktop_releases_the_borrow_and_restores_it_on_disconnect() {
     s.switch(6, 1);
     let actions = s.take();
     assert!(sent(&actions, IDS.control, &Event::Lost));
-    assert!(!s.row_hidden());
+    assert!(s.row_hidden());
+    assert!(!actions.contains(&Action::Row));
     s.retire_desktop();
     assert_eq!(s.front(), 1);
     assert!(s.row_hidden());

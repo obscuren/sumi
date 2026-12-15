@@ -1,5 +1,21 @@
 use super::*;
 #[test]
+fn f6_owns_the_final_row_until_protected_input_or_console_switch() {
+    let mut s = start();
+    assert!(s.row_hidden());
+    s.review(review(), (9, 18)).unwrap();
+    assert!(!s.row_hidden());
+    assert!(s.take().contains(&Action::Row));
+    assert!(!s.desktop_state().unwrap().enabled);
+    s.cancel_review();
+    assert!(s.row_hidden());
+    assert!(!s.take().contains(&Action::Row));
+    assert!(s.desktop_state().unwrap().enabled);
+    s.switch(1, 10);
+    assert!(!s.row_hidden());
+    assert!(s.take().contains(&Action::Row));
+}
+#[test]
 fn single_file_page_never_offers_a_second_selection() {
     let mut s = start();
     let q = Pick {

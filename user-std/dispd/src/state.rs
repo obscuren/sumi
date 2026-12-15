@@ -335,9 +335,12 @@ impl State {
         self.screens.get(slot(n)?)
     }
 
-    /// Whether the screen in front is borrowed with no admin box shown: the status row is
-    /// hidden.
+    /// A live, unprotected desktop or fullscreen console borrower owns
+    /// the last row. Trusted prompts always reclaim it.
     pub fn row_hidden(&self) -> bool {
+        if self.front == DESKTOP {
+            return self.desktop_state().is_some_and(|s| s.enabled);
+        }
         self.screen(self.front)
             .is_some_and(|s| s.borrow.is_some() && s.boxes.is_empty())
     }

@@ -31,7 +31,10 @@ use sumi_proto::screen::Rect;
 use sumi_proto::window::{AttachedDesktop, SeatDamage, SeatInput, SeatShown, SeatState};
 use sumi_proto::{BAD_MESSAGE, Status};
 
-pub const MAX_PAGES: u64 = 2194;
+/// The seat includes every physical scanline. Console geometry is independent.
+pub const MAX_PAGES: u64 =
+    (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
+        .div_ceil(4096);
 pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
     let bytes = u64::from(layout.stride)
         .checked_mul(u64::from(layout.height))?

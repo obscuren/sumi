@@ -907,11 +907,11 @@ For a virtio function, `devd` creates the DMA object first (so the previous inst
 
 **D7a. The desktop has a private, revocable seat.**
 
-Only the desktop test image gives `windowd` access to the private display node. Ordinary `Attach(6)` is invalid. The registration checks the trusted opener against the sender. The lifetime of the dedicated endpoint controls the seat. The compositor supplies the quota for its pixels and never receives the physical framebuffer. `dispd` reads bounded strips into its own scratch space and reserves the status row. Losing focus, trusted prompt coverage and input loss advance the epoch. An old frame cannot continue over a new screen. The front desk falls back to a live console on loss of its peer. The submitted seat buffer stays frozen until its matching outcome. Damage compares the next scene to the last presented scene. A new enabled epoch requires complete reconstruction. Narrow copies read only the requested spans.
+Only the desktop test image gives `windowd` access to the private display node. Ordinary `Attach(6)` is invalid. The registration checks the trusted opener against the sender. The lifetime of the dedicated endpoint controls the seat. The compositor supplies the quota for its pixels and never receives the physical framebuffer. `dispd` reads bounded strips into its own scratch space. An enabled F6 owns every scanline. A console or a protected prompt reclaims the trusted row. Losing focus, trusted prompt coverage and input loss advance the epoch. An old frame cannot continue over a new screen. The front desk falls back to a live console on loss of its peer. The submitted seat buffer stays frozen until its matching outcome. Damage compares the next scene to the last presented scene. A new enabled epoch requires complete reconstruction. Narrow copies read only the requested spans.
 
 *Where:* `user-std/dispd/src/access.rs`, `state/desktop.rs`, `seat.rs` and `program/desktop.rs`, and `user-std/windowd/src/program.rs`.
 
-*Checked by:* `desktop_is_optional_and_only_windowd_keeps_registration`, `trusted_prompt_and_loss_reset_the_seat`, `padded_rows_and_epoch_changes`, `blocked_seat_preserves_state_and_exactly_one_outcome` and the `desk-off`, `desk` and `desk-hd` boots.
+*Checked by:* `desktop_is_optional_and_only_windowd_keeps_registration`, `trusted_prompt_and_loss_reset_the_seat`, `padded_rows_and_epoch_changes`, `blocked_seat_preserves_state_and_exactly_one_outcome`, `f6_owns_the_final_row_until_protected_input_or_console_switch`, `requires_the_last_scanline_and_reclaims_the_trusted_row_for_consent` and the `desk-off`, `desk` and `desk-hd` boots.
 
 **D7b. An application surface belongs to its authorised process for one desktop generation.**
 

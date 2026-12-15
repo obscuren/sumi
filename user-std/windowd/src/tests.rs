@@ -215,14 +215,14 @@ fn channels_and_quota() {
     assert_eq!(pixels[7], 123);
     l.width = 1920;
     l.stride = 1920;
-    l.height = 1170;
+    l.height = 1200;
     assert_eq!(mapping_len(&l).unwrap().div_ceil(4096), MAX_PAGES);
     l.height += 1;
     assert_eq!(mapping_len(&l), None);
     l.width = 1280;
     l.stride = 1280;
-    l.height = 770;
-    assert_eq!(mapping_len(&l).unwrap().div_ceil(4096), 963);
+    l.height = 800;
+    assert_eq!(mapping_len(&l).unwrap().div_ceil(4096), 1000);
 }
 
 mod application {

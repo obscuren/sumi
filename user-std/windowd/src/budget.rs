@@ -22,7 +22,7 @@ pub struct Limits {
 impl Limits {
     pub fn desktop() -> Self {
         Self {
-            pages: 11520,
+            pages: 11576,
             kernel: 34 << 20,
         }
     }

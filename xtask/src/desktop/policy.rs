@@ -1,4 +1,4 @@
-//! Real key transitions and seat pixels, including the protected bottom row.
+//! Real key transitions and seat pixels, including the final physical scanline.
 use super::*;
 pub(super) fn steps<'a>(
     s: &mut Vec<qemu::Step<'a>>,
@@ -20,18 +20,18 @@ pub(super) fn steps<'a>(
         done("size=480x300 serial=1"),
         Monitor("sendkey meta_l-left"),
         done(if large {
-            "size=952x1138 serial=2"
+            "size=952x1168 serial=2"
         } else {
-            "size=632x738 serial=2"
+            "size=632x768 serial=2"
         }),
         Monitor("sendkey f4"),
         client("success=true frames=0 kernel_bytes=0"),
         Pause(250),
         Monitor("sendkey h"),
         done(if large {
-            "size=952x1138 serial=1"
+            "size=952x1168 serial=1"
         } else {
-            "size=632x738 serial=1"
+            "size=632x768 serial=1"
         }),
         Monitor("sendkey meta_l-down"),
         done("size=480x300 serial=2"),
@@ -55,39 +55,39 @@ pub(super) fn steps<'a>(
             client("pointer freed"),
             Monitor("sendkey meta_l-right"),
             done(if large {
-                "size=952x1138 serial=2"
+                "size=952x1168 serial=2"
             } else {
-                "size=632x738 serial=2"
+                "size=632x768 serial=2"
             }),
             Monitor("sendkey f"),
             client("app requested fullscreen transition"),
             client("fullscreen entered"),
             done(if large {
-                "size=1920x1170 serial=3"
+                "size=1920x1200 serial=3"
             } else {
-                "size=1280x770 serial=3"
+                "size=1280x800 serial=3"
             }),
             Monitor("sendkey f"),
             client("app requested fullscreen transition"),
             client("fullscreen left"),
             done(if large {
-                "size=952x1138 serial=4"
+                "size=952x1168 serial=4"
             } else {
-                "size=632x738 serial=4"
+                "size=632x768 serial=4"
             }),
             Monitor("sendkey f"),
             client("fullscreen entered"),
             done(if large {
-                "size=1920x1170 serial=5"
+                "size=1920x1200 serial=5"
             } else {
-                "size=1280x770 serial=5"
+                "size=1280x800 serial=5"
             }),
             Monitor("sendkey meta_l-shift-f"),
             client("fullscreen left"),
             done(if large {
-                "size=952x1138 serial=6"
+                "size=952x1168 serial=6"
             } else {
-                "size=632x738 serial=6"
+                "size=632x768 serial=6"
             }),
             Monitor("sendkey f4"),
             client("success=true frames=0 kernel_bytes=0"),
@@ -98,9 +98,9 @@ pub(super) fn steps<'a>(
         Monitor("sendkey l"),
         client("fullscreen entered"),
         done(if large {
-            "size=1920x1170 serial=2"
+            "size=1920x1200 serial=2"
         } else {
-            "size=1280x770 serial=2"
+            "size=1280x800 serial=2"
         }),
         Monitor("sendkey f"),
         client("fullscreen left"),
@@ -212,22 +212,22 @@ pub(super) fn steps<'a>(
         done("client frame 2 pid"),
         Monitor("sendkey meta_l-left"),
         done(if large {
-            "size=952x1138 serial=2"
+            "size=952x1168 serial=2"
         } else {
-            "size=632x738 serial=2"
+            "size=632x768 serial=2"
         }),
         Monitor(&shots[1]),
         Monitor("sendkey meta_l-up"),
         done(if large {
-            "size=1912x1138 serial=3"
+            "size=1912x1168 serial=3"
         } else {
-            "size=1272x738 serial=3"
+            "size=1272x768 serial=3"
         }),
         Monitor("sendkey meta_l-shift-f"),
         done(if large {
-            "size=1920x1170 serial=4"
+            "size=1920x1200 serial=4"
         } else {
-            "size=1280x770 serial=4"
+            "size=1280x800 serial=4"
         }),
         Monitor(&shots[2]),
         Monitor("sendkey meta_l-down"),
@@ -263,15 +263,15 @@ pub(super) fn check(paths: &[PathBuf; 4], size: image::Resolution) -> Result<(),
             0 => at(156, 164) == desk && at(100, 108) == desk,
             1 => {
                 at(60, 80) == mark
-                    && at(w / 2 - 12, h - 45) == [94,94,90] // resize grip
- && at(w / 2 - 12, h - 50) == [38,38,36] // client mark above it
+                    && at(w / 2 - 12, h - 15) == [94,94,90] // resize grip
+ && at(w / 2 - 12, h - 20) == [38,38,36] // client mark above it
                     && at(w / 2 + 1, 60) == desk
             }
             2 => {
                 at(60, 80) == mark
                     && at(0, 0) == [36, 37, 33]
-                    && at(w - 8, h - 38) == [38, 38, 36]
-                    && at(w - 1, h - 31) == [36, 37, 33]
+                    && at(w - 8, h - 8) == [38, 38, 36]
+                    && at(w - 1, h - 1) == [36, 37, 33]
             }
             _ => at(156, 164) == mark && at(266, 240) == warm && at(60, 80) == desk,
         };

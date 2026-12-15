@@ -117,8 +117,9 @@ can register up to 1920 × 1200. Width and height in Configure are logical.
 sumi-window validates scale products against both advertised and absolute
 limits and uses buffer dimensions for quota, mapping and damage. Real F6
 uses scale one. Simulated signed layouts exercise scale two, removal,
-stable ties and reserved insets. The physical protected row stays outside
-the seat.
+stable ties and reserved insets. The physical protected row stayed outside
+the seat in 9.4. Phase 9.8 A gives F6 the entire output while enabled
+and restores the trusted row during protected interaction.
 
 At 2,250 pages per image, three registered images plus retained and
 candidate storage cost at most 11,250 pages (43.95 MiB) per launch.

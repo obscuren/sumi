@@ -245,7 +245,7 @@ impl Display {
         }
     }
 
-    /// Draws the status row (not while the screen in front is borrowed: it is hidden).
+    /// Draws the trusted row on consoles and during protected interaction.
     fn row(&mut self) {
         if self.state.row_hidden() {
             return;
@@ -267,7 +267,12 @@ impl Display {
     fn clear(&mut self) {
         let (stride, w) = (self.info.stride as usize, self.width as usize);
         let bg = pixel(self.format, TERM_BG);
-        for row in self.fb.chunks_mut(stride).take(self.height as usize) {
+        let height = if self.state.front() == dispd::state::DESKTOP {
+            self.info.height
+        } else {
+            self.height
+        };
+        for row in self.fb.chunks_mut(stride).take(height as usize) {
             row[..w].fill(bg);
         }
     }

@@ -42,17 +42,35 @@ Current findings from the service boundaries and tests follow.
 
 ## A. Output and recovery
 
-1. [ ] Add failing geometry and ownership tests. Give the F6 attachment
+1. [x] Add failing geometry and ownership tests. Give the F6 attachment
    full height, including the last row, at both resolutions. Keep the row
    on F1–F5 and F12. Check failed attachment, stride, hidden submissions,
    stale completion, switching mid-copy and recovery.
-2. [ ] Preserve the trusted row and exclusive input over protected content.
+2. [x] Preserve the trusted row and exclusive input over protected content.
    Redraw the desktop on resume. Update the seat and geometry acceptance
    cases and capture the entire fullscreen output. Run the control, fault,
    ordinary and large guests. Commit the verified change.
 3. [ ] Budget the small surface class. Bind grants to leases, reject
    ungranted roles and excess size, bound the copy pool and keep the
    minimum console allowance. Test stale leases and release under stress.
+
+### A1–A2 evidence
+
+The 1280 × 800 and 1920 × 1200 guests have 1,000 and 2,250 seat pages.
+The compositor owns every scanline only on an enabled desktop. The
+protected consent capture checks the face, seal and selected colours on
+the restored strip. The full-output pixel test checks the final pixel
+of the fullscreen client. Ordinary maximisation still subtracts the
+frame. The first runs exposed stale snapped-height expectations, which
+were corrected to 768 and 1,168 content pixels before repeating both
+guests and their reboots. The control and fault boots also passed.
+
+The focused run passed 461 root tests, 347 desktop tests and 86 default
+windowd tests, strict desktop Clippy and both Sumi builds. In the large
+boot windowd peaked at 9,751 frames. The smallest sampled number of
+free root frames was 29,163. Reassigned 56 frames from the test launcher
+to the compositor for the extra seat pixels. The console budgets and
+the system headroom requirement remain unchanged.
 
 ## B. Public shell clients
 
