@@ -1,5 +1,6 @@
 //! Checked software drawing on ordinary slices. Coordinates are logical
 //! unless a method specifies physical pixels. Rows use a pitch in pixels.
+pub mod appearance;
 #[cfg(test)]
 mod tests;
 pub mod text;

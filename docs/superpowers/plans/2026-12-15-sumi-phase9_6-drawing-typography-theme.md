@@ -62,7 +62,7 @@ passed. Guest memory and gallery review remain in D.
    registering during a callback, reposting, stale targets and full queues.
    Implement typed local notifications in `sumi-app`. Check delegate and
    explicit-loop parity for change events.
-2. [ ] Test immutable revisioned snapshots, fallback after malformed settings,
+2. [x] Test immutable revisioned snapshots, fallback after malformed settings,
    cursor hotspots, old revisions, language and region lookup, formatting and
    mirrored placement. Implement roles and display invalidation in
    `sumi-gfx` using `sumi-style` constants. Do not read an ambient home.
@@ -75,6 +75,15 @@ both Sumi builds. The centre has separate limits of 64 pending values and
 64 subscriptions. Only a centre explicitly created with `latest()` can
 coalesce. The dispatcher checks the entire launch identity and independent
 revision sequences. A retired launch cannot receive stale revisions.
+
+C2 passed 15 graphics tests, strict Clippy and the release cross-build.
+Session zero stays on the system theme. Preferences are a complete set
+of line-separated key=value overrides up to 1024 bytes with locale, font
+size, mono size, spacing and seal colour. Unknown, repeated or invalid
+fields reject the change. Regional tests cover US English and Dutch
+number and date formats, language fallback, and mirrored leading placement.
+Ten named masks expose a hotspot, outline and fill. Application-selected
+cursor transport and authenticated preference loading remain separate.
 
 ## D. Visual and integration review
 
