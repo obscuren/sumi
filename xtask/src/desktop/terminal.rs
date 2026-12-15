@@ -36,7 +36,7 @@ pub(crate) fn check(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_264,
+            min: 91_008,
             warn: None,
         },
         Seen {

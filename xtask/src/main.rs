@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -110,6 +110,7 @@ fn run() -> Result<ExitCode, String> {
     let mut control = false;
     let mut faults = false;
     let mut terminal = false;
+    let mut graphical = false;
     let mut headless = false;
     let mut timeout = None;
     let mut boots_only = false;
@@ -121,6 +122,7 @@ fn run() -> Result<ExitCode, String> {
             "--jobs" => jobs_flag = Some(args.next().ok_or("--jobs needs a value")?),
             "--headless" => headless = true,
             "--control" if cmd == "desktop" => control = true,
+            "--login" if cmd == "desktop" => graphical = true,
             "--terminal" if cmd == "desktop" => terminal = true,
             "--faults" if cmd == "desktop" => faults = true,
             "--large" if cmd == "desktop" => large = true,
@@ -175,6 +177,12 @@ fn run() -> Result<ExitCode, String> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+        "desktop" if graphical => {
+            if terminal || faults || control {
+                return Err("use --login without --terminal, --control or --faults".into());
+            }
+            desktop::login::launch(&root, headless, large, timeout, &cmdline)
         }
         "desktop" => desktop::launch(&root, headless, large, control, faults, terminal, timeout),
         "fude-eye" => fude_eye(&root),

@@ -228,6 +228,21 @@ impl Display {
         let _ = debug_format(self.log, args);
     }
 
+    fn boot_screen(&mut self, counts: (u16, u16)) {
+        let _ = sumi_fbcon::Surface {
+            pixels: self.fb,
+            width: self.width as usize,
+            height: self.info.height as usize,
+            stride: self.info.stride as usize,
+            format: sumi_fbcon::PixelFormat {
+                red_shift: self.format.red_shift,
+                green_shift: self.format.green_shift,
+                blue_shift: self.format.blue_shift,
+            },
+        }
+        .splash(counts.0, counts.1);
+    }
+
     /// Unix seconds now.
     fn now_s(&self) -> i64 {
         let since = clock_get().saturating_sub(self.mono_ns) / SECOND;
@@ -767,7 +782,12 @@ fn run() -> u8 {
         format_args!("claimed the screen {}x{}", info.width, info.height),
     );
     let height = info.height - BAR;
-    measure(log, fb, &info, height);
+    let splash = boot.take("desk-splash");
+    // Measuring writes a complete frame. Keep the kernel's logo in
+    // place until the first trusted progress update.
+    if splash.is_none() {
+        measure(log, fb, &info, height);
+    }
 
     let format = Format {
         red_shift: info.red_shift,
@@ -845,8 +865,10 @@ fn run() -> u8 {
         prompt_seq: 0,
         review: None,
     };
-    d.clear();
-    d.row();
+    if splash.is_none() {
+        d.clear();
+        d.row();
+    }
     for i in 0..d.devices.len() {
         let (path, name) = (d.devices[i].path, d.devices[i].name);
         d.devices[i].conn = open_device(log, view, path, name);
@@ -869,9 +891,13 @@ fn run() -> u8 {
             d.settings.timezone.local(wall_s).abbreviation
         ),
     );
-    d.row();
+    if splash.is_none() {
+        d.row();
+    }
     d.arm_minute();
-    let first = boot.take("desk-boot");
+    let first = splash.or_else(|| boot.take("desk-boot"));
+    let mut progress = splash;
+    let mut counts = (0, 0);
     let mut startup = first.or_else(|| boot.take("desk-f6"));
     if startup.is_some() {
         d.state.supervise_desktop(first.is_some(), clock_get());
@@ -885,7 +911,41 @@ fn run() -> u8 {
                 d.state.cancel_start();
                 d.say(format_args!("desktop request failed"));
             }
-            close(&[h]);
+            if progress.is_none() {
+                close(&[h]);
+            }
+        }
+        if let Some(h) = progress {
+            let mut msg = [0u8; 4];
+            let mut info = MsgInfo::default();
+            while channel_read(h, &mut msg, &mut [], &mut info).is_ok() {
+                if info.bytes == 4 && info.handles == 0 {
+                    counts = (
+                        u16::from_le_bytes([msg[0], msg[1]]),
+                        u16::from_le_bytes([msg[2], msg[3]]),
+                    );
+                }
+            }
+            if d.state.start_deadline().is_some() {
+                d.boot_screen(counts);
+            } else {
+                close(&[h]);
+                progress = None;
+                // Cancellation on F1 can leave the same console selected.
+                if d.state.front() != dispd::state::DESKTOP {
+                    d.clear();
+                    if let Some(p) = d.pixels.get(&d.state.front()) {
+                        copy::copy_rects(
+                            d.fb,
+                            d.info.stride as usize,
+                            &p.image(d.width, d.height),
+                            &[d.state.whole()],
+                        );
+                    }
+                    d.row();
+                    d.draw_box(d.state.front());
+                }
+            }
         }
         let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
         let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));

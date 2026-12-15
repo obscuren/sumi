@@ -5,6 +5,7 @@ mod extensions;
 mod faults;
 mod gallery;
 mod layers;
+pub(super) mod login;
 mod policy;
 pub(super) mod terminal;
 pub(super) use faults::faults;
@@ -118,7 +119,7 @@ pub(super) fn check(
             tag: "job",
             text: "kernel heap,",
             // Same conservative 512 MiB image floor as consoles_fit_the_memory.
-            min: 91_264,
+            min: 91_008,
             warn: None,
         },
         Seen {

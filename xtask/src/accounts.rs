@@ -71,7 +71,7 @@ pub enum Source {
 /// file).
 pub fn source(which: Ramdisk, owner: bool) -> Source {
     match which {
-        Ramdisk::Desktop | Ramdisk::Terminal | Ramdisk::DesktopControl => Source::Desktop,
+        Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal | Ramdisk::DesktopControl => Source::Desktop,
         Ramdisk::Login | Ramdisk::Doom => Source::Test,
         Ramdisk::Normal if owner => Source::Owner,
         _ => Source::RootOnly,

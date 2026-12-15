@@ -234,6 +234,13 @@ pub struct KeptFramebuffer {
 /// Set once by [`init`] when a supported framebuffer exists; never cleared.
 static KEPT_FRAMEBUFFER: spin::Once<KeptFramebuffer> = spin::Once::new();
 
+/// Early presentation only. The physical screen returns to the log on
+/// error or claim loss. Serial and ring output never depend on this.
+static SPLASH: AtomicBool = AtomicBool::new(false);
+pub fn graphical_boot() -> bool {
+    SPLASH.load(Ordering::Acquire)
+}
+
 /// The framebuffer the kernel keeps (B8), if the bootloader gave it a usable one: for the
 /// framebuffer object (`object::framebuffer`).
 pub fn kept_framebuffer() -> Option<KeptFramebuffer> {
@@ -390,7 +397,24 @@ pub fn init() {
     // SAFETY: `init` runs at most once (INITIALIZED guard), so this is the only console over the
     // mapping, owned by the SINK lock from here on (the panic path's is the one exception, see
     // `KeptFramebuffer::console`).
-    let console = kept.map(|fb| unsafe { fb.console() });
+    let console = kept.and_then(|fb| {
+        if sumi_fbcon::splash::graphical(crate::boot::cmdline()) {
+            let drawn = Surface {
+                // SAFETY: before the first console and before any claim.
+                pixels: unsafe { fb.pixels() },
+                width: fb.width,
+                height: fb.height,
+                stride: fb.stride,
+                format: fb.format,
+            }.splash(0, 0);
+            if drawn {
+                SPLASH.store(true, Ordering::Release);
+                return None;
+            }
+        }
+        // SAFETY: the temporary surface above has been dropped.
+        Some(unsafe { fb.console() })
+    });
     {
         let mut sink = SINK.lock();
         sink.console = console;
@@ -570,6 +594,13 @@ fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>, on_scree
     let args = format_args!("{text}");
     let mut sink = SINK.lock();
 
+    if status == Some(Status::Error) && SPLASH.swap(false, Ordering::AcqRel)
+        && let Some(fb) = KEPT_FRAMEBUFFER.get()
+    {
+        // SAFETY: SPLASH is set only without a console and cleared under
+        // this lock before handing the screen over.
+        sink.console = Some(unsafe { fb.console() });
+    }
     write_line(&mut SerialOut, nanos, tag, args, status);
     if on_screen && let Some(con) = sink.console.as_mut() {
         #[cfg(feature = "ktest")]
@@ -594,6 +625,7 @@ fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>, on_scree
 /// Takes the log lock, so a line being drawn is finished first.
 pub fn hand_over_screen() {
     let mut sink = SINK.lock();
+    SPLASH.store(false, Ordering::Release);
     sink.console = None;
     HANDED_OVER.store(true, Ordering::SeqCst);
     #[cfg(feature = "ktest")]

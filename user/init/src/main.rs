@@ -524,7 +524,8 @@ fn main() -> i64 {
     let log_source = boot.take("log_source");
     // The framebuffer (when the kernel has one): passed on only to direct children granted
     // `framebuffer` (the display manager).
-    let framebuffer = boot.take("framebuffer");
+    let graphical = boot.take("graphical-fb");
+    let framebuffer = graphical.or_else(|| boot.take("framebuffer"));
     let bytes = match map_initrd(initrd) {
         Ok(b) => b,
         Err(e) => {
@@ -609,7 +610,7 @@ fn main() -> i64 {
     let inner = desktop::Fixture::default();
     #[cfg(not(feature = "desktop-tests"))]
     let inner = sumi_rt::supervise::NoHooks;
-    let mut hooks = graphical::Startup::new(inner, &mut nodes, log);
+    let mut hooks = graphical::Startup::new(inner, &mut nodes, log, graphical.is_some());
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
     let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);

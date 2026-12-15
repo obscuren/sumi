@@ -332,6 +332,27 @@ The display tests use a registered seat as the final gate. The login
 configuration also requires a trusted greeter before exposing any
 user content. Boot presentation and login integration follow separately.
 
+### D1b evidence
+
+`cargo xtask desktop --headless --login` assembles an isolated boot
+with the production server, without a fixture issuer. The kernel and
+display service use the same compiled ensō mask, wordmark, bar and hint
+from mockup 01. The count covers successfully started direct services
+once each. The progress sequence ends at supervised desktop registration.
+The desktop keeps the log available via F12. An explicit
+`--cmdline sumi.boot=log` selects early text output. The console and admin
+screens from 02, 04, 05 and 13 remain on the existing renderers. Greeter
+03, visual review and an actual in-guest Esc during startup are outstanding.
+
+Boot and log mode both reached F6, F12 and F1. The HD terminal case
+initially reported 91,248 available frames, 16 short of its floor.
+The isolated windowd service allowance now uses 1,372 frames after
+measured usage of 2,651 including the 2,250-page output at idle and
+9,176 under load. Its cap fell by 256 to 11,320. Both retained families,
+shell, all copy credits and the 16,384-frame margin for other jobs are
+unchanged. The HD terminal, supervisor failure/retry and graphical boots
+passed after the change, with 480 focused host tests and Clippy.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

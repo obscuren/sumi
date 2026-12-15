@@ -15,10 +15,13 @@ pub(super) struct Startup<H> {
     waiting: Option<Handle>,
     group: Option<Children>,
     started: bool,
+    splash: bool,
+    total: u16,
+    complete: alloc::collections::BTreeSet<usize>,
 }
 
 impl<H: Hooks> Startup<H> {
-    pub fn new(inner: H, nodes: &mut Vec<Node>, log: Handle) -> Self {
+    pub fn new(inner: H, nodes: &mut Vec<Node>, log: Handle, splash: bool) -> Self {
         let mode = nodes.iter().find_map(|n| n.desktop);
         let mut group = None;
         if let Some(mode) = mode {
@@ -36,6 +39,9 @@ impl<H: Hooks> Startup<H> {
             }
         }
         Self {
+            splash: splash && mode == Some(Desktop::Boot),
+            total: u16::try_from(nodes.len()).unwrap_or(0),
+            complete: Default::default(),
             inner,
             mode,
             waiting: None,
@@ -83,7 +89,9 @@ impl<H: Hooks> Hooks for Startup<H> {
     ) -> Result<Vec<(&'static str, Handle)>, StartError> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
         if node.name == "dispd" && self.group.is_some() && !self.started {
-            let name = if self.mode == Some(Desktop::Boot) {
+            let name = if self.splash {
+                "desk-splash"
+            } else if self.mode == Some(Desktop::Boot) {
                 "desk-boot"
             } else {
                 "desk-f6"
@@ -103,6 +111,17 @@ impl<H: Hooks> Hooks for Startup<H> {
         Ok(extra)
     }
     fn started(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        if self.splash
+            && self.complete.insert(i)
+            && let Some(h) = self.waiting
+        {
+            // Bounded, best-effort progress. Count each direct service
+            // once, including those started before the framebuffer owner.
+            let mut msg = [0; 4];
+            msg[..2].copy_from_slice(&(self.complete.len() as u16).to_le_bytes());
+            msg[2..].copy_from_slice(&self.total.to_le_bytes());
+            let _ = sumi_rt::channel_write(h, &msg, &[]);
+        }
         self.inner.started(ctx, i, node)
     }
     fn ended(&mut self, ctx: &Ctx, i: usize, node: &Node) {

@@ -6,6 +6,11 @@ extern crate std;
 
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
 
+/// Coverage masks shared by early boot and the trusted display service.
+pub static ENSO: &[u8; 110 * 110] = include_bytes!(concat!(env!("OUT_DIR"), "/enso.mask"));
+pub static WORD: &[u8; 128 * 32] = include_bytes!(concat!(env!("OUT_DIR"), "/word.mask"));
+pub static HINT: &[u8; 170 * 20] = include_bytes!(concat!(env!("OUT_DIR"), "/hint.mask"));
+
 /// Number of printable ASCII glyphs (U+0020..=U+007E) at the start of the atlas.
 const ASCII_COUNT: usize = 0x7F - 0x20;
 

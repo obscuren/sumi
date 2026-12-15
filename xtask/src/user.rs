@@ -28,6 +28,7 @@ enum In {
     Graphical,
     Borrower,
     Terminal,
+    Shell,
     /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
     /// (plan 7e: Fude).
     Sessions,
@@ -44,8 +45,9 @@ impl In {
         match self {
             In::All => true,
             In::Borrower => matches!(ramdisk, Ramdisk::Consoles | Ramdisk::Terminal),
-            In::Graphical => matches!(ramdisk, Ramdisk::Desktop | Ramdisk::Terminal),
+            In::Graphical => matches!(ramdisk, Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal),
             In::Terminal => ramdisk == Ramdisk::Terminal,
+            In::Shell => matches!(ramdisk, Ramdisk::Terminal | Ramdisk::Graphical),
             In::Desktop => ramdisk == Ramdisk::Desktop,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
@@ -57,6 +59,7 @@ impl In {
                     | Ramdisk::Doom
                     | Ramdisk::Desktop
                     | Ramdisk::Terminal
+                    | Ramdisk::Graphical
                     | Ramdisk::DesktopControl
             ),
             In::Kura => ramdisk == Ramdisk::Kura,
@@ -67,6 +70,7 @@ impl In {
                     | Ramdisk::Doom
                     | Ramdisk::Desktop
                     | Ramdisk::Terminal
+                    | Ramdisk::Graphical
                     | Ramdisk::DesktopControl
                     | Ramdisk::Kura
             ),
@@ -254,7 +258,7 @@ const PROGRAMS: &[Program] = &[
         bin: "sumi-shell",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/sumi-shell", In::Terminal)),
+        place: Some((Where::Boot, "bin/sumi-shell", In::Shell)),
     },
     Program {
         package: "borrowtest",
@@ -268,7 +272,7 @@ const PROGRAMS: &[Program] = &[
         bin: "suzuri",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/suzuri", In::Terminal)),
+        place: Some((Where::Boot, "bin/suzuri", In::Shell)),
     },
     Program {
         package: "windowtest",
@@ -1364,6 +1368,7 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
         | Ramdisk::Login
         | Ramdisk::Desktop
         | Ramdisk::Terminal
+        | Ramdisk::Graphical
         | Ramdisk::DesktopControl
         | Ramdisk::Kura => false,
     }
@@ -1764,12 +1769,12 @@ mod tests {
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {
             assert_eq!(boot_bin_names(disk).contains(&"windowhello"), disk == Ramdisk::Terminal);
-            assert_eq!(boot_bin_names(disk).contains(&"sumi-shell"), disk == Ramdisk::Terminal);
-            assert_eq!(boot_bin_names(disk).contains(&"suzuri"), disk == Ramdisk::Terminal);
+            assert_eq!(boot_bin_names(disk).contains(&"sumi-shell"), matches!(disk, Ramdisk::Terminal | Ramdisk::Graphical));
+            assert_eq!(boot_bin_names(disk).contains(&"suzuri"), matches!(disk, Ramdisk::Terminal | Ramdisk::Graphical));
             for binary in ["windowd", "appd"] {
                 assert_eq!(
                     boot_bin_names(disk).contains(&binary),
-                    matches!(disk, Ramdisk::Desktop | Ramdisk::Terminal)
+                    matches!(disk, Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal)
                 );
             }
             for binary in ["windowtest", "windowprobe", "gallery"] {
@@ -1780,7 +1785,7 @@ mod tests {
                 );
             }
         }
-        for disk in [Ramdisk::Desktop, Ramdisk::Terminal, Ramdisk::DesktopControl] {
+        for disk in [Ramdisk::Desktop, Ramdisk::Terminal, Ramdisk::Graphical, Ramdisk::DesktopControl] {
             assert!(boot_bin_names(disk).contains(&"kurafsd"));
             assert!(bin_names(disk).contains(&"fude"));
             assert!(!boot_bin_names(disk).contains(&"checker"));
@@ -1789,7 +1794,8 @@ mod tests {
         }
     }
 
-    const RAMDISKS: [Ramdisk; 9] = [
+    const RAMDISKS: [Ramdisk; 10] = [
+        Ramdisk::Graphical,
         Ramdisk::Terminal,
         Ramdisk::Desktop,
         Ramdisk::DesktopControl,

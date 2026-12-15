@@ -4,6 +4,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod splash;
 use core::fmt;
 use sumi_font::{CELL_H, CELL_W, glyph};
 use sumi_style::Rgb;

@@ -1,6 +1,7 @@
 //! Rasterises JetBrains Mono at `sumi_style::FONT_MONO_PX` into one compact alpha atlas: printable
 //! ASCII, then [`EXTRA`], then U+FFFD (the fallback, always last).
 use std::{env, fs, path::PathBuf};
+mod splash;
 
 /// Non-ASCII characters in the atlas, in atlas order: the boot log's seal square, the middle dot
 /// and the multiplication sign.
@@ -8,6 +9,8 @@ const EXTRA: [char; 3] = ['\u{25A0}', '\u{B7}', '\u{D7}'];
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-changed=splash.rs");
+    splash::build(&manifest, &PathBuf::from(env::var("OUT_DIR").unwrap()));
     let ttf = manifest.join("../../assets/fonts/JetBrainsMono-Regular.ttf");
     println!("cargo:rerun-if-changed={}", ttf.display());
     println!("cargo:rerun-if-changed=build.rs");

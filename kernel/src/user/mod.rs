@@ -454,7 +454,11 @@ pub fn init_bootstrap(
         .to_vec();
     if let Some(fb) = framebuffer::framebuffer() {
         handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
-        names.extend_from_slice(b"framebuffer\0");
+        names.extend_from_slice(if crate::klog::graphical_boot() {
+            b"graphical-fb\0"
+        } else {
+            b"framebuffer\0"
+        });
     }
     if let Some(debug) = authority::debug_authority() {
         handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));

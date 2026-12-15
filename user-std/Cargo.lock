@@ -242,6 +242,7 @@ dependencies = [
  "sumi-abi",
  "sumi-blit",
  "sumi-config",
+ "sumi-fbcon",
  "sumi-glyphs",
  "sumi-input",
  "sumi-proto",
@@ -740,6 +741,14 @@ version = "0.1.0"
 dependencies = [
  "sumi-proto",
  "sumi-rt",
+]
+
+[[package]]
+name = "sumi-fbcon"
+version = "0.1.0"
+dependencies = [
+ "sumi-font",
+ "sumi-style",
 ]
 
 [[package]]
