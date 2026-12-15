@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–J verified · K–L pending**
+**15 December 2026 · A–J verified · K open · L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -811,6 +811,54 @@ A fault that makes the state unknowable must block destructive progress.
 **Exit** — no unresolved fence or survivor case, no overstatement of
 erasure and no success before the last required flush. Any unproven case
 keeps the command disabled and the milestone open.
+
+### K verification checkpoint · 15 December 2026
+
+**Open, destructive interface disabled.** Based on J (`3749a01a`).
+The [separate recovery review](../specs/2026-12-15-sumi-kura-purge-recovery.md)
+precedes the write experiment. The ordinary command rejects `purge`,
+`purge -f` and `purge --list`. No new public service operation, policy
+grant or write path. `purge::inspect` is offline and read-only. Source
+disks must be unmounted. All runtime code in this milestone rejects
+attempts by the walk to write or flush through its disk adapter.
+
+- The planner fingerprints the complete ring, reads all recoverable
+  versions and builds private logical replacements. It collects owner
+  changes, proposes replacement GUIDs, recomputes survivor clone counts,
+  coalesces saved cut membership and removes surviving addresses from
+  physical candidates. Candidate count is **not** erasure authority.
+  Bounds are 512 MiB input, 4096 views, 32768 visited items, 16 MiB
+  of item values cumulatively and 65536 entries per physical set.
+- Seven new release tests include a held point, deleted-only extent,
+  hidden sibling, recursive replacement, clone, all 148 single-twin
+  failures, blind reads, cut replay (`0x5bac`), refusal of individual
+  writes and flushes (`0x5bcc` family), and real data-address reuse.
+  The linked test-only SimDisk experiment uses an immutable manifest
+  supplied independently of the disk, a single live unlink, an inline
+  surviving sibling and a separate walk of the proposed root. It tests
+  zeroes on all three original blocks before allocation resumes. A
+  refused or torn fence prevents open at every attempted rewind. This
+  is evidence for sequencing only.
+- Locked offline release filesystem suite (252), serving (80), xtask
+  (238), both library and test Clippy gates, tools and parser passed.
+  The host test checked both maintenance positions with image reuse,
+  normal run, sys refresh and offline inspection. The disposable Kura
+  boot repeated both the ordinary and saved-home checks. On separate
+  disks the guest refused block 75 and block 32431 respectively. Both
+  128 MiB images compared unchanged after QEMU stopped.
+
+**Release blockers.** A rename from `kept` to `a` and back produced
+three cuts with a common data extent. Purging `a` preserves the first
+and last holder and the live version. The planner knows this, but
+`check/history.rs` still infers one continuous range, `snapshot/drain.rs`
+can transfer to the intervening point and `quota.rs` can charge it.
+A saved leaf written today also fails the existing root birth rule.
+No fallback to pretending an older birth. A release needs durable
+exception rows and independent validation, staged physical reconstruction,
+pending provenance, authenticated authority, durable manifest replicas,
+new audit and nonce records, proof across interruption of the full
+operation and guest erasure tests. Do not mark K or Stage 5 complete.
+Run independent L qualification with the command gated off.
 
 ## L · Combined qualification and Stage 6 handoff
 

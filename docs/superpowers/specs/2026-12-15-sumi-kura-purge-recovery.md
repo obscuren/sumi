@@ -1,0 +1,128 @@
+# Kura Stage 5 K · Purge recovery review
+
+Design under test, based on `3749a01a`. Keep `purge` unavailable until
+the end-to-end gates in [K](../plans/2026-12-15-sumi-kura-stage5-plan.md)
+pass. This is a separate protocol from normal cleanup. All disk offsets
+below are relative to the Kura partition. No migration from older pools.
+
+## Promise and authority
+
+Remove the exact relative path, including every replacement and
+descendant, from live and saved views. Zero every exclusive physical
+copy still identifiable in recoverable views, including inline metadata.
+Shared survivors keep their bytes. There is no promise about previously
+reused sectors, snapshots outside Kura, independently copied data, RAM
+or device remapping. The box and eventual help must say so. No success
+until the last durable clear. A failed operation may require offline
+intervention.
+
+Acquire sole ownership of a quiescent disk. Stop new readers and changes,
+drain outstanding writes and pins, and disallow simultaneous host refresh.
+Require an explicit, one-use `kura.purge` approval for loss of the
+**whole pool's** recovery window, even for the owner and with `-f`.
+Bind the observed pool, both rings, all point identities, path, actor,
+operation ID and exact selection. Bind separate authority over foreign
+owners and descendants. Refuse a protected set, service or sealed volume,
+hidden or ambiguous selection, holds, outstanding work or unknown
+ownership. A raw filesystem inventory is private to the trusted service.
+Never return historical names to an unauthorised caller.
+
+## Admission and staging
+
+1. Read both labels, both clear records and all 148 slots directly.
+   Require canonical, identical twins at each position, canonical empty
+   slots or checked entries, correct recent position and consistent
+   repeats of a commit. Reject a blind or stale twin even if ordinary
+   recovery would accept its peer. Verify every kept commit read-only.
+2. Walk physical addresses under **each root's own mapping**. Include
+   data and both stripes of metadata. Identify entries independently
+   in each view by path. Ancestor replacement changes identity. Subtract
+   the union of complete post-edit survivor extents across live and saved
+   views, including clones. Account for inline values by their leaf.
+   Repack every shared affected leaf into a fresh zero-filled block.
+   A missing path in the latest view says nothing about older roots.
+3. Prove pending ranges against their originating roots. An unclassified
+   range confers no authority to zero. If provenance is insufficient to
+   exclude missing target data, refuse. Compare all unaffected objects,
+   metadata and bytes, the bitmap and every index with a separate walk.
+   Require exact cut intervals, e.g. {12,18} excluding 15, fresh GUIDs
+   and preserved labels and UTC times. Publish trace, notices, receipt
+   and counter changes in the candidate. A receipt becomes externally
+   visible only after clearing the barrier.
+4. Stage only in blocks free in the old allocation map and unreachable
+   through **all** old roots. Preserve the old pool through this phase.
+   Precompute the exact space for both copies of every new node, maps,
+   data, trace, receipt and two immutable manifests. Reject insufficient
+   space or a bound exceeded before activation. Flush, reopen privately,
+   verify both copies and compare the old fingerprint again. Staging
+   interrupted here leaves the old map authoritative.
+
+## Interlock and sequence
+
+For N blocks the labels are 0 and N−1. A is 1…74 and B is N−75…N−2.
+Each has 64 recent and 10 timed positions. Maintenance records are
+75 and N−76. Each 4096-byte record is sealed over its first 4064 bytes
+and identifies the pool and its **own** block. Normal clear is the
+existing exact canonical byte string. Never treat bad magic as clear.
+
+Use the strictly increasing candidate commit as the operation generation,
+strictly greater than every old slot. Reject exhaustion. Bind the old
+ring digest, candidate slot digest, operation nonce, manifest locations,
+length and digest into each immutable active record. Require equality
+apart from address and seal. Manifest contains both complete ring images,
+the final slot, verified sorted exclusive physical ranges and binding to
+the new generation. It is disjoint from work, old and new allocations.
+Use two copies and require byte equality. Do not retain mutable per-range
+progress. Restart zeroing from the beginning with the quarantine held.
+A full replay doubles work on one further interruption but never authorises
+a wider range or allocates another cursor.
+
+| Durable observation | Permitted action on re-entry |
+|---|---|
+| Two clear records | Normal selection only. No maintenance writes, even if a manifest happens to survive. |
+| Invalid, unreadable, wrong generation, contradictory twins, foreign address or unknown slot | Refuse progress, including attempted repair, until separately verified offline. |
+| One active and one clear, complete old ring | No publication yet. Revalidate entire staging and approval before finishing activation, otherwise remain blocked. |
+| Both active, every position matches its old or final image | Revalidate manifests and candidate, replace remaining old positions, flush and read back every copy. A torn position without proof of origin stops progress. |
+| Both active, exact final ring | No selectable old or work root. Revalidate exclusive set and new ownership before every replay. Zero only quarantine, flush and read back. Repeat the whole set after any failure. |
+| One active and one clear, exact final ring | Revalidate all final slots, audit, manifests and zero ranges. Only complete clearing after the checks pass. No wipe through a single active record. |
+| Two clear, verified new generation | Query the durable receipt by nonce. A retry never resolves a possibly replaced pathname. |
+
+Both active records must be flushed and read back before the first slot
+change. The final ring contains just the new recent twin at generation
+modulo 64. Write both final slots and flush before retiring all others.
+Read back all 148 slots after the last flush. Normal allocation is
+impossible throughout. There is **no** work root to replay. All freed
+space including the immutable manifests remains inaccessible to the
+allocator until the second clear is flushed and verified. A stale record
+after reuse cannot match the exact final ring on any later commit.
+Never use a guard from a previous operation without repeating admission.
+Interrupted clearing is fail-closed. A device that can resurrect a
+complete previously flushed disk state is outside the Disk contract.
+
+## Bounds and review findings
+
+The ring census costs 152 block reads, independent of capacity. Budget
+two complete 148-block ring images plus a header and range pages per
+manifest copy, and two independent fences. With 16 bytes per range,
+4096 ranges and 4064 usable bytes per page this is at most 332 metadata
+blocks for the manifests. Store a canonical final slot and implicit empty
+positions to reduce this cost. Use bounded batches, at most 32 blocks
+per I/O. For W exclusive blocks the wipe requires W block writes and W
+verification reads per uninterrupted pass, plus 148 slot checks. A
+device refusing flush has no finite completion bound. Bound planning
+by pool size and counts and report explicit refusal. Hold no ordinary
+service event loop in a synchronous maintenance walk.
+
+All existing pool open paths converge at `Pool::open_inner`. Both
+`open` and `open_at` reject either noncanonical fence before reading
+the ring, including read-only modes. The host `open_pool` wraps the GPT
+partition and uses `Pool::open` for check, image reuse and `sync_sys`.
+The guest opens the same pool library. Fresh formatting is destructive
+by definition and is never a fallback for an unreadable recognised
+partition. Future rescue must preserve this ordering.
+
+Two gaps need particular scrutiny. A successful ordinary `check` can
+coexist with a missing twin. It cannot grant maintenance admission.
+Also, a new metadata pointer written at the new commit cannot simply
+be substituted into an older saved view under current birth rules.
+Prove the exceptional memberships before exposing the destructive path.

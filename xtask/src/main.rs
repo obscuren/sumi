@@ -1375,7 +1375,8 @@ fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Ve
     }
     let differences = kura_disk_differences(&place.root.join(&files.disk));
     if differences.is_empty() {
-        kura_fence_check(place, image, name)?;
+        kura_fence_check(place, image, name, false)?;
+        kura_fence_check(place, image, name, true)?;
     }
     Ok(differences)
 }
@@ -1460,22 +1461,36 @@ fn kura_snapshot_check(
 
 /// Host and guest must refuse the same torn maintenance record before any
 /// repair. Use a separate disposable disk so the two-boot result stays intact.
-fn kura_fence_check(place: &Place, image: &image::Image, name: &str) -> Result<(), String> {
+fn kura_fence_check(
+    place: &Place,
+    image: &image::Image,
+    name: &str,
+    rear: bool,
+) -> Result<(), String> {
     use sumi_kurafs::{BLOCK, Disk, format::history::fence_blocks, gpt};
-    let files = boot_files(place.root, &format!("{name}-fenced"), image)?;
+    let suffix = if rear { "fenced-rear" } else { "fenced" };
+    let files = boot_files(place.root, &format!("{name}-{suffix}"), image)?;
     image::assemble(place.root, image, "", None, &files)?;
     let path = place.root.join(&files.disk);
     let mut disk = kura::FileDisk::open(&path, true)?;
     let (start, len) = gpt::find(&mut disk, &gpt::KURA_POOL_TYPE)
         .map_err(|e| format!("test GPT: {e:?}"))?
         .ok_or("missing Kura partition")?;
-    let [first, _] = fence_blocks(len / BLOCK as u64);
-    disk.write(start + first * BLOCK as u64, &[0; BLOCK])
+    let [first, last] = fence_blocks(len / BLOCK as u64);
+    let at = if rear { last } else { first };
+    let offset = start + at * BLOCK as u64;
+    let mut broken = [0; BLOCK];
+    if rear {
+        disk.read(offset, &mut broken)
+            .map_err(|e| format!("read test fence: {e:?}"))?;
+        broken[32] ^= 1;
+    }
+    disk.write(offset, &broken)
         .and_then(|()| disk.flush())
         .map_err(|e| format!("damage test fence: {e:?}"))?;
     drop(disk);
     let before = fs::read(&path).map_err(|e| e.to_string())?;
-    let reason = format!("Damaged(Damage {{ addr: {first},");
+    let reason = format!("Damaged(Damage {{ addr: {at},");
     match kura::check_image(&path) {
         Err(e) if e.contains(&reason) => {}
         other => return Err(format!("host did not refuse the damaged fence: {other:?}")),
@@ -1485,7 +1500,7 @@ fn kura_fence_check(place: &Place, image: &image::Image, name: &str) -> Result<(
         cmd,
         &[qemu::Step::Seen {
             tag: "kurafsd",
-            text: "blk0: pool: Damaged(Damage { addr: 75,",
+            text: &format!("blk0: pool: {reason}"),
         }],
         &fail_on(&[
             KURAFSD_NO_POOL,

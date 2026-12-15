@@ -411,6 +411,9 @@ mod tests {
         assert_eq!(q("quota test 5MiB --warn 2M").unwrap().warning, 2 << 20);
         assert_eq!(q("volume limit docs 2K").unwrap().volume, "data/docs");
         for bad in [
+            "purge a",
+            "purge -f a",
+            "purge --list a",
             "snap --remove 0",
             "snap --info 1 --list",
             "quota test 1M --warn 2M",

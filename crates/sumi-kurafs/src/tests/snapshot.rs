@@ -16,6 +16,7 @@ mod deletion;
 mod timing;
 mod sharing;
 mod quota;
+mod purge;
 type P = Pool<SimDisk>;
 const PAGE: u64 = BLOCK as u64;
 const WINDOW: usize = BIG as usize * BLOCK;

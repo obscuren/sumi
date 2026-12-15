@@ -1626,6 +1626,36 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_blocks_check_refresh_and_image_reuse_on_either_side() {
+        use sumi_kurafs::{BLOCK, format::history::fence_blocks};
+        let root = temp_dir("maintenance");
+        let path = run_disk_path(&root);
+        make_image(&path, 40 << 20, true, 1, &seed()).unwrap();
+        let mut disk = FileDisk::open(&path, true).unwrap();
+        let (start, len) = gpt::find(&mut disk, &KURA_POOL_TYPE).unwrap().unwrap();
+        for at in fence_blocks(len / BLOCK as u64) {
+            let offset = start + at * BLOCK as u64;
+            let mut clear = [0; BLOCK];
+            disk.read(offset, &mut clear).unwrap();
+            let mut torn = clear;
+            torn[32] = 1;
+            disk.write(offset, &torn).unwrap();
+            disk.flush().unwrap();
+            let before = fs::read(&path).unwrap();
+            assert!(check_image(&path).is_err());
+            assert!(sync_sys(&path, &[], 2).is_err());
+            assert!(keep_run_disk(&root, 2, &seed()).is_err());
+            assert!(make_image(&path, KURA_DISK_BYTES, false, 2, &seed()).is_err());
+            assert!(fs::read(&path).unwrap() == before);
+            disk.write(offset, &clear).unwrap();
+            disk.flush().unwrap();
+            assert!(check_image(&path).unwrap().is_clean());
+        }
+        drop(disk);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn recognised_kura_partition_is_never_reseeded_on_open_failure() {
         use sumi_kurafs::BLOCK;
         use sumi_kurafs::format::Label;
