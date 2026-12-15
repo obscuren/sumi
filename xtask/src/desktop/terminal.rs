@@ -120,7 +120,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "second shell wrote suminine",
         },
-        Type("./borrowtest present\n"),
+        Type("./borrowtest sample\n"),
         Expect {
             tag: "appd",
             text: "borrower presenting",
@@ -458,7 +458,11 @@ fn check_pixels(path: &Path, x: usize, y: usize, w: usize, h: usize) -> Result<(
     if pixel(left - 1, top) != [0, 0, 0] || pixel(left, top - 1) != [0, 0, 0] {
         return Err(format!("uncentred borrow {}", path.display()));
     }
+    // The sample marker is sent only after four acknowledged frames.
     let origin = pixel(left, top);
+    if origin != [0x20, 12, 243] {
+        return Err(format!("wrong sample frame {}", path.display()));
+    }
     for (dx, dy) in [(0, 0), (1, 0), (14, 37), (319, 199)] {
         let v = origin[1].wrapping_add((dx ^ dy) as u8);
         for xx in 0..scale {

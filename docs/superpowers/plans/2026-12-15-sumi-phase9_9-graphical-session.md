@@ -477,6 +477,19 @@ one released buffer per surface and retires hidden chooser buffers.
 The repeated 1280 run used 6,411 of 6,984 frames at lock and completed
 the administrative command after unlock. The cap remains unchanged.
 
+### Regression follow-up after D3e
+
+The console login image fell to 91,967 frames with a 92,000 floor.
+Optimizing the three shared login services for size brought it back to
+92,123. Both console login boots passed with the original limits.
+
+The animated loan check sampled the top and bottom of two successive
+frames during a QEMU screen dump. The sample mode now completes four
+animated frames, waits for presentation, then continues presenting the
+known fourth pattern. Check its exact origin, interior, final pixel and
+borders before and after resize. Both terminal boots passed. This checks
+a stable complete image. It makes no claim of tear-free scanout.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

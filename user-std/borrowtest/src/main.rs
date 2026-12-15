@@ -7,6 +7,8 @@
 //!   and so on. It logs `presenting` after the first `PRESENTED`, `lost` and `regained` when
 //!   told so, and `borrow ended` when the control channel closes (the screen was taken back),
 //!   and then exits.
+//! - `sample`: animate four full frames, then keep presenting the same pattern so a
+//!   screenshot read across scanlines under load can be checked against one frame.
 //! - `crash`: borrows and presents twice like `present`, then writes half a frame and crashes
 //!   (a write through a null pointer): `dispd` sees the borrow's channels close and shows the
 //!   console again (invariant D11).
@@ -182,11 +184,20 @@ impl Borrow {
 }
 
 /// Presents frames, `frames` of them (`None`: until the borrow ends); whether it ended.
-fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, String> {
+fn frames(
+    b: &mut Borrow,
+    frames: Option<u32>,
+    log_first: bool,
+    sample: bool,
+) -> Result<bool, String> {
     let mut frame = 0u32;
     while frames.is_none_or(|n| frame < n) {
         let i = (frame % 2) as usize;
-        b.draw(i, frame, HEIGHT as usize);
+        b.draw(
+            i,
+            if sample { frame.min(3) } else { frame },
+            HEIGHT as usize,
+        );
         if !b.present(i)? {
             return Ok(true);
         }
@@ -194,7 +205,7 @@ fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, 
             Control::Presented => {}
             Control::Ended => return Ok(true),
         }
-        if frame == 0 && log_first {
+        if frame == if sample { 3 } else { 0 } && log_first {
             say("presenting");
         }
         frame = frame.wrapping_add(1);
@@ -206,13 +217,13 @@ fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, 
 fn run(mode: &str, tty: Handle) -> Result<(), String> {
     let mut b = borrow(tty)?;
     match mode {
-        "present" => {
-            frames(&mut b, None, true)?;
+        "present" | "sample" => {
+            frames(&mut b, None, true, mode == "sample")?;
             say("borrow ended");
             Ok(())
         }
         "crash" => {
-            if frames(&mut b, Some(2), false)? {
+            if frames(&mut b, Some(2), false, false)? {
                 return Err("the borrow ended before the crash".into());
             }
             // Half of the next frame, then the crash.
@@ -348,9 +359,9 @@ fn main() -> ExitCode {
         }
         return ExitCode::FAILURE;
     }
-    if !matches!(mode.as_str(), "present" | "crash" | "stuck") {
+    if !matches!(mode.as_str(), "present" | "sample" | "crash" | "stuck") {
         say(&format!(
-            "FAILED: usage: borrowtest present|crash|stuck, not {mode:?}"
+            "FAILED: usage: borrowtest present|sample|crash|stuck, not {mode:?}"
         ));
         return ExitCode::from(1);
     }
