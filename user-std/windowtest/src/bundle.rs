@@ -99,7 +99,7 @@ pub fn run() -> Result<(), Error> {
         check(fs::read_dir("/tmp").is_err() && fs::read_dir("/data").is_err())?;
     }
     let mut window = None;
-    if start.reason == Intent::Launch {
+    if matches!(start.reason, Intent::Launch | Intent::Documents) {
         use std::os::sumi::handle::IntoRawHandle;
         use sumi_window::{Event as WindowEvent, Window};
         check(names == ["application", "ctl", "ns", "window"])?;
@@ -131,11 +131,15 @@ pub fn run() -> Result<(), Error> {
     let mut d = Dispatcher::<()>::new(start);
     check(c.register(&d, 0).is_err())?;
     let first = match start.reason {
-        Intent::Launch => {
+        Intent::Launch | Intent::Documents => {
             let mut log = Log::default();
             while d.dispatch(&mut log) {}
-            check(log.0 == [Intent::Launch, Intent::Launch, Intent::Reopen])?;
-            Intent::New
+            check(log.0 == [start.reason, start.reason, Intent::Reopen])?;
+            if start.reason == Intent::Launch {
+                Intent::New
+            } else {
+                Intent::Documents
+            }
         }
         Intent::Login => {
             check(
@@ -153,8 +157,22 @@ pub fn run() -> Result<(), Error> {
         optional(window.as_mut().ok_or(Error::Invalid)?, &c, until)?;
     }
     for expected in [first, Intent::Reopen] {
-        if start.reason == Intent::Launch {
+        if matches!(start.reason, Intent::Launch | Intent::Documents) {
             c.dispatch(until, |work| {
+                if expected == Intent::Documents
+                    && work.intent == expected
+                    && let Some(f) = work.transfer.as_ref()
+                {
+                    use std::os::sumi::handle::AsRawHandle;
+                    let h = sumi_rt::Handle(f.as_raw_handle());
+                    if sumi_rt::file::read_all(h, 128, until)
+                        .is_ok_and(|s| s == b"only the second file")
+                        && sumi_rt::ns::open(h, "First.txt", 0, until).is_err()
+                    {
+                        return Reply::Handled;
+                    }
+                    return Reply::Failed;
+                }
                 if work.intent == expected && work.transfer.is_none() {
                     Reply::Handled
                 } else {

@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! A single owner serialises reservations for one authenticated session.
 //! Tickets remain charged until the waiting caller takes its outcome.
+#[cfg(target_os = "sumi")]
+pub mod picker;
 pub mod policy;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
@@ -138,6 +140,9 @@ impl<T> Session<T> {
     ) -> Result<(Ticket, Intent), Refusal> {
         if self.locked {
             return Err(Refusal::Locked);
+        }
+        if intent == Intent::Documents && !profile.document {
+            return Err(Refusal::Denied);
         }
         if deadline <= now {
             return Err(Refusal::Expired);

@@ -1,5 +1,6 @@
 //! Trusted permission review. Only the broker owns the display node.
 //! Capabilities are encoded as operations, never app-provided UI labels.
+pub mod picker;
 use super::VERSION;
 use crate::{
     BAD_MESSAGE, Header, Status,

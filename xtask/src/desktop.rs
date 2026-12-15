@@ -667,6 +667,76 @@ pub(super) fn check(
                 tag: "appd",
                 text: "optional geometry accepted and gesture replay refused",
             },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "appd",
+                text: "picker cancellation passed",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 2"),
+            Expect {
+                tag: "appd",
+                text: "selected file delivered without its parent",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey s"),
+            Expect {
+                tag: "appd",
+                text: "incomplete save unpublished",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey s"),
+            Expect {
+                tag: "appd",
+                text: "new document published",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "appd",
+                text: "replacement cancelled",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "replacement conflict preserved other writer",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "confirmed replacement passed",
+            },
             Pause(200),
         ]);
         if large {

@@ -2,8 +2,10 @@
 //! A review has exactly one caller and one answer. A lost connection,
 //! input reset, expired timer or foreground switch cannot grant anything.
 use super::*;
+use sumi_proto::app::consent::picker::{PICK, Pick, Selection};
 use sumi_proto::app::consent::{Answer, Choice, Review, Token};
 pub(super) struct Pending {
+    picker: bool,
     pub conn: u64,
     txid: u32,
     token: Token,
@@ -17,12 +19,21 @@ impl Display {
         if self.review.is_some() {
             return Err(sumi_proto::BUSY);
         }
-        let q = Review::decode(msg)?;
-        self.state.review(q, self.cache.cell_size())?;
+        let picker = h.ordinal == PICK;
+        let token = if picker {
+            let q = Pick::decode(msg)?;
+            self.state.picker(q, self.cache.cell_size())?;
+            q.token
+        } else {
+            let q = Review::decode(msg)?;
+            self.state.review(q, self.cache.cell_size())?;
+            q.token
+        };
         self.review = Some(Pending {
             conn,
             txid: h.txid,
-            token: q.token,
+            token,
+            picker,
             until: deadline_after(120 * SECOND),
         });
         Ok(())
@@ -48,7 +59,17 @@ impl Display {
             choice = Choice::Cancel;
         }
         let mut b = [0; 64];
-        if let Ok(n) = (Answer { token, choice }).encode(&mut b)
+        let result = if p.picker {
+            let selection = match choice {
+                Choice::Once => Selection::First,
+                Choice::Remember => Selection::Second,
+                _ => Selection::Cancel,
+            };
+            selection.encode(token, &mut b)
+        } else {
+            (Answer { token, choice }).encode(&mut b)
+        };
+        if let Ok(n) = result
             && set_txid(&mut b, p.txid).is_ok()
         {
             let _ = server.send_event(p.conn, &b[..n]);

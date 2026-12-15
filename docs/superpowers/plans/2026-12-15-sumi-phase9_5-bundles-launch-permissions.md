@@ -226,7 +226,7 @@ and Sumi desktop and production builds.
    selected connections, inaccessible siblings, bounded directory views,
    inherited shell restrictions and attempts to widen authority via IPC.
    Check explicit home and traditional access separately.
-3. [ ] Implement the trusted test picker and atomic Save As transaction.
+3. [x] Implement the trusted test picker and atomic Save As transaction.
    Cover cancellation, destination changes, denied overwrite, partial write,
    restart and selection replacement. Test the F6 launch with a real
    document selected by the user. Commit the file and isolation evidence.
@@ -269,6 +269,26 @@ The D1 suites, broker and dispatcher tests and both cross-builds passed.
 Whole-home and traditional requests remain unavailable until the issuer
 can provide the actual user ceiling. No broker service account is a
 substitute for a user file grant.
+
+**D3 checkpoint.** The disposable issuer presented two already-open
+documents through a protected picker. Cancel sent nothing. The second
+choice launched Notes.app with a read-only document, no parent and no
+blank document. Both picker and broker check the connection. A named
+selection is not retained across a server restart. The guest checked
+incomplete staging, creation, cancelled overwrite, a competing writer and
+confirmed replacement. Kura compares identity, time and original contents
+and renames in the same service turn. Lost commit replies are uncertain.
+The bounded transaction supports prior and new contents up to 30 KiB each.
+Unsupported servers receive no fallback rename. The test picker accepts
+two unambiguous ASCII labels up to 56 bytes each. The 9.7 picker needs
+full navigation, display metadata and a streaming design for larger saves.
+A Kura restart during a transaction remains to be exercised.
+
+The first build reused an earlier kurafsd binary and refused publication.
+Rebuilding affected services and the storage library passed the complete
+1280×800 guest and reboot. Host checks passed 96 protocol, 42 Kura tree,
+60 display, 25 broker and ten dispatcher tests, scoped Clippy and both
+Sumi builds.
 
 ## E. Typed actions and acceptance
 

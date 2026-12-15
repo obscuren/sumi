@@ -45,6 +45,51 @@ fn open(s: &mut State) {
     s.review_view().unwrap().arm(5);
 }
 #[test]
+fn picker_uses_its_own_choices_and_cancels_on_seat_loss() {
+    let mut s = start();
+    let q = Pick {
+        token: review().token,
+        app: "org.sumi.notes",
+        first: "one.txt",
+        purpose: Purpose::Open { second: "two.txt" },
+    };
+    s.picker(q, (9, 18)).unwrap();
+    s.review_view().unwrap().arm(5);
+    key(&mut s, 0x15, 1);
+    key(&mut s, 0x15, 0);
+    assert!(s.reviewing());
+    key(&mut s, 0x1f, 1);
+    key(&mut s, 0x1f, 0);
+    assert!(!s.reviewing());
+    assert!(s.take().iter().any(|a| matches!(
+        a,
+        Action::Consent {
+            choice: Choice::Remember,
+            ..
+        }
+    )));
+    s.picker(
+        Pick {
+            purpose: Purpose::Replace,
+            ..q
+        },
+        (9, 18),
+    )
+    .unwrap();
+    s.review_view().unwrap().arm(5);
+    key(&mut s, 0x16, 1);
+    key(&mut s, 0x16, 0);
+    assert!(s.reviewing());
+    s.switch(1, 11);
+    assert!(s.take().iter().any(|a| matches!(
+        a,
+        Action::Consent {
+            choice: Choice::Cancel,
+            ..
+        }
+    )));
+}
+#[test]
 fn review_owns_only_live_f6_and_fresh_presses() {
     let mut s = start();
     key(&mut s, 0x15, 1);

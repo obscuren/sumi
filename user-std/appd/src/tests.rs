@@ -90,6 +90,20 @@ fn results_are_bounded_even_when_the_issuer_stops_reading() {
     );
 }
 #[test]
+fn refused_documents_leave_the_payload_with_the_caller() {
+    let mut s = Session::new(1, 7).unwrap();
+    let p = Profile {
+        document: false,
+        ..profile()
+    };
+    assert_eq!(
+        s.submit(p, None, Intent::Documents, 0, 100, 47),
+        Err((Refusal::Denied, 47))
+    );
+    assert_eq!(s.running().count(), 0);
+    assert_eq!(s.deadline(), None);
+}
+#[test]
 fn simultaneous_opens_use_one_startup_and_no_blank_document() {
     let mut s = Session::new(1, 7).unwrap();
     let a = ask(&mut s, Intent::Documents, 1);

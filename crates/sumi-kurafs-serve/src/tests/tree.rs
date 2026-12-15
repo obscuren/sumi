@@ -116,6 +116,80 @@ fn nothing_is_made_in_home_itself() {
 }
 
 #[test]
+fn conditional_publication_checks_identity_and_bytes_without_truncating() {
+    use sumi_proto::dir::publish::{Prior, Publish};
+    let World { mut fs, tmp, .. } = world();
+    let who = test();
+    let publish = Publish {
+        name: "draft",
+        prior: None,
+        bytes: b"hello",
+    };
+    fs.publish(tmp, publish, "stage", &who, NOW).unwrap();
+    let old = fs.lookup(tmp, "draft", &who).unwrap();
+    let s = fs.stat(old).unwrap();
+    let prior = Prior {
+        file: s.file_id,
+        service: s.service_id,
+        mtime_ns: s.mtime_ns,
+        bytes: b"hello",
+    };
+    let replace = Publish {
+        name: "draft",
+        prior: Some(prior),
+        bytes: b"updated",
+    };
+    assert_eq!(fs.publish(tmp, publish, "stage", &who, NOW), Err(EXISTS));
+    fs.write(old, 0, b"other", NOW).unwrap();
+    assert_eq!(
+        fs.publish(tmp, replace, "stage", &who, NOW),
+        Err(sumi_proto::BUSY)
+    );
+    assert_eq!(read_all(&mut fs, old), b"other");
+    fs.write(old, 0, b"hello", NOW).unwrap();
+    let collision = put(&mut fs, tmp, "stage", &who, b"keep").unwrap();
+    assert_eq!(fs.publish(tmp, replace, "stage", &who, NOW), Err(EXISTS));
+    assert_eq!(read_all(&mut fs, collision), b"keep");
+    fs.publish(tmp, replace, "stage2", &who, NOW).unwrap();
+    let new = fs.lookup(tmp, "draft", &who).unwrap();
+    assert_ne!(new, old);
+    assert_eq!(fs.lookup(tmp, "stage2", &who), Err(NOT_FOUND));
+    assert_eq!(read_all(&mut fs, new), b"updated");
+    fs.unlink(tmp, "draft", &who, NOW).unwrap();
+    assert_eq!(
+        fs.publish(tmp, replace, "stage3", &who, NOW),
+        Err(NOT_FOUND)
+    );
+    let other = put(&mut fs, tmp, "draft", &who, b"hello").unwrap();
+    assert_eq!(
+        fs.publish(tmp, replace, "stage3", &who, NOW),
+        Err(sumi_proto::BUSY)
+    );
+    assert_eq!(read_all(&mut fs, other), b"hello");
+}
+#[test]
+fn conditional_publication_refuses_read_only_and_wrong_owner() {
+    use sumi_proto::dir::publish::{Prior, Publish};
+    let World { mut fs, tmp, .. } = world();
+    let old = put(&mut fs, tmp, "private", &test(), b"keep").unwrap();
+    let s = fs.stat(old).unwrap();
+    let q = Publish {
+        name: "private",
+        prior: Some(Prior {
+            file: s.file_id,
+            service: s.service_id,
+            mtime_ns: s.mtime_ns,
+            bytes: b"keep",
+        }),
+        bytes: b"bad",
+    };
+    assert!(fs.publish(tmp, q, "stage", &guest(), NOW).is_err());
+    fs.set_mode(tmp, "private", 0o400, &test(), NOW).unwrap();
+    assert!(fs.publish(tmp, q, "stage", &test(), NOW).is_err());
+    assert_eq!(read_all(&mut fs, old), b"keep");
+    assert_eq!(fs.lookup(tmp, "stage", &test()), Err(NOT_FOUND));
+}
+#[test]
 fn rename_within_a_volume_is_atomic() {
     let World { mut fs, home, .. } = world();
     let a = put(&mut fs, home, "test/a", &test(), b"one").unwrap();

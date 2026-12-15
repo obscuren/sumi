@@ -454,6 +454,54 @@ impl<D: Disk> Fs<D> {
             .map_err(status)
     }
 
+    /// Compare and publish during one server turn. The staging name is
+    /// chosen by the server, never by the client. A failed operation
+    /// cannot remove the prior destination or adopt someone else's file.
+    pub fn publish(
+        &mut self,
+        dir: Node,
+        q: dir::publish::Publish<'_>,
+        stage: &str,
+        who: &Who,
+        now: u64,
+    ) -> Result<(), Status> {
+        q.check()?;
+        if stage == q.name || stage.contains('/') || stage.is_empty() {
+            return Err(BAD_PATH);
+        }
+        match (self.lookup(dir, q.name, who), q.prior) {
+            (Err(NOT_FOUND), None) => (),
+            (Ok(node), Some(prior)) => {
+                self.check(who, node, want::READ | want::WRITE)?;
+                let s = self.stat(node)?;
+                if s.kind != kind::FILE
+                    || s.file_id != prior.file
+                    || s.service_id != prior.service
+                    || s.mtime_ns != prior.mtime_ns
+                    || s.size != prior.bytes.len() as u64
+                    || self.read(node, 0, prior.bytes.len())? != prior.bytes
+                {
+                    return Err(sumi_proto::BUSY);
+                }
+            }
+            (Ok(_), None) => return Err(EXISTS),
+            (Err(e), _) => return Err(e),
+        }
+        let tmp = self
+            .open(dir, stage, CREATE | EXCLUSIVE | WRITE, 0o600, who, now)?
+            .node;
+        let result = self.write(tmp, 0, q.bytes, now).and_then(|n| {
+            if n != q.bytes.len() {
+                return Err(IO);
+            }
+            self.rename(dir, stage, q.name, who, now)
+        });
+        if result.is_err() {
+            self.unlink(dir, stage, who, now)?;
+        }
+        result
+    }
+
     /// Sets the mode of `path` below `from` ([`KEPT_MODE`] of `mode`); only its owner may, and
     /// nobody for `/home` itself.
     pub fn set_mode(

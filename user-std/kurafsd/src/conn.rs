@@ -128,6 +128,16 @@ impl Kurafsd {
                 Unlink::decode(msg)
                     .and_then(|m| fs.with_room(t, |fs| fs.unlink(node, m.path, who, t))),
             ),
+            dir::publish::PUBLISH => status(
+                header,
+                dir::publish::Publish::decode(msg).and_then(|q| {
+                    let mut nonce = [0u8; 16];
+                    sumi_rt::random_get(&mut nonce).map_err(from_error)?;
+                    let stage = format!(".publish-{:032x}", u128::from_le_bytes(nonce));
+                    fs.with_room(t, |fs| fs.publish(node, q, &stage, who, t))?;
+                    fs.sync(t)
+                }),
+            ),
             dir::RENAME => status(
                 header,
                 Rename::decode(msg)
@@ -466,7 +476,12 @@ impl Handler for Kurafsd {
         // Requests that may grow the heap find room first (a heap that cannot grow answers
         // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
         let probed = match c.at {
-            At::Tree(_) if needs_heap_room(c.kind, header.ordinal) => heap_room(),
+            At::Tree(_)
+                if header.ordinal == dir::publish::PUBLISH
+                    || needs_heap_room(c.kind, header.ordinal) =>
+            {
+                heap_room()
+            }
             At::Homes if header.ordinal == MAKE_HOME => heap_room(),
             At::Storage if header.ordinal == OPEN_STORAGE => heap_room(),
             _ => Ok(()),

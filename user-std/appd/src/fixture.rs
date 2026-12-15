@@ -1,5 +1,6 @@
 //! Agent for the disposable desktop boot. This code never enters the
 //! shipped image. Exercise a real bundle in an exclusive private directory.
+mod documents;
 mod trigger;
 use super::guest::*;
 use appd::{Outcome, Profile, STARTUP};
@@ -28,6 +29,7 @@ fn issuer_test(
     parent: Handle,
     name: &'static str,
     reset: bool,
+    mut document: Option<std::os::sumi::handle::OwnedHandle>,
 ) -> Result<(), String> {
     use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
     use sumi_rt::{
@@ -43,11 +45,23 @@ fn issuer_test(
                 serial,
                 target: 0,
                 directory: name,
-                intent: Intent::Launch,
+                intent: if serial == 2 && document.is_some() {
+                    Intent::Documents
+                } else {
+                    Intent::Launch
+                },
             }
             .encode(&mut b)
             .map_err(err)?;
-            channel_write(raw(&remote), &b[..n], &[]).map_err(err)?;
+            if serial == 2
+                && let Some(f) = document.take()
+            {
+                use std::os::sumi::handle::IntoRawHandle;
+                channel_write(raw(&remote), &b[..n], &[raw(&f)]).map_err(err)?;
+                let _ = f.into_raw_handle();
+            } else {
+                channel_write(raw(&remote), &b[..n], &[]).map_err(err)?;
+            }
         }
         let mut first = None;
         for id in 1..=3 {
@@ -373,10 +387,9 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     fs::create_dir(&resources).map_err(err)?;
     let icon = format!("{resources}/icon");
     fs::write(&icon, b"original").map_err(err)?;
-    issuer_test(log, view, raw(&root), parent, "Notes.app", false)?;
+    issuer_test(log, view, raw(&root), parent, "Notes.app", false, None)?;
     require(fs::read(&icon).map_err(err)? == b"original")?;
-    fs::remove_file(icon).map_err(err)?;
-    fs::remove_dir(resources).map_err(err)?;
+
     let snow = format!("{path}/Snow.app");
     fs::create_dir(&snow).map_err(err)?;
     fs::create_dir(format!("{snow}/bin")).map_err(err)?;
@@ -392,14 +405,14 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     if restored(raw(&root))? {
         let _ = debug_write(log, "Kura policy recovered for verified overlay");
         trigger::wait_for_reset(outgoing)?;
-        issuer_test(log, view, raw(&root), parent, "Snow.app", true)?;
+        issuer_test(log, view, raw(&root), parent, "Snow.app", true, None)?;
         let _ = debug_write(log, "running overlay lost only the reset permission");
         return Ok(());
     }
     let _ = debug_write(log, "bundle replacement and both entry points passed");
     trigger::exercise(view, log, outgoing)?;
     for _ in 0..2 {
-        issuer_test(log, view, raw(&root), parent, "Snow.app", false)?;
+        issuer_test(log, view, raw(&root), parent, "Snow.app", false, None)?;
     }
     let _ = debug_write(log, "approved overlay twice across session restart");
     let map = format!("{path}/Map.app");
@@ -418,8 +431,11 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     fs::write(&spec, optional).map_err(err)?;
     fs::write(&executable, fs::read(&exe).map_err(err)?).map_err(err)?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(err)?;
-    issuer_test(log, view, raw(&root), parent, "Map.app", false)?;
+    issuer_test(log, view, raw(&root), parent, "Map.app", false, None)?;
     let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
+    documents::exercise(log, view, raw(&root), parent)?;
+    fs::remove_file(icon).map_err(err)?;
+    fs::remove_dir(resources).map_err(err)?;
     drop(root);
     for f in [exe, manifest, frozen, file, executable, spec] {
         fs::remove_file(f).map_err(err)?;

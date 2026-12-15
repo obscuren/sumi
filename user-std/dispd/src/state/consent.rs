@@ -12,10 +12,20 @@ const LABELS: [(&str, Choice, u16); 4] = [
     ("Allow once (O)", Choice::Once, 0x12),
     ("Remember (R)", Choice::Remember, 0x15),
 ];
+use sumi_proto::app::consent::picker::{Pick, Purpose};
+type Buttons = &'static [(&'static str, Choice, u16)];
+const OPEN: Buttons = &[
+    LABELS[0],
+    ("Open 1", Choice::Once, 0x1e),
+    ("Open 2", Choice::Remember, 0x1f),
+];
+const SAVE: Buttons = &[LABELS[0], ("Save (S)", Choice::Once, 0x16)];
+const REPLACE: Buttons = &[LABELS[0], ("Replace (R)", Choice::Once, 0x15)];
 pub struct Consent {
     pub token: Token,
     lines: Vec<String>,
-    buttons: [Rect; 4],
+    buttons: Vec<Rect>,
+    labels: Buttons,
     frame: Rect,
     x: u32,
     y: u32,
@@ -75,6 +85,49 @@ impl Consent {
         lines.push(String::new());
         lines.push("Explanation supplied by the app".into());
         lines.push(fit(q.explanation, content));
+        Self::layout(q.token, lines, area, cell, &LABELS)
+    }
+    fn picker(q: Pick<'_>, area: Rect, cell: (u32, u32)) -> Option<Self> {
+        let mut lines = vec!["Documents".into(), q.app.into(), String::new()];
+        let labels = match q.purpose {
+            Purpose::Open { second } => {
+                lines.push("Choose one file to open for reading".into());
+                lines.push(format!("1   {}", q.first));
+                lines.push(format!("2   {second}"));
+                OPEN
+            }
+            Purpose::Create => {
+                lines.push("Save a new file".into());
+                lines.push(q.first.into());
+                SAVE
+            }
+            Purpose::Replace => {
+                lines.push("Replace this existing file?".into());
+                lines.push(q.first.into());
+                lines.push("The previous contents will be lost.".into());
+                REPLACE
+            }
+        };
+        Self::layout(q.token, lines, area, cell, labels)
+    }
+    fn layout(
+        token: Token,
+        lines: Vec<String>,
+        area: Rect,
+        cell: (u32, u32),
+        labels: Buttons,
+    ) -> Option<Self> {
+        let (cw, ch) = cell;
+        if cw < 4 || ch < 8 || area.w / cw < 68 || area.h / ch < 17 {
+            return None;
+        }
+        let cols = 72.min(area.w / cw - 2);
+        if lines
+            .iter()
+            .any(|line| line.chars().count() > cols as usize - 6)
+        {
+            return None;
+        }
         let w = cols * cw;
         let h = (lines.len() as u32 + 6) * ch;
         if h > area.h {
@@ -86,15 +139,18 @@ impl Consent {
             w,
             h,
         };
-        let step = (w - 4 * cw) / 4;
-        let buttons = std::array::from_fn(|i| Rect {
-            x: frame.x + 2 * cw + i as u32 * step,
-            y: frame.y + h - 4 * ch,
-            w: step - cw,
-            h: 2 * ch,
-        });
+        let step = (w - 4 * cw) / labels.len() as u32;
+        let buttons = (0..labels.len())
+            .map(|i| Rect {
+                x: frame.x + 2 * cw + i as u32 * step,
+                y: frame.y + h - 4 * ch,
+                w: step - cw,
+                h: 2 * ch,
+            })
+            .collect();
         Some(Self {
-            token: q.token,
+            token,
+            labels,
             lines,
             buttons,
             frame,
@@ -111,7 +167,7 @@ impl Consent {
             .position(|b| {
                 self.x >= b.x && self.x < b.x + b.w && self.y >= b.y && self.y < b.y + b.h
             })
-            .map(|i| LABELS[i].1)
+            .map(|i| self.labels[i].1)
     }
     pub fn draw(&mut self, cache: &mut GlyphCache, dst: &mut [u32], stride: usize) -> bool {
         if !std::mem::take(&mut self.dirty) {
@@ -147,7 +203,7 @@ impl Consent {
             }
         }
         for (i, b) in self.buttons.iter().enumerate() {
-            let (label, choice, _) = LABELS[i];
+            let (label, choice, _) = self.labels[i];
             let hover = self.hit() == Some(choice);
             let bg = if hover { color(FACE_PRESSED) } else { face };
             fill(
@@ -200,10 +256,16 @@ impl State {
         self.consent.is_some()
     }
     pub fn review(&mut self, q: Review<'_>, cell: (u32, u32)) -> Result<(), Status> {
+        self.present_review(Consent::new(q, self.whole(), cell))
+    }
+    pub fn picker(&mut self, q: Pick<'_>, cell: (u32, u32)) -> Result<(), Status> {
+        self.present_review(Consent::picker(q, self.whole(), cell))
+    }
+    fn present_review(&mut self, form: Option<Consent>) -> Result<(), Status> {
         if self.front != DESKTOP || !self.has_desktop() || self.boxed(DESKTOP) || self.reviewing() {
             return Err(BUSY);
         }
-        self.consent = Some(Consent::new(q, self.whole(), cell).ok_or(UNSUPPORTED)?);
+        self.consent = Some(form.ok_or(UNSUPPORTED)?);
         self.reset_desktop();
         self.out.push(Action::Clear);
         self.out.push(Action::Row);
@@ -235,7 +297,14 @@ impl State {
         {
             return;
         }
-        if let Some((_, choice, _)) = LABELS.iter().find(|(_, _, key)| *key == e.code) {
+        if let Some((_, choice, _)) = self
+            .consent
+            .as_ref()
+            .unwrap()
+            .labels
+            .iter()
+            .find(|(_, _, key)| *key == e.code)
+        {
             self.end_review(*choice)
         }
     }

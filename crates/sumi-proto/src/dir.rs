@@ -9,6 +9,7 @@
 //! allows a leading `/`, other nodes do not).
 
 mod confine;
+pub mod publish;
 use alloc::vec::Vec;
 pub use confine::{Access, CONFINE};
 

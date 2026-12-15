@@ -146,6 +146,21 @@ impl Driver {
             .scan(Origin::Home, self.root, until)
             .map_err(|_| Code::Failed)?;
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
+        // A document request can transfer only the selected data file.
+        // Never forward a parent directory or an executable connection.
+        if open.intent == Intent::Documents {
+            let h = raw(transfer.as_ref().ok_or(Code::Denied)?);
+            if entry.manifest.files.accepts.is_empty()
+                || sumi_rt::file::stat_full(h, until)
+                    .map_err(|_| Code::Denied)?
+                    .kind
+                    != sumi_proto::kind::FILE
+            {
+                return Err(Code::Denied);
+            }
+            crate::files::confine(h, sumi_proto::dir::Access::ReadOnly, until)
+                .map_err(|_| Code::Denied)?;
+        }
         // No implicit extras. New rights require the consent service.
         entry
             .manifest
