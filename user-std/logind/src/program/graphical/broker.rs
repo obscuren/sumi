@@ -54,6 +54,25 @@ impl Broker {
     fn arm(&self, port: Handle) -> Result<(), Error> {
         wait_async(self.raw(), SIG_READABLE | SIG_PEER_CLOSED, port, KEY_BROKER)
     }
+    pub(super) fn link(
+        &self,
+        serial: u64,
+        grant: Option<(sumi_exchange::Peer, OwnedHandle)>,
+    ) -> Result<(), ()> {
+        use std::os::sumi::handle::IntoRawHandle;
+        let b = sumi_exchange::link::Link {
+            serial,
+            shell: grant.as_ref().map(|(p, _)| *p),
+        }
+        .encode();
+        if let Some((_, end)) = grant {
+            channel_write(self.raw(), &b, &[Handle(end.as_raw_handle())]).map_err(|_| ())?;
+            let _ = end.into_raw_handle();
+        } else {
+            channel_write(self.raw(), &b, &[]).map_err(|_| ())?;
+        }
+        Ok(())
+    }
     pub(super) fn send(&self, m: Message<'_>) -> Result<(), Error> {
         let mut b = [0; CAP];
         let n = m.encode(&mut b).map_err(|_| Error::Invalid)?;
@@ -242,6 +261,14 @@ impl Logind {
                 self.desk.until = WAIT_FOREVER;
                 self.say(format_args!("desktop session {number} verified"));
                 self.notify_desktop(Kind::Accepted);
+            }
+            (Stage::Linking, Kind::Linked | Kind::Refused) if m.serial == self.desk.serial => {
+                self.desk.stage = Stage::Open;
+                self.desk.until = WAIT_FOREVER;
+                if m.kind == Kind::Linked {
+                    self.say(format_args!("desktop console access updated"));
+                }
+                self.notify_desktop(m.kind);
             }
             (Stage::Locking, Kind::Locked) if m.serial == self.desk.serial => {
                 self.desk.stage = Stage::Locked;

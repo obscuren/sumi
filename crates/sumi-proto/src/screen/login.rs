@@ -26,8 +26,10 @@ pub enum Kind {
     Abort,
     Force,
     Resume,
+    Link,
+    Linked,
 }
-const ALL: [Kind; 14] = [
+const ALL: [Kind; 16] = [
     Kind::Attach,
     Kind::Ready,
     Kind::Verify,
@@ -42,6 +44,8 @@ const ALL: [Kind; 14] = [
     Kind::Abort,
     Kind::Force,
     Kind::Resume,
+    Kind::Link,
+    Kind::Linked,
 ];
 
 /// Borrow caller-owned, zeroising storage. Deliberately omit Debug.
@@ -66,8 +70,10 @@ impl<'a> Message<'a> {
     fn validate(&self) -> Result<(), Status> {
         use Kind::*;
         if (self.serial == 0) != matches!(self.kind, Attach | Ready)
-            || (self.ticket != [0; 16]) != (self.kind == Accepted)
-            || self.name.is_empty() == matches!(self.kind, Verify | Accepted | Resume)
+            || (self.kind == Link && !matches!(self.name.as_bytes(), [b'0'..=b'5']))
+            || (self.ticket != [0; 16])
+                != (self.kind == Accepted || self.kind == Link && self.name != "0")
+            || self.name.is_empty() == matches!(self.kind, Verify | Accepted | Resume | Link)
             || self.name.chars().any(char::is_control)
             || (!self.secret.is_empty() && self.kind != Verify)
         {
@@ -87,7 +93,7 @@ impl<'a> Message<'a> {
                 + 1,
         )?;
         w.u64(self.serial)?;
-        if self.kind == Kind::Accepted {
+        if matches!(self.kind, Kind::Accepted | Kind::Link) {
             w.bytes(&self.ticket)?
         }
         w.str8(self.name, NAME_LEN_MAX)?;
@@ -108,7 +114,7 @@ impl<'a> Message<'a> {
         let m = Self {
             kind,
             serial: r.u64()?,
-            ticket: if kind == Kind::Accepted {
+            ticket: if matches!(kind, Kind::Accepted | Kind::Link) {
                 r.take(16)?.try_into().map_err(|_| BAD_MESSAGE)?
             } else {
                 [0; 16]
@@ -136,11 +142,14 @@ mod tests {
                     7
                 },
             );
-            if kind == Kind::Accepted {
+            if matches!(kind, Kind::Accepted | Kind::Link) {
                 m.ticket = [42; 16]
             }
             if matches!(kind, Kind::Verify | Kind::Accepted | Kind::Resume) {
                 m.name = "user"
+            }
+            if kind == Kind::Link {
+                m.name = "5";
             }
             let full = [42; PASSWORD_MAX];
             if kind == Kind::Verify {
@@ -162,6 +171,18 @@ mod tests {
             m.serial = if m.serial == 0 { 1 } else { 0 };
             assert!(m.encode(&mut buf).is_err());
         }
+    }
+    #[test]
+    fn link_requires_current_ticket_except_for_revocation() {
+        let mut m = Message::signal(Kind::Link, 2);
+        for bad in ["", "6", "11", "1"] {
+            m.name = bad;
+            assert!(m.encode(&mut [0; CAP]).is_err());
+        }
+        m.name = "0";
+        assert!(m.encode(&mut [0; CAP]).is_ok());
+        m.ticket = [3; 16];
+        assert!(m.encode(&mut [0; CAP]).is_err());
     }
     #[test]
     fn votes_cannot_carry_secret_bytes() {

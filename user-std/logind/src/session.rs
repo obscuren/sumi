@@ -79,10 +79,43 @@ pub struct Session {
     starting: Option<(Handle, Account)>,
     /// The shell, once started (dropping it closes its process handle).
     shell: Option<Child>,
+    link: Option<OwnedHandle>,
     /// The session's app, once the probe has said: the shell starts only then (ruling T4-I2).
     pub app: Option<u64>,
     /// The probe's channel end, until it has said.
     probe: Option<Handle>,
+}
+
+impl Session {
+    pub(crate) fn desktop_link(
+        &self,
+        account: &Account,
+    ) -> Option<(sumi_exchange::Peer, OwnedHandle)> {
+        use std::os::sumi::handle::AsRawHandle;
+        let endpoint = Handle(self.link.as_ref()?.as_raw_handle());
+        let pid = u64::from(self.shell.as_ref()?.id());
+        let stamp = sumi_rt::process_info(self.job, pid).ok()?;
+        if self.uid != account.uid
+            || self.name != account.name
+            || stamp.state != sumi_abi::PROCESS_RUNNING
+            || stamp.uid != self.uid
+            || stamp.app != self.app?
+        {
+            return None;
+        }
+        let peer = sumi_exchange::Peer {
+            session: self.number.into(),
+            uid: self.uid,
+            app: stamp.app,
+            pid,
+        };
+        let (a, b) = channel_create().ok()?;
+        if sumi_rt::channel_write(endpoint, b"DL01", &[b]).is_err() {
+            close(&[a, b]);
+            return None;
+        }
+        Some((peer, owned(a)))
+    }
 }
 
 /// `h`, owned (for `CommandExt::handle`).
@@ -216,7 +249,7 @@ impl Logind {
         leaf: Handle,
         conn: Handle,
         term: Term,
-    ) -> Result<Child, String> {
+    ) -> Result<(Child, Option<OwnedHandle>), String> {
         let handles = [conn, term.stdin, term.stdout, term.stderr, term.tty];
         let made = handle_duplicate(session, JOB_RIGHTS)
             .map_err(|e| format!("job handle: {e:?}"))
@@ -237,7 +270,18 @@ impl Logind {
         };
         // A failed spawn consumes the handles given (`std` 7b follow-up): the session
         // connection closes, a hang-up.
-        let spawned = Command::new(&account.shell)
+        let mut command = Command::new(&account.shell);
+        let link = if self.graphical_enabled() && account.shell == "/bin/fude" {
+            // Console startup does not depend on the desktop. This endpoint
+            // has no launch authority until a separate approval is sent.
+            channel_create().ok().map(|(a, b)| {
+                command.handle("desktop-link", owned(b));
+                owned(a)
+            })
+        } else {
+            None
+        };
+        let spawned = command
             .env_clear()
             .envs(account.shell_environment(term.job, &self.zone))
             .current_dir(&account.home)
@@ -256,7 +300,9 @@ impl Logind {
             .identity(self.authority.0, account.uid, account.gid, &account.groups)
             .job(owned(leaf))
             .spawn();
-        spawned.map_err(|e| format!("{}: {e}", account.shell))
+        spawned
+            .map(|child| (child, link))
+            .map_err(|e| format!("{}: {e}", account.shell))
     }
 
     /// Starts the probe in the session's job `session` as `account`: its channel end.
@@ -351,6 +397,7 @@ impl Logind {
             slot,
             starting: Some((leaf, account)),
             shell: None,
+            link: None,
             app: None,
             probe: Some(probe),
         };
@@ -410,7 +457,7 @@ impl Logind {
             return self.end(id);
         };
         let (job, number) = (s.job, s.number);
-        let shell = match self.spawn_shell(&account, job, leaf, conn, term) {
+        let (shell, link) = match self.spawn_shell(&account, job, leaf, conn, term) {
             Ok(shell) => shell,
             Err(why) => {
                 self.log_at(
@@ -423,6 +470,7 @@ impl Logind {
         let watched = wait_async(Handle(shell.process()), SIG_EXITED, self.port, shell_key);
         if let Some(s) = self.consoles.get_mut(&id).and_then(|c| c.session.as_mut()) {
             s.shell = Some(shell);
+            s.link = link;
         }
         if let Err(e) = watched {
             // A session whose end cannot be seen would never end: none at all.

@@ -15,6 +15,9 @@ use sumi_rt::{
 };
 
 mod clients;
+use appd::admission::shell::{Event, Listener};
+use sumi_exchange::link::{Link, PREFIX};
+const CONSOLE: u64 = 3 << 60;
 mod reopen;
 use appd::terminal::{Role, Route, Selection};
 use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
@@ -202,6 +205,17 @@ impl Driver {
             if !matches!(self.panel_request(), Ok(()) | Err(Error::ShouldWait)) {
                 self.desktop.as_mut().unwrap().panel = None;
             }
+        } else if (CONSOLE..CLIENTS).contains(&key) {
+            let d = self.desktop.as_mut().unwrap();
+            if let Some((base, l)) = &mut d.console
+                && key >> 32 == *base >> 32
+                && matches!(
+                    l.dispatch(&self.broker, key, deadline_after(STARTUP)),
+                    Err(_) | Ok(Event::Closed)
+                )
+            {
+                d.console = None;
+            }
         } else if (CLIENTS..PANEL).contains(&key) {
             let d = self.desktop.as_mut().unwrap();
             if let Some(i) = d.clients.dispatch(
@@ -232,6 +246,7 @@ struct Part {
     _peer: Option<OwnedHandle>,
 }
 pub(super) struct Desktop {
+    console: Option<(u64, Listener)>,
     attempts: Option<reopen::Attempts>,
     pub(super) entry: Entry,
     pub(super) record: Record,
@@ -279,6 +294,7 @@ pub(crate) fn serve(
         let _ = send(login, Login::signal(Kind::Refused, 10));
     })?;
     d.desktop = Some(Desktop {
+        console: None,
         attempts: None,
         entry,
         record,
@@ -432,6 +448,47 @@ impl Driver {
     pub(super) fn login_request(&mut self) -> Result<(), Error> {
         let mut b = [0; CAP];
         let (sender, n, h) = read(self.issuer, &mut b)?;
+        if b[..n].starts_with(PREFIX) {
+            let link = Link::decode(&b[..n], h.is_some()).ok_or(Error::Invalid)?;
+            let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+            if desktop.controller.is_some_and(|s| s != sender)
+                || link.serial <= desktop.last
+                || desktop.locked
+            {
+                return Err(Error::AccessDenied);
+            }
+            desktop.controller = Some(sender);
+            desktop.last = link.serial;
+            // Each listener occupies a distinct range. A stale queued signal
+            // from a previous console cannot wake its replacement.
+            desktop.console = None;
+            let mut reply = Kind::Linked;
+            if let (Some(p), Some(issuer)) = (link.shell, h) {
+                let owner = Owner {
+                    uid: p.uid,
+                    app: p.app,
+                    pid: p.pid,
+                };
+                if link.serial < 1 << 28
+                    && let Ok(grant) = self.broker.console_grant(
+                        owner,
+                        p.session,
+                        Some((p.session, self.generation)),
+                    )
+                {
+                    let base = CONSOLE | (link.serial << 32);
+                    if let Ok(l) = Listener::shared(self.view, issuer, grant, raw(&self.port), base)
+                    {
+                        desktop.console = Some((base, l))
+                    }
+                }
+                if desktop.console.is_none() {
+                    reply = Kind::Refused;
+                }
+            }
+            self.watch_issuer()?;
+            return send(self.issuer, Login::signal(reply, link.serial));
+        }
         let m = Login::decode(&b[..n], usize::from(h.is_some())).map_err(|_| Error::Invalid)?;
         let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
         if desktop.controller.is_some_and(|s| s != sender) || m.serial <= desktop.last {
@@ -444,6 +501,7 @@ impl Driver {
             (true, Kind::Resume) if m.name == env("USER")? => Kind::Ready,
             _ => return Err(Error::AccessDenied),
         };
+        desktop.console = None;
         desktop.locked = !desktop.locked;
         let frames = self.broker.lock(desktop.locked);
         desktop.clients.lock(desktop.locked, &self.broker)?;

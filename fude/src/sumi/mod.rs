@@ -638,12 +638,33 @@ static SESSION: OnceLock<OwnedHandle> = OnceLock::new();
 /// Only the immediate shell is given a launch channel. Each ordinary child
 /// gets a distinct request channel. The broker binds it to the process
 /// returned by spawn. A stopped desktop must never prevent a text command.
-fn direct_child(command: &mut Command) -> Option<(Handle, OwnedHandle)> {
-    static DIRECT: OnceLock<Option<OwnedHandle>> = OnceLock::new();
-    let desktop = DIRECT.get_or_init(|| startup::take("direct-issuer")).as_ref()?;
+fn direct_child(command: &mut Command) -> Option<(std::sync::Arc<OwnedHandle>, OwnedHandle)> {
+    use std::sync::{Arc, Mutex};
+    static DIRECT: OnceLock<Option<Arc<OwnedHandle>>> = OnceLock::new();
+    static CONTROL: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    static ACTIVE: Mutex<Option<Arc<OwnedHandle>>> = Mutex::new(None);
+    let desktop = if let Some(h) = DIRECT.get_or_init(|| startup::take("direct-issuer").map(Arc::new)) {
+        h.clone()
+    } else {
+        let control = CONTROL.get_or_init(|| startup::take("desktop-link")).as_ref()?;
+        let mut active = ACTIVE.lock().ok()?;
+        // Only logind can send here. Consume queued approvals without
+        // ever waiting on the graphical session during console startup.
+        let mut bytes = [0; 4];
+        let mut ends = [Handle(0)];
+        let mut info = MsgInfo::default();
+        while channel_read(Handle(control.as_raw_handle()), &mut bytes, &mut ends, &mut info).is_ok() {
+            let end = (info.handles == 1).then(|| owned(ends[0]));
+            *active = end.filter(|_| info.bytes == 4 && bytes == *b"DL01").map(Arc::new);
+        }
+        if wait_one(Handle(active.as_ref()?.as_raw_handle()), SIG_PEER_CLOSED, 0).is_ok() {
+            *active = None;
+        }
+        active.clone()?
+    };
     let (a, b) = sumi_rt::channel_create().ok()?;
     command.handle("direct", owned(b));
-    Some((Handle(desktop.as_raw_handle()), owned(a)))
+    Some((desktop, owned(a)))
 }
 
 fn offer_direct(desktop: Handle, channel: OwnedHandle, child: &std::process::Child) {
@@ -1102,7 +1123,7 @@ impl launcher::Spawner for SumiSpawner {
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;
         if let Some((desktop, channel)) = direct {
-            offer_direct(desktop, channel, &child);
+            offer_direct(Handle(desktop.as_raw_handle()), channel, &child);
         }
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;
         let (process, ctl) = child.into_handles();

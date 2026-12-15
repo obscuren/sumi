@@ -87,6 +87,8 @@ pub fn draw(
         Phase::Confirm | Phase::Waiting | Phase::ForceConfirm | Phase::Ending
     ) {
         "Log out of"
+    } else if matches!(form.phase, Phase::Link | Phase::Linking | Phase::LinkFailed) {
+        "Console access on"
     } else if form.locked {
         "Unlock"
     } else {
@@ -114,6 +116,19 @@ pub fn draw(
         };
         p.text(x + 22, y + 56, question, INK, FACE, 330);
         p.text(x + 22, y + 107, hint, INK, FACE, 330);
+    } else if matches!(form.phase, Phase::Link | Phase::Linking | Phase::LinkFailed) {
+        let lines = match form.phase {
+            Phase::Link => [
+                "Allow window launches until lock?",
+                "1–5 to choose one of your consoles",
+                "0 to revoke · Esc to cancel",
+            ],
+            Phase::Linking => ["Updating console access…", "", ""],
+            _ => ["Console unavailable for this user", "Esc to return", ""],
+        };
+        for (i, s) in lines.iter().enumerate() {
+            p.text(x + 22, y + 48 + 32 * i as u32, s, INK, FACE, 330);
+        }
     } else if form.phase == Phase::Confirm {
         p.text(x + 22, y + 56, "End your desktop session?", INK, FACE, 330);
         p.text(

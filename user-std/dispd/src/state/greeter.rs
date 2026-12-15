@@ -24,6 +24,9 @@ pub enum Phase {
     Open,
     Locking,
     Confirm,
+    Link,
+    Linking,
+    LinkFailed,
     Ending,
     Waiting,
     ForceConfirm,
@@ -43,6 +46,7 @@ pub(super) struct Gate {
     phase: Phase,
     user: Option<String>,
     ticket: [u8; 16],
+    choice: Option<(&'static str, [u8; 16])>,
     name: Zeroizing<String>,
     secret: Zeroizing<String>,
     password: bool,
@@ -60,6 +64,7 @@ impl Gate {
             phase: Phase::Offline,
             user: None,
             ticket: [0; 16],
+            choice: None,
             name: Zeroizing::new(String::with_capacity(NAME_LEN_MAX)),
             secret: Zeroizing::new(String::with_capacity(PASSWORD_MAX)),
             password: false,
@@ -90,7 +95,7 @@ impl Gate {
                 self.enter(Phase::Entry);
             }
             Phase::Refused | Phase::Entry => self.enter(Phase::Entry),
-            Phase::Confirm => self.enter(Phase::Open),
+            Phase::Confirm | Phase::Link | Phase::LinkFailed => self.enter(Phase::Open),
             Phase::ForceConfirm => self.enter(Phase::Waiting),
             _ => {}
         }
@@ -285,7 +290,37 @@ impl State {
             match e.code {
                 0x0f => g.request(Kind::Lock, Phase::Locking),
                 0x14 => g.enter(Phase::Confirm),
+                0x0a => {
+                    g.enter(Phase::Link);
+                    g.until = Some(e.time_ns.saturating_add(IDLE));
+                }
                 _ => return false,
+            }
+        } else if matches!(previous, Phase::Link | Phase::LinkFailed) && g.armed && held == 0 {
+            if e.code == usage::ESCAPE {
+                g.enter(Phase::Open);
+            } else if previous == Phase::Link {
+                let n = match e.code {
+                    0x1e..=0x22 => (e.code - 0x1d) as u8,
+                    0x27 => 0,
+                    _ => return true,
+                };
+                let ticket = if n == 0 {
+                    [0; 16]
+                } else {
+                    let screen = &self.screens[slot(n).unwrap()];
+                    if screen.conn.is_none()
+                        || screen.ticket == [0; 16]
+                        || screen.user.is_empty()
+                        || Some(&screen.user) != g.user.as_ref()
+                    {
+                        g.enter(Phase::LinkFailed);
+                        return true;
+                    }
+                    screen.ticket
+                };
+                g.choice = Some((["0", "1", "2", "3", "4", "5"][n as usize], ticket));
+                g.request(Kind::Link, Phase::Linking);
             }
         } else {
             g.key(e.code, held, e.time_ns);
@@ -293,7 +328,7 @@ impl State {
         if previous != g.phase
             && matches!(
                 g.phase,
-                Phase::Confirm | Phase::Locking | Phase::Ending | Phase::Open
+                Phase::Confirm | Phase::Link | Phase::Locking | Phase::Ending | Phase::Open
             )
         {
             self.cancel_review();
@@ -315,6 +350,9 @@ impl State {
         if kind == Kind::Verify {
             m.name = g.user.as_deref().unwrap_or(&g.name);
             m.secret = g.secret.as_bytes();
+        }
+        if kind == Kind::Link {
+            (m.name, m.ticket) = g.choice.take().ok_or(sumi_proto::BAD_MESSAGE)?;
         }
         let result = m.encode(buf);
         g.secret.zeroize();
@@ -338,6 +376,8 @@ impl State {
                 g.user = Some(m.name.to_owned());
                 g.enter(Phase::Open);
             }
+            (Phase::Linking, Kind::Linked) => g.enter(Phase::Open),
+            (Phase::Linking, Kind::Refused) => g.enter(Phase::LinkFailed),
             (Phase::Ending, Kind::Waiting) => g.enter(Phase::Waiting),
             (Phase::Waiting | Phase::ForceConfirm | Phase::Ending, Kind::Refused) => {
                 g.enter(Phase::Open)

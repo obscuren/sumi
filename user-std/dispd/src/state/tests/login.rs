@@ -54,6 +54,40 @@ fn no_typing_before_paint_and_no_event_or_secret_survives_loss() {
 }
 
 #[test]
+fn console_link_needs_paint_and_same_user_and_carries_only_console_ticket() {
+    let mut s = login();
+    let mut b = [0; CAP];
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    s.login_message(&mut b).unwrap().unwrap();
+    assert!(accept(&mut s, 1, "a"));
+    for (user, key) in [("b", 0x1e), ("a", 0x1e), ("a", 0x27)] {
+        s.set_user(&ticket(1), user);
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0a]);
+        type_in(&mut s, &[key]);
+        assert_eq!(s.login_message(&mut b), Ok(None));
+        assert!(s.protected());
+        s.login_painted();
+        type_in(&mut s, &[key]);
+        if user == "b" {
+            assert_eq!(s.login_message(&mut b), Ok(None));
+            s.login_painted();
+            type_in(&mut s, &[usage::ESCAPE]);
+        } else {
+            let n = s.login_message(&mut b).unwrap().unwrap();
+            let m = Message::decode(&b[..n], 0).unwrap();
+            assert_eq!(m.kind, Kind::Link);
+            assert!(m.secret.is_empty());
+            assert_eq!(m.ticket, if key == 0x27 { [0; 16] } else { ticket(1) });
+            assert!(
+                s.login_reply(Message::signal(Kind::Linked, m.serial))
+                    .unwrap()
+            );
+        }
+        assert!(!s.protected());
+    }
+}
+#[test]
 fn late_reply_cannot_unlock_after_a_switch() {
     let mut s = login();
     s.login_painted();

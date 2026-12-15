@@ -565,6 +565,24 @@ again after requiring a desktop presentation and terminal redraw first.
 The resize fault fixture now locates the mapped sibling across independent
 application connections. Both resize boots and the fault boot passed.
 
+### D6 evidence
+
+Ctrl+Alt+G on an unlocked desktop opens a display-owned choice.
+1 through 5 choose a console of the same account. 0 removes the link
+and Escape cancels. No key is accepted before paint. The display checks
+the current user and supplies its screen ticket. Logind checks the
+ticket, account, live session, shell process and app before issuing a
+fresh pair of endpoints. Each new grant replaces the previous listener.
+Lock drops the listener, its pending offers and the associated window
+leases. Unlock never renews it. A console with no broker still runs
+ordinary commands. No child gets the privileged shell endpoint.
+
+Both login boots tested a missing console, a same-user console compiling
+Hello with TCC, no window before approval, the 400×200 window after
+approval, removal, replacement, lock and an unsuccessful relaunch after
+unlock. Console exit and desktop job drain completed. The display tests
+also exercise another user, stale replies and input before paint.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

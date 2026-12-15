@@ -8,6 +8,8 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
     let shot = |f: &str| format!("screendump {}", dir.join(f).display());
+    let choice = format!("{} -f png", shot("console-access.png"));
+    let direct = format!("{} -f png", shot("console-client.png"));
     let first = shot("restored.ppm");
     let other = shot("switched.ppm");
     let image = format!("{} -f png", shot("restored.png"));
@@ -81,6 +83,140 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
                 text: "size=632x",
             },
             Pause(1300),
+            // A console with no authenticated user cannot be selected.
+            Monitor("sendkey ctrl-alt-g"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Link",
+            },
+            Pause(220),
+            Monitor(&choice),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "dispd",
+                text: "protected form LinkFailed",
+            },
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Monitor("sendkey ctrl-alt-f1"),
+            Pause(350),
+            Type("shelltest\n"),
+            Secret(qemu::Protected("sumi-test-password\n")),
+            Expect {
+                tag: "logind",
+                text: "shelltest logged in on 1 (session 3)",
+            },
+            Pause(620),
+            Forbid {
+                tag: "windowd",
+                text: "size=400x200",
+            },
+            Type("tcc -o hello /sys/share/examples/hello.c && ./hello\n"),
+            Pause(1150),
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Pause(300),
+            Monitor("sendkey ctrl-alt-g"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Link",
+            },
+            Pause(220),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "logind",
+                text: "desktop console access updated",
+            },
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Monitor("sendkey ctrl-alt-f1"),
+            Pause(360),
+            Allow {
+                tag: "windowd",
+                text: "size=400x200",
+            },
+            Type("./hello\n"),
+            Pause(200),
+            Monitor("sendkey ctrl-alt-f6"),
+            Await {
+                tag: "windowd",
+                text: "size=400x200 serial=1",
+            },
+            Pause(600),
+            Monitor(&direct),
+            Monitor("sendkey ctrl-alt-g"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Link",
+            },
+            Pause(220),
+            Monitor("sendkey 0"),
+            Expect {
+                tag: "logind",
+                text: "desktop console access updated",
+            },
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Pause(400),
+            Monitor("sendkey ctrl-alt-g"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Link",
+            },
+            Pause(220),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "logind",
+                text: "desktop console access updated",
+            },
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Pause(250),
+            Monitor("sendkey ctrl-alt-l"),
+            Expect {
+                tag: "dispd",
+                text: "protected form Entry",
+            },
+            Secret(qemu::Protected("sumi-test-password\n")),
+            Expect {
+                tag: "logind",
+                text: "desktop session 2 verified",
+            },
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Forbid {
+                tag: "windowd",
+                text: "size=400x200",
+            },
+            Monitor("sendkey ctrl-alt-f1"),
+            Pause(350),
+            Type("./hello\n"),
+            Pause(650),
+            Type("exit\n"),
+            Expect {
+                tag: "logind",
+                text: "session 3 ended",
+            },
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
+                tag: "windowd",
+                text: "desk presented",
+            },
+            Pause(350),
             Monitor("sendkey ctrl-alt-q"),
             Expect {
                 tag: "dispd",
@@ -100,7 +236,7 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
             ("init", "desktop state unavailable"),
         ]),
         false,
-        Duration::from_secs(timeout.min(45)),
+        Duration::from_secs(timeout.min(70)),
         Some(&monitor),
         &place.console,
     )?;

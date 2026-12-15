@@ -40,6 +40,7 @@ enum Stage {
     Recheck,
     Starting,
     Locking,
+    Linking,
     Unlocking,
     Delay,
     Open,
@@ -145,6 +146,9 @@ impl Desktop {
     }
 }
 impl Logind {
+    pub(crate) fn graphical_enabled(&self) -> bool {
+        self.desk.graphical
+    }
     pub(crate) fn console_pool(&self, cap: JobLimits) -> JobLimits {
         logind::budget::console_pool(cap, self.desk.graphical)
     }
@@ -239,6 +243,7 @@ impl Logind {
                 Stage::Probe
                 | Stage::Recheck
                 | Stage::Starting
+                | Stage::Linking
                 | Stage::Locking
                 | Stage::Unlocking => self.terminate_desktop(),
                 _ => {}
@@ -349,6 +354,28 @@ impl Logind {
                 } else {
                     self.refused_desktop();
                 }
+            }
+            (Stage::Open, Kind::Link) => {
+                let s = self.desk.session.as_ref().filter(|s| !s.locked).ok_or(())?;
+                let n = m.name.as_bytes()[0] - b'0';
+                let approval = if n == 0 {
+                    None
+                } else {
+                    let Some(pair) = self
+                        .consoles
+                        .values()
+                        .find(|c| c.n == n && c.ticket == m.ticket)
+                        .and_then(|c| c.session.as_ref())
+                        .and_then(|c| c.desktop_link(&s.account))
+                    else {
+                        self.notify_desktop(Kind::Refused);
+                        return Ok(());
+                    };
+                    Some(pair)
+                };
+                s.broker.as_ref().ok_or(())?.link(m.serial, approval)?;
+                self.desk.stage = Stage::Linking;
+                self.desk.until = deadline_after(3 * SECOND);
             }
             (Stage::Open, Kind::Lock) => {
                 if let Some(s) = self.desk.session.as_ref()
