@@ -530,6 +530,35 @@ pub const PASSWD: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+pub const SHUTDOWN: sumi_args::Spec = sumi_args::Spec {
+    name: "shutdown",
+    about: "Schedule power-off or restart. TIME is now, +MINUTES or HH:MM (default +1).",
+    flags: &[
+        sumi_args::Flag { short: Some('P'), long: "poweroff", value: None, about: "power off" },
+        sumi_args::Flag { short: Some('h'), long: "halt", value: None, about: "power off" },
+        sumi_args::Flag { short: Some('r'), long: "reboot", value: None, about: "restart" },
+        sumi_args::Flag { short: Some('c'), long: "cancel", value: None, about: "cancel a pending shutdown" },
+    ],
+    operands: "[TIME] [MESSAGE]...",
+    number_flag: None,
+};
+
+pub const POWEROFF: sumi_args::Spec = sumi_args::Spec {
+    name: "poweroff",
+    about: "Power off now.",
+    flags: &[],
+    operands: "",
+    number_flag: None,
+};
+
+pub const REBOOT: sumi_args::Spec = sumi_args::Spec {
+    name: "reboot",
+    about: "Restart now.",
+    flags: &[],
+    operands: "",
+    number_flag: None,
+};
+
 /// `sudo` (its flags end at its program: ruling T5-C7).
 pub const SUDO: sumi_args::Spec = sumi_args::Spec {
     name: "sudo",
@@ -611,5 +640,5 @@ pub const PS: sumi_args::Spec = sumi_args::Spec {
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
-    &PASSWD, &SUDO, &USERADD, &USERDEL, &USERMOD, &PS,
+    &PASSWD, &SUDO, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
 ];

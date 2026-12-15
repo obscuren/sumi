@@ -27,6 +27,7 @@ use std::process::ExitCode;
 
 /// Every tool's command line (`sumi_args::Spec`), also read by xtask for the completion files.
 pub mod specs;
+pub mod power;
 
 pub mod platform;
 

@@ -543,6 +543,27 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "tools",
+        bin: "shutdown",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/shutdown", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "poweroff",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/poweroff", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "reboot",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/reboot", In::All)),
+    },
+    Program {
+        package: "tools",
         bin: "sudo",
         toolchain: Toolchain::Std,
         embed: None,
