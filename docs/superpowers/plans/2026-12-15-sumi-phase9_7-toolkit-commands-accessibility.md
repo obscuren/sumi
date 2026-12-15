@@ -106,6 +106,14 @@ has 21 pre-existing unused guest definitions. Both guest builds passed.
 3. [ ] Connect each authorised operation to its current session and process.
    Deny unbound requests. Commit semantic and transfer work separately.
 
+C1a adds the public snapshot and synthetic action types to
+`sumi-exchange` and the toolkit publisher to `sumi-ui`. A full snapshot
+is limited to 48 KiB, 256 nodes and 16 levels. Replacing a revision
+resynchronises a consumer. The receiver rechecks its tree at dispatch.
+Password edits do not change even the snapshot revision. Three protocol
+tests and 19 toolkit tests passed with Clippy and the release build.
+Issuer bindings and cross-process checks remain in C3 and D.
+
 ## D. Guest and review
 
 1. [ ] Exercise the gallery and editor as independent Sumi jobs in the

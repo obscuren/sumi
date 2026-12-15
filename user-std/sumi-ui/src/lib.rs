@@ -10,6 +10,7 @@ pub mod command;
 mod edit;
 mod layout;
 mod paint;
+pub mod semantics;
 pub use edit::{Direction, Edit};
 #[cfg(test)]
 mod tests;
