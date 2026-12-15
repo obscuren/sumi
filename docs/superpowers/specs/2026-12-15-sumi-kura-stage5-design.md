@@ -67,6 +67,9 @@ which state won. Never answer success on the basis of an in-memory root.
 
 ## 3. Persistent identity and publication
 
+[Stage 5 B disk layout](2026-12-15-sumi-kura-stage5-layout.md) specifies
+the initial revision and which records the reader can accept today.
+
 The pool tree owns the catalogue. Large indexes live in separately rooted,
 paged trees so `Pool::load` need not materialise every entry in memory.
 All roots needed for a transition publish through the same pool commit.

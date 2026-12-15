@@ -213,10 +213,11 @@ use crate::allocator::{Need, Purpose};
 use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::data::Dirt;
+use crate::format::history::{HISTORY_RO, clear_fence, fence_blocks};
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
-    Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING, TY_SPACE,
-    TY_VOLUME,
+    Key, Label, Node, POOL_TREE, Slot, TY_CHUNK, TY_DEAD_VOLUME, TY_DEVICE, TY_PENDING,
+    TY_SNAPSHOT, TY_SPACE, TY_VOLUME, TY_VOLUME_NAME,
 };
 use crate::ring::{
     COPIES, Held, KEEP_FLOOR, RECENT_SLOTS, RING_ATTEMPTS, RING_SLOTS, Ring, read_ring, recent_pos,
@@ -307,7 +308,7 @@ pub struct Pool<D: Disk> {
     /// The lowest number the next commit may take.
     next: u64,
     compat: u64,
-    ro_compat: u64,
+    pub(crate) ro_compat: u64,
     devices: Vec<DeviceEntry>,
     /// The chunk tree's `TY_CHUNK` items, as the (in-memory) chunk tree holds them.
     chunk_items: BTreeMap<u64, Chunk>,
@@ -342,7 +343,7 @@ pub struct Pool<D: Disk> {
     pub(crate) events: Vec<Event>,
 }
 
-fn damaged(addr: u64, what: DamageKind) -> Error {
+pub(crate) fn damaged(addr: u64, what: DamageKind) -> Error {
     Error::Damaged(Damage {
         addr,
         what,
@@ -483,6 +484,9 @@ impl<D: Disk> Pool<D> {
         let zero = [0u8; BLOCK];
         store.write_block(0, &zero)?;
         store.write_block(n - 1, &zero)?;
+        for block in fence_blocks(n) {
+            store.write_block(block, &clear_fence(label.pool_uuid, block))?;
+        }
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
                 store.write_block(slot_block(n, copy, pos), &zero)?;
@@ -562,6 +566,16 @@ impl<D: Disk> Pool<D> {
         let bytes = n.checked_mul(BLOCK as u64).ok_or(open_damaged(0))?;
         if bytes < MIN_POOL_BYTES || disk.size() < bytes {
             return Err(open_damaged(0));
+        }
+        // Fail closed on a torn, foreign or non-clear maintenance record.
+        // No root selection, repair, release or rewind may precede this check.
+        for block in fence_blocks(n) {
+            let mut fence = [0; BLOCK];
+            disk.read(block * BLOCK as u64, &mut fence)
+                .map_err(OpenError::Disk)?;
+            if fence != clear_fence(label.pool_uuid, block) {
+                return Err(open_damaged(block));
+            }
         }
         let map = ChunkMap::new(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
         let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
@@ -718,6 +732,7 @@ impl<D: Disk> Pool<D> {
         let mut space: BTreeMap<(u64, u64), BlockPtr> = BTreeMap::new();
         let mut lists: Vec<PendingList> = Vec::new();
         let mut volumes: Vec<(Key, Vec<u8>, u64)> = Vec::new();
+        let mut history = crate::volume::Catalogue::default();
         walk_strict(
             &mut self.pool_tree,
             &mut self.cache,
@@ -733,16 +748,28 @@ impl<D: Disk> Pool<D> {
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
-                            // Volume names and the rest: their owners read them.
-                            _ => {}
+                            TY_SNAPSHOT if slot.ro_compat & HISTORY_RO != 0 => {
+                                history.add(*k, v).map_err(w)?
+                            }
+                            TY_VOLUME_NAME => {}
+                            #[cfg(test)]
+                            TY_TEST => {}
+                            _ => return Err(bad(ptr.addr)),
                         }
                     }
                 }
                 Ok(())
             },
         )?;
-        // Volume trees are not walked: what they hold is in the bitmaps (pool.rs header).
+        // Volume trees are covered by the bitmaps. Check the ancestor path
+        // of a persisted removal before a writer can act on its cursor.
         self.vols = Volumes::load(&volumes)?;
+        if self.mode == Mode::ReadWrite {
+            self.vols.validate_cursors(&mut self.store)?;
+        }
+        history
+            .validate(&self.vols, self.last, self.label.pool_blocks)
+            .map_err(|_| bad(root))?;
 
         // The bitmaps: every page of a chunk, or none (a chunk made by the last commit's own
         // metadata, which the walk above covers).
@@ -827,7 +854,7 @@ impl<D: Disk> Pool<D> {
             }
         }
         for (freed_in, seq, extents) in lists {
-            if freed_in > self.last {
+            if freed_in == 0 || freed_in > self.last {
                 return Err(bad(root));
             }
             for (addr, blocks, flags) in extents {
@@ -1566,7 +1593,7 @@ impl<D: Disk> Pool<D> {
         if self.mode == Mode::ReadWrite {
             let mut zeroed = Vec::new();
             for &(_, addr, blocks) in &due {
-                if !self.store.space().wipes(addr) {
+                if self.store.space().is_held(addr) || !self.store.space().wipes(addr) {
                     continue;
                 }
                 match self.store.zero(addr, blocks) {

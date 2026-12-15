@@ -6,6 +6,7 @@ mod dir;
 mod disk;
 mod format;
 mod gpt;
+mod history;
 mod pool;
 mod recovery;
 mod soak;

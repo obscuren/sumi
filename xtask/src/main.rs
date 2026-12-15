@@ -1310,7 +1310,8 @@ fn kurafstest_pattern(i: u64) -> u8 {
 /// directory) and runs [`KURA_BOOT_1`] to the cut; the second boots from the same disk,
 /// untouched in between ([`image::assemble`] writes only the ESP and the firmware's variables),
 /// and runs [`KURA_BOOT_2`]. Each `run_until` returns with its QEMU killed and reaped, so once
-/// both are done the disk is checked on the Mac ([`kura_disk_differences`]). `Err` if a boot
+/// both are done the disk is checked on the Mac ([`kura_disk_differences`]). A third boot
+/// uses a separate image with a damaged purge record ([`kura_fence_check`]). `Err` if a boot
 /// failed; else what differed on the disk, a line each (none: the boot passed).
 fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Vec<String>, String> {
     // The one fresh image: neither boot below writes the disk file but QEMU.
@@ -1333,7 +1334,68 @@ fn kura_boot_check(place: &Place, image: &image::Image, name: &str) -> Result<Ve
         )
         .map_err(|e| format!("{which}: {e}"))?;
     }
-    Ok(kura_disk_differences(&place.root.join(&files.disk)))
+    let differences = kura_disk_differences(&place.root.join(&files.disk));
+    if differences.is_empty() {
+        kura_fence_check(place, image, name)?;
+    }
+    Ok(differences)
+}
+
+/// Host and guest must refuse the same torn maintenance record before any
+/// repair. Use a separate disposable disk so the two-boot result stays intact.
+fn kura_fence_check(place: &Place, image: &image::Image, name: &str) -> Result<(), String> {
+    use sumi_kurafs::{BLOCK, Disk, format::history::fence_blocks, gpt};
+    let files = boot_files(place.root, &format!("{name}-fenced"), image)?;
+    image::assemble(place.root, image, "", None, &files)?;
+    let path = place.root.join(&files.disk);
+    let mut disk = kura::FileDisk::open(&path, true)?;
+    let (start, len) = gpt::find(&mut disk, &gpt::KURA_POOL_TYPE)
+        .map_err(|e| format!("test GPT: {e:?}"))?
+        .ok_or("missing Kura partition")?;
+    let [first, _] = fence_blocks(len / BLOCK as u64);
+    disk.write(start + first * BLOCK as u64, &[0; BLOCK])
+        .and_then(|()| disk.flush())
+        .map_err(|e| format!("damage test fence: {e:?}"))?;
+    drop(disk);
+    let before = fs::read(&path).map_err(|e| e.to_string())?;
+    let reason = format!("Damaged(Damage {{ addr: {first},");
+    match kura::check_image(&path) {
+        Err(e) if e.contains(&reason) => {}
+        other => return Err(format!("host did not refuse the damaged fence: {other:?}")),
+    }
+    let cmd = qemu::headless_command(place.root, &files, qemu::CORES);
+    qemu::run_until(
+        cmd,
+        &[qemu::Step::Seen {
+            tag: "kurafsd",
+            text: "blk0: pool: Damaged(Damage { addr: 75,",
+        }],
+        &fail_on(&[
+            KURAFSD_NO_POOL,
+            ("kurafsd", "pool on blk0 at commit"),
+            ("kurafsd", "serving /sys"),
+        ]),
+        false,
+        Duration::from_secs(SERVICES_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )
+    .map_err(|e| format!("fenced Kura boot: {e}"))?;
+    let mut disk = kura::FileDisk::open(&path, false)?;
+    let mut buf = vec![0; 1 << 20];
+    if disk.size() != before.len() as u64 {
+        return Err("fenced disk size changed".into());
+    }
+    for (i, want) in before.chunks(buf.len()).enumerate() {
+        let off = (i * buf.len()) as u64;
+        let got = &mut buf[..want.len()];
+        disk.read(off, got)
+            .map_err(|e| format!("read fenced disk: {e:?}"))?;
+        if got != want {
+            return Err(format!("fenced disk changed in region starting at {off}"));
+        }
+    }
+    Ok(())
 }
 
 /// What `kurafstest`'s two boots should leave on the Kura disk at `path`, checked read-only on
@@ -7848,11 +7910,11 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         },
     ));
     // Phase 10 stage 2, Tasks C1 and C2: Kura on Sumi, on a Kura disk of its own; two boots
-    // with a cut between them, and the disk checked on the Mac.
+    // with a cut between them, a host check and a separate fenced boot.
     boots.push(boot(root, live, "kura".into(), kura, move |_, place, o| {
         match kura_boot_check(place, kura, "kura") {
             Ok(differences) if differences.is_empty() => {
-                o.pass("xtask: kura boot passed (two boots, the disk checks on the Mac)".into())
+                o.pass("xtask: kura boot passed (two boots, offline check, fenced disk refused)".into())
             }
             Ok(differences) => {
                 for d in differences {

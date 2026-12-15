@@ -391,9 +391,10 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
     assert!(items.len() > 2);
     let twice = items[0].1;
     items[1].1 = twice;
+    let birth = p.next_commit().unwrap();
     let hostile = Node::Interior {
         tree,
-        birth: 10,
+        birth,
         level,
         items,
     };
@@ -402,7 +403,7 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
         .write_new(
             ChunkKind::Meta,
             &hostile.encode().unwrap(),
-            10,
+            birth,
             level,
             KIND_NODE,
             Purpose::Normal,
@@ -728,9 +729,10 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
     let (tree, level, mut items) = interior(&mut p, v);
     assert!(items.len() > 2);
     items[1].1 = u_leaf;
+    let birth = p.next_commit().unwrap();
     let hostile = Node::Interior {
         tree,
-        birth: 10,
+        birth,
         level,
         items,
     };
@@ -739,7 +741,7 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
         .write_new(
             ChunkKind::Meta,
             &hostile.encode().unwrap(),
-            10,
+            birth,
             level,
             KIND_NODE,
             Purpose::Normal,

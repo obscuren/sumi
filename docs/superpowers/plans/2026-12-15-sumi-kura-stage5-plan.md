@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A verified · B–L pending**
+**15 December 2026 · A–B verified · C–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -151,18 +151,18 @@ cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -- -D warnings
 
 ## B · Layout, validation and reachability
 
-- [ ] In `format.rs`, `volume.rs` and `pool.rs` specify the revision, item
+- [x] In `format.rs`, `volume.rs` and `pool.rs` specify the revision, item
   keys, fixed widths, limits, GUID source, overflow rules and reachable
   trees for every operation phase. Reserve an independent durable location
   for purge fencing. Check bounds before allocation. Include golden bytes,
   truncated fields, duplicates, unknown tags and fuzzed input.
-- [ ] In `check.rs` implement reference enumeration per
+- [x] In `check.rs` implement reference enumeration per
   selected view and physical mapping. Share the pointer decoder with
   production. Keep the reachability calculation independent of dead lists.
   Update the bitmap and pending encodings in `space.rs` as needed.
   Preserve separate reasons for current ownership and earlier ring reach.
   Make bitmap reconstruction conservative on partial reads.
-- [ ] Test constructed trees with one legitimate shared leaf across cuts,
+- [x] Test constructed trees with one legitimate shared leaf across cuts,
   one missing live clone count, a loop, conflicting pointer checksums and
   births, false tree IDs, a partial BIG overlap, a corrupt cursor, damaged
   bitmap, missing metadata twin and blind ring sectors. Check host and
@@ -171,6 +171,50 @@ cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -- -D warnings
 **Exit** — reconstruction equals the model for all valid fixtures. With
 missing proof, no test permits allocation over an uncertain extent. No
 public snapshot writer yet.
+
+### B verification · 15 December 2026
+
+Built on `d2e7ae45`. The [layout contract](../specs/2026-12-15-sumi-kura-stage5-layout.md)
+records the fresh development revision `0x0001_0005`, byte offsets,
+limits, identity rules, phases, feature gate and both clear fence records.
+The branch does not migrate old disks. History fixtures are confined to
+tests. Ordinary writable opens refuse a retained history bit.
+
+- Added 14 engine tests. The catalogue suite checks golden bytes, every
+  truncation, duplicate keys and identities, the 4,096-row bound and
+  8,192 deterministic mutations (seed `0x5b`). Coverage includes conflicting
+  births and checksums, a loop, partial BIG overlap, wrong tree, cross-volume
+  sharing, incorrect clone counts, stale cursors and a changed DUP stripe.
+- For each valid saved and draining fixture, advance 80 commits. Start
+  with the separate retained-root verifier, add the physical locations of
+  the saved leaf, file data and retention tree directly from the fixture,
+  then compare against reconstructed allocation. Both bitmap copies were
+  corrupted and a known data bit was cleared in memory. All expected
+  physical blocks and pending allocations survived.
+- Superseded R22. A damaged metadata subtree blocks reconstruction just
+  as a read failure does. With an unreadable ring position or a missing
+  leaf and lost bitmap, the affected chunk stayed fully allocated. A new
+  file was forced elsewhere. One good metadata twin allowed repair.
+- The Kura-only boot workload wrote, cut power, reopened the same disk,
+  read the files back and passed offline inspection. On a separate
+  disposable image with a damaged record at block 75, both host and
+  `kurafsd` refused the pool. The entire 128 MiB disk compared equal
+  before and after the refused opens. This third boot now runs with
+  `kura_boot_check` in `cargo xtask test --boots`.
+- Default suites passed 193 engine, 58 serving, 236 xtask and 10
+  `kurafsd` host tests. Clippy passed for library and tests separately.
+  The extra release run covered 256 seeds, 20,736 commits, 512 cuts,
+  1,308 reopens, 338 rewinds and 41 shortened keeps. That workload covers
+  ordinary writes. Crash qualification for the public history writer
+  starts at C. The full boot matrix and seven long tests remain L gates.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd
+cargo clippy --locked --offline --no-deps -p sumi-kurafs -- -D warnings
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -- -D warnings
+KURAFS_SEED=51457 KURAFS_ITERS=256 cargo test --locked --offline --release -p sumi-kurafs tests::soak::random_ops_with_power_cuts_long -- --ignored --exact --nocapture
+```
 
 ## C · Atomic creation and retention
 

@@ -129,7 +129,7 @@ pub(crate) fn encode_pending(extents: &[(u64, u16, u16)]) -> Vec<u8> {
 /// whole extents, an empty list or a flag v1 does not know.
 pub(crate) fn decode_pending(v: &[u8]) -> Result<Vec<(u64, u16, u16)>, DamageKind> {
     let (extents, rest) = v.as_chunks::<PENDING_EXTENT>();
-    if extents.is_empty() || !rest.is_empty() {
+    if extents.is_empty() || extents.len() > PENDING_PER_ITEM || !rest.is_empty() {
         return Err(DamageKind::Decode);
     }
     let mut out = Vec::with_capacity(extents.len());
@@ -139,7 +139,14 @@ pub(crate) fn decode_pending(v: &[u8]) -> Result<Vec<(u64, u16, u16)>, DamageKin
             return Err(DamageKind::Decode);
         }
         let addr = u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]);
-        out.push((addr, u16::from_le_bytes([b0, b1]), flags));
+        let blocks = u16::from_le_bytes([b0, b1]);
+        if addr == 0
+            || !(1..=crate::format::PTR_BLOCKS_MAX).contains(&blocks)
+            || addr.checked_add(u64::from(blocks)).is_none()
+        {
+            return Err(DamageKind::Decode);
+        }
+        out.push((addr, blocks, flags));
     }
     Ok(out)
 }

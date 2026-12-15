@@ -1,0 +1,168 @@
+//! Derive membership from the saved roots. Lists are claims to check against
+//! that evidence, never authority to free a missing or unverified subtree.
+
+use super::{
+    BTreeMap, BlockPtr, Catalogue, DEAD_TREE, DamageKind, Disk, Error, Exp, Meet, Named, Owner,
+    Store, TreeOut, Walk, tree_id,
+};
+use crate::format::KIND_DATA;
+use crate::format::history::Retained;
+use alloc::{format, vec::Vec};
+
+#[derive(Default)]
+pub(super) struct Holders {
+    // At most one entry per distinct extent. Per-snapshot membership would
+    // require memory proportional to the product of extents and snapshots.
+    observed: BTreeMap<(u64, u64), Span>,
+}
+struct Span {
+    ptr: BlockPtr,
+    live: bool,
+    first: u64,
+    last: u64,
+    count: usize,
+}
+
+impl Holders {
+    pub(super) fn record(&mut self, volume: u64, view: u64, ptr: BlockPtr) {
+        let s = self.observed.entry((volume, ptr.addr)).or_insert(Span {
+            ptr,
+            live: false,
+            first: 0,
+            last: 0,
+            count: 0,
+        });
+        if view == 0 {
+            s.live = true;
+        } else {
+            if s.count == 0 {
+                s.first = view;
+            }
+            s.last = view;
+            s.count += 1;
+        }
+    }
+}
+
+impl Walk {
+    pub(super) fn history<D: Disk>(
+        &mut self,
+        store: &mut Store<D>,
+        catalogue: &Catalogue,
+        holders: &mut Holders,
+    ) -> Result<(), Error> {
+        let mut cuts: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+        // Walk every saved tree before considering any list. View numbers
+        // are local to the volume, ordered by strictly increasing cut.
+        for (&(id, number), s) in &catalogue.rows {
+            if s.drain.is_some() {
+                continue;
+            }
+            self.view = number;
+            cuts.entry(id).or_default().push((s.cut, number));
+            let saved = Named::Live {
+                id,
+                name: format!("#{id}@{number}"),
+                root: s.root,
+            };
+            self.volume(store, &saved, self.root == 0, Some(holders))?;
+        }
+        self.view = 0;
+        let mut claims = BTreeMap::new();
+        for (&(id, number), s) in &catalogue.rows {
+            if s.list.is_null() {
+                continue;
+            }
+            let mut out = TreeOut::default();
+            self.list = Some((id, number));
+            self.tree(store, DEAD_TREE, &s.list, Exp::ROOT, None, 0, &mut out)?;
+            self.list = None;
+            for h in &out.hurt {
+                self.pool_item(h.what);
+            }
+            for (k, v) in out.leaves.into_iter().flatten() {
+                let Ok(entry) = Retained::decode(k, &v) else {
+                    self.pool_item(DamageKind::Decode);
+                    continue;
+                };
+                let ptr = entry.ptr;
+                if entry.owner != s.guid
+                    || ptr.birth > s.cut
+                    || entry.retired <= s.cut
+                    || entry.retired > self.commit
+                    || s.drain.and_then(|d| d.cursor).is_some_and(|c| k <= c)
+                    || claims
+                        .insert((id, ptr.addr), (number, entry, s.drain.is_some()))
+                        .is_some()
+                {
+                    self.pool_item(DamageKind::Tree);
+                }
+            }
+        }
+        for (&(id, addr), span) in &holders.observed {
+            let active = cuts.get(&id).map_or(&[][..], Vec::as_slice);
+            let start = active.partition_point(|(cut, _)| *cut < span.ptr.birth);
+            let end = match (span.live, claims.remove(&(id, addr))) {
+                (true, None) => active.len(),
+                (false, Some((owner, e, draining))) if e.ptr == span.ptr => {
+                    let end = active.partition_point(|(cut, _)| *cut < e.retired);
+                    // During deletion some rows have not yet moved to the
+                    // nearest remaining predecessor. Never trust a stale root.
+                    if (!draining && owner != span.last) || (draining && owner <= span.last) {
+                        self.pool_item(DamageKind::Tree);
+                    }
+                    end
+                }
+                _ => {
+                    self.pool_item(DamageKind::Tree);
+                    continue;
+                }
+            };
+            // Only distinct visits are valid (meet rejects duplicate
+            // pointers). No version before birth or after retirement may
+            // contain this block, even if an intermediate version is absent.
+            if span.ptr.birth > self.commit
+                || end.checked_sub(start) != Some(span.count)
+                || (span.count != 0 && active.get(start).map(|(_, n)| *n) != Some(span.first))
+                || (span.count != 0
+                    && active.get(end.saturating_sub(1)).map(|(_, n)| *n) != Some(span.last))
+            {
+                self.pool_item(DamageKind::Tree);
+            }
+        }
+        for ((id, _), (_, e, draining)) in claims {
+            let ptr = e.ptr;
+            if !draining
+                || cuts.get(&id).is_some_and(|rows| {
+                    rows.iter()
+                        .any(|(cut, _)| (ptr.birth..e.retired).contains(cut))
+                })
+            {
+                self.pool_item(DamageKind::Tree);
+                continue;
+            }
+            // The only remaining owner is the unprocessed part of a drain.
+            // Mark the allocation without following already retired children.
+            let owner = if ptr.kind == KIND_DATA {
+                Owner::Data(id)
+            } else {
+                Owner::Tree(tree_id(id)?)
+            };
+            let first = match self.meet(store.chunks(), &ptr, owner) {
+                Meet::Shared => continue,
+                Meet::New => true,
+                Meet::Again => false,
+            };
+            let damage = match owner {
+                Owner::Tree(tree) => self.node(store, tree, &ptr, Exp::ROOT, first)?.err(),
+                Owner::Data(_) if first && self.data => self.block(store, &ptr, first)?.err(),
+                _ => None,
+            };
+            if let Some(what) = damage {
+                self.unreadable |= what == DamageKind::Unreadable;
+                self.pool_item(what);
+            }
+        }
+        Ok(())
+    }
+}

@@ -331,7 +331,7 @@ fn check_bounds(
 
 /// The node in `bytes` (read from `ptr` and checked against its checksum) for tree `tree`, with
 /// the module header's checks after the read: the node magic (else `Decode`), the pointer's
-/// level and the tree's id in its header (else `Tree`), the decode (else its damage), the keys
+/// level, birth and the tree's id in its header (else `Tree`), the decode (else its damage), the keys
 /// within `lo..hi` (else `Tree`). (Task 9's check makes them too.)
 pub(crate) fn decode_node(
     bytes: &[u8],
@@ -350,7 +350,7 @@ pub(crate) fn decode_node(
         return Err(DamageKind::Tree);
     }
     let node = Node::decode(block, tree)?;
-    if !within(&node, lo, hi) {
+    if node.birth() != ptr.birth || !within(&node, lo, hi) {
         return Err(DamageKind::Tree);
     }
     Ok(node)
@@ -746,6 +746,36 @@ pub(crate) enum DrainEnd {
     More,
     /// The node at `addr` read the disk's `Io` and was not visited; the cursor is not past it.
     Stalled { addr: u64 },
+}
+
+/// A persisted removal can resume only at a child boundary left by
+/// `drain_in`. Read just its ancestor path, never a released child.
+pub(crate) fn validate_drain_cursor<D: Disk>(
+    store: &mut Store<D>,
+    tree: u64,
+    mut ptr: BlockPtr,
+    cursor: Key,
+) -> Result<(), Error> {
+    let mut expect = Expect::ROOT;
+    for _ in 0..MAX_HEIGHT {
+        let Node::Interior { items, level, .. } = read_node(store, tree, &ptr, expect)? else {
+            return Err(damaged(&ptr, DamageKind::Tree));
+        };
+        let child = child_at(&items, level, expect.hi, child_pos(&items, &cursor), |p| {
+            NodeRef::Disk(*p)
+        })?;
+        match child.expect.lo {
+            Some(lo) if lo == cursor => return Ok(()),
+            Some(lo) if lo < cursor && child.expect.level != Some(0) => {}
+            _ => return Err(damaged(&ptr, DamageKind::Tree)),
+        }
+        let NodeRef::Disk(p) = child.at else {
+            return Err(Error::Invalid);
+        };
+        ptr = p;
+        expect = child.expect;
+    }
+    Err(damaged(&ptr, DamageKind::Tree))
 }
 
 /// What [`drain`] calls for every node it visits: its pointer, and the node (`None` when no copy

@@ -1237,8 +1237,8 @@ fn an_unreadable_leaf_never_frees_what_is_below_it() {
 
 /// R25: what the disk cannot read is not known to be free. A rebuild on demand that meets a node
 /// it cannot read (every copy `Io`) refuses with `Disk(Io)`, nothing changed; once the disk
-/// reads again it rebuilds. A node that reads wrong in every copy (`Checksum`) is damage: the
-/// rebuild goes on, holding what is below it free (R22).
+/// reads again it rebuilds. Neither checksum failure nor I/O failure proves
+/// the blocks below the missing node are free (Stage 5 B, superseding R22).
 #[test]
 fn a_rebuild_refuses_what_it_cannot_read() {
     let (mut p, v, _) = populated();
@@ -1261,12 +1261,14 @@ fn a_rebuild_refuses_what_it_cannot_read() {
     let mut p = Pool::open(SimDisk::from_image(image.clone()), Mode::ReadWrite).unwrap();
     p.rebuild_space().unwrap();
     clean(&mut p, "rebuilt, the disk reading again");
-    // Both copies smashed: damage, and the rebuild goes on.
+    // Both copies smashed. Preserve every allocation and reservation.
     let mut p = Pool::open(SimDisk::from_image(image), Mode::ReadWrite).unwrap();
     for &a in &at {
         smash(&mut p, a);
     }
-    p.rebuild_space().unwrap();
+    let before = space_state(&p);
+    assert!(matches!(p.rebuild_space(), Err(Error::Damaged(_))));
+    assert_eq!(space_state(&p), before);
 }
 
 /// R25: a kept root whose slot the disk cannot read (both ring copies `Io`) is `Unreadable`, not

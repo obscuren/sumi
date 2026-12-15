@@ -14,6 +14,10 @@ checks this file even with `run --headless`. A new disk takes its initial
 accounts from the seed. Editing the host file does not reset accounts or
 passwords already stored on Kura. Use the guest's account tools for changes.
 
+**Kura Stage 5 B requires a new development disk.** The layout changed
+to `0x0001_0005`. An earlier disk will return `Unsupported`. Use the
+matching older build to access its contents. There is no migration tool.
+
 If the disk has a Kura partition but this build cannot open it, `run` stops
 and leaves it in place. With QEMU stopped, use `cargo xtask kura-check
 run/disk.img` for a read-only check. For a fresh development pool, move
