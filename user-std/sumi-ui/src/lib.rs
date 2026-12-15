@@ -6,7 +6,10 @@ use std::{
     rc::Rc,
 };
 use sumi_gfx::{Rect, appearance::Snapshot};
+mod edit;
 mod layout;
+mod paint;
+pub use edit::{Direction, Edit};
 #[cfg(test)]
 mod tests;
 pub type Id = u64;
@@ -71,6 +74,10 @@ pub struct Node {
     clip: Rect,
     preferred: Size,
     scroll: u32,
+    field: edit::Field,
+    rows: Vec<(Id, String)>,
+    chosen: Option<Id>,
+    line_height: u32,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
 impl Node {
@@ -89,6 +96,10 @@ impl Node {
             clip: EMPTY,
             preferred: Size::default(),
             scroll: 0,
+            field: edit::Field::default(),
+            rows: Vec::new(),
+            chosen: None,
+            line_height: 1,
         }
     }
     pub fn label(mut self, text: &str) -> Self {
@@ -260,6 +271,7 @@ impl Tree {
         allowed
     }
     fn reconcile(&mut self) {
+        self.reset();
         if self.modal.is_some_and(|id| !self.active(id)) {
             self.modal = None
         }
@@ -297,6 +309,9 @@ impl Tree {
     pub fn focus(&mut self, id: Id) -> Result<(), Error> {
         if !self.active(id) || !self.nodes[&id].kind.focusable() {
             return Err(Error::Inactive);
+        }
+        if self.focus != Some(id) {
+            self.reset();
         }
         if let Some(old) = self.focus.replace(id) {
             self.mark(self.nodes[&old].clip)
@@ -336,15 +351,32 @@ impl Tree {
         if let Some(id) = self.hit(x, y)
             && self.focus(id).is_ok()
         {
-            self.pressed = Some(id)
+            self.pressed = Some(id);
+            let n = self.nodes.get_mut(&id).unwrap();
+            if matches!(n.kind, Kind::Menu | Kind::List) {
+                let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
+                n.chosen = n.rows.get(row).map(|p| p.0);
+            }
         }
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
         let old = self.pressed?;
         self.reset();
-        (self.hit(x, y) == Some(old) && self.nodes[&old].kind == Kind::Button).then_some(old)
+        if self.hit(x, y) != Some(old) {
+            return None;
+        }
+        let n = &self.nodes[&old];
+        match n.kind {
+            Kind::Button => Some(old),
+            Kind::List | Kind::Menu => {
+                let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
+                (n.chosen.is_some() && n.chosen == n.rows.get(row).map(|p| p.0)).then_some(old)
+            }
+            _ => None,
+        }
     }
     pub fn reset(&mut self) {
+        self.cancel_preedit();
         if let Some(old) = self.pressed.take() {
             self.mark(self.nodes[&old].clip)
         }

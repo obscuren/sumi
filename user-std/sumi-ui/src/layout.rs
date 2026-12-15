@@ -89,6 +89,22 @@ impl Tree {
             size.w = size.w.max(w + 4 * padding).min(MAX_SIZE);
             size.h = size.h.max(h + 2 * padding).min(MAX_SIZE);
         }
+        if matches!(n.kind, Kind::Menu | Kind::List) {
+            let h = text::layout("M", Face::Ui, s.theme.ui_size, scale)
+                .map_err(|_| Error::Text)?
+                .height()
+                .div_ceil(scale as u32)
+                + 2 * gap;
+            for (_, label) in &n.rows {
+                let w = text::layout(label, Face::Ui, s.theme.ui_size, scale)
+                    .map_err(|_| Error::Text)?
+                    .width()
+                    .div_ceil(scale as u32);
+                size.w = size.w.max(w + 4 * gap).min(MAX_SIZE)
+            }
+            size.h = size.h.max(h * n.rows.len().min(8) as u32);
+            self.nodes.get_mut(&id).unwrap().line_height = h;
+        }
         self.nodes.get_mut(&id).unwrap().preferred = size;
         Ok(())
     }
@@ -132,6 +148,9 @@ impl Tree {
         let area = clip(parent, r);
         n.rect = r;
         n.clip = area;
+        if matches!(n.kind, Kind::Menu | Kind::List) {
+            n.reveal_row()
+        }
         let kind = n.kind;
         if !kind.container() {
             return;

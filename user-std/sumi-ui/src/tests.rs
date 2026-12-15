@@ -1,5 +1,141 @@
 use super::*;
 use sumi_gfx::appearance::Appearance;
+#[test]
+fn edit_clusters_and_repair_boundaries() {
+    let mut t = tree();
+    t.focus(6).unwrap();
+    t.edit(Edit::Insert("e\u{301}👩‍🔬!")).unwrap();
+    t.edit(Edit::Move(Direction::Left, false)).unwrap();
+    t.edit(Edit::Backspace).unwrap();
+    assert_eq!(t.value(6), Some("e\u{301}!"));
+    t.edit(Edit::Move(Direction::Home, true)).unwrap();
+    assert_eq!(t.selection(6), Some("e\u{301}"));
+    t.edit(Edit::Delete).unwrap();
+    t.edit(Edit::Insert("a")).unwrap();
+    t.edit(Edit::Insert("\u{301}")).unwrap();
+    t.edit(Edit::Backspace).unwrap();
+    assert_eq!(t.value(6), Some("!"));
+    t.edit(Edit::SelectAll).unwrap();
+    for invalid in ["\r", "\0", &"x".repeat(4097)] {
+        assert!(t.edit(Edit::Insert(invalid)).is_err());
+        assert_eq!(t.selection(6), Some("!"));
+    }
+}
+#[test]
+fn secrets_have_no_copy_or_value_and_owner_consumes_once() {
+    let mut t = tree();
+    t.add(1, Node::new(8, Kind::Secret).label("Password"))
+        .unwrap();
+    t.focus(8).unwrap();
+    t.edit(Edit::Insert("private")).unwrap();
+    t.edit(Edit::SelectAll).unwrap();
+    t.edit(Edit::Preedit("test")).unwrap();
+    assert_eq!(t.value(8), None);
+    assert_eq!(t.selection(8), None);
+    assert_eq!(t.nodes[&8].field.display(true).text, "****");
+    t.reset();
+    assert_eq!(t.nodes[&8].field.display(true).text, "*******");
+    assert_eq!(t.take_secret(8).unwrap(), "private");
+    assert_eq!(t.take_secret(8).unwrap(), "");
+    assert!(t.take_secret(6).is_err());
+}
+#[test]
+fn lose_composition_on_focus_reset_and_disable() {
+    let mut t = tree();
+    t.focus(6).unwrap();
+    for i in 0..3 {
+        t.edit(Edit::Preedit("abc")).unwrap();
+        assert_eq!(t.value(6), Some(""));
+        match i {
+            0 => t.focus(3).unwrap(),
+            1 => t.enable(2, false).unwrap(),
+            _ => t.reset(),
+        }
+        assert_eq!(t.nodes[&6].field.display(false).text, "");
+        t.focus(6).unwrap();
+    }
+    t.enable(6, false).unwrap();
+    assert_eq!(t.edit(Edit::Insert("a")), Err(Error::Inactive));
+}
+
+fn paint(t: &Tree, s: &sumi_gfx::appearance::Snapshot, scale: u8, active: bool) -> Vec<u32> {
+    use sumi_gfx::{Canvas, Color, Format, text::Text};
+    let (w, h) = (301 * scale as u32, 160 * scale as u32);
+    let mut px = vec![0; (w * h) as usize];
+    let mut c = Canvas::new(&mut px, w, h, w as usize, scale, Format::Opaque).unwrap();
+    t.paint(&mut c, &mut Text::default(), s, active, |_, _, c| {
+        c.fill(Rect::new(0, 0, 500, 500), Color::rgba(1, 2, 3, 255))
+    })
+    .unwrap();
+    px
+}
+#[test]
+fn painting_is_clipped_and_scale_aware() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Canvas).min(10, 20)).unwrap();
+    t.add(1, Node::new(3, Kind::Secret).label("Password"))
+        .unwrap();
+    let mut a = Appearance::new(1);
+    for scale in [1, 2] {
+        let s = a.snapshot();
+        t.layout(301, 160, scale, &s).unwrap();
+        assert!(t.take_damage().is_some());
+        t.focus(3).unwrap();
+        t.edit(Edit::Insert("aaaaaaaa")).unwrap();
+        let data = paint(&t, &s, scale, true);
+        assert_eq!(
+            data.iter().filter(|x| **x & 0xffffff == 0x010203).count(),
+            (301 * 20) * (scale as usize).pow(2)
+        );
+        t.edit(Edit::SelectAll).unwrap();
+        t.edit(Edit::Insert("iiiiiiii")).unwrap();
+        assert_eq!(paint(&t, &s, scale, true), data);
+        assert_ne!(paint(&t, &s, scale, false), data);
+        t.enable(3, false).unwrap();
+        assert_ne!(paint(&t, &s, scale, true), data);
+        t.enable(3, true).unwrap();
+        t.take_secret(3).unwrap();
+        t.take_damage();
+        a.update(
+            1,
+            s.revision + 1,
+            if scale == 1 { "font=15" } else { "font=14" },
+        )
+        .unwrap();
+        t.layout(301, 160, scale, &a.snapshot()).unwrap();
+        assert_eq!(t.take_damage(), Some(Rect::new(0, 0, 301, 160)));
+    }
+}
+#[test]
+fn lists_and_menus_use_stable_row_ids() {
+    let mut t = tree();
+    t.add(1, Node::new(8, Kind::Menu)).unwrap();
+    assert!(t.items(8, &[(1, "open"), (1, "close")]).is_err());
+    t.items(8, &[(17, "open"), (9, "close")]).unwrap();
+    t.focus(8).unwrap();
+    assert_eq!(t.choose(false), Some(17));
+    assert_eq!(t.choose(false), Some(9));
+    t.items(8, &[(9, "close")]).unwrap();
+    assert_eq!(t.chosen(8), Some(9));
+    t.items(8, &[]).unwrap();
+    assert_eq!(t.chosen(8), None);
+}
+#[test]
+fn clicking_a_scrolled_list_keeps_the_row_under_the_pointer() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::List)).unwrap();
+    t.items(2, &(1..=12).map(|i| (i, "item")).collect::<Vec<_>>())
+        .unwrap();
+    t.layout(301, 400, 1, &Appearance::new(1).snapshot())
+        .unwrap();
+    t.focus(2).unwrap();
+    for _ in 0..12 {
+        t.choose(false);
+    }
+    t.press(2, 3);
+    assert_eq!(t.release(2, 3), Some(2));
+    assert_eq!(t.chosen(2), Some(5));
+}
 fn tree() -> Tree {
     let mut t = Tree::new(1, Kind::Column).unwrap();
     t.add(1, Node::new(2, Kind::Row).grow(1)).unwrap();
