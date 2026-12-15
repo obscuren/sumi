@@ -50,7 +50,7 @@ dependencies become available. Record exactly which paths were run.
    votes correlated. Verify cancellation clears pending work, readiness
    survives only while data is frozen, and commit skips a second vote.
    Include windowless participants and a last-window background choice.
-3. [ ] Add bounded, versioned, per-user checkpoint records with corruption,
+3. [x] Add bounded, versioned, per-user checkpoint records with corruption,
    wrong-user, duplicate, stale installation, missing authority and
    crash-loop tests. Keep terminal commands and raw handles unrepresentable.
    Integrate the atomic save with private broker storage and test a reboot.
@@ -89,6 +89,21 @@ The 1280 × 800 guest and reboot passed. Meter tried an absent key,
 verified its own key and completed Reopen and Quit through a replacement
 tray host. The last-window transition and prepared-window cancellation
 are covered on the host. A4 must verify the live multi-client transaction.
+
+### A3 evidence
+
+A bounded per-user reopen checkpoint stores up to 32 placement records
+and optional document identities. The broker checks a digest, format,
+user, installation, manifest and code, declines stale authority and
+respects explicit opens. It writes the attempt before returning a record
+and suppresses a third consecutive unsuccessful restore. A successful
+stability report must match the exact outstanding attempt.
+
+The focused run passed 105 tests, strict lint and both builds. A second
+1280 × 800 boot recovered the verified Snow checkpoint on Kura, rejected
+changed code and missing authority, matched desktop two and rejected
+a duplicate stability report. This verifies recovery of the record.
+Choosing the preference and actually reopening the session belong to D3.
 
 ## B. Basic Suzuri
 

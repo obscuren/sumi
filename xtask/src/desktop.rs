@@ -1358,6 +1358,10 @@ pub(super) fn check(
                 },
                 Await {
                     tag: "appd",
+                    text: "checkpoint revalidated after reboot",
+                },
+                Await {
+                    tag: "appd",
                     text: "Kura policy recovered for verified overlay",
                 },
                 Await {

@@ -192,6 +192,38 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
     )
 }
 // init launches this isolated disposable test issuer as UID zero.
+fn checkpoint() -> Result<(), String> {
+    use appd::{
+        checkpoint::{Placement, Snapshot},
+        policy::store,
+    };
+    let dir = std::path::Path::new(store::DIRECTORY).join("0");
+    let (registry, _) = store::load(&dir, 0)
+        .map_err(err)?
+        .ok_or("missing private registry")?;
+    let loc = Location::new(Origin::Home, "Snow.app").map_err(err)?;
+    let rec = registry.get(&loc).ok_or("missing verified installation")?;
+    let mut snapshot = Snapshot::new(0, true);
+    snapshot
+        .record(
+            rec,
+            1,
+            Placement {
+                x: 64,
+                y: 90,
+                width: 320,
+                height: 200,
+                output: 1,
+                desktop: 2,
+                mode: 1,
+                prior: 1,
+                minimized: false,
+            },
+            None,
+        )
+        .map_err(err)?;
+    snapshot.save(&dir).map_err(err)
+}
 fn restored(root: Handle) -> Result<bool, String> {
     use appd::policy::{Check, Policy, Response, Rights, Scope, Subject, store};
     let dir = std::path::Path::new(store::DIRECTORY).join("0");
@@ -236,6 +268,32 @@ fn restored(root: Handle) -> Result<bool, String> {
     };
     let mut policy = Policy::new(0, 1, Some(ledger));
     require(policy.check(q.clone(), clock_get()) == Response::Allowed(rights))?;
+    let mut snapshot = appd::checkpoint::Snapshot::load(&dir, 0)
+        .map_err(err)?
+        .ok_or("missing session checkpoint")?;
+    let mut stale = rec.clone();
+    stale.code[0] ^= 1;
+    require(
+        snapshot
+            .claim(&dir, &stale, 1, true, &[])
+            .map_err(err)?
+            .is_none(),
+    )?;
+    require(
+        snapshot
+            .claim(&dir, rec, 1, false, &[])
+            .map_err(err)?
+            .is_none(),
+    )?;
+    let saved = snapshot
+        .claim(&dir, rec, 1, true, &[])
+        .map_err(err)?
+        .ok_or("missing eligible window")?;
+    require(
+        saved.placement.desktop == 2 && saved.placement.width == 320 && saved.document.is_none(),
+    )?;
+    snapshot.stable(&dir, saved).map_err(err)?;
+    require(snapshot.stable(&dir, saved).is_err())?;
     q.who.code[0] ^= 1;
     require(policy.check(q, clock_get()) == Response::Denied)?;
     Ok(true)
@@ -405,6 +463,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     fs::set_permissions(&frozen, fs::Permissions::from_mode(0o755)).map_err(err)?;
     drop(source);
     if restored(raw(&root))? {
+        let _ = debug_write(log, "checkpoint revalidated after reboot");
         let _ = debug_write(log, "Kura policy recovered for verified overlay");
         trigger::wait_for_reset(outgoing)?;
         issuer_test(log, view, raw(&root), parent, "Snow.app", true, None)?;
@@ -416,6 +475,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     for _ in 0..2 {
         issuer_test(log, view, raw(&root), parent, "Snow.app", false, None)?;
     }
+    checkpoint()?;
     let _ = debug_write(log, "approved overlay twice across session restart");
     let map = format!("{path}/Map.app");
     fs::create_dir(&map).map_err(err)?;

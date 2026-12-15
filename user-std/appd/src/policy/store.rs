@@ -176,15 +176,18 @@ pub fn load(dir: &Path, user: u32) -> io::Result<Option<(Registry, Ledger)>> {
 }
 pub fn save(dir: &Path, registry: &Registry, ledger: &Ledger) -> io::Result<()> {
     let bytes = encode(registry, ledger)?;
-    let tmp = dir.join("policy.new");
-    let file = dir.join(NAME);
+    publish(dir, NAME, "policy.new", &bytes)
+}
+pub(crate) fn publish(dir: &Path, name: &str, temporary: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(temporary);
+    let file = dir.join(name);
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(&bytes)?;
+    f.write_all(bytes)?;
     f.sync_all()?;
     fs::rename(&tmp, &file)?;
     // Kura sync commits the whole pool, including the rename. Use the
