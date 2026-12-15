@@ -1748,6 +1748,27 @@ const DESKTOP_CONFIG: &str = concat!(
     include_str!("../../../user/testconf/desktop-window.conf")
 );
 #[test]
+fn desktop_modes_belong_to_the_supervised_window_service() {
+    for (name, mode) in [
+        ("off", Desktop::Off),
+        ("first-f6", Desktop::FirstF6),
+        ("boot", Desktop::Boot),
+    ] {
+        let c = load(&TERMINAL_CONFIG.replace("first-f6", name)).unwrap();
+        assert_eq!(c.nodes.iter().find(|n| n.name == "windowd").unwrap().desktop, Some(mode));
+    }
+    for bad in [
+        TERMINAL_CONFIG.replace("first-f6", "yes"),
+        TERMINAL_CONFIG.replace("first-f6", "boot\ndesktop = off"),
+        TERMINAL_CONFIG.replace("[service windowd]", "[service renamed]"),
+        TERMINAL_CONFIG.replace("[service dispd]", "[service different]"),
+        TERMINAL_CONFIG.replace("bin/windowd", "bin/other"),
+    ] {
+        assert!(load(&bad).is_err());
+    }
+}
+
+#[test]
 fn desktop_is_optional_and_only_windowd_keeps_registration() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let path = "/admin/display/desktop";

@@ -77,6 +77,7 @@ use sumi_supervise::{AfterPacket, after_packet};
 
 #[cfg(feature = "desktop-tests")]
 mod desktop;
+mod graphical;
 const PAGE: u64 = 4096;
 /// The largest ramdisk `init` maps (1 GiB).
 const INITRD_MAX: usize = 1 << 30;
@@ -603,7 +604,12 @@ fn main() -> i64 {
         }
     };
 
-    let nodes = config(&tree, log);
+    let mut nodes = config(&tree, log);
+    #[cfg(feature = "desktop-tests")]
+    let inner = desktop::Fixture::default();
+    #[cfg(not(feature = "desktop-tests"))]
+    let inner = sumi_rt::supervise::NoHooks;
+    let mut hooks = graphical::Startup::new(inner, &mut nodes, log);
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
     let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);
@@ -636,17 +642,13 @@ fn main() -> i64 {
         }
     };
     // `init` never escalates.
-    #[cfg(feature = "desktop-tests")]
-    let mut hooks = desktop::Fixture::default();
-    #[cfg(not(feature = "desktop-tests"))]
-    let mut hooks = sumi_rt::supervise::NoHooks;
     let _ = children.start_with(&ctx, &mut hooks);
 
     let mut usage = UsageWatch::new(root);
     loop {
         #[cfg(feature = "desktop-tests")]
         if clock_get() >= usage.next {
-            hooks.sample(log, &children);
+            hooks.inner.sample(log, &children);
         }
         usage.look(log);
         // What a start's wait held first, in order.
@@ -662,8 +664,11 @@ fn main() -> i64 {
                 return 4;
             }
         };
+        if hooks.packet(&ctx, &packet) {
+            continue;
+        }
         #[cfg(feature = "desktop-tests")]
-        if hooks.handle(&ctx, packet.key, &mut children) {
+        if hooks.inner.handle(&ctx, packet.key, &mut children) {
             continue;
         }
         let boots = serving.borrow().0.owns(packet.key);

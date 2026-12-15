@@ -68,6 +68,7 @@ impl State {
             };
             self.switch(target, self.last_ns);
         }
+        self.cancel_start();
         self.desktop = Desktop::default();
         self.out.push(Action::Row);
     }
@@ -97,6 +98,7 @@ impl State {
         self.device_lost();
     }
     pub fn device_lost(&mut self) {
+        self.cancel_start();
         self.cancel_review();
         self.release_held(self.front, self.last_ns);
         self.held.clear();

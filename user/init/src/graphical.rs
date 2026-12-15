@@ -1,0 +1,116 @@
+//! Delay the optional graphical group without giving any client a
+//! supervisor endpoint. The only request is a one-shot from dispd.
+//! Normal restart budgets apply after the first start.
+use super::*;
+use sumi_config::{Desktop, Node};
+use sumi_rt::supervise::{Hooks, StartError};
+
+const REQUEST: u64 = 5;
+// Children::owns covers its timer and one key per configured service.
+const GROUP: u64 = 1 << 32;
+
+pub(super) struct Startup<H> {
+    pub inner: H,
+    mode: Option<Desktop>,
+    waiting: Option<Handle>,
+    group: Option<Children>,
+    started: bool,
+}
+
+impl<H: Hooks> Startup<H> {
+    pub fn new(inner: H, nodes: &mut Vec<Node>, log: Handle) -> Self {
+        let mode = nodes.iter().find_map(|n| n.desktop);
+        let mut group = None;
+        if let Some(mode) = mode {
+            let (deferred, rest) = core::mem::take(nodes)
+                .into_iter()
+                .partition::<Vec<_>, _>(|n| matches!(n.name.as_str(), "windowd" | "appd"));
+            *nodes = rest;
+            if mode != Desktop::Off {
+                match Children::new(deferred, false, GROUP) {
+                    Ok(c) => group = Some(c),
+                    Err(e) => {
+                        let _ = debug_format(log, format_args!("desktop unavailable {e:?}"));
+                    }
+                }
+            }
+        }
+        Self {
+            inner,
+            mode,
+            waiting: None,
+            group,
+            started: false,
+        }
+    }
+
+    pub fn packet(&mut self, ctx: &Ctx, p: &Packet) -> bool {
+        if p.key == REQUEST {
+            let Some(h) = self.waiting else { return true };
+            let mut info = MsgInfo::default();
+            let mut b = [0];
+            match sumi_rt::channel_read(h, &mut b, &mut [], &mut info) {
+                // A stale wake from the previous display instance.
+                Err(Error::ShouldWait) => return true,
+                Ok(()) if b == [1] && info.bytes == 1 && info.handles == 0 => {
+                    self.started = true;
+                    ctx.log(format_args!("desktop start requested"));
+                    if let Some(c) = &mut self.group {
+                        let _ = c.start_with(ctx, &mut self.inner);
+                    }
+                }
+                _ => ctx.log(format_args!("desktop start cancelled")),
+            }
+            close(&[h]);
+            self.waiting = None;
+            return true;
+        }
+        if let Some(c) = &mut self.group
+            && c.owns(p.key)
+        {
+            let _ = c.packet_with(ctx, p, &mut self.inner);
+            return true;
+        }
+        false
+    }
+}
+impl<H: Hooks> Hooks for Startup<H> {
+    fn before_start(
+        &mut self,
+        ctx: &Ctx,
+        i: usize,
+        node: &Node,
+    ) -> Result<Vec<(&'static str, Handle)>, StartError> {
+        let mut extra = self.inner.before_start(ctx, i, node)?;
+        if node.name == "dispd" && self.group.is_some() && !self.started {
+            let name = if self.mode == Some(Desktop::Boot) {
+                "desk-boot"
+            } else {
+                "desk-f6"
+            };
+            // Failure here must never prevent display of the text consoles.
+            if let Ok((a, b)) = channel_create() {
+                if wait_async(a, SIG_READABLE | SIG_PEER_CLOSED, ctx.port, REQUEST).is_ok() {
+                    self.waiting = Some(a);
+                    extra.push((name, b));
+                    ctx.log(format_args!("desktop waiting {name}"));
+                    return Ok(extra);
+                }
+                close(&[a, b]);
+            }
+            ctx.log(format_args!("desktop start channel unavailable"));
+        }
+        Ok(extra)
+    }
+    fn started(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        self.inner.started(ctx, i, node)
+    }
+    fn ended(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        if node.name == "dispd"
+            && let Some(h) = self.waiting.take()
+        {
+            close(&[h]);
+        }
+        self.inner.ended(ctx, i, node)
+    }
+}

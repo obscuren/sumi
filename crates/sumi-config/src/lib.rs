@@ -330,6 +330,14 @@ pub struct KeyLines {
     pub storage: u32,
 }
 
+/// Start policy for the optional windowd and appd services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desktop {
+    Off,
+    FirstF6,
+    Boot,
+}
+
 /// One section of a configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Node {
@@ -344,6 +352,7 @@ pub struct Node {
     /// A service's `args`: the arguments its supervisor passes after the program's own name
     /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
     pub args: Vec<String>,
+    pub desktop: Option<Desktop>,
     pub restart: Restart,
     pub max_restarts: u32,
     pub window_s: u32,
@@ -441,12 +450,13 @@ enum Key {
     Limits,
     Match,
     Args,
+    Desktop,
     KeepReserve,
     Storage,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 16] = [
+    const ALL: [(&'static str, Key); 17] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -461,6 +471,7 @@ impl Key {
         ("limits", Key::Limits),
         ("match", Key::Match),
         ("args", Key::Args),
+        ("desktop", Key::Desktop),
         ("keep_reserve", Key::KeepReserve),
         ("storage", Key::Storage),
     ];
@@ -476,7 +487,7 @@ impl Key {
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Args | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
+            (Key::Desktop | Key::Args | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
             (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
@@ -750,6 +761,14 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             lines.limits = line;
         }
         Key::Match => node.matches = Some(match_(value)?),
+        Key::Desktop => {
+            node.desktop = Some(match value {
+                "off" => Desktop::Off,
+                "first-f6" => Desktop::FirstF6,
+                "boot" => Desktop::Boot,
+                _ => return Err("desktop must be off, first-f6 or boot".to_string()),
+            });
+        }
         Key::Args => node.args = args(value)?,
         Key::KeepReserve => {
             node.keep_reserve = match value {
@@ -958,6 +977,18 @@ impl Config {
             };
             if node.kind == Kind::Service && node.program.is_none() {
                 return error(node.line, "missing program".to_string());
+            }
+            if node.desktop.is_some()
+                && (node.name != "windowd"
+                    || node.program.as_deref() != Some("/boot/bin/windowd")
+                    || node.parent.as_deref() != Some(ROOT)
+                    || !earlier.iter().any(|d| {
+                        d.name == "dispd"
+                            && d.parent.as_deref() == Some(ROOT)
+                            && d.program.as_deref() == Some("/boot/bin/dispd")
+                    }))
+            {
+                return error(node.line, "desktop requires init's windowd after dispd".to_string());
             }
             check_program(node)?;
             check_reserves(node)?;

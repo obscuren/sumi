@@ -57,6 +57,7 @@ mod consent;
 pub use consent::Consent;
 mod desktop;
 mod prompt;
+mod startup;
 pub use desktop::DESKTOP;
 // The last slot holds trusted prompts, never a console connection.
 const SLOTS: [u8; SCREENS.len() + 1] = {
@@ -270,6 +271,7 @@ pub struct State {
     config: Config,
     screens: [Screen; SLOTS.len()],
     desktop: desktop::Desktop,
+    startup: startup::Startup,
     consent: Option<Consent>,
     front: u8,
     mods: Modifiers,
@@ -296,6 +298,7 @@ impl State {
             config,
             screens: Default::default(),
             desktop: Default::default(),
+            startup: Default::default(),
             consent: None,
             front: 1,
             mods: Modifiers::default(),
@@ -560,10 +563,21 @@ impl State {
                 if let Some(own) = own_key(e.code, self.mods.bits(), self.config.crash_key) {
                     self.hold(e.code, None);
                     match own {
-                        Own::Switch(n) => self.switch(n, e.time_ns),
-                        Own::Desktop => self.switch(DESKTOP, e.time_ns),
+                        Own::Switch(n) => {
+                            self.cancel_start();
+                            self.switch(n, e.time_ns)
+                        }
+                        Own::Desktop => self.want_desktop(e.time_ns),
                         Own::TakeBack => self.take_back(),
                         Own::Crash => self.out.push(Action::Crash),
+                    }
+                    return;
+                }
+                if self.start_deadline().is_some() && !boxed {
+                    self.hold(e.code, None);
+                    if e.code == crate::keys::usage::ESCAPE {
+                        self.cancel_start();
+                        self.switch(12, e.time_ns);
                     }
                     return;
                 }

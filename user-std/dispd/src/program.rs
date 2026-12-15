@@ -871,9 +871,24 @@ fn run() -> u8 {
     );
     d.row();
     d.arm_minute();
+    let first = boot.take("desk-boot");
+    let mut startup = first.or_else(|| boot.take("desk-f6"));
+    if startup.is_some() {
+        d.state.supervise_desktop(first.is_some(), clock_get());
+    }
 
     loop {
+        if d.state.take_start()
+            && let Some(h) = startup.take()
+        {
+            if channel_write(h, &[1], &[]).is_err() {
+                d.state.cancel_start();
+                d.say(format_args!("desktop request failed"));
+            }
+            close(&[h]);
+        }
         let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
+        let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));
         match port_wait(port, d.seat_deadline().min(until)) {
             Ok(p) => handle(&mut d, &mut server, &p),
             Err(Error::TimedOut) => (),
@@ -890,6 +905,11 @@ fn run() -> u8 {
         }
         if d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
             d.state.cancel_review();
+        }
+        match d.state.poll_start(clock_get()) {
+            Ok(true) => d.say(format_args!("desktop registration complete")),
+            Err(_) => d.say(format_args!("desktop startup timed out")),
+            _ => {}
         }
         d.act(&server);
         let attached = d.state.has_desktop();

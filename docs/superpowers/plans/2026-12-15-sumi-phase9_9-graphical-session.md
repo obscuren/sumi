@@ -320,6 +320,18 @@ the disposable image pending the login and storage work below.
    and dynamic code, directory watches, overflow, the two broad views
    and recovery only against their verified storage prerequisites.
 
+### D1a evidence
+
+The full regression on the C2 snapshot passed in 662.1 seconds with
+four jobs. Both terminal boots now wait for the display manager's
+private one-shot F6 message before starting windowd and appd. Registration
+completed 14 and 17 ms after that request. The console-only control
+also passed. The configuration and display/login runs passed 172 tests
+including Esc, loss, timeout, cancellation and compositor replacement.
+The display tests use a registered seat as the final gate. The login
+configuration also requires a trusted greeter before exposing any
+user content. Boot presentation and login integration follow separately.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

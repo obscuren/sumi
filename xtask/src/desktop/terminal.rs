@@ -47,11 +47,23 @@ pub(crate) fn check(
             tag: "dispd",
             text: "keyboard open",
         },
+        Seen {
+            tag: "init",
+            text: "desktop waiting desk-f6",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Await {
+            tag: "init",
+            text: "desktop start requested",
+        },
         Await {
             tag: "windowd",
             text: "desk ready",
         },
-        Monitor("sendkey ctrl-alt-f6"),
+        Seen {
+            tag: "dispd",
+            text: "desktop registration complete",
+        },
         Await {
             tag: "appd",
             text: "first Suzuri ready",

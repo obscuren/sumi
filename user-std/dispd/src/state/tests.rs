@@ -480,6 +480,50 @@ mod borrow;
 mod prompt;
 
 #[test]
+fn first_f6_requests_once_and_never_steals_a_console_on_restart() {
+    let mut s = attached(false);
+    let f6 = [usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6];
+    chord(&mut s, &f6);
+    assert!(!s.take_start());
+    s.supervise_desktop(false, 1);
+    assert!(!s.take_start());
+    chord(&mut s, &f6);
+    assert!(s.take_start());
+    chord(&mut s, &f6);
+    assert!(!s.take_start());
+    assert_eq!(s.front(), 1);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(10), Ok(true));
+    assert_eq!(s.front(), 6);
+    s.retire_desktop();
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(11), Ok(false));
+    assert_eq!(s.front(), 1);
+}
+
+#[test]
+fn boot_deadline_escape_disconnect_and_function_keys_cancel_foregrounding() {
+    for case in 0..5 {
+        let mut s = attached(false);
+        s.supervise_desktop(true, 1);
+        assert!(s.take_start());
+        match case {
+            0 => assert!(s.poll_start(s.start_deadline().unwrap()).is_err()),
+            1 => chord(&mut s, &[usage::ESCAPE]),
+            2 => s.device_lost(),
+            3 => chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x3a]),
+            _ => s.cancel_start(),
+        }
+        assert_eq!(s.front(), if case == 1 { 12 } else { 1 });
+        s.register_desktop().unwrap();
+        assert_eq!(s.poll_start(100), Ok(false));
+        assert_ne!(s.front(), 6);
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+        assert_eq!(s.front(), 6);
+    }
+}
+
+#[test]
 fn desktop_is_not_a_console_and_switches_are_ordered() {
     let mut s = attached(false);
     assert_eq!(s.attach(106, 6, ticket(6)), NOT_FOUND);
