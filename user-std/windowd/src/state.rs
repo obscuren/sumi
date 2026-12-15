@@ -9,6 +9,8 @@ pub struct Geometry {
     pub mask: Mask,
     pub bare: bool,
     pub role: u8,
+    /// Set only for a keyboard launcher by budget::initial.
+    pub launcher: bool,
     pub policy: bool,
     pub relative: Option<crate::family::Relative>,
 }
@@ -35,6 +37,7 @@ impl Geometry {
             mask: Mask::default(),
             bare: false,
             role: 0,
+            launcher: false,
             policy: false,
             relative: None,
             content: Rect {

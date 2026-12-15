@@ -7,6 +7,21 @@ pub const FEATURE_DESKTOP: u64 = 128;
 pub const FEATURE_WORKSPACE: u64 = 256;
 message!(Workspace,0x121f,true,0,{generation:u64,desktop:u8,count:u8,active:u64},v=>
     v.generation!=0 && (1..=16).contains(&v.count) && (1..=v.count).contains(&v.desktop));
+/// An explicit Hotkey action for the issuer's two chooser profiles.
+/// Switcher accepts Super+Tab and launcher accepts Super+Space. A
+/// Shortcut carries one of these actions. Zero unregisters the chord.
+/// Only a live chord may expose the temporary overlay. Showing the
+/// launcher does not imply permission to start any particular program.
+pub mod chooser {
+    pub const TAB: u16 = 0x2b;
+    pub const SPACE: u16 = 0x2c;
+    pub const BEGIN: u64 = 1;
+    pub const ADVANCE: u64 = 2;
+    pub const ACCEPT: u64 = 3;
+    pub const CANCEL: u64 = 4;
+    pub const TERMINAL: u64 = 5;
+}
+
 pub const GEOMETRY: u8 = 1;
 pub const TITLES: u8 = 2;
 pub const IDENTITY: u8 = 4;

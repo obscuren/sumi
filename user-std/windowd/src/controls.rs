@@ -6,15 +6,18 @@ use sumi_proto::{
     screen::{ScreenInput, mods},
     window::{AttachedDesktop, BUTTON, KEY, MOTION, desktop::*},
 };
+mod temporary;
 #[derive(Default)]
 pub(super) struct Controls {
+    active: Option<temporary::Active>,
     pick: Option<(u64, u8)>,
     pub answers: std::collections::BTreeMap<u64, (u8, Option<u64>)>,
     chords: std::collections::BTreeMap<(u16, u16), (u64, u64)>,
 }
 impl Desk {
     pub fn start_pick(&mut self, owner: u64, fields: u8) -> Result<(), Status> {
-        if self.suspended
+        if self.controls.active.is_some()
+            || self.suspended
             || self.menu_open()
             || self.controls.pick.is_some()
             || self.controls.answers.contains_key(&owner)
@@ -50,12 +53,13 @@ impl Desk {
     }
     pub fn bind_key(&mut self, id: u64, rights: Grants, q: &Hotkey) -> Result<(), Status> {
         let pair = (q.key, q.mods);
-        // The initial assignable set excludes all console and window chords.
-        if rights.hotkey != Some(pair)
-            || !(4..=29).contains(&q.key)
-            || q.key == 9
-            || q.mods != (mods::SUPER | mods::SHIFT)
-        {
+        let extension =
+            (4..=29).contains(&q.key) && q.key != 9 && q.mods == mods::SUPER | mods::SHIFT;
+        let shell = matches!(q.key, chooser::TAB | chooser::SPACE)
+            && q.mods == mods::SUPER
+            && rights.role(OVERLAY)
+            && matches!(q.action, 0 | chooser::BEGIN);
+        if rights.hotkey != Some(pair) || !(extension || shell) {
             return Err(UNAVAILABLE);
         }
         if self
@@ -68,6 +72,7 @@ impl Desk {
         }
         if q.action == 0 {
             self.controls.chords.remove(&pair);
+            self.controls.drop_owner(id);
         } else {
             self.controls.chords.insert(pair, (id, q.action));
         }
@@ -76,13 +81,14 @@ impl Desk {
 }
 impl Controls {
     pub fn unbind(&mut self, id: u64) {
+        self.drop_owner(id);
         self.chords.retain(|_, (owner, _)| *owner != id);
     }
     pub fn picking(&self) -> bool {
         self.pick.is_some()
     }
     pub fn shortcut(&self, e: &ScreenInput) -> Option<(u64, Routing)> {
-        if e.kind != KEY || e.value != 1 {
+        if e.kind != KEY || e.value != 1 || e.mods == mods::SUPER {
             return None;
         }
         let &(owner, action) = self.chords.get(&(e.code, e.mods))?;

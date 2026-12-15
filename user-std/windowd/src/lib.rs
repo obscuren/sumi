@@ -262,7 +262,7 @@ impl Desk {
                 scene.menu = None;
                 scene.focused = true;
             }
-            if empty && g.takes_keys() && g.relative.is_none() {
+            if empty && g.takes_keys() && g.relative.is_none() && g.role == 0 {
                 let r = image.geometry.outer();
                 scene.x = r.x + r.w / 2;
                 scene.y = r.y + 12;
@@ -299,6 +299,7 @@ impl Desk {
         }
         self.reset_grab();
         self.spaces.reset();
+        self.controls.cancel_chooser();
         self.suspended = !state.enabled;
         self.presented = None;
         self.current = Some(state);
@@ -326,6 +327,22 @@ impl Desk {
             };
             if self.controls.intercept(scene, layout, e) {
                 if e.kind == sumi_proto::input::KEY {
+                    self.spaces.consume(e.code);
+                }
+                continue;
+            }
+            let can_start = matches!(self.grab, Grab::None)
+                && self.pointer.capture.is_none()
+                && self.pointer.mode == 0
+                && !self.controls.picking()
+                && !scene.layers.top().is_some_and(|l| {
+                    l.image
+                        .geometry
+                        .relative
+                        .is_some_and(|r| r.role == sumi_proto::window::POPUP)
+                });
+            if self.controls.chooser(scene, e, can_start, &mut routes) {
+                if e.kind == sumi_proto::input::KEY && e.code < 256 && e.value == 1 {
                     self.spaces.consume(e.code);
                 }
                 continue;

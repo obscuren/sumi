@@ -106,7 +106,7 @@ fn run(
     wait_async(end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
     loop {
         let until = if ready { WAIT_FOREVER } else { deadline };
-        let until = until.min(hub.deadline());
+        let until = until.min(hub.deadline()).min(desk.chooser_deadline());
         let invalid = |_| Error::Invalid;
         match port_wait(port, until) {
             Err(Error::TimedOut) if ready => {}
@@ -199,6 +199,9 @@ fn run(
         }
         #[cfg(feature = "desktop-tests")]
         hub.barrier(false)?;
+        if let Some(route) = desk.expire_chooser(sumi_rt::clock_get()) {
+            hub.route(vec![route]);
+        }
         hub.step(&mut desk, &layout, &seat);
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(&mut desk, &layout)?;

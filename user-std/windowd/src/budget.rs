@@ -57,7 +57,8 @@ pub fn grants(c: Component) -> Grants {
 /// window. It cannot have a title plane or a fullscreen mode. A panel popup is charged separately.
 pub fn check(c: Component, g: Geometry) -> Result<(), Status> {
     let r = g.content;
-    if !grants(c).role(g.role)
+    if g.launcher != (c == Component::Launcher)
+        || !grants(c).role(g.role)
         || g.relative.is_some()
         || !g.bare
         || g.mode != sumi_proto::window::NORMAL
@@ -80,6 +81,7 @@ pub fn initial(c: Component, output: (u32, u32), size: (u32, u32)) -> Result<Geo
     if cw > w || ch > h {
         return Err(NO_SPACE);
     }
+    g.launcher = c == Component::Launcher;
     g.policy = true;
     g.bare = true;
     g.role = match c {

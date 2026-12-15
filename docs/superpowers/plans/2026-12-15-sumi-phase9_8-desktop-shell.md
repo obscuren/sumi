@@ -174,6 +174,22 @@ Captures are sumi-menu.png and window-actions.png. Host counts were
 builds passed. Long titles are clipped at a grapheme boundary. Full
 title disclosure and program destinations still need follow-up.
 
+### B3a evidence
+
+Only an issuer-granted profile may reserve its own Super+Tab or
+Super+Space chooser. The existing extension bindings remain separate.
+The server withdraws a preview on completion, cancellation, timeout,
+unregistration, reset or client loss. A switcher stays passive and a
+launcher can receive keys only during its invocation. A lost modifier
+release cancels the preview after ten seconds. An open launcher expires
+after two minutes. Super+Enter dispatches the terminal request to a
+registered launcher. No command line is derived from its text.
+
+Host tests exercised the two chords, duplicates, repeats, Escape, timeout,
+seat reset and removal. Protocol, desktop, default, Clippy and Sumi
+build checks passed, as did the control and fault boots. The next steps
+exercise those transitions with real client jobs.
+
 ## C. Attention and automation
 
 1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,

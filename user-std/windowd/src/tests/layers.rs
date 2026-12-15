@@ -39,6 +39,7 @@ fn layer(surface: u64, commit: u64, x: u32, y: u32) -> Image {
             mode: 1,
             bare: false,
             role: 0,
+            launcher: false,
             policy: false,
             relative: None,
             mask: Default::default(),

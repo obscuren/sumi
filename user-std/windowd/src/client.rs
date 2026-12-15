@@ -470,7 +470,7 @@ impl Client {
             work: None,
             mapped: false,
             covered: false,
-            focused: g.takes_keys(),
+            focused: g.takes_keys() && !g.launcher,
             resize_at: None,
             redraw: false,
             offered: false,
@@ -492,8 +492,7 @@ impl Client {
             state: g.mode,
         };
         s.event(|b| configure.encode(b)).map_err(from_error)?;
-        s.focus(seat.enabled && g.takes_keys())
-            .map_err(from_error)?;
+        s.focus(seat.enabled && s.focused).map_err(from_error)?;
         self.live = Some(s);
 
         Ok(peer)
@@ -796,6 +795,7 @@ impl Client {
                         SetTextInput::OP => SetTextInput::decode(msg).map(|q| {
                             s.keyboard.set_text(q.enabled);
                         }),
+                        SetPointer::OP if self.component.is_some() => Err(UNSUPPORTED),
                         SetPointer::OP => SetPointer::decode(msg).and_then(|q| {
                             desk.constrain(s.state.id, q.mode)?;
                             mode = Some(q.mode);
@@ -832,7 +832,11 @@ impl Client {
                 }
             } else if h.ordinal == Commit::OP
                 && s.state.geometry.role != 0
-                && !self.observer.grants.role(s.state.geometry.role)
+                && (!self.observer.grants.role(s.state.geometry.role)
+                    || (matches!(
+                        self.component,
+                        Some(Component::Launcher | Component::Switcher)
+                    ) && !desk.choosing(self.id)))
             {
                 Err(sumi_proto::UNAVAILABLE)
             } else if h.ordinal == SetShape::OP
@@ -1100,6 +1104,30 @@ impl Client {
         let Some(s) = &mut self.live else {
             return Ok(());
         };
+        // Withdraw even if the client hangs. An already-submitted
+        // buffer keeps its true presentation result. A partially read
+        // buffer may never resurrect the dismissed overlay.
+        if matches!(
+            self.component,
+            Some(Component::Launcher | Component::Switcher)
+        ) && !desk.choosing(self.id)
+        {
+            if s.state
+                .pending
+                .is_some_and(|p| !matches!(p.phase, Phase::Submitted(_)))
+            {
+                s.discard(HIDDEN)?;
+            }
+            if s.mapped {
+                desk.detach_role(self.id);
+                s.mapped = false;
+                s.covered = false;
+                if s.focused {
+                    s.focused = false;
+                    s.focus(false)?;
+                }
+            }
+        }
         if !s.closing && s.mapped {
             if let Some(g) = desk.placements.remove(&self.id) {
                 s.configure(g)?;
