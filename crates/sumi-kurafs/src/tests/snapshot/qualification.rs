@@ -322,11 +322,78 @@ fn mixed_history_restarts_and_home_removal() {
         if !cuts.is_empty() {
             assert_eq!(p.prepare_home(v, ROOT.uid, 100 * S), Err(Error::Busy));
         }
-        for m in cuts {
+        for m in &mut cuts {
             if m.held {
                 p.set_snapshot_hold(m.id, held_tokens[&m.id.number], false, 101 * S)
                     .unwrap();
+                m.held = false;
             }
+        }
+        // Rotate past old in-progress drains. Retain all visible manual and
+        // automatic points, even ones that only refer to a now-deleted file.
+        for j in 1..=crate::ring::RING_SLOTS as u64 {
+            p.commit((101 + j * 40) * S).unwrap();
+        }
+        let name = cuts
+            .iter()
+            .flat_map(|m| m.data.keys())
+            .copied()
+            .next()
+            .or_else(|| live.keys().next().copied())
+            .unwrap_or(b'a');
+        let path = format!("{}", char::from(name));
+        for pass in 0..2u8 {
+            if pass == 1 || live.is_empty() && cuts.iter().all(|m| m.data.is_empty()) {
+                let obj = p
+                    .create(v, ROOT_OBJ, &[name], ObjKind::File, ROOT, 3100 * S)
+                    .unwrap();
+                let mut bytes = vec![0; BLOCK + 1];
+                rng.fill(&mut bytes);
+                p.write(v, obj, 0, &bytes, 3100 * S).unwrap();
+                live.insert(name, (obj, bytes));
+            }
+            cuts.push(Cut {
+                id: save(&mut p, v, 97 + pass),
+                held: false,
+                automatic: false,
+                data: live.clone(),
+            });
+            verify(&mut p, v, &live, &cuts);
+            let r = p.review_purge("home/test", &path).unwrap();
+            assert_eq!(r.live, live.remove(&name).is_some());
+            let mut op = [44 + pass; 16];
+            op[..8].copy_from_slice(&p.last_commit().to_le_bytes());
+            let expected = cuts.iter().filter(|c| c.data.contains_key(&name)).count();
+            assert_eq!(r.points.len(), expected);
+            p.purge_authorized(crate::purge::Authorized {
+                volume: "home/test",
+                path: &path,
+                review: &r,
+                actor: 501,
+                op,
+                request_hash: [42 + pass; 32],
+                now: 3200 * S,
+            })
+            .unwrap();
+            p = reopen(p);
+            for (prev, point) in cuts.iter_mut().zip(p.snapshots(v).unwrap()) {
+                if prev.data.remove(&name).is_some() {
+                    assert_ne!(point.id.guid, prev.id.guid);
+                    assert_eq!(point.id.number, prev.id.number);
+                    assert_eq!(p.purge_trace(point.id), Some((1, 501, 3200 * S, op)));
+                    prev.id = point.id;
+                } else {
+                    assert_eq!(prev.id, point.id);
+                }
+            }
+            clean(&mut p, "mixed purge");
+            verify(&mut p, v, &live, &cuts);
+            let mut disk = p.into_disk();
+            let reached = verify_with_history(&mut disk);
+            p = Pool::open(disk, Mode::ReadWrite).unwrap();
+            allocation_matches(&p, &reached, "mixed purge");
+        }
+        for m in cuts {
             p.remove_snapshot(m.id, 501, [200 + m.id.number as u8; 16], 102 * S)
                 .unwrap();
             deletion::drain(&mut p, 128);

@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–K verified · L mixed run next · M.1 approved**
+**15 December 2026 · A–L verified · M.1 approved**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -889,7 +889,7 @@ full census, scopes job checks and refuses any warning it cannot display.
 
 ## L · Combined qualification and handoff
 
-- [ ] Extend random model runs with mixed create, write, rename, clone,
+- [x] Extend random model runs with mixed create, write, rename, clone,
   snapshot, hold, trim, limits, home removal, purge and restart. Include
   data corruption as well as valid but inconsistent indexes. Repeat the
   original deep-tree, random image, power-cut and space-pressure suites.
@@ -1086,9 +1086,22 @@ Clippy passed.
   9,823 reopens and 2,546 rewinds. The independent space test passed
   five 10,000-call seeds both with and without retries.
 
-The remaining unchecked L item requires real purge in the mixed
-model. K and the Stage 5 release gate stay open. No admitted operation
-depends on later repair to protect live blocks.
+### L closeout · 16 December 2026
+
+After K (`310fe1c8`), the release-mode mixed model completed seeds
+`0x5c01` through `0x5c04` in 0.78 s. Each 96-operation run now rotates
+the recovery window beyond historical deletion jobs, purges a name,
+reopens, creates different content under that name and purges it again.
+After each publication compare every live object and every saved byte
+against an independent model. Check GUID changes only where the model
+lost the entry, verify per-point trace, quota and allocation against
+physical walks, then drain the home and verify a separate volume's
+sentinel. No purge exclusions remain in the mixed model.
+
+The earlier extended runs remain the L baseline. The closeout adds
+the mixed run, engine and serving regression and K's separate two-boot
+check. Long tests stay out of routine discovery. Requalify recovery
+explicitly at M.7.
 
 The [operator guide](../../kura.md) covers the visible commands and
 limitations. See the [Stage 6 handoff](2026-12-14-sumi-phase10-followups.md)
@@ -1151,6 +1164,6 @@ and [M.1–M.7 implementation and acceptance plan](2026-12-15-sumi-kura-stage5-m
   fault injection, real terminal tests and operator guidance in M.2–M.7.
 - [ ] Conduct the thorough KuraFS review after M and before Stage 6.
 
-**Stage 5 completion requires passing evidence for A–M.** L's mixed purge run follows the K proof. Scrub,
+**Stage 5 completion requires passing evidence for A–M.** The K proof and L mixed run passed. Scrub,
 repair, `kura status` and independent rescue boot require a separate
 Stage 6 design and plan.

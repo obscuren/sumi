@@ -1,14 +1,13 @@
 # Kura Stage 5 M — Interactive recovery implementation and acceptance plan
 
-**15 December 2026 · M.1 awaiting design review · M.2–M.7 unstarted**
+**16 December 2026 · M.1 approved · M.2–M.7 scheduled**
 
 [Recovery design and five screens](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md) ·
 [Stage 5 plan and results](2026-12-15-sumi-kura-stage5-plan.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md)
 
 Continue on `codex/kura-desktop-integration` in the existing worktree.
-Baseline `ef04ef2b` contains L's independent evidence. The K purge gate
-and L's mixed purge run remain open. Neither is required to **design**
+Baseline `ef04ef2b` contains L's independent evidence. K and L passed their remaining gates on 16 December before beginning
 recovery. Never depend on purge to implement a restore. No changes to
 `main`, a personal disk, account seeds or normal boot configuration.
 
@@ -39,7 +38,7 @@ All guest demonstrations are automated. No manual testing by the owner.
   concurrent-edit checks, failure outcomes and acceptance criteria.
 - [x] Reconcile the original v2 deferral, Stage 5 documents, application
   roadmap and operator guidance. Leave current help and commands alone.
-- [ ] **Owner review before M.2.** Confirm or amend the proposals below.
+- [x] **Owner review before M.2.** Confirm or amend the proposals below.
   Record the decision and date here. No recovery implementation in M.1.
 
 | Review topic | Proposed rule | Consequence |

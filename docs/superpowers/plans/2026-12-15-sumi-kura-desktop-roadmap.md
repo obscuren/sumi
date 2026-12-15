@@ -59,9 +59,9 @@ The greeter, physical power button and rescue path remain separate work.
    integration line. The development default is independent of release
    approval.
 2. Complete [Stage 5](2026-12-15-sumi-kura-stage5-plan.md).
-   A–K have verification records. The [operator guide](../../kura.md)
+   A–L have verification records. The [operator guide](../../kura.md)
    describes [bounded purge](../specs/2026-12-15-sumi-kura-purge-recovery.md).
-   Complete L's mixed run before proceeding through
+   Proceed through
    [interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
    Conduct the thorough KuraFS review after M and before Stage 6. Fresh
    development pools are acceptable until KuraFS v2.

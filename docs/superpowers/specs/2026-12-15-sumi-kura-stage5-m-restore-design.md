@@ -1,6 +1,6 @@
 # Kura Stage 5 M — Interactive file and folder recovery
 
-**M.1 · 15 December 2026 · Proposed design for review · No implementation**
+**M.1 · 15 December 2026 · Approved 16 December 2026**
 
 [Implementation and acceptance](../plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md) ·
 [Stage 5](2026-12-15-sumi-kura-stage5-design.md) ·
@@ -8,10 +8,8 @@
 [Current operator guide](../../kura.md)
 
 The owner moved `kura restore PATH` into Stage 5 after L. The experience
-below is agreed. The protocol, conflict defaults, undo policy, transaction
-strategy and limits are proposals for review. Approval precedes M.2. The
-full KuraFS review follows M and precedes Stage 6. K's independent
-[purge blocker](2026-12-15-sumi-kura-purge-recovery.md) stays open.
+below and the implementation sequence are approved. K and L passed
+before M.2. The full KuraFS review follows M and precedes Stage 6.
 
 ## 1. What the user can do
 
@@ -611,5 +609,5 @@ The [M plan](../plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md)
 defines the evidence required before release. Review the manual home
 snapshot and its charge, merge conflict policy, bounded single publication
 and scripting details before implementing them. M cannot relax K's
-maintenance checks or make purge available. Existing commands remain
+maintenance checks. Existing commands remain
 as described in the operator guide until the relevant gates pass.
