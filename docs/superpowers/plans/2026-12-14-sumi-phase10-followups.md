@@ -52,6 +52,10 @@ client death during a staged copy.
   quarantine, durable authority and replay issues in the
   [K review](../specs/2026-12-15-sumi-kura-purge-recovery.md). Retain
   Stage 5's open status until destructive recovery has passed end to end.
+- Review the [Stage 5 M design](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
+  before implementing `kura restore PATH`. Complete its [acceptance plan](2026-12-15-sumi-kura-stage5-m-restore-plan.md)
+  and the subsequent thorough KuraFS review before Stage 6. Keep the
+  long fault and pressure suites opt-in.
 - File `READ` has no general page cache. Executable versions keep their
   existing independent ceiling. Reuse checked tree nodes only within
   one metadata validation walk. Measure application reads before allocating

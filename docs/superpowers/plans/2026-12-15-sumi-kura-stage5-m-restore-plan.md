@@ -1,0 +1,258 @@
+# Kura Stage 5 M — Interactive recovery implementation and acceptance plan
+
+**15 December 2026 · M.1 awaiting design review · M.2–M.7 unstarted**
+
+[Recovery design and five screens](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md) ·
+[Stage 5 plan and results](2026-12-15-sumi-kura-stage5-plan.md) ·
+[Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md)
+
+Continue on `codex/kura-desktop-integration` in the existing worktree.
+Baseline `ef04ef2b` contains L's independent evidence. The K purge gate
+and L's mixed purge run remain open. Neither is required to **design**
+recovery. Never depend on purge to implement a restore. No changes to
+`main`, a personal disk, account seeds or normal boot configuration.
+
+## Delivery sequence
+
+For each step write failing tests against the public boundary first,
+implement the smallest complete behaviour, run the relevant host and
+guest checks, and record the commit, commands, elapsed times, seeds,
+measurements and remaining defects here. Commit and push separately on
+the integration branch. Keep unfinished actions unreachable in production.
+All guest demonstrations are automated. No manual testing by the owner.
+
+| Step | Observable result | Acceptance |
+|---|---|---|
+| M.1 | Owner can review the design, five screens, safety boundaries and delivery gates. | Review below |
+| M.2 | A library client lists accessible history and opens a pinned saved child after ancestor deletion. | AC01–04 |
+| M.3 | A read-only recovery browser works in Fude and TTY, including preview and diff. | AC05–07 |
+| M.4 | Files publish atomically and the previous unsnapshotted edit can be recovered. | AC08–12 |
+| M.5 | A nested item or an entire folder recovers as one visible change. | AC13–15 |
+| M.6 | The command, JSON and error contract work without a terminal. | AC16–18 |
+| M.7 | Independent fault evidence, two real terminal paths, limits and operator documentation agree. | AC19–22 and repeat AC01–18 |
+
+## M.1 · Design review
+
+- [x] Record decisions A–H, the two comparison directions, historical
+  permissions, missing parents, conflicts, command forms and shared API.
+- [x] Specify the pre-image barrier, atomic publication, quota projections,
+  concurrent-edit checks, failure outcomes and acceptance criteria.
+- [x] Reconcile the original v2 deferral, Stage 5 documents, application
+  roadmap and operator guidance. Leave current help and commands alone.
+- [ ] **Owner review before M.2.** Confirm or amend the proposals below.
+  Record the decision and date here. No recovery implementation in M.1.
+
+| Review topic | Proposed rule | Consequence |
+|---|---|---|
+| Undo scope | Save a manual point of the caller's destination home, protected through publication. | Later unrelated edits can grow the charge until explicit removal. Other volumes without ordinary save authority allow only safe creation. |
+| Merge | Keep live conflicts unless the user selects saved files in the reviewed plan. Keep type conflicts intact. | Unattended merge is conservative and reports skips. Replacement can remove names after explicit review or consent. |
+| Publication | Two durable steps for destruction, one for creation. Stream fresh allocations into an isolated transaction. | A failed replacement can leave a disclosed undo point. Never publish a partial folder. Measure bounds before exposure. |
+| Automation | Select by full GUID. Support explicit `--yes`, optional `--expect` and read-only `--result`. | Scripts can bind a prior review and resolve a lost reply. No implicit interactive input. |
+
+## M.2 · History and tree comparison
+
+- [ ] Introduce `user-std/sumi-recovery` in the workspace and host
+  default members. Define typed paths, visible states, selection lifetime,
+  pages, cancellation and errors. Test with an in-memory transport before
+  wiring the scoped Sumi connection. No terminal or Files dependency.
+- [ ] Extend `crates/sumi-proto/src/kura.rs` and codec tests with a
+  versioned recovery query for `VERSIONS`. Preserve the old query. Supply
+  exact snapshot time, authorised labels, stable identity, kind, visible
+  grouping and continuation. Reject malformed, oversized and forged calls
+  in `user-std/kurafsd/src/conn.rs`.
+- [ ] Reuse `crates/sumi-kurafs-serve/src/tree/history.rs` and saved
+  opens in `user-std/kurafsd/src/open.rs`. Resolve the surviving anchor,
+  validate the suffix from the saved root and bind a reader in the same
+  turn. Exercise scoped views, token expiry, pin limits, peer loss and
+  drop versus trim. Check the existing copy-back and versions regressions.
+- [ ] Implement a cancellable iterative two-sided walk with a bounded
+  stack, resumable pages and exact-name lookups. Keep saves selectable
+  when a parent stat did not change. Check child permissions before
+  producing comparisons. Instrument reads for a large sparse tree.
+
+**Exit** — show a deleted grandchild and a deep-only change through the
+library without eager file reads. An inaccessible save and an invented
+ID have the same externally visible unavailable result.
+
+## M.3 · Interactive browser, previews and diffs
+
+- [ ] Build a pure browser state machine and a thin terminal adapter in
+  `user-std/tools`. Keep file classification, range reads and typed diffs
+  in `sumi-recovery`. Separate selected point, selected child, scroll,
+  request generation, comparison direction and focused pane.
+- [ ] Use `sumi-proto::term` and the existing job connection. Follow
+  `user-std/rawcrash` and `termtest` for raw mode, resize and teardown.
+  Handle fragmented escape sequences, key repeat, abort, loss of foreground,
+  colour capability, tiny displays and selection changes during a read.
+- [ ] Test the five screen states against fixed clocks and data using
+  `sumi-term` cells. Include mixed-width text, binary, huge lines, missing
+  final newlines and adversarial content. Disable actual publication until
+  its server gate passes. Test confirmation with a fake transport only.
+- [ ] Run an instrumented read-only client through a desktop Fude session
+  and a console job. Check live resize and return to a working shell,
+  including client failure. Confirm no request capable of writing is sent.
+
+**Exit** — both terminal paths show the selected saved bytes, saved-to-live
+diff and mode-specific folder preview. Repeated navigation stays bounded.
+
+## M.4 · Files, publication and undo
+
+- [ ] Write an independent before/after model in `crates/sumi-kurafs/src/tests`.
+  Include accepted but uncommitted writes. Inject failures immediately
+  before and after the undo barrier before implementing the happy path.
+- [ ] Specify record layout, bounds and feature fencing alongside the
+  [current layout](../specs/2026-12-15-sumi-kura-stage5-layout.md).
+  Extend `snapshot/journal.rs`, decoding, checker, space reconstruction,
+  host open and guest open together. Exercise malformed receipts and
+  unknown features. Respect the existing K maintenance gate. No automatic
+  conversion of persistent disks.
+- [ ] Add service-side planning alongside `tree/history.rs`. Bind both
+  scoped ends, principal, policy, content generations, absence and parent
+  revisions. Test the ordinary permission checks at plan and consumption,
+  including dirty edits between calls. Expire a plan on lost authority.
+- [ ] Implement isolated admission and final publication in the engine
+  using `pool/projection.rs`, `pool.rs`, `store.rs`, `data.rs`, `quota.rs`
+  and the snapshot engine. Prove a private write cannot reuse a protected
+  extent. Include manual charge, result records and worst-case temporary
+  demand in the reservation. Exclude ordinary auto-commit and pressure
+  retry inside the private writer. Bound each step and abort safely.
+- [ ] Commit the undo point and prepared record together where required.
+  Pin until settled. Verify the complete displaced contents through that
+  point before writing a replacement. Test damage discovered after saving
+  and a scoped client that lacks permission to create a home snapshot.
+  Stream from a verified saved reader into fresh
+  allocations. Preserve holes and caller-safe metadata. Publish once with
+  the final receipt. Test name collisions, alternate destination, absent
+  targets, missing parents, lost replies, source deletion attempts and
+  authority revocation. Verify restore of the actual undo point.
+- [ ] Measure peak frames, private allocations, writer exclusion and
+  response time under concurrent ordinary I/O. Establish enforced bounds
+  and a documented over-budget refusal before enabling file writes.
+
+**Exit** — pass AC08–12 including files beyond the small-document limit.
+No stale plan, disk fault or quota refusal can destroy an edit the
+writer accepted after the last snapshot.
+
+## M.5 · Folder recovery
+
+- [ ] Expand the change model to include empty folders, metadata changes,
+  type changes, saved-only and live-only subtrees and per-file decisions.
+  Drive preview and execution from the same immutable plan. Make every
+  removal inspectable before interactive acceptance. Changing mode or any
+  decision discards the prior token and regenerates costs and effects.
+- [ ] Extend the private writer using `dir.rs` and `object.rs`. Check
+  every right and operation bound before mutation. Handle non-empty
+  replacement inside the private tree. Retire only displaced objects.
+  Validate parent link counts, cookies, clone sharing, retained history,
+  owner indexes, dead lists, charges and sparse extents. Ensure a live
+  handle can never acquire a newly restored object by ID reuse.
+- [ ] Revalidate the entire destination, including unchanged descendants
+  and parent bindings. Integrate `tree/watches.rs`. Inject concurrent
+  writes through already-open handles, creation inside a reviewed folder,
+  rename away and back, mode changes, stale scans and watch overflow.
+- [ ] Repeat file failure tests for nested copy, exact replacement,
+  merge, an individual child and recreated parents. Measure the agreed
+  maximum transaction. Reject partial coverage and unbounded writer
+  pauses. If the private writer cannot meet the bounds, return for design
+  review before adding persistent staging.
+
+**Exit** — readers and reboot observe one complete tree. Merge keeps
+unrelated live identities. Restoring the pre-image recovers every
+overwritten file and every removed branch.
+
+## M.6 · Scripting and CLI integration
+
+- [ ] Extend `user-std/tools/src/specs.rs`, `user-std/tools/src/bin/kura.rs` and
+  `sumi-args` tests. Route `restore` before the current snap-only
+  validation of `--list`. Keep structured help with separate commands
+  and options. Validate the complete action matrix and `--`. Retest
+  existing snap, versions, quota, volume and clean forms.
+- [ ] Connect the terminal frontend and scripts to the same library.
+  Detect terminal input and output separately. Bind confirmations to the
+  reviewed plan, invalidate approval on change and never consume piped
+  text as consent. Keep `--to` exclusive. Preserve separate operation
+  and point IDs. Run scripts against the same permission fixtures.
+- [ ] Freeze versioned JSON lines, safe text output and exit codes with
+  fixtures. Test control bytes, large numbers, missing UTC, no results,
+  stale cursors, truncated streams, skips, incomplete comparisons,
+  cancellation and result lookup after a lost reply. Verify invalid
+  commands with a transport that fails on any attempted mutation.
+
+**Exit** — a script can enumerate, select, inspect, copy, replace, merge
+and verify the outcome. A failed parse, comparison or consent check never
+creates a file, parent, snapshot or operation record.
+
+## M.7 · Qualification and handoff
+
+- [ ] Use independent SimDisk state and physical ownership models.
+  Capture all writes and flushes for short traces. Interrupt every
+  barrier, exercise slot refusal, old timed twins, duplicate loss, failed
+  final flush and dropped replies. Reopen each image twice. Verify the
+  operation, unrelated sentinel, historical roots, holders, owner and
+  accounting projections and the absence of leaked reservations.
+- [ ] Extend `user-std/kurafstest`, `xtask/src/runner.rs` and desktop
+  test drivers. Boot disposable two-user images through real Fude and TTY
+  sessions. Exercise resize, abort, confirmed writes, shutdown, failed
+  client, killed guest, restart and permission denial. Compare visible
+  cells with the five examples and read back actual bytes independently.
+- [ ] Run the opt-in fault and pressure matrix. Record the machine,
+  pool size, history depth, input counts, time, high-water memory,
+  allocations, writer exclusion, first-page and cancel latency. Check the
+  boot image and service budgets against L on the 512 MiB machine. Treat
+  starvation, leaks, ambiguous results and unchecked limits as blockers.
+- [ ] Update `docs/kura.md` with executable examples, exact undo scope,
+  charges and release, conflict table, safe JSON use, failure handling
+  and limits. Update `docs/invariants.md`, the disk layout, master plan,
+  follow-ups and roadmap with measured evidence. Keep purge disabled
+  pending its own proof. Schedule the thorough KuraFS review after M,
+  before Stage 6. Do not mark Stage 5 complete with an open gate.
+
+## Acceptance criteria
+
+All rows below are **pending**. A pass requires the expected result and
+independent evidence. Record failures, fixes and reruns by criterion.
+
+| ID | Exercise | Required result |
+|---|---|---|
+| AC01 | Equal successive saves, an equal live file, different labels, same timestamps, clock regression, identical-byte rewrite, rename, delete and recreation across a page boundary. | Order follows cuts. Collapse only adjacent equal visible file states. Every visible saved GUID selects its exact member. A visible gap breaks the group. |
+| AC02 | Remove two ancestors. Recover a nested child. Repeat with a denied saved component, inaccessible live anchor, guessed ID, different opener and reused account name. | The nearest authorised anchor works. No bypass, hidden row, count, label, comparison or diagnostic leak. |
+| AC03 | Change only a grandchild, leave parent inode metadata unchanged and force directory cookie collisions. Stop after the first page. | Both cuts are selectable. Full comparison finds the change. Instrumentation shows bounded initial work and no eager payload scan. |
+| AC04 | Remove or pressure-trim the selection, drop its client, change the catalogue between pages and restart the service. | Pinned input survives while used. Resources return after close. Stale sessions cannot silently select another version. |
+| AC05 | Drive all five screens, keys, scrolling, narrow and wide resize, slow out-of-order preview reads, quit, Ctrl+C and abrupt termination on both terminals. | Selection, direction and confirmed target agree. No stale preview. A subsequent shell command echoes, renders and runs correctly. |
+| AC06 | Compare saved “three” with live “five”, empty files, no final newline, wide text, invalid UTF-8, NUL and oversize inputs. | Saved is minus, current is plus. Hex, offsets and limits are correct. A matching prefix cannot certify equality. |
+| AC07 | Place ESC, OSC, CSI, C1, bidi controls and newlines in all supported input fields. Repeat in monochrome and redirected output. | Only trusted rendering changes terminal state. Names cannot forge rows, confirmation prompts, path tokens or JSON records. |
+| AC08 | Copy `notes.txt`, `.profile`, a multi-dot file and a sparse file larger than 96 KiB. Race a collision, exhaust suffixes and try an existing `--to`. | Names follow the design. No clobber, silent truncation, incomplete bytes or allocated holes. |
+| AC09 | Write B after snapshot A without an explicit sync. Restore A in place, reboot, then recover B from the returned undo ID. | A is complete. Undo contains exact B and its original metadata. Recovering B protects A in turn. No history disappears under pressure. |
+| AC10 | Exhaust manual slots, quota, scratch and free space separately. Attempt replacement outside ordinary save authority. | No unprotected write or automatic fallback. Offer copy with independent admission. Show any retained point and reconcile exact charges. |
+| AC11 | Race a same-length write with restored mtime, an ancestor swap, delete and recreate, chmod, home removal and view change between review and execution. | Stale or denied before publication. Preserve the intervening edit. An old open handle cannot target the new object. |
+| AC12 | Lose replies at the save and final commit, repeat an operation ID and alter its caller or arguments. Query after expiry. | Report saved only or the original outcome. No second charge, name or overwrite. Reject forged and expired replay. |
+| AC13 | Save a folder, edit common files, create live-only nested files, remove a saved branch and introduce a file/directory mismatch. | Exact preview enumerates all losses. Merge preview keeps live-only entries and conflicts by default. Published results match each chosen plan exactly. |
+| AC14 | Restore just one saved child, restore a complete folder beside the original, recreate missing parents and cancel each operation. | Only selected entries change. No partial parent chains, fabricated privilege or writes through special nodes. |
+| AC15 | Restore a folder of at least 1,000 entries and a file of at least 8 MiB on an adequately provisioned pool. Watch continuously and test over-budget inputs. | No visible prefix, staging name or missed terminal invalidation. Retained objects keep identity. Over-budget requests refuse safely. |
+| AC16 | Pipe `yes`, close stdin, redirect one stream, omit selectors or actions, mix flags or use `--json` without unattended consent. | Usage or consent error and zero writes. No mode changes, prompts or escape sequences in pipelines. |
+| AC17 | Run every valid command and parse the output using an independent reader. Include missing times, grouped saves, partial diff, kept conflicts and a broken pipe. | Stable schema, exact wide values, direction, exit code and completion marker. Missing trailer cannot be mistaken for a complete result. |
+| AC18 | Obtain a comparison hash, change a deep live entry and retry with `--expect` and `--yes`. Exercise unattended merge and explicit copy. | Changed review fails. Fresh merge preserves conflicts and reports skips. Copy cannot overwrite. |
+| AC19 | Cut power across preparation, private writes, root publication, retries and final acknowledgement. Restart twice without host reseeding. | Whole old or whole new result at every cut. Every new destructive result has its durable pre-image. No accidental replay, leak or unrelated loss. |
+| AC20 | Damage the selected save, newly written undo data, receipt, mapping, allocation or maintenance evidence. Force quota and trim during restore. | No promotion of corrupt data, unsafe reuse, bypass of the K fence, uncharged history or false success. Verify with a physical walk and independent content oracle. |
+| AC21 | Run real Fude and TTY recovery, guest kill, restart and offline checks on the same disposable disks. Exercise separate users including denial. | Both frontends recover the same bytes and enforce the same permissions. No user intervention, personal accounts or persistent development disk involved. |
+| AC22 | Compare default test discovery, elapsed times, service budgets and separate extended results with L. | Routine tests retain quick targeted coverage. Long fault sweeps, soaks and pressure boots run only by explicit selection. Record numerical results and any regressions. |
+
+## Test selection
+
+These are future implementation checks. M.1 verifies documents and links
+only. Once the new library exists, run targeted host suites as appropriate.
+
+```sh
+cargo test --locked --offline -p sumi-proto -p sumi-kurafs -p sumi-kurafs-serve -p xtask
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-recovery -p tools
+```
+
+Use small deterministic traces and a few representative cuts by default.
+Keep extended cases explicitly ignored with a reason and a dedicated
+filter. Compare the ordinary test list with the ignored list. Ensure
+`cargo xtask test --jobs 4` never opts into the extended cases. Run the
+[separate L qualification](2026-12-15-sumi-kura-stage5-plan.md#opt-in-release-qualification)
+and M's explicit extended matrix for M.7. Record exact invocations once
+the fixtures exist. Check stopped images with `cargo xtask kura-check`
+and the independent expected-content model. A structurally clean pool
+alone cannot prove recovery of acknowledged data.

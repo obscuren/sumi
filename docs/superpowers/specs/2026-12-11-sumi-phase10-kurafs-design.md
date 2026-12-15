@@ -640,16 +640,16 @@ Open for the v2 talk (each changes what v2 builds):
 | `kura format DEV --name NAME`, `kura mount DEV`, `kura adopt PATH --to NAME` | admins | `kura.format`, `kura.mount`, `kura.adopt` |
 | `kura check`, `kura rewind`, `kura copy-out` | rescue console | (rescue; no `privd`) |
 | `kura send` | volume owner / admins | `kura.send` for others' |
-| `kura restore PATH` (later, v2: not this phase) | anyone, for what they could read then | |
+| `kura restore PATH` (Stage 5 M) | authorised historical reads and ordinary caller writes | no elevation |
 
-**`kura restore PATH`** [owner, 2026-12-12: "later in v2, not this phase"]: an interactive tool
-in the terminal that browses the history of one file or folder: every version the snapshots hold
-(the same list `.versions` gives, §6), with each version's time and size, a preview or a diff
-against the current file, and a choice to restore it in place or beside the current one as a copy
-(`NAME (restored TIME)`). It works on a deleted path too, as long as a snapshot still holds it. It
-reads through `.versions`, so it sees only what the person could read at that time; a restore is an
-ordinary write by that person and so is itself undoable. Phase 10 builds nothing for it beyond
-`.versions` and the `VERSIONS` request (§7.2), which are what it needs.
+**`kura restore PATH`** moved from v2 to Stage 5 M by owner decision on
+15 December 2026. The [recovery design](2026-12-15-sumi-kura-stage5-m-restore-design.md)
+and [acceptance plan](../plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md)
+are under review. Browse accessible versions of files and folders, including
+deleted paths, through `.versions` and `VERSIONS`. Preview, compare and
+recover a copy by default. In-place replacement and folder merge require
+a guaranteed pre-image of the current data. An ordinary write alone cannot
+guarantee undo. Pool rewind remains a separate rescue operation.
 
 Each admin action is a one-use grant on `kurafsd`'s admin node that passes exactly the request the box
 named, as 7.6's `AccountGrant` does; policy lines in `user/conf/policy.conf` as
@@ -669,7 +669,7 @@ named, as 7.6's `AccountGrant` does; policy lines in `user/conf/policy.conf` as
 | Snapshot schedule, `.versions`, snapshot space not counted against users | owner (agreed to the designer's three proposals) |
 | `kura purge`, reaching deleted files too, asking first or `-f` | owner |
 | Encryption later; format room for every option | owner |
-| `kura restore PATH`, an interactive history browser: later (v2), not phase 10 | owner |
+| `kura restore PATH`, interactive file and folder recovery in Stage 5 M | owner, 15 December 2026 |
 | Moving the file picker and sandbox to the desktop API talk | owner |
 | No per-user limit by default; limit + warning by admin; system reserve by capability | owner |
 | Freeing always has room; admins clean through `kura clean` and the box | owner |
@@ -766,8 +766,8 @@ disks and pools, `/disks`, adopt, send) and the serial rescue shell.
    parent job, the time zone).
 4. Frozen versions and the cache; `/sys`, `/bin`, `/usr`, `/applications` from Kura; the boot
    module shrinks to the rescue system; two-stage configuration.
-5. Snapshots, `.versions`, schedule, `kura` tool, limits and reserves, clean, purge; watching a
-   directory (§21.9); the event record (§21.10).
+5. Snapshots, `.versions`, schedule, `kura` tool, interactive recovery, limits and reserves,
+   clean, purge, watching a directory (§21.9); the event record (§21.10).
 6. Integrity: repair from the second copy, scrub, `kura status`; the rescue boot.
 7. (Phase 10b.) The update service; second pools, `/disks`, adopt, send; serial rescue.
 

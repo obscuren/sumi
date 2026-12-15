@@ -63,8 +63,11 @@ The greeter, physical power button and rescue path remain separate work.
    covers the available commands. K remains open. Keep purge unavailable
    until saved-root membership, durable recovery and authorisation pass
    the [purge review](../specs/2026-12-15-sumi-kura-purge-recovery.md).
-   L exercises the independent gates. Complete the filesystem review
-   before release. Fresh development pools are acceptable until KuraFS v2.
+   L passed its independent gates. Review [M.1](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
+   before implementing [interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
+   Conduct the thorough KuraFS review after M and before Stage 6. Keep
+   K and the mixed purge test open until individually verified. Fresh
+   development pools are acceptable until KuraFS v2.
 3. Complete **Kura Stage 6** — integrity checks, repair from a second
    copy, scrub, `kura status` and rescue boot. Verify degraded storage
    and recovery to a working console independently of the desktop.
@@ -204,7 +207,7 @@ independent client.
 | 10.3 | Settings | Edit appearance, desktop, input and account preferences in the shared settings window. Preview, apply, cancel and persist changes. Show which changes require administration. |
 | 10.4 | Devices | Inspect live hardware, driver identity, version, resources, restart policy, crash reports and logs. Open a failed device from a tray warning. Authorise supported restart and stop operations. |
 | 10.5 | Files | Browse, filter, inspect and open files and bundles. Use history, the address bar, folder tree, sidebar, Details, Icons and List views, associations, properties, permissions, Trash and shortcuts. Embed the linked Fude shell. |
-| 10.6 | File operations and Kura | Run cancellable jobs that survive closing Files. Use dual panes, undo, conflict decisions, custom actions, copy-on-write where supported, integrity data, earlier versions, comparison and restoration. |
+| 10.6 | File operations and Kura | Run cancellable jobs that survive closing Files. Use dual panes, undo, conflict decisions, custom actions, copy-on-write where supported, integrity data, earlier versions, comparison and restoration. Reuse Stage 5 M's shared recovery library for history, previews, diffs, plans and undo. |
 | 10.7 | Notes and documents | Edit text across documents and windows, find and replace, undo and redo, autosave, recover drafts and handle external changes. Reuse a public `sumi-document` provider for recent files, Kura versions and unsaved work at logout. |
 | 10.8 | Notifications and extensions | Review history and actions in a notification centre. Manage tray utilities, background and startup apps, extensions and revocation. |
 | 10.9 | Scripting and SDK | Publish the Rust SDK, expanded C bindings, templates, bundle tools, examples and compatibility guidance. Extend typed actions (I2) with permission-scoped object queries, properties and event subscriptions (I3). |

@@ -22,6 +22,10 @@ Private details require additional authority. Reported sizes are bytes.
 
 ## Save and recover a file
 
+Use `kura versions` and `.versions` today. Interactive `kura restore PATH`
+is [planned for Stage 5 M](superpowers/specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
+and is unavailable in this build.
+
 For example, from your home with an existing file named `note`, save a
 snapshot before editing it. Pick a name you haven't used before.
 

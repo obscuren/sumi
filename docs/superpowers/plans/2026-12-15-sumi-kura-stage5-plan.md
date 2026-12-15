@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–J verified · K open · L verified except purge**
+**15 December 2026 · A–J verified · K open · L verified except purge · M.1 in review**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -31,6 +31,7 @@ required from the owner. Never mark an unrun gate green.
 | J | Approve a precise administrative clean and see the owner's notice. |
 | K | Interrupt purge at each phase, recover and verify both survivors and wipe targets. |
 | L | Run the combined host, fault, reboot and desktop qualification. |
+| M | Browse, compare and atomically recover files and folders in Fude and TTY, including deleted paths and guaranteed undo. |
 
 ## Test discipline for every milestone
 
@@ -860,7 +861,7 @@ new audit and nonce records, proof across interruption of the full
 operation and guest erasure tests. Do not mark K or Stage 5 complete.
 Run independent L qualification with the command gated off.
 
-## L · Combined qualification and Stage 6 handoff
+## L · Combined qualification and handoff
 
 - [ ] Extend random model runs with mixed create, write, rename, clone,
   snapshot, hold, trim, limits, home removal, purge and restart. Include
@@ -1113,6 +1114,18 @@ targeted invocations with the milestones that introduce them. Cross-check
 for coverage, including shutdown, login, sealed execution and missing-pool
 behaviour. Its passing results do not qualify the new format.
 
-**Stage 5 is complete only when A–L have recorded evidence.** Scrub, repair,
-`kura status` and the independent rescue boot require a separate Stage 6
-design and plan.
+## M · Interactive file and folder recovery
+
+The owner moved `kura restore PATH` into Stage 5 after L's independent
+qualification. See the [formal design and terminal examples](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
+and [M.1–M.7 implementation and acceptance plan](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
+
+- [ ] Review M.1 before implementing recovery. The design is proposed.
+- [ ] Complete history, browser, file and folder transactions, scripting,
+  fault injection, real terminal tests and operator guidance in M.2–M.7.
+- [ ] Conduct the thorough KuraFS review after M and before Stage 6.
+
+**Stage 5 completion requires passing evidence for A–M.** K's purge
+proof and L's mixed purge run remain open independently of M. Scrub,
+repair, `kura status` and independent rescue boot require a separate
+Stage 6 design and plan.
