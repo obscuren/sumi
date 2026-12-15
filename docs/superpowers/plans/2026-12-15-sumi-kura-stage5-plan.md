@@ -1048,16 +1048,41 @@ limitations. See the [Stage 6 handoff](2026-12-14-sumi-phase10-followups.md)
 for the reference walker, failure cases, event ledger, independent boot
 and recovery constraints. Stage 6 must preserve all existing fences.
 
-### Existing commands to extend
+### Routine tests
 
-Run from the integration worktree with the project's pinned dependencies.
-Use a clean disposable checkout of that revision for the full boot suite
-when local configuration is present. Use the runner's automated accounts.
+Use the project's pinned dependencies. For a Kura change run the
+ordinary host suites. The damage test uses 300 images by default.
+Keep `KURAFS_ITERS` and `KURAFS_SEED` local to a specific replay.
+An exported iteration count also overrides the short tests.
 
 ```sh
 cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
-cargo test --locked --offline --release -p sumi-kurafs -- --ignored --test-threads=1
+```
+
+For the full OS regression, use the runner's automated accounts in a
+disposable checkout. Both commands skip all eight extended Kura tests.
+The OS regression invokes ordinary `cargo test` before the guest boots.
+
+```sh
 cargo xtask test --jobs 4
+```
+
+### Opt-in release qualification
+
+Run the following separately for release evidence. `--release` selects
+compiler optimisations. It does not enable ignored tests. The explicit
+`--ignored` run includes 50,000 damaged images, 100,000 model operations
+and 2,000 power-cut seeds. Allow hours. Keep `--ignored` and
+`--include-ignored` out of routine test commands.
+
+```sh
+cargo test --locked --offline --release -p sumi-kurafs -- --ignored --test-threads=1
+```
+
+The combined pressure boot also runs separately, on its own disposable
+disk. Check the stopped images afterwards.
+
+```sh
 cargo xtask desktop-pressure
 cargo xtask kura-check "$DISPOSABLE_IMAGE"
 ```
