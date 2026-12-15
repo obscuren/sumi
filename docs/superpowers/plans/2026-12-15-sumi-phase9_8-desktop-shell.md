@@ -204,6 +204,28 @@ checks were removed. The large first boot took about 117 seconds. Two
 equal document titles are visually ambiguous in switcher.png even
 though identity checks passed. Follow up with distinct display labels.
 
+### B3c evidence
+
+The launcher uses a dedicated channel to appd and gets program labels,
+availability and opaque keys. It has no issuer, directory or executable
+handle. Refresh invalidates any key whose directory, manifest or code
+changes. Submission compares the selected identity with the exact code
+set being pinned. The current broker covers one home origin with static
+programs. A trusted system terminal binding, command origin, discovery
+watch and installed system origin remain outstanding.
+
+Host tests cover refusal, exact selection, hostile packets, changed
+identities, unavailable entries, scrolling, equal titles and aliases.
+The guest opened Super+Space, searched for Notes, launched it and
+received a handled Reopen for the same instance. Both sizes passed,
+including reboot. The first two search letters matched Snow as well.
+Typing three letters makes the expected one-result check meaningful.
+The full input script has a 150 s allowance after measuring 117 s
+before adding launcher steps. Control, fault and reboot deadlines
+are unchanged. The bar and switcher now disambiguate equal titles.
+Host totals were 471 root, 374 desktop and 97 default server checks.
+Strict client and service Clippy and both Sumi builds passed.
+
 ## C. Attention and automation
 
 1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,

@@ -113,6 +113,65 @@ fn empty_and_singleton_switchers_do_not_invent_another_target() {
     assert_eq!(s.accept(&b), None);
 }
 
+#[test]
+fn duplicate_window_titles_have_distinct_visible_prefixes() {
+    let mut b = model(3);
+    b.items[0].title = Some("Same".into());
+    b.items[2].title = Some("Same".into());
+    assert_eq!(b.label(&b.items[0]), "1 · Same");
+    assert_eq!(b.label(&b.items[2]), "2 · Same");
+}
+#[test]
+fn launch_preserves_selection_on_refresh_and_invalidates_changed_identity() {
+    let p = |id: u64, name: &str| sumi_exchange::program::Program {
+        id,
+        title: name.into(),
+        bundle: format!("org.{name}"),
+        directory: format!("{name}{id}.app"),
+        available: true,
+    };
+    let mut l = Launcher::default();
+    let mut changed = p(3, "Editor");
+    changed.available = false;
+    l.refresh(vec![p(2, "Notes"), p(1, "Notes"), changed]);
+    l.insert("NOTES");
+    assert_eq!(l.chosen(), None);
+    l.step(1);
+    let id = l.chosen().unwrap();
+    l.refresh(vec![p(1, "Notes"), p(2, "Notes")]);
+    assert_eq!(l.chosen(), Some(id));
+    l.refresh(vec![p(5, "Notes")]);
+    assert_eq!(l.chosen(), None);
+    l.step(1);
+    assert_eq!(l.chosen(), Some(5));
+    l.insert(" /tmp; anything");
+    assert_eq!(l.chosen(), None);
+    l.reset();
+    l.insert("org.notes");
+    assert_eq!(l.chosen(), Some(5));
+}
+#[test]
+fn launcher_scrolls_eight_rows_and_refuses_unavailable_programs() {
+    use sumi_exchange::program::Program;
+    let mut l = Launcher::default();
+    l.refresh(
+        (1..=12)
+            .map(|id| Program {
+                id,
+                title: format!("App{id:02}"),
+                directory: format!("App{id:02}.app"),
+                bundle: format!("org.app{id}"),
+                available: id != 12,
+            })
+            .collect(),
+    );
+    l.step(-1);
+    assert_eq!(l.chosen(), None);
+    assert_eq!(l.visible().count(), 8);
+    let mut pixels = vec![0; (Launcher::WIDTH * Launcher::HEIGHT) as usize];
+    l.paint(&mut pixels, &mut Default::default(), &Default::default())
+        .unwrap();
+}
 fn model(n: u64) -> Bar {
     let mut bar = Bar::new(1);
     bar.workspace(Workspace {

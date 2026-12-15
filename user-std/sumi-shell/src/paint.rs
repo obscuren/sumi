@@ -72,6 +72,86 @@ impl Brush<'_, '_> {
     }
 }
 
+impl Launcher {
+    pub fn paint(&self, pixels: &mut [u32], text: &mut Text, theme: &Theme) -> Result<(), Error> {
+        let (w, h) = (Self::WIDTH, Self::HEIGHT);
+        let canvas =
+            Canvas::new(pixels, w, h, w as usize, 1, Format::Opaque).map_err(|_| Error::Mask)?;
+        let mut b = Brush {
+            canvas,
+            text,
+            theme,
+        };
+        b.field(Rect::new(0, 0, w, h), false, false);
+        let rgb = Color::rgb;
+        b.label(Rect::new(14, 6, 260, 22), "Programs", true, false, false)?;
+        b.label(
+            Rect::new(w as i32 - 109, 6, 99, 22),
+            "Esc   Cancel",
+            false,
+            true,
+            false,
+        )?;
+        b.field(Rect::new(10, 32, w - 20, 28), true, false);
+        b.canvas
+            .fill(Rect::new(11, 33, w - 22, 26), rgb(theme.paper));
+        b.label(
+            Rect::new(18, 33, w - 34, 26),
+            if self.query.is_empty() {
+                "Search applications…"
+            } else {
+                &self.query
+            },
+            false,
+            false,
+            false,
+        )?;
+        let mut empty = true;
+        for (row, (index, item)) in self.visible().enumerate() {
+            empty = false;
+            let y = 66 + 26 * row as i32;
+            let active = index == self.selected;
+            if active {
+                b.canvas.fill(Rect::new(10, y, w - 20, 26), rgb(theme.ink));
+            }
+            b.label(Rect::new(18, y, 192, 26), &item.title, true, false, active)?;
+            b.label(
+                Rect::new(220, y, w - 240, 26),
+                if item.available {
+                    &item.directory
+                } else {
+                    "Unavailable"
+                },
+                false,
+                false,
+                active,
+            )?;
+        }
+        if empty {
+            b.label(
+                Rect::new(12, 116, w - 24, 28),
+                "No matching applications",
+                false,
+                true,
+                false,
+            )?;
+        }
+        b.canvas
+            .fill(Rect::new(10, 276, w - 20, 1), rgb(theme.shadow));
+        b.label(
+            Rect::new(14, 278, w - 28, 22),
+            if self.chosen().is_some() {
+                "↑ ↓   Select         Enter   Open"
+            } else {
+                "↑ ↓   Select an available application"
+            },
+            false,
+            false,
+            false,
+        )?;
+        Ok(())
+    }
+}
 impl Switcher {
     pub fn paint(
         &self,
@@ -134,11 +214,7 @@ impl Switcher {
                 true,
                 active,
             )?;
-            let name = item
-                .title
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Untitled");
+            let name = &bar.label(item);
             b.label(Rect::new(43, y, w - 74, 26), name, false, false, active)?;
             if item.state == MINIMIZED {
                 b.canvas.fill(
@@ -259,11 +335,7 @@ impl Bar {
                     let Some(w) = self.item(id) else {
                         continue;
                     };
-                    let title = w
-                        .title
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Untitled");
+                    let title = &self.label(w);
                     b.label(
                         Rect::new(r.x + 9, r.y, r.w.saturating_sub(18), r.h),
                         title,

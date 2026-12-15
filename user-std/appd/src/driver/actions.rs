@@ -147,10 +147,11 @@ impl Driver {
                     intent: Intent::Action,
                 };
                 let mut method = None;
-                let ticket = match self.submit(open, Some(own(rx)), Some((&call, &mut method))) {
-                    Ok(t) => t,
-                    Err(e) => return self.answer(serial, 0, e),
-                };
+                let ticket =
+                    match self.submit(open, Some(own(rx)), Some((&call, &mut method)), None) {
+                        Ok(t) => t,
+                        Err(e) => return self.answer(serial, 0, e),
+                    };
                 let id = ticket.id;
                 let msg = Message {
                     serial: id,

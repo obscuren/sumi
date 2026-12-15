@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+sumi-exchange = { path = "../sumi-exchange" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-tz = { path = "../../crates/sumi-tz" }
 sumi-gfx = { path = "../sumi-gfx" }

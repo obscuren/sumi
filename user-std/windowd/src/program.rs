@@ -182,14 +182,17 @@ fn run(
                             return Ok(());
                         }
                         #[cfg(feature = "desktop-tests")]
-                        let allow_controls = !desk.menu_open();
+                        let allow_controls =
+                            !desk.menu_open() && desk.chooser_deadline() == WAIT_FOREVER;
                         hub.route(desk.input(&layout, &batch));
                         #[cfg(feature = "desktop-tests")]
                         hub.input(
                             &batch,
                             &server,
                             desk.front(),
-                            allow_controls && !desk.menu_open(),
+                            allow_controls
+                                && !desk.menu_open()
+                                && desk.chooser_deadline() == WAIT_FOREVER,
                             &mut desk,
                         );
                     }

@@ -1,7 +1,9 @@
 //! A passive surface with its own dispatcher. Input and redraws share
 //! one port. A permission change, display loss or peer death ends the job.
 use super::*;
+mod launcher;
 mod popup;
+pub use launcher::{LaunchEvent, launcher};
 mod switcher;
 use popup::Popup;
 pub use switcher::{SwitchEvent, switcher};

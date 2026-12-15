@@ -15,6 +15,34 @@ fn main() {}
 fn main() -> std::process::ExitCode {
     let result = if std::os::sumi::startup::names()
         .iter()
+        .any(|s| s == "launcher")
+    {
+        use sumi_shell::guest::LaunchEvent;
+        let mut boot = sumi_rt::bootstrap();
+        let (Some(h), Some(out)) = (boot.take("launcher"), boot.take("report")) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        sumi_shell::guest::launcher(h, |e| {
+            let mut b = [0; 64];
+            let n = match e {
+                LaunchEvent::Ready => {
+                    b[0] = 1;
+                    1
+                }
+                LaunchEvent::Shown => {
+                    b[0] = 2;
+                    1
+                }
+                LaunchEvent::Filtered => {
+                    b[0] = 3;
+                    1
+                }
+                LaunchEvent::Result(a) => a.encode(&mut b)?,
+            };
+            sumi_rt::channel_write(out, &b[..n], &[]).map_err(sumi_proto::from_error)
+        })
+    } else if std::os::sumi::startup::names()
+        .iter()
         .any(|s| s == "switcher")
     {
         use sumi_shell::guest::SwitchEvent;

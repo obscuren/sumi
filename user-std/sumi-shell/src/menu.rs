@@ -16,13 +16,7 @@ impl Menu {
     pub const ROWS: usize = 10;
     pub fn open(bar: &Bar, target: Target) -> Option<Self> {
         let mut rows = Vec::new();
-        let title = |i: &Item| {
-            i.title
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("Untitled")
-                .to_string()
-        };
+        let title = |i: &Item| bar.label(i);
         let desktop = bar.workspace.desktop;
         let heading = match target {
             Target::Start => {

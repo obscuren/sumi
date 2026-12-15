@@ -48,7 +48,13 @@ pub(super) fn launch(
         return Ok(ExitCode::SUCCESS);
     }
     if headless {
-        check(&place, &image, large, control, timeout.unwrap_or(120))?;
+        check(
+            &place,
+            &image,
+            large,
+            control,
+            timeout.unwrap_or(if control { 120 } else { WALKTHROUGH_TIMEOUT }),
+        )?;
         eprintln!("xtask: {name} passed");
         return Ok(ExitCode::SUCCESS);
     }
@@ -66,6 +72,10 @@ pub(super) fn launch(
     })
 }
 
+// The complete large walkthrough with two switcher jobs already
+// measured 117 s before the launcher steps. Keep the absent-server and
+// fault cases independent of this longer input script.
+pub(super) const WALKTHROUGH_TIMEOUT: u64 = 150;
 pub(super) fn check(
     place: &Place,
     image: &image::Image,
@@ -136,6 +146,8 @@ pub(super) fn check(
         dir.join("window-actions.png").display()
     );
     let switcher_png = format!("screendump {} -f png", dir.join("switcher.png").display());
+    let programs_png = format!("screendump {} -f png", dir.join("programs.png").display());
+    let filtered_png = format!("screendump {} -f png", dir.join("filtered.png").display());
     let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
     let bar_ppm = format!("screendump {}", bar_path.display());
     let trusted = dir.join("consent.ppm");
@@ -1011,6 +1023,46 @@ pub(super) fn check(
             Expect {
                 tag: "appd",
                 text: "bar jobs retired",
+            },
+            Expect {
+                tag: "appd",
+                text: "launcher bound",
+            },
+            Monitor("sendkey meta_l-spc"),
+            Expect {
+                tag: "appd",
+                text: "programs visible",
+            },
+            Monitor(&programs_png),
+            Monitor("sendkey n"),
+            Monitor("sendkey o"),
+            Monitor("sendkey t"),
+            Expect {
+                tag: "appd",
+                text: "programs filtered",
+            },
+            Monitor(&filtered_png),
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "appd",
+                text: "launcher cold launch handled",
+            },
+            Monitor("sendkey meta_l-spc"),
+            Expect {
+                tag: "appd",
+                text: "programs reopened",
+            },
+            Monitor("sendkey n"),
+            Monitor("sendkey o"),
+            Monitor("sendkey t"),
+            Expect {
+                tag: "appd",
+                text: "programs filtered again",
+            },
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "appd",
+                text: "launcher Reopen handled",
             },
             Expect {
                 tag: "appd",

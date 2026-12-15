@@ -6,6 +6,7 @@ pub mod exchange;
 #[cfg(target_os = "sumi")]
 pub mod picker;
 pub mod policy;
+pub mod programs;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::{

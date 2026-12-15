@@ -2,8 +2,10 @@
 //! sufficient for drawing, observing and making window management requests.
 #[cfg(target_os = "sumi")]
 pub mod guest;
+mod launcher;
 mod menu;
 mod paint;
+pub use launcher::Launcher;
 mod switcher;
 pub use menu::Menu;
 pub use switcher::Switcher;
@@ -118,6 +120,21 @@ impl Bar {
         }
         self.offset = self.offset.min(self.current().count().saturating_sub(1));
         Ok(())
+    }
+    fn label(&self, item: &Item) -> String {
+        fn name(item: &Item) -> &str {
+            item.title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Untitled")
+        }
+        let same = |i: &&Item| i.desktop == item.desktop && name(i) == name(item);
+        let mut group = self.items.iter().filter(same);
+        if group.clone().nth(1).is_none() {
+            return name(item).to_string();
+        }
+        let n = group.position(|w| w.id == item.id).unwrap_or(0) + 1;
+        format!("{n} · {}", name(item))
     }
     fn current(&self) -> impl Iterator<Item = &Item> {
         self.items

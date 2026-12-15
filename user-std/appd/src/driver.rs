@@ -7,6 +7,7 @@ mod actions;
 use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
 mod optional;
+mod programs;
 use super::guest::*;
 use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
 use std::collections::BTreeMap;
@@ -31,6 +32,8 @@ use sumi_rt::{
 const ISSUER: u64 = 1;
 struct Driver {
     issuer: Handle,
+    launcher: Option<programs::Launcher>,
+    program_ticket: Option<(u64, u64, u64)>,
     owner: Stamp,
     view: Handle,
     root: Handle,
@@ -78,6 +81,8 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
     let (access, registry) = access::Access::start(owner.uid, generation, nonce)?;
     let mut d = Driver {
         issuer,
+        launcher: None,
+        program_ticket: None,
         owner,
         view,
         root,
@@ -108,6 +113,10 @@ impl Driver {
         channel_write(self.issuer, &b[..n], &[])
     }
     fn command(&mut self, b: &[u8], transfer: Option<OwnedHandle>) -> Result<(), Error> {
+        if b.starts_with(b"SL01") {
+            self.attach_launcher(b, transfer)?;
+            return self.watch_issuer();
+        }
         if sumi_proto::Header::decode(b)
             .map_err(|_| Error::Invalid)?
             .ordinal
@@ -136,7 +145,7 @@ impl Driver {
             return Err(Error::Invalid);
         }
         self.serial = open.serial;
-        match self.submit(open, transfer, None) {
+        match self.submit(open, transfer, None, None) {
             Ok(t) => {
                 self.pending.insert(t.id, (open.serial, t.instance.serial));
             }
@@ -157,6 +166,7 @@ impl Driver {
         open: Open<'_>,
         transfer: Option<OwnedHandle>,
         action: Option<(&Call, &mut Option<Method>)>,
+        selected: Option<&appd::programs::Choice>,
     ) -> Result<Ticket, Code> {
         let until = deadline_after(STARTUP);
         let mut catalogue = Catalogue::default();
@@ -193,6 +203,9 @@ impl Driver {
             .supported(&["geometry", "overlay", "desktop"])
             .map_err(|_| Code::Denied)?;
         let set = pin_static(self.root, entry, 8 << 20, until).map_err(|_| Code::Denied)?;
+        if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
+            return Err(Code::Stale);
+        }
         if self.registry.get(&at).is_none() {
             self.registry
                 .install(entry, &set)
@@ -261,6 +274,7 @@ impl Driver {
             self.access.retire(expired);
             self.children.remove(&expired);
         }
+        self.program_reply();
         self.check_exports();
         let mut failed = Vec::new();
         for (&i, child) in &self.children {
@@ -313,6 +327,12 @@ impl Driver {
             if key & access::KEY != 0 {
                 self.optional_ready(key);
                 self.reviewed(key);
+                continue;
+            }
+            if key == programs::KEY {
+                // Any failure is scoped to the launcher. No request on
+                // this channel can assume the role of the issuer.
+                let _ = self.launch_packet();
                 continue;
             }
             if key == ISSUER {

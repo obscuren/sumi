@@ -850,6 +850,7 @@ name = "sumi-shell"
 version = "0.1.0"
 dependencies = [
  "sumi-app",
+ "sumi-exchange",
  "sumi-gfx",
  "sumi-proto",
  "sumi-rt",

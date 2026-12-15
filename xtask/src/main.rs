@@ -7500,7 +7500,8 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         ("desk-hd", desktop, true, false),
     ] {
         boots.push(boot(root, live, name.into(), img, move |_, place, o| {
-            desktop::check(place, img, large, absent, 120)?;
+            let timeout = if absent { 120 } else { desktop::WALKTHROUGH_TIMEOUT };
+            desktop::check(place, img, large, absent, timeout)?;
             o.pass(format!("xtask: {name} boot passed"));
             Ok(())
         }));
