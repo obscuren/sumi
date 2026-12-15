@@ -1241,6 +1241,56 @@ struct Done {
 
 /// Decides `job` (see `main.rs`): the reply, and an account grant to serve. `watch` says
 /// whether the requester left; then nothing is done (ruling T5-I1).
+/// The worker holds this private endpoint only across the trusted
+/// prompt. On cancellation or worker failure drop closes the plan.
+struct KuraGrant(Option<Handle>);
+impl Drop for KuraGrant {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            close(&[h]);
+        }
+    }
+}
+fn kura_prepare(
+    shared: &Shared,
+    who: &Who,
+    pid: u64,
+    request: &sumi_proto::kura::Request,
+) -> Result<KuraGrant, Status> {
+    let mut msg = [0; sumi_proto::kura::MAX];
+    let len = sumi_proto::kura::Prepare {
+        uid: who.uid,
+        app: who.app,
+        pid,
+        request: request.clone(),
+    }
+    .encode(&mut msg)?;
+    let (h, _) = ns::open(shared.view, "/admin/kurafs", 0, deadline_after(CALL_NS))?;
+    let grant = KuraGrant(Some(h));
+    let mut b = [0; sumi_proto::HEADER_LEN];
+    let info = call(
+        h,
+        &mut msg[..len],
+        &[],
+        &mut b,
+        &mut [],
+        deadline_after(CALL_NS),
+    )
+    .map_err(|_| UNAVAILABLE)?;
+    let reply = Header::decode(&b)?;
+    if info.bytes as usize != b.len()
+        || info.handles != 0
+        || reply.flags != 0
+        || reply.ordinal != sumi_proto::kura::PREPARE
+    {
+        return Err(BAD_MESSAGE);
+    }
+    if reply.status != OK {
+        return Err(reply.status);
+    }
+    Ok(grant)
+}
+
 fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     let Job {
         header,
@@ -1323,6 +1373,22 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
             BUSY,
         );
     }
+    let mut approval =
+        if let (Wanted::Kura { request, pid }, Decision::Ask(_)) = (&wanted, &decision) {
+            match kura_prepare(shared, &who, *pid, request) {
+                Ok(p) => Some(p),
+                Err(s) => {
+                    return ended(
+                        &mut run,
+                        &user,
+                        Outcome::Failed("Kura plan rejected".into()),
+                        s,
+                    );
+                }
+            }
+        } else {
+            None
+        };
     let (rule, how): (Rule, How) = match decision {
         Decision::Refused => {
             return ended(
@@ -1369,6 +1435,31 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     }
     let mut adopt = None;
     let granted = match &wanted {
+        Wanted::Kura { .. } => {
+            let current = shared.groups_of(who.uid);
+            let fresh = shared.session_of(who.app).ok().flatten();
+            let valid = fresh.as_ref().map(|s| s.ticket) == session.as_ref().map(|s| s.ticket)
+                && shared.privilege.lock().is_ok_and(|p| {
+                    matches!(
+                        p.decide(
+                            &who,
+                            current.as_deref(),
+                            fresh.as_ref(),
+                            &wanted,
+                            clock_get()
+                        ),
+                        Decision::Ask(_)
+                    )
+                });
+            if !valid {
+                return ended(&mut run, &user, Outcome::Withdrawn, CANCELLED);
+            }
+            approval
+                .as_mut()
+                .and_then(|a| a.0.take())
+                .map(|h| (0, vec![h]))
+                .ok_or((UNAVAILABLE, "expired Kura plan".into(), None))
+        }
         Wanted::Power { restart } => {
             // A lock or session change while the protected prompt was up
             // invalidates this decision.
@@ -1661,6 +1752,10 @@ impl Handler for Privd {
                     Err(s) => return bad(s),
                 };
                 let wanted = match Wanted::from_request(r.action, r.target) {
+                    Ok(Wanted::Kura { request, .. }) => Wanted::Kura {
+                        request,
+                        pid: s.pid,
+                    },
                     Ok(w) => w,
                     Err(s) => return bad(s),
                 };

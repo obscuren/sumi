@@ -6,6 +6,8 @@
 mod account_lifecycle;
 mod f1;
 mod homes;
+mod management;
+mod history;
 mod policy;
 mod tree;
 mod versions;

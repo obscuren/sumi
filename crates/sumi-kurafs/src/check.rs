@@ -722,6 +722,13 @@ impl Walk {
                         Err(what) => self.pool_item(what),
                     }
                 }
+                crate::snapshot::TY_RESULT
+                    if r.history & crate::format::history::POLICY_RO != 0 =>
+                {
+                    if let Err(what) = records.add_result(k, &v, r.commit) {
+                        self.pool_item(what);
+                    }
+                }
                 TY_RANGE | TY_REMOVAL if r.history & WORK_RO != 0 => {
                     if let Err(what) = records.add_work(k, &v) {
                         self.pool_item(what);
@@ -1286,6 +1293,7 @@ impl<D: Disk> Pool<D> {
     pub(crate) fn uncommitted(&self) -> bool {
         let r = self.store.space().reserved();
         let own = COMMIT_RESERVE
+            .saturating_add(self.history.submission_meta())
             .saturating_add(self.space_rebuilt.unwrap_or(0))
             .saturating_add(self.freed_pages);
         self.chunk_tree.is_dirty()

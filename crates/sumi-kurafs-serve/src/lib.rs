@@ -42,9 +42,11 @@ extern crate alloc;
 extern crate std;
 
 mod homes;
+mod management;
 mod policy;
 mod status;
 mod tree;
+pub use management::Approval;
 pub mod versions;
 
 #[cfg(test)]
@@ -54,5 +56,7 @@ pub use homes::{STORAGE_PREFIX, SkelEntry};
 pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS};
 pub use status::status;
 pub use sumi_kurafs::{Pool, ROOT_OBJ};
-pub use tree::{Entry, Fs, HOME_PREFIX, LiveCopy, Node, Opened, SYS_VOLUME, Stat};
+pub use tree::{
+    Entry, FileVersion, Fs, HOME_PREFIX, LiveCopy, Node, Opened, SYS_VOLUME, Stat, point_name,
+};
 pub use versions::{Ask, Budget, Version, VersionKey, Versions};

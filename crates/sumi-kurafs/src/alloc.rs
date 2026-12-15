@@ -797,6 +797,9 @@ impl Alloc {
 
     /// After a commit: every reservation it did not use is given back, and the next commit's
     /// reserve is taken again.
+    pub(crate) fn cancel_management(&mut self, meta: u64) {
+        self.reserved.meta -= meta;
+    }
     pub(crate) fn reset_reserved(&mut self) {
         #[cfg(test)]
         {

@@ -775,6 +775,11 @@ impl<D: Disk> Pool<D> {
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
+                            crate::snapshot::TY_RESULT
+                                if slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
+                            {
+                                records.add_result(*k, v, slot.commit).map_err(w)?
+                            }
                             TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
                                 records.add_work(*k, v).map_err(w)?
                             }
@@ -1181,6 +1186,7 @@ impl<D: Disk> Pool<D> {
     /// The commit protocol for the trees of commit `n` at `time`: an error only before its slot
     /// is durable. Returns the number that became durable.
     fn commit_as(&mut self, n: u64, time: u64) -> Result<u64, Error> {
+        self.publish_result()?;
         self.step_work(n)?;
         let wrote = match self.write_trees(n) {
             Err(Error::NoSpace) => {

@@ -1691,6 +1691,7 @@ fn kurafsd_is_configured() {
                 ("etc".to_string(), "/etc".to_string()),
                 ("var".to_string(), "/var".to_string()),
                 ("admin".to_string(), "/admin/homes".to_string()),
+                ("control".to_string(), "/admin/kurafs".to_string()),
                 ("storage".to_string(), STORAGE_NODE.to_string())
             ]
         );
@@ -2302,6 +2303,7 @@ fn privd_is_configured() {
                 "/admin/devices",
                 "/admin/accounts",
                 "/admin/homes",
+                "/admin/kurafs",
                 "/admin/sessions",
                 PROMPT,
                 POWER_NODE
@@ -3387,12 +3389,13 @@ fn nobody_keeps_the_storage_node() {
         let text = format!("[supervisor s]\nparent = init\nns = {keep}\n");
         fails(load(&text), 3, "holds /admin/kurafs-storage");
     }
-    // Beside it is fine.
+    // The management endpoint is a sibling, reserved for privd.
     let text = format!(
         "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\n\
          ns = /admin/homes /admin/kurafs\n"
     );
-    assert!(load(&text).is_ok());
+    fails(load(&text), 9, "only privd may keep /admin/kurafs");
+    assert!(load(&text.replace(" /admin/kurafs", " /admin/other")).is_ok());
 }
 
 /// C2: a node with `storage` keeps neither `/var` nor a path inside it: the add at

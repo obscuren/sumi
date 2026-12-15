@@ -487,6 +487,7 @@ impl<D: Disk> Pool<D> {
         if len == 0 {
             return Ok(0);
         }
+        inode.data_gen = inode.data_gen.checked_add(1).ok_or(Error::TooBig)?;
         let mut st = Self::stage(vol, obj, inode.size);
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
@@ -496,7 +497,6 @@ impl<D: Disk> Pool<D> {
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
-        inode.data_gen = inode.data_gen.wrapping_add(1);
         let r = self.apply(st, &inode, None, Some((offset, data)));
         self.settled(r.map(|()| data.len()))
     }
@@ -522,6 +522,7 @@ impl<D: Disk> Pool<D> {
         if size == inode.size {
             return Ok(());
         }
+        inode.data_gen = inode.data_gen.checked_add(1).ok_or(Error::TooBig)?;
         let mut st = Self::stage(vol, obj, inode.size);
         let cut = if size < inode.size {
             self.stage_inline(&mut st)?;
@@ -545,7 +546,6 @@ impl<D: Disk> Pool<D> {
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
-        inode.data_gen = inode.data_gen.wrapping_add(1);
         let r = self.apply(st, &inode, cut, None);
         self.settled(r)
     }

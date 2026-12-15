@@ -4553,6 +4553,22 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 /// [`login_persist_boot_check`] kills QEMU after that, so the second boot starts from the disk
 /// a cut leaves.
 const LOGIN_PERSIST_1: &[qemu::Step] = &[
+    // Kura history through the ordinary command view. Resolve the saved
+    // path from the surviving parent after replacing and removing a file.
+    qemu::Step::Type("cd ~; echo original > note; kura snap sample > /tmp/ks.out 2>&1\n"),
+    qemu::Step::Expect { tag: "checker", text: "ks.out: committed" },
+    qemu::Step::Type("echo changed > note; rm note; kura versions note > /tmp/kv.out 2>&1\n"),
+    qemu::Step::Expect { tag: "checker", text: "kv.out: 1 " },
+    qemu::Step::Type("cp .versions/*-sample-1/note restored; cat restored > /tmp/kr.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "kr.out: original" },
+    qemu::Step::Type("kura volume create docs > /tmp/km.out 2>&1\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "km.out: committed" },
+    qemu::Step::Type("kura quota shelltest 40MiB --warn 36MiB > /tmp/kq.out 2>&1\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "kq.out: committed" },
     qemu::Step::Type("useradd carol > /tmp/u-p1.out\n"),
     qemu::Step::Expect {
         tag: "dispd",
@@ -4634,6 +4650,12 @@ const LOGIN_PERSIST_WAIT_MS: u64 = 6000;
 /// the first boot made is there. Run after [`FUDE_LOGIN`] with its two lines on the accounts
 /// and the homes changed ([`login_persist_boot_script`]).
 const LOGIN_PERSIST_2: &[qemu::Step] = &[
+    qemu::Step::Type("cat ~/restored > /tmp/kr2.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "kr2.out: original" },
+    qemu::Step::Type("kura usage > /tmp/ku.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "limit 41943040" },
+    qemu::Step::Type("kura volume list > /tmp/kl.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "data/docs" },
     // `id` takes no operand, and `ls -ld /home/carol` is refused to anyone but carol: the
     // accounts' public copy in `/etc` (written from `accountd`'s record, read from its storage)
     // holds the user the first boot added, the smallest free uid.

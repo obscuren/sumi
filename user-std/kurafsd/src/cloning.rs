@@ -91,6 +91,13 @@ impl Copies {
         if r.sender.pid == 0 || c.access != Access::Normal || c.who != Who::from_stamp(r.sender) {
             return Err(DENIED);
         }
+        if node.historical() {
+            return Err(if h.ordinal == CLONE_SOURCE {
+                UNSUPPORTED
+            } else {
+                DENIED
+            });
+        }
         if h.ordinal == CLONE_SOURCE {
             let key = (r.sender.pid, Source::decode(r.bytes)?.token);
             if !c.read || c.kind != kind::FILE {

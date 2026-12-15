@@ -1,0 +1,174 @@
+use super::*;
+use crate::{Ask, point_name};
+use std::format;
+use std::string::String;
+use sumi_kurafs::{SnapshotId, SnapshotKind, SnapshotRequest};
+use sumi_proto::{BUSY, UNSUPPORTED, dir::TRUNCATE};
+
+fn point(fs: &mut Fs<SimDisk>, n: u8) -> (SnapshotId, String) {
+    let v = fs.pool_mut().volume("home/test").unwrap().unwrap();
+    let id = fs
+        .pool_mut()
+        .create_snapshot_set(
+            SnapshotRequest {
+                principal: 1000,
+                members: &[v],
+                set: [n; 16],
+                utc_ns: Some(NOW),
+                kind: SnapshotKind::Manual,
+                bucket: 0,
+                label: if n == 21 { b"minute" } else { b"" },
+            },
+            NOW,
+            || Ok([n + 100; 16]),
+        )
+        .unwrap()
+        .members[0];
+    let row = fs.pool().snapshots(v).unwrap().pop().unwrap();
+    (id, point_name(&row))
+}
+fn home(fs: &mut Fs<SimDisk>) -> Node {
+    fs.volume_root("home/test").unwrap()
+}
+
+#[test]
+fn deleted_file_rename_gaps_identity_and_permissions() {
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    fs.mkdir(h, "d", 0o700, &test(), NOW).unwrap();
+    let d = fs.lookup(h, "d", &test()).unwrap();
+    let f = put(&mut fs, d, "f", &test(), b"one").unwrap();
+    let (_, first) = point(&mut fs, 21);
+    point(&mut fs, 22);
+    assert!(first.starts_with("2023-11-14T22-13-20Z-minute-"));
+    assert!(fs.versions(d, "f", &test(), 0).unwrap().0.is_none());
+    fs.rename(d, "f", "g", &test(), NOW).unwrap();
+    point(&mut fs, 23);
+    fs.rename(d, "g", "f", &test(), NOW).unwrap();
+    fs.write(f, 0, b"one", NOW).unwrap();
+    let (b, _) = point(&mut fs, 24);
+    fs.set_mode(d, "f", 0o600, &test(), NOW).unwrap();
+    let (c, _) = point(&mut fs, 25);
+    fs.unlink(d, "f", &test(), NOW).unwrap();
+    let (x, k) = fs.versions(d, "f", &test(), 0).unwrap();
+    let (y, k2) = fs.versions(d, "f", &test(), k).unwrap();
+    let (z, end) = fs.versions(d, "f", &test(), k2).unwrap();
+    let (x, y, z) = (x.unwrap(), y.unwrap(), z.unwrap());
+    assert_eq!((x.point, y.point, z.point.number, end), (c, b, 2, 0));
+    assert_ne!(x.identity, y.identity);
+    assert_ne!(y.identity, z.identity);
+    assert_eq!(fs.versions(d, "f", &test(), 99).unwrap_err(), BUSY);
+    let path = format!("d/.versions/{first}/f");
+    let file = fs.lookup(h, &path, &test()).unwrap();
+    assert_eq!(read_all(&mut fs, file), b"one");
+    assert!(fs.lookup(h, &path, &guest()).is_err());
+    assert!(fs.lookup(Node::Homes, ".versions", &test()).is_err());
+    put(&mut fs, d, "f", &test(), b"new").unwrap();
+    assert_eq!(fs.versions(d, "f", &test(), k).unwrap_err(), BUSY);
+    fs.unlink(d, "f", &test(), NOW).unwrap();
+    let private = fs.open_storage("secret", NOW).unwrap();
+    assert!(fs.lookup(private, ".versions", &root()).is_err());
+    fs.unlink(h, "d", &test(), NOW).unwrap();
+    let f = fs
+        .lookup(h, &format!(".versions/{first}/d/f"), &test())
+        .unwrap();
+    assert_eq!(read_all(&mut fs, f), b"one");
+}
+
+#[test]
+fn no_invisible_ancestor_or_generation_alias() {
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    fs.set_mode(Node::Homes, "test", 0o755, &test(), NOW)
+        .unwrap();
+    let d = fs.mkdir(h, "d", 0o755, &test(), NOW).unwrap();
+    let f = put(&mut fs, d, "f", &test(), b"one").unwrap();
+    fs.set_mode(d, "f", 0o644, &test(), NOW).unwrap();
+    let (a, _) = point(&mut fs, 21);
+    fs.set_mode(h, "d", 0o700, &test(), NOW).unwrap();
+    fs.write(f, 0, b"two", NOW).unwrap();
+    let (_, hidden) = point(&mut fs, 22);
+    fs.set_mode(h, "d", 0o755, &test(), NOW).unwrap();
+    fs.unlink(d, "f", &test(), NOW).unwrap();
+    put(&mut fs, d, "f", &test(), b"one").unwrap();
+    let (latest, next) = fs.versions(d, "f", &guest(), 0).unwrap();
+    assert_eq!(next, 0);
+    assert_eq!(latest.unwrap().point, a);
+    let at = fs.lookup(d, ".versions", &guest()).unwrap();
+    let (list, _) = fs.read_dir(at, &guest(), 0, 4096).unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(fs.lookup(at, &hidden, &guest()).is_err());
+    fs.set_mode(Node::Homes, "test", 0o700, &test(), NOW)
+        .unwrap();
+    assert!(fs.read_dir(at, &guest(), 0, 4096).is_err());
+    assert!(fs.versions(d, "f", &guest(), 0).is_err());
+}
+
+#[test]
+fn saved_connections_are_immutable_and_pinned() {
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    put(&mut fs, h, "a", &test(), b"old").unwrap();
+    fs.set_mode(h, "a", 0o700, &test(), NOW).unwrap();
+    let (id, first) = point(&mut fs, 21);
+    let (_, second) = point(&mut fs, 22);
+    let at = format!(".versions/{first}");
+    let d = fs.lookup(h, &at, &test()).unwrap();
+    let f = fs.open(d, "a", 0, 0, &test(), NOW).unwrap().node;
+    let pin = fs.pin(f).unwrap();
+    assert!(fs.lookup(d, ".versions", &test()).is_err());
+    assert!(
+        fs.read_dir(h, &test(), 0, 4096)
+            .unwrap()
+            .0
+            .iter()
+            .all(|(n, _)| n != ".versions")
+    );
+    assert!(fs.open(d, "a", WRITE | TRUNCATE, 0, &test(), NOW).is_err());
+    assert!(
+        fs.open(h, &format!("{at}/a"), WRITE, 0, &test(), NOW)
+            .is_err()
+    );
+    assert!(fs.write(f, 0, b"no", NOW).is_err());
+    assert!(fs.set_size(f, 0, NOW).is_err());
+    assert!(fs.set_mtime(f, &test(), None, true, NOW).is_err());
+    assert!(fs.set_mode(d, "a", 0o777, &test(), NOW).is_err());
+    assert!(fs.mkdir(d, "b", 0o777, &test(), NOW).is_err());
+    assert!(fs.unlink(d, "a", &test(), NOW).is_err());
+    assert!(fs.rename_between(d, "a", h, "b", &test(), NOW).is_err());
+    assert!(fs.rename_between(h, "a", d, "b", &test(), NOW).is_err());
+    assert_eq!(
+        fs.version_of(f, &test(), Ask::Snapshot).err(),
+        Some(UNSUPPORTED)
+    );
+    assert_eq!(
+        fs.version_of(f, &test(), Ask::Slice).err(),
+        Some(UNSUPPORTED)
+    );
+    let history = fs.lookup(h, ".versions", &test()).unwrap();
+    let (names, key) = fs
+        .read_dir(
+            history,
+            &test(),
+            0,
+            second.len() + sumi_proto::dir::ENTRY_OVERHEAD,
+        )
+        .unwrap();
+    assert_eq!(names[0].0, second);
+    assert_ne!(key, 0);
+    assert_eq!(
+        fs.read_dir(history, &test(), key, 4096).unwrap().0[0].0,
+        first
+    );
+    assert!(
+        fs.pool_mut()
+            .remove_snapshot(id, 1000, [99; 16], NOW)
+            .is_err()
+    );
+    drop(pin);
+    fs.pool_mut()
+        .remove_snapshot(id, 1000, [99; 16], NOW)
+        .unwrap();
+    assert!(fs.read(f, 0, 3).is_err());
+    assert!(fs.read_dir(history, &test(), key, 4096).is_err());
+}

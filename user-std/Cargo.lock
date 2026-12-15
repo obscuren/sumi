@@ -804,6 +804,7 @@ dependencies = [
  "sumi-kurafs",
  "sumi-proto",
  "sumi-ramfs",
+ "sumi-tz",
 ]
 
 [[package]]

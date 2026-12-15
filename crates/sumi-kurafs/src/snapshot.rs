@@ -16,10 +16,13 @@ use alloc::{
 };
 
 mod drain;
+mod journal;
 #[cfg(test)]
 pub(crate) use drain::MAX_STEP_META;
 pub(crate) use drain::SHARED_STEP_META;
 pub use drain::{Removal, Retention};
+pub(crate) use journal::TY_RESULT;
+pub use journal::{Edit, Outcome};
 type Row = (u64, u64);
 const MAX_HOLDS: usize = 4096;
 
@@ -50,6 +53,7 @@ impl SnapshotId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotInfo {
+    pub removing: bool,
     pub id: SnapshotId,
     pub set: Guid,
     pub cut: u64,
@@ -89,6 +93,7 @@ pub struct HoldToken {
 
 #[derive(Default, Clone)]
 pub(crate) struct History {
+    submitting: Option<(Guid, journal::Receipt)>,
     pub(crate) lease: alloc::sync::Weak<()>,
     pub(crate) catalogue: Catalogue,
     pub(crate) records: Records,
@@ -102,6 +107,7 @@ pub(crate) struct History {
 
 #[derive(Default, Clone)]
 pub(crate) struct Records {
+    results: BTreeMap<Guid, journal::Receipt>,
     pub(crate) stage: Option<crate::clone::Stage>,
     sets: BTreeMap<Guid, (u64, [u8; 32])>,
     removals: BTreeMap<Guid, drain::Receipt>,
@@ -299,6 +305,13 @@ impl<D: Disk> Pool<D> {
     }
 
     pub fn snapshots(&self, vol: VolId) -> Result<Vec<SnapshotInfo>, Error> {
+        self.catalogue(vol, false)
+    }
+    pub fn catalogue(
+        &self,
+        vol: VolId,
+        include_removing: bool,
+    ) -> Result<Vec<SnapshotInfo>, Error> {
         self.usable()?;
         self.vol(vol)?;
         Ok(self
@@ -306,8 +319,9 @@ impl<D: Disk> Pool<D> {
             .catalogue
             .rows
             .range((vol.0, 0)..=(vol.0, u64::MAX))
-            .filter(|(_, s)| s.drain.is_none())
+            .filter(|(_, s)| include_removing || s.drain.is_none())
             .map(|(&row, s)| SnapshotInfo {
+                removing: s.drain.is_some(),
                 id: id(row, s),
                 set: s.set,
                 cut: s.cut,

@@ -10,6 +10,7 @@ license.workspace = true
 # `alloc`, no system calls: `kurafsd` holds the wire, and everything here is host-tested.
 
 [dependencies]
+sumi-tz = { path = "../sumi-tz" }
 sumi-abi = { path = "../sumi-abi" }
 # `passwd`'s accounts and which of them get a home (`Fs::homes_from`, as `ramfsd`).
 sumi-accounts = { path = "../sumi-accounts" }

@@ -215,6 +215,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "kura"
+path = "src/bin/kura.rs"
+bench = false
+
+[[bin]]
 name = "shutdown"
 path = "src/bin/shutdown.rs"
 test = false

@@ -543,6 +543,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "tools",
+        bin: "kura",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/kura", In::All)),
+    },
+    Program {
+        package: "tools",
         bin: "shutdown",
         toolchain: Toolchain::Std,
         embed: None,

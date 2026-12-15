@@ -1522,6 +1522,11 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
                 format!("ns path \"{k}\" holds {STORAGE_NODE}, which only {ROOT}'s view keeps"),
             );
         }
+        if (inside("/admin/kurafs", k) || inside(k, "/admin/kurafs"))
+            && (node.name != "privd" || *k != "/admin/kurafs")
+        {
+            return error(line, "only privd may keep /admin/kurafs".to_string());
+        }
         // Only `init`'s view reaches the notice node (shutdown spec §8).
         if inside(NOTICE_NODE, k) || inside(k, NOTICE_NODE) {
             return error(

@@ -50,7 +50,9 @@ mod clone;
 pub use clone::{CloneBudget, CloneSession};
 mod data;
 mod dir;
+mod identity;
 mod object;
+pub use identity::{history_cookie, version_cursor, version_identity};
 mod owners;
 mod removal;
 pub use removal::PendingHome;
@@ -72,8 +74,8 @@ pub use format::history::{Guid, Kind as SnapshotKind};
 pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
 pub use snapshot::{
-    HoldToken, Removal, Retention, SavedSet, SnapshotId, SnapshotInfo, SnapshotReader,
-    SnapshotRequest,
+    Edit, HoldToken, Outcome, Removal, Retention, SavedSet, SnapshotId, SnapshotInfo,
+    SnapshotReader, SnapshotRequest,
 };
 pub use volume::VolumeInfo;
 

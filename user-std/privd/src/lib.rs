@@ -77,6 +77,10 @@ impl Who {
 /// What a request asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wanted {
+    Kura {
+        request: sumi_proto::kura::Request,
+        pid: u64,
+    },
     /// `devices.restart <driver>`.
     Restart(String),
     /// `accounts.change <user>`: setting that user's password and nothing else (ruling
@@ -118,6 +122,10 @@ impl Wanted {
     /// `BAD_MESSAGE` for a target that action cannot have.
     pub fn from_request(action: &str, target: &str) -> Result<Wanted, Status> {
         match action {
+            "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" => Ok(Self::Kura {
+                request: sumi_proto::kura::Request::from_target(action, target)?,
+                pid: 0,
+            }),
             sumi_proto::privilege::SYSTEM_POWER => match target {
                 "shutdown" => Ok(Wanted::Power { restart: false }),
                 "reboot" => Ok(Wanted::Power { restart: true }),
@@ -208,6 +216,7 @@ impl Wanted {
     /// The policy file's action.
     pub fn action(&self) -> &'static str {
         match self {
+            Wanted::Kura { request, .. } => request.op.action(),
             Wanted::Restart(_) => DEVICES_RESTART,
             Wanted::SetPassword(_) => ACCOUNTS_CHANGE,
             Wanted::AddUser(_) => ACCOUNTS_ADD,
@@ -236,6 +245,7 @@ impl Wanted {
             Wanted::Power { restart } => {
                 Cow::Borrowed(if *restart { "reboot" } else { "shutdown" })
             }
+            Wanted::Kura { request, .. } => Cow::Owned(request.description()),
             Wanted::ListProcesses => Cow::Borrowed(""),
         }
     }
@@ -243,6 +253,7 @@ impl Wanted {
     /// What the box says it wants to do.
     pub fn words(&self) -> String {
         match self {
+            Wanted::Kura { request, .. } => format!("Kura {}", request.description()),
             Wanted::Restart(d) => format!("restart the driver {d}"),
             Wanted::SetPassword(u) => format!("set the password of {u}"),
             Wanted::AddUser(u) => format!("add user {u}"),
@@ -431,7 +442,12 @@ impl Privilege {
         let Some(rule) = self.policy.decide(action, who.uid, &groups) else {
             return Decision::Refused;
         };
-        if session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL)
+        let kura = matches!(wanted, Wanted::Kura { .. });
+        if kura && (!rule.password || rule.remember_ns != 0) {
+            return Decision::Refused;
+        }
+        if !kura
+            && session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL)
             && self.remember.covers((who.app, who.uid), action, now_ns)
         {
             return Decision::Remembered(rule);
@@ -449,7 +465,7 @@ impl Privilege {
         // one whose line `dispd` would cut, even over its three rows, is refused, never shown
         // in part (review I1, ruling 76-T2b-wrap).
         let account = matches!(wanted, Wanted::SetPassword(_)) || wanted.is_account_change();
-        if account && !box_shows(&ask.program, &ask.action) {
+        if (account || kura) && !box_shows(&ask.program, &ask.action) {
             return Decision::TooLong;
         }
         Decision::Ask(ask)

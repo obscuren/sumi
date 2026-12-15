@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–F verified · G–L pending**
+**15 December 2026 · A–G verified · H–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -602,21 +602,21 @@ review after Stage 5. The separate purge proof still belongs to K.
 
 ## G · History in ordinary guest programs
 
-- [ ] Define typed history, usage, snapshot, volume and quota messages,
+- [x] Define typed history, usage, snapshot, volume and quota messages,
   cursor invalidation and error mapping in `sumi-proto`. Implement view
   identity in `sumi-kurafs-serve/src/tree.rs` and guest connection dispatch.
   Keep the existing `versions.rs` executable cache isolated. Test malformed
   messages, stale IDs, transferred handles and peer death.
-- [ ] Build `kura` in `user-std/tools` with `sumi-args`, register its boot
+- [x] Build `kura` in `user-std/tools` with `sumi-args`, register its boot
   module and ordinary command view in `xtask`. Implement the one-use
   `/admin/kurafs` policy through `privd`, retaining `/admin/homes`. Test
   denied, replayed and substituted requests. Never accept a raw UID field
   from an untrusted client as authority.
-- [ ] Verify quota and volume changes in the guest. Lose a management
+- [x] Verify quota and volume changes in the guest. Lose a management
   reply, resend the same operation ID and prove that only one snapshot
   or charge exists. Reject reuse with altered arguments or a different
   identity. Exercise expiry and a service restart during the retry.
-- [ ] In Fude create a file, save it, replace it, delete it, find it through
+- [x] In Fude create a file, save it, replace it, delete it, find it through
   the parent history and copy it back. Verify the bytes after reboot.
   Compare `VERSIONS` and directory results for rename, delete and recreate,
   unchanged adjacent snapshots, chmod, identical clock times and invisible
@@ -626,6 +626,24 @@ review after Stage 5. The separate purge proof still belongs to K.
 **Exit** — ordinary programs use the public interface and the same stamped
 authority in both console and desktop sessions. A live history reader pins
 only its authorised view and releases it on disconnect.
+
+### G verification · 15 December 2026
+
+Based on F (`8c8a1817`). Ran the locked offline Kura, serving, protocol,
+policy, config, account and xtask suites, the guest services on the host,
+the command parser, tools library and cp tests. Both Kura libraries and
+their tests also passed Clippy with warnings denied. Covered revoked
+ancestor traversal, same-time recreation, late generation overflow, stale
+pages, reader lifetime, grant expiry and substitution, restart with a
+lost reply and replay against different arguments or caller.
+
+The disposable login-persist QEMU run used a normal test account in Fude
+and the actual password box. Saved `note`, overwrote and deleted it,
+listed versions and copied it from `.versions`. Created `data/docs`
+and set the home quota to 40 MiB with a 36 MiB warning. Verified the
+restored bytes, volume and quota after restart. An earlier run exposed a
+test ordering assumption in the checker. Sequenced the three checks and
+reran both boots successfully. No private accounts or user disk.
 
 ## H · Time, pressure and durable events
 

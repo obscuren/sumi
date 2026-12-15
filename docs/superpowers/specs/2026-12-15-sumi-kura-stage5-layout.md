@@ -1,4 +1,4 @@
-# Kura Stage 5 B–F · Disk layout and ownership
+# Kura Stage 5 B–G · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -349,6 +349,24 @@ can already be in the retired set. An unreadable or ambiguous record
 keeps the home protected and prevents seeding. Apply this protocol
 before boot-time home creation, after accountd recovery and after a
 removal, including a failed preparation or lost reply.
+
+## Management receipts and history connections
+
+Pool key kind 26 uses the existing policy feature. The 16-byte request ID
+contains a nonzero observed commit and a fresh random nonce. A 56-byte
+value binds the 32-byte request digest (including principal and authority
+class), 16-byte result identity and publication commit. Keep 512 recent
+receipts and evict by publication. Require the current clean revision for
+a new mutation, so eviction cannot turn a stale retry into a fresh edit.
+Publish the result with the edit. The private control connection gives
+privd one approval bound to the sender, process, application, request,
+target incarnation and revision. Expiry is monotonic. Consume the grant
+even if validation fails. A receipt grants no filesystem access.
+
+History traversal starts from each authorised saved root. A saved child
+connection acquires its own reader pin. Opaque page keys distinguish views
+and revisions. Version pages also bind the live comparison, name and UID.
+Data generation exhaustion fails before the first changing write.
 
 ## Roots and phases
 

@@ -2,10 +2,12 @@
 //! ids. Each method answers as `sumi_ramfs::Fs`'s of the same name, its checks in the same
 //! order, so a refusal answers the same status on both.
 
+mod history;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use history::{FileVersion, point_name};
 
 use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId, VolumeKind};
 use sumi_proto::dir::{self, CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE, WRITE};
@@ -31,10 +33,21 @@ pub(crate) const PAGE_ENTRIES: usize = 256;
 /// A node of the tree: `/home` itself, or an object of a volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Node {
+    History {
+        vol: VolId,
+        dir: ObjId,
+    },
+    Saved {
+        point: sumi_kurafs::SnapshotId,
+        obj: ObjId,
+    },
     /// `/home`: the listing of the home volumes (crate docs).
     Homes,
     /// Object `obj` of volume `vol`.
-    In { vol: VolId, obj: ObjId },
+    In {
+        vol: VolId,
+        obj: ObjId,
+    },
 }
 
 /// What [`Fs::open`] reached, and what the connection may do with it.
@@ -218,6 +231,7 @@ fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
     match node {
         Node::In { vol, obj } => Ok((vol, obj)),
         Node::Homes => Err(refused),
+        Node::Saved { .. } | Node::History { .. } => Err(denied()),
     }
 }
 
@@ -327,10 +341,15 @@ impl<D: Disk> Fs<D> {
     }
 
     fn attr(&mut self, node: Node) -> Result<Attr, Status> {
-        let Node::In { vol, obj } = node else {
+        if node == Node::Homes {
             return Ok(HOMES);
-        };
-        let st = self.pool.stat(vol, obj).map_err(status)?;
+        }
+        if let Node::History { vol, dir } = node {
+            let mut a = self.attr(Node::In { vol, obj: dir })?;
+            a.mode &= 0o555;
+            return Ok(a);
+        }
+        let st = self.view_stat(node)?;
         Ok(Attr {
             uid: st.uid,
             gid: st.gid,
@@ -363,6 +382,9 @@ impl<D: Disk> Fs<D> {
         }
         if !a.allows(who, want::SEARCH) {
             return Err(denied());
+        }
+        if dir.historical() || name == ".versions" {
+            return self.history_child(dir, name, who);
         }
         let Node::In { vol, obj } = dir else {
             return self.home(name);
@@ -469,6 +491,9 @@ impl<D: Disk> Fs<D> {
         } else {
             self.lookup(from, path, who)?
         };
+        if node.historical() && flags & (WRITE | CREATE | EXCLUSIVE | TRUNCATE) != 0 {
+            return Err(denied());
+        }
         let a = self.attr(node)?;
         if a.is_dir() {
             if writes {
@@ -708,6 +733,9 @@ impl<D: Disk> Fs<D> {
     /// `ACCESS_DENIED`. No uid is special. A directory is `Invalid`, a node that is gone
     /// `NOT_FOUND`.
     pub fn snapshot_allowed(&mut self, node: Node, who: &Who) -> Result<u64, Status> {
+        if node.historical() {
+            return Err(UNSUPPORTED);
+        }
         let a = self.attr(node)?;
         if a.kind != ObjKind::File {
             return Err(invalid());
@@ -728,6 +756,9 @@ impl<D: Disk> Fs<D> {
     /// The key is the volume, the object and its `data_gen` (R87); the budget is
     /// [`Budget::Sys`] on `sys` and [`Budget::Shared`] on every other volume.
     pub fn version_of(&mut self, node: Node, who: &Who, ask: Ask) -> Result<Version, Status> {
+        if node.historical() {
+            return Err(UNSUPPORTED);
+        }
         match ask {
             Ask::Slice => {
                 let (vol, _) = in_volume(node, UNSUPPORTED)?;
@@ -767,20 +798,30 @@ impl<D: Disk> Fs<D> {
 
     /// The node's size, kind, owner, mode, time and ids.
     pub fn stat(&mut self, node: Node) -> Result<Stat, Status> {
-        let Node::In { vol, obj } = node else {
-            return Ok(Stat {
-                size: 0,
-                kind: kind::DIR,
-                uid: HOMES.uid,
-                gid: HOMES.gid,
-                mode: HOMES.mode,
-                mtime_ns: 0,
-                file_id: ROOT_OBJ.0,
-                service_id: self.service_id(VolId(0)),
-                data_gen: 0,
-            });
+        let (vol, obj) = match node {
+            Node::In { vol, obj } => (vol, obj),
+            Node::Saved { point, obj } => (point.volume, obj),
+            Node::History { vol, dir } => {
+                let mut s = self.stat(Node::In { vol, obj: dir })?;
+                s.mode &= 0o555;
+                s.service_id ^= 1 << 63;
+                return Ok(s);
+            }
+            Node::Homes => {
+                return Ok(Stat {
+                    size: 0,
+                    kind: kind::DIR,
+                    uid: HOMES.uid,
+                    gid: HOMES.gid,
+                    mode: HOMES.mode,
+                    mtime_ns: 0,
+                    file_id: ROOT_OBJ.0,
+                    service_id: self.service_id(VolId(0)),
+                    data_gen: 0,
+                });
+            }
         };
-        let st = self.pool.stat(vol, obj).map_err(status)?;
+        let st = self.view_stat(node)?;
         Ok(Stat {
             size: if st.kind == ObjKind::Dir { 0 } else { st.size },
             kind: kind_of(st.kind),
@@ -789,7 +830,11 @@ impl<D: Disk> Fs<D> {
             mode: mode_bits(st.mode),
             mtime_ns: st.mtime_ns,
             file_id: obj.0,
-            service_id: self.service_id(vol),
+            service_id: if let Node::Saved { point, .. } = node {
+                sumi_kurafs::history_cookie(point, ROOT_OBJ, 0)
+            } else {
+                self.service_id(vol)
+            },
             data_gen: st.data_gen,
         })
     }
@@ -797,13 +842,23 @@ impl<D: Disk> Fs<D> {
     /// At most `len` bytes of the file `node` from `off` (none past its end). `NO_SPACE` if
     /// the buffer cannot be had.
     pub fn read(&mut self, node: Node, off: u64, len: usize) -> Result<Vec<u8>, Status> {
-        let (vol, obj) = in_volume(node, invalid())?;
-        let size = self.pool.stat(vol, obj).map_err(status)?.size;
+        if matches!(node, Node::Homes | Node::History { .. }) {
+            return Err(invalid());
+        }
+        let size = self.view_stat(node)?.size;
         let n = usize::try_from(size.saturating_sub(off)).map_or(len, |left| left.min(len));
         let mut buf = Vec::new();
         buf.try_reserve_exact(n).map_err(|_| NO_SPACE)?;
         buf.resize(n, 0);
-        let got = self.pool.read(vol, obj, off, &mut buf).map_err(status)?;
+        let got = match node {
+            Node::In { vol, obj } => self.pool.read(vol, obj, off, &mut buf),
+            Node::Saved { point, obj } => {
+                let r = self.pool.open_snapshot(point).map_err(status)?;
+                self.pool.snapshot_read(&r, obj, off, &mut buf)
+            }
+            _ => return Err(invalid()),
+        }
+        .map_err(status)?;
         buf.truncate(got);
         Ok(buf)
     }
@@ -844,7 +899,12 @@ impl<D: Disk> Fs<D> {
         }
         match node {
             Node::Homes => self.list_homes(cursor, max_bytes),
-            Node::In { vol, obj } => self.list(vol, obj, cursor, max_bytes),
+            Node::In { vol, obj } => self.list(vol, obj, cursor, max_bytes, None),
+            Node::History { vol, dir } => self.list_points(vol, dir, who, cursor, max_bytes),
+            Node::Saved { point, obj } => {
+                let r = self.pool.open_snapshot(point).map_err(status)?;
+                self.list(point.volume, obj, cursor, max_bytes, Some(&r))
+            }
         }
     }
 
@@ -889,21 +949,34 @@ impl<D: Disk> Fs<D> {
         dir: ObjId,
         cursor: u64,
         max_bytes: usize,
+        saved: Option<&sumi_kurafs::SnapshotReader>,
     ) -> Result<(Vec<Entry>, u64), Status> {
         // The most entries that fit, and one more: where the next page starts.
         let most = (max_bytes / (dir::ENTRY_OVERHEAD + 1) + 1).min(PAGE_ENTRIES);
         let mut out = Vec::new();
         let mut bytes = 0;
-        let mut start = cursor;
+        let mut skip = saved.is_some() && cursor != 0;
+        let mut start = if skip { 0 } else { cursor };
         loop {
-            let page = self.pool.read_dir(vol, dir, start, most).map_err(status)?;
+            let page = match saved {
+                Some(r) => self.pool.snapshot_read_dir(r, dir, start, most),
+                None => self.pool.read_dir(vol, dir, start, most),
+            }
+            .map_err(status)?;
             for e in page.entries {
+                let key = saved.map_or(e.cookie, |r| {
+                    sumi_kurafs::history_cookie(r.id(), dir, e.cookie)
+                });
+                if skip && key != cursor {
+                    continue;
+                }
+                skip = false;
                 let Ok(name) = String::from_utf8(e.name) else {
                     continue;
                 };
                 let size = dir::ENTRY_OVERHEAD + name.len();
                 if bytes + size > max_bytes {
-                    return Ok((out, e.cookie));
+                    return Ok((out, key));
                 }
                 bytes += size;
                 out.push((name, kind_of(e.kind)));
@@ -911,6 +984,7 @@ impl<D: Disk> Fs<D> {
             // Each page moves on (the library's `next` is past its last cookie); one that
             // does not would be damage.
             match page.next {
+                None if skip => return Err(sumi_proto::BUSY),
                 None => return Ok((out, 0)),
                 Some(next) if next > start => start = next,
                 Some(_) => return Err(IO),

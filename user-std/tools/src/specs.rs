@@ -530,6 +530,19 @@ pub const PASSWD: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+pub const KURA: sumi_args::Spec = sumi_args::Spec {
+    name: "kura",
+    about: "Inspect usage [VOLUME], snap [VOLUME] [NAME], versions PATH, quota USER SIZE or volume list/create/limit/reserve/remove. Sizes are bytes or KiB, MiB, GiB and TiB. Zero clears a limit.",
+    flags: &[
+        sumi_args::Flag { short: None, long: "list", value: None, about: "list saved points" },
+        sumi_args::Flag { short: None, long: "info", value: Some("ID"), about: "show one point" },
+        sumi_args::Flag { short: None, long: "remove", value: Some("ID"), about: "remove an unheld point" },
+        sumi_args::Flag { short: None, long: "warn", value: Some("SIZE"), about: "warn at this usage" },
+    ],
+    operands: "COMMAND [ARG]...",
+    number_flag: None,
+};
+
 pub const SHUTDOWN: sumi_args::Spec = sumi_args::Spec {
     name: "shutdown",
     about: "Schedule power-off or restart. TIME is now, +MINUTES or HH:MM (default +1).",
@@ -640,5 +653,5 @@ pub const PS: sumi_args::Spec = sumi_args::Spec {
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
-    &PASSWD, &SUDO, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
+    &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
 ];

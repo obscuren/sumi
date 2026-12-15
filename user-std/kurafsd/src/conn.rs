@@ -14,6 +14,7 @@ use sumi_proto::file::{
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, RECONCILE, REMOVE_HOME, RemoveHome};
+use sumi_proto::kura;
 use sumi_proto::storage::{
     OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, OpenDesktop, OpenLimited, OpenStorage,
 };
@@ -576,10 +577,13 @@ impl Handler for Kurafsd {
         // Requests that may grow the heap find room first (a heap that cannot grow answers
         // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
         let probed = match c.at {
+            At::Control | At::Approved => heap_room(),
             At::Tree(_)
                 if matches!(
                     header.ordinal,
-                    dir::publish::PUBLISH
+                    kura::MANAGE
+                        | kura::VERSIONS
+                        | dir::publish::PUBLISH
                         | dir::publish::STAGE
                         | dir::cloning::CLONE
                         | dir::cloning::CLONE_SOURCE
@@ -615,7 +619,77 @@ impl Handler for Kurafsd {
             }
             (Ok(()), At::Homes) => Some(self.homes_request(&header, msg)),
             (Ok(()), At::Storage) => self.storage_request(conn, &header, msg, handles),
-            (Ok(()), At::TreeNode(_) | At::AdminNode | At::StorageNode) => {
+            (Ok(()), At::Control | At::Approved | At::Spent) => {
+                let prior = core::mem::replace(&mut c.at, At::Spent);
+                let r = (|| {
+                    if !handles.is_empty() || header.txid == 0 || header.status != OK {
+                        return Err(BAD_MESSAGE);
+                    }
+                    match (prior, header.ordinal) {
+                        (At::Control, kura::PREPARE) => {
+                            let grant = self.fs.prepare(
+                                kura::Prepare::decode(msg)?,
+                                now(),
+                                sumi_rt::clock_get(),
+                            )?;
+                            c.permit = Some(Box::new(grant));
+                            c.at = At::Approved;
+                            Ok(Reply::status(&header, OK))
+                        }
+                        (At::Approved, kura::MANAGE) => {
+                            let grant = c.permit.take().ok_or_else(denied)?;
+                            let q = kura::Request::decode(msg)?;
+                            let page = self.fs.consume(
+                                *grant,
+                                &info.stamp,
+                                &q,
+                                now(),
+                                sumi_rt::clock_get(),
+                            )?;
+                            Ok(reply_with(&header, kura::MAX, |b| page.encode(b)))
+                        }
+                        _ => Err(denied()),
+                    }
+                })();
+                Some(r.unwrap_or_else(|s| Reply::status(&header, s)))
+            }
+            (Ok(()), At::Tree(node)) if matches!(header.ordinal, kura::MANAGE | kura::VERSIONS) => {
+                let r = (|| {
+                    if !handles.is_empty() || header.txid == 0 || info.stamp.pid == 0 {
+                        return Err(BAD_MESSAGE);
+                    }
+                    if header.ordinal == kura::VERSIONS {
+                        let q = kura::Versions::decode(msg)?;
+                        let (version, next) = self.fs.versions(node, &q.name, &c.who, q.cursor)?;
+                        let row = version.map_or(kura::Row::End, |v| kura::Row::Version {
+                            name: v.directory,
+                            guid: v.point.guid,
+                            number: v.point.number,
+                            identity: v.identity,
+                            size: v.stat.size,
+                            mtime: v.stat.mtime_ns,
+                            ctime: v.stat.ctime_ns,
+                        });
+                        let reply = kura::VersionPage(kura::Page {
+                            revision: self.fs.pool().last_commit(),
+                            next,
+                            row,
+                        });
+                        return Ok(reply_with(&header, kura::MAX, |b| reply.encode(b)));
+                    }
+                    if node != Node::Homes
+                        || c.access != dir::Access::Normal
+                        || Who::from_stamp(&info.stamp) != c.who
+                    {
+                        return Err(denied());
+                    }
+                    let q = kura::Request::decode(msg)?;
+                    let page = self.fs.personal(c.who.uid, &q, now())?;
+                    Ok(reply_with(&header, kura::MAX, |b| page.encode(b)))
+                })();
+                Some(r.unwrap_or_else(|s| Reply::status(&header, s)))
+            }
+            (Ok(()), At::TreeNode(_) | At::AdminNode | At::ControlNode | At::StorageNode) => {
                 Some(Reply::status(&header, UNSUPPORTED))
             }
             (Ok(()), At::Tree(_))

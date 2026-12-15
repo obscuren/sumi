@@ -42,6 +42,10 @@ const TREE_NODES: [&str; 7] = ["sys", BIN_NODE, "usr", "applications", "home", "
 /// Where a connection is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
+    ControlNode,
+    Control,
+    Approved,
+    Spent,
     /// A node connection of the tree (`sys`, `bin`, `usr`, `applications`, `home`, `etc`,
     /// `var`): only opens, below this node.
     TreeNode(Node),
@@ -62,7 +66,9 @@ pub enum At {
 pub struct Conn {
     pub at: At,
     /// Descended from the storage capability provisioned for accountd.
+    pub permit: Option<Box<sumi_kurafs_serve::Approval>>,
     pub account: bool,
+    pub _pin: Option<sumi_kurafs::SnapshotReader>,
     pub access: dir::Access,
     pub who: Who,
     /// `kind::DIR`, `kind::FILE` or `kind::SERVICE`.
@@ -78,7 +84,9 @@ impl Conn {
     fn bare(at: At, kind: u32) -> Conn {
         Conn {
             at,
+            permit: None,
             account: false,
+            _pin: None,
             access: dir::Access::Normal,
             who: Who::nobody(),
             kind,
@@ -148,7 +156,7 @@ pub fn no_pool_open(open: &OpenArgs<'_>) -> Result<u32, Status> {
     match open.from {
         None if open.flags != NODE || open.on_behalf_of.is_some() => Err(NOT_FOUND),
         None => match open.path {
-            ADMIN_NODE | STORAGE_NODE => Ok(kind::SERVICE),
+            "control" | ADMIN_NODE | STORAGE_NODE => Ok(kind::SERVICE),
             name if TREE_NODES.contains(&name) => Ok(kind::DIR),
             _ => Err(NOT_FOUND),
         },
@@ -171,6 +179,7 @@ pub fn open<D: Disk>(
                 return Err(NOT_FOUND);
             }
             let conn = match open.path {
+                "control" => Conn::bare(At::ControlNode, kind::SERVICE),
                 ADMIN_NODE => Conn::bare(At::AdminNode, kind::SERVICE),
                 STORAGE_NODE => Conn::bare(At::StorageNode, kind::SERVICE),
                 name => Conn::bare(At::TreeNode(tree_node(fs, name)?), kind::DIR),
@@ -187,7 +196,7 @@ pub fn open<D: Disk>(
                 // The homes node and the storage node: only an open of `""` on each, a homes
                 // or a storage connection; the write flags a service that writes no file
                 // ignores are refused.
-                node @ (At::AdminNode | At::StorageNode) => {
+                node @ (At::AdminNode | At::StorageNode | At::ControlNode) => {
                     if !open.path.is_empty() {
                         return Err(NOT_FOUND);
                     }
@@ -195,7 +204,9 @@ pub fn open<D: Disk>(
                         return Err(status);
                     }
                     heap_room()?;
-                    let at = if node == At::AdminNode {
+                    let at = if node == At::ControlNode {
+                        At::Control
+                    } else if node == At::AdminNode {
                         At::Homes
                     } else {
                         At::Storage
@@ -203,7 +214,9 @@ pub fn open<D: Disk>(
                     conns.insert(open.conn, Conn::bare(at, kind::SERVICE));
                     return Ok(kind::SERVICE);
                 }
-                At::Homes | At::Storage => return Err(NOT_FOUND),
+                At::Control | At::Approved | At::Spent | At::Homes | At::Storage => {
+                    return Err(NOT_FOUND);
+                }
                 _ if base.kind != kind::DIR => return Err(NOT_DIR),
                 At::TreeNode(node) => (
                     node,
@@ -242,6 +255,8 @@ pub fn open<D: Disk>(
         open.conn,
         Conn {
             at: At::Tree(opened.node),
+            permit: None,
+            _pin: fs.pin(opened.node)?,
             account,
             access,
             who,
@@ -395,7 +410,9 @@ mod tests {
         fs.commit(NOW).unwrap();
         let conn = |at, kind| Conn {
             at: At::Tree(at),
+            permit: None,
             account: false,
+            _pin: None,
             access: Default::default(),
             who: root.clone(),
             kind,
@@ -545,6 +562,64 @@ mod tests {
     /// served as [`storage_node`] is a tree node connection on the volume's root: an open on it
     /// acts as the stamp `nsd` forwarded (root may make a file in the root's `0700` volume),
     /// and as `nobody` without one (refused).
+    #[test]
+    fn history_children_pin_and_control_cannot_be_reopened() {
+        let mut fs = fs();
+        let mut c = BTreeMap::new();
+        let st = stamp(CLIENT, 0, 0);
+        let v = fs.pool_mut().volume("home/root").unwrap().unwrap();
+        let point = fs
+            .pool_mut()
+            .create_snapshot_set(
+                sumi_kurafs::SnapshotRequest {
+                    principal: 7,
+                    set: [15; 16],
+                    members: &[v],
+                    label: b"",
+                    kind: sumi_kurafs::SnapshotKind::Manual,
+                    utc_ns: None,
+                    bucket: 0,
+                },
+                NOW,
+                || Ok([16; 16]),
+            )
+            .unwrap()
+            .members[0];
+        open_on(&mut fs, &mut c, None, 1, "home", NODE, None).unwrap();
+        open_on(
+            &mut fs,
+            &mut c,
+            Some(1),
+            2,
+            "root/.versions/id-1",
+            0,
+            Some(&st),
+        )
+        .unwrap();
+        open_on(&mut fs, &mut c, Some(2), 3, "note", 0, None).unwrap();
+        c.remove(&2);
+        assert!(
+            fs.pool_mut()
+                .remove_snapshot(point, 7, [17; 16], NOW)
+                .is_err()
+        );
+        c.remove(&3);
+        fs.pool_mut()
+            .remove_snapshot(point, 7, [17; 16], NOW)
+            .unwrap();
+        open_on(&mut fs, &mut c, None, 4, "control", NODE, None).unwrap();
+        open_on(&mut fs, &mut c, Some(4), 5, "", 0, Some(&st)).unwrap();
+        for at in [At::Control, At::Approved, At::Spent] {
+            let conn = c.get_mut(&5).unwrap();
+            assert!(conn.permit.is_none());
+            conn.at = at;
+            assert_eq!(
+                open_on(&mut fs, &mut c, Some(5), 6, "", 0, None),
+                Err(NOT_FOUND)
+            );
+        }
+    }
+
     #[test]
     fn storage_node_opens() {
         let mut fs = fs();
