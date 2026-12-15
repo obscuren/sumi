@@ -1125,6 +1125,10 @@ const KURA_BOOT_2: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "kurafstest",
+        text: "old save directory closed",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
         text: "restart_seen",
     },
     qemu::Step::Expect {

@@ -193,7 +193,7 @@ can be moved and dismissed without ending its parent shell.
    full-home and traditional access with a small trusted test picker. Check
    inherited handles, shell escapes, actions and device access. Test a Kura
    restart. If a scope cannot be enforced, withhold it and record the blocker.
-5. [ ] Bind exported actions to typed argument checks, caller policy and
+5. [x] Bind exported actions to typed argument checks, caller policy and
    authenticated instances. Keep launch, activation and quit observable through
    the proposed `app` tool. Make continuing background apps discoverable.
    Deliver I2 typed calls and results first. Keep I3 object, property and event
@@ -203,6 +203,11 @@ can be moved and dismissed without ending its parent shell.
 review and no repeat on relaunch. A denied feature stays quiet. A selected
 document opens in the intended instance, with no sibling access. Replacing
 the executable cannot inherit its predecessor's privileges by name.
+
+**9.5 integration.** The isolated launch, consent, picker, typed action and
+Fude paths passed the four-job suite. See the detailed plan E3 for evidence.
+Installed and dynamic bundles and the two broad file views await Kura
+stage 4 and authenticated 9.9 integration. Retest them before release.
 
 ### 9.6 — Drawing, typography and theme
 

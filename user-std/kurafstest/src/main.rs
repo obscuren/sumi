@@ -182,6 +182,47 @@ fn read_back() -> Result<(), String> {
     }
 }
 
+/// Stage an exact replacement while the selected directory is still live.
+/// A service restart invalidates that authority even if all names survive.
+fn stage_save(storage: Handle) -> Result<Vec<u8>, String> {
+    use sumi_proto::dir::publish::{Prior, Publish};
+    let until = deadline_after(STORAGE_REQUEST_NS);
+    let (conn, _) = ns::open(storage, STORAGE_FILE, 0, until).map_err(|s| format!("stage open {s}"))?;
+    let stat = file::stat_full(conn, until);
+    let _ = handle_close(conn);
+    let stat = stat.map_err(|s| format!("stage stat {s}"))?;
+    let mut b = vec![0; 256];
+    let len = Publish {
+        name: STORAGE_FILE,
+        prior: Some(Prior {
+            service: stat.service_id,
+            file: stat.file_id,
+            mtime_ns: stat.mtime_ns,
+            bytes: STORAGE_KEPT,
+        }),
+        bytes: b"stale replacement",
+    }
+    .encode(&mut b)
+    .map_err(|s| format!("stage publish {s}"))?;
+    b.truncate(len);
+    Ok(b)
+}
+
+fn stale_save(storage: Handle, request: &mut [u8]) -> Result<(), String> {
+    let result = sumi_rt::call(
+        storage,
+        request,
+        &[],
+        &mut [0; 16],
+        &mut [],
+        deadline_after(STORAGE_REQUEST_NS),
+    );
+    if !matches!(result, Err(sumi_rt::Error::PeerClosed)) {
+        return Err("old directory did not close on restart".into());
+    }
+    Ok(())
+}
+
 /// The second boot's restart (module docs).
 fn restart(log: Handle) -> Result<(), String> {
     let mut held = OpenOptions::new()
@@ -274,7 +315,10 @@ fn run(log: Handle, storage: Handle) -> Result<&'static str, String> {
             let _ = debug_write(log, "read back passed");
             // Before the test stop: `kurafsd`'s restart ends the start handle's connection.
             storage_read_back(log, storage)?;
+            let mut save = stage_save(storage)?;
             restart(log)?;
+            stale_save(storage, &mut save)?;
+            let _ = debug_write(log, "old save directory closed");
             let _ = debug_write(log, "restart_seen");
             allowance(log)?;
             Ok("257th refused")

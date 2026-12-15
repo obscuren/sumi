@@ -282,7 +282,7 @@ The bounded transaction supports prior and new contents up to 30 KiB each.
 Unsupported servers receive no fallback rename. The test picker accepts
 two unambiguous ASCII labels up to 56 bytes each. The 9.7 picker needs
 full navigation, display metadata and a streaming design for larger saves.
-A Kura restart during a transaction remains to be exercised.
+The E3 restart test below checks a staged replacement.
 
 The first build reused an earlier kurafsd binary and refused publication.
 Rebuilding affected services and the storage library passed the complete
@@ -300,7 +300,7 @@ Sumi builds.
    activate, send and quit. Compare authorised and unauthorised callers.
    Preserve direct unbundled launches and the separate authorisation
    requirement for other consoles.
-3. [ ] Re-run the acceptance matrix, both desktop resolutions, fault boot,
+3. [x] Re-run the acceptance matrix, both desktop resolutions, fault boot,
    console controls, idle and pressure checks, focused Clippy, cross-build
    and `cargo xtask test --jobs 4`. Record reproducible evidence, measured
    headroom, integration limits and ledger entries. Commit the stage close.
@@ -341,6 +341,32 @@ login was granted this authority. The isolated test supervisor now has
 /bin to start Fude, one extra process slot and five more threads under its
 existing memory ceiling. An authenticated Suzuri shell receives its
 connection in 9.9. The host Fude suite passed 172 tests.
+
+## E3. Isolated integration result
+
+The frozen E2 tree plus the Kura restart test passed `cargo xtask test --jobs 4`
+in 540.8 seconds including 403.3 seconds of boots. Desktop 1280×800 took
+85.1 seconds, desktop 1920×1200 took 103.8 seconds, faults 23.1 seconds
+and desktop off 6.8 seconds. The frame samples peaked at 8792 for windowd,
+14239 for dispd, 4666 for windowtest and 549 for appd. Minimum sampled
+root headroom was 27997 frames. Samples do not bound shorter peaks.
+The same-identity Fude denial and positive control passed at both sizes.
+Kura's two-boot disk check staged a real Publish request against a private
+file, restarted the service, then required PeerClosed on the old directory.
+There is no retry by name. This tests the transaction boundary separately
+from the protected picker. The desktop reboot recovered policy from disk.
+
+Focused host checks passed 418 root and 283 userspace tests plus 83 in
+the default windowd build. Both Sumi builds passed. Scoped desktop Clippy
+passed. The host-only kurafsd binary emits 21 dead-code warnings for
+guest-only service code. Its guest build and Kura tests passed.
+
+Main remains at 7d689898. D2 is intentionally open for the two broad
+file views, delayed code and stage 4 device isolation. Retest these after
+storage integration with the authenticated issuer in 9.9. Keep ordinary
+console access denied until explicit session authorisation. Release review
+in 9.10 must keep any unproved paths unavailable. The 9.7 picker still
+owns navigation and large transfers.
 
 ## Failure and rollback
 
