@@ -71,6 +71,47 @@ fn late_reply_cannot_unlock_after_a_switch() {
 }
 
 #[test]
+fn force_needs_a_painted_confirmation_for_the_current_attempt() {
+    for force in [true, false] {
+        let mut s = login();
+        let mut b = [0; CAP];
+        s.login_painted();
+        type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+        s.login_message(&mut b).unwrap().unwrap();
+        assert!(accept(&mut s, 1, "a"));
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x14]);
+        s.login_painted();
+        type_in(&mut s, &[usage::ENTER]);
+        let n = s.login_message(&mut b).unwrap().unwrap();
+        assert_eq!(Message::decode(&b[..n], 0).unwrap().kind, Kind::Logout);
+        assert!(!s.login_reply(Message::signal(Kind::Waiting, 1)).unwrap());
+        assert!(s.login_reply(Message::signal(Kind::Waiting, 2)).unwrap());
+        s.login_painted();
+        type_in(&mut s, &[0x09, usage::ENTER]);
+        assert_eq!(s.login_message(&mut b), Ok(None));
+        s.login_painted();
+        if force {
+            type_in(&mut s, &[usage::ENTER])
+        } else {
+            type_in(&mut s, &[usage::ESCAPE]);
+            s.login_painted();
+            type_in(&mut s, &[usage::ESCAPE])
+        }
+        let n = s.login_message(&mut b).unwrap().unwrap();
+        let m = Message::decode(&b[..n], 0).unwrap();
+        assert_eq!(m.serial, 2);
+        assert_eq!(m.kind, if force { Kind::Force } else { Kind::Abort });
+        assert!(
+            s.login_reply(Message::signal(
+                if force { Kind::Ended } else { Kind::Refused },
+                2
+            ))
+            .unwrap()
+        );
+        assert_eq!(s.protected(), force);
+    }
+}
+#[test]
 fn lock_resets_the_epoch_and_only_the_same_account_can_return() {
     let mut s = login();
     s.login_painted();

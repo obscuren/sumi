@@ -481,6 +481,7 @@ mod program {
         fn packet(&mut self, packet: &Packet) {
             match packet.key {
                 graphical::KEY_VIEW => self.desktop_view(),
+                graphical::KEY_END => self.end_packet(),
                 graphical::KEY_BROKER => self.broker_packet(),
                 graphical::KEY => self.desktop_packet(),
                 graphical::PROBE => self.desktop_probe(),
@@ -576,7 +577,8 @@ mod program {
 
         /// How many sessions `uid` has, starting or running (`SESSIONS_OF_UID`).
         fn sessions_of_uid(&self, q: SessionsOfUid) -> SessionsCount {
-            let count = self.per_user.get(&q.uid).copied().unwrap_or(0);
+            let count = self.per_user.get(&q.uid).copied().unwrap_or(0)
+                + usize::from(self.desk.uid() == Some(q.uid));
             SessionsCount {
                 count: u32::try_from(count).unwrap_or(u32::MAX),
             }

@@ -25,6 +25,8 @@ pub enum Phase {
     Locking,
     Confirm,
     Ending,
+    Waiting,
+    ForceConfirm,
 }
 pub struct Form<'a> {
     pub name: &'a str,
@@ -87,6 +89,7 @@ impl Gate {
             }
             Phase::Refused | Phase::Entry => self.enter(Phase::Entry),
             Phase::Confirm => self.enter(Phase::Open),
+            Phase::ForceConfirm => self.enter(Phase::Waiting),
             _ => {}
         }
     }
@@ -104,6 +107,24 @@ impl Gate {
     }
     fn key(&mut self, code: u16, held: u16, now: u64) {
         if !self.armed {
+            return;
+        }
+        // Replies to a blocked attempt retain its serial. A racing
+        // completion therefore always ends the original interaction.
+        if matches!(self.phase, Phase::Waiting | Phase::ForceConfirm) {
+            match (self.phase, code) {
+                (Phase::Waiting, usage::ESCAPE) => {
+                    self.next = Some(Kind::Abort);
+                    self.enter(Phase::Ending)
+                }
+                (Phase::Waiting, 0x09) if held == 0 => self.enter(Phase::ForceConfirm),
+                (Phase::ForceConfirm, usage::ESCAPE) => self.enter(Phase::Waiting),
+                (Phase::ForceConfirm, usage::ENTER | usage::KP_ENTER) if held == 0 => {
+                    self.next = Some(Kind::Force);
+                    self.enter(Phase::Ending)
+                }
+                _ => {}
+            }
             return;
         }
         if self.phase == Phase::Confirm {
@@ -308,6 +329,10 @@ impl State {
             {
                 g.user = Some(m.name.to_owned());
                 g.enter(Phase::Open);
+            }
+            (Phase::Ending, Kind::Waiting) => g.enter(Phase::Waiting),
+            (Phase::Waiting | Phase::ForceConfirm | Phase::Ending, Kind::Refused) => {
+                g.enter(Phase::Open)
             }
             (Phase::Locking, Kind::Locked) => g.enter(Phase::Entry),
             (_, Kind::Ended) => {

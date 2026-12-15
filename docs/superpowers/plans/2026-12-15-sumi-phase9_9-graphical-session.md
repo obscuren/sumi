@@ -409,6 +409,24 @@ locked and resumed with windows open. The focused run passed 479 tests,
 strict lint and both builds. Login-coordinated application voting and
 multi-user cleanup are subsequent checks.
 
+### D3c evidence
+
+The authenticated owner now coordinates logout over a separate private
+channel. Only a current, unanimous prepare can trigger an ordinary
+commit. With blockers still outstanding after two seconds, the trusted
+display offers cancellation or a separate painted force confirmation.
+A timeout cannot make that choice. Concurrent cancellation invalidates
+an in-flight decision. The graphical session is counted in UID queries
+and kept separate from the five per-user console slots.
+
+Both guest sizes passed the complete login and three launches. With two
+terminals open, each reached the ready and completed logout messages
+before returning to the greeter. The console control passed. Focused
+checks passed 590 tests, both builds and lint with the existing protocol
+exception. Host tests cover forced and cancelled decisions, including
+input before paint, late replies and reused attempts. The guest force
+and deferred save paths still use the isolated lifecycle clients.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

@@ -204,7 +204,12 @@ fn send(h: Handle, m: Login<'_>) -> Result<(), Error> {
     let n = m.encode(&mut b).map_err(|_| Error::Invalid)?;
     channel_write(h, &b[..n], &[])
 }
-pub(crate) fn serve(login: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
+pub(crate) fn serve(
+    login: Handle,
+    view: Handle,
+    parent: Handle,
+    control: OwnedHandle,
+) -> Result<(), Error> {
     // Use the kernel's own stamp, including the supplementary groups.
     let (a, b) = pair()?;
     channel_write(raw(&a), &[1], &[])?;
@@ -218,7 +223,7 @@ pub(crate) fn serve(login: Handle, view: Handle, parent: Handle) -> Result<(), E
     )
     .map_err(|_| Error::AccessDenied)?
     .0);
-    let mut d = Driver::new(login, raw(&root), view, parent, None, owner)?;
+    let mut d = Driver::new(login, raw(&root), view, parent, Some(control), owner)?;
     let (entry, record) = system(&mut d).inspect_err(|_| {
         let _ = send(login, Login::signal(Kind::Refused, 10));
     })?;

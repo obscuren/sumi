@@ -421,6 +421,7 @@ dependencies = [
  "sumi-abi",
  "sumi-accounts",
  "sumi-config",
+ "sumi-exchange",
  "sumi-proto",
  "sumi-rt",
  "sumi-tz",

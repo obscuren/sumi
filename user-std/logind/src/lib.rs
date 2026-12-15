@@ -8,4 +8,5 @@
 
 pub mod budget;
 pub mod dialogue;
+pub mod logout;
 pub mod view;

@@ -22,8 +22,11 @@ pub enum Kind {
     Logout,
     Ended,
     Locked,
+    Waiting,
+    Abort,
+    Force,
 }
-const ALL: [Kind; 10] = [
+const ALL: [Kind; 13] = [
     Kind::Attach,
     Kind::Ready,
     Kind::Verify,
@@ -34,6 +37,9 @@ const ALL: [Kind; 10] = [
     Kind::Logout,
     Kind::Ended,
     Kind::Locked,
+    Kind::Waiting,
+    Kind::Abort,
+    Kind::Force,
 ];
 
 /// Borrow caller-owned, zeroising storage. Deliberately omit Debug.

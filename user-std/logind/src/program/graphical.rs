@@ -2,8 +2,8 @@
 //! probe has a separate job, outside all five reserved text slots.
 use super::*;
 mod broker;
-pub(super) use broker::KEY_BROKER;
-use logind::dialogue::{Account, DELAY_NS, SESSIONS_MAX};
+pub(super) use broker::{KEY_BROKER, KEY_END};
+use logind::dialogue::{Account, DELAY_NS};
 use sumi_proto::{
     accounts::Verify,
     screen::login::{CAP, Kind, Message},
@@ -43,6 +43,7 @@ enum Stage {
     Delay,
     Open,
     Locked,
+    Ending,
 }
 pub(super) struct Desktop {
     views: Option<Handle>,
@@ -100,13 +101,6 @@ impl Desktop {
 impl Logind {
     fn drop_desktop(&mut self) {
         if let Some(s) = self.desk.session.take() {
-            let uid = s.account.uid;
-            if let Some(c) = self.per_user.get_mut(&uid) {
-                *c -= 1;
-                if *c == 0 {
-                    self.per_user.remove(&uid);
-                }
-            }
             let n = s.number;
             drop(s);
             self.say(format_args!("desktop session {n} ended"));
@@ -164,6 +158,15 @@ impl Logind {
                     self.notify_desktop(Kind::Refused);
                 }
                 Stage::Checking => self.refused_desktop(),
+                Stage::Ending => {
+                    if let Some(b) = self.desk.session.as_mut().and_then(|s| s.broker.as_mut()) {
+                        if b.waiting() {
+                            self.notify_desktop(Kind::Waiting)
+                        } else if b.committing() {
+                            self.terminate_desktop()
+                        }
+                    }
+                }
                 Stage::Probe
                 | Stage::Recheck
                 | Stage::Starting
@@ -197,6 +200,21 @@ impl Logind {
         }
     }
     fn desktop_command(&mut self, m: Message<'_>) -> Result<(), ()> {
+        if matches!(m.kind, Kind::Abort | Kind::Force) {
+            if m.serial == self.desk.serial && self.desk.stage == Stage::Ending {
+                let b = self
+                    .desk
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.broker.as_mut())
+                    .ok_or(())?;
+                b.decide(m.kind == Kind::Force)?;
+                if b.committing() {
+                    self.desk.until = deadline_after(3 * SECOND)
+                }
+            }
+            return Ok(());
+        }
         if m.kind == Kind::Cancel {
             if m.serial < self.desk.serial {
                 return Ok(());
@@ -272,7 +290,16 @@ impl Logind {
                     .send(m)
                     .map_err(|_| ())?;
             }
-            (Stage::Open, Kind::Logout) => self.terminate_desktop(),
+            (Stage::Open, Kind::Logout) => {
+                self.desk
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.broker.as_mut())
+                    .ok_or(())?
+                    .begin()?;
+                self.desk.stage = Stage::Ending;
+                self.desk.until = deadline_after(2 * SECOND);
+            }
             _ => return Err(()),
         }
         Ok(())
@@ -282,7 +309,7 @@ impl Logind {
         if check.check != self.desk.serial || self.desk.stage != Stage::Checking {
             return;
         }
-        let Verdict::Accepted { account, sessions } = verdict else {
+        let Verdict::Accepted { account, .. } = verdict else {
             return self.refused_desktop();
         };
         if account.name != *check.name {
@@ -293,9 +320,6 @@ impl Logind {
                 return self.refused_desktop();
             }
             return self.check_desktop();
-        }
-        if sessions >= SESSIONS_MAX {
-            return self.refused_desktop();
         }
         let Some(number) = self.sessions.checked_add(1) else {
             return self.refused_desktop();
@@ -328,7 +352,6 @@ impl Logind {
             return self.refused_desktop();
         }
         self.sessions = number;
-        *self.per_user.entry(s.account.uid).or_default() += 1;
         self.desk.stage = Stage::Probe;
         self.desk.session = Some(s);
     }

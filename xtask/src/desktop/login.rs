@@ -203,6 +203,14 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Monitor("sendkey ret"),
         Expect {
             tag: "logind",
+            text: "desktop session 1 ready to commit",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 logout committed",
+        },
+        Expect {
+            tag: "logind",
             text: "desktop session 1 ended",
         },
         Expect {

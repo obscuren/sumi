@@ -19,7 +19,10 @@ fn main() -> std::process::ExitCode {
     };
     let log = b.take("debug_log");
     if let Some(login) = b.take("desktop-login") {
-        return match driver::desktop::serve(login, view, parent) {
+        let Some(control) = b.take("session-control").map(guest::own) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        return match driver::desktop::serve(login, view, parent, control) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => std::process::ExitCode::FAILURE,
         };

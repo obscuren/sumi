@@ -82,7 +82,10 @@ pub fn draw(
     p.bevel(x + 1, y + 1, 378, 176, true);
     p.rect(x + 3, y + 3, 374, 24, TITLE_ACTIVE);
     p.rect(x + 10, y + 11, 8, 8, SEAL);
-    let title = if form.phase == Phase::Confirm {
+    let title = if matches!(
+        form.phase,
+        Phase::Confirm | Phase::Waiting | Phase::ForceConfirm | Phase::Ending
+    ) {
         "Log out of"
     } else if form.locked {
         "Unlock"
@@ -97,7 +100,21 @@ pub fn draw(
         TITLE_ACTIVE,
         344,
     );
-    if form.phase == Phase::Confirm {
+    if matches!(form.phase, Phase::Waiting | Phase::ForceConfirm) {
+        let (question, hint) = if form.phase == Phase::Waiting {
+            (
+                "Waiting for applications to quit",
+                "Esc to cancel · F for force quit",
+            )
+        } else {
+            (
+                "Unsaved changes may be lost.",
+                "Enter to force quit · Esc to wait",
+            )
+        };
+        p.text(x + 22, y + 56, question, INK, FACE, 330);
+        p.text(x + 22, y + 107, hint, INK, FACE, 330);
+    } else if form.phase == Phase::Confirm {
         p.text(x + 22, y + 56, "End your desktop session?", INK, FACE, 330);
         p.text(
             x + 22,

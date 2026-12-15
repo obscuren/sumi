@@ -8,16 +8,46 @@ use std::os::sumi::{
 use std::process::{Child, Command, Stdio};
 use sumi_rt::{APP_JOB_RIGHTS, handle_duplicate, quota_create};
 
+use logind::logout::{Logout, Update};
+use sumi_exchange::ending::{Frame, MAX};
+pub(crate) const KEY_END: u64 = 8;
 pub(crate) const KEY_BROKER: u64 = 6;
 pub(super) struct Broker {
     channel: OwnedHandle,
     process: Child,
+    control: OwnedHandle,
+    end: Logout,
 }
 fn own(h: Handle) -> OwnedHandle {
     // SAFETY: only called for newly returned, uniquely owned handles.
     unsafe { OwnedHandle::from_raw_handle(h.0) }
 }
 impl Broker {
+    fn ending(&self) -> Handle {
+        Handle(self.control.as_raw_handle())
+    }
+    fn watch_control(&self, port: Handle) -> Result<(), Error> {
+        wait_async(self.ending(), SIG_READABLE | SIG_PEER_CLOSED, port, KEY_END)
+    }
+    fn issue(&self, m: &Frame) -> Result<(), ()> {
+        channel_write(self.ending(), &m.encode().map_err(|_| ())?, &[]).map_err(|_| ())
+    }
+    pub(super) fn begin(&mut self) -> Result<(), ()> {
+        let m = self.end.start().map_err(|_| ())?;
+        self.issue(&m)
+    }
+    pub(super) fn decide(&mut self, force: bool) -> Result<(), ()> {
+        if let Some(q) = self.end.decision(force).map_err(|_| ())? {
+            self.issue(&q)?
+        }
+        Ok(())
+    }
+    pub(super) fn committing(&self) -> bool {
+        self.end.committing()
+    }
+    pub(super) fn waiting(&mut self) -> bool {
+        self.end.waiting()
+    }
     fn raw(&self) -> Handle {
         Handle(self.channel.as_raw_handle())
     }
@@ -83,6 +113,8 @@ impl Logind {
         };
         let (a, b) = channel_create().map_err(|e| format!("channel {e:?}"))?;
         let (channel, peer) = (own(a), own(b));
+        let (c, t) = channel_create().map_err(|e| format!("control {e:?}"))?;
+        let (control, endpoint) = (own(c), own(t));
         let account = &s.account;
         let process = Command::new("/boot/bin/appd")
             .current_dir("/")
@@ -98,15 +130,77 @@ impl Logind {
             .handle("job", dup()?)
             .handle("ns", view)
             .handle("desktop-login", peer)
+            .handle("session-control", endpoint)
             .identity(self.authority.0, account.uid, account.gid, &account.groups)
             .job(dup()?)
             .spawn()
             .map_err(|e| format!("spawn {e}"))?;
-        let broker = Broker { channel, process };
+        let broker = Broker {
+            channel,
+            process,
+            control,
+            end: Logout::default(),
+        };
+        broker
+            .watch_control(self.port)
+            .map_err(|e| format!("control {e:?}"))?;
         broker.arm(self.port).map_err(|e| format!("watch {e:?}"))?;
         s.broker = Some(broker);
         self.desk.stage = Stage::Starting;
         self.desk.until = deadline_after(12 * SECOND);
+        Ok(())
+    }
+    pub(crate) fn end_packet(&mut self) {
+        if self.end_update().is_err() {
+            self.terminate_desktop()
+        }
+    }
+    fn end_update(&mut self) -> Result<(), ()> {
+        let Some(s) = self.desk.session.as_mut() else {
+            return Ok(());
+        };
+        let Some(b) = s.broker.as_mut() else {
+            return Ok(());
+        };
+        let mut buf = [0; MAX];
+        let mut info = MsgInfo::default();
+        match channel_read(b.ending(), &mut buf, &mut [], &mut info) {
+            Err(Error::ShouldWait) => return Ok(()),
+            Ok(())
+                if self.desk.stage == Stage::Ending
+                    && Some(info.stamp.app) == s.app
+                    && info.stamp.uid == s.account.uid
+                    && info.stamp.pid == u64::from(b.process.id())
+                    && info.handles == 0 => {}
+            _ => return Err(()),
+        }
+        let m = Frame::decode(&buf[..info.bytes as usize]).map_err(|_| ())?;
+        let number = s.number;
+        let update = b.end.receive(&m).map_err(|_| ())?;
+        if update != Update::Finished {
+            b.watch_control(self.port).map_err(|_| ())?
+        }
+        match update {
+            Update::Await => {
+                if self.desk.until == WAIT_FOREVER && b.waiting() {
+                    self.notify_desktop(Kind::Waiting)
+                }
+            }
+            Update::Send(commit) => {
+                b.issue(&commit)?;
+                self.desk.until = deadline_after(3 * SECOND);
+                self.say(format_args!("desktop session {number} ready to commit"));
+            }
+            Update::Resume => {
+                self.desk.stage = Stage::Open;
+                self.desk.until = WAIT_FOREVER;
+                self.notify_desktop(Kind::Refused);
+            }
+            Update::Finished => {
+                self.say(format_args!("desktop session {number} logout committed"));
+                self.terminate_desktop();
+            }
+        }
         Ok(())
     }
     pub(crate) fn broker_packet(&mut self) {
@@ -117,6 +211,9 @@ impl Logind {
         let mut buf = [0; CAP];
         let mut info = MsgInfo::default();
         match channel_read(b.raw(), &mut buf, &mut [], &mut info) {
+            // The final control reply can be queued when the owner's
+            // other channel closes. Drain it on the independent port key.
+            Err(Error::PeerClosed) if b.end.committing() => return,
             Err(Error::ShouldWait) => return,
             Ok(())
                 if Some(info.stamp.app) == s.app
