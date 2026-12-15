@@ -69,6 +69,50 @@ fn start_menu_supports_empty_desktops_and_bounded_scrolling() {
         assert!(pixels.iter().any(|&p| p != pixels[0]));
     }
 }
+#[test]
+fn cycling_freezes_recency_and_never_activates_a_vanished_id() {
+    let mut b = model(4);
+    let mut s = Switcher::default();
+    for id in [2, 1, 4, 3] {
+        b.workspace.active = id;
+        s.observe(&b);
+    }
+    assert_eq!(s.begin(&b), Some(4));
+    assert_eq!(s.advance(), Some(1));
+    b.workspace.active = 4;
+    s.observe(&b);
+    assert_eq!(s.selected(), Some(1));
+    b.items.retain(|i| i.id != 1);
+    s.observe(&b);
+    assert_eq!(s.selected(), Some(2));
+    assert_eq!(s.accept(&b), Some(b.manage(2, ACTIVATE, 0)));
+    assert_eq!(s.accept(&b), None);
+    assert_eq!(s.begin(&b), Some(3));
+    s.cancel();
+    assert_eq!(s.accept(&b), None);
+}
+#[test]
+fn empty_and_singleton_switchers_do_not_invent_another_target() {
+    let mut b = model(0);
+    b.workspace.active = 0;
+    let mut s = Switcher::default();
+    assert_eq!(s.begin(&b), None);
+    let mut b = model(1);
+    b.workspace.active = 1;
+    assert_eq!(s.begin(&b), Some(1));
+    assert_eq!(s.advance(), Some(1));
+    let mut pixels = vec![0; (Switcher::WIDTH * Switcher::HEIGHT) as usize];
+    s.paint(
+        &b,
+        &mut pixels,
+        &mut Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    b.items.clear();
+    assert_eq!(s.accept(&b), None);
+}
+
 fn model(n: u64) -> Bar {
     let mut bar = Bar::new(1);
     bar.workspace(Workspace {

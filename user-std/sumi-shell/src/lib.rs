@@ -4,7 +4,9 @@
 pub mod guest;
 mod menu;
 mod paint;
+mod switcher;
 pub use menu::Menu;
+pub use switcher::Switcher;
 #[cfg(test)]
 mod tests;
 

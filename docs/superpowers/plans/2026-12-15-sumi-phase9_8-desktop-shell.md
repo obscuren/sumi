@@ -190,6 +190,20 @@ seat reset and removal. Protocol, desktop, default, Clippy and Sumi
 build checks passed, as did the control and fault boots. The next steps
 exercise those transitions with real client jobs.
 
+### B3b evidence
+
+The standalone switcher observes titles and workspaces, keeps recent
+IDs across desktops and freezes their order for one invocation. It
+activates the selected ID once on release. The guest killed it during
+preview with two Colour Study processes and the bar alive. Its replacement
+acquired the same shortcut, previewed the same target and observed the
+activation. Both sizes passed including the reboot. The first 1280 run
+waited for an earlier ready message after a later frame. The corrected
+check observes registration immediately after replacing the bar. No
+checks were removed. The large first boot took about 117 seconds. Two
+equal document titles are visually ambiguous in switcher.png even
+though identity checks passed. Follow up with distinct display labels.
+
 ## C. Attention and automation
 
 1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,

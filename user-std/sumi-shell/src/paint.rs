@@ -72,6 +72,84 @@ impl Brush<'_, '_> {
     }
 }
 
+impl Switcher {
+    pub fn paint(
+        &self,
+        bar: &Bar,
+        pixels: &mut [u32],
+        text: &mut Text,
+        theme: &Theme,
+    ) -> Result<(), Error> {
+        let (w, h) = (Self::WIDTH, Self::HEIGHT);
+        let canvas =
+            Canvas::new(pixels, w, h, w as usize, 1, Format::Opaque).map_err(|_| Error::Mask)?;
+        let mut b = Brush {
+            canvas,
+            text,
+            theme,
+        };
+        b.field(Rect::new(0, 0, w, h), false, false);
+        let rgb = Color::rgb;
+        b.label(
+            Rect::new(12, 5, w - 100, 23),
+            "Switch window",
+            true,
+            false,
+            false,
+        )?;
+        let n = self.order.len();
+        if n == 0 {
+            b.label(
+                Rect::new(7, 59, w - 14, 38),
+                "No open windows",
+                false,
+                true,
+                false,
+            )?;
+            return Ok(());
+        }
+        b.label(
+            Rect::new(w as i32 - 70, 5, 60, 23),
+            &format!("{} / {}", self.index + 1, n),
+            false,
+            true,
+            false,
+        )?;
+        b.canvas
+            .fill(Rect::new(6, 29, w - 12, 1), rgb(theme.shadow));
+        let offset = self.index.saturating_sub(2).min(n.saturating_sub(5));
+        for (i, id) in self.order.iter().enumerate().skip(offset).take(5) {
+            let Some(item) = bar.items.iter().find(|j| j.id == *id) else {
+                continue;
+            };
+            let y = 34 + 26 * (i - offset) as i32;
+            let active = i == self.index;
+            if active {
+                b.canvas.fill(Rect::new(6, y, w - 12, 26), rgb(theme.ink));
+            }
+            b.label(
+                Rect::new(10, y, 28, 26),
+                &item.desktop.to_string(),
+                true,
+                true,
+                active,
+            )?;
+            let name = item
+                .title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Untitled");
+            b.label(Rect::new(43, y, w - 74, 26), name, false, false, active)?;
+            if item.state == MINIMIZED {
+                b.canvas.fill(
+                    Rect::new(w as i32 - 24, y + 17, 10, 2),
+                    rgb(if active { theme.paper } else { theme.ink }),
+                );
+            }
+        }
+        Ok(())
+    }
+}
 impl Menu {
     pub fn paint(&self, pixels: &mut [u32], text: &mut Text, theme: &Theme) -> Result<(), Error> {
         let w = Self::WIDTH;

@@ -2,7 +2,9 @@
 //! one port. A permission change, display loss or peer death ends the job.
 use super::*;
 mod popup;
+mod switcher;
 use popup::Popup;
+pub use switcher::{SwitchEvent, switcher};
 fn manage(w: &mut Window, q: &Manage) -> Result<()> {
     match w.manage(q) {
         Ok(()) | Err(sumi_proto::UNAVAILABLE | sumi_proto::BUSY) => Ok(()),

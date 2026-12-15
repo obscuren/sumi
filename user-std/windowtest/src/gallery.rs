@@ -13,7 +13,25 @@ mod widgets;
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
-    let result = if std::os::sumi::startup::names().iter().any(|s| s == "bar") {
+    let result = if std::os::sumi::startup::names()
+        .iter()
+        .any(|s| s == "switcher")
+    {
+        use sumi_shell::guest::SwitchEvent;
+        let Some(h) = sumi_rt::bootstrap().take("switcher") else {
+            return std::process::ExitCode::FAILURE;
+        };
+        sumi_shell::guest::switcher(h, |e| {
+            let (tag, id) = match e {
+                SwitchEvent::Ready => (1, 0),
+                SwitchEvent::Preview(id) => (2, id),
+                SwitchEvent::Activated(id) => (3, id),
+            };
+            let mut buf = [tag; 9];
+            buf[1..].copy_from_slice(&id.to_le_bytes());
+            sumi_rt::channel_write(h, &buf, &[]).map_err(sumi_proto::from_error)
+        })
+    } else if std::os::sumi::startup::names().iter().any(|s| s == "bar") {
         let Some(h) = sumi_rt::bootstrap().take("bar") else {
             return std::process::ExitCode::FAILURE;
         };

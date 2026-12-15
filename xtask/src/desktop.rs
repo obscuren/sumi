@@ -135,6 +135,7 @@ pub(super) fn check(
         "screendump {} -f png",
         dir.join("window-actions.png").display()
     );
+    let switcher_png = format!("screendump {} -f png", dir.join("switcher.png").display());
     let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
     let bar_ppm = format!("screendump {}", bar_path.display());
     let trusted = dir.join("consent.ppm");
@@ -894,12 +895,48 @@ pub(super) fn check(
                 tag: "appd",
                 text: "bar replaced with application intact",
             },
+            Expect {
+                tag: "appd",
+                text: "switcher registered",
+            },
             Monitor(&bar_png),
             Monitor(&bar_ppm),
             Monitor("sendkey a"),
             Expect {
                 tag: "windowtest",
                 text: "presented 2",
+            },
+            Monitor("sendkey d"),
+            Expect {
+                tag: "appd",
+                text: "two live window buttons",
+            },
+            Pause(160),
+            Monitor("sendkey meta_l-tab 800"),
+            Expect {
+                tag: "appd",
+                text: "switcher preview shown",
+            },
+            Expect {
+                tag: "appd",
+                text: "switcher replaced while cycling",
+            },
+            Pause(920),
+            Monitor("sendkey meta_l-tab 1250"),
+            Expect {
+                tag: "appd",
+                text: "switcher repeated preview",
+            },
+            Monitor(&switcher_png),
+            Expect {
+                tag: "appd",
+                text: "switcher activated preview on modifier release",
+            },
+            Pause(150),
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "appd",
+                text: "one live window button after switch",
             },
         ]);
         // Physical input, including a clamped move to the bottom-left.

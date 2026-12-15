@@ -57,14 +57,15 @@ impl Task {
         window: Option<OwnedHandle>,
         channel_name: &str,
     ) -> Check<Self> {
-        let graphical = window.is_some() || channel_name == "bar";
+        let component = matches!(channel_name, "bar" | "switcher");
+        let graphical = window.is_some() || component;
         let program = if graphical {
             "/boot/bin/gallery"
         } else {
             "/boot/bin/windowprobe"
         };
         let limits = JobLimits {
-            frames: if channel_name == "bar" {
+            frames: if component {
                 1024
             } else if graphical {
                 2048
@@ -231,6 +232,49 @@ pub(super) fn bar(log: Handle, view: Handle, parent: Handle) -> Check<()> {
         &mut next.0,
         [1, 1, 1, 0],
         "bar replaced with application intact",
+    )?;
+    let switcher = || -> Check<(Task, Lease)> {
+        let task = Task::launch(view, parent, None, "switcher")?;
+        let lease = Lease::component(view, raw(&task.h), task.owner, Component::Switcher, until())
+            .map_err(err)?;
+        Ok((task, lease))
+    };
+    let receive = |t: &Task, kind: u8| -> Check<u64> {
+        let h = raw(&t.h);
+        let deadline = deadline_after(30_000_000_000);
+        loop {
+            wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline).map_err(err)?;
+            let mut info = MsgInfo::default();
+            let mut data = [0; 9];
+            channel_read(h, &mut data, &mut [], &mut info).map_err(err)?;
+            require(info.bytes == 9 && Owner::from(&info.stamp) == t.owner)?;
+            let id = u64::from_le_bytes(data[1..].try_into().unwrap());
+            if kind == 3 && data[0] == 2 && clock_get() < deadline {
+                continue;
+            }
+            require(data[0] == kind && (id == 0) == (kind == 1))?;
+            return Ok(id);
+        }
+    };
+    let old = switcher()?;
+    receive(&old.0, 1)?;
+    let _ = debug_write(log, "switcher registered");
+    expect(&mut next.0, [1, 2, 1, 0], "two live window buttons")?;
+    let preview = receive(&old.0, 2)?;
+    let _ = debug_write(log, "switcher preview shown");
+    stop(old)?;
+    let new = switcher()?;
+    receive(&new.0, 1)?;
+    let _ = debug_write(log, "switcher replaced while cycling");
+    require(receive(&new.0, 2)? == preview)?;
+    let _ = debug_write(log, "switcher repeated preview");
+    require(receive(&new.0, 3)? == preview)?;
+    let _ = debug_write(log, "switcher activated preview on modifier release");
+    stop(new)?;
+    expect(
+        &mut next.0,
+        [1, 1, 1, 0],
+        "one live window button after switch",
     )?;
     expect(&mut next.0, [2, 0, 0, 0], "bar switched to second desktop")?;
     expect(&mut next.0, [1, 1, 1, 0], "bar restored first desktop")?;
