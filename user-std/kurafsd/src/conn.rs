@@ -45,6 +45,7 @@ pub struct Kurafsd {
     pub versions: Option<VersionStore>,
     /// The `SYNC`s waiting for the commit after the drain, and their headers.
     pub syncs: Vec<(u64, Header)>,
+    pub copies: crate::cloning::Copies,
     pub stages: BTreeMap<u64, (u64, dir::publish::Assembly)>,
     /// The storage ends an `OPEN_STORAGE` opened, waiting for the server to adopt them
     /// ([`Kurafsd::adopt_storage`], right after the request's packet).
@@ -537,7 +538,13 @@ impl Handler for Kurafsd {
         crate::open::open(&mut self.fs, &mut self.conns, &args, now)
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
         let header = match Header::decode(msg) {
             Ok(h) => h,
             Err(_) => {
@@ -572,8 +579,13 @@ impl Handler for Kurafsd {
         // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
         let probed = match c.at {
             At::Tree(_)
-                if matches!(header.ordinal, dir::publish::PUBLISH | dir::publish::STAGE)
-                    || needs_heap_room(c.kind, header.ordinal) =>
+                if matches!(
+                    header.ordinal,
+                    dir::publish::PUBLISH
+                        | dir::publish::STAGE
+                        | dir::cloning::CLONE
+                        | dir::cloning::CLONE_SOURCE
+                ) || needs_heap_room(c.kind, header.ordinal) =>
             {
                 heap_room()
             }
@@ -594,6 +606,27 @@ impl Handler for Kurafsd {
             (Ok(()), At::Storage) => self.storage_request(conn, &header, msg, handles),
             (Ok(()), At::TreeNode(_) | At::AdminNode | At::StorageNode) => {
                 Some(Reply::status(&header, UNSUPPORTED))
+            }
+            (Ok(()), At::Tree(_))
+                if matches!(
+                    header.ordinal,
+                    dir::cloning::CLONE | dir::cloning::CLONE_SOURCE
+                ) =>
+            {
+                let r = crate::cloning::Request {
+                    conn,
+                    current: &c,
+                    others: &self.conns,
+                    sender: &info.stamp,
+                    monotonic: sumi_rt::clock_get(),
+                    bytes: msg,
+                    handles: handles.len(),
+                };
+                Some(status(
+                    &header,
+                    self.copies
+                        .request(&mut self.fs, r, now(), dir::cloning::ENABLED),
+                ))
             }
             (Ok(()), At::Tree(node)) if c.kind == kind::DIR => {
                 if header.ordinal == dir::publish::STAGE {
@@ -616,6 +649,7 @@ impl Handler for Kurafsd {
 
     fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
+        self.copies.closed(conn);
         self.stages.remove(&conn);
         // A sync whose connection went needs no answer.
         self.syncs.retain(|&(c, _)| c != conn);

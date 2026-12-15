@@ -198,6 +198,18 @@ pub struct SysFile {
     pub data: Vec<u8>,
 }
 
+impl SysFile {
+    /// Only these explicit aliases can share data. The writer also checks the
+    /// bytes of both entries, so a build may supply an independent file.
+    pub(crate) fn same_as(&self) -> Option<&'static str> {
+        match self.path.as_str() {
+            LINKER => Some(LIBC_SO),
+            CC => Some(TCC),
+            _ => None,
+        }
+    }
+}
+
 /// The folders whose files are programs, mode `0o755` in `/sys` (the rest is `0o644`, but for
 /// the C library's two names: ruling P8): `bin/`, `services/` (phase 10 stage 4) and the test
 /// program of `share/test/` (phase 7.7 Task 9).

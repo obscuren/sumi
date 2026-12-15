@@ -63,13 +63,66 @@ pub(super) fn copies<D: Disk>(p: &Pool<D>, ptr: &BlockPtr) -> Vec<u64> {
 /// copies, against the checksum in its parent (Task 9's check takes this over). Returns the pool
 /// blocks the kept roots reach.
 pub(super) fn verify_kept_roots<D: Disk>(disk: &mut D) -> BTreeSet<u64> {
+    verify_roots(disk, false)
+}
+
+/// Include roots owned only by history. Stage B fixtures intentionally
+/// use the ordinary walk above and add their known allocations by hand.
+pub(super) fn verify_with_history<D: Disk>(disk: &mut D) -> BTreeSet<u64> {
+    verify_roots(disk, true)
+}
+
+fn history_blocks<D: Disk>(p: &mut Pool<D>, out: &mut Vec<BlockPtr>) {
+    use crate::{
+        btree::Tree,
+        data::leaf_extents,
+        format::{
+            Node,
+            history::{DEAD_TREE, Retained},
+        },
+        volume::tree_id,
+    };
+    for (&(id, _), point) in &p.history.catalogue.rows {
+        if point.drain.is_none() {
+            Tree::open(tree_id(id).unwrap(), point.root)
+                .walk(&mut p.cache, &mut p.store, &mut |ptr, node| {
+                    out.push(*ptr);
+                    out.extend(leaf_extents(node.ok_or(Error::Invalid)?));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        if !point.list.is_null() {
+            Tree::open(DEAD_TREE, point.list)
+                .walk(&mut p.cache, &mut p.store, &mut |ptr, node| {
+                    out.push(*ptr);
+                    // Active data must be reached through the actual saved tree.
+                    // A tombstone keeps the remaining entries, never their children.
+                    if let Node::Leaf { items, .. } = node.ok_or(Error::Invalid)?
+                        && point.drain.is_some()
+                    {
+                        for (k, v) in items {
+                            out.push(Retained::decode(*k, v).unwrap().ptr);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}
+
+fn verify_roots<D: Disk>(disk: &mut D, history: bool) -> BTreeSet<u64> {
     let kept =
         commits(&Pool::open(&mut *disk, Mode::ReadOnly).unwrap_or_else(|e| panic!("open: {e:?}")));
     let mut reached = BTreeSet::new();
     for c in kept {
         let mut p = Pool::open_at(&mut *disk, c, Mode::ReadOnly)
             .unwrap_or_else(|e| panic!("root {c}: {e:?}"));
-        let ptrs = p.reachable().unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        let mut ptrs = p.reachable().unwrap_or_else(|e| panic!("root {c}: {e:?}"));
+        if history {
+            history_blocks(&mut p, &mut ptrs);
+        }
         for ptr in ptrs {
             for at in copies(&p, &ptr) {
                 let mut buf = vec![0u8; usize::from(ptr.blocks) * BLOCK];

@@ -308,7 +308,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<(), Error> {
         self.writable()?;
         let mut inode = self.inode(vol, obj)?;
-        self.reserve_volume(vol, Need::call(0, 0), 0, Purpose::Normal)?;
+        self.reserve_volume(vol, Need::call(0, 0), Default::default(), Purpose::Normal)?;
         f(&mut inode);
         let r = self.put_inode(vol, obj, &inode);
         self.settled(r)

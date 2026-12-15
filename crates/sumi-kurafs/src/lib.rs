@@ -46,6 +46,8 @@ mod allocator;
 mod btree;
 mod check;
 mod chunks;
+mod clone;
+pub use clone::{CloneBudget, CloneSession};
 mod data;
 mod dir;
 mod object;

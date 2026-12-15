@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–D verified · E–L pending**
+**15 December 2026 · A–E verified · F–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -426,21 +426,106 @@ policy was enabled.
 
 ## E · Shared live data
 
-- [ ] Implement same-volume regular-file cloning in the pool and serving
+- [x] Implement same-volume regular-file cloning in the pool and serving
   layer with private staging for large files. Add checked `CLONE` messages
   in `sumi-proto` and exercise guest request routing and `cp` in tests.
   Enable the public operation after F verifies the accounting.
   Fall back to an ordinary copy only for explicitly unsupported cases.
-- [ ] Test inline, sparse and BIG extents, partial-page CoW, clone of a
+- [x] Test inline, sparse and BIG extents, partial-page CoW, clone of a
   clone, concurrent source modification, deletion in either order, quota
   reservation hooks, snapshot before and after cloning and a cut between
   increment and publication. Run the D matrix again with a live clone.
-- [ ] Use sharing for eligible host `SameAs` image entries. Retain independent
+- [x] Use sharing for eligible host `SameAs` image entries. Retain independent
   object IDs and modes. Reboot after changing only one alias. Recheck
   sealed writes, executable version keys, libraries and host refresh.
 
 **Exit** — counts agree with the live walk and each saved view. Source
 removal, copy mutation and snapshot expiry cannot alter another file.
+
+### E verification · 15 December 2026
+
+Built on `691f9a5b` in `codex/kura-desktop-integration`. See the
+[sharing format and publication rules](../specs/2026-12-15-sumi-kura-stage5-layout.md#shared-live-data).
+The trusted engine and offline system image builder can clone now.
+`dir::cloning::ENABLED` remains false for both `kurafsd` and `cp`.
+F must connect quota admission and verify its limits before public use.
+
+#### Interface and release decisions
+
+- `CLONE_SOURCE` on a readable file and `CLONE` on a directory bind a
+  caller token to the kernel sender PID, principal and both connections.
+  Neither message accepts a file ID. Recheck the file's read permission,
+  directory write and search rights, connection restrictions and revision.
+  Reject service storage, sealed guest destinations, cross-volume operations
+  and existing names. A batch reply of `ShouldWait` requires an identical
+  continuation. Allow 64 offers and one active copy per pool. Closing either
+  end or 60 seconds of inactivity drops the lease.
+- The client uses ordinary copying for existing destinations and unsupported
+  files. A fresh copy can fall back on `UNSUPPORTED` or `CROSS_DEVICE`
+  before any accepted batch. A conflict, short reply, ambiguous failure,
+  permission error or space refusal propagates to the caller.
+- The offline builder checks the explicit compiler and library pairs
+  against the final source bytes, regardless of input order. A fresh alias
+  can share extents. Existing objects retain their IDs through refresh
+  and take the normal write path when their bytes change. Old independent
+  pairs are not retroactively consolidated.
+- A 32 MiB pool filled to refusal rejected a fresh copy. After remount it
+  released both 96-extent names in single-entry steps while preserving
+  the saved bytes. Removal waited for the reader, then completed. Normal
+  reservations on a sharing pool preserve at least 477 metadata credits.
+
+#### Ownership and recovery
+
+All six deletion orders from D passed with a real copy at generation 17.
+For order 15, 12, 18, block 768 was born at 10 and held twice at 17.
+Removing the original at 19 left the clone as sole live owner. Its
+unlink at 20 transferred the page to list 18. The block went pending
+at 30, became free at 93 and was allocated again at 94. Each saved
+tree had its own count. The independent physical walk now includes
+retention-list nodes, saved trees and outstanding tombstone entries
+when requested, checking the checksums on both metadata stripes.
+
+The 35-extent sparse copy passed 832 cut recoveries through private
+publication and 824 through a second interruption during orphan cleanup.
+Each run enumerated all 256 sector masks at each of three slot writes.
+Seeds start at `0x5e21` for the separate service sentinel and `0x5e22`
+for cuts. Separate trials refused each publication flush or both slot
+copies and repeated recovery with seeds `0x5e31` through `0x5e38`.
+Missing and forged counts, a mismatched birth and a lost stage descriptor
+stopped writable open without a disk write.
+
+#### Verification runs
+
+16 new tests landed in E. 664 default tests passed across the affected suites (229 engine, 61
+serving, 113 protocol, 237 xtask, 11 `kurafsd` host, 8 tools library
+and 5 `cp`). All 36 snapshot tests passed in release. The separate
+256-seed general workload covered 20,737 commits, 512 cuts, 1,222
+reopens, 343 rewinds and 40 shortened keeps. Clippy passed for both
+Kura libraries and their tests with warnings denied. The wider Clippy
+run reported six pre-existing warnings in `privilege.rs` and xtask tests.
+
+A disposable checkout selected `kura_boot_check` and the normal boot
+with `alias_reboot_check`. Six QEMU boots covered the recovery pair,
+saved-home fork, invalid fence, normal image and reboot after changing
+only `bin/cc`. The normal image check compares all supplied system
+files read-only before refresh and after reboot. The guest clone path
+ran in host tests with the operation enabled for those tests. No public clone request was
+enabled in QEMU. The combined qualification run and remaining ignored long tests stay in L.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask -p sumi-proto
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p tools --lib --test cp
+cargo test --locked --offline --release -p sumi-kurafs tests::snapshot -- --nocapture
+KURAFS_SEED=52225 KURAFS_ITERS=256 cargo test --locked --offline --release -p sumi-kurafs tests::soak::random_ops_with_power_cuts_long -- --ignored --exact --nocapture
+cargo clippy --locked --offline --no-deps -p sumi-kurafs -- -D warnings
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -- -D warnings
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs-serve -- -D warnings
+cargo clippy --locked --offline --no-deps -p sumi-kurafs-serve -- -D warnings
+cargo clippy --locked --offline --no-deps --tests -p sumi-proto -p xtask
+cargo clippy --locked --offline --no-deps --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd --tests
+cargo clippy --locked --offline --no-deps --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p tools --lib --test cp
+```
 
 ## F · Quotas, capacity and account lifecycle
 

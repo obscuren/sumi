@@ -1,5 +1,6 @@
-//! The commit policy `kurafsd` runs (plan "Commit cadence", items 55 and 58): the library
-//! never commits by itself, so `kurafsd` asks [`Fs::commit_due`] after each request and arms
+//! The commit policy `kurafsd` runs (plan "Commit cadence", items 55 and 58): ordinary writes
+//! accumulate until commit. Clone batches commit directly and reset the clock.
+//! For ordinary writes, `kurafsd` asks [`Fs::commit_due`] after each request and arms
 //! its timer at [`Fs::next_commit_at`].
 //!
 //! - **A commit is due** when the oldest change since the last commit is
@@ -12,7 +13,7 @@
 //!   answers the commit number the pool is closed at.
 //! - **The interval** is [`COMMIT_INTERVAL_NS`] unless [`Fs::set_commit_interval`] sets
 //!   another (`kurafsd`'s test argument `commit_interval_s`).
-//! - **`NO_SPACE`** ([`Fs::with_room`], items 55 and 58): every changing call goes through it.
+//! - **`NO_SPACE`** ([`Fs::with_room`], items 55 and 58): ordinary changing calls use it.
 //!   Refused for room, the call may fit after a commit, which gives back what the calls since
 //!   the last one reserved (and shortens the keep under pending pressure): it commits once and
 //!   calls again. A second `NO_SPACE` is the answer: the pool is full, or others'
@@ -62,6 +63,8 @@ impl<D: Disk> Fs<D> {
     pub fn next_commit_at(&self) -> Option<u64> {
         self.first_change
             .map(|t| t.saturating_add(self.interval_ns))
+            // A dropped clone lease can create cleanup work without a write.
+            .or_else(|| self.pool.has_background_work().then_some(0))
     }
 
     /// Commits the pool, recording `now`: the new commit's number. A failed commit fails the

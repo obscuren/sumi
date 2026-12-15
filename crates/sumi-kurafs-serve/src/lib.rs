@@ -54,5 +54,5 @@ pub use homes::{STORAGE_PREFIX, SkelEntry};
 pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS};
 pub use status::status;
 pub use sumi_kurafs::{Pool, ROOT_OBJ};
-pub use tree::{Entry, Fs, HOME_PREFIX, Node, Opened, SYS_VOLUME, Stat};
+pub use tree::{Entry, Fs, HOME_PREFIX, LiveCopy, Node, Opened, SYS_VOLUME, Stat};
 pub use versions::{Ask, Budget, Version, VersionKey, Versions};

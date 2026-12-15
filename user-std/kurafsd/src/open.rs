@@ -366,6 +366,118 @@ mod tests {
         fs
     }
 
+    #[test]
+    fn clone_needs_both_connections_and_rechecks_authority() {
+        use crate::cloning::{Copies, Request};
+        use sumi_proto::{BAD_MESSAGE, UNSUPPORTED, dir::cloning::*, header::set_txid};
+        let mut fs = fs();
+        let sender = stamp(CLIENT, 0, 0);
+        let root = Who::from_stamp(&sender);
+        let dir = fs.volume_root("home/root").unwrap();
+        let src = fs.lookup(dir, "note", &root).unwrap();
+        for i in 0..21 {
+            fs.write(src, 8192 * i, &[7; 4096], NOW).unwrap();
+        }
+        fs.commit(NOW).unwrap();
+        let conn = |at, kind| Conn {
+            at: At::Tree(at),
+            access: Default::default(),
+            who: root.clone(),
+            kind,
+            read: kind == kind::FILE,
+            write: false,
+        };
+        let mut conns = BTreeMap::from([(1, conn(src, kind::FILE)), (2, conn(dir, kind::DIR))]);
+        let mut copies = Copies::default();
+        let to = CloneTo {
+            token: 42,
+            mode: 0o640,
+            name: "dup",
+        };
+        let packet = |file: bool, name: &str| {
+            let mut b = vec![0; 128];
+            let n = if file {
+                Source { token: 42 }.encode(&mut b)
+            } else {
+                CloneTo { name, ..to }.encode(&mut b)
+            }
+            .unwrap();
+            b.truncate(n);
+            set_txid(&mut b, 7).unwrap();
+            b
+        };
+        let request = packet(true, "");
+        let dest = packet(false, to.name);
+        let denied = Err(from_error(sumi_abi::Error::AccessDenied));
+        macro_rules! send {
+            ($id:expr,$msg:expr,$stamp:expr,$handles:expr,$enabled:expr) => {{
+                let r = Request {
+                    conn: $id,
+                    current: &conns[&$id],
+                    others: &conns,
+                    sender: &$stamp,
+                    monotonic: NOW,
+                    bytes: $msg,
+                    handles: $handles,
+                };
+                copies.request(&mut fs, r, NOW, $enabled)
+            }};
+            ($id:expr,$msg:expr) => {
+                send!($id, $msg, sender, 0, true)
+            };
+        }
+        assert_eq!(send!(1, &request, sender, 0, ENABLED), Err(UNSUPPORTED));
+        assert_eq!(send!(1, &request, sender, 1, true), Err(BAD_MESSAGE));
+        assert_eq!(send!(2, &dest), denied);
+        conns.get_mut(&1).unwrap().read = false;
+        assert_eq!(send!(1, &request), denied);
+        conns.get_mut(&1).unwrap().read = true;
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest, stamp(CLIENT + 1, 0, 0), 0, true), denied);
+        assert_eq!(send!(2, &dest, stamp(CLIENT, 1, 0), 0, true), denied);
+        assert_eq!(send!(2, &dest), Err(MORE));
+        assert_eq!(send!(2, &packet(false, "other")), denied);
+        assert_eq!(fs.lookup(dir, to.name, &root), Err(sumi_proto::NOT_FOUND));
+        copies.closed(1);
+        assert!(fs.next_commit_at().is_some());
+        assert_eq!(send!(2, &dest), denied);
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        let expiry = copies.deadline().unwrap();
+        copies.expire(expiry - 1);
+        assert_eq!(copies.deadline(), Some(expiry));
+        copies.expire(expiry);
+        assert_eq!(copies.deadline(), None);
+        assert!(fs.next_commit_at().is_some());
+        assert_eq!(send!(2, &dest), denied);
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        conns.get_mut(&1).unwrap().access = dir::Access::ReadOnly;
+        assert_eq!(send!(2, &dest), denied);
+        conns.get_mut(&1).unwrap().access = dir::Access::Normal;
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        fs.set_mode(dir, "note", 0o200, &root, NOW).unwrap();
+        assert_eq!(send!(2, &dest), denied);
+        fs.set_mode(dir, "note", 0o600, &root, NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        fs.set_mode(Node::Homes, "root", 0o500, &root, NOW).unwrap();
+        assert_eq!(send!(2, &dest), denied);
+        fs.set_mode(Node::Homes, "root", 0o700, &root, NOW).unwrap();
+        fs.commit(NOW).unwrap();
+        send!(1, &request).unwrap();
+        assert_eq!(send!(2, &dest), Err(MORE));
+        send!(2, &dest).unwrap();
+        assert_eq!(send!(2, &dest), denied);
+        let target = fs.lookup(dir, to.name, &root).unwrap();
+        assert_ne!(target, src);
+        assert_eq!(fs.stat(target).unwrap().mode, 0o640);
+        assert_eq!(fs.read(target, 8192 * 20, 4).unwrap(), [7; 4]);
+    }
+
     /// An open on `conns`' connection `from` (`None`: `outgoing`).
     fn open_on(
         fs: &mut Fs<SimDisk>,

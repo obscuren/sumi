@@ -636,9 +636,9 @@ impl Walk {
         self.view = 0;
         self.commit = r.commit;
         self.data = newest && self.read_data;
-        // Only B's inspection-only fixtures can contain clone counts.
-        // C cannot safely break a shared live reference yet.
-        self.allow_clones = r.history == crate::format::history::HISTORY_RO;
+        self.allow_clones = r.history
+            & (crate::format::history::HISTORY_RO | crate::format::history::CLONE_RO)
+            != 0;
         self.layout = None;
         let mut chunks = TreeOut::default();
         self.tree(store, CHUNK_TREE, &r.chunk, Exp::ROOT, None, 0, &mut chunks)?;
@@ -713,6 +713,15 @@ impl Walk {
                         table.push((k, v, r.pool.addr));
                     }
                 }
+                crate::format::history::TY_STAGE
+                    if r.history & crate::format::history::CLONE_RO != 0
+                        && records.stage.is_none() =>
+                {
+                    match crate::clone::Stage::decode(k, &v) {
+                        Ok(s) => records.stage = Some(s),
+                        Err(what) => self.pool_item(what),
+                    }
+                }
                 TY_RANGE | TY_REMOVAL if r.history & WORK_RO != 0 => {
                     if let Err(what) = records.add_work(k, &v) {
                         self.pool_item(what);
@@ -741,7 +750,7 @@ impl Walk {
         if r.history != 0 {
             match Volumes::load(&table) {
                 Ok(vs) => {
-                    if r.history & (SNAPSHOT_RO | WORK_RO) != 0
+                    if r.history & crate::pool::KNOWN_RO_COMPAT != 0
                         && let Err(what) = records.validate_work(&catalogue, &vs, r.commit)
                     {
                         self.pool_item(what);
@@ -763,20 +772,12 @@ impl Walk {
         }
         for n in &vols {
             let tracked = matches!(n, Named::Live{id,..} if eligible.contains(id));
-            self.volume(store, n, newest, tracked.then_some(&mut holders), None)?;
-        }
-        for (&(id, _), &r) in &records.ranges {
-            let range = Named::Live {
-                id,
-                name: format!("#{id} detached"),
-                root: r.root,
-            };
             self.volume(
                 store,
-                &range,
-                false,
-                eligible.contains(&id).then_some(&mut holders),
-                Some(r),
+                n,
+                newest,
+                tracked.then_some(&mut holders),
+                Some(&records),
             )?;
         }
         self.history(store, &catalogue, &mut holders)?;
@@ -794,24 +795,53 @@ impl Walk {
         n: &Named,
         newest: bool,
         mut holders: Option<&mut history::Holders>,
-        work: Option<crate::snapshot::RangeWork>,
+        records: Option<&crate::snapshot::Records>,
     ) -> Result<(), Error> {
         let start = Key {
             obj: 0,
             ty: 0,
             off: 0,
         };
-        let (id, root, cursor, name) = match n {
-            Named::Live { id, name, root } => (*id, *root, None, Some(name)),
-            Named::Dead { id, root, cursor } => {
-                (*id, *root, Some(*cursor).filter(|c| *c > start), None)
-            }
+        let (id, root, cursor, name, can_share) = match n {
+            Named::Live { id, name, root } => (*id, *root, None, Some(name), holders.is_some()),
+            Named::Dead {
+                id,
+                root,
+                cursor,
+                kind,
+            } => (
+                *id,
+                *root,
+                Some(*cursor).filter(|c| *c > start),
+                None,
+                *kind != crate::VolumeKind::Service && *cursor == start,
+            ),
         };
         let tree = tree_id(id)?;
         let mut out = TreeOut::default();
         self.tree(store, tree, &root, Exp::ROOT, cursor, 0, &mut out)?;
         if cursor.is_some() && !out.cursor_found && out.hurt.is_empty() {
             self.pool_item(DamageKind::Tree);
+        }
+        // Detached and privately staged extents still contribute to the
+        // live table. A saved root always supplies its own table instead.
+        let stage = records.and_then(|r| r.stage).filter(|s| s.vol.0 == id);
+        let mut staged = 0u64;
+        let mut last_staged = None;
+        let mut sources = BTreeMap::new();
+        let mut same_revision = false;
+        let mut ranges = Vec::new();
+        if let Some(records) = records {
+            for (_, work) in records.ranges.range((id, 0)..=(id, u64::MAX)) {
+                let mut part = TreeOut::default();
+                self.tree(store, tree, &work.root, Exp::ROOT, None, 0, &mut part)?;
+                if part.leaves.iter().all(Vec::is_empty) {
+                    self.pool_item(DamageKind::Tree);
+                }
+                out.nodes.append(&mut part.nodes);
+                out.hurt.append(&mut part.hurt);
+                ranges.push((Some(*work), part.leaves));
+            }
         }
         if let Some(h) = holders.as_deref_mut() {
             for ptr in &out.nodes {
@@ -821,65 +851,122 @@ impl Walk {
         let mut entries = Vec::new();
         let mut bad = Vec::new();
         let mut claims = BTreeMap::new();
-        let mut last_end = None;
-        if work.is_some() && out.leaves.iter().all(Vec::is_empty) {
-            self.pool_item(DamageKind::Tree);
-        }
-        for (k, v) in out.leaves.into_iter().flatten() {
-            if work.is_some_and(|r| !r.accepts(k)) {
-                self.pool_item(DamageKind::Tree);
-            }
-            match k.ty {
-                TY_DIR_ENTRY => match decode_entry(&v) {
-                    Some((o, _, name)) => entries.push((k.obj, name.to_vec(), o.0)),
-                    None => bad.push((k.obj, DamageKind::Decode)),
-                },
-                TY_CLONE if self.allow_clones && holders.is_some() => match Shared::decode(k, &v) {
-                    Ok(c) => {
-                        if claims.insert(k.off, (c, 0u32, None)).is_some() {
+        for (work, leaves) in core::iter::once((None, out.leaves)).chain(ranges) {
+            let mut last_end = None;
+            let mut file = None;
+            for (k, v) in leaves.into_iter().flatten() {
+                // In a named view each extent must belong to a file inode
+                // or the one private prefix. Without this check a lost stage
+                // descriptor could leave an unreachable owner forever.
+                if self.allow_clones && work.is_none() && name.is_some() {
+                    if k.ty == TY_INODE {
+                        file = crate::object::Inode::decode(&v)
+                            .ok()
+                            .filter(|i| i.kind == crate::ObjKind::File)
+                            .map(|_| k.obj);
+                    } else if k.ty == TY_EXTENT
+                        && file != Some(k.obj)
+                        && !stage.is_some_and(|s| s.obj.0 == k.obj)
+                    {
+                        self.pool_item(DamageKind::Tree);
+                    }
+                }
+                if let Some(stage) = stage
+                    && work.is_none()
+                {
+                    if k.obj == stage.obj.0 {
+                        if k.ty != TY_EXTENT
+                            || k.off > stage.last
+                            || (same_revision && sources.get(&k.off) != Some(&v))
+                        {
                             self.pool_item(DamageKind::Tree);
+                        }
+                        last_staged = Some(k.off);
+                        staged += 1;
+                    } else if k.obj == stage.source.0 {
+                        if k.ty == TY_INODE {
+                            same_revision = crate::object::Inode::decode(&v).is_ok_and(|i| {
+                                i.data_gen == stage.revision
+                                    && i.size == stage.size
+                                    && i.kind == crate::ObjKind::File
+                            });
+                        } else if same_revision && k.ty == TY_EXTENT && k.off <= stage.last {
+                            sources.insert(k.off, v.clone());
                         }
                     }
-                    Err(what) => self.pool_item(what),
-                },
-                TY_EXTENT => match decode_extent(k.off, &v) {
-                    Ok(p) => {
-                        if work.is_some_and(|r| p.birth >= r.retired) {
-                            self.pool_item(DamageKind::Tree);
+                }
+                if work.is_some_and(|r| !r.accepts(k)) {
+                    self.pool_item(DamageKind::Tree);
+                }
+                match k.ty {
+                    TY_DIR_ENTRY => match decode_entry(&v) {
+                        Some((o, _, name)) => {
+                            if stage.is_some_and(|s| s.obj == o) {
+                                self.pool_item(DamageKind::Tree);
+                            }
+                            entries.push((k.obj, name.to_vec(), o.0));
                         }
-                        if last_end.is_some_and(|(o, end)| k.obj == o && k.off < end) {
-                            bad.push((k.obj, DamageKind::Tree));
+                        None => bad.push((k.obj, DamageKind::Decode)),
+                    },
+                    TY_CLONE if self.allow_clones && can_share && work.is_none() => {
+                        match Shared::decode(k, &v) {
+                            Ok(c) => {
+                                if claims.insert(k.off, (c, BTreeSet::new())).is_some() {
+                                    self.pool_item(DamageKind::Tree);
+                                }
+                            }
+                            Err(what) => self.pool_item(what),
                         }
-                        last_end = Some((k.obj, k.off + u64::from(p.blocks) * crate::BLOCK as u64));
-                        if let Some((claim, count, prev)) = claims.get_mut(&p.addr) {
-                            if claim.ptr != p || *prev == Some(k.obj) || *count >= claim.count {
+                    }
+                    TY_EXTENT => match decode_extent(k.off, &v) {
+                        Ok(p) => {
+                            if work.is_some_and(|r| p.birth >= r.retired) {
+                                self.pool_item(DamageKind::Tree);
+                            }
+                            if last_end.is_some_and(|(o, end)| k.obj == o && k.off < end) {
                                 bad.push((k.obj, DamageKind::Tree));
-                                self.doubly += u64::from(p.blocks);
-                            } else {
-                                *prev = Some(k.obj);
-                                *count += 1;
-                                if *count > 1 {
+                            }
+                            last_end =
+                                Some((k.obj, k.off + u64::from(p.blocks) * crate::BLOCK as u64));
+                            if let Some((claim, objects)) = claims.get_mut(&p.addr) {
+                                if claim.ptr != p
+                                    || !objects.insert(k.obj)
+                                    || objects.len() > claim.count as usize
+                                {
+                                    bad.push((k.obj, DamageKind::Tree));
+                                    self.doubly += u64::from(p.blocks);
+                                } else if objects.len() > 1 {
                                     continue;
                                 }
                             }
+                            if let Some(h) = holders.as_deref_mut() {
+                                h.record(id, self.view, p);
+                            }
+                            if let Meet::New = self.meet(store.chunks(), &p, Owner::Data(id))
+                                && self.data
+                                && let Err(what) = self.block(store, &p, true)?
+                            {
+                                bad.push((k.obj, what));
+                            }
                         }
-                        if let Some(h) = holders.as_deref_mut() {
-                            h.record(id, self.view, p);
-                        }
-                        if let Meet::New = self.meet(store.chunks(), &p, Owner::Data(id))
-                            && self.data
-                            && let Err(what) = self.block(store, &p, true)?
-                        {
-                            bad.push((k.obj, what));
-                        }
-                    }
-                    Err(what) => bad.push((k.obj, what)),
-                },
-                TY_INODE | crate::format::TY_INLINE => {}
-                _ => bad.push((k.obj, DamageKind::Decode)),
+                        Err(what) => bad.push((k.obj, what)),
+                    },
+                    TY_INODE | crate::format::TY_INLINE => {}
+                    _ => bad.push((k.obj, DamageKind::Decode)),
+                }
             }
         }
-        if claims.values().any(|(c, count, _)| c.count != *count) {
+        if let Some(s) = stage
+            && (s.count != staged
+                || last_staged != Some(s.last)
+                || same_revision && sources.len() as u64 != staged)
+        {
+            self.pool_item(DamageKind::Tree);
+        }
+        if claims
+            .values()
+            .any(|(c, objects)| c.count as usize != objects.len())
+        {
             self.pool_item(DamageKind::Tree);
         }
         match name {

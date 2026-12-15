@@ -220,6 +220,7 @@ fn bitmap_bytes(chunk_blocks: u64) -> usize {
 #[derive(Debug, Clone)]
 pub(crate) struct Alloc {
     map: ChunkMap,
+    meta_floor: u64,
     spaces: BTreeMap<u64, Space>,
     /// The pending set: `(freed_in, addr) -> blocks`.
     pending: BTreeMap<(u64, u64), u16>,
@@ -280,6 +281,7 @@ impl Alloc {
             .collect();
         Alloc {
             map,
+            meta_floor: 0,
             spaces,
             pending: BTreeMap::new(),
             pending_at: BTreeMap::new(),
@@ -613,6 +615,19 @@ impl Alloc {
         self.reserved
     }
 
+    /// Keep a full shared transfer possible even on a minimum-size pool.
+    pub(crate) fn shared_floor(&mut self) {
+        self.meta_floor = crate::snapshot::SHARED_STEP_META;
+    }
+
+    pub(crate) fn fits_normal(&self, need: Need) -> bool {
+        let Some(total) = self.reserved.plus(need) else {
+            return false;
+        };
+        let short = self.short(self.outstanding(total), need, Purpose::Normal);
+        !short.meta && !short.data
+    }
+
     /// Sets aside `need` for the next commit (module header "Reservations"): `NoSpace`, with
     /// nothing changed, when it does not fit next to what is reserved already, or when a
     /// `Normal` reservation would leave less than the margin of a kind it needs. A refusal that
@@ -661,16 +676,16 @@ impl Alloc {
             };
         };
         let margin = self.margin();
-        let floor = |needed: u64| {
+        let floor = |needed: u64, min: u64| {
             if purpose == Purpose::Normal && needed > 0 {
-                margin
+                margin.max(min)
             } else {
                 0
             }
         };
         Kinds {
-            meta: room.meta < r.meta.saturating_add(floor(need.meta)),
-            data: room.data < r.data.saturating_add(floor(need.data)),
+            meta: room.meta < r.meta.saturating_add(floor(need.meta, self.meta_floor)),
+            data: room.data < r.data.saturating_add(floor(need.data, 0)),
         }
     }
 

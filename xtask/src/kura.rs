@@ -230,6 +230,47 @@ pub fn sync_sys(
     sync_pool(&mut pool, files, now).map_err(|e| format!("{}: /sys: {e}", path.display()))
 }
 
+/// Compare the sealed image after an automated boot without issuing any
+/// writes, even when the guest left a broken image behind.
+pub(crate) fn check_sys_files(path: &Path, files: &[crate::image::SysFile]) -> Result<(), String> {
+    let mut pool = open_pool(path, Mode::ReadOnly)?;
+    let sys = pool
+        .volume("sys")
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("missing sys")?;
+    let mut reader = Sync {
+        pool: &mut pool,
+        sys,
+        now: 0,
+        report: SyncReport::default(),
+    };
+    for file in files {
+        let path = &file.path;
+        let mut obj = ROOT_OBJ;
+        for name in path.split('/') {
+            obj = reader
+                .pool
+                .lookup(sys, obj, name.as_bytes())
+                .map_err(|e| format!("{path}: {e:?}"))?
+                .ok_or_else(|| format!("{path}: missing"))?;
+        }
+        let st = reader
+            .pool
+            .stat(sys, obj)
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        if (st.uid, st.gid, st.mode) != (0, 0, u32::from(file.mode))
+            || st.size != file.data.len() as u64
+            || reader.read(path, obj)? != file.data
+        {
+            return Err(format!("{path}: /sys changed across boot"));
+        }
+    }
+    if !pool.check().map_err(|e| format!("{e:?}"))?.is_clean() {
+        return Err("unclean disk after boot".into());
+    }
+    Ok(())
+}
+
 /// [`sync_sys`] on an open pool.
 fn sync_pool<D: Disk>(
     pool: &mut Pool<D>,
@@ -261,8 +302,15 @@ fn sync_pool<D: Disk>(
     };
     sync.remove_unlisted(ROOT_OBJ, "", &listed, &dirs)?;
     let mut made_dirs = BTreeMap::new();
-    for file in files {
-        sync.put(file, &mut made_dirs)?;
+    // Resolve the two SameAs pairs independently of input order.
+    for file in files.iter().filter(|f| f.same_as().is_none()) {
+        sync.put(file, None, &mut made_dirs)?;
+    }
+    for file in files.iter().filter(|f| f.same_as().is_some()) {
+        let source = file
+            .same_as()
+            .filter(|path| listed.get(path).is_some_and(|src| src.data == file.data));
+        sync.put(file, source, &mut made_dirs)?;
     }
     make_usr_dirs_retrying(sync.pool, now, SYNC_RETRIES)?;
     let report = sync.report;
@@ -437,6 +485,7 @@ impl<D: Disk> Sync<'_, D> {
     fn put(
         &mut self,
         file: &crate::image::SysFile,
+        same_as: Option<&str>,
         made: &mut BTreeMap<String, ObjId>,
     ) -> Result<(), String> {
         let path = file.path.as_str();
@@ -464,6 +513,20 @@ impl<D: Disk> Sync<'_, D> {
             }
             None => {
                 let owner = Owner { mode, ..SYS_DIR };
+                // Existing aliases above keep their own IDs and version history.
+                if let Some((folder, leaf)) = same_as.and_then(|s| s.rsplit_once('/')) {
+                    let dir = self.dir(folder, made)?;
+                    let src = self
+                        .pool
+                        .lookup(sys, dir, leaf.as_bytes())
+                        .map_err(|e| format!("{path}: {e:?}"))?
+                        .ok_or_else(|| format!("{path}: missing alias source"))?;
+                    self.step(path, |pool| {
+                        pool.clone_file(sys, src, parent, name.as_bytes(), owner, now)
+                    })?;
+                    self.report.written += 1;
+                    return Ok(());
+                }
                 let obj = self.step(path, |pool| {
                     pool.create(sys, parent, name.as_bytes(), ObjKind::File, owner, now)
                 })?;
@@ -1244,6 +1307,55 @@ mod tests {
             got["lib/libc.so"].obj, got["lib/ld-musl-x86_64.so.1"].obj,
             "two files"
         );
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn sync_alias_refresh_keeps_ids_modes_and_unmodified_versions() {
+        let p = temp("sync-alias");
+        make_image(&p, KURA_DISK_BYTES, true, 1_000_000_000, &seed()).unwrap();
+        let mut files = sys_list();
+        files.reverse();
+        files.iter_mut().find(|f| f.path == "bin/cc").unwrap().mode = 0o750;
+        sync_sys(&p, &files, 2_000_000_000).unwrap();
+        assert_sys_is(&p, &files);
+        let before = tree(&p, "sys");
+        let refs = |items: &BTreeMap<String, Item>, left: &str, right: &str| {
+            let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
+            let vol = pool.volume("sys").unwrap().unwrap();
+            [left, right].map(|name| {
+                pool.file_reference(vol, items[name].obj, 0)
+                    .unwrap()
+                    .unwrap()
+            })
+        };
+        for (src, alias) in [
+            ("bin/tcc", "bin/cc"),
+            ("lib/libc.so", "lib/ld-musl-x86_64.so.1"),
+        ] {
+            let [a, b] = refs(&before, src, alias);
+            assert_eq!(a, b);
+            assert_eq!(a.1, 2);
+            assert_ne!(before[src].obj, before[alias].obj);
+        }
+        files.iter_mut().find(|f| f.path == "bin/cc").unwrap().data[0] ^= 0x55;
+        let report = sync_sys(&p, &files, 3_000_000_000).unwrap();
+        assert_eq!(report.written, 1);
+        assert_sys_is(&p, &files);
+        let after = tree(&p, "sys");
+        let [a, b] = refs(&after, "bin/tcc", "bin/cc");
+        assert_ne!(a.0, b.0);
+        assert_eq!((a.1, b.1), (1, 1));
+        for (name, old) in &before {
+            assert_eq!(old.obj, after[name].obj);
+            let generation = after[name].st.data_gen;
+            if name == "bin/cc" {
+                assert!(generation > old.st.data_gen);
+            } else {
+                assert_eq!(generation, old.st.data_gen);
+            }
+        }
+        assert!(check_image(&p).unwrap().is_clean());
         std::fs::remove_file(&p).unwrap();
     }
 

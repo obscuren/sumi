@@ -1,4 +1,4 @@
-# Kura Stage 5 B–D · Disk layout and ownership
+# Kura Stage 5 B–E · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -30,6 +30,7 @@ checks the entire range against one chunk of the matching kind.
 |---|---|---|
 | Pool, tree 2 | `(volume, 16, 0)` | Volume, 306 + name length. The 8-byte ID counter at volume 0 stays separate. |
 | Pool | `(volume, 18, local)` | Snapshot or deletion job, 384 bytes. At most 4,096 across the pool including jobs. |
+| Pool | `(volume, 25, reserved ID)` | One private clone prefix, 40 bytes. See [shared live data](#shared-live-data). |
 | Pool | `(volume, 50, 0)` | Removed volume, 128 bytes. Kind at 0, root at 8, cursor at 104. Padding zero. |
 | Retention, tree 3 per snapshot | `(birth, 20, address)` | 120 bytes. Owner GUID at 0, exclusive retirement commit at 16, pointer at 24. Both key fields must match the pointer. |
 | Volume, tree `256 + volume` | `(0, 5, address)` | 104 bytes. Reference count `u32` at 0, zero at 4..8, data pointer at 8. Count at least two. |
@@ -226,6 +227,73 @@ The allocator accounts for both copies of each metadata block.
   Physical faults can prevent progress. The combined reserve review
   across ordinary writers and quotas remains part of F.
 
+## Shared live data
+
+The first shared extent sets `CLONE_RO` (bit 3, value 8). Earlier writers
+must refuse the pool. At one owner the pointer in the file is sufficient.
+At two or more, the volume's `(0, 5, address)` row counts all distinct
+object IDs using that exact extent. That count includes private prefixes
+and detached ranges until the batch which removes each reference. It
+excludes other saved views. Each saved root carries its own immutable
+table from the instant of the cut. The checker reads the table before the
+object keys and verifies the counts independently in each view.
+
+Cloning requires a live regular file and a fresh name on its volume.
+A new file gets its own ID, owner, mode and generation. Inline values
+are copied. Holes stay absent. Data pointers are shared only whole,
+including BIG extents. A partial write or truncation replaces the
+affected extent privately. An overwrite, unlink, replacement or detached
+range drain must decrement first. Removing the second-to-last reference
+deletes the row. Only the last release enters the ordinary retention
+and pending decision. A removed volume drains detached ranges first.
+While counts remain, remove up to four keys per commit from the high
+end of the tree, keeping the count prefix reachable. After the last
+count disappears the normal post-order walk resumes.
+
+### Private publication
+
+One mount-local lease per pool identifies the current copy. At start
+close any dirty transaction. Capture the source identity and revision
+and check the full stat and destination before every batch. A concurrent
+writer can proceed. A changed source invalidates the copy before it
+can share more data. Only the copied prefix needs independent durable
+references. An uncopied suffix is never read through an old pointer.
+
+Each step admits up to sixteen extents, halving the batch under
+metadata pressure. The admission hook reports the intended logical
+size, creation owner, physical metadata allowance for this batch and
+whether this step publishes the name. The prefix uses a reserved
+object ID without a directory entry or inode. Its pool key is
+`(volume, 25, reserved ID)`. The 40-byte value has five `u64` fields.
+
+| Offset | Meaning |
+|---|---|
+| 0 | Source object ID, less than the reserved ID |
+| 8 | Source data generation |
+| 16 | Logical size in bytes |
+| 24 | Last copied extent's byte offset |
+| 32 | Count of copied extents |
+
+Publish each prefix, count changes and descriptor in the same commit.
+The final commit replaces the descriptor with the new inode and directory
+entry. A snapshot of this volume waits while private work is unsettled.
+A lost mount, lease expiry, cancellation or conflict leaves an invisible
+prefix. On the next available commit, detach it into the ordinary range
+queue and retire references in bounded transactions. A missing descriptor,
+an extent without a file or private owner, a forged count, or inconsistent
+pointers disallow writable recovery.
+
+### Space for release
+
+In a detached range a single count update can change a path and one
+sibling per level. Each replaced metadata block might need a new list
+entry. Add `2H × (1 + 2H) = 272` metadata credits to D's one-entry bound
+of 205. The first sharing transaction checks this additional headroom
+before mutation. Every subsequent normal metadata reservation keeps
+at least 477 credits free, including after remount. The allocator charges
+both stripes. This is a conservative floor for the shared transfer.
+F will review combined pressure across all writers and jobs.
+
 ## Roots and phases
 
 1. **Ordinary commit.** Start from the chosen slot and earlier retained
@@ -270,6 +338,6 @@ prevents an explicit rebuild. At open, every chunk requiring reconstruction
 is held fully allocated until proof is available. A held chunk cannot be
 allocated, released, wiped or republished from an incomplete map.
 
-Later milestones must specify additional records for staged work,
-accounting, notices and purge traces before enabling their writers.
+Later milestones must specify additional records for accounting,
+notices and purge traces before enabling their writers.
 Those states have no encoding admitted by this revision.

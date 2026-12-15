@@ -235,7 +235,7 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Whether volume `vol`'s tree holds any item of object `obj` (decision 42).
-    fn object_has_items(&mut self, vol: VolId, obj: u64) -> Result<bool, Error> {
+    pub(crate) fn object_has_items(&mut self, vol: VolId, obj: u64) -> Result<bool, Error> {
         let from = Key { obj, ty: 0, off: 0 };
         let to = Key {
             obj: obj.checked_add(1).ok_or(Error::NoSpace)?,
@@ -305,6 +305,50 @@ impl<D: Disk> Pool<D> {
         Ok(self.find_in(view, dir, name)?.0.map(|f| f.obj))
     }
 
+    pub(crate) fn clone_destination(
+        &mut self,
+        vol: VolId,
+        dir: ObjId,
+        name: &[u8],
+    ) -> Result<u64, Error> {
+        check_name(name)?;
+        self.dir_inode(vol, dir)?;
+        let (found, cookie) = self.find(vol, dir, name)?;
+        if found.is_some() {
+            return Err(Error::Exists);
+        }
+        cookie.ok_or(Error::NoSpace)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_clone(
+        &mut self,
+        vol: VolId,
+        dir: ObjId,
+        obj: ObjId,
+        cookie: u64,
+        name: &[u8],
+        owner: Owner,
+        size: u64,
+        now: u64,
+    ) -> Result<(), Error> {
+        let mut parent = self.dir_inode(vol, dir)?;
+        parent.mtime = now;
+        parent.ctime = now;
+        let mut inode = Inode::new(ObjKind::File, owner, 1, now);
+        inode.size = size;
+        self.create_in(
+            vol,
+            dir,
+            &parent,
+            obj,
+            self.vol(vol)?.next_obj,
+            &inode,
+            entry_key(dir, cookie),
+            name,
+        )
+    }
+
     /// Makes a file or a directory (`Symlink` is `Invalid` in stage 1) named `name` in `dir`,
     /// owned by `owner`, every time `now_ns`; the directory's `mtime` and `ctime` become
     /// `now_ns`. `Exists` if the name is taken.
@@ -362,7 +406,7 @@ impl<D: Disk> Pool<D> {
         parent.ctime = now_ns;
         let inode = Inode::new(kind, owner, nlink, now_ns);
         let obj = ObjId(obj);
-        self.reserve_volume(vol, Need::call(0, 0), 0, Purpose::Normal)?;
+        self.reserve_volume(vol, Need::call(0, 0), Default::default(), Purpose::Normal)?;
         let r = self.create_in(
             vol,
             dir,
@@ -421,13 +465,13 @@ impl<D: Disk> Pool<D> {
                 .nlink
                 .checked_sub(1)
                 .ok_or_else(|| bad_obj(vol, dir))?;
-            0
+            crate::data::Releases::default()
         } else {
             self.retirement_need(vol, found.obj, 0)?
         };
         parent.mtime = now_ns;
         parent.ctime = now_ns;
-        self.reserve_volume(vol, Need::call(0, extents), extents, Purpose::Freeing)?;
+        self.reserve_volume(vol, Need::call(0, extents.total), extents, Purpose::Freeing)?;
         let r = self.unlink_in(vol, dir, &parent, found);
         self.settled(r)
     }
@@ -481,7 +525,7 @@ impl<D: Disk> Pool<D> {
         let (dst, free) = self.find(vol, to_dir, to_name)?;
         let mut dst_dir = false;
         // A rename over a file frees it (and what it held); any other only adds.
-        let mut reserve = (Need::call(0, 0), Purpose::Normal, 0);
+        let mut reserve = (Need::call(0, 0), Purpose::Normal, Default::default());
         match dst {
             Some(d) if d.obj == src.obj => return Ok(()),
             Some(d) => {
@@ -496,7 +540,7 @@ impl<D: Disk> Pool<D> {
                     (true, true) => reserve.1 = Purpose::Freeing,
                     (false, false) => {
                         let extents = self.retirement_need(vol, d.obj, 0)?;
-                        reserve = (Need::call(0, extents), Purpose::Freeing, extents);
+                        reserve = (Need::call(0, extents.total), Purpose::Freeing, extents);
                     }
                 }
             }

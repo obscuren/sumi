@@ -37,8 +37,9 @@
 //!    identity of each connection is `ramfsd`'s rule (`Who::for_open`): the trusted stamp of
 //!    an open on a node connection, else the held connection's own. Root is not special: every
 //!    check is F1's (`sumi_ramfs::check_mode`). A connection reads or writes a file only if it
-//!    was opened by someone who might (`Opened.read`, `Opened.write`). Every changing call
-//!    goes through `Fs::with_room` (items 55 and 58). The memory rule: before each open and
+//!    was opened by someone who might (`Opened.read`, `Opened.write`). Ordinary mutations
+//!    go through `Fs::with_room` (items 55 and 58). Private clone batches reserve
+//!    space before mutation and commit individually. The memory rule: before each open and
 //!    each request `sumi_ramfs::needs_heap_room` names, the heap's room is probed
 //!    (`NO_SPACE` rather than an abort; also before a `GET_SLICE`). **Versions** (stage 4,
 //!    `versions.rs`; R88, R89): `GET_SNAPSHOT` (execute permission) answers the file's shared
@@ -88,6 +89,7 @@
 //! open, or the last commit failed.
 
 mod blk;
+mod cloning;
 #[cfg(target_os = "sumi")]
 mod conn;
 mod decide;
@@ -274,13 +276,12 @@ mod program {
     }
 
     impl Cadence {
-        /// Arms the timer for when the oldest change is `COMMIT_INTERVAL_NS` old (`at`, wall
-        /// time), on the monotonic clock.
+        /// Wake for the next commit (wall time) or clone expiry (monotonic).
         fn arm(&mut self, k: &Kurafsd, at: Option<u64>) {
-            let Some(at) = at else {
+            let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
+            let Some(deadline) = commit.into_iter().chain(k.copies.deadline()).min() else {
                 return;
             };
-            let deadline = clock_get().saturating_add(at.saturating_sub(now()));
             if self.watched && self.armed.is_some_and(|a| a <= deadline) {
                 return;
             }
@@ -523,6 +524,7 @@ mod program {
             versions,
             syncs: Vec::new(),
             stages: BTreeMap::new(),
+            copies: Default::default(),
             adopting: Vec::new(),
         };
         let mut cadence = Cadence {
@@ -560,6 +562,7 @@ mod program {
             if stopping {
                 return close(&mut k, &mut server);
             }
+            k.copies.expire(clock_get());
             // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
             // only if anything changed), shared by every `SYNC` drained.
             let syncs = std::mem::take(&mut k.syncs);

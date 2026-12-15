@@ -49,6 +49,93 @@ pub struct Opened {
     pub write: bool,
 }
 
+/// A single, non-transferable copy in the live tree. The directory
+/// connection grants lookup, not blanket write access.
+pub struct LiveCopy {
+    session: sumi_kurafs::CloneSession,
+    source: Node,
+    dir: Node,
+    who: Who,
+}
+
+impl<D: Disk> Fs<D> {
+    fn copy_access(
+        &mut self,
+        source: Node,
+        dir: Node,
+        who: &Who,
+    ) -> Result<(VolId, ObjId, ObjId), Status> {
+        let (vol, parent) = in_volume(dir, denied())?;
+        let (from, file) = in_volume(source, denied())?;
+        self.not_sealed(vol)?;
+        if self.volume_kind(vol)?.0 != VolumeKind::File {
+            return Err(denied());
+        }
+        if from != vol {
+            return Err(CROSS_DEVICE);
+        }
+        if self.check(who, source, want::READ)?.is_dir() {
+            return Err(invalid());
+        }
+        if !self.check(who, dir, want::WRITE | want::SEARCH)?.is_dir() {
+            return Err(NOT_DIR);
+        }
+        Ok((vol, file, parent))
+    }
+
+    /// The caller verifies the identity and restrictions of both connections.
+    pub fn begin_clone(
+        &mut self,
+        src: Opened,
+        dir: Node,
+        to: dir::cloning::CloneTo<'_>,
+        who: &Who,
+        now: u64,
+    ) -> Result<LiveCopy, Status> {
+        if !src.read || src.kind != kind::FILE {
+            return Err(denied());
+        }
+        path::check_name(to.name)?;
+        if to.mode & !dir::CREATE_MODE_BITS != 0 {
+            return Err(invalid());
+        }
+        let (vol, file, parent) = self.copy_access(src.node, dir, who)?;
+        let owner = Owner {
+            uid: who.uid,
+            gid: who.gid(),
+            mode: u32::from(to.mode),
+        };
+        let session = self
+            .pool
+            .begin_clone(vol, file, parent, to.name.as_bytes(), owner, now)
+            .map_err(status)?;
+        Ok(LiveCopy {
+            session,
+            source: src.node,
+            dir,
+            who: who.clone(),
+        })
+    }
+
+    /// Recheck both modes on every batch, including publication. The engine
+    /// itself revalidates the revision and the fresh name before admission.
+    pub fn advance_clone(
+        &mut self,
+        copy: &mut LiveCopy,
+        now: u64,
+        admit: impl FnOnce(sumi_kurafs::CloneBudget) -> Result<(), Error>,
+    ) -> Result<bool, Status> {
+        self.copy_access(copy.source, copy.dir, &copy.who)?;
+        let published = self
+            .pool
+            .advance_clone(&mut copy.session, now, admit)
+            .map_err(status)?;
+        self.changed = 0;
+        self.first_change = self.pool.has_background_work().then_some(now);
+        Ok(published.is_some())
+    }
+}
+
 /// A node's size, kind, owner, mode, time and ids (the file protocol's `Stat`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {

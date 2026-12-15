@@ -438,6 +438,52 @@ fn sealed_world() -> (World, Node) {
 }
 
 #[test]
+fn clone_rejects_sealed_service_cross_volume_and_overwrite() {
+    use sumi_proto::dir::cloning::CloneTo;
+    let (World { mut fs, tmp, .. }, sys) = sealed_world();
+    let who = root();
+    let src = fs.open(sys, "bin/tool", 0, 0, &who, NOW).unwrap();
+    let to = CloneTo {
+        token: 1,
+        mode: 0o640,
+        name: "dest",
+    };
+    assert_eq!(fs.begin_clone(src, sys, to, &who, NOW).err(), Some(DENIED));
+    assert_eq!(
+        fs.begin_clone(src, tmp, to, &who, NOW).err(),
+        Some(CROSS_DEVICE)
+    );
+    assert_eq!(
+        fs.begin_clone(src, Node::Homes, to, &who, NOW).err(),
+        Some(DENIED)
+    );
+    let regular = fs
+        .open(tmp, "dest", CREATE | WRITE, 0o600, &who, NOW)
+        .unwrap();
+    assert_eq!(
+        fs.begin_clone(regular, tmp, to, &who, NOW).err(),
+        Some(EXISTS)
+    );
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o700,
+    };
+    fs.pool_mut()
+        .create_volume("private", [88; 16], VolumeKind::Service, owner, NOW)
+        .unwrap();
+    let svc = fs.volume_root("private").unwrap();
+    let private = fs
+        .open(svc, "file", CREATE | WRITE, 0o600, &who, NOW)
+        .unwrap();
+    assert_eq!(
+        fs.begin_clone(private, svc, to, &who, NOW).err(),
+        Some(DENIED)
+    );
+    assert_eq!(fs.lookup(svc, "dest", &who), Err(NOT_FOUND));
+}
+
+#[test]
 fn sealed_open_for_change_denied() {
     let (World { mut fs, .. }, sys) = sealed_world();
     for who in [root(), test()] {

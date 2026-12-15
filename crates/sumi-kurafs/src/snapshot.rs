@@ -18,7 +18,7 @@ use alloc::{
 mod drain;
 #[cfg(test)]
 pub(crate) use drain::MAX_STEP_META;
-pub(crate) use drain::RangeWork;
+pub(crate) use drain::SHARED_STEP_META;
 pub use drain::{Removal, Retention};
 type Row = (u64, u64);
 const MAX_HOLDS: usize = 4096;
@@ -89,6 +89,7 @@ pub struct HoldToken {
 
 #[derive(Default)]
 pub(crate) struct History {
+    pub(crate) lease: alloc::sync::Weak<()>,
     pub(crate) catalogue: Catalogue,
     pub(crate) records: Records,
     writing: BTreeMap<Row, (drain::RangeWork, Tree)>,
@@ -101,6 +102,7 @@ pub(crate) struct History {
 
 #[derive(Default)]
 pub(crate) struct Records {
+    pub(crate) stage: Option<crate::clone::Stage>,
     sets: BTreeMap<Guid, (u64, [u8; 32])>,
     removals: BTreeMap<Guid, drain::Receipt>,
     pub(crate) ranges: BTreeMap<Row, drain::RangeWork>,
@@ -602,9 +604,30 @@ impl<D: Disk> Pool<D> {
         &mut self,
         vol: VolId,
         mut need: Need,
-        extents: u64,
+        releases: crate::data::Releases,
         purpose: Purpose,
     ) -> Result<(), Error> {
+        if releases.shared > 0 {
+            // Each decrement can dirty a path and one sibling per level.
+            let height = self
+                .vol(vol)?
+                .disk_root
+                .map_or(1, |r| u64::from(r.level) + 1);
+            let extra = (2 * height)
+                .checked_mul(releases.shared)
+                .ok_or(Error::NoSpace)?;
+            need.meta = need.meta.checked_add(extra).ok_or(Error::NoSpace)?;
+        }
+        let need = self.volume_need(vol, need, releases.total)?;
+        self.reserve(need, purpose)
+    }
+
+    pub(crate) fn volume_need(
+        &self,
+        vol: VolId,
+        mut need: Need,
+        extents: u64,
+    ) -> Result<Need, Error> {
         if let Some((_, s)) = self
             .history
             .catalogue
@@ -638,7 +661,7 @@ impl<D: Disk> Pool<D> {
                 .ok_or(Error::NoSpace)?;
             need.meta = need.meta.checked_add(extra).ok_or(Error::NoSpace)?;
         }
-        self.reserve(need, purpose)
+        Ok(need)
     }
 
     pub(crate) fn has_history(&self, vol: VolId) -> bool {

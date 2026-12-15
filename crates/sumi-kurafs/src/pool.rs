@@ -218,7 +218,8 @@ use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::data::Dirt;
 use crate::format::history::{
-    SNAPSHOT_RO, TY_HOLD, TY_RANGE, TY_REMOVAL, TY_SET, WORK_RO, clear_fence, fence_blocks,
+    CLONE_RO, SNAPSHOT_RO, TY_HOLD, TY_RANGE, TY_REMOVAL, TY_SET, TY_STAGE, WORK_RO, clear_fence,
+    fence_blocks,
 };
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
@@ -245,7 +246,7 @@ use alloc::vec::Vec;
 
 /// Active sets and resumable work are writable. B's inspection-only
 /// fixtures remain fenced, including the experimental clone counts.
-pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO | WORK_RO;
+pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO | WORK_RO | CLONE_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -647,6 +648,9 @@ impl<D: Disk> Pool<D> {
             events: Vec::new(),
         };
         let unreadable = pool.load(&slot).map_err(open_err)?;
+        if slot.ro_compat & CLONE_RO != 0 {
+            pool.store.space_mut().shared_floor();
+        }
         if mode == Mode::ReadWrite && slot.ro_compat & KNOWN_RO_COMPAT != 0 {
             pool.validate_history_before_write(&unreadable)
                 .map_err(open_err)?;
@@ -765,6 +769,12 @@ impl<D: Disk> Pool<D> {
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
                             TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
                                 records.add_work(*k, v).map_err(w)?
+                            }
+                            TY_STAGE
+                                if slot.ro_compat & CLONE_RO != 0 && records.stage.is_none() =>
+                            {
+                                records.stage =
+                                    Some(crate::clone::Stage::decode(*k, v).map_err(w)?);
                             }
                             TY_SET | TY_HOLD if slot.ro_compat & SNAPSHOT_RO != 0 => {
                                 records.add(*k, v).map_err(w)?

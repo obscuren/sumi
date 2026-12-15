@@ -201,6 +201,7 @@ struct Stalled {
 pub(crate) struct Volumes {
     pub(crate) live: BTreeMap<u64, Vol>,
     dead: BTreeMap<u64, Dead>,
+    updating: BTreeMap<u64, Tree>,
     /// The id the next volume gets (0 stands for 1).
     next_id: u64,
     /// The commit whose volume phase walked the dead volumes (a retried phase walks once).
@@ -427,6 +428,7 @@ pub(crate) enum Named {
         id: u64,
         root: BlockPtr,
         cursor: Key,
+        kind: VolumeKind,
     },
 }
 
@@ -479,6 +481,7 @@ pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind>
             id: k.obj,
             root: d.root,
             cursor: d.cursor,
+            kind: d.kind,
         }),
         Some(VolumeItem::Counter(_)) | None => None,
     })
@@ -686,6 +689,9 @@ impl<D: Disk> Pool<D> {
     /// its blocks are released by the commits after the next one (module header).
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
+        if self.stage_on(vol) {
+            return Err(Error::Busy);
+        }
         if self.has_history(vol) {
             return Err(Error::Exists);
         }
@@ -845,7 +851,115 @@ impl<D: Disk> Pool<D> {
                 self.retire_volume(VolId(id), p, n, wipe)?;
             }
         }
-        self.free_dead(n)
+        self.free_dead(n)?;
+        self.write_dead_counts(n)
+    }
+
+    // Detached ranges may outlive the name of their volume. Their
+    // ownership changes must still update its last reference table.
+    pub(crate) fn drop_reference(&mut self, vol: VolId, ptr: BlockPtr) -> Result<bool, Error> {
+        if self.ro_compat & crate::format::history::CLONE_RO == 0 {
+            return Ok(false);
+        }
+        let tree = if let Some(v) = self.vols.live.get_mut(&vol.0) {
+            &mut v.tree
+        } else {
+            let d = self.vols.dead.get(&vol.0).ok_or(Error::Invalid)?;
+            if d.cursor != CURSOR_START {
+                return Err(Error::Invalid);
+            }
+            let tree = tree_id(vol.0)?;
+            self.vols
+                .updating
+                .entry(vol.0)
+                .or_insert_with(|| Tree::open(tree, d.root))
+        };
+        crate::clone::decrement(tree, &mut self.cache, &mut self.store, ptr)
+    }
+
+    /// Keep the count prefix reachable while consuming a shared dead
+    /// tree from its high end. Once there are no counts the ordinary
+    /// post-order walk can take over. No already released child is read.
+    fn consume_shared_dead(&mut self, id: u64, d: &Dead, n: u64) -> Result<bool, Error> {
+        if d.kind == VolumeKind::Service
+            || d.cursor != CURSOR_START
+            || self.ro_compat & crate::format::history::CLONE_RO == 0
+        {
+            return Ok(false);
+        }
+        let mut tree = Tree::open(tree_id(id)?, d.root);
+        let first = crate::clone::key(0);
+        let after = Key {
+            ty: first.ty + 1,
+            ..first
+        };
+        if tree
+            .range(&mut self.cache, &mut self.store, &first, &after, 1)?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        // A rightmost path and up to four decrement paths, with siblings.
+        let need = Need {
+            meta: 10 * (u64::from(d.root.level) + 1) + 2 * crate::format::MAX_HEIGHT as u64,
+            data: 0,
+        };
+        if let Err(e) = self.reserve(need, Purpose::Freeing) {
+            if e != Error::NoSpace {
+                return Err(e);
+            }
+            self.events.push(Event::WorkDeferred {
+                volume: VolId(id),
+                metadata: need.meta,
+            });
+            return Ok(true);
+        }
+        for _ in 0..4 {
+            let Some(k) = tree.last_key(&mut self.cache, &mut self.store)? else {
+                break;
+            };
+            if k.obj == 0 {
+                return Err(Error::Invalid);
+            }
+            let raw = tree
+                .remove(&mut self.cache, &mut self.store, &k)?
+                .ok_or(Error::Invalid)?;
+            if k.ty == crate::format::TY_EXTENT {
+                let p = crate::data::decode_extent(k.off, &raw)
+                    .map_err(|why| crate::pool::damaged(d.root.addr, why))?;
+                if !crate::clone::decrement(&mut tree, &mut self.cache, &mut self.store, p)? {
+                    self.retire(p, n, false)?;
+                }
+            }
+        }
+        self.vols.updating.insert(id, tree);
+        Ok(true)
+    }
+
+    fn write_dead_counts(&mut self, n: u64) -> Result<(), Error> {
+        while let Some((&id, tree)) = self.vols.updating.iter_mut().next() {
+            let mut freed = Vec::new();
+            let root = tree.write_dirty(
+                &mut self.cache,
+                &mut self.store,
+                n,
+                &mut freed,
+                Purpose::Freeing,
+            )?;
+            let d = self.vols.dead.get_mut(&id).ok_or(Error::Invalid)?;
+            d.root = root;
+            self.pool_tree.insert(
+                &mut self.cache,
+                &mut self.store,
+                dead_key(id),
+                &encode_dead(d),
+            )?;
+            for p in freed {
+                self.retire(p, n, false)?;
+            }
+            self.vols.updating.remove(&id);
+        }
+        Ok(())
     }
 
     /// Releases up to the budget of one dead volume's blocks in commit `n`, once per commit. Only
@@ -867,6 +981,7 @@ impl<D: Disk> Pool<D> {
         self.vols.walked = Some(n);
         let Some((&id, d)) = self.vols.dead.iter().find(|(id, d)| {
             d.removed_in < n
+                && !self.vols.updating.contains_key(*id)
                 && self
                     .history
                     .records
@@ -878,6 +993,9 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         };
         let d = d.clone();
+        if self.consume_shared_dead(id, &d, n)? {
+            return Ok(());
+        }
         // The nodes stopped before at this cursor in `DEAD_IO_TRIES` commits: given up.
         let give_up: Vec<u64> = match &self.vols.stalled {
             Some(s) if (s.vol, s.cursor) == (id, d.cursor) => s

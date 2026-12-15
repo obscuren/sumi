@@ -867,6 +867,42 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
     )
 }
 
+/// Boot the same disposable disk after changing just the compiler alias.
+/// A trailing byte changes the version while preserving the ELF segments.
+/// Compare all image bytes and modes read-only before and after the edit.
+fn alias_reboot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let path = place.root.join(&place.files.disk);
+    let mut files = image.sys().ok_or("missing /sys")?.to_vec();
+    kura::check_sys_files(&path, &files)?;
+    let cc = files
+        .iter_mut()
+        .find(|f| f.path == "bin/cc")
+        .ok_or("missing cc")?;
+    cc.data.push(0);
+    let update = kura::sync_sys(&path, &files, kura::now_ns())?;
+    if update.written != 1 || update.removed != 0 {
+        return Err(format!("compiler alias refresh: {update:?}"));
+    }
+    image::assemble(place.root, image, "", None, &place.files)?;
+    qemu::run_until(
+        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        &[
+            KURAFSD_SERVING,
+            qemu::Step::Seen {
+                tag: "init",
+                text: NORMAL_SECOND_STAGE,
+            },
+            LOGIN_PROMPT,
+        ],
+        &fail_on(NORMAL_BOOT_FAIL_ON),
+        false,
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )?;
+    kura::check_sys_files(&path, &files)
+}
+
 /// Makes the boot's disk at `path` [`kura::KURA_DISK_BYTES`] of zeros (sparse): no GPT, no
 /// pool, for [`NORMAL_NOPOOL_BOOT`].
 fn zero_disk(path: &Path) -> Result<(), String> {
@@ -7834,7 +7870,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
     } = images;
     let mut boots = vec![
         boot(root, live, "normal".into(), normal, move |_, place, o| {
-            match normal_boot_check(place, normal) {
+            match normal_boot_check(place, normal).and_then(|()| alias_reboot_check(place, normal)) {
                 Ok(()) => o.pass("xtask: normal boot check passed".into()),
                 Err(e) => o.fail(format!("xtask: normal boot check failed: {e}")),
             }

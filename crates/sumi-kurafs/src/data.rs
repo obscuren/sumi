@@ -191,7 +191,7 @@ fn copy_overlap(out: &mut [u8], at: u64, src_at: u64, src: &[u8]) {
     }
 }
 
-fn inline_key(obj: ObjId) -> Key {
+pub(crate) fn inline_key(obj: ObjId) -> Key {
     Key {
         obj: obj.0,
         ty: TY_INLINE,
@@ -199,8 +199,16 @@ fn inline_key(obj: ObjId) -> Key {
     }
 }
 
+/// Pending-list and clone-table reservations have different costs. Only
+/// count table changes made by this call, never a later range transfer.
+#[derive(Default)]
+pub(crate) struct Releases {
+    pub(crate) total: u64,
+    pub(crate) shared: u64,
+}
+
 const DIRECT: usize = 32;
-fn extent_key(obj: ObjId, off: u64) -> Key {
+pub(crate) fn extent_key(obj: ObjId, off: u64) -> Key {
     Key {
         obj: obj.0,
         ty: TY_EXTENT,
@@ -209,7 +217,7 @@ fn extent_key(obj: ObjId, off: u64) -> Key {
 }
 
 /// The key just past every extent of `obj`.
-fn extents_end(obj: ObjId) -> Key {
+pub(crate) fn extents_end(obj: ObjId) -> Key {
     Key {
         obj: obj.0,
         ty: TY_EXTENT + 1,
@@ -482,12 +490,8 @@ impl<D: Disk> Pool<D> {
         self.stage_inline(&mut st)?;
         self.stage_write(&mut st, offset, end)?;
         let size = inode.size.max(end);
-        self.reserve_volume(
-            vol,
-            self.need(&st, None, 0),
-            st.gone.len() as u64,
-            Purpose::Normal,
-        )?;
+        let releases = self.staged_releases(&st)?;
+        self.reserve_volume(vol, self.need(&st, None, 0), releases, Purpose::Normal)?;
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;
@@ -519,21 +523,19 @@ impl<D: Disk> Pool<D> {
             self.stage_inline(&mut st)?;
             self.stage_end(&mut st, size)?;
             // What it lets go of: the extents from the new end on, and the one holding the end.
-            let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
-            let past = self.retirement_need(vol, obj, size)?;
-            let need = self.need(&st, Some(size), past.saturating_add(held));
-            self.reserve_volume(vol, need, past.saturating_add(held), Purpose::Freeing)?;
+            let mut releases = self.retirement_need(vol, obj, size)?;
+            let held = self.staged_releases(&st)?;
+            releases.total += held.total;
+            releases.shared += held.shared;
+            let need = self.need(&st, Some(size), releases.total);
+            self.reserve_volume(vol, need, releases, Purpose::Freeing)?;
             Some(size)
         } else {
             if size > INLINE_MAX as u64 {
                 self.stage_inline(&mut st)?;
             }
-            self.reserve_volume(
-                vol,
-                self.need(&st, None, 0),
-                st.gone.len() as u64,
-                Purpose::Normal,
-            )?;
+            let releases = self.staged_releases(&st)?;
+            self.reserve_volume(vol, self.need(&st, None, 0), releases, Purpose::Normal)?;
             None
         };
         inode.size = size;
@@ -544,6 +546,20 @@ impl<D: Disk> Pool<D> {
         self.settled(r)
     }
 
+    fn shared_pointer(&mut self, vol: VolId, p: BlockPtr) -> Result<bool, Error> {
+        Ok(self.ro_compat & crate::format::history::CLONE_RO != 0
+            && self.vget(vol, &crate::clone::key(p.addr))?.is_some())
+    }
+
+    fn staged_releases(&mut self, st: &Stage) -> Result<Releases, Error> {
+        let mut releases = Releases::default();
+        for p in st.gone.iter().filter_map(|(_, p)| *p) {
+            releases.total += 1;
+            releases.shared += u64::from(self.shared_pointer(st.vol, p)?);
+        }
+        Ok(releases)
+    }
+
     /// Probe one leaf's worth, independent of file length. Oversized
     /// operations split two paths instead of reserving a pending list
     /// proportional to the whole file.
@@ -552,20 +568,28 @@ impl<D: Disk> Pool<D> {
         vol: VolId,
         obj: ObjId,
         from: u64,
-    ) -> Result<u64, Error> {
-        let count = self
-            .frange(
-                vol,
-                obj,
-                &extent_key(obj, from),
-                &extents_end(obj),
-                DIRECT + 1,
-            )?
-            .len();
-        if count > DIRECT {
+    ) -> Result<Releases, Error> {
+        let items = self.frange(
+            vol,
+            obj,
+            &extent_key(obj, from),
+            &extents_end(obj),
+            DIRECT + 1,
+        )?;
+        let mut releases = Releases {
+            total: items.len() as u64,
+            shared: 0,
+        };
+        if items.len() > DIRECT {
             self.admit_range()?;
+        } else if self.ro_compat & crate::format::history::CLONE_RO != 0 {
+            for (k, v) in items {
+                if let Ok(p) = decode_extent(k.off, &v) {
+                    releases.shared += u64::from(self.shared_pointer(vol, p)?);
+                }
+            }
         }
-        Ok(count as u64)
+        Ok(releases)
     }
 
     pub(crate) fn release_tail(&mut self, vol: VolId, obj: ObjId, from: u64) -> Result<(), Error> {
@@ -778,6 +802,9 @@ impl<D: Disk> Pool<D> {
             .releasable(ChunkKind::Data, p.addr, p.blocks)
         {
             self.events.push(Event::DataSkipped { addr: p.addr });
+            return Ok(());
+        }
+        if !wipe && self.drop_reference(vol, p)? {
             return Ok(());
         }
         self.retire_volume(vol, p, commit, wipe)

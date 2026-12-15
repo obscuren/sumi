@@ -144,6 +144,12 @@ impl Records {
         commit: u64,
     ) -> Result<(), DamageKind> {
         let bad = DamageKind::Decode;
+        if let Some(s) = self.stage {
+            let v = vs.live.get(&s.vol.0).ok_or(bad)?;
+            if v.kind == VolumeKind::Service || s.obj.0 >= v.next_obj {
+                return Err(bad);
+            }
+        }
         for (&(v, _), r) in &self.ranges {
             if vs.range_kind(v, r.retired).is_none()
                 || r.obj == 0
@@ -221,6 +227,10 @@ const POOL_PATHS: u64 = 3 * (2 * H + 1);
 const WORK_BLOCKS: u64 = 2 * (H + POOL_PATHS + 2 * H + 2);
 /// Maximum one-entry request, including an old range spine.
 pub(crate) const MAX_STEP_META: u64 = H + POOL_PATHS + 2 * H * (H + 1) + 2;
+/// In addition to the range path, a shared reference can dirty a
+/// decrement path and one sibling per level. Each replaced block can
+/// itself need insertion in the newest saved view's list.
+pub(crate) const SHARED_STEP_META: u64 = MAX_STEP_META + 2 * H * (1 + 2 * H);
 /// Per-entry accounting for the trusted engine at a committed generation.
 /// A manual cut still being removed reserves its share until settlement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,12 +329,14 @@ impl<D: Disk> Pool<D> {
                 .range(keys.clone())
                 .next()
                 .is_some()
+            || self.stage_on(v)
             || self.history.writing.range(keys).next().is_some()
     }
 
     /// True even on a freshly recovered mount with no foreground changes.
     pub fn has_background_work(&self) -> bool {
-        !self.history.records.ranges.is_empty()
+        self.abandoned()
+            || !self.history.records.ranges.is_empty()
             || self
                 .history
                 .catalogue
@@ -474,6 +486,9 @@ impl<D: Disk> Pool<D> {
     // Runs once per transaction, before write_trees can retry. A snapshot
     // drain always precedes a later range detached on the same volume.
     pub(crate) fn step_work(&mut self, n: u64) -> Result<(), Error> {
+        if self.reap_stage()? {
+            return Ok(());
+        }
         let removals = self.history.catalogue.rows.iter().filter_map(|(&row, s)| {
             let d = s.drain?;
             let start = self
@@ -550,6 +565,22 @@ impl<D: Disk> Pool<D> {
             let inserts = limit as u64 + if range { height } else { 0 };
             let meta = height + POOL_PATHS + dest.map_or(0, |h| 2 * h * inserts + 2);
             if limit == 1 && meta > MAX_STEP_META {
+                return Err(Error::Invalid);
+            }
+            let extra = if range && self.ro_compat & CLONE_RO != 0 {
+                let depth = self
+                    .vols
+                    .live
+                    .get(&row.0)
+                    .and_then(|v| v.disk_root)
+                    .map_or(H, |p| u64::from(p.level) + 1);
+                let paths = 2 * depth * limit as u64;
+                paths + dest.map_or(0, |h| 2 * h * paths)
+            } else {
+                0
+            };
+            let meta = meta + extra;
+            if limit == 1 && meta > SHARED_STEP_META {
                 return Err(Error::Invalid);
             }
             let need = Need { meta, data: 0 };
@@ -656,7 +687,9 @@ impl<D: Disk> Pool<D> {
             if !work.accepts(k) || p.birth >= work.retired {
                 return Err(bad);
             }
-            self.retire_at(vol, p, n, wipe, work.retired)?;
+            if wipe || !self.drop_reference(vol, p)? {
+                self.retire_at(vol, p, n, wipe, work.retired)?;
+            }
         }
         if batch.done {
             for p in tree.finish_empty(&mut self.cache)? {

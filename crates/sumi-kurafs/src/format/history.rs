@@ -1,6 +1,6 @@
 //! Stage 5 catalogue values. Disk integers are little-endian. Fixed-size arrays
 //! keep all accesses below checked lengths, including the variable label tail.
-//! Writers advertise active sets and resumable work separately. The
+//! Writers advertise active sets, resumable work and sharing separately. The
 //! original HISTORY_RO fixtures remain inspection-only.
 //! Writers must supply fresh nonzero GUIDs from `sumi_rt::random_get` or
 //! the host OS, and fail if entropy or a checked counter increment fails.
@@ -21,7 +21,9 @@ pub const HISTORY_RO: u64 = 1;
 /// unknown pool items and cannot open these slots for writing.
 pub const SNAPSHOT_RO: u64 = 2;
 pub const WORK_RO: u64 = 4;
-pub const HISTORY_BITS: u64 = HISTORY_RO | SNAPSHOT_RO | WORK_RO;
+pub const CLONE_RO: u64 = 8;
+pub const TY_STAGE: u8 = 25;
+pub const HISTORY_BITS: u64 = HISTORY_RO | SNAPSHOT_RO | WORK_RO | CLONE_RO;
 pub const TY_REMOVAL: u8 = 23;
 pub const TY_RANGE: u8 = 24;
 pub const TY_SET: u8 = 21;

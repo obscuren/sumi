@@ -64,7 +64,7 @@ fn remove(p: &mut P, id: SnapshotId) -> Removal {
     p.remove_snapshot(id, 501, [180 + id.number as u8; 16], S)
         .unwrap()
 }
-fn drain(p: &mut P, bound: usize) {
+pub(super) fn drain(p: &mut P, bound: usize) {
     for _ in 0..bound {
         if !p.has_background_work() {
             break;
@@ -77,6 +77,13 @@ fn drain(p: &mut P, bound: usize) {
 
 #[test]
 fn three_cuts_every_order_and_first_reallocation() {
+    orders(false)
+}
+#[test]
+fn three_cuts_with_a_live_clone() {
+    orders(true)
+}
+fn orders(shared: bool) {
     for order in [
         [1, 0, 2],
         [0, 1, 2],
@@ -88,13 +95,19 @@ fn three_cuts_every_order_and_first_reallocation() {
         let mut p = fresh();
         let (v, f) = add(&mut p, 1, VolumeKind::File);
         let mut ids = Vec::new();
-        // D models the final live reference. E adds the second live name.
+        let mut current = f;
         for (i, birth) in [10, 13, 16, 19].into_iter().enumerate() {
             tick_to(&mut p, birth - 1);
-            p.write(v, f, i as u64 * PAGE, &[birth as u8; BLOCK], S)
+            if shared && i == 3 {
+                p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+            }
+            p.write(v, current, i as u64 * PAGE, &[birth as u8; BLOCK], S)
                 .unwrap();
             tick_to(&mut p, birth);
             if i < 3 {
+                if shared && birth == 16 {
+                    current = p.clone_file(v, f, ROOT_OBJ, b"b", ROOT, S).unwrap();
+                }
                 tick_to(&mut p, birth + 1);
                 ids.push(if i == 0 {
                     save(&mut p, v, 12)
@@ -104,7 +117,7 @@ fn three_cuts_every_order_and_first_reallocation() {
             }
         }
         let extents: Vec<_> = p
-            .file_extents(v, f)
+            .file_extents(v, current)
             .unwrap()
             .into_iter()
             .map(|(_, ptr)| ptr)
@@ -115,7 +128,11 @@ fn three_cuts_every_order_and_first_reallocation() {
         );
         let first = extents[0];
         let physical = copies(&p, &first)[0];
-        p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+        if shared {
+            assert_eq!(p.file_reference(v, current, 0), Ok(Some((first, 1))));
+        }
+        p.unlink(v, ROOT_OBJ, if shared { b"b" } else { b"a" }, S)
+            .unwrap();
         tick_to(&mut p, 20);
         assert_eq!(owner(&mut p, v, first), Some((3, 20)));
         let mut live = [true; 3];
@@ -130,6 +147,10 @@ fn three_cuts_every_order_and_first_reallocation() {
             live[which] = false;
             assert_eq!(p.open_snapshot(ids[which]).err(), Some(Error::NotFound));
             clean(&mut p, "tombstone");
+            if shared {
+                let reached = crate::tests::pool::verify_with_history(p.disk_mut());
+                crate::tests::pool::allocation_matches(&p, &reached, "tombstone with shared data");
+            }
             if which == 0 && start.finished.is_none() {
                 let (list, _) = owner(&mut p, v, first).unwrap();
                 let charge = p.retention(ids[(list - 1) as usize], first).unwrap();
@@ -164,6 +185,9 @@ fn three_cuts_every_order_and_first_reallocation() {
                         *expected = Some((ids[i].number, 20));
                     }
                     saved(&mut p, &r, b"a", f, &data);
+                    if shared && i == 2 {
+                        saved(&mut p, &r, b"b", current, &data);
+                    }
                 }
             }
             for (j, &ptr) in extents.iter().enumerate() {
@@ -231,7 +255,7 @@ fn three_cuts_every_order_and_first_reallocation() {
         }
         let reused = reused.expect("allocator did not reuse the original block");
         std::println!(
-            "order={order:?} logical={} physical={physical} birth=10 retained=20 pending={transfer} free={free} reuse={reused}",
+            "shared={shared} order={order:?} logical={} physical={physical} birth=10 retained=20 pending={transfer} free={free} reuse={reused}",
             first.addr
         );
         clean(&mut reopen(p), "after reuse");
@@ -311,7 +335,7 @@ fn pins_holds_partial_sets_empty_lists_and_replays() {
     clean(&mut p, "partial set");
 }
 
-fn sparse(p: &mut P, v: VolId, f: ObjId, start: u64, pages: u64) {
+pub(super) fn sparse(p: &mut P, v: VolId, f: ObjId, start: u64, pages: u64) {
     for i in 0..pages {
         p.write(v, f, start + i * 2 * PAGE, &[(i % 251 + 1) as u8; BLOCK], S)
             .unwrap();
