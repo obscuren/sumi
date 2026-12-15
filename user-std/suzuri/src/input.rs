@@ -13,6 +13,8 @@ use sumi_term::{
 pub enum Shortcut {
     Copy,
     Paste,
+    Select,
+    Middle,
 }
 impl Pane {
     /// One event can yield either a text edit or a control sequence.
@@ -31,7 +33,13 @@ impl Pane {
             if let Some(p) = k.position {
                 match (k.kind, k.code, k.value) {
                     (BUTTON, 1, 1) => self.start(term, p),
-                    (BUTTON, 1, 0) => self.extend(term, p, true),
+                    (BUTTON, 1, 0) if self.dragging => {
+                        self.extend(term, p, true);
+                        if self.selection.is_some_and(|(a, b)| a != b) {
+                            shortcut = Some(Shortcut::Select);
+                        }
+                    }
+                    (BUTTON, 3, 1) if k.mods == 0 => shortcut = Some(Shortcut::Middle),
                     (MOTION, SCROLL, v) => self.scroll(term, v.saturating_mul(-3)),
                     (MOTION, _, _) => self.extend(term, p, false),
                     _ => (),

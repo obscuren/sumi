@@ -103,6 +103,9 @@ struct Clipboard {
     issuer: sumi_proto::Stamp,
     action: Option<Shortcut>,
     offer: Option<String>,
+    primary: bool,
+    version: u64,
+    selection: Option<String>,
     proposed: Option<String>,
     paste: Option<u64>,
 }
@@ -118,6 +121,9 @@ impl Clipboard {
             issuer,
             action: None,
             offer: None,
+            primary: false,
+            version: 0,
+            selection: None,
             proposed: None,
             paste: None,
         })
@@ -133,6 +139,10 @@ impl Clipboard {
                 };
                 self.proposed = Some(text);
                 Purpose::Copy
+            }
+            Some(Shortcut::Middle) if self.primary && self.paste.is_none() => {
+                self.paste = Some(g.epoch);
+                Purpose::Primary
             }
             Some(Shortcut::Paste) if self.paste.is_none() => {
                 self.paste = Some(g.epoch);
@@ -151,6 +161,21 @@ impl Clipboard {
         let (_, m) = channel::receive(raw(&self.channel), Some(self.issuer), deadline_after(WAIT))
             .map_err(bad)?;
         match m {
+            Primary(on) => {
+                self.primary = on;
+                self.selection = None
+            }
+            FetchPrimary(id, v) => {
+                if let Some(text) = self
+                    .selection
+                    .as_ref()
+                    .filter(|_| self.primary && self.version == v)
+                {
+                    self.send(Data(id, text.clone()))?
+                } else {
+                    self.send(Denied)?
+                }
+            }
             Fetch(id) => {
                 if let Some(s) = &self.offer {
                     self.send(Data(id, s.clone()))?
@@ -271,6 +296,14 @@ pub fn run() -> Result<(), Error> {
                     }
                     let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
                     tty.apply(out);
+                    if action == Some(Shortcut::Select)
+                        && clip.primary
+                        && let Some(s) = pane.selected(&tty.term)
+                    {
+                        clip.version = clip.version.checked_add(1).ok_or(Error::Invalid)?;
+                        clip.selection = Some(s);
+                        clip.send(Message::Selected(clip.version))?;
+                    }
                     clip.action = action;
                 }
                 Event::Gesture(g) if Some(g.epoch) == focus && !app.prepared() => {

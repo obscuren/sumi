@@ -128,7 +128,7 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
             && dirty
             && pending.is_none()
             && let Some(serial) = config
-            && w.prepare(serial)?
+            && w.prepare_single(serial)?
             && let Some(mut f) = w.frame()
         {
             state

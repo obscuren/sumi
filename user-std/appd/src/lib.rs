@@ -12,6 +12,7 @@ pub mod notices;
 pub mod picker;
 pub mod policy;
 pub mod programs;
+pub mod settings;
 pub mod terminal;
 pub mod termination;
 pub mod tray;

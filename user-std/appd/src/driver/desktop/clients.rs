@@ -41,15 +41,36 @@ struct Pending {
 pub(in crate::driver) struct Clients {
     clients: BTreeMap<Instance, Client>,
     transfers: Session,
+    primary: bool,
+    selection: Option<(Peer, u64)>,
     pending: Option<Pending>,
 }
 impl Clients {
     pub(super) fn new(session: u64, user: u32) -> Result<Self, Error> {
         Ok(Self {
             clients: Default::default(),
+            primary: false,
+            selection: None,
             transfers: Session::new(session, user).map_err(|_| Error::Invalid)?,
             pending: None,
         })
+    }
+    pub(super) fn primary(&mut self, enabled: bool) {
+        if enabled == self.primary {
+            return;
+        }
+        self.primary = enabled;
+        self.selection = None;
+        if self
+            .pending
+            .is_some_and(|p| p.ticket.offer.slot == Slot::Primary)
+        {
+            self.cancel()
+        }
+        self.transfers.primary(enabled);
+        for c in self.clients.values() {
+            let _ = c.send(Clip::Primary(enabled));
+        }
     }
     pub(super) fn attach(
         &mut self,
@@ -82,6 +103,9 @@ impl Clients {
         };
         c.arm()?;
         c.send(Clip::Start(i.session))?;
+        if self.primary {
+            c.send(Clip::Primary(true))?
+        }
         self.clients.insert(i, c);
         Ok(())
     }
@@ -105,6 +129,9 @@ impl Clients {
                 .is_some_and(|p| p.src == c.peer || p.dst == c.peer)
             {
                 self.cancel()
+            }
+            if self.selection.is_some_and(|(owner, _)| owner == c.peer) {
+                self.selection = None;
             }
             self.transfers.disconnect(c.peer);
         }
@@ -176,13 +203,42 @@ impl Clients {
     fn message(&mut self, peer: Peer, child: &ChildJob, m: Clip) -> Result<(), Error> {
         use Clip::*;
         match m {
+            Selected(v) => {
+                let q = sumi_proto::window::admission::Evidence {
+                    purpose: Purpose::Active,
+                    epoch: 0,
+                    serial: 0,
+                };
+                if !self.primary || child.exchange(q, deadline_after(500_000_000)).is_err() {
+                    return Ok(());
+                }
+                if self
+                    .pending
+                    .is_some_and(|p| p.ticket.offer.slot == Slot::Primary)
+                {
+                    self.cancel()
+                }
+                if self
+                    .transfers
+                    .offer(peer, Slot::Primary, vec![Format::Text], false)
+                    .is_ok()
+                {
+                    self.selection = Some((peer, v));
+                }
+                Ok(())
+            }
             Input(q) => {
                 if child.exchange(q, deadline_after(500_000_000)).is_err() {
                     return self.send(peer, Denied);
                 }
                 match q.purpose {
                     Purpose::Copy => {
-                        self.cancel();
+                        if self
+                            .pending
+                            .is_some_and(|p| p.ticket.offer.slot == Slot::Clipboard)
+                        {
+                            self.cancel()
+                        }
                         let Ok(o) =
                             self.transfers
                                 .offer(peer, Slot::Clipboard, vec![Format::Text], false)
@@ -191,9 +247,14 @@ impl Clients {
                         };
                         self.send(peer, Offered(o.serial))
                     }
-                    Purpose::Paste if self.pending.is_none() => {
+                    Purpose::Paste | Purpose::Primary if self.pending.is_none() => {
+                        let gesture = if q.purpose == Purpose::Primary {
+                            Gesture::Middle
+                        } else {
+                            Gesture::Paste
+                        };
                         let now = clock_get();
-                        let Ok((o, _)) = self.transfers.gesture(peer, Gesture::Paste, now) else {
+                        let Ok((o, _)) = self.transfers.gesture(peer, gesture, now) else {
                             return self.send(peer, Denied);
                         };
                         let Ok(t) =
@@ -212,7 +273,17 @@ impl Clients {
                             until: now.saturating_add(2_000_000_000),
                             delivered: false,
                         });
-                        if self.send(src, Fetch(t.serial)).is_err() {
+                        let fetch = if o.slot == Slot::Primary {
+                            let Some((_, version)) = self.selection.filter(|(p, _)| *p == src)
+                            else {
+                                self.cancel();
+                                return Ok(());
+                            };
+                            FetchPrimary(t.serial, version)
+                        } else {
+                            Fetch(t.serial)
+                        };
+                        if self.send(src, fetch).is_err() {
                             self.cancel()
                         }
                         Ok(())

@@ -84,7 +84,7 @@ impl Popup {
         }
         if self.dirty
             && let Some(serial) = self.config
-            && self.window.prepare(serial)?
+            && self.window.prepare_single(serial)?
             && let Some(mut f) = self.window.frame()
         {
             self.menu

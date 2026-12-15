@@ -134,6 +134,32 @@ fn scrollback_is_bounded_and_typing_follows_the_prompt() {
     assert_eq!(t.display_offset(), 0);
 }
 #[test]
+fn primary_needs_a_selection_and_an_unmodified_middle_press() {
+    let (mut pane, mut t, mut jobs, _) = fixture();
+    let button = |code, value, x, mods| LocalInput {
+        kind: BUTTON,
+        code,
+        value,
+        position: Some((x, 8)),
+        mods,
+        time_ns: 3,
+    };
+    for (events, result) in [
+        (vec![button(1, 1, 8, 0), button(1, 0, 8, 0)], None),
+        (
+            vec![button(1, 1, 8, 0), button(1, 0, 72, 0)],
+            Some(Shortcut::Select),
+        ),
+        (vec![button(1, 0, 72, 0)], None),
+        (vec![button(3, 1, 8, mods::SHIFT)], None),
+        (vec![button(3, 1, 8, 0)], Some(Shortcut::Middle)),
+    ] {
+        let (output, action) = pane.input(&mut t, &mut jobs, &events, &[]);
+        assert!(output.is_empty());
+        assert_eq!(action, result);
+    }
+}
+#[test]
 fn clipboard_is_deliberate_and_cannot_inject_escape_or_submit() {
     let (mut p, mut t, mut jobs, j) = fixture();
     let (out, action) = p.input(&mut t, &mut jobs, &[key(0x19, mods::SUPER)], &[]);

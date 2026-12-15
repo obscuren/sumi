@@ -233,13 +233,16 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
             scan = false;
         }
+        if !showing {
+            w.unregister_idle()?;
+        }
         if showing
             && dirty
             && !scan
             && link.outstanding.is_none()
             && pending.is_none()
             && let Some(serial) = config
-            && w.prepare(serial)?
+            && w.prepare_single(serial)?
             && let Some(mut f) = w.frame()
         {
             model

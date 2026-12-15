@@ -351,6 +351,14 @@ impl Logind {
                 }
             }
             (Stage::Open, Kind::Lock) => {
+                if let Some(s) = self.desk.session.as_ref()
+                    && let Ok(u) = sumi_rt::job_usage(s.job)
+                {
+                    self.say(format_args!(
+                        "desktop session {} at lock uses {} frames and {} kernel bytes",
+                        s.number, u.frames, u.kernel_bytes
+                    ));
+                }
                 self.desk.session.as_mut().ok_or(())?.locked = true;
                 self.desk.stage = Stage::Locking;
                 self.desk.until = deadline_after(3 * SECOND);

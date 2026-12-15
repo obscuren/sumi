@@ -141,11 +141,14 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
             }
             app.default_action(&e);
         }
+        if !showing {
+            w.unregister_idle()?;
+        }
         if showing
             && dirty
             && pending.is_none()
             && let Some(serial) = config
-            && w.prepare(serial)?
+            && w.prepare_single(serial)?
             && let Some(mut f) = w.frame()
         {
             model

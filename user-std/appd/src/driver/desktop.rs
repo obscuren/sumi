@@ -55,6 +55,9 @@ fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
 impl Driver {
     pub(super) fn open_terminal(&mut self, line: Option<&str>) -> Result<Ticket, Code> {
         let d = self.desktop.as_mut().ok_or(Code::Denied)?;
+        let home = env("HOME").map_err(|_| Code::Denied)?;
+        let settings = appd::settings::Settings::read(std::path::Path::new(&home));
+        d.clients.primary(settings.primary);
         let until = deadline_after(STARTUP);
         let draft = line
             .map(appd::terminal::prepare_draft)
@@ -98,7 +101,7 @@ impl Driver {
                 direct: Some(peer),
                 draft,
                 exchange,
-                home: env("HOME")?,
+                home,
                 user: env("USER")?,
                 zone: env("TZ")?,
             };

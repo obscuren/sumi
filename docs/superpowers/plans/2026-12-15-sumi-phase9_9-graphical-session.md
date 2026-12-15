@@ -462,6 +462,21 @@ service and xtask checks passed 629 tests with both release builds and
 the console-only control. Tests reject a reused pre-lock ticket and a
 zero F6 ticket. The console protocol remains limited to 1 through 5.
 
+### D4a evidence
+
+Primary selection is opt-in. The broker reads a bounded per-user
+.sumi-desktop setting at launch. Only the focused terminal can advertise
+a selection. Middle click needs a fresh proof and fetches that exact
+revision. The clipboard remains independent. Concealed cells stay out.
+
+Both graphical sizes selected four glyphs and pasted them into another
+terminal, then pasted the eight clipboard glyphs separately. Both passed
+the two-user workflow. The first runs exposed a terminal exit after
+unlock with only 144 session pages free. The shell now redraws into
+one released buffer per surface and retires hidden chooser buffers.
+The repeated 1280 run used 6,411 of 6,984 frames at lock and completed
+the administrative command after unlock. The cap remains unchanged.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

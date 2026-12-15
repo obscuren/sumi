@@ -71,6 +71,8 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let pixels = dir.join("session.ppm");
     let capture = format!("screendump {}", pixels.display());
     let other = shot("other");
+    let primary = shot("primary");
+    let separate = format!("screendump {}", dir.join("separate.ppm").display());
     let admin = shot("admin");
     let empty = format!("screendump {}", dir.join("empty.ppm").display());
     let hello = shot("hello");
@@ -141,6 +143,8 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Type("echo desktop\n"),
         Pause(250),
         Monitor(&terminal),
+        Type("echo primary=on > .sumi-desktop\n"),
+        Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),
         Monitor(&original),
@@ -174,6 +178,30 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Pause(350),
         Monitor(&copied),
         Monitor(&second),
+        // Select just "sumi" in the second window. The clipboard remains
+        // "suminine". Switch back and paste from both independent offers.
+        Monitor("mouse_move -56 21"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move 24 0"),
+        Monitor("mouse_button 0"),
+        Pause(300),
+        Monitor("sendkey meta_l-tab"),
+        Pause(440),
+        Type("printf '\\033[2J\\033[H'\n"),
+        Pause(380),
+        Type("echo "),
+        Monitor("mouse_button 4"),
+        Pause(100),
+        Monitor("mouse_button 0"),
+        Pause(300),
+        Monitor("sendkey meta_l-v"),
+        Pause(330),
+        Monitor(&primary),
+        Monitor(&separate),
+        Monitor("sendkey ctrl-c"),
+        Pause(300),
+        Monitor("sendkey meta_l-tab"),
+        Pause(470),
         Type("exit\n"),
         Pause(550),
     ];
@@ -401,6 +429,15 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let word = cells("original.ppm", 108)?;
     if word.iter().all(|v| *v == word[0]) || word != cells("copied.ppm", 300)? {
         return Err("clipboard text did not reach second shell".into());
+    }
+    let both = cells("separate.ppm", 300)?;
+    if word != cells("separate.ppm", 332)?
+        || (0..19).any(|y| {
+            let i = y * 64 * 3;
+            word[i..i + 32 * 3] != both[i..i + 32 * 3]
+        })
+    {
+        return Err("middle click changed the clipboard or failed to paste the selection".into());
     }
     Ok(())
 }

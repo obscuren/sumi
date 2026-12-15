@@ -221,7 +221,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
             && have_workspace
             && pending.is_none()
             && let Some(c) = config.as_ref()
-            && w.prepare(c.serial)?
+            && w.prepare_single(c.serial)?
             && let Some(mut f) = w.frame()
         {
             let drawn = bar.layout(c.width);

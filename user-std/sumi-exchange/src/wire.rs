@@ -26,6 +26,9 @@ pub enum Message {
     Offered(u64),
     Ready,
     End,
+    Primary(bool),
+    Selected(u64),
+    FetchPrimary(u64, u64),
 }
 const MAX_WIRE: usize = MAX + 32;
 fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
@@ -112,9 +115,25 @@ impl Message {
             Offered(_) => 17,
             Ready => 18,
             End => 19,
+            Primary(false) => 20,
+            Primary(true) => 21,
+            Selected(_) => 22,
+            FetchPrimary(..) => 23,
         });
         match self {
-            Start(n) | Fetch(n) | Offered(n) | Accepted(n) => b.extend(n.to_le_bytes()),
+            Start(n) | Fetch(n) | Offered(n) | Accepted(n) | Selected(n) => {
+                if *n == 0 {
+                    return Err(Error::Invalid);
+                }
+                b.extend(n.to_le_bytes())
+            }
+            FetchPrimary(id, v) => {
+                if *id == 0 || *v == 0 {
+                    return Err(Error::Invalid);
+                }
+                b.extend(id.to_le_bytes());
+                b.extend(v.to_le_bytes());
+            }
             Publish(s) => b.extend(s.encode()?),
             Invoke(q) => write_request(&mut b, *q),
             Perform(s) => {
@@ -182,6 +201,10 @@ impl Message {
             17 => Offered(number(&mut b)?),
             18 => Ready,
             19 => End,
+            20 => Primary(false),
+            21 => Primary(true),
+            22 => Selected(number(&mut b)?),
+            23 => FetchPrimary(number(&mut b)?, number(&mut b)?),
             _ => return Err(Error::Invalid),
         };
         if !b.is_empty() {
@@ -250,6 +273,10 @@ mod tests {
             Save("draft".into()),
             Data(14, "café".into()),
             Fetch(22),
+            Primary(false),
+            Primary(true),
+            Selected(9),
+            FetchPrimary(1, 9),
             End,
         ] {
             let mut b = msg.encode().unwrap();
