@@ -3,19 +3,21 @@
 //! sealed volume `sys`, Task 7), from the Kura pool on `/dev/blk0`. The tree, the rule F1,
 //! homes and the commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the
 //! wire (`conn.rs`, with its open path in `open.rs`), the shared versions (`versions.rs`), the
-//! block adapter (`blk.rs`), the memory disk (`mem.rs`), the clock and the commit timer.
+//! block adapter (`blk.rs`), the clock and the commit timer.
 //!
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
 //!    `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
-//!    its last commit: `pool on blk0 at commit {n}`. Only without a Kura disk (rulings R49,
-//!    R64, R73; `decide::falls_back`): no `/dev/blk0` within the wait, a blank disk (no
-//!    partition table), no Kura partition, no Kura pool or one of another version, it formats
-//!    a pool of `RAM_POOL_BYTES` on a `MemDisk` with the system volumes and serves that
-//!    instead: `no pool on blk0 ({why}); serving a pool in RAM, lost at every start`. Any
-//!    other failure (a busy or refused `/dev/blk0`, a damaged partition table, a disk error,
-//!    a damaged pool) may hide a pool that is there: it is logged and it exits with 5, and its
-//!    restart tries again.
+//!    its last commit: `pool on blk0 at commit {n}`. Only without a Kura disk (rulings R73,
+//!    R96; `decide::no_pool`): no `/dev/blk0` within the wait, a blank disk (no partition
+//!    table), no Kura partition, no Kura pool or one of another version, there is no pool in
+//!    RAM: it logs `no Kura pool on blk0 ({why}); nothing to log in to until the rescue
+//!    console`, stays up and answers every open below its nodes and every request `IO`
+//!    (`conn::NoPool`; its supervisor's publish opens are accepted, so every mount stays bound
+//!    and nothing hangs: `init` finds no second stage at once and starts nothing more, and the
+//!    log screen, in front, shows the line). Any other failure (a busy or refused `/dev/blk0`,
+//!    a damaged partition table, a disk error, a damaged pool) may hide a pool that is there:
+//!    it is logged and it exits with 5, and its restart tries again.
 //! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
@@ -23,8 +25,8 @@
 //! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,
 //!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `bin` the
 //!    directory `bin` of `sys`, so `/bin/x` and `/sys/bin/x` are one file; without that
-//!    directory, as in a pool in RAM, the node's open is refused with `NOT_FOUND` and the rest
-//!    is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
+//!    directory, as in a pool with an empty `sys`, the node's open is refused with `NOT_FOUND`
+//!    and the rest is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
 //!    phase 7.6) and `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on
 //!    it, `init` sends `OpenStorage { name }` with the server end of a new channel for each
 //!    service with `storage = own`; `kurafsd` makes the `Service` volume `service/NAME`
@@ -69,14 +71,13 @@
 //! stops again.
 //!
 //! Exit codes: 0 the test argument's stop; 1 a bootstrap handle is missing; 2 a bad argument;
-//! 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not open.
+//! 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not open (not the
+//! no-pool state, which stays up).
 
 mod blk;
 #[cfg(target_os = "sumi")]
 mod conn;
 mod decide;
-#[cfg(target_os = "sumi")]
-mod mem;
 mod open;
 mod versions;
 
@@ -87,23 +88,20 @@ mod program {
     use std::time::SystemTime;
 
     use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
-    use sumi_kurafs::{
-        Disk, DiskError, FormatOptions, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ, VolumeKind,
-    };
-    use sumi_kurafs_serve::{Fs, SYS_VOLUME, SkelEntry};
+    use sumi_kurafs::{Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
+    use sumi_kurafs_serve::{Fs, SkelEntry};
     use sumi_proto::Status;
     use sumi_rt::serve::{Reply, Server};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{
         Handle, Packet, SIG_SIGNALED, WAIT_FOREVER, bootstrap, clock_get, deadline_after,
-        debug_format, debug_write, handle_close, ns, port_create, port_wait, random_get,
-        timer_create, timer_set, wait_async,
+        debug_format, debug_write, handle_close, ns, port_create, port_wait, timer_create,
+        timer_set, wait_async,
     };
 
     use crate::blk::{BlkDisk, Channel, open_blk0};
-    use crate::conn::Kurafsd;
-    use crate::decide::{NoPool, falls_back, sync_status};
-    use crate::mem::MemDisk;
+    use crate::conn::{self, Kurafsd};
+    use crate::decide::{NoPool, no_pool, sync_status};
     use crate::open::OPENS_PER_APP;
     use crate::versions::VersionStore;
 
@@ -112,8 +110,6 @@ mod program {
     const BLK_WAIT_NS: u64 = 5 * SECOND;
     /// How long the wall clock may take to appear (as `ramfsd`).
     const RTC_WAIT_NS: u64 = 2 * SECOND;
-    /// The size of the pool in RAM (the fallback).
-    const RAM_POOL_BYTES: u64 = 64 << 20;
     /// The accounts on `/boot`, read when the `etc` volume holds no `passwd`.
     const BOOT_PASSWD: &str = "/boot/etc/passwd";
     /// Where a new home's start files come from, and the ones it copies.
@@ -125,16 +121,7 @@ mod program {
     const DRAIN: usize = 64;
     /// The timer's port key (below the server's keys).
     const KEY_TIMER: u64 = 1;
-    /// The system volumes of a new pool (xtask's `kura::make_image`), each `0/0/0o755`, and the
-    /// directories of `var`.
-    const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
-        (SYS_VOLUME, VolumeKind::Sealed),
-        ("usr", VolumeKind::File),
-        ("applications", VolumeKind::File),
-        ("etc", VolumeKind::File),
-        ("var", VolumeKind::File),
-    ];
-    const VAR_DIRS: [&str; 3] = ["log", "state", "private"];
+    /// The owner of what `kurafsd` makes itself (the test argument's marker's directories).
     const SYSTEM_OWNER: Owner = Owner {
         uid: 0,
         gid: 0,
@@ -143,41 +130,8 @@ mod program {
     /// The test argument's marker file (ruling R62), below the volume `var`.
     const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
 
-    /// The disk the pool is on: the Kura partition of `/dev/blk0`, or memory.
-    pub enum PoolDisk {
-        Blk(Partition<BlkDisk<Channel>>),
-        Mem(MemDisk),
-    }
-
-    impl Disk for PoolDisk {
-        fn size(&self) -> u64 {
-            match self {
-                PoolDisk::Blk(d) => d.size(),
-                PoolDisk::Mem(d) => d.size(),
-            }
-        }
-
-        fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-            match self {
-                PoolDisk::Blk(d) => d.read(off, buf),
-                PoolDisk::Mem(d) => d.read(off, buf),
-            }
-        }
-
-        fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DiskError> {
-            match self {
-                PoolDisk::Blk(d) => d.write(off, buf),
-                PoolDisk::Mem(d) => d.write(off, buf),
-            }
-        }
-
-        fn flush(&mut self) -> Result<(), DiskError> {
-            match self {
-                PoolDisk::Blk(d) => d.flush(),
-                PoolDisk::Mem(d) => d.flush(),
-            }
-        }
-    }
+    /// The disk the pool is on: the Kura partition of `/dev/blk0`.
+    pub type PoolDisk = Partition<BlkDisk<Channel>>;
 
     /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
     pub fn now() -> u64 {
@@ -218,7 +172,7 @@ mod program {
     }
 
     /// The pool on `/dev/blk0`'s Kura partition, read-write; else why not, with words for
-    /// the log ([`falls_back`] decides what that means).
+    /// the log ([`no_pool`] decides what that means).
     fn open_disk_pool() -> Result<Pool<PoolDisk>, (NoPool, String)> {
         let channel = open_blk0(BLK_WAIT_NS)
             .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
@@ -233,47 +187,7 @@ mod program {
         };
         let part = Partition::new(disk, start, len)
             .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
-        Pool::open(PoolDisk::Blk(part), Mode::ReadWrite)
-            .map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
-    }
-
-    /// The pool in RAM (the fallback): formatted with the system volumes, committed.
-    fn ram_pool(now: u64) -> Result<Pool<PoolDisk>, String> {
-        let mut uuids = [[0u8; 16]; 7];
-        for u in &mut uuids {
-            random_get(u).map_err(|e| format!("random: {e:?}"))?;
-        }
-        let disk = MemDisk::new(RAM_POOL_BYTES)
-            .map_err(|s| format!("no memory disk: {}", StatusName(s)))?;
-        let opts = FormatOptions {
-            pool_uuid: uuids[0],
-            device_uuid: uuids[1],
-            now_ns: now,
-        };
-        let mut pool =
-            Pool::format(PoolDisk::Mem(disk), &opts).map_err(|e| format!("format: {e:?}"))?;
-        for ((name, kind), uuid) in SYSTEM_VOLUMES.into_iter().zip(&uuids[2..]) {
-            pool.create_volume(name, *uuid, kind, SYSTEM_OWNER, now)
-                .map_err(|e| format!("volume {name}: {e:?}"))?;
-        }
-        let var = pool
-            .volume("var")
-            .ok()
-            .flatten()
-            .ok_or_else(|| "volume var".to_string())?;
-        for name in VAR_DIRS {
-            pool.create(
-                var,
-                ROOT_OBJ,
-                name.as_bytes(),
-                ObjKind::Dir,
-                SYSTEM_OWNER,
-                now,
-            )
-            .map_err(|e| format!("var/{name}: {e:?}"))?;
-        }
-        pool.commit(now).map_err(|e| format!("commit: {e:?}"))?;
-        Ok(pool)
+        Pool::open(part, Mode::ReadWrite).map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
     }
 
     /// The file at `path` below the root of volume `vol` of `fs`'s pool, if it is there (at
@@ -423,6 +337,31 @@ mod program {
         }
     }
 
+    /// The no-pool state (R96): serves its nodes with `conn::NoPool` until the port fails
+    /// (every request `IO`; its supervisor's publish opens accepted, so nothing hangs).
+    fn serve_no_pool(log: Handle, outgoing: Handle) -> ExitCode {
+        let Ok(port) = port_create() else {
+            let _ = debug_write(log, "no port");
+            return ExitCode::from(3);
+        };
+        let Ok(mut server) = Server::with_allowance(port, outgoing, OPENS_PER_APP) else {
+            let _ = debug_write(log, "cannot answer on the nodes");
+            return ExitCode::from(3);
+        };
+        server.set_log(log);
+        let mut handler = conn::NoPool;
+        loop {
+            match port_wait(port, WAIT_FOREVER) {
+                Ok(packet) if server.owns(packet.key) => server.dispatch(&packet, &mut handler),
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = debug_format(log, format_args!("port failed: {e:?}"));
+                    return ExitCode::from(4);
+                }
+            }
+        }
+    }
+
     pub fn main() -> ExitCode {
         let mut boot = bootstrap();
         let Some(log) = boot.take("debug_log") else {
@@ -448,21 +387,15 @@ mod program {
                 let _ = debug_format(log, format_args!("pool on blk0 at commit {n}"));
                 pool
             }
-            Err((no, why)) if falls_back(no) => match ram_pool(now()) {
-                Ok(pool) => {
-                    let _ = debug_format(
-                        log,
-                        format_args!(
-                            "no pool on blk0 ({why}); serving a pool in RAM, lost at every start"
-                        ),
-                    );
-                    pool
-                }
-                Err(e) => {
-                    let _ = debug_format(log, format_args!("no pool on blk0 ({why}); {e}"));
-                    return ExitCode::from(5);
-                }
-            },
+            Err((no, why)) if no_pool(no) => {
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "no Kura pool on blk0 ({why}); nothing to log in to until the rescue console"
+                    ),
+                );
+                return serve_no_pool(log, outgoing);
+            }
             Err((_, why)) => {
                 let _ = debug_format(
                     log,

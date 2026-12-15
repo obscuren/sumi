@@ -26,6 +26,7 @@ impl Hooks for Fixture {
                 return Err(StartError {
                     step: "desktop startup fault",
                     status: UNAVAILABLE,
+                    unbound: None,
                 });
             }
             "windowd" => (DESK, &mut self.window),
@@ -35,6 +36,7 @@ impl Hooks for Fixture {
         let failed = |e| StartError {
             step: "desktop fixture",
             status: sumi_proto::from_error(e),
+            unbound: None,
         };
         let (a, b) = channel_create().map_err(failed)?;
         if let Err(e) = wait_async(a, SIG_READABLE, ctx.port, key) {

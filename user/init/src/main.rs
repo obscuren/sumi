@@ -601,7 +601,11 @@ fn main() -> i64 {
     };
     // `init` never escalates.
     let _ = children.start_with(&ctx, &mut hooks);
+    let needs_system = first.as_ref().is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
     let mut second = first.and_then(|(c, text)| system::second_stage(&ctx, &c, text, log, &mut hooks));
+    if needs_system && second.is_none() {
+        hooks.no_system();
+    }
 
     let mut usage = UsageWatch::new(root);
     loop {

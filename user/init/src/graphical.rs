@@ -54,6 +54,18 @@ impl<H: Hooks> Startup<H> {
         }
     }
 
+    /// A queued display request cannot start a greeter without a login service.
+    /// A zero total ends the optional splash immediately, revealing the boot log.
+    pub fn no_system(&mut self) {
+        self.group = None;
+        if let Some(h) = self.waiting.take() {
+            if self.splash {
+                let _ = sumi_rt::channel_write(h, &[0; 4], &[]);
+            }
+            close(&[h]);
+        }
+    }
+
     pub fn packet(&mut self, ctx: &Ctx, p: &Packet) -> bool {
         if p.key == VIEW {
             let Some(h) = self.login else { return true };

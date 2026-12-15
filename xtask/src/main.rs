@@ -738,12 +738,16 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
     text: "session handed to /admin/login",
 };
 
-/// The no-pool boot's script (phase 10 stage 3, Task 10; ruling R49): the normal image on a
-/// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool), where `kurafsd` serves a pool in
-/// RAM instead and makes root's home in it. Since phase 10 stage 4, Task 9, the second stage
-/// (the accounts, `/tmp`, the logins and the consoles) is on Kura's `/sys`, which a pool in RAM
-/// does not hold, so the script stops at `kurafsd`'s lines (ruling P3); Task 11 writes its
-/// final form.
+/// The no-pool boot's script (phase 10 stage 3, Task 10; stage 4, Task 11: rulings R96, R97,
+/// Review Focus 5): the normal image on a disk of zeros ([`zero_disk`]: no GPT, so no Kura
+/// pool). There is no pool in RAM: `kurafsd` says so and stays up, answering `IO`; `init`'s
+/// wait for `/sys/etc/services.conf` ends on that answer at once (within 10 s of `kurafsd`'s
+/// line, not after `SYSTEM_WAIT_NS`), so it starts no second stage; the log screen, in front
+/// since `dispd` started, shows the line. Then a quiet window of [`NORMAL_NOPOOL_QUIET_MS`],
+/// held open by a harmless monitor command, in which nothing more may start or stop
+/// ([`normal_nopool_fail_on`]: console 1 attaching, a pool found, `kurafsd` stopping, a crash).
+/// With no pool there is no second stage, so `accountd` never starts here, and its "from
+/// /boot, written to storage" start (a pool without its record) is a boot of no script now.
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -751,22 +755,47 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     },
     BLK_BOUND,
     BLK_UP,
-    qemu::Step::Seen {
+    qemu::Step::Await {
         tag: "kurafsd",
-        text: "no pool on blk0 (",
+        text: "no Kura pool on blk0 (",
     },
-    qemu::Step::Seen {
-        tag: "kurafsd",
-        text: "homes made: 1",
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "init",
+        text: "no system on Kura (IO); nothing more to start",
     },
+    qemu::Step::Await {
+        tag: "logscreen",
+        text: "attached 12",
+    },
+    qemu::Step::Pause(NORMAL_NOPOOL_QUIET_MS),
+    qemu::Step::Monitor("info status"),
 ];
 
-/// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): a pool found on
-/// the disk of zeros, and `kurafsd` stopping on a disk error.
+/// The no-pool boot's quiet window, in milliseconds: [`NORMAL_NOPOOL_BOOT`]'s last monitor
+/// command waits this long, and the lines that came meanwhile are checked as the run ends.
+const NORMAL_NOPOOL_QUIET_MS: u64 = 5000;
+
+/// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): console 1
+/// attaching (no second stage starts), a pool found on the disk of zeros, and `kurafsd`
+/// stopping (on a disk error, or out of the no-pool state).
 const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
+    ("init", "second stage:"),
+    ("init", "desktop start requested"),
+    ("dispd", "protected form Entry"),
+    ("console1", "attached 1"),
     ("kurafsd", "pool on blk0 at commit"),
     ("kurafsd", "stopping"),
 ];
+
+/// The no-pool boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`] but its
+/// no-pool line, which this boot waits for, and [`NORMAL_NOPOOL_FAIL_ON`].
+fn normal_nopool_fail_on() -> Vec<(&'static str, &'static str)> {
+    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
+    fail.retain(|&line| line != KURAFSD_NO_POOL);
+    fail.extend(NORMAL_NOPOOL_FAIL_ON);
+    fail
+}
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
@@ -783,12 +812,18 @@ const SERVICES_FAIL_ON: &[(&str, &str)] = &[
 ];
 
 /// Lines that fail the normal boot check at once (besides [`SERVICES_FAIL_ON`]): no shipped
-/// service crashes, fails to start or is given up on.
+/// service crashes, fails to start or is given up on, and the pool is there
+/// ([`KURAFSD_NO_POOL`], stage 4 Task 11).
 const NORMAL_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("", " crashed ("),
     ("", "cannot start "),
     ("", "gave up on "),
+    KURAFSD_NO_POOL,
 ];
+
+/// `kurafsd`'s line for a disk with no Kura pool (R96; `no pool on blk0` before stage 4,
+/// Task 11): it fails every boot on a pool, and is what the no-pool boot waits for.
+const KURAFSD_NO_POOL: (&str, &str) = ("kurafsd", "no Kura pool on blk0");
 
 /// `SERVICES_FAIL_ON` and `extra`.
 fn fail_on(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
@@ -822,20 +857,27 @@ fn zero_disk(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot size {}: {e}", path.display()))
 }
 
-/// Boots the normal kernel and ramdisk (`image`) in `place` on a disk of zeros and checks
-/// [`NORMAL_NOPOOL_BOOT`].
-fn normal_nopool_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+/// Boots the normal kernel and ramdisk (`image`) in `place` on a disk of zeros, with a monitor
+/// socket for the script's last command, and checks [`NORMAL_NOPOOL_BOOT`].
+fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Result<(), String> {
     zero_disk(&place.root.join(&place.files.disk))?;
-    image::assemble(place.root, image, "", None, &place.files)?;
-    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
-    fail.extend(NORMAL_NOPOOL_FAIL_ON);
+    image::assemble(place.root, image, cmdline, None, &place.files)?;
+    let dir = place
+        .files
+        .esp
+        .parent()
+        .expect("a boot's ESP is in its directory");
+    let monitor = place.root.join(dir).join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
-        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        cmd,
         NORMAL_NOPOOL_BOOT,
-        &fail,
+        &normal_nopool_fail_on(),
         false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
-        None,
+        Some(&monitor),
         &place.console,
     )
 }
@@ -1095,13 +1137,13 @@ const KURA_BOOT_1: &[qemu::Step] = &[
 ];
 
 /// Lines that fail the Kura boot's first boot at once (besides [`SERVICES_FAIL_ON`]): a failed
-/// step or start of `kurafstest` (its storage steps are `init`'s); a pool served from RAM, a
+/// step or start of `kurafstest` (its storage steps are `init`'s); no pool on the disk, a
 /// failed commit or any end of `kurafsd`; and its test exit, which is never armed on a disk's
 /// first boot (ruling R62).
 const KURA_BOOT_1_FAIL_ON: &[(&str, &str)] = &[
     ("kurafstest", "FAILED"),
     ("init", "cannot start kurafstest"),
-    ("kurafsd", "no pool on blk0"),
+    KURAFSD_NO_POOL,
     ("kurafsd", " failed: "),
     ("kurafsd", "stopping after commit"),
     ("init", "kurafsd crashed"),
@@ -1181,7 +1223,7 @@ const KURA_BOOT_2_FAIL_ON: &[(&str, &str)] = &[
     ("kurafstest", "FAILED"),
     ("init", "cannot start kurafstest"),
     ("kurafstest", "wrote and synced"),
-    ("kurafsd", "no pool on blk0"),
+    KURAFSD_NO_POOL,
     ("kurafsd", " failed: "),
     ("init", "kurafsd crashed"),
     ("kurafsd", "homes made"),
@@ -2597,7 +2639,7 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
     ("kurafsd", "no homes"),
-    ("kurafsd", "no pool on blk0"),
+    KURAFSD_NO_POOL,
     ("init", "kurafsd crashed"),
     ("dispd", "does not match"),
     ("dispd", "panicked"),
@@ -6950,7 +6992,7 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
     ("kurafsd", "no homes"),
-    ("kurafsd", "no pool on blk0"),
+    KURAFSD_NO_POOL,
     ("init", "kurafsd crashed"),
     ("dispd", "does not match"),
     ("dispd", "panicked"),
@@ -7531,7 +7573,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             "normal-nopool".into(),
             normal,
             move |_, place, o| {
-                match normal_nopool_boot_check(place, normal) {
+                match no_pool_boot_check(place, normal, "") {
                     Ok(()) => o.pass("xtask: normal-nopool boot check passed".into()),
                     Err(e) => o.fail(format!("xtask: normal-nopool boot check failed: {e}")),
                 }
@@ -7598,6 +7640,11 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             Ok(())
         }));
     }
+    boots.push(boot(root, live, "graphical-nopool".into(), graphical, move |_, place, o| {
+        no_pool_boot_check(place, graphical, "sumi.boot=graphical")?;
+        o.pass("xtask: graphical-nopool boot check passed".into());
+        Ok(())
+    }));
     for (name, large) in [("graphical", false), ("graphical-hd", true)] {
         boots.push(boot(root, live, name.into(), graphical, move |_, place, o| {
             let cmdline = "sumi.boot=graphical";
@@ -8595,9 +8642,12 @@ mod tests {
     }
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
-    /// root's home there, with `/tmp` in `ramfsd`; the no-pool boot, on a disk of zeros, finds
-    /// none and serves a pool in RAM with root's home (until stage 4, Task 9, it reached the
-    /// login prompt too; ruling P3); a pool found there fails it.
+    /// root's home there, with `/tmp` in `ramfsd`. Stage 4, Task 11 (R96, R97): the no-pool
+    /// boot, on a disk of zeros, has no pool at all (no pool in RAM): `kurafsd` says so, `init`
+    /// finds no second stage at once (within 10 s of that line, not after its 30 s wait), the
+    /// log screen is up, and for a quiet window of 5 s nothing more starts (console 1 attaching
+    /// fails it), no pool appears and `kurafsd` does not stop; the no-pool line fails every
+    /// other normal boot.
     #[test]
     fn homes_are_on_kura_with_or_without_a_pool() {
         let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
@@ -8614,25 +8664,48 @@ mod tests {
             "console1",
             "session handed to /admin/login"
         ));
-        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
-        assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "homes made: 1"));
-        // Phase 10 stage 4, Task 9 (ruling P3): the second stage is on Kura's `/sys`, which a
-        // pool in RAM lacks; no step waits for a service of it (Task 11's final form).
-        for tag in ["accountd", "ramfsd", "logind", "console1"] {
-            assert!(
-                !NORMAL_NOPOOL_BOOT.iter().any(|s| matches!(
-                    s,
-                    qemu::Step::Seen { tag: t, .. } | qemu::Step::Expect { tag: t, .. } if *t == tag
-                )),
-                "{tag}"
-            );
-        }
-        assert!(!seen(
+        let no_pool = ("kurafsd", "no Kura pool on blk0");
+        assert!(NORMAL_BOOT_FAIL_ON.contains(&no_pool));
+        assert_eq!(
             NORMAL_NOPOOL_BOOT,
-            "kurafsd",
-            "pool on blk0 at commit"
-        ));
-        assert!(NORMAL_NOPOOL_FAIL_ON.contains(&("kurafsd", "pool on blk0 at commit")));
+            &[
+                qemu::Step::Expect {
+                    tag: "nsd",
+                    text: "namespace up",
+                },
+                BLK_BOUND,
+                BLK_UP,
+                qemu::Step::Await {
+                    tag: "kurafsd",
+                    text: "no Kura pool on blk0 (",
+                },
+                qemu::Step::Within(10),
+                qemu::Step::Expect {
+                    tag: "init",
+                    text: "no system on Kura (IO); nothing more to start",
+                },
+                qemu::Step::Await {
+                    tag: "logscreen",
+                    text: "attached 12",
+                },
+                qemu::Step::Pause(NORMAL_NOPOOL_QUIET_MS),
+                qemu::Step::Monitor("info status"),
+            ]
+        );
+        assert_eq!(NORMAL_NOPOOL_QUIET_MS, 5000);
+        let fail = normal_nopool_fail_on();
+        assert!(!fail.contains(&no_pool));
+        for line in [
+            ("console1", "attached 1"),
+            ("kurafsd", "pool on blk0 at commit"),
+            ("kurafsd", "stopping"),
+            ("", " crashed ("),
+            ("", "cannot start "),
+            ("", "gave up on "),
+            ("init", "services.conf:"),
+        ] {
+            assert!(fail.contains(&line), "{line:?}");
+        }
         let tmp = "/tmp: 61 MiB and at most 41615 files per user";
         for steps in [LOGIN_BOOT, FUDE_LOGIN] {
             assert!(seen(steps, "kurafsd", "homes made: 4"));

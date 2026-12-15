@@ -12,7 +12,8 @@
 //! `/boot` as it starts: every wait here goes through `Ctx::wait`, so `init` serves `/boot`
 //! meanwhile. A `NOT_FOUND` or `UNAVAILABLE` (not bound yet, restarting, or a `sys` without the
 //! file) is tried again every [`RETRY_NS`] for at most [`SYSTEM_WAIT_NS`]; any other status
-//! ends the wait at once. Without a second stage `init` logs
+//! ends the wait at once, as the `IO` of a `kurafsd` with no Kura pool does (R96: no system,
+//! and nothing waits for it). Without a second stage `init` logs
 //! `no system on Kura (<status>); nothing more to start` and goes on with the first.
 //!
 //! Lines: `second stage: <n> services from /sys/etc/services.conf` (`n`: its direct children of

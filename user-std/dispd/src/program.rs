@@ -935,6 +935,11 @@ fn run() -> u8 {
             let mut info = MsgInfo::default();
             while channel_read(h, &mut msg, &mut [], &mut info).is_ok() {
                 if info.bytes == 4 && info.handles == 0 {
+                    if msg == [0; 4] {
+                        d.state.cancel_start();
+                        d.say(format_args!("no system, leaving boot log visible"));
+                        break;
+                    }
                     counts = (
                         u16::from_le_bytes([msg[0], msg[1]]),
                         u16::from_le_bytes([msg[2], msg[3]]),

@@ -4,7 +4,9 @@
 //! - **Screens** 1–5 and 12 ([`SCREENS`]), each attached by at most one connection, with its
 //!   ticket (16 random bytes the program makes, ruling H24), its mark and user (only from the
 //!   marks connection: [`State::set_mark`], [`State::set_user`]) and its pending damage. One is
-//!   in front (1 at start), attached or not.
+//!   in front, attached or not: the log screen at start, until screen 1 attaches, which brings
+//!   1 forward unless the user has switched by then (R97: a boot with no Kura pool never gets a
+//!   console 1, and its log screen, with `kurafsd`'s line, stays in front).
 //! - **Damage** ([`State::damage`]) is cut to the screen and kept until [`State::take`]: a
 //!   screen's damage arriving before its `Shown` is merged, at most 64 rectangles, else their
 //!   bounding box. `take` then copies the front screen's ([`Action::Copy`]) and answers every
@@ -277,6 +279,8 @@ pub struct State {
     startup: startup::Startup,
     consent: Option<Consent>,
     front: u8,
+    /// The user has pressed a switch key: screen 1 attaching no longer comes forward (R97).
+    user_switched: bool,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
     /// `dispd`'s own keys, or a key whose screen was switched away from and got its release).
@@ -295,7 +299,7 @@ pub struct State {
 }
 
 impl State {
-    /// Screens 1–5 and 12, none attached; 1 in front.
+    /// Screens 1–5 and 12, none attached; the log screen in front (R97).
     pub fn new(config: Config) -> State {
         State {
             config,
@@ -304,7 +308,8 @@ impl State {
             gate: None,
             startup: Default::default(),
             consent: None,
-            front: 1,
+            front: LOG_SCREEN,
+            user_switched: false,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
             blocked_keys: Default::default(),
@@ -411,7 +416,8 @@ impl State {
     /// Attaches `conn` as screen `n` with `ticket`: `BUSY` if another connection is that
     /// screen or `conn` is a screen already. A screen attached while in front gets `Front`
     /// (once the program has the reply: the caller writes the reply before carrying out
-    /// [`State::take`]'s actions).
+    /// [`State::take`]'s actions). Screen 1 attaching is then shown, as a switch shows it,
+    /// unless the user has switched since `dispd` started (R97).
     pub fn attach(&mut self, conn: u64, n: u8, ticket: Ticket) -> Status {
         if !screen::valid_screen(n) {
             return NOT_FOUND;
@@ -434,6 +440,8 @@ impl State {
                 conn,
                 event: Event::Front,
             });
+        } else if n == 1 && self.front == LOG_SCREEN && !self.user_switched {
+            self.switch(1, self.last_ns);
         }
         OK
     }
@@ -578,6 +586,7 @@ impl State {
                     self.hold(e.code, None);
                     match own {
                         Own::Switch(n) => {
+                            self.user_switched = true;
                             self.cancel_start();
                             self.switch(n, e.time_ns)
                         }
@@ -597,6 +606,7 @@ impl State {
                 {
                     self.hold(e.code, None);
                     self.cancel_start();
+                    self.user_switched = true;
                     self.switch(12, e.time_ns);
                     self.out.push(Action::Log("boot log selected".into()));
                     return;

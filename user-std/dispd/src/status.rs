@@ -351,7 +351,8 @@ mod tests {
                 .left_text()
                 .starts_with("■ Sumi · sumi")
         );
-        // No user: the time alone; another host name.
+        // No user: the time alone; another host name. Nothing attached: the log screen in
+        // front (R97).
         let fresh = State::new(Config {
             width: 1920,
             height: 1170,
@@ -362,7 +363,7 @@ mod tests {
         let r = row(&fresh, "nostromo", clock);
         assert_eq!(
             r.left_text(),
-            "■ Sumi · nostromo    [1] 2 3 4 5 │ 6 —   12 log"
+            "■ Sumi · nostromo    1 2 3 4 5 │ 6 —   [12 log]"
         );
         assert_eq!(r.right_text(), clock);
         let _ = &mut three;

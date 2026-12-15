@@ -75,7 +75,7 @@ fn sent(actions: &[Action], conn: u64, event: &Event) -> bool {
 #[test]
 fn attach_once_per_screen() {
     let mut s = state(false);
-    assert_eq!(s.front(), 1);
+    assert_eq!(s.front(), LOG_SCREEN);
     assert_eq!(s.attach(1, 2, ticket(2)), OK);
     assert_eq!(s.attach(2, 2, ticket(9)), BUSY, "screen 2 is taken");
     assert_eq!(s.attach(1, 3, ticket(3)), BUSY, "connection 1 is a screen");
@@ -83,7 +83,7 @@ fn attach_once_per_screen() {
     assert_eq!(s.screen_of(2), None);
     // Not in front: no `Front`.
     assert!(!sent(&s.take(), 1, &Event::Front));
-    // In front: `Front`, once the reply is out.
+    // Screen 1 comes forward (R97): `Front`, once the reply is out.
     assert_eq!(s.attach(3, 1, ticket(1)), OK);
     assert!(sent(&s.take(), 3, &Event::Front));
     assert_eq!(s.detach(1), Some(2));
@@ -473,6 +473,72 @@ fn unseen_from_the_log_screen_only() {
     assert_eq!(s.take(), vec![], "no change, nothing to do");
     s.unseen(112, 0);
     assert!(s.take().contains(&Action::Log("log seen".into())));
+}
+
+/// Review Focus 5 (R97): a boot that never gets a console 1 (no Kura pool, so no second stage)
+/// shows the log screen, where `kurafsd`'s line is. The log screen is in front from the start;
+/// screen 1 attaching brings it forward, unless the user switched first; with nothing
+/// attached, switching still works.
+#[test]
+fn console_one_does_not_cover_a_desktop_or_an_explicit_log_screen() {
+    let mut s = state(false);
+    s.supervise_desktop(true, 0);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(1), Ok(true));
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), DESKTOP);
+    let mut s = state(false);
+    chord(&mut s, &[usage::LEFT_SUPER, usage::F12]);
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), LOG_SCREEN);
+}
+
+#[test]
+fn log_screen_until_console_one() {
+    // At start: the log screen in front. Its program attaching there gets `Front`.
+    let mut s = state(true);
+    assert_eq!(s.front(), LOG_SCREEN);
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(12)), OK);
+    assert!(sent(&s.take(), 112, &Event::Front));
+    // Screen 1 attaching brings it forward: 12 gets `Back`, 1 is copied whole and gets
+    // `Front` (its answer checked, as after a switch), and the row is drawn.
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), 1);
+    let actions = s.take();
+    assert!(sent(&actions, 112, &Event::Back));
+    assert!(sent(&actions, 101, &Event::Front));
+    assert!(actions.contains(&Action::Copy {
+        screen: 1,
+        rects: vec![s.whole()],
+    }));
+    assert!(actions.contains(&Action::Row));
+    // Screen 1 again (console 1 restarted) while 1 is in front: in front, as before.
+    s.detach(101);
+    s.take();
+    assert_eq!(s.attach(102, 1, ticket(1)), OK);
+    assert_eq!(s.front(), 1);
+    assert!(sent(&s.take(), 102, &Event::Front));
+
+    // The user switches to 3 before screen 1 attaches: 3 stays in front after the attach.
+    let mut user = state(false);
+    assert_eq!(user.attach(112, LOG_SCREEN, ticket(12)), OK);
+    chord(&mut user, &[usage::LEFT_SUPER, usage::F1 + 2]); // F3
+    assert_eq!(user.front(), 3);
+    user.take();
+    assert_eq!(user.attach(101, 1, ticket(1)), OK);
+    assert_eq!(user.front(), 3);
+    let actions = user.take();
+    assert!(!sent(&actions, 101, &Event::Front));
+    assert!(!sent(&actions, 112, &Event::Back));
+
+    // Nothing attached: a switch to 2 shows 2 (cleared: no program), back to 12 shows 12.
+    let mut empty = state(false);
+    chord(&mut empty, &[usage::LEFT_SUPER, usage::F1 + 1]); // F2
+    assert_eq!(empty.front(), 2);
+    assert!(empty.take().contains(&Action::Clear));
+    chord(&mut empty, &[usage::LEFT_SUPER, usage::F12]);
+    assert_eq!(empty.front(), LOG_SCREEN);
+    assert!(empty.take().contains(&Action::Clear));
 }
 
 mod borrow;

@@ -413,7 +413,7 @@ pub fn run_test(
 }
 
 /// Scripted test credential. Never include it in monitor or timeout diagnostics.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Protected<'a>(pub &'a str);
 impl std::fmt::Debug for Protected<'_> {
     fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
@@ -422,7 +422,7 @@ impl std::fmt::Debug for Protected<'_> {
 }
 
 /// One step of a boot check's script ([`run_until`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step<'a> {
     /// Wait for a log line with this tag (empty: any) whose message contains `text`.
     Expect { tag: &'a str, text: &'a str },
@@ -662,6 +662,29 @@ fn keep(last: &mut VecDeque<String>, line: String) {
         last.pop_front();
     }
     last.push_back(line);
+}
+
+/// Feeds `script` the serial lines already queued on `rx`, without waiting for more: a run
+/// whose script is done still fails on a failing line that came before its end (Task 11: the
+/// lines that queued while its last monitor command waited out a `Pause`, as in the no-pool
+/// boot's quiet window, are otherwise never read). Each line is kept in `last` for the quote.
+fn feed_queued(
+    script: &mut Script,
+    rx: &mpsc::Receiver<String>,
+    last: &mut VecDeque<String>,
+    deadline: Instant,
+) -> Result<(), String> {
+    while let Ok(line) = rx.try_recv() {
+        if Instant::now() >= deadline {
+            return Err("timed out draining queued serial lines".into());
+        }
+        let progress = script.feed(&line);
+        keep(last, line);
+        if let Progress::Failed(why) = progress {
+            return Err(why);
+        }
+    }
+    Ok(())
 }
 
 /// Removes ANSI escape sequences (`ESC [ … final byte`, and any other `ESC x` pair).
@@ -1204,7 +1227,7 @@ fn run_watched(
             continue;
         }
         if script.progress() == Progress::Done {
-            break Ok(());
+            break feed_queued(&mut script, &rx, &mut last, deadline);
         }
         // Ruling 76-T2c-hang: the deadline holds even while lines keep coming (a line queued
         // at every look would otherwise never let the wait below time out), and a QEMU that
@@ -1682,6 +1705,40 @@ mod tests {
             s.feed("  9.000  ramfsd   uid 1001 is out of room; the heap can grow at least 4096 KiB more"),
             Progress::Done
         );
+    }
+
+    /// Task 11: a script done on its last monitor command (a `Pause`, then the command: the
+    /// no-pool boot's quiet window) still fails on a failing line that queued meanwhile, and
+    /// passes on harmless ones; every line fed is kept for the quote.
+    #[test]
+    fn a_done_script_still_fails_on_a_queued_line() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "up",
+            },
+            Step::Pause(5000),
+            Step::Monitor("info status"),
+        ];
+        let fail: &[(&str, &str)] = &[("console1", "attached 1")];
+        let run = |queued: &[&str]| {
+            let mut s = Script::new(steps, fail, false);
+            assert_eq!(s.feed("  1.000  a  up"), Progress::Waiting);
+            assert!(s.take_pause().is_some());
+            assert!(s.monitor_commands().is_some());
+            s.sent();
+            assert_eq!(s.progress(), Progress::Done);
+            let (tx, rx) = mpsc::channel();
+            for line in queued {
+                tx.send((*line).to_string()).unwrap();
+            }
+            let mut last = VecDeque::new();
+            (feed_queued(&mut s, &rx, &mut last, Instant::now() + Duration::from_secs(2)), last.len())
+        };
+        assert_eq!(run(&["  2.000  logscreen  unseen 1"]), (Ok(()), 1));
+        let (failed, kept) = run(&["  2.000  b  x", "  3.000  console1  attached 1"]);
+        assert!(failed.unwrap_err().contains("attached 1"));
+        assert_eq!(kept, 2);
     }
 
     /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.

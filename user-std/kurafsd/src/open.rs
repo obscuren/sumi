@@ -16,7 +16,7 @@ use sumi_abi::Stamp;
 use sumi_kurafs::Disk;
 use sumi_kurafs_serve::{Fs, Node, SYS_VOLUME, status};
 use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
-use sumi_proto::{NOT_DIR, NOT_FOUND, Status, kind};
+use sumi_proto::{IO, NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
 
 /// The connections one client app may hold on `kurafsd` (item 7; the owner's floor).
@@ -119,7 +119,7 @@ fn tree_node<D: Disk>(fs: &mut Fs<D>, name: &str) -> Result<Node, Status> {
 /// The directory `bin` of the volume `sys`: one object under both names, so `/bin/x` and
 /// `/sys/bin/x` are one file (P8). Looked up once, at the publish open, as the supervisor's
 /// own (no rule: the volume is sealed, so the object never changes while `kurafsd` runs).
-/// `NOT_FOUND` without one (a pool in RAM has an empty `sys`): the open is refused and
+/// `NOT_FOUND` without one (a pool whose `sys` is empty): the open is refused and
 /// `kurafsd` serves on (P3); `NOT_DIR` if `bin` is not a directory.
 fn sys_bin<D: Disk>(fs: &mut Fs<D>) -> Result<Node, Status> {
     let Node::In { vol, obj } = fs.volume_root(SYS_VOLUME)? else {
@@ -135,6 +135,22 @@ fn sys_bin<D: Disk>(fs: &mut Fs<D>) -> Result<Node, Status> {
         return Err(NOT_DIR);
     }
     Ok(node)
+}
+
+/// The open of the no-pool state (R96; see the crate docs): the supervisor's publish opens
+/// (`NODE` on `outgoing`, on its own behalf, of a node `kurafsd` publishes) are accepted as
+/// with a pool, so its start succeeds and the mounts stay bound; every other open on a node is
+/// `IO`, at once. The server keeps the connections; nothing of them is kept here.
+pub fn no_pool_open(open: &OpenArgs<'_>) -> Result<u32, Status> {
+    match open.from {
+        None if open.flags != NODE || open.on_behalf_of.is_some() => Err(NOT_FOUND),
+        None => match open.path {
+            ADMIN_NODE | STORAGE_NODE => Ok(kind::SERVICE),
+            name if TREE_NODES.contains(&name) => Ok(kind::DIR),
+            _ => Err(NOT_FOUND),
+        },
+        Some(_) => Err(IO),
+    }
 }
 
 /// The handler's open (see the crate docs): `Ok(kind)` and the new connection in `conns`
@@ -444,7 +460,7 @@ mod tests {
     }
 
     /// Task 7 (P3, P8): the nodes `sys` and `bin`. Without a volume `sys` both are refused
-    /// with `NOT_FOUND`; with an empty `sys` (a pool in RAM) `sys` opens and `bin` is
+    /// with `NOT_FOUND`; with an empty `sys` `sys` opens and `bin` is
     /// `NOT_FOUND`, nothing kept; `bin` as a file is `NOT_DIR`. With `sys/bin/ls`, `bin` is
     /// that directory: `ls` opened on it and `bin/ls` opened on `sys` reach one node, one
     /// `file_id`.
@@ -590,5 +606,45 @@ mod tests {
             per_conn as usize <= CONN_COST_MAX,
             "{per_conn} bytes per connection, more than {CONN_COST_MAX}"
         );
+    }
+
+    /// R96: with no Kura pool, the supervisor's publish opens (`NODE` on `outgoing`, on its own
+    /// behalf) are still accepted, so `kurafsd`'s start succeeds and every mount stays bound;
+    /// any other open answers `IO`, at once, so nothing waits on a pool that is not there.
+    #[test]
+    fn no_pool_opens() {
+        let args = |from: Option<u64>, path: &'static str, flags: u32| OpenArgs {
+            from,
+            conn: 9,
+            path,
+            flags,
+            mode: 0,
+            on_behalf_of: None,
+        };
+        for name in TREE_NODES {
+            assert_eq!(
+                no_pool_open(&args(None, name, NODE)),
+                Ok(kind::DIR),
+                "{name}"
+            );
+        }
+        assert_eq!(no_pool_open(&args(None, "admin", NODE)), Ok(kind::SERVICE));
+        assert_eq!(
+            no_pool_open(&args(None, "storage", NODE)),
+            Ok(kind::SERVICE)
+        );
+        // Not a node it publishes, or not a `NODE` open: refused as with a pool.
+        assert_eq!(no_pool_open(&args(None, "boot", NODE)), Err(NOT_FOUND));
+        assert_eq!(no_pool_open(&args(None, "sys", 0)), Err(NOT_FOUND));
+        let behalf = stamp(CLIENT, 1000, 0);
+        let forwarded = OpenArgs {
+            on_behalf_of: Some(&behalf),
+            ..args(None, "sys", NODE)
+        };
+        assert_eq!(no_pool_open(&forwarded), Err(NOT_FOUND));
+        // Below any node: `IO`, the pool's absence (`init`'s wait for `/sys` ends on it).
+        for (path, flags) in [("etc/services.conf", 0), ("", 0), ("x", CREATE | WRITE)] {
+            assert_eq!(no_pool_open(&args(Some(5), path, flags)), Err(IO), "{path}");
+        }
     }
 }

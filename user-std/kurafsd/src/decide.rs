@@ -1,6 +1,6 @@
 //! Two decisions of the service with no system call in them, host-tested: whether a pool that
-//! did not open on `/dev/blk0` sends `kurafsd` to the RAM pool ([`falls_back`], ruling R73),
-//! and what the `SYNC`s of a drain are answered ([`sync_status`]).
+//! did not open on `/dev/blk0` means there is none ([`no_pool`], rulings R73 and R96), and what
+//! the `SYNC`s of a drain are answered ([`sync_status`]).
 
 use sumi_kurafs::OpenError;
 use sumi_kurafs::gpt::GptError;
@@ -23,12 +23,13 @@ pub enum NoPool {
     Open(OpenError),
 }
 
-/// Whether `why` means there is no Kura disk to serve, so a pool in RAM is served instead
-/// (ruling R73): no `/dev/blk0` at all (`NOT_FOUND` after the wait), a blank disk (no
-/// partition table), no Kura partition, no Kura pool on it, or one of another version. Anything
-/// else may hide a pool that is there (a busy driver, a refused open, a damaged table whose
-/// pool is whole, a disk error): `kurafsd` stops, and its restart tries again.
-pub fn falls_back(why: NoPool) -> bool {
+/// Whether `why` means there is no Kura disk to serve (ruling R73's classes), so `kurafsd`
+/// stays up with no pool and answers every request `IO` (R96: no pool in RAM): no `/dev/blk0`
+/// at all (`NOT_FOUND` after the wait), a blank disk (no partition table), no Kura partition,
+/// no Kura pool on it, or one of another version. Anything else may hide a pool that is there
+/// (a busy driver, a refused open, a damaged table whose pool is whole, a disk error):
+/// `kurafsd` stops, and its restart tries again.
+pub fn no_pool(why: NoPool) -> bool {
     matches!(
         why,
         NoPool::Device(s) if s == NOT_FOUND
@@ -58,34 +59,35 @@ mod tests {
 
     use super::*;
 
-    /// Ruling R73: the RAM pool only without a Kura disk.
+    /// Rulings R73 and R96: the no-pool state only without a Kura disk; anything else stops
+    /// (exit 5) and the restart tries again.
     #[test]
-    fn fallback_only_without_a_kura_disk() {
+    fn no_pool_classes() {
         // No disk, a blank disk, no Kura partition, no Kura pool, another version.
-        assert!(falls_back(NoPool::Device(NOT_FOUND)));
-        assert!(falls_back(NoPool::Gpt(GptError::NoGpt)));
-        assert!(falls_back(NoPool::NoPartition));
-        assert!(falls_back(NoPool::Open(OpenError::NotKura)));
-        assert!(falls_back(NoPool::Open(OpenError::Unsupported)));
+        assert!(no_pool(NoPool::Device(NOT_FOUND)));
+        assert!(no_pool(NoPool::Gpt(GptError::NoGpt)));
+        assert!(no_pool(NoPool::NoPartition));
+        assert!(no_pool(NoPool::Open(OpenError::NotKura)));
+        assert!(no_pool(NoPool::Open(OpenError::Unsupported)));
         // A disk that is there, or may be.
-        assert!(!falls_back(NoPool::Device(BUSY)));
-        assert!(!falls_back(NoPool::Device(UNAVAILABLE)));
+        assert!(!no_pool(NoPool::Device(BUSY)));
+        assert!(!no_pool(NoPool::Device(UNAVAILABLE)));
         let denied = from_error(sumi_abi::Error::AccessDenied);
-        assert!(!falls_back(NoPool::Device(denied)));
-        assert!(!falls_back(NoPool::Disk));
-        assert!(!falls_back(NoPool::Gpt(GptError::Damaged)));
-        assert!(!falls_back(NoPool::Gpt(GptError::Disk(DiskError::Io))));
-        assert!(!falls_back(NoPool::Gpt(GptError::Disk(DiskError::Gone))));
-        assert!(!falls_back(NoPool::Partition));
-        assert!(!falls_back(NoPool::Open(OpenError::NoSuchRoot)));
-        assert!(!falls_back(NoPool::Open(OpenError::Disk(DiskError::Io))));
+        assert!(!no_pool(NoPool::Device(denied)));
+        assert!(!no_pool(NoPool::Disk));
+        assert!(!no_pool(NoPool::Gpt(GptError::Damaged)));
+        assert!(!no_pool(NoPool::Gpt(GptError::Disk(DiskError::Io))));
+        assert!(!no_pool(NoPool::Gpt(GptError::Disk(DiskError::Gone))));
+        assert!(!no_pool(NoPool::Partition));
+        assert!(!no_pool(NoPool::Open(OpenError::NoSuchRoot)));
+        assert!(!no_pool(NoPool::Open(OpenError::Disk(DiskError::Io))));
         let damaged = OpenError::Damaged(Damage {
             addr: 0,
             what: DamageKind::Checksum,
             vol: None,
             obj: None,
         });
-        assert!(!falls_back(NoPool::Open(damaged)));
+        assert!(!no_pool(NoPool::Open(damaged)));
     }
 
     /// A `SYNC` on a pool that failed answers `IO`, whether the failure came before the

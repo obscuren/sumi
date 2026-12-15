@@ -1,6 +1,7 @@
 //! The wire: the requests on each connection ([`Kurafsd`], the `sumi_rt::serve::Handler`).
 //! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
-//! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules.
+//! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules. Without a Kura pool
+//! the handler is [`NoPool`] (R96): every request on every node answers `IO`.
 
 use std::collections::BTreeMap;
 
@@ -14,13 +15,13 @@ use sumi_proto::file::{
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
 use sumi_proto::storage::{OPEN_DESKTOP, OPEN_STORAGE, OpenDesktop, OpenStorage};
-use sumi_proto::{BAD_MESSAGE, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
+use sumi_proto::{BAD_MESSAGE, IO, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_charged, vmo_freeze};
 
-use crate::open::{At, Conn, OpenArgs, storage_node};
+use crate::open::{At, Conn, OpenArgs, no_pool_open, storage_node};
 use crate::versions::{VersionStore, fill};
 use crate::{PoolDisk, now};
 
@@ -618,5 +619,37 @@ impl Handler for Kurafsd {
         self.stages.remove(&conn);
         // A sync whose connection went needs no answer.
         self.syncs.retain(|&(c, _)| c != conn);
+    }
+}
+
+/// The handler of the no-pool state (R96): the supervisor's publish opens are accepted
+/// ([`no_pool_open`]), so the mounts stay bound; every other open and every request answers
+/// `IO` at once (handles closed unread), so nothing waits on the pool that is not there:
+/// `init`'s wait for `/sys/etc/services.conf` ends on the first answer.
+pub struct NoPool;
+
+impl Handler for NoPool {
+    /// Every flag, as with a pool: a write open is answered `IO`, not refused for its flags.
+    fn open_flags(&self) -> u32 {
+        dir::OPEN_FLAGS
+    }
+
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        no_pool_open(&OpenArgs {
+            from: open.from,
+            conn: open.conn,
+            path: open.path,
+            flags: open.flags,
+            mode: open.mode,
+            on_behalf_of: open.on_behalf_of,
+        })
+    }
+
+    fn request(&mut self, _: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+        close(handles);
+        Some(match Header::decode(msg) {
+            Ok(header) => Reply::status(&header, IO),
+            Err(_) => Reply::status(&Header::new(0), BAD_MESSAGE),
+        })
     }
 }
