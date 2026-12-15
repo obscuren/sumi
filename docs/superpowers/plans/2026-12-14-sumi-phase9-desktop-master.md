@@ -206,6 +206,8 @@ the executable cannot inherit its predecessor's privileges by name.
 
 ### 9.6 — Drawing, typography and theme
 
+[Design](../specs/2026-12-15-sumi-phase9_6-drawing-typography-theme-design.md) · [Implementation plan](2026-12-15-sumi-phase9_6-drawing-typography-theme.md)
+
 1. [ ] Reuse `sumi-blit`, `sumi-style`, `sumi-font` and `sumi-glyphs` where
    applicable. Define `sumi-gfx` over ordinary offscreen and window buffers.
    Cover clipping, images, text metrics, alpha, primitives and bounded caches.

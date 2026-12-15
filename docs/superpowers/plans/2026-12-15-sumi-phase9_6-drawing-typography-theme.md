@@ -1,0 +1,74 @@
+# Phase 9.6 — Drawing, typography and theme
+
+[Design](../specs/2026-12-15-sumi-phase9_6-drawing-typography-theme-design.md)
+· [Master plan](2026-12-14-sumi-phase9-desktop-master.md)
+
+## Review before implementation
+
+Checked at e9856f03. The frame lease already supplies a mutable buffer
+and negotiates XRGB8888 or premultiplied ARGB8888. Preserve that boundary.
+`sumi-blit` covers unsigned copies and clipping. Signed geometry must be
+clipped before conversion. `sumi-glyphs` is a fixed-cell ASCII cache and
+`sumi-font` supplies the build-time boot raster. Neither serves proportional
+UI text. The mockup assets include Plex Regular, SemiBold and OFL text.
+Keep the existing JetBrains Mono and console renderer. The current frame
+renderer measures title text by boot cells. Upgrade the title path with
+the same metrics as clients and measure the memory cost before enabling.
+A stale theme must never change input geometry on its own.
+
+The 9.5 integration run is on a separate frozen snapshot. User preference
+loading and cross-session reset need an authenticated session in 9.9.
+No dependency on the separate Kura branch is needed for drawing.
+
+## A. Safe rasterisation
+
+1. [ ] Add host-tested `user-std/sumi-gfx` to members and default members.
+   Start with invalid lengths and strides, extreme signed coordinates,
+   nested clipping, zero area, guard pixels and a reference compositor.
+2. [ ] Implement checked views over slices, scaled fills, outlines, bevels,
+   clipped lines, source-over, masks and bounded image sampling. Check an
+   ordinary frame and an alpha frame. Exercise fractional alpha and padded
+   images. Ensure huge invisible work is bounded by the destination.
+3. [ ] Run host tests, scoped Clippy and the Sumi cross-build. Commit A.
+
+## B. Typography
+
+1. [ ] Test fixed-cell and proportional advances, bearings, kerning,
+   truncation, fallback, missing glyphs, repeated calls at both scales,
+   long text and cache pressure. Mark unsupported coverage explicitly.
+2. [ ] Add reviewed OFL assets under `assets/fonts`. Implement shared
+   measurement and rendering in `sumi-gfx`. Reserve per-client cache limits.
+   Keep the terminal cell path and kernel independent. Cross-build and
+   commit B.
+
+## C. Appearance and events
+
+1. [ ] Test delayed delivery, token destruction, removing a later observer,
+   registering during a callback, reposting, stale targets and full queues.
+   Implement typed local notifications in `sumi-app`. Check delegate and
+   explicit-loop parity for change events.
+2. [ ] Test immutable revisioned snapshots, fallback after malformed settings,
+   cursor hotspots, old revisions, language and region lookup, formatting and
+   mirrored placement. Implement roles and display invalidation in
+   `sumi-gfx` using `sumi-style` constants. Do not read an ambient home.
+3. [ ] Connect appearance to frame and client painting. Preserve desktop
+   authority and window management behaviour. Check host and Sumi builds,
+   then commit each independently verified part.
+
+## D. Visual and integration review
+
+1. [ ] Render and inspect the same gallery at 1× and 2×, with long text,
+   missing characters, a local change, a custom surface, all cursor shapes
+   and both active and inactive chrome. Verify pixels and input geometry.
+   Use `windowtest` and `xtask/src/desktop` on the disposable image only.
+2. [ ] Run both guest sizes, recovery, controls and the four-job suite.
+   Review frame timing and memory. Record actual coverage, deferred
+   integrations and invariants. Commit stage close.
+
+## Failure and rollback
+
+Reject invalid surfaces before touching memory. Enforce all budgets before
+allocation. Keep the system snapshot if replacing it fails. Discard old
+session events and use the boot raster when the UI font is unavailable.
+Revert gallery wiring and frame integration first. The wire protocol,
+ordinary buffer leases and console recovery remain usable independently.
