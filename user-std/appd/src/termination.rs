@@ -69,6 +69,11 @@ impl<T> Session<T> {
     pub fn preparing(&self) -> Option<Attempt> {
         self.ending.transaction.as_ref().map(|tx| tx.attempt)
     }
+    pub fn pending_saves(&self) -> usize {
+        self.ending.transaction.as_ref().map_or(0, |t| {
+            t.members.values().filter(|s| **s == State::Pending).count()
+        })
+    }
     pub fn committed(&self) -> bool {
         self.ending.committed
     }

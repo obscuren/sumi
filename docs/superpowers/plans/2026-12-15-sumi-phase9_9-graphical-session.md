@@ -54,7 +54,7 @@ dependencies become available. Record exactly which paths were run.
    wrong-user, duplicate, stale installation, missing authority and
    crash-loop tests. Keep terminal commands and raw handles unrepresentable.
    Integrate the atomic save with private broker storage and test a reboot.
-4. [ ] Connect the coordinator through private issuer and instance channels
+4. [x] Connect the coordinator through private issuer and instance channels
    in `crates/sumi-proto/src/app` and `appd/src/driver`. Verify two
    independently running clients, one deferred save, abort and a new
    attempt. Exercise force with a blocked client on the isolated image.
@@ -104,6 +104,22 @@ The focused run passed 105 tests, strict lint and both builds. A second
 changed code and missing authority, matched desktop two and rejected
 a duplicate stability report. This verifies recovery of the record.
 Choosing the preference and actually reopening the session belong to D3.
+
+### A4 evidence
+
+The login coordinator has a separate authenticated endpoint. A caller
+that can launch applications has no right to commit or force a logout.
+The broker sends prepare over the application channel, reports changes
+to the blocker list and revokes admission before terminal callbacks.
+Force has a single 500 ms grace period for the entire job set.
+
+The 1280 × 800 guest passed including reboot. Two separate clients
+kept their windows through abort. An early commit and stale force
+were refused. A new shutdown saved the deferred revision before both
+clients terminated. In a separate login the blocked writer was drained
+after explicit force. The focused run passed 106 host tests, strict
+lint and release builds with and without desktop fixtures. The isolated
+image left 91,649 root frames. Reprice before enlarging the image.
 
 ## B. Basic Suzuri
 

@@ -3,6 +3,7 @@
 mod actions;
 mod documents;
 mod editor;
+mod ending;
 mod trigger;
 use super::guest::*;
 use appd::{Outcome, Profile, STARTUP};
@@ -503,6 +504,8 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     editor::bar(log, view, parent).map_err(|why| format!("bar {why}"))?;
     editor::launcher(log, view, raw(&root), parent).map_err(|why| format!("launcher {why}"))?;
     actions::exercise(log, view, raw(&root), parent, &path, &exe)?;
+    ending::exercise(log, view, raw(&root), parent, &path, &exe)
+        .map_err(|e| format!("session {e}"))?;
     fs::remove_file(icon).map_err(err)?;
     fs::remove_dir(resources).map_err(err)?;
     drop(root);

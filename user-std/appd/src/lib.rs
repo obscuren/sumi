@@ -166,7 +166,7 @@ impl<T> Session<T> {
         let id = self
             .seq
             .checked_add(1)
-            .filter(|v| *v < 1 << 62)
+            .filter(|v| *v < (1 << 62) - 1) // reserve the last odd key for session control
             .ok_or(Refusal::Busy)?;
         let existing = if let Some(i) = target {
             if self.live.get(&i).is_none_or(|r| r.profile != profile) {

@@ -4,6 +4,7 @@
 //! one instance for the entire generation, including after process death.
 mod access;
 mod actions;
+mod ending;
 use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
 mod notices;
@@ -33,6 +34,7 @@ use sumi_rt::{
 };
 const ISSUER: u64 = 1;
 struct Driver {
+    ending: Option<ending::Control>,
     issuer: Handle,
     launcher: Option<programs::Launcher>,
     tray: tray::Registry,
@@ -74,7 +76,17 @@ fn read(issuer: Handle, b: &mut [u8]) -> Result<(Stamp, usize, Option<OwnedHandl
     }
     Ok((info.stamp, info.bytes as usize, transfer))
 }
+#[cfg(feature = "desktop-tests")]
 pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
+    serve_session(issuer, root, view, parent, None)
+}
+pub fn serve_session(
+    issuer: Handle,
+    root: Handle,
+    view: Handle,
+    parent: Handle,
+    control: Option<OwnedHandle>,
+) -> Result<(), Error> {
     // Only the launcher's private channel can establish the first stamp.
     wait_one(issuer, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
     let mut b = vec![0; action::MAX];
@@ -84,6 +96,7 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
     let generation = u64::from_le_bytes(nonce[..8].try_into().unwrap()).max(1);
     let (access, registry) = access::Access::start(owner.uid, generation, nonce)?;
     let mut d = Driver {
+        ending: control.map(ending::Control::new),
         issuer,
         launcher: None,
         tray: Default::default(),
@@ -103,6 +116,9 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
         pending: Default::default(),
         children: Default::default(),
     };
+    if let Some(c) = &d.ending {
+        c.arm(raw(&d.port))?
+    }
     d.command(&b[..n], transfer)?;
     d.run()
 }
@@ -178,6 +194,9 @@ impl Driver {
         action: Option<(&Call, &mut Option<Method>)>,
         selected: Option<&appd::programs::Choice>,
     ) -> Result<Ticket, Code> {
+        if self.broker.preparing().is_some() || self.broker.committed() {
+            return Err(Code::Busy);
+        }
         let until = deadline_after(STARTUP);
         let mut catalogue = Catalogue::default();
         let at = Location::new(Origin::Home, open.directory).map_err(|_| Code::Denied)?;
@@ -318,6 +337,7 @@ impl Driver {
     fn run(&mut self) -> Result<(), Error> {
         loop {
             self.step()?;
+            self.report_progress()?;
             if self
                 .access
                 .optional
@@ -346,6 +366,12 @@ impl Driver {
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
+            if key == ending::KEY {
+                if self.end_request()? {
+                    return Ok(());
+                }
+                continue;
+            }
             if key == tray::KEY {
                 let _ = self.tray_packet();
                 continue;
@@ -386,6 +412,9 @@ impl Driver {
             let mut lost = key & 1 == 1 || child.watch(raw(&self.port), false).is_err();
             match result {
                 Ok(Incoming::Lifecycle) => (),
+                Ok(Incoming::Vote(stamp, q)) => {
+                    lost |= self.session_vote(i, stamp, q)?;
+                }
                 Ok(Incoming::Notice(m, reply))
                     if !lost && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
                 {

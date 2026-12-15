@@ -1192,6 +1192,18 @@ pub(super) fn check(
                 tag: "appd",
                 text: "typed exports, cold action and quit passed",
             },
+            Expect {
+                tag: "appd",
+                text: "logout cancelled and both windows reopened",
+            },
+            Expect {
+                tag: "appd",
+                text: "saved revision and committed both participants",
+            },
+            Expect {
+                tag: "appd",
+                text: "forced exit drained blocked participant",
+            },
             Pause(200),
         ]);
         if large {

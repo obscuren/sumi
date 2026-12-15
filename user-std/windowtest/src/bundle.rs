@@ -1,4 +1,5 @@
 //! SAB conformance client using only the public lifecycle API.
+mod ending;
 use sumi_app::{Delegate, Dispatcher, Event, Launch, activation::Connection};
 use sumi_proto::app::{Intent, Reply};
 use sumi_rt::{Error, deadline_after};
@@ -221,6 +222,9 @@ pub fn run() -> Result<(), Error> {
         }
     } else {
         check(fs::read_dir("/tmp").is_err() && fs::read_dir("/data").is_err())?;
+    }
+    if matches!(exe.as_str(), "bin/writer" | "bin/helper") {
+        return ending::run(c, start, exe == "bin/writer");
     }
     if exe == "bin/meter" && start.reason == Intent::Login {
         check(names == ["application", "ctl", "ns"])?;

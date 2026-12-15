@@ -37,6 +37,7 @@ impl Drop for Job {
 pub type Broker = Session<Option<OwnedHandle>>;
 use sumi_proto::app::action;
 pub enum Incoming {
+    Vote(sumi_proto::Stamp, sumi_proto::app::termination::Message),
     Lifecycle,
     Notice(sumi_exchange::notice::Message, OwnedHandle),
     Tray(sumi_exchange::tray::Message, OwnedHandle),
@@ -151,7 +152,25 @@ impl ChildJob {
             channel_write(h, &bytes, &[])
         }
     }
+    pub fn end_message(&self, q: sumi_proto::app::termination::Message) -> Result<(), Error> {
+        if self.instance != q.instance {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = [0; SIZE];
+        let n = q.encode(&mut bytes).map_err(|_| Error::Invalid)?;
+        channel_write(raw(&self.channel), &bytes[..n], &[])
+    }
+    pub fn revoke(&mut self) {
+        self._lease = None
+    }
+    pub fn wait_end(&self, until: u64) {
+        let _ = wait_one(Handle(self.child.process()), SIG_EXITED, until);
+    }
     pub fn deliver(&self, broker: &mut Broker) -> Result<bool, Error> {
+        if let Some(q) = broker.prepare_message(self.instance) {
+            self.end_message(q)?;
+            return Ok(true);
+        }
         if let Some((p, t)) = broker.next(self.instance, clock_get()) {
             self.send(p, t)?;
             Ok(true)
@@ -211,6 +230,13 @@ impl ChildJob {
             return Err(Error::AccessDenied);
         }
         let bytes = &b[..info.bytes as usize];
+        if sumi_proto::Header::decode(bytes)
+            .is_ok_and(|h| h.ordinal == sumi_proto::app::termination::TERMINATION)
+        {
+            let m = sumi_proto::app::termination::Message::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Vote(info.stamp, m));
+        }
         if bytes.starts_with(b"SN01") {
             let m = sumi_exchange::notice::Message::decode(bytes).map_err(|_| Error::Invalid)?;
             return Ok(Incoming::Notice(m, doc.ok_or(Error::Invalid)?));

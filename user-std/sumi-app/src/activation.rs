@@ -29,7 +29,17 @@ pub struct Delivery {
     pub intent: Intent,
     pub transfer: Option<OwnedHandle>,
 }
-fn read(h: Handle, until: u64) -> Result<(Stamp, Packet, Option<OwnedHandle>), Error> {
+use sumi_proto::app::termination::{Message, Step, TERMINATION};
+enum Payload {
+    Work(Packet),
+    Termination(Message),
+}
+/// Session messages never share the activation completion slot.
+pub enum Incoming {
+    Work(Delivery),
+    Termination(Message),
+}
+fn read(h: Handle, until: u64) -> Result<(Stamp, Payload, Option<OwnedHandle>), Error> {
     wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, until)?;
     let mut b = [0; SIZE];
     let mut a = [Handle(0)];
@@ -37,13 +47,25 @@ fn read(h: Handle, until: u64) -> Result<(Stamp, Packet, Option<OwnedHandle>), E
     channel_read(h, &mut b, &mut a, &mut info)?;
     // SAFETY: a successful read transfers exactly info.handles fresh handles.
     let transfer = (info.handles == 1).then(|| unsafe { OwnedHandle::from_raw_handle(a[0].0) });
-    let p = Packet::decode(&b[..info.bytes as usize], info.handles as usize)
-        .map_err(|_| Error::Invalid)?;
+    let bytes = &b[..info.bytes as usize];
+    let p = if sumi_proto::Header::decode(bytes)
+        .map_err(|_| Error::Invalid)?
+        .ordinal
+        == TERMINATION
+    {
+        Payload::Termination(
+            Message::decode(bytes, info.handles as usize).map_err(|_| Error::Invalid)?,
+        )
+    } else {
+        Payload::Work(Packet::decode(bytes, info.handles as usize).map_err(|_| Error::Invalid)?)
+    };
     Ok((info.stamp, p, transfer))
 }
 impl Connection {
     pub fn start(endpoint: OwnedHandle, window: u64, until: u64) -> Result<(Self, Launch), Error> {
-        let (broker, p, _) = read(Handle(endpoint.as_raw_handle()), until)?;
+        let (broker, Payload::Work(p), _) = read(Handle(endpoint.as_raw_handle()), until)? else {
+            return Err(Error::Invalid);
+        };
         let Event::Context(reason) = p.event else {
             return Err(Error::Invalid);
         };
@@ -97,12 +119,65 @@ impl Connection {
         self.registered = true;
         Ok(())
     }
+    fn vote(&self, m: Message) -> Result<(), Error> {
+        if self.instance != m.instance
+            || !matches!(m.step, Step::Pending | Step::Ready | Step::Cancel)
+        {
+            return Err(Error::AccessDenied);
+        }
+        let mut b = [0; SIZE];
+        let n = m.encode(&mut b).map_err(|_| Error::Invalid)?;
+        channel_write(self.handle(), &b[..n], &[])
+    }
+    pub fn flush_votes<E>(&self, d: &mut Dispatcher<E>) -> Result<(), Error> {
+        if d.target.instance != Some(self.instance) {
+            return Err(Error::AccessDenied);
+        }
+        while let Some(q) = d.take_vote() {
+            self.vote(q)?
+        }
+        Ok(())
+    }
+    /// Activation-only consumers cannot promise that all documents
+    /// are saved. They veto prepare and still obey a forced end.
     pub fn receive(&mut self, until: u64) -> Result<Delivery, Error> {
+        loop {
+            match self.incoming(until)? {
+                Incoming::Work(d) => return Ok(d),
+                Incoming::Termination(q) => match q.step {
+                    Step::Prepare(_) => self.vote(Message {
+                        step: Step::Cancel,
+                        ..q
+                    })?,
+                    Step::Abort => (),
+                    Step::Commit | Step::Force => return Err(Error::PeerClosed),
+                    _ => return Err(Error::Invalid),
+                },
+            }
+        }
+    }
+    pub fn incoming(&mut self, until: u64) -> Result<Incoming, Error> {
         if !self.registered || self.pending.is_some() {
             return Err(Error::Invalid);
         }
         let (stamp, p, transfer) = read(self.handle(), until)?;
-        if stamp != self.broker || p.instance != self.instance || p.request <= self.last {
+        if stamp != self.broker {
+            return Err(Error::AccessDenied);
+        }
+        let p = match p {
+            Payload::Work(p) => p,
+            Payload::Termination(m)
+                if m.instance == self.instance
+                    && matches!(
+                        m.step,
+                        Step::Prepare(_) | Step::Abort | Step::Commit | Step::Force
+                    ) =>
+            {
+                return Ok(Incoming::Termination(m));
+            }
+            _ => return Err(Error::AccessDenied),
+        };
+        if p.instance != self.instance || p.request <= self.last {
             return Err(Error::AccessDenied);
         }
         let Event::Deliver(intent) = p.event else {
@@ -110,11 +185,11 @@ impl Connection {
         };
         self.pending = Some(p.request);
         self.last = p.request;
-        Ok(Delivery {
+        Ok(Incoming::Work(Delivery {
             request: p.request,
             intent,
             transfer,
-        })
+        }))
     }
     pub fn complete(&mut self, request: u64, result: Reply) -> Result<(), Error> {
         if self.pending != Some(request) || self.action_result.is_some() && result == Reply::Handled

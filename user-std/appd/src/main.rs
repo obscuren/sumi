@@ -19,9 +19,14 @@ fn main() -> std::process::ExitCode {
     };
     let log = b.take("debug_log");
     let result = match (b.take("issuer"), b.take("applications")) {
-        (Some(issuer), Some(root)) => {
-            driver::serve(issuer, root, view, parent).map_err(|e| format!("session ended {e:?}"))
-        }
+        (Some(issuer), Some(root)) => driver::serve_session(
+            issuer,
+            root,
+            view,
+            parent,
+            b.take("session-control").map(guest::own),
+        )
+        .map_err(|e| format!("session ended {e:?}")),
         #[cfg(feature = "desktop-tests")]
         (None, None) => match (log, b.take("outgoing")) {
             (Some(log), Some(o)) => fixture::run(log, view, parent, o),
