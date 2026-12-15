@@ -1,6 +1,7 @@
 //! Shared session protocols for client and broker. Issuer bindings and
 //! decisions live on the session side of the channel.
 pub mod semantics;
+pub mod transfer;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Peer {
     pub session: u64,

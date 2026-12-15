@@ -114,6 +114,13 @@ Password edits do not change even the snapshot revision. Three protocol
 tests and 19 toolkit tests passed with Clippy and the release build.
 Issuer bindings and cross-process checks remain in C3 and D.
 
+C2a adds session-local offers, one-use input grants, lazy fetch tickets,
+typed data and destination receipts. The broker bounds outstanding
+requests to 16. Byte replies carry at most 48 KiB. File offers require
+separate handles. The broker can request deletion only on an acknowledged
+move. Nine exchange and 19 toolkit tests passed, with Clippy and the
+release build. Cross-process enforcement remains in C3.
+
 ## D. Guest and review
 
 1. [ ] Exercise the gallery and editor as independent Sumi jobs in the
