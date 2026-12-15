@@ -10,7 +10,10 @@ use sumi_proto::{
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one,
 };
+pub mod actions;
 pub struct Connection {
+    exports: Option<Vec<actions::Method>>,
+    action_result: Option<actions::Type>,
     endpoint: OwnedHandle,
     broker: Stamp,
     instance: Instance,
@@ -52,6 +55,8 @@ impl Connection {
                 instance: p.instance,
                 last: p.request - 1,
                 registered: false,
+                exports: None,
+                action_result: None,
                 pending: None,
                 _main: PhantomData,
             },
@@ -109,10 +114,12 @@ impl Connection {
         })
     }
     pub fn complete(&mut self, request: u64, result: Reply) -> Result<(), Error> {
-        if self.pending != Some(request) {
+        if self.pending != Some(request) || self.action_result.is_some() && result == Reply::Handled
+        {
             return Err(Error::Invalid);
         }
         self.send(Event::Complete(result), request)?;
+        self.action_result = None;
         self.pending = None;
         Ok(())
     }

@@ -32,6 +32,12 @@ impl Drop for Job {
     }
 }
 pub type Broker = Session<Option<OwnedHandle>>;
+use sumi_proto::app::action;
+pub enum Incoming {
+    Lifecycle,
+    Optional(sumi_proto::app::permissions::Request, OwnedHandle),
+    Action(sumi_proto::Stamp, action::Message, Option<OwnedHandle>),
+}
 pub struct ChildJob {
     _lease: Option<Lease>,
     _job: Job,
@@ -182,37 +188,44 @@ impl ChildJob {
         // A reply already queued when the process exits is still authoritative.
         let _ = port_wait(port, until)?;
         self.read_reply(broker).and_then(|q| {
-            if q.is_none() {
+            if matches!(q, Incoming::Lifecycle) {
                 Ok(())
             } else {
                 Err(Error::Invalid)
             }
         })
     }
-    pub fn read_reply(
-        &self,
-        broker: &mut Broker,
-    ) -> Result<Option<(sumi_proto::app::permissions::Request, OwnedHandle)>, Error> {
+    pub fn read_reply(&self, broker: &mut Broker) -> Result<Incoming, Error> {
         let h = raw(&self.channel);
-        let mut b = [0; SIZE];
+        let mut b = vec![0; action::MAX];
         let mut info = MsgInfo::default();
         let mut handles = [Handle(0)];
         channel_read(h, &mut b, &mut handles, &mut info)?;
-        if info.handles == 1 {
-            let reply = own(handles[0]);
-            if Owner::from(&info.stamp) != self.owner {
-                return Err(Error::AccessDenied);
-            }
+        let doc = (info.handles == 1).then(|| own(handles[0]));
+        if Owner::from(&info.stamp) != self.owner {
+            return Err(Error::AccessDenied);
+        }
+        let bytes = &b[..info.bytes as usize];
+        if sumi_proto::Header::decode(bytes)
+            .map_err(|_| Error::Invalid)?
+            .ordinal
+            == action::ACTION
+        {
+            let m = action::Message::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Action(info.stamp, m, doc));
+        }
+        if let Some(reply) = doc {
             let request =
                 sumi_proto::app::permissions::Request::decode(&b[..info.bytes as usize], 1)
                     .map_err(|_| Error::Invalid)?;
-            return Ok(Some((request, reply)));
+            return Ok(Incoming::Optional(request, reply));
         }
         let p = Packet::decode(&b[..info.bytes as usize], 0).map_err(|_| Error::Invalid)?;
         broker
             .receive(self.instance, &info.stamp, p, clock_get())
             .map_err(|_| Error::AccessDenied)?;
-        Ok(None)
+        Ok(Incoming::Lifecycle)
     }
     #[cfg(feature = "desktop-tests")]
     pub fn frames(&self) -> Result<u64, Error> {

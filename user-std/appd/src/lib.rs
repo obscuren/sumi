@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! A single owner serialises reservations for one authenticated session.
 //! Tickets remain charged until the waiting caller takes its outcome.
+pub mod actions;
 #[cfg(target_os = "sumi")]
 pub mod picker;
 pub mod policy;
@@ -72,6 +73,7 @@ struct Running<T> {
     profile: Profile,
     owner: Option<Owner>,
     start_by: u64,
+    action_only_start: bool,
     handlers: Option<u16>,
     pending: VecDeque<Work<T>>,
     sent: Option<(u64, u64)>,
@@ -205,6 +207,7 @@ impl<T> Session<T> {
                 Running {
                     profile,
                     owner: None,
+                    action_only_start: intent == Intent::Action,
                     start_by: now.saturating_add(STARTUP),
                     handlers: None,
                     pending: VecDeque::new(),
@@ -300,6 +303,7 @@ impl<T> Session<T> {
             } else if mask & w.intent.bit() == 0 {
                 Outcome::Replied(Reply::Unsupported)
             } else {
+                r.action_only_start = false;
                 r.sent = Some((w.id, w.deadline));
                 return Some((
                     Packet {
@@ -314,11 +318,26 @@ impl<T> Session<T> {
         }
         None
     }
+    /// An instance started solely for an action must not survive if all
+    /// requests were withdrawn before the first delivery. Another queued
+    /// request, even a plain open, still owns the start.
+    pub fn abandoned_starts(&self) -> impl Iterator<Item = Instance> + '_ {
+        self.live
+            .iter()
+            .filter(|(_, r)| r.action_only_start && r.pending.is_empty())
+            .map(|(&i, _)| i)
+    }
     pub fn cancel(&mut self, id: u64) -> bool {
+        self.withdraw(id, Outcome::Cancelled)
+    }
+    pub fn unsupported(&mut self, id: u64) -> bool {
+        self.withdraw(id, Outcome::Replied(Reply::Unsupported))
+    }
+    fn withdraw(&mut self, id: u64, why: Outcome) -> bool {
         for r in self.live.values_mut() {
             if let Some(pos) = r.pending.iter().position(|w| w.id == id) {
                 r.pending.remove(pos);
-                self.results.insert(id, Some(Outcome::Cancelled));
+                self.results.insert(id, Some(why));
                 return true;
             }
         }

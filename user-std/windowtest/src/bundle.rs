@@ -48,6 +48,41 @@ fn optional(w: &mut sumi_window::Window, c: &Connection, until: u64) -> Result<(
         .map_err(|_| Error::Invalid)?;
     check(w.observe(LIST, GEOMETRY | TITLES, 0, 0) == Err(sumi_proto::UNAVAILABLE))
 }
+fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {
+    use sumi_app::activation::actions::*;
+    let mut d = Dispatcher::<()>::new(start);
+    while d.poll().is_some() {}
+    c.register_actions(
+        &d,
+        Intent::Quit.bit(),
+        vec![Method {
+            name: "double".into(),
+            arguments: vec![Type::Integer],
+            result: Type::Integer,
+            policy: Caller::User,
+        }],
+    )?;
+    for _ in 0..2 {
+        let w = c.receive(until)?;
+        let a = c.invocation(w, until)?;
+        check(a.caller == Caller::User && a.call.name == "double" && a.document.is_none())?;
+        let [Value::Integer(x)] = a.call.arguments.as_slice() else {
+            return Err(Error::Invalid);
+        };
+        check(
+            c.complete_action(a.request, Value::Boolean(false), None)
+                .is_err(),
+        )?;
+        c.complete_action(
+            a.request,
+            Value::Integer(x.checked_mul(2).ok_or(Error::Invalid)?),
+            None,
+        )?;
+    }
+    let w = c.receive(until)?;
+    check(w.intent == Intent::Quit)?;
+    c.complete(w.request, Reply::Handled)
+}
 pub fn run() -> Result<(), Error> {
     use std::os::sumi::startup;
     let mut names = startup::names();
@@ -97,6 +132,9 @@ pub fn run() -> Result<(), Error> {
         }
     } else {
         check(fs::read_dir("/tmp").is_err() && fs::read_dir("/data").is_err())?;
+    }
+    if start.reason == Intent::Action {
+        return actions(c, start, until);
     }
     let mut window = None;
     if matches!(start.reason, Intent::Launch | Intent::Documents) {

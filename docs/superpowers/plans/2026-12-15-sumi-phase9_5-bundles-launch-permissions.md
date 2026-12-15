@@ -292,7 +292,7 @@ Sumi builds.
 
 ## E. Typed actions and acceptance
 
-1. [ ] Bind discovery and invocation to explicit exports. Verify arguments,
+1. [x] Bind discovery and invocation to explicit exports. Verify arguments,
    results, target and caller policies on both sides. Test unexported
    commands, ambiguous target, early exit, cancellation and uncertain
    completion. Keep I3 unadvertised.
@@ -304,6 +304,17 @@ Sumi builds.
    console controls, idle and pressure checks, focused Clippy, cross-build
    and `cargo xtask test --jobs 4`. Record reproducible evidence, measured
    headroom, integration limits and ledger entries. Commit the stage close.
+
+**E1 checkpoint.** The private issuer exercised Meter.app in both desktop
+boots. A cold typed call returned 42. A second call returned −14 from the
+same instance. Only the registered, user-visible method appeared in discovery.
+A private action, incorrect argument, unregistered action and stale session
+were refused. The receiver refused its own invalid return type before
+sending the correct one. A final quit completed. Both reboot checks passed.
+The 1920×1200 run also includes cleanup of abandoned action-only launches.
+Host checks passed 99 protocol, 29 broker and ten dispatcher tests including
+ambiguous targeting, cancellation before dispatch and death after dispatch.
+Both Sumi builds passed along with scoped Clippy. I3 remains unavailable.
 
 ## Failure and rollback
 

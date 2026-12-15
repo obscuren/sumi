@@ -211,6 +211,26 @@ fn direct_siblings_have_separate_target_identity() {
     );
 }
 #[test]
+fn withdrawn_cold_actions_retire_only_unclaimed_starts() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Action, 1);
+    let b = ask(&mut s, Intent::Action, 2);
+    assert!(s.cancel(a.id));
+    assert!(s.abandoned_starts().next().is_none());
+    assert!(s.unsupported(b.id));
+    assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [a.instance]);
+    s.retire(a.instance);
+    assert_eq!(s.take(a.id), Some(Outcome::Cancelled));
+    assert_eq!(s.take(b.id), Some(Outcome::Replied(Reply::Unsupported)));
+    let c = ask(&mut s, Intent::Action, 3);
+    let open = ask(&mut s, Intent::Launch, 4);
+    assert!(s.cancel(c.id));
+    ready(&mut s, c.instance);
+    assert_eq!(s.next(c.instance, 4).unwrap().0.request, open.id);
+    accept(&mut s, c.instance, Event::Complete(Reply::Handled), open.id).unwrap();
+    assert!(s.abandoned_starts().next().is_none());
+}
+#[test]
 fn late_completion_cannot_answer_for_replacement() {
     let mut s = Session::new(1, 7).unwrap();
     let a = ask(&mut s, Intent::Action, 1);

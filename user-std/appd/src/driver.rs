@@ -3,6 +3,8 @@
 //! No public name service can create a session. Each port key identifies
 //! one instance for the entire generation, including after process death.
 mod access;
+mod actions;
+use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
 mod optional;
 use super::guest::*;
@@ -18,7 +20,7 @@ use sumi_proto::{
     Stamp,
     app::{
         Instance, Intent, Reply,
-        control::{Answer, Open, ResultCode as Code, SIZE},
+        control::{Answer, Open, ResultCode as Code},
     },
 };
 use sumi_rt::{
@@ -38,6 +40,7 @@ struct Driver {
     serial: u64,
     registry: Registry,
     access: access::Access,
+    actions: actions::Actions,
     broker: Broker,
     pending: BTreeMap<u64, (u64, u64)>,
     children: BTreeMap<Instance, ChildJob>,
@@ -67,7 +70,7 @@ fn read(issuer: Handle, b: &mut [u8]) -> Result<(Stamp, usize, Option<OwnedHandl
 pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
     // Only the launcher's private channel can establish the first stamp.
     wait_one(issuer, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
-    let mut b = [0; SIZE];
+    let mut b = vec![0; action::MAX];
     let (owner, n, transfer) = read(issuer, &mut b)?;
     let mut nonce = [0; 32];
     random_get(&mut nonce)?;
@@ -84,6 +87,7 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
         serial: 0,
         registry,
         access,
+        actions: Default::default(),
         broker: Broker::new(generation, owner.uid).map_err(|_| Error::Invalid)?,
         pending: Default::default(),
         children: Default::default(),
@@ -93,7 +97,7 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
 }
 impl Driver {
     fn answer(&self, serial: u64, instance: u64, result: Code) -> Result<(), Error> {
-        let mut b = [0; SIZE];
+        let mut b = [0; 64];
         let n = Answer {
             serial,
             instance,
@@ -104,6 +108,16 @@ impl Driver {
         channel_write(self.issuer, &b[..n], &[])
     }
     fn command(&mut self, b: &[u8], transfer: Option<OwnedHandle>) -> Result<(), Error> {
+        if sumi_proto::Header::decode(b)
+            .map_err(|_| Error::Invalid)?
+            .ordinal
+            == action::ACTION
+        {
+            let m =
+                Message::decode(b, usize::from(transfer.is_some())).map_err(|_| Error::Invalid)?;
+            self.action_command(m, transfer)?;
+            return self.watch_issuer();
+        }
         if sumi_proto::Header::decode(b)
             .map_err(|_| Error::Invalid)?
             .ordinal
@@ -122,7 +136,7 @@ impl Driver {
             return Err(Error::Invalid);
         }
         self.serial = open.serial;
-        match self.submit(open, transfer) {
+        match self.submit(open, transfer, None) {
             Ok(t) => {
                 self.pending.insert(t.id, (open.serial, t.instance.serial));
             }
@@ -138,7 +152,12 @@ impl Driver {
             ISSUER,
         )
     }
-    fn submit(&mut self, open: Open<'_>, transfer: Option<OwnedHandle>) -> Result<Ticket, Code> {
+    fn submit(
+        &mut self,
+        open: Open<'_>,
+        transfer: Option<OwnedHandle>,
+        action: Option<(&Call, &mut Option<Method>)>,
+    ) -> Result<Ticket, Code> {
         let until = deadline_after(STARTUP);
         let mut catalogue = Catalogue::default();
         let at = Location::new(Origin::Home, open.directory).map_err(|_| Code::Denied)?;
@@ -146,6 +165,13 @@ impl Driver {
             .scan(Origin::Home, self.root, until)
             .map_err(|_| Code::Failed)?;
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
+        if let Some((q, method)) = action {
+            *method = Some(appd::actions::validate(
+                &entry.manifest,
+                action::Caller::User,
+                q,
+            )?);
+        }
         // A document request can transfer only the selected data file.
         // Never forward a parent directory or an executable connection.
         if open.intent == Intent::Documents {
@@ -224,35 +250,39 @@ impl Driver {
         Ok(ticket)
     }
     fn retire(&mut self, i: Instance) {
+        self.actions.exports.remove(&i);
         self.access.retire(i);
         self.broker.retire(i);
         self.children.remove(&i);
     }
     fn step(&mut self) -> Result<(), Error> {
         for expired in self.broker.expire(clock_get()) {
+            self.actions.exports.remove(&expired);
             self.access.retire(expired);
             self.children.remove(&expired);
         }
+        self.check_exports();
         let mut failed = Vec::new();
         for (&i, child) in &self.children {
             if child.deliver(&mut self.broker).is_err() {
                 failed.push(i)
             }
         }
+        failed.extend(self.broker.abandoned_starts());
         for i in failed {
             self.retire(i)
         }
         let mut replies = Vec::new();
         self.pending.retain(|id, &mut (serial, instance)| {
             if let Some(result) = self.broker.take(*id) {
-                replies.push((serial, instance, code(result)));
+                replies.push((*id, serial, instance, code(result)));
                 false
             } else {
                 true
             }
         });
-        for (serial, instance, result) in replies {
-            self.answer(serial, instance, result)?
+        for (id, serial, instance, result) in replies {
+            self.settle(id, serial, instance, result)?
         }
         Ok(())
     }
@@ -286,7 +316,7 @@ impl Driver {
                 continue;
             }
             if key == ISSUER {
-                let mut b = [0; SIZE];
+                let mut b = vec![0; action::MAX];
                 let (stamp, n, transfer) = match read(self.issuer, &mut b) {
                     Err(Error::PeerClosed) => return Ok(()),
                     r => r?,
@@ -307,10 +337,17 @@ impl Driver {
             // An exit notification can race the last queued reply. Only one
             // outstanding delivery is allowed, so at most one reply is owed.
             let result = child.read_reply(&mut self.broker);
-            if key & 1 == 1 || result.is_err() || child.watch(raw(&self.port), false).is_err() {
+            let mut lost = key & 1 == 1 || child.watch(raw(&self.port), false).is_err();
+            match result {
+                Ok(Incoming::Lifecycle) => (),
+                Ok(Incoming::Optional(q, reply)) if !lost => self.optional(i, q, reply),
+                Ok(Incoming::Action(stamp, m, d)) => {
+                    lost |= self.action_response(i, stamp, m, d).is_err()
+                }
+                _ => lost = true,
+            }
+            if lost {
                 self.retire(i)
-            } else if let Ok(Some((q, reply))) = result {
-                self.optional(i, q, reply)
             }
         }
     }

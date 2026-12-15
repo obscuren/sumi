@@ -737,6 +737,10 @@ pub(super) fn check(
                 tag: "appd",
                 text: "confirmed replacement passed",
             },
+            Expect {
+                tag: "appd",
+                text: "typed exports, cold action and quit passed",
+            },
             Pause(200),
         ]);
         if large {

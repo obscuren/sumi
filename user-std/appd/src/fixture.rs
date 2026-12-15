@@ -1,5 +1,6 @@
 //! Agent for the disposable desktop boot. This code never enters the
 //! shipped image. Exercise a real bundle in an exclusive private directory.
+mod actions;
 mod documents;
 mod trigger;
 use super::guest::*;
@@ -434,6 +435,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     issuer_test(log, view, raw(&root), parent, "Map.app", false, None)?;
     let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
     documents::exercise(log, view, raw(&root), parent)?;
+    actions::exercise(log, view, raw(&root), parent, &path, &exe)?;
     fs::remove_file(icon).map_err(err)?;
     fs::remove_dir(resources).map_err(err)?;
     drop(root);

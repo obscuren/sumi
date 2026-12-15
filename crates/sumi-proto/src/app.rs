@@ -4,6 +4,7 @@ use crate::{
     BAD_MESSAGE, Header, Status,
     header::{Reader, Writer},
 };
+pub mod action;
 pub mod consent;
 pub mod control;
 pub mod permissions;
