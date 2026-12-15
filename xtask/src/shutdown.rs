@@ -1,0 +1,382 @@
+//! Power off and read back the unsynced file, or cancel and restart.
+use super::*;
+use qemu::Step::{self, *};
+
+fn name(cancel: bool) -> &'static str {
+    if cancel {
+        "shutdown-cancel"
+    } else {
+        "shutdown"
+    }
+}
+pub(super) fn task<'a>(
+    root: &'a Path,
+    live: bool,
+    image: &'a image::Image,
+    cancel: bool,
+) -> BootTask<'a> {
+    boot(
+        root,
+        live,
+        name(cancel).into(),
+        image,
+        move |_, place, o| {
+            check(place, image, cancel)?;
+            o.pass(format!("xtask: {} boot passed", name(cancel)));
+            Ok(())
+        },
+    )
+}
+pub(super) fn run(root: &Path) -> Result<ExitCode, String> {
+    let image = image::compile(root, false, image::Ramdisk::Login)?;
+    for cancel in [false, true] {
+        let place = Place {
+            root,
+            files: boot_files(root, name(cancel), &image)?,
+            console: Console::live(),
+        };
+        check(&place, &image, cancel)?;
+        eprintln!("xtask: {} boot passed", name(cancel));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn check(place: &Place, image: &image::Image, cancel: bool) -> Result<(), String> {
+    let image = image.shutdown_test()?;
+    let boot = |steps: &[Step]| {
+        monitored_login_boot(
+            place,
+            &image,
+            steps,
+            &[
+                ("init", "notice not shown"),
+                ("kurafsd", "pool close failed"),
+            ],
+            180,
+        )
+    };
+    let mut s = FUDE_LOGIN.to_vec();
+    s.push(Seen {
+        tag: "init",
+        text: "verifytest ended (exited with 0)",
+    });
+    let prompt = [
+        Expect {
+            tag: "dispd",
+            text: "prompt on 2",
+        },
+        Type("sumi-test-password\n"),
+    ];
+    if cancel {
+        s.extend([
+            Type("shutdown now 2> /tmp/no.out\n"),
+            Expect {
+                tag: "checker",
+                text: "no.out: shutdown: run it with sudo",
+            },
+            Type("sudo shutdown +5 test message\n"),
+        ]);
+        s.extend(prompt);
+        s.extend([
+            Expect {
+                tag: "init",
+                text: "power off in 300 s",
+            },
+            Expect {
+                tag: "dispd",
+                text: "notice: scheduled power off at",
+            },
+            Seen {
+                tag: "dispd",
+                text: "to 5 screens",
+            },
+            Seen {
+                tag: "console2",
+                text: "console 2: broadcast shown",
+            },
+            Type("sudo shutdown -c\n"),
+        ]);
+        s.extend(prompt);
+        s.extend([
+            Expect {
+                tag: "init",
+                text: "power off cancelled",
+            },
+            Expect {
+                tag: "dispd",
+                text: "notice: cancelled power off",
+            },
+            Type("sudo shutdown -c 2> /tmp/again.out\n"),
+        ]);
+        s.extend(prompt);
+        s.extend([
+            Expect {
+                tag: "checker",
+                text: "again.out: shutdown: no shutdown is pending",
+            },
+            Type("sudo reboot\n"),
+        ]);
+    } else {
+        s.push(Type("echo kept > ~/sd; sudo shutdown now\n"));
+    }
+    s.extend(prompt);
+    s.push(Expect {
+        tag: "privd",
+        text: if cancel {
+            "run-as-root reboot for shelltest: granted"
+        } else {
+            "run-as-root shutdown for shelltest: granted"
+        },
+    });
+    s.push(Allow {
+        tag: "logind",
+        text: "session 1 ended",
+    });
+    s.push(Expect {
+        tag: "init",
+        text: if cancel {
+            "reboot: stopping the system"
+        } else {
+            "power off: stopping the system"
+        },
+    });
+    for text in [
+        "checker did not stop within 2 s; killed",
+        "stopped consoles",
+        "stopped privd",
+        "stopped logind",
+        "stopped ramfsd",
+        "stopped accountd",
+    ] {
+        s.push(Expect { tag: "init", text });
+    }
+    s.push(Expect {
+        tag: "kurafsd",
+        text: "pool closed clean at commit",
+    });
+    for text in [
+        "stopped kurafsd",
+        "stopped logscreen",
+        "stopped dispd",
+        "stopped devd",
+    ] {
+        s.push(Expect { tag: "init", text });
+    }
+    s.extend([
+        Expect {
+            tag: "power",
+            text: if cancel {
+                "restarting through acpi reset register"
+            } else {
+                "powering off"
+            },
+        },
+        Ends { within_s: 90 },
+    ]);
+    boot(&s)?;
+    if !cancel {
+        let mut read = FUDE_LOGIN.to_vec();
+        // This is the same disk. No new homes should have to be made.
+        read.retain(|step| {
+            !matches!(
+                step,
+                Seen {
+                    tag: "kurafsd",
+                    text: "homes made: 4"
+                }
+            )
+        });
+        read.push(Forbid {
+            tag: "kurafsd",
+            text: "homes made:",
+        });
+        read.extend([
+            Type("cat ~/sd > /tmp/after.out\n"),
+            Expect {
+                tag: "checker",
+                text: "after.out: kept",
+            },
+        ]);
+        boot(&read)?;
+    }
+    let disk = place.root.join(&place.files.disk);
+    let report = kura::check_image(&disk).map_err(|e| format!("{e:?}"))?;
+    if !report.is_clean() {
+        return Err(format!("unclean disk after shutdown: {report:?}"));
+    }
+    Ok(())
+}
+
+pub(super) fn desktop_run(root: &Path) -> Result<ExitCode, String> {
+    let image = image::compile(root, false, image::Ramdisk::Graphical)?;
+    let place = Place {
+        root,
+        files: boot_files(root, "desktop-power", &image)?,
+        console: Console::live(),
+    };
+    desktop(&place, &image)?;
+    eprintln!("xtask: desktop-power boot passed");
+    Ok(ExitCode::SUCCESS)
+}
+pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String> {
+    image::assemble(place.root, image, "sumi.boot=graphical", None, &place.files)?;
+    let dir = place.root.join(place.files.esp.parent().unwrap());
+    let monitor = dir.join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    let menu = format!("screendump {} -f png", dir.join("session.png").display());
+    let confirm = format!("screendump {} -f png", dir.join("confirm.png").display());
+    let pass = Secret(qemu::Protected("sumi-test-password\n"));
+    let mut script = vec![
+        Await {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Await {
+            tag: "windowd",
+            text: "desk presented",
+        },
+        Pause(900),
+    ];
+    // This fixture has the terminal and four desktops, without the optional Doom shortcut.
+    let select = |s: &mut Vec<Step>, index: u8| {
+        s.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
+        s.extend([
+            Monitor("mouse_move 25 -14"),
+            Pause(160),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Pause(360),
+        ]);
+        for _ in 0..index {
+            s.extend([Monitor("sendkey down"), Pause(140)])
+        }
+    };
+    let enter = Monitor("sendkey ret");
+    let esc = Monitor("sendkey esc");
+    select(&mut script, 5);
+    script.extend([
+        Monitor(&menu),
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(500),
+    ]);
+    select(&mut script, 6);
+    script.extend([
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "protected form Confirm",
+        },
+        Pause(300),
+        esc,
+        Pause(500),
+    ]);
+    select(&mut script, 7);
+    script.extend([
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(300),
+        Monitor(&confirm),
+        esc,
+        Within(6),
+        Expect {
+            tag: "privd",
+            text: "run-as-root reboot for shelltest: cancelled",
+        },
+        Pause(400),
+        Monitor("sendkey meta_l-ret"),
+        Within(10),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(600),
+    ]);
+    select(&mut script, 8);
+    script.extend([
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(300),
+        pass,
+        Seen {
+            tag: "privd",
+            text: "run-as-root shutdown for shelltest: granted (password)",
+        },
+        Expect {
+            tag: "init",
+            text: "waiting for desktop applications",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 ready to commit",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 logout committed",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 ended, job empty",
+        },
+        Expect {
+            tag: "init",
+            text: "power off: stopping the system",
+        },
+        Expect {
+            tag: "init",
+            text: "stopped windowd (exited with 0)",
+        },
+        Expect {
+            tag: "kurafsd",
+            text: "pool closed clean at commit",
+        },
+        Expect {
+            tag: "power",
+            text: "powering off",
+        },
+        Ends { within_s: 90 },
+    ]);
+    qemu::run_until(
+        cmd,
+        &script,
+        &[
+            ("init", "did not stop within"),
+            ("logind", "desktop broker disconnected"),
+            ("init", "cancelled by desktop"),
+            ("init", "notice not shown"),
+        ],
+        false,
+        Duration::from_secs(155),
+        Some(&monitor),
+        &place.console,
+    )
+}

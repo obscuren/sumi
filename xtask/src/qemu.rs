@@ -424,6 +424,10 @@ impl std::fmt::Debug for Protected<'_> {
 /// One step of a boot check's script ([`run_until`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step<'a> {
+    /// Final step only. Require an actual successful machine exit.
+    Ends {
+        within_s: u64,
+    },
     /// Wait for a log line with this tag (empty: any) whose message contains `text`.
     Expect { tag: &'a str, text: &'a str },
     /// Like `Expect`, but in any order: met by a matching line at any time during the run,
@@ -1161,7 +1165,11 @@ fn run_watched(
     // went: what [`Quiet`] counts from.
     let mut heard: Option<Instant> = None;
     let mut last_sent = started;
-    let mut script = Script::new(script, fail_on, allow_panic);
+    let (steps, exit_timeout) = match script.split_last() {
+        Some((Step::Ends { within_s }, prefix)) => (prefix, Some(Duration::from_secs(*within_s))),
+        _ => (script, None),
+    };
+    let mut script = Script::new(steps, fail_on, allow_panic);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
     // When the next monitor command may go (serial lines queue up meanwhile; none is lost).
@@ -1245,6 +1253,27 @@ fn run_watched(
             continue;
         }
         if script.progress() == Progress::Done {
+            if let Some(wait) = exit_timeout {
+                let until = deadline.min(Instant::now() + wait);
+                break loop {
+                    if Instant::now() >= until {
+                        break Err("QEMU did not exit after shutdown".into());
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) if status.success() => {
+                            // Wait for the serial reader too. A last queued failure
+                            // must still fail a clean machine exit.
+                            while !reader.is_finished() && Instant::now() < until {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            break feed_queued(&mut script, &rx, &mut last, until);
+                        }
+                        Ok(Some(status)) => break Err(format!("QEMU exited with {status}")),
+                        Err(e) => break Err(e.to_string()),
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                };
+            }
             break feed_queued(&mut script, &rx, &mut last, deadline);
         }
         // Ruling 76-T2c-hang: the deadline holds even while lines keep coming (a line queued
@@ -1493,6 +1522,23 @@ mod tests {
         },
     ];
 
+    #[test]
+    fn final_step_requires_successful_exit() {
+        for (command, ok) in [("exit 0", true), ("exit 1", false), ("exec sleep 3", false)] {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", command]);
+            let result = run_until(
+                cmd,
+                &[Step::Ends { within_s: 1 }],
+                &[],
+                false,
+                Duration::from_secs(2),
+                None,
+                &Console::kept(),
+            );
+            assert_eq!(result.is_ok(), ok, "{command}: {result:?}");
+        }
+    }
     #[test]
     fn script_walks_in_order() {
         let mut s = Script::new(SCRIPT, &[], false);

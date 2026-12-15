@@ -692,7 +692,58 @@ pub struct Image {
     seed: crate::kura::Seed,
 }
 
+fn delayed_commits(config: &str) -> Result<String, String> {
+    let marker = "[service kurafsd]\n";
+    if config.matches(marker).count() != 1 {
+        return Err("expected one kurafsd".into());
+    }
+    let result = config.replace(marker, "[service kurafsd]\nargs = commit_interval_s 3600\n");
+    sumi_config::parse(&result)
+        .and_then(|c| c.check("/"))
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(result)
+}
+#[test]
+fn only_the_shutdown_boot_delays_kura_commits() {
+    let config = include_str!("../../user/testconf/login.conf");
+    let result = delayed_commits(config).unwrap();
+    assert_eq!(
+        result.replace("args = commit_interval_s 3600\n", ""),
+        config
+    );
+}
 impl Image {
+    /// Reuse the compiled login system. Change just the first-stage service arguments.
+    pub fn shutdown_test(&self) -> Result<Self, String> {
+        let mut out = Writer::new();
+        let mut changed = false;
+        for e in sumi_initrd::Archive::new(&self.initrd).entries() {
+            let e = e.map_err(|e| format!("{e:?}"))?;
+            let path = e.path();
+            if path == "etc/services.conf" {
+                let config =
+                    delayed_commits(std::str::from_utf8(e.data).map_err(|e| e.to_string())?)?;
+                changed = true;
+                out.add_file(path, config.as_bytes())
+            } else if matches!(e.kind, sumi_initrd::EntryKind::Dir) {
+                out.add_dir(path)
+            } else {
+                out.add_file(path, e.data)
+            }
+            .map_err(|e| format!("{e:?}"))?;
+        }
+        if !changed {
+            return Err("no services.conf in login ramdisk".into());
+        }
+        let initrd = out.finish();
+        Ok(Self {
+            kernel: self.kernel.clone(),
+            seed: seed_of(&initrd)?,
+            initrd,
+            sys: self.sys.clone(),
+        })
+    }
+
     /// The files of the volume `sys` of each disk this image boots with (phase 10 stage 4,
     /// Task 6); `None` for an image that does not hold `/sys` on Kura ([`holds_sys`]).
     pub fn sys(&self) -> Option<&[SysFile]> {
