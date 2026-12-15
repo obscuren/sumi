@@ -38,13 +38,23 @@ are slice-level checks. Real frame and screenshot evidence belongs to D.
 
 ## B. Typography
 
-1. [ ] Test fixed-cell and proportional advances, bearings, kerning,
+1. [x] Test fixed-cell and proportional advances, bearings, kerning,
    truncation, fallback, missing glyphs, repeated calls at both scales,
    long text and cache pressure. Mark unsupported coverage explicitly.
-2. [ ] Add reviewed OFL assets under `assets/fonts`. Implement shared
+2. [x] Add reviewed OFL assets under `assets/fonts`. Implement shared
    measurement and rendering in `sumi-gfx`. Reserve per-client cache limits.
    Keep the terminal cell path and kernel independent. Cross-build and
    commit B.
+
+Twelve graphics tests passed including proportional and fixed text, kerning,
+negative bearings, fallback and truncation at grapheme boundaries. A line
+accepts up to 8192 UTF-8 bytes. Each mask cache retains at most 512 entries
+and 256 KiB of coverage. Lazy built-in fonts are shared within the process.
+Neither the font outlines nor the bounded line layouts are counted as mask
+bytes. The three current faces do not cover Japanese or emoji generally.
+The missing cluster test requires one replacement per unsupported cluster.
+Complex shaping is not advertised. Strict Clippy and the release cross-build
+passed. Guest memory and gallery review remain in D.
 
 ## C. Appearance and events
 

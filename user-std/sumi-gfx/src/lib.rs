@@ -2,6 +2,7 @@
 //! unless a method specifies physical pixels. Rows use a pitch in pixels.
 #[cfg(test)]
 mod tests;
+pub mod text;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
