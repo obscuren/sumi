@@ -587,16 +587,26 @@ impl State {
                     }
                     return;
                 }
+                // The device event can be queued during splash and read
+                // just after the compositor registers. Keep Escape valid
+                // across that boundary until the user begins signing in.
+                if e.code == crate::keys::usage::ESCAPE
+                    && self.mods.bits() == 0
+                    && !boxed
+                    && (self.start_deadline().is_some() || self.blank_greeter())
+                {
+                    self.hold(e.code, None);
+                    self.cancel_start();
+                    self.switch(12, e.time_ns);
+                    self.out.push(Action::Log("boot log selected".into()));
+                    return;
+                }
                 if self.login_key(e) {
                     self.hold(e.code, None);
                     return;
                 }
                 if self.start_deadline().is_some() && !boxed {
                     self.hold(e.code, None);
-                    if e.code == crate::keys::usage::ESCAPE {
-                        self.cancel_start();
-                        self.switch(12, e.time_ns);
-                    }
                     return;
                 }
                 if self.reviewing() {

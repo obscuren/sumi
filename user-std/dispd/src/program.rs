@@ -992,7 +992,7 @@ fn run() -> u8 {
         d.act(&server);
         let attached = d.state.has_desktop();
         d.pump_seat();
-        if d.state.protected() {
+        if d.state.protected() && d.state.front() == dispd::state::DESKTOP {
             d.paint_login();
         } else {
             d.phase = None;

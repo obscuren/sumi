@@ -88,6 +88,18 @@ fn console_link_needs_paint_and_same_user_and_carries_only_console_ticket() {
     }
 }
 #[test]
+fn escape_during_registration_reaches_log_but_never_forwards_a_partial_login() {
+    let mut s = login();
+    type_in(&mut s, &[usage::ESCAPE]);
+    assert_eq!(s.front(), 12);
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ESCAPE]);
+    assert_eq!(s.front(), 6);
+    assert_eq!(s.form().unwrap().dots, 0);
+    assert!(s.protected());
+}
+#[test]
 fn late_reply_cannot_unlock_after_a_switch() {
     let mut s = login();
     s.login_painted();

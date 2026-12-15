@@ -301,11 +301,11 @@ the disposable image pending the login and storage work below.
 
 ## D. Login and protected presentation
 
-1. [ ] Model the startup modes and transitions in `sumi-config`,
+1. [x] Model the startup modes and transitions in `sumi-config`,
    `dispd` and the supervisor. Retain console fallback and honest
    boot progress. Test Esc, failed registration, timeout, restart,
    first F6 and desktop off. Compare mockups 01–05 and 13.
-2. [ ] Extend the trusted display and `logind` protocol for the greeter,
+2. [x] Extend the trusted display and `logind` protocol for the greeter,
    password verification, retry, lock, unlock, account recheck and
    logout. Use a disposable account. Verify hidden keys, no clipboard
    or observation, no secret logging, stale token rejection, device
@@ -617,6 +617,23 @@ exited and the first prompt then compiled and ran C Hello. The initial
 instance was foreground and ready, its optional permission sets empty.
 The current system bundle exports no application actions. Other I2
 actions, resets, activation and quit remain on the separate test issuer.
+
+### D9 evidence
+
+Physical Escape must reach F12 even if registration wins the race with
+the queued key. Accept it during boot and at the initial empty greeter.
+After typing begins, Escape clears the form. It cannot change the active
+screen with a partially entered password. Both reboot cases press Escape
+at the service start request, wait for the display to select the log and
+return to a freshly painted greeter with Ctrl+Alt+F6.
+
+Compared the boot, log, greeter, console and admin paths with references
+01–05 and 13. The live greeter uses the enso, credentials panel, console
+hint and protected bottom row. It does not expose a shutdown control or
+mirror the mockup's sample date. F12 and F1–F5 retain their actual log
+and console renderers. The administrator prompt keeps its separate owner
+and never uses application-drawn password fields. Visual differences are
+recorded independently of the protected input checks.
 
 ## E. Integration and rollback
 

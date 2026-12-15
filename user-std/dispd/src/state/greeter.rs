@@ -274,6 +274,16 @@ impl State {
         }
     }
 
+    pub(super) fn blank_greeter(&self) -> bool {
+        self.front == DESKTOP
+            && self.gate.as_ref().is_some_and(|g| {
+                g.serial == 0
+                    && g.user.is_none()
+                    && matches!(g.phase, Phase::Offline | Phase::Entry)
+                    && g.name.is_empty()
+                    && !g.password
+            })
+    }
     pub(super) fn login_key(&mut self, e: &InputEvent) -> bool {
         if self.front != DESKTOP {
             return false;

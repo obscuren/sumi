@@ -11,6 +11,7 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
     let choice = format!("{} -f png", shot("console-access.png"));
     let direct = format!("{} -f png", shot("console-client.png"));
     let reset = shot("default-appearance.ppm");
+    let boot_log = format!("{} -f png", shot("boot-log.png"));
     let first = shot("restored.ppm");
     let other = shot("switched.ppm");
     let image = format!("{} -f png", shot("restored.png"));
@@ -18,6 +19,22 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
         cmd,
         &[
             Await {
+                tag: "init",
+                text: "desktop start requested",
+            },
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "dispd",
+                text: "boot log selected",
+            },
+            Await {
+                tag: "console1",
+                text: "session handed to /admin/login",
+            },
+            Pause(460),
+            Monitor(&boot_log),
+            Monitor("sendkey ctrl-alt-f6"),
+            Expect {
                 tag: "dispd",
                 text: "protected form Entry",
             },
