@@ -1,5 +1,9 @@
 //! One protected operation on a single pair of live admissions.
 use super::*;
+pub const FEATURE_WATCH: u64 = 512;
+// Only the admitted requester receives this event. A withdrawal has
+// zero operation and target. The epoch is unrelated to input serials.
+message!(WatchChanged,0x1224,true,0,{epoch:u64,operation:u8,target:u64},v=>v.epoch!=0&&matches!((v.operation,v.target),(0,0)|(CAPTURE|AUTOMATE,1..)));
 pub const CAPTURE: u8 = 1;
 pub const AUTOMATE: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

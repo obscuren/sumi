@@ -14,6 +14,7 @@ mod menu;
 pub mod observe;
 mod pointer;
 mod spaces;
+mod watch;
 use layers::{Content, Layer, Store};
 pub mod family;
 pub mod interaction;

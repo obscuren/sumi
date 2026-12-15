@@ -249,7 +249,7 @@ session path separately before claiming the full B4 exit.
    and sessions, stale action clicks, rollback on queue exhaustion,
    protected suppression and logout cleanup. Connect actions to live I2
    declarations. Commit the service and client checks.
-2. [ ] Add a protected indication and an independently handled stop
+2. [x] Add a protected indication and an independently handled stop
    operation first. Test denial and revocation without a shell. Only
    then allow scoped capture or automation. Reject protected surfaces,
    stale grants and synthetic privilege escalation. Verify removal
@@ -277,6 +277,24 @@ for denial, held keys, stale frames and clipped output without a shell.
 The focused suites passed 472 root, 386 desktop and 97 default window
 tests, strict client lint, both release builds and the desktop-off and
 fault boots.
+
+**C2b evidence.** The two desktop boots and their reboots passed. With
+no shell, two separately admitted applications received no shared
+namespace. After denial, an explicit one-time approval let Reader
+retrieve a 32 × 32 tile of Canvas underneath its own window. The
+protected row survived presentation. Ctrl+Alt+Esc invalidated old
+requests. A separate automation approval allowed the single opted-in
+command, delivered as a synthetic event. The other command and capture
+were refused. Closing the review endpoint revoked the command. No
+sensitive operation waits in the server's outbound queue.
+
+Capture uses at most 1,024 pixels per request, checks a commit revision
+and never samples display memory. An operation needs a visible ordinary
+target on the same desktop. The test broker selects the pair. User-facing
+selection of live applications needs the authenticated session.
+Focused checks passed 472 root, 388 desktop and 99 default window tests,
+strict lint and both release builds. The large boot reported 91,671
+root frames and a 9,174 frame peak for windowd.
 
 ## D. Integration
 

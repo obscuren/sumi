@@ -46,6 +46,10 @@ pub enum Event {
     /// Focus reset returns the pointer to free movement.
     Pointer(PointerMode),
     Gesture(Gesture),
+    /// A zero operation withdraws the previous authority.
+    Watch(watch::WatchChanged),
+    /// Opt-in command only. Never physical input or a user gesture.
+    Synthetic(watch::Synthetic),
     Windows(desktop::Windows),
     Workspace(desktop::Workspace),
     Shortcut(desktop::Shortcut),
@@ -139,6 +143,7 @@ impl Window {
                 | FEATURE_FULLSCREEN
                 | FEATURE_INPUT
                 | desktop::FEATURE_DESKTOP
+                | watch::FEATURE_WATCH
                 | desktop::FEATURE_WORKSPACE
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
@@ -282,7 +287,7 @@ impl Window {
         expected: Option<(u32, u32)>,
         deadline: u64,
     ) -> Result<Option<(Vec<u8>, Option<Owned>)>> {
-        let mut buf = [0; 4096];
+        let mut buf = [0; 4160];
         let mut handles = [Handle(0)];
         loop {
             let mut info = MsgInfo::default();
@@ -328,6 +333,12 @@ impl Window {
                         return Err(BAD_MESSAGE);
                     }
                     Event::Activity(a)
+                }
+                watch::WatchChanged::OP if self.watch_supported() => {
+                    Event::Watch(watch::WatchChanged::decode(msg)?)
+                }
+                watch::Synthetic::OP if self.watch_supported() => {
+                    Event::Synthetic(watch::Synthetic::decode(msg)?)
                 }
                 Focus::OP => Event::Focus(Focus::decode(msg)?),
                 desktop::Windows::OP if self.desktop_supported() => {
@@ -431,13 +442,53 @@ impl Window {
         if header.status != OK {
             return Err(header.status);
         }
-        if (op == Registered::OP) != h.is_some() || (op != Registered::OP && bytes.len() != 16) {
+        if (op == Registered::OP) != h.is_some()
+            || (op != Registered::OP && op != watch::Tile::OP && bytes.len() != 16)
+        {
             self.live = false;
             return Err(BAD_MESSAGE);
         }
         Ok((bytes, h))
     }
 
+    fn watch_supported(&self) -> bool {
+        self._session.is_some() && self.welcome.features & watch::FEATURE_WATCH != 0
+    }
+    /// Read at most 1024 pixels of one committed image. Use revision
+    /// zero on the first tile, then pass the returned revision.
+    pub fn capture(&mut self, q: watch::ReadTile) -> Result<watch::Tile> {
+        if !self.watch_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut b = [0; 64];
+        let n = q.encode(&mut b)?;
+        let (bytes, _) = self.request(&mut b[..n], None)?;
+        let tile = watch::Tile::decode(&bytes)?;
+        if tile.pixels.len() != (q.w * q.h) as usize
+            || q.revision != 0 && tile.revision != q.revision
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(tile)
+    }
+    /// Allow one app-defined command. Zero withdraws the opt-in.
+    pub fn permit_command(&mut self, command: u32) -> Result<()> {
+        if !self.watch_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut b = [0; 32];
+        let n = watch::PermitCommand { command }.encode(&mut b)?;
+        self.request(&mut b[..n], None).map(|_| ())
+    }
+    /// Success means queued at the receiver, never proof of execution.
+    pub fn perform(&mut self, q: watch::Perform) -> Result<()> {
+        if !self.watch_supported() {
+            return Err(sumi_proto::UNSUPPORTED);
+        }
+        let mut b = [0; 48];
+        let n = q.encode(&mut b)?;
+        self.request(&mut b[..n], None).map(|_| ())
+    }
     pub fn register(&mut self) -> Result<()> {
         let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
         let (width, height) = c.buffer_size(&self.welcome)?;

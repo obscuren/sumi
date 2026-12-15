@@ -250,6 +250,8 @@ impl Live {
 }
 
 pub struct Client {
+    permit: u32,
+    watching: bool,
     component: Option<Component>,
     supplied: Option<(Owned, Owned)>,
     panel_click_until: u64,
@@ -318,6 +320,8 @@ impl Client {
         let key = 4 + 2 * binding.launch;
         let client = Self {
             component: None,
+            permit: 0,
+            watching: false,
             supplied: None,
             panel_click_until: 0,
             panel_child: false,
@@ -554,6 +558,8 @@ impl Client {
                 )?;
                 let mut child = Box::new(Client {
                     component: None,
+                    permit: 0,
+                    watching: false,
                     supplied: None,
                     panel_click_until: 0,
                     panel_child: false,
@@ -625,12 +631,16 @@ impl Client {
         set_txid(&mut bytes, h.txid)?;
         Ok((bytes, endpoint))
     }
+    pub fn surface_packet(&self, p: &Packet) -> bool {
+        p.key == self.key + 1
+    }
     pub fn packet(
         &mut self,
         p: &Packet,
         desk: &mut Desk,
         l: &AttachedDesktop,
         seat: &SeatState,
+        target: Option<&Client>,
     ) -> Result<(), Error> {
         let session = self.basic.is_some() && p.key == self.key;
         let end = if session {
@@ -684,6 +694,66 @@ impl Client {
             let s = self.live.as_mut().unwrap();
             if s.closing {
                 return Err(Error::PeerClosed);
+            }
+            if matches!(
+                h.ordinal,
+                watch::ReadTile::OP | watch::Perform::OP | watch::PermitCommand::OP
+            ) {
+                // Sensitive replies and synthetic commands never wait in
+                // an outbox across a change of seat. Preserve FIFO order.
+                let result = (|| -> Result<Vec<u8>, Status> {
+                    if !given.is_empty() {
+                        return Err(BAD_MESSAGE);
+                    }
+                    if self.features & watch::FEATURE_WATCH == 0
+                        || self.basic.is_none()
+                        || self.component.is_some()
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    if h.ordinal == watch::PermitCommand::OP {
+                        self.permit = watch::PermitCommand::decode(msg)?.command;
+                        return Ok(reply(h, OK));
+                    }
+                    if !s.output.is_empty() {
+                        return Err(BUSY);
+                    }
+                    let other = target
+                        .filter(|c| {
+                            c.component.is_none()
+                                && c.binding.uid == self.binding.uid
+                                && c.binding.generation == self.binding.generation
+                        })
+                        .ok_or(sumi_proto::UNAVAILABLE)?;
+                    let live = other
+                        .live
+                        .as_ref()
+                        .filter(|v| v.mapped && !v.closing)
+                        .ok_or(sumi_proto::UNAVAILABLE)?;
+                    if h.ordinal == watch::ReadTile::OP {
+                        let q = watch::ReadTile::decode(msg)?;
+                        let tile = desk.tile(self.id, l.generation, &q)?;
+                        let mut b = vec![0; 4160];
+                        let n = tile.encode(&mut b)?;
+                        set_txid(&mut b, h.txid)?;
+                        b.truncate(n);
+                        return Ok(b);
+                    }
+                    let q = watch::Perform::decode(msg)?;
+                    let event = desk.synthetic(self.id, l.generation, &q, other.permit)?;
+                    if !live.output.is_empty() {
+                        return Err(BUSY);
+                    }
+                    channel_write(live.end.0, &wire(|b| event.encode(b))?, &[])
+                        .map_err(from_error)?;
+                    Ok(reply(h, OK))
+                })();
+                match result {
+                    Ok(bytes) if s.output.is_empty() => channel_write(end, &bytes, &[])?,
+                    Ok(bytes) => s.output.push(bytes, None)?,
+                    Err(status) => s.output.push(reply(h, status), None)?,
+                }
+                return wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, p.key);
             }
             let result = if matches!(h.ordinal, desktop::Manage::OP | desktop::Role::OP) {
                 if !given.is_empty() {
@@ -966,6 +1036,21 @@ impl Client {
         if let Some(s) = &mut self.live {
             s.discard(HIDDEN)?;
             s.focus(state.enabled && s.focused)?;
+            let grant = state
+                .watch
+                .filter(|w| w.owner == self.id && w.generation == self.binding.generation);
+            if self.features & watch::FEATURE_WATCH != 0 && (grant.is_some() || self.watching) {
+                let (operation, target) = grant.map_or((0, 0), |w| (w.operation, w.target));
+                self.watching = grant.is_some();
+                s.event(|b| {
+                    watch::WatchChanged {
+                        epoch: state.epoch,
+                        operation,
+                        target,
+                    }
+                    .encode(b)
+                })?;
+            }
             if state.enabled {
                 s.redraw = true;
                 s.offered = false;

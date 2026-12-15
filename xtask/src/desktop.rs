@@ -139,6 +139,9 @@ pub(super) fn check(
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
     let editor = format!("screendump {} -f png", dir.join("editor.png").display());
+    let watch_path = dir.join("capture.ppm");
+    let watch_ppm = format!("screendump {}", watch_path.display());
+    let watch_png = format!("screendump {} -f png", dir.join("capture.png").display());
     let bar_path = dir.join("bar.ppm");
     let sumi_png = format!("screendump {} -f png", dir.join("sumi-menu.png").display());
     let context_png = format!(
@@ -898,6 +901,52 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
+                text: "two watch clients mapped without shell",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey d"),
+            Expect {
+                tag: "appd",
+                text: "capture denied",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "isolated capture verified",
+            },
+            Pause(250),
+            Monitor(&watch_ppm),
+            Monitor(&watch_png),
+            Monitor("sendkey ctrl-alt-esc"),
+            Expect {
+                tag: "appd",
+                text: "capture stopped and stale tile refused",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(250),
+            Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "synthetic command delivered without gesture",
+            },
+            Expect {
+                tag: "appd",
+                text: "broker loss stopped automation",
+            },
+            Expect {
+                tag: "appd",
                 text: "component queues and three lease lifetimes verified",
             },
             Expect {
@@ -1333,6 +1382,10 @@ pub(super) fn check(
         } else {
             (1280, 800)
         };
+        check_trusted_row(
+            &fs::read(watch_path).map_err(|e| e.to_string())?,
+            dimensions,
+        )?;
         check_bar(&fs::read(bar_path).map_err(|e| e.to_string())?, dimensions)?;
         check_trusted_row(&fs::read(trusted).map_err(|e| e.to_string())?, dimensions)?;
         layers::check(&layer_paths, dimensions)?;

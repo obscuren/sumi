@@ -5,6 +5,8 @@ mod bundle;
 #[cfg(target_os = "sumi")]
 mod reader;
 #[cfg(target_os = "sumi")]
+mod watch;
+#[cfg(target_os = "sumi")]
 fn component() -> Result<(), sumi_proto::Status> {
     use sumi_proto::window::desktop::*;
     let h = sumi_rt::bootstrap()
@@ -69,6 +71,16 @@ fn component() -> Result<(), sumi_proto::Status> {
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
+    if let Some(role) = std::os::sumi::startup::names()
+        .iter()
+        .find(|s| matches!(s.as_str(), "watch-owner" | "watch-target"))
+    {
+        return if watch::run(role == "watch-owner").is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     if std::os::sumi::startup::names()
         .iter()
         .any(|s| s == "component")

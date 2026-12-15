@@ -554,7 +554,33 @@ impl Hub {
         self.apply(|c| c.state(s));
     }
     pub fn packet(&mut self, p: &Packet, desk: &mut Desk, l: &AttachedDesktop, s: &SeatState) {
-        self.apply(|c| c.packet(p, desk, l, s));
+        // Only a live root admission can address its named peer. Keep
+        // both clients borrowed during the single synchronous operation.
+        if let Some(w) = s.watch
+            && let Some(i) = self.slots.iter().position(|v| {
+                v.binding.launch == w.owner
+                    && v.client.as_ref().is_some_and(|c| c.surface_packet(p))
+            })
+        {
+            let (left, rest) = self.slots.split_at_mut(i);
+            let (owner, right) = rest.split_first_mut().unwrap();
+            let target = left
+                .iter()
+                .chain(right.iter())
+                .find(|v| v.binding.launch == w.target)
+                .and_then(|v| v.client.as_ref());
+            if owner
+                .client
+                .as_mut()
+                .unwrap()
+                .packet(p, desk, l, s, target)
+                .is_err()
+            {
+                self.retire(i)
+            }
+            return;
+        }
+        self.apply(|c| c.packet(p, desk, l, s, None));
     }
     #[cfg(feature = "desktop-tests")]
     pub fn barrier(&mut self, submitted: bool) -> Result<(), Error> {

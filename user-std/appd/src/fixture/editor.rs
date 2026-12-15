@@ -58,7 +58,8 @@ impl Task {
         channel_name: &str,
     ) -> Check<Self> {
         let component = matches!(channel_name, "bar" | "switcher" | "launcher" | "tray");
-        let graphical = window.is_some() || component;
+        let graphical = (window.is_some() || component)
+            && !matches!(channel_name, "watch-owner" | "watch-target");
         let program = if graphical {
             "/boot/bin/gallery"
         } else {
@@ -159,6 +160,10 @@ impl Task {
         wait_one(Handle(self.child.process()), SIG_EXITED, until()).map_err(err)?;
         require(self.child.wait().map_err(err)?.success())
     }
+}
+mod watch;
+pub(super) fn watches(log: Handle, view: Handle, parent: Handle) -> Check<()> {
+    watch::exercise(log, view, parent)
 }
 pub(super) mod tray;
 pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) -> Check<()> {

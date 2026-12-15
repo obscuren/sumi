@@ -437,6 +437,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
     documents::exercise(log, view, raw(&root), parent)?;
     editor::exercise(log, view, parent).map_err(|why| format!("editor {why}"))?;
+    editor::watches(log, view, parent).map_err(|why| format!("watch {why}"))?;
     editor::components(view, parent).map_err(|why| format!("component {why}"))?;
     let _ = debug_write(log, "component queues and three lease lifetimes verified");
     editor::bar(log, view, parent).map_err(|why| format!("bar {why}"))?;
