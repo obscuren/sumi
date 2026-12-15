@@ -11,6 +11,7 @@ use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one,
 };
 pub mod actions;
+pub mod tray;
 pub struct Connection {
     exports: Option<Vec<actions::Method>>,
     action_result: Option<actions::Type>,

@@ -3,7 +3,9 @@
 use super::*;
 mod launcher;
 mod popup;
+mod tray;
 pub use launcher::{LaunchEvent, launcher};
+pub use tray::{TrayFrame, tray_host};
 mod switcher;
 use popup::Popup;
 pub use switcher::{SwitchEvent, switcher};

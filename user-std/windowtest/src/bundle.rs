@@ -90,6 +90,46 @@ fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {
         )?;
     }
 }
+fn tray(mut c: Connection, start: Launch) -> Result<(), Error> {
+    use sumi_app::activation::tray::Item;
+    let mut d = Dispatcher::<()>::new(start);
+    while d.poll().is_some() {}
+    c.register(
+        &d,
+        Intent::Login.bit() | Intent::Reopen.bit() | Intent::Quit.bit(),
+    )?;
+    for expected in [Intent::Login, Intent::Reopen, Intent::Quit] {
+        let deadline = deadline_after(35_000_000_000);
+        let work = c.receive(deadline)?;
+        check(work.intent == expected && work.transfer.is_none())?;
+        if expected != Intent::Quit {
+            let updated = expected == Intent::Reopen;
+            c.publish_tray_item(
+                Item {
+                    key: 1,
+                    label: if updated { "Meter running" } else { "Meter" }.into(),
+                    icon: [
+                        0,
+                        0x1f8,
+                        0x204,
+                        0x402,
+                        0x801,
+                        if updated { 0x811 } else { 0x901 },
+                        if updated { 0x821 } else { 0x881 },
+                        0x861,
+                        0x402,
+                        0x204,
+                        0x1f8,
+                        0,
+                    ],
+                },
+                deadline,
+            )?;
+        }
+        c.complete(work.request, Reply::Handled)?;
+    }
+    Ok(())
+}
 pub fn run() -> Result<(), Error> {
     use std::os::sumi::startup;
     let mut names = startup::names();
@@ -139,6 +179,10 @@ pub fn run() -> Result<(), Error> {
         }
     } else {
         check(fs::read_dir("/tmp").is_err() && fs::read_dir("/data").is_err())?;
+    }
+    if exe == "bin/meter" && start.reason == Intent::Login {
+        check(names == ["application", "ctl", "ns"])?;
+        return tray(c, start);
     }
     if start.reason == Intent::Action {
         return actions(c, start, until);

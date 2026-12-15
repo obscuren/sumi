@@ -8,6 +8,7 @@ use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
 mod optional;
 mod programs;
+mod tray;
 use super::guest::*;
 use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ const ISSUER: u64 = 1;
 struct Driver {
     issuer: Handle,
     launcher: Option<programs::Launcher>,
+    tray: tray::Registry,
     program_ticket: Option<(u64, u64, u64)>,
     owner: Stamp,
     view: Handle,
@@ -82,6 +84,7 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
     let mut d = Driver {
         issuer,
         launcher: None,
+        tray: Default::default(),
         program_ticket: None,
         owner,
         view,
@@ -113,6 +116,10 @@ impl Driver {
         channel_write(self.issuer, &b[..n], &[])
     }
     fn command(&mut self, b: &[u8], transfer: Option<OwnedHandle>) -> Result<(), Error> {
+        if b.starts_with(b"ST01") {
+            self.attach_tray(b, transfer)?;
+            return self.watch_issuer();
+        }
         if b.starts_with(b"SL01") {
             self.attach_launcher(b, transfer)?;
             return self.watch_issuer();
@@ -263,6 +270,7 @@ impl Driver {
         Ok(ticket)
     }
     fn retire(&mut self, i: Instance) {
+        self.tray.retire(i);
         self.actions.exports.remove(&i);
         self.access.retire(i);
         self.broker.retire(i);
@@ -270,10 +278,12 @@ impl Driver {
     }
     fn step(&mut self) -> Result<(), Error> {
         for expired in self.broker.expire(clock_get()) {
+            self.tray.retire(expired);
             self.actions.exports.remove(&expired);
             self.access.retire(expired);
             self.children.remove(&expired);
         }
+        self.tray.settle(&mut self.broker);
         self.program_reply();
         self.check_exports();
         let mut failed = Vec::new();
@@ -324,6 +334,10 @@ impl Driver {
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
+            if key == tray::KEY {
+                let _ = self.tray_packet();
+                continue;
+            }
             if key & access::KEY != 0 {
                 self.optional_ready(key);
                 self.reviewed(key);
@@ -360,6 +374,11 @@ impl Driver {
             let mut lost = key & 1 == 1 || child.watch(raw(&self.port), false).is_err();
             match result {
                 Ok(Incoming::Lifecycle) => (),
+                Ok(Incoming::Tray(m, reply))
+                    if !lost && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
+                {
+                    self.tray.post(i, m, reply)
+                }
                 Ok(Incoming::Optional(q, reply)) if !lost => self.optional(i, q, reply),
                 Ok(Incoming::Action(stamp, m, d)) => {
                     lost |= self.action_response(i, stamp, m, d).is_err()

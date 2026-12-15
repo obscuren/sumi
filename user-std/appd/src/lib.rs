@@ -7,6 +7,7 @@ pub mod exchange;
 pub mod picker;
 pub mod policy;
 pub mod programs;
+pub mod tray;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::{

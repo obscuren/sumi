@@ -224,6 +224,7 @@ caller="public"
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(err)?;
     let (a, b) = channel_create().map_err(err)?;
     let (local, remote) = (own(a), own(b));
+    super::editor::tray::exercise(log, view, root, parent).map_err(|e| format!("tray {e}"))?;
     let worker = std::thread::spawn(move || run(raw(&remote)));
     let result = crate::driver::serve(raw(&local), root, view, parent);
     drop(local);

@@ -9,6 +9,7 @@ publish = false
 sumi-proto = { path = "../../crates/sumi-proto" }
 
 [target.'cfg(target_os = "sumi")'.dependencies]
+sumi-exchange = { path = "../sumi-exchange" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 sumi-abi = { path = "../../crates/sumi-abi" }
 

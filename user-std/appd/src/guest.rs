@@ -38,6 +38,7 @@ pub type Broker = Session<Option<OwnedHandle>>;
 use sumi_proto::app::action;
 pub enum Incoming {
     Lifecycle,
+    Tray(sumi_exchange::tray::Message, OwnedHandle),
     Optional(sumi_proto::app::permissions::Request, OwnedHandle),
     Action(sumi_proto::Stamp, action::Message, Option<OwnedHandle>),
 }
@@ -209,6 +210,10 @@ impl ChildJob {
             return Err(Error::AccessDenied);
         }
         let bytes = &b[..info.bytes as usize];
+        if bytes.starts_with(b"ST02") {
+            let m = sumi_exchange::tray::Message::decode(bytes).map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Tray(m, doc.ok_or(Error::Invalid)?));
+        }
         if sumi_proto::Header::decode(bytes)
             .map_err(|_| Error::Invalid)?
             .ordinal

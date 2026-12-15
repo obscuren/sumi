@@ -3,6 +3,7 @@
 pub mod program;
 pub mod semantics;
 pub mod transfer;
+pub mod tray;
 pub mod wire;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Peer {

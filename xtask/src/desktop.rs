@@ -148,6 +148,7 @@ pub(super) fn check(
     let switcher_png = format!("screendump {} -f png", dir.join("switcher.png").display());
     let programs_png = format!("screendump {} -f png", dir.join("programs.png").display());
     let filtered_png = format!("screendump {} -f png", dir.join("filtered.png").display());
+    let tray_png = format!("screendump {} -f png", dir.join("tray.png").display());
     let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
     let bar_ppm = format!("screendump {}", bar_path.display());
     let trusted = dir.join("consent.ppm");
@@ -1063,6 +1064,54 @@ pub(super) fn check(
             Expect {
                 tag: "appd",
                 text: "launcher Reopen handled",
+            },
+            Expect {
+                tag: "appd",
+                text: "tray owner running without a window",
+            },
+            Expect {
+                tag: "appd",
+                text: "tray host presented item",
+            },
+            Expect {
+                tag: "appd",
+                text: "replacement tray host rediscovered item",
+            },
+        ]);
+        for _ in 0..18 {
+            steps.push(Monitor("mouse_move 110 110"));
+        }
+        steps.extend([
+            Pause(140),
+            Monitor("mouse_move -110 -14"),
+            Monitor("mouse_move -110 0"),
+            Monitor("mouse_move -110 0"),
+            Monitor("mouse_move -27 0"),
+            Expect {
+                tag: "appd",
+                text: "tray tooltip shown",
+            },
+            Monitor(&tray_png),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "tray owner reopened and replaced item",
+            },
+            Monitor("mouse_button 2"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "tray quit confirmation shown",
+            },
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "tray item withdrawn after owner exit",
             },
             Expect {
                 tag: "appd",

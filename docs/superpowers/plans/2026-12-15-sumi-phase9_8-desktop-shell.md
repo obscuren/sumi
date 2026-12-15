@@ -226,6 +226,22 @@ are unchanged. The bar and switcher now disambiguate equal titles.
 Host totals were 471 root, 374 desktop and 97 default server checks.
 Strict client and service Clippy and both Sumi builds passed.
 
+### B4a evidence
+
+Meter.app started at login without a window or a surface endpoint,
+registered its icon and outlived its first host. A replacement found
+the same item. The tooltip appeared on hover. A click delivered Reopen
+to the original process, which replaced the icon and invalidated the
+prior token. A right click and explicit confirmation delivered Quit.
+The host removed the entry when the app exited. Both guest sizes and
+reboots passed. The large first boot took 126 seconds. Host totals
+were 471 root, 378 desktop and 97 default window checks, with strict
+Clippy and both release builds. The session owns at most six icons and
+two per app. Each has a bounded label and a twelve-pixel monochrome
+mask. Existing Fude listing and quit remain independent of the bar
+for authorised issuers. Check last-window policy and the authenticated
+session path separately before claiming the full B4 exit.
+
 ## C. Attention and automation
 
 1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,

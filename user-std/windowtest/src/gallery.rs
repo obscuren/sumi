@@ -13,7 +13,20 @@ mod widgets;
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
-    let result = if std::os::sumi::startup::names()
+    let result = if std::os::sumi::startup::names().iter().any(|s| s == "tray") {
+        let mut boot = sumi_rt::bootstrap();
+        let (Some(h), Some(out)) = (boot.take("tray"), boot.take("report")) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        sumi_shell::guest::tray_host(h, |e| {
+            let mut b = [0; 11];
+            b[0] = e.count as u8;
+            b[1] = e.hover as u8;
+            b[2] = e.confirm as u8;
+            b[3..].copy_from_slice(&e.token.to_le_bytes());
+            sumi_rt::channel_write(out, &b, &[]).map_err(sumi_proto::from_error)
+        })
+    } else if std::os::sumi::startup::names()
         .iter()
         .any(|s| s == "launcher")
     {

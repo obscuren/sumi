@@ -57,7 +57,7 @@ impl Task {
         window: Option<OwnedHandle>,
         channel_name: &str,
     ) -> Check<Self> {
-        let component = matches!(channel_name, "bar" | "switcher" | "launcher");
+        let component = matches!(channel_name, "bar" | "switcher" | "launcher" | "tray");
         let graphical = window.is_some() || component;
         let program = if graphical {
             "/boot/bin/gallery"
@@ -107,7 +107,7 @@ impl Task {
         }
         if let Some(window) = window {
             c.handle(
-                if channel_name == "launcher" {
+                if matches!(channel_name, "launcher" | "tray") {
                     "report"
                 } else {
                     "window"
@@ -160,6 +160,7 @@ impl Task {
         require(self.child.wait().map_err(err)?.success())
     }
 }
+pub(super) mod tray;
 pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) -> Check<()> {
     use std::os::sumi::handle::IntoRawHandle;
     use sumi_proto::{

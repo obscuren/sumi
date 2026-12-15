@@ -72,6 +72,61 @@ impl Brush<'_, '_> {
     }
 }
 
+impl Tray {
+    pub fn paint(&self, pixels: &mut [u32], text: &mut Text, theme: &Theme) -> Result<(), Error> {
+        let mut canvas = Canvas::new(
+            pixels,
+            TRAY_WIDTH,
+            HEIGHT,
+            TRAY_WIDTH as usize,
+            1,
+            Format::Opaque,
+        )
+        .map_err(|_| Error::Mask)?;
+        let rgb = Color::rgb;
+        canvas.clear(rgb(theme.face));
+        canvas.fill(Rect::new(0, 1, TRAY_WIDTH, 1), rgb(theme.light));
+        let mut b = Brush {
+            canvas,
+            text,
+            theme,
+        };
+        b.field(Rect::new(0, 4, TRAY_WIDTH, 22), true, false);
+        for (i, (token, item)) in self.rows.iter().enumerate() {
+            if self.hover.is_some() && self.hover != Some(*token) {
+                continue;
+            }
+            let x = if self.hover.is_some() {
+                9
+            } else {
+                9 + 26 * i as i32
+            };
+            for (dy, mask) in item.icon.iter().enumerate() {
+                for dx in 0..12 {
+                    if mask & (1 << (11 - dx)) != 0 {
+                        b.canvas
+                            .fill(Rect::new(x + dx, 9 + dy as i32, 1, 1), rgb(theme.ink));
+                    }
+                }
+            }
+            if self.hover == Some(*token) {
+                let label = if self.confirm.is_some() {
+                    format!("Quit {}?", item.label)
+                } else {
+                    item.label.clone()
+                };
+                b.label(
+                    Rect::new(29, 5, 125, 20),
+                    &label,
+                    self.confirm.is_some(),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
 impl Launcher {
     pub fn paint(&self, pixels: &mut [u32], text: &mut Text, theme: &Theme) -> Result<(), Error> {
         let (w, h) = (Self::WIDTH, Self::HEIGHT);
