@@ -354,6 +354,8 @@ Keep those and broad file views open for integrated acceptance.
 
 ### 9.10 — Integration, recovery and release review
 
+[Design](../specs/2026-12-15-sumi-phase9_10-desktop-release-design.md) · [Implementation plan](2026-12-15-sumi-phase9_10-desktop-release.md)
+
 1. [ ] Replay every Phase 9 acceptance row below on the integrated branch.
    Record Phase 10 extensions separately from Phase 9 results. Repeat
    under memory pressure, device reconnect, a service restart, a full disk
