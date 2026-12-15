@@ -935,6 +935,11 @@ impl Jobs {
         self.borrower
     }
 
+    /// Normal closure of the borrow channels leaves the job eligible to borrow again.
+    pub fn returned(&mut self) {
+        self.borrower = None;
+    }
+
     /// The user took the borrowed screen back (Ctrl+Alt+Backspace): the session of the job
     /// that held it gets an interrupt (spec §9.5), if anything was borrowed.
     pub fn taken_back(&mut self) -> Vec<Out> {

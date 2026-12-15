@@ -312,7 +312,7 @@ recovery. The normal image remains console-only.
    session connections and handles. Checkpoint versioned state and test the
    user preference for reopening apps, changed authority, corrupt state and
    crash-loop suppression. Never replay shell commands on restore.
-3. [ ] Host one Fude session per Suzuri window. Reuse `sumi-term` and the
+3. [x] Host one Fude session per Suzuri window. Reuse `sumi-term` and the
    existing terminal job protocol. Check raw mode, resize, Ctrl+C, selection,
    paste and a foreground borrower drawing inside the same window. Demonstrate
    return to text after a hung borrower without affecting other windows.
@@ -327,6 +327,11 @@ recovery. The normal image remains console-only.
 **Exit.** Demonstrate the finish-line workflow on the normal image. Verify
 the five text sessions, log screen, protected prompts and administrator action
 still work. No test account, fixture or test authority enters the shipped image.
+
+**9.9 B3.** The isolated terminal image now runs two verified Suzuri
+instances with their own Fude sessions. Both resolutions passed the
+clipboard, resize, foreground loan, hung borrower and cleanup checks.
+The authenticated login and normal image remain separate gates.
 
 ### 9.10 — Integration, recovery and release review
 

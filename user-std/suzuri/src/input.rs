@@ -32,7 +32,7 @@ impl Pane {
                 match (k.kind, k.code, k.value) {
                     (BUTTON, 1, 1) => self.start(term, p),
                     (BUTTON, 1, 0) => self.extend(term, p, true),
-                    (MOTION, SCROLL, v) => self.scroll(term, v.saturating_mul(3)),
+                    (MOTION, SCROLL, v) => self.scroll(term, v.saturating_mul(-3)),
                     (MOTION, _, _) => self.extend(term, p, false),
                     _ => (),
                 }

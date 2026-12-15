@@ -26,6 +26,7 @@ enum In {
     /// Isolated desktop image only.
     Desktop,
     Graphical,
+    Borrower,
     Terminal,
     /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
     /// (plan 7e: Fude).
@@ -42,6 +43,7 @@ impl In {
     fn holds(self, ramdisk: Ramdisk) -> bool {
         match self {
             In::All => true,
+            In::Borrower => matches!(ramdisk, Ramdisk::Consoles | Ramdisk::Terminal),
             In::Graphical => matches!(ramdisk, Ramdisk::Desktop | Ramdisk::Terminal),
             In::Terminal => ramdisk == Ramdisk::Terminal,
             In::Desktop => ramdisk == Ramdisk::Desktop,
@@ -1123,7 +1125,7 @@ const PROGRAMS: &[Program] = &[
         bin: "borrowtest",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/borrowtest", In::Consoles)),
+        place: Some((Where::Boot, "bin/borrowtest", In::Borrower)),
     },
     // The log screen's test input (plan 7c Task 6): a warning, and a flood of info lines.
     Program {

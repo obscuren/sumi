@@ -130,7 +130,7 @@ image left 91,649 root frames. Reprice before enlarging the image.
 2. [x] Run one real Fude job in each of two windows. Keep foreground
    and background input separate. Test paste, close, child exit, and
    return of all stream and job resources. Measure both resolutions.
-3. [ ] Add bounded pixel loans. Exercise a drawing client, resize,
+3. [x] Add bounded pixel loans. Exercise a drawing client, resize,
    centre and scale, malformed dimensions, lost borrower and escape
    from a hung job. Verify a second window keeps rendering.
 4. [ ] Route Super+Enter and the Sumi menu to the verified terminal.
@@ -194,6 +194,23 @@ and issuer caps to appd and its descendants. The five console slots
 and 16,384-frame margin remain intact. The original walkthrough and
 reboot passed after the tty extraction. The focused run passed 508
 host tests, strict lint and both builds.
+
+### B3 evidence
+
+The foreground job now borrows a pair of bounded pixel buffers inside
+Suzuri. An acknowledgement follows presentation of the corresponding
+frame. Suzuri keeps its grid, handles seat changes and can recover with
+Super+Backspace. The host checks dimensions and scales indexed or XRGB
+pixels. A single released window buffer is sufficient for Suzuri's
+serial renderer. The original two-buffer run lost a terminal during
+the large resize. Serial reuse saved about 310 pages per new terminal.
+
+Both terminal boots passed with the single buffer. The checks sampled
+centred pixels before and after a snap, switched to F1 and back and
+observed loss and recovery. A second loan stalled. The other terminal
+ran a command while it was stalled. Reclaim restored text and both jobs
+drained. The higher resolution sampled 3,192 pages for the second job.
+The focused run passed 430 tests, lint and both builds.
 
 ## C. Direct execution and C
 

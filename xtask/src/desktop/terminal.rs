@@ -26,6 +26,10 @@ pub(crate) fn check(
         )
     };
     let (first, second, restored) = (shot("first"), shot("second"), shot("restored"));
+    let pixels = dir.join("loan.ppm");
+    let resized = dir.join("loan-resized.ppm");
+    let before = format!("screendump {}", pixels.display());
+    let after = format!("screendump {}", resized.display());
     let steps = [
         ExpectAtLeast {
             tag: "job",
@@ -102,7 +106,48 @@ pub(crate) fn check(
             tag: "appd",
             text: "second shell wrote suminine",
         },
+        Type("./borrowtest present\n"),
+        Expect {
+            tag: "appd",
+            text: "borrower presenting",
+        },
+        Pause(240),
+        Monitor(&before),
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "dispd",
+            text: "front 1 matches its buffer",
+        },
+        Await {
+            tag: "appd",
+            text: "borrower lost",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Expect {
+            tag: "appd",
+            text: "borrower regained",
+        },
+        Pause(250),
         Monitor("sendkey meta_l-left"),
+        Pause(450),
+        Monitor(&after),
+        Monitor("sendkey meta_l-backspace"),
+        Pause(450),
+        Type("./borrowtest stuck\n"),
+        Expect {
+            tag: "appd",
+            text: "borrower stuck",
+        },
+        Monitor("sendkey meta_l-tab"),
+        Pause(300),
+        Type("echo alive > unaffected\n"),
+        Expect {
+            tag: "appd",
+            text: "other terminal still responsive",
+        },
+        Monitor("sendkey meta_l-tab"),
+        Pause(350),
+        Monitor("sendkey meta_l-backspace"),
         Pause(450),
         Type("echo resized > /tmp/size\n"),
         Expect {
@@ -148,10 +193,45 @@ pub(crate) fn check(
             ("init", "cannot start windowd"),
             ("appd", "bundle check failed"),
             ("init", "appd crashed"),
+            ("borrowtest", "FAILED"),
         ]),
         false,
         Duration::from_secs(timeout),
         Some(&monitor),
         &place.console,
-    )
+    )?;
+    check_pixels(&pixels, 100, 108, 720, 440)?;
+    let (w, h) = if large { (952, 1168) } else { (632, 768) };
+    check_pixels(&resized, 4, 28, w, h)
+}
+
+fn check_pixels(path: &Path, x: usize, y: usize, w: usize, h: usize) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (width, height, p) = qemu::ppm(&bytes)?;
+    let stride = width as usize;
+    if stride < x + w || (height as usize) < y + h {
+        return Err("short borrow capture".into());
+    }
+    let scale = (w / 320).min(h / 200);
+    let left = x + (w - scale * 320) / 2;
+    let top = y + (h - scale * 200) / 2;
+    let pixel = |x: usize, y: usize| {
+        let i = 3 * (y * stride + x);
+        &p[i..i + 3]
+    };
+    if pixel(left - 1, top) != [0, 0, 0] || pixel(left, top - 1) != [0, 0, 0] {
+        return Err(format!("uncentred borrow {}", path.display()));
+    }
+    let origin = pixel(left, top);
+    for (dx, dy) in [(0, 0), (1, 0), (14, 37), (319, 199)] {
+        let v = origin[1].wrapping_add((dx ^ dy) as u8);
+        for xx in 0..scale {
+            for yy in 0..scale {
+                if pixel(left + dx * scale + xx, top + dy * scale + yy) != [0x20, v, 255 - v] {
+                    return Err(format!("borrow pixels {} ({dx},{dy})", path.display()));
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -17,6 +17,7 @@ use sumi_term::{
 };
 
 mod input;
+pub mod pixels;
 pub use input::Shortcut;
 
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -49,6 +50,9 @@ fn check((w, h): (u32, u32), cell: (u32, u32)) -> Result<(), InvalidSize> {
     }
 }
 impl Pane {
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.dims
+    }
     pub fn cell_size(&self) -> (u32, u32) {
         self.cell
     }

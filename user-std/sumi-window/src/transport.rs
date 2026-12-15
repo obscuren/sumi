@@ -566,6 +566,14 @@ impl Window {
     /// Configure can arrive during any round trip. Leave it to the caller
     /// to dispatch before attempting a frame for the new size.
     pub fn prepare(&mut self, serial: u64) -> Result<bool> {
+        self.prepare_count(serial, 2)
+    }
+    /// For clients which serialize rendering and always reconstruct
+    /// the entire frame. Wait for release before reusing the only lease.
+    pub fn prepare_single(&mut self, serial: u64) -> Result<bool> {
+        self.prepare_count(serial, 1)
+    }
+    fn prepare_count(&mut self, serial: u64, count: usize) -> Result<bool> {
         if self.pending.is_some() || self.config.as_ref().map(|c| c.serial) != Some(serial) {
             return Ok(false);
         }
@@ -579,7 +587,7 @@ impl Window {
             self.forget_buffer(self.buffers[i].id)?;
             self.buffers.swap_remove(i);
         }
-        while self.buffers.len() < 2 {
+        while self.buffers.len() < count {
             if self.config.as_ref().map(|c| c.serial) != Some(serial) {
                 return Ok(false);
             }

@@ -66,6 +66,9 @@ impl Login {
             .map_err(|(e, _)| err(e))?;
         fs::create_dir(home).map_err(err)?;
         fs::set_permissions(home, fs::Permissions::from_mode(0o700)).map_err(err)?;
+        let borrower = format!("{home}/borrowtest");
+        fs::write(&borrower, fs::read("/boot/bin/borrowtest").map_err(err)?).map_err(err)?;
+        fs::set_permissions(&borrower, fs::Permissions::from_mode(0o755)).map_err(err)?;
         let private = own(
             ns::open(self.view, home, sumi_proto::dir::DIRECTORY, until())
                 .map_err(err)?
@@ -260,6 +263,21 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Check<()> {
     written(&home2, "second", "suminine\n")?;
     require(!std::path::Path::new(&format!("{home1}/second")).exists())?;
     let _ = debug_write(log, "second shell wrote suminine");
+    for step in ["presenting", "lost", "regained", "stuck"] {
+        written(&home2, &format!("borrow-{step}"), "ok")?;
+        let used = sumi_rt::job_usage(parent).map_err(err)?;
+        let _ = debug_format(
+            log,
+            format_args!(
+                "borrower {step} job={} aggregate={} kernel={}",
+                second.child.frames().map_err(err)?,
+                used.frames,
+                used.kernel_bytes
+            ),
+        );
+    }
+    written(&home1, "unaffected", "alive\n")?;
+    let _ = debug_write(log, "other terminal still responsive");
     written(&home2, "size", "resized\n")?;
     let _ = debug_format(
         log,

@@ -28,6 +28,7 @@ use sumi_rt::{
 };
 use sumi_window::{Event, Window};
 use suzuri::{Pane, Shortcut};
+mod loan;
 const WINDOW: u64 = 1;
 const APP: u64 = 3;
 const CHILD: u64 = 4;
@@ -195,6 +196,7 @@ pub fn run() -> Result<(), Error> {
     let port = raw(&port);
     let (mut pane, term) = Pane::new(720, 440).map_err(bad)?;
     let mut tty = Tty::new(port, term, pane.cell_size(), None, false);
+    let mut loans = loan::Host::new(&mut tty)?;
     let _shell = Shell::launch(&mut tty)?;
     let mut serial = None;
     let mut focus = None;
@@ -239,6 +241,7 @@ pub fn run() -> Result<(), Error> {
                     blink = true;
                     next = deadline_after(BLINK);
                     pane.cursor(f.focused);
+                    loans.focus(f.focused, &mut tty, &mut pane);
                 }
                 event @ (Event::Input(_) | Event::Ordered(_)) if ready && !app.prepared() => {
                     let (epoch, mut events, edits) = match event {
@@ -247,6 +250,11 @@ pub fn run() -> Result<(), Error> {
                         _ => unreachable!(),
                     };
                     if focus != Some(epoch) {
+                        continue;
+                    }
+                    if loans.active() {
+                        loans.input(&events, &mut tty, &mut pane);
+                        clip.action = None;
                         continue;
                     }
                     for k in &mut events {
@@ -262,7 +270,8 @@ pub fn run() -> Result<(), Error> {
                 Event::Gesture(g) if Some(g.epoch) == focus && !app.prepared() => {
                     clip.gesture(g, &pane, &tty)?
                 }
-                Event::FrameDone(_) => {
+                Event::FrameDone(d) => {
+                    loans.shown(d.commit, &mut tty, &mut pane);
                     if !visible {
                         app.opened();
                         visible = true
@@ -312,19 +321,27 @@ pub fn run() -> Result<(), Error> {
             let out = tty.jobs.replies(&replies);
             tty.apply(out);
         }
+        loans.tick(&mut tty, &mut pane);
         if clock_get() >= next {
             blink = !blink;
-            pane.cursor(blink && focus.is_some());
+            if !loans.active() {
+                pane.cursor(blink && focus.is_some());
+            }
             next = deadline_after(BLINK);
         }
         if pane.needs_frame(&mut tty.term)
             && let Some(serial) = serial
-            && win.prepare(serial).map_err(bad)?
+            && win.prepare_single(serial).map_err(bad)?
             && let Some(mut frame) = win.frame()
         {
-            pane.paint(&tty.term, frame.pixels()).map_err(bad)?;
+            if !loans.draw(frame.pixels(), &pane)? {
+                pane.paint(&tty.term, frame.pixels()).map_err(bad)?;
+            }
             match frame.commit() {
-                Ok(_) => pane.committed(),
+                Ok(id) => {
+                    loans.submitted(id);
+                    pane.committed()
+                }
                 Err(UNAVAILABLE) if win.connected() => pane.committed(),
                 Err(e) => return Err(bad(e)),
             }
@@ -374,6 +391,8 @@ pub fn run() -> Result<(), Error> {
                 }
                 arm(connection.handle(), port, APP)?;
             }
+            loan::HOST => loans.request(&mut tty, &mut pane, focus.is_some() && !app.prepared())?,
+            k if (loan::BASE..JOB_KEYS).contains(&k) => loans.signal(k, &mut tty, &mut pane),
             CLIP => receive = true,
             CHILD => {
                 if !visible {
