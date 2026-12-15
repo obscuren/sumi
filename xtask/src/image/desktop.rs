@@ -5,11 +5,10 @@ use sumi_config::{Desktop, Grant, Restart};
 fn names(base: &str, path: &str) -> bool {
     base == "/" || path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
 }
-pub(super) fn check(text: &str) -> Result<(), String> {
-    let config = sumi_config::parse(text).map_err(|e| format!("desktop configuration: {e:?}"))?;
-    config
-        .check("/")
+pub(super) fn check(text: &str, system: &str) -> Result<(), String> {
+    let (mut config, second) = sumi_config::two_stage(text, system)
         .map_err(|e| format!("desktop service check: {e:?}"))?;
+    config.nodes.extend(second.nodes);
     let node = |name: &str| {
         config
             .nodes
@@ -20,9 +19,13 @@ pub(super) fn check(text: &str) -> Result<(), String> {
     let display = node("dispd")?;
     let login = node("logind")?;
     let window = node("windowd")?;
-    for n in [display, login, window] {
+    for (n, program) in [
+        (display, "/boot/bin/dispd"),
+        (login, "/sys/services/logind"),
+        (window, "/boot/bin/windowd"),
+    ] {
         if n.parent.as_deref() != Some("init")
-            || n.program.as_deref() != Some(&format!("/boot/bin/{}", n.name))
+            || n.program.as_deref() != Some(program)
             || n.restart != Restart::Always
             || n.bind.is_some()
         {
@@ -83,11 +86,22 @@ mod tests {
     use super::super::{Ramdisk, desktop_services};
     use super::*;
     const BASE: &str = include_str!("../../../user/testconf/desktop.conf");
+    fn system(disk: Ramdisk) -> String {
+        super::super::service_text(
+            super::super::DESKTOP_SYSTEM,
+            include_str!("../../../user/testconf/desktop-system.conf"),
+            disk,
+        )
+    }
     #[test]
     fn only_authenticated_configuration_can_supply_the_private_desktop() {
-        check(&desktop_services(BASE, Ramdisk::Graphical)).unwrap();
+        check(
+            &desktop_services(BASE, Ramdisk::Graphical),
+            &system(Ramdisk::Graphical),
+        )
+        .unwrap();
         for disk in [Ramdisk::DesktopControl, Ramdisk::Terminal, Ramdisk::Desktop] {
-            assert!(check(&desktop_services(BASE, disk)).is_err());
+            assert!(check(&desktop_services(BASE, disk), &system(disk)).is_err());
         }
     }
     #[test]
@@ -113,7 +127,23 @@ mod tests {
         ] {
             let changed = text.replacen(old, new, 1);
             assert_ne!(changed, text);
-            assert!(check(&changed).is_err(), "{new}");
+            assert!(
+                check(&changed, &system(Ramdisk::Graphical)).is_err(),
+                "{new}"
+            );
+        }
+        let late = system(Ramdisk::Graphical);
+        for (old, new) in [
+            ("args = graphical", "args = graphical debug"),
+            ("ns = /boot /etc", "ns = /boot /etc /admin/window"),
+            (
+                "program = /sys/services/logind",
+                "program = /boot/bin/logind",
+            ),
+        ] {
+            let changed = late.replacen(old, new, 1);
+            assert_ne!(changed, late);
+            assert!(check(&text, &changed).is_err(), "{new}");
         }
         assert!(!names("/admin/window", "/admin/window2"));
     }

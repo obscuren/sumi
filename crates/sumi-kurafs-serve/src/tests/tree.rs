@@ -7,8 +7,8 @@ use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use sumi_kurafs::{Damage, DamageKind, DiskError, Error, ObjId, Owner, VolumeKind};
-use sumi_proto::dir::{CREATE, ENTRY_OVERHEAD, WRITE};
+use sumi_kurafs::{Damage, DamageKind, DiskError, Error, ObjId, ObjKind, Owner, VolumeKind};
+use sumi_proto::dir::{CREATE, ENTRY_OVERHEAD, EXCLUSIVE, TRUNCATE, WRITE};
 use sumi_proto::{
     BAD_PATH, CROSS_DEVICE, EXISTS, IO, NO_SPACE, NOT_DIR, NOT_EMPTY, NOT_FOUND, kind,
 };
@@ -285,6 +285,23 @@ fn stat_ids_are_stable() {
 }
 
 #[test]
+fn stat_tells_the_data_gen() {
+    let World { mut fs, home, .. } = world();
+    let f = put(&mut fs, home, "test/f", &test(), b"one").unwrap();
+    assert_eq!(fs.stat(f).unwrap().data_gen, 1);
+    fs.write(f, 0, b"two", NOW).unwrap();
+    fs.set_size(f, 1, NOW).unwrap();
+    assert_eq!(fs.stat(f).unwrap().data_gen, 3);
+    fs.set_mode(home, "test/f", 0o700, &test(), NOW).unwrap();
+    let mut fs = reopen(fs);
+    assert_eq!(fs.stat(f).unwrap().data_gen, 3);
+    // /home itself and a directory are never written.
+    assert_eq!(fs.stat(home).unwrap().data_gen, 0);
+    let dir = fs.lookup(home, "test", &test()).unwrap();
+    assert_eq!(fs.stat(dir).unwrap().data_gen, 0);
+}
+
+#[test]
 fn cookies_survive_changes() {
     let World { mut fs, tmp, .. } = world();
     let all: Vec<String> = (0..40).map(|i| format!("name-{i:02}")).collect();
@@ -395,4 +412,132 @@ fn every_error_is_a_status() {
     for (e, want) in cases {
         assert_eq!(status(e), want, "{e:?}");
     }
+}
+
+/// The pool with `bin/tool` in the sealed volume `sys`, written through the library as xtask
+/// does, and the root of `sys`.
+fn sealed_world() -> (World, Node) {
+    let mut w = world();
+    let sys = w.fs.pool_mut().volume("sys").unwrap().unwrap();
+    let owner = Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o755,
+    };
+    let bin =
+        w.fs.pool_mut()
+            .create(sys, ROOT_OBJ, b"bin", ObjKind::Dir, owner, NOW)
+            .unwrap();
+    let tool =
+        w.fs.pool_mut()
+            .create(sys, bin, b"tool", ObjKind::File, owner, NOW)
+            .unwrap();
+    w.fs.pool_mut().write(sys, tool, 0, b"tool!", NOW).unwrap();
+    let root = w.fs.volume_root("sys").unwrap();
+    (w, root)
+}
+
+#[test]
+fn sealed_open_for_change_denied() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    for who in [root(), test()] {
+        for flags in [
+            WRITE,
+            CREATE,
+            TRUNCATE,
+            EXCLUSIVE,
+            WRITE | TRUNCATE,
+            WRITE | CREATE | EXCLUSIVE,
+        ] {
+            assert_eq!(
+                fs.open(sys, "bin/tool", flags, CREATE_MODE, &who, NOW),
+                Err(DENIED),
+                "{flags:#x} as {}",
+                who.uid
+            );
+        }
+        // A missing name is denied, not NOT_FOUND.
+        assert_eq!(
+            fs.open(sys, "bin/new", WRITE | CREATE, CREATE_MODE, &who, NOW),
+            Err(DENIED)
+        );
+        assert_eq!(
+            fs.open(sys, "bin/new", CREATE, CREATE_MODE, &who, NOW),
+            Err(DENIED)
+        );
+    }
+    let tool = fs.lookup(sys, "bin/tool", &root()).unwrap();
+    assert_eq!(read_all(&mut fs, tool), b"tool!");
+    assert_eq!(fs.lookup(sys, "bin/new", &root()), Err(NOT_FOUND));
+}
+
+#[test]
+fn sealed_changes_denied() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    let tool = fs.lookup(sys, "bin/tool", &root()).unwrap();
+    for who in [root(), test()] {
+        let who = &who;
+        assert_eq!(fs.mkdir(sys, "bin/d", 0o755, who, NOW), Err(DENIED));
+        assert_eq!(fs.mkdir(sys, "d", 0o755, who, NOW), Err(DENIED));
+        assert_eq!(fs.unlink(sys, "bin/tool", who, NOW), Err(DENIED));
+        assert_eq!(fs.set_mode(sys, "bin/tool", 0o777, who, NOW), Err(DENIED));
+        assert_eq!(fs.set_mtime(tool, who, None, true, NOW), Err(DENIED));
+        assert_eq!(fs.set_mtime(tool, who, Some(5), true, NOW), Err(DENIED));
+        assert_eq!(fs.write(tool, 0, b"x", NOW), Err(DENIED));
+        assert_eq!(fs.set_size(tool, 0, NOW), Err(DENIED));
+        assert_eq!(
+            fs.rename(sys, "bin/tool", "bin/other", who, NOW),
+            Err(DENIED)
+        );
+        assert_eq!(fs.rename(sys, "bin/tool", "tool", who, NOW), Err(DENIED));
+    }
+    assert_eq!(read_all(&mut fs, tool), b"tool!");
+    assert_eq!(fs.stat(tool).unwrap().mode, 0o755);
+}
+
+#[test]
+fn sealed_cross_volume_rename_stays_cross_device() {
+    let (World { mut fs, home, .. }, sys) = sealed_world();
+    put(&mut fs, home, "test/a", &test(), b"a").unwrap();
+    let from = fs.lookup(home, "test", &test()).unwrap();
+    // Both names below one directory: a name that climbs is no path, so the two volumes meet
+    // through `rename_between`.
+    for who in [root(), test()] {
+        assert_eq!(
+            fs.rename_between(from, "a", sys, "bin/a", &who, NOW),
+            Err(CROSS_DEVICE)
+        );
+        assert_eq!(
+            fs.rename_between(sys, "bin/tool", from, "a", &who, NOW),
+            Err(CROSS_DEVICE)
+        );
+    }
+}
+
+#[test]
+fn sealed_reads_unchanged() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    for who in [root(), test()] {
+        let o = fs.open(sys, "bin/tool", 0, 0, &who, NOW).unwrap();
+        assert_eq!((o.kind, o.read, o.write), (kind::FILE, true, false));
+        assert_eq!(fs.read(o.node, 1, 100).unwrap(), b"ool!");
+        let st = fs.stat(o.node).unwrap();
+        assert_eq!((st.size, st.kind, st.mode), (5, kind::FILE, 0o755));
+        let (all, next) = fs.read_dir(sys, &who, 0, 8192).unwrap();
+        assert_eq!((names(&all), next), (["bin"].to_vec(), 0));
+        assert_eq!(fs.open(sys, "none", 0, 0, &who, NOW), Err(NOT_FOUND));
+    }
+}
+
+#[test]
+fn library_writes_sealed() {
+    let (World { mut fs, .. }, sys) = sealed_world();
+    let tool = fs.lookup(sys, "bin/tool", &root()).unwrap();
+    let Node::In { vol, obj } = tool else {
+        panic!("not in a volume")
+    };
+    fs.pool_mut().write(vol, obj, 0, b"newer", NOW).unwrap();
+    assert_eq!(read_all(&mut fs, tool), b"newer");
+    // And through a fresh tree over the same pool, the volume is still sealed.
+    assert_eq!(fs.write(tool, 0, b"x", NOW), Err(DENIED));
 }

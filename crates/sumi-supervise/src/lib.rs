@@ -21,6 +21,8 @@
 //!
 //! - **Serving waits:** [`after_packet`] ends a wait that serves meanwhile at its deadline,
 //!   whatever keeps arriving (`init`'s storage steps, phase 10 stage 3).
+//! - **The keep wait:** [`missing_keeps`] says which path a node's view keeps is not bound yet,
+//!   from its parent's listing (phase 10 stage 4, R85); `sumi-rt` waits until there is none.
 //! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
 //!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
 //!
@@ -32,6 +34,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 pub use sumi_config::Restart;
 
@@ -59,6 +62,30 @@ pub fn after_packet(awaited: bool, now: u64, deadline: u64) -> AfterPacket {
     } else {
         AfterPacket::Serve
     }
+}
+
+/// The keep wait (phase 10 stage 4, R85): of a node's kept paths (`keeps`), the first that is
+/// not bound yet, if any, judged from its parent's listing alone, never by opening the path
+/// (a device node may admit one reader, and an open of the raw disk makes a client).
+/// `listed(dir, name)` says whether the listing of `dir` holds `name`, or `None` when `dir`
+/// cannot be read yet: its path counts as missing. `/`, which has no parent, is always there.
+pub fn missing_keeps(
+    keeps: &[&str],
+    listed: impl Fn(&str, &str) -> Option<bool>,
+) -> Option<String> {
+    keeps
+        .iter()
+        .find(|path| {
+            let Some((dir, name)) = path.rsplit_once('/') else {
+                return false;
+            };
+            if name.is_empty() {
+                return false;
+            }
+            let dir = if dir.is_empty() { "/" } else { dir };
+            listed(dir, name) != Some(true)
+        })
+        .map(|path| String::from(*path))
 }
 
 /// The exit code of a supervisor that escalates (§12.4): its own supervisor sees a crash.

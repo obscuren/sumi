@@ -429,6 +429,7 @@ impl Hooks for Drivers {
         let failed = |e| StartError {
             step: "device",
             status: from_error(e),
+            unbound: None,
         };
         let (info, handles, kept) = match self.devices.get(i) {
             Some(Device::I8042) => {
@@ -832,7 +833,6 @@ fn main() -> i64 {
         identity_authority: None,
         log_source: None,
         framebuffer: None,
-        system_image: None,
         code_authority: None,
         process_list: None,
         elf: None,

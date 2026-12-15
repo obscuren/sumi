@@ -130,6 +130,7 @@ fn volumes_round_trip() {
                 mtime_ns: 2 * S,
                 ctime_ns: 2 * S,
                 btime_ns: 2 * S,
+                data_gen: 0,
             }
         );
         assert_eq!(p.stat(sys, ROOT_OBJ).unwrap().mode, 0o755);

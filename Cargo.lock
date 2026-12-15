@@ -268,7 +268,6 @@ dependencies = [
  "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
- "sumi-sysimg",
 ]
 
 [[package]]
@@ -427,7 +426,6 @@ dependencies = [
  "sumi-abi",
  "sumi-initrd",
  "sumi-proto",
- "sumi-sysimg",
 ]
 
 [[package]]
@@ -607,10 +605,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sumi-sysimg"
-version = "0.1.0"
-
-[[package]]
 name = "sumi-tz"
 version = "0.1.0"
 dependencies = [
@@ -628,17 +622,6 @@ dependencies = [
  "sumi-config",
  "sumi-rt",
  "sumi-supervise",
-]
-
-[[package]]
-name = "sysfsd"
-version = "0.1.0"
-dependencies = [
- "sumi-abi",
- "sumi-bootfs",
- "sumi-proto",
- "sumi-rt",
- "sumi-sysimg",
 ]
 
 [[package]]
@@ -722,7 +705,7 @@ dependencies = [
  "sumi-elf",
  "sumi-initrd",
  "sumi-kurafs",
- "sumi-sysimg",
+ "sumi-kurafs-serve",
  "sumi-tz",
 ]
 

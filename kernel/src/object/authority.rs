@@ -198,8 +198,7 @@ mod tests {
     use crate::user::identity::Identity;
     use crate::user::process::{Process, spawn};
     use crate::user::{
-        INITRD_RIGHTS, SYSIMAGE_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF,
-        init_bootstrap, initrd, sysimage,
+        INITRD_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF, init_bootstrap, initrd,
     };
 
     const KILLED: ExitStatus = ExitStatus::Killed {
@@ -222,7 +221,7 @@ mod tests {
 
     /// The names in init's bootstrap.
     fn init_names() -> Vec<String> {
-        let (_, names) = init_bootstrap(initrd().0, sysimage());
+        let (_, names) = init_bootstrap(initrd().0);
         names
             .split(|&b| b == 0)
             .filter(|n| !n.is_empty())
@@ -322,13 +321,12 @@ mod tests {
                 "hardware_authority",
                 "code_authority",
                 "initrd",
-                "sysimage",
                 "log_source",
                 "framebuffer"
             ],
             "init's bootstrap"
         );
-        let (handles, _) = init_bootstrap(initrd().0, sysimage());
+        let (handles, _) = init_bootstrap(initrd().0);
         assert!(
             !handles
                 .iter()
@@ -359,12 +357,13 @@ mod tests {
             matches!(object, Object::Memory(_)) && rights == INITRD_RIGHTS
         }));
         assert_eq!(INITRD_RIGHTS & sumi_abi::rights::WRITE, 0);
-        // The system image (invariant B3): the one handle with EXECUTE, never writable
-        // (`sysimage_handle_rights` checks it whole).
-        assert!(handles.iter().any(|&(ref object, rights)| {
-            matches!(object, Object::Memory(_)) && rights == SYSIMAGE_RIGHTS
-        }));
-        assert_eq!(SYSIMAGE_RIGHTS & sumi_abi::rights::WRITE, 0);
+        // No handle of init's carries EXECUTE (invariant B3): the system image's was the one
+        // until it retired (phase 10 stage 4, Task 10); code comes from frozen objects alone.
+        assert!(
+            handles
+                .iter()
+                .all(|&(_, rights)| rights & sumi_abi::rights::EXECUTE == 0)
+        );
         // The log source (invariant B11): readers of the system log are made from it.
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::LogSource(_)) && rights == sumi_abi::LOG_SOURCE_RIGHTS
@@ -435,7 +434,6 @@ mod tests {
                 "hardware_authority",
                 "code_authority",
                 "initrd",
-                "sysimage",
                 "log_source",
                 "framebuffer",
                 "debug_authority"

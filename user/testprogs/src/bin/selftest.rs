@@ -84,8 +84,8 @@
 //!    `ACCESS_DENIED`, and `List` still shows `i8042` running with its pid unchanged; the
 //!    control node is not reachable through the listing mount (`/svc/devices/admin` is
 //!    `NOT_FOUND`).
-//! 8. `disk_info` (the disk is `/dev/blk0`, the 64 MiB Kura disk xtask writes): `GetInfo` is
-//!    131072 sectors of 512 bytes, not read-only.
+//! 8. `disk_info` (the disk is `/dev/blk0`, the 128 MiB Kura disk xtask writes): `GetInfo` is
+//!    262144 sectors of 512 bytes, not read-only.
 //!
 //!    8a. `drivers_in_devd_app` (the task 6 ruling: `devd` starts its drivers without
 //!    `JOB_NEW_APP`, since it holds no `APP`): the stamp on `/dev/blk0`'s `GetInfo` reply
@@ -249,8 +249,8 @@ const RESTART_NS: u64 = 10 * SECOND;
 /// How many times `blk_driver_restart_mid_io` restarts the disk driver at most: until a kill
 /// cuts off a read (under the driver's `max_restarts`, 5).
 const RESTART_ATTEMPTS: usize = 3;
-/// The virtio disk xtask writes: a Kura disk of 64 MiB, 131072 sectors.
-const DISK_SECTORS: u64 = 131_072;
+/// The virtio disk xtask writes: a Kura disk of 128 MiB, 262144 sectors.
+const DISK_SECTORS: u64 = 262_144;
 const SECTOR: usize = 512;
 /// One 64 KiB read (the most one request moves), in sectors.
 const IO_SECTORS: u32 = 128;

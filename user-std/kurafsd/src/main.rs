@@ -1,8 +1,9 @@
 //! `kurafsd`, the Kura Filesystem service (phase 10 stage 3; KuraFS spec §5, §6, §7): `/home`,
-//! `/etc` and `/var` from the Kura pool on `/dev/blk0`. The tree, the rule F1, homes and the
-//! commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the wire
-//! (`conn.rs`, with its open path in `open.rs`), the block adapter (`blk.rs`), the memory disk
-//! (`mem.rs`), the clock and the commit timer.
+//! `/etc` and `/var`, and since stage 4 `/usr`, `/applications`, and `/sys` and `/bin` (the
+//! sealed volume `sys`, Task 7), from the Kura pool on `/dev/blk0`. The tree, the rule F1,
+//! homes and the commit policy are `sumi-kurafs-serve`'s (host-tested); this binary holds the
+//! wire (`conn.rs`, with its open path in `open.rs`), the shared versions (`versions.rs`), the
+//! block adapter (`blk.rs`), the memory disk (`mem.rs`), the clock and the commit timer.
 //!
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0`, opens it with
@@ -19,12 +20,16 @@
 //!    volume's `passwd` (or `/boot/etc/passwd` when that is not there) is made, with the
 //!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
 //!    any, nothing when every home is there.
-//! 3. **Serving.** Its supervisor publishes the nodes `home`, `etc`, `var` (the tree),
-//!    `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s: phase 7.6) and
-//!    `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on it, `init` sends
-//!    `OpenStorage { name }` with the server end of a new channel for each service with
-//!    `storage = own`; `kurafsd` makes the `Service` volume `service/NAME` (`0/0/0o700`) if it
-//!    is missing and serves the end as a node connection on that volume's root
+//! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,
+//!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `bin` the
+//!    directory `bin` of `sys`, so `/bin/x` and `/sys/bin/x` are one file; without that
+//!    directory, as in a pool in RAM, the node's open is refused with `NOT_FOUND` and the rest
+//!    is served), `admin` (`/admin/homes`, the homes protocol, unchanged from `ramfsd`'s:
+//!    phase 7.6) and `storage` (`/admin/kurafs-storage`, Task 11, only in `init`'s view): on
+//!    it, `init` sends `OpenStorage { name }` with the server end of a new channel for each
+//!    service with `storage = own`; `kurafsd` makes the `Service` volume `service/NAME`
+//!    (`0/0/0o700`) if it is missing and serves the end as a node connection on that volume's
+//!    root
 //!    (`Server::adopt_node`, trusted as `home` is: `init` gives the client end to `nsd` as an
 //!    add of the service's view, at `/var/private/NAME`): `storage for {name} opened`. The
 //!    identity of each connection is `ramfsd`'s rule (`Who::for_open`): the trusted stamp of
@@ -33,9 +38,15 @@
 //!    was opened by someone who might (`Opened.read`, `Opened.write`). Every changing call
 //!    goes through `Fs::with_room` (items 55 and 58). The memory rule: before each open and
 //!    each request `sumi_ramfs::needs_heap_room` names, the heap's room is probed
-//!    (`NO_SPACE` rather than an abort). `GET_SNAPSHOT` is `ramfsd`'s (code authority, execute
-//!    permission, a frozen copy the asker's quota pays for; nothing is charged to the file's
-//!    owner: Kura has no per-user quota yet). `GET_VMO` and `GET_SLICE` are `UNSUPPORTED`.
+//!    (`NO_SPACE` rather than an abort; also before a `GET_SLICE`). **Versions** (stage 4,
+//!    `versions.rs`; R88, R89): `GET_SNAPSHOT` (execute permission) answers the file's shared
+//!    frozen version, one memory object per version of a file, made at its first ask and
+//!    charged to one of two quotas `kurafsd` makes on its own job at start (`sys`'s and every
+//!    other volume's), never to the asker; when that budget has no room it is `ramfsd`'s copy
+//!    on the asker's quota (R59), so a start never fails for lack of it. `GET_SLICE` answers
+//!    the shared version of a file of `sys` the asker may read, and `UNSUPPORTED` off `sys` or
+//!    without budget room. Both need the code authority. Nothing is charged to the file's
+//!    owner: Kura has no per-user quota yet. `GET_VMO` is `UNSUPPORTED`.
 //!    Each client app may hold `OPENS_PER_APP` (256) connections, `ramfsd`'s 64 four times
 //!    over: one costs at most `CONN_COST_MAX` bytes of heap, measured on the host (`open.rs`,
 //!    item 7); the 257th open is refused with the allowance's `NoMemory`.
@@ -67,6 +78,7 @@ mod decide;
 #[cfg(target_os = "sumi")]
 mod mem;
 mod open;
+mod versions;
 
 #[cfg(target_os = "sumi")]
 mod program {
@@ -78,7 +90,7 @@ mod program {
     use sumi_kurafs::{
         Disk, DiskError, FormatOptions, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ, VolumeKind,
     };
-    use sumi_kurafs_serve::{Fs, SkelEntry};
+    use sumi_kurafs_serve::{Fs, SYS_VOLUME, SkelEntry};
     use sumi_proto::Status;
     use sumi_rt::serve::{Reply, Server};
     use sumi_rt::supervise::StatusName;
@@ -93,6 +105,7 @@ mod program {
     use crate::decide::{NoPool, falls_back, sync_status};
     use crate::mem::MemDisk;
     use crate::open::OPENS_PER_APP;
+    use crate::versions::VersionStore;
 
     const SECOND: u64 = 1_000_000_000;
     /// How long `/dev/blk0` may take to appear.
@@ -115,7 +128,7 @@ mod program {
     /// The system volumes of a new pool (xtask's `kura::make_image`), each `0/0/0o755`, and the
     /// directories of `var`.
     const SYSTEM_VOLUMES: [(&str, VolumeKind); 5] = [
-        ("sys", VolumeKind::Sealed),
+        (SYS_VOLUME, VolumeKind::Sealed),
         ("usr", VolumeKind::File),
         ("applications", VolumeKind::File),
         ("etc", VolumeKind::File),
@@ -493,12 +506,28 @@ mod program {
             return ExitCode::from(3);
         };
         server.set_log(log);
+        let _ = debug_write(log, "serving /sys /bin /usr /applications");
+        // The shared versions' two quotas (R88); without them every start pays for its copy.
+        let versions = code.and_then(|code| match VersionStore::new(code) {
+            Ok(store) => Some(store),
+            Err(s) => {
+                let _ = debug_format(
+                    log,
+                    format_args!(
+                        "no quota for shared versions ({}); every start pays for its own copy",
+                        StatusName(s)
+                    ),
+                );
+                None
+            }
+        });
         let mut k = Kurafsd {
             log,
             fs,
             skel,
             conns: BTreeMap::new(),
             code,
+            versions,
             syncs: Vec::new(),
             stages: BTreeMap::new(),
             adopting: Vec::new(),

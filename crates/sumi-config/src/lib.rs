@@ -46,8 +46,17 @@ pub const PROCESS_LIST_HOLDER: &str = "privd";
 pub const CODE_AUTHORITY_HOLDERS: &[&str] = &["ramfsd", "kurafsd"];
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
 pub const NAMESPACE: &str = "nsd";
-/// Where programs come from: a node's `program` lies below it.
+/// Where programs come from: a node's `program` lies below it (or, in the second stage, below
+/// [`SYS`]).
 pub const BOOT: &str = "/boot";
+/// The sealed system (phase 10 stage 4, R93): `kurafsd`'s volume `sys`. A second-stage node's
+/// `program` may lie below it ([`two_stage`]).
+pub const SYS: &str = "/sys";
+/// The first stage of the service configuration (R93): what `init` starts from the ramdisk.
+pub const BOOT_CONFIG: &str = "/boot/etc/services.conf";
+/// The second stage of the service configuration (R93): what `init` starts once the first
+/// stage serves [`SYS`] ([`two_stage`]).
+pub const SYSTEM_CONFIG: &str = "/sys/etc/services.conf";
 /// Where drivers publish: a driver's `publish` paths lie below it.
 pub const DEV: &str = "/dev";
 /// The longest node name, in bytes.
@@ -64,6 +73,13 @@ const STORAGE_NODE_NAME: &str = "storage";
 /// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
 /// path, which Derive refuses (`BAD_PATH`).
 const STORAGE_VIEW_TOP: &str = "/var";
+/// The raw disk (phase 10 stage 4, R81, R85): only [`DISK_HOLDER`]'s view keeps it, and only
+/// this exact path. [`Config::check`] refuses any other keep of it, of a path below it, of
+/// `/dev` whole or of `/`, unless the node has `raw_disk = yes` in a configuration without
+/// [`DISK_HOLDER`].
+pub const RAW_DISK: &str = "/dev/blk0";
+/// The one node whose view keeps [`RAW_DISK`]: the Kura file service.
+pub const DISK_HOLDER: &str = "kurafsd";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -173,12 +189,6 @@ pub enum Grant {
     /// `private/<node>/` in the ramdisk, which `init` never serves under `/boot`, named
     /// `private:<file>` in its bootstrap (`init`'s direct children only).
     Private,
-    /// The system image (phase 7.7): a handle to the read-only memory object the boot loader
-    /// loaded beside the ramdisk, named `sysimage` in its bootstrap, with the rights `init`
-    /// holds on it (`SYSIMAGE_RIGHTS`: read, map, execute, duplicate, transfer; never
-    /// write). It is the one object whose pages may be mapped executable, so it goes to the
-    /// service that serves it as files and to nothing else (`init`'s direct children only).
-    SystemImage,
     /// The code authority (phase 7.8): a handle with `CODE`, with which its holder freezes a
     /// memory object into code (`vmo_freeze`: nobody writes it again, and the new handle
     /// maps executable), named `code_authority` in its bootstrap, with
@@ -205,7 +215,6 @@ impl Grant {
             Grant::LogSource => "log_source",
             Grant::Framebuffer => "framebuffer",
             Grant::Private => "private",
-            Grant::SystemImage => "system_image",
             Grant::CodeAuthority => "code_authority",
             Grant::ProcessList => "process_list",
         }
@@ -328,6 +337,7 @@ pub struct KeyLines {
     pub limits: u32,
     pub keep_reserve: u32,
     pub storage: u32,
+    pub raw_disk: u32,
 }
 
 /// Start policy for the optional windowd and appd services.
@@ -347,7 +357,8 @@ pub struct Node {
     pub line: u32,
     /// `init` or a supervisor's name (services.conf); a driver has none.
     pub parent: Option<String>,
-    /// The ELF to start, a path below `/boot` (a supervisor runs `supervisor`, so it has none).
+    /// The ELF to start, a path below `/boot`, or in the second stage below `/sys` ([`two_stage`])
+    /// (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
     /// A service's `args`: the arguments its supervisor passes after the program's own name
     /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
@@ -378,6 +389,11 @@ pub struct Node {
     /// with an earlier node publishing `storage:` at [`STORAGE_NODE`], and no keep at or inside
     /// `/var` (see [`Config::check`]).
     pub storage: Option<Storage>,
+    /// `raw_disk = yes` (phase 10 stage 4, R85): its view may keep [`RAW_DISK`], `/dev` whole
+    /// or paths below the disk. Only in a configuration without [`DISK_HOLDER`] (the services
+    /// boot's tests), and never on [`DISK_HOLDER`] itself. A child's view is derived from its
+    /// supervisor's, so a supervisor above such a node needs it too.
+    pub raw_disk: bool,
     /// A driver's `match`.
     pub matches: Option<Match>,
     pub key_lines: KeyLines,
@@ -453,10 +469,11 @@ enum Key {
     Desktop,
     KeepReserve,
     Storage,
+    RawDisk,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 17] = [
+    const ALL: [(&'static str, Key); 18] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -474,6 +491,7 @@ impl Key {
         ("desktop", Key::Desktop),
         ("keep_reserve", Key::KeepReserve),
         ("storage", Key::Storage),
+        ("raw_disk", Key::RawDisk),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -567,7 +585,6 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::LogSource,
             Grant::Framebuffer,
             Grant::Private,
-            Grant::SystemImage,
             Grant::CodeAuthority,
             Grant::ProcessList,
         ]
@@ -785,6 +802,14 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.storage = line;
         }
+        Key::RawDisk => {
+            node.raw_disk = match value {
+                "yes" => true,
+                "no" => false,
+                _ => return Err(format!("bad raw_disk \"{value}\" (yes or no)")),
+            };
+            lines.raw_disk = line;
+        }
     }
     Ok(())
 }
@@ -916,6 +941,27 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     Ok(Config { nodes })
 }
 
+/// The two stages of the service configuration (phase 10 stage 4, R93): `first`, the text of
+/// [`BOOT_CONFIG`], and `second`, the text of [`SYSTEM_CONFIG`]. Each is parsed, and the two
+/// are checked as one configuration ([`Config::check`] with `/` as `init`'s bind scope, the
+/// second stage's nodes after the first's), so every rule between nodes (names, the raw disk,
+/// the code authority, storage, publish paths) holds across them; then:
+/// - a first-stage node's `program` lies below `/boot` (it starts before `/sys` is served),
+///   a second-stage node's below `/boot` or [`SYS`];
+/// - a second-stage node's `parent` is `init` or a supervisor of the second stage (a
+///   first-stage supervisor read its children before the second stage existed).
+///
+/// An error's line is in the file of the node it is about. Returns the two stages apart.
+pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigError> {
+    let first = parse(first)?;
+    let second = parse(second)?;
+    let both = Config {
+        nodes: first.nodes.iter().chain(&second.nodes).cloned().collect(),
+    };
+    both.check_stages("/", first.nodes.len())?;
+    Ok((first, second))
+}
+
 /// Where a node's parent stands, for [`Config::check`].
 enum Parent<'a> {
     /// `init`: the whole system view, and the root bind scope.
@@ -946,8 +992,19 @@ impl Config {
     ///   node: phase 10 stage 3, decision C2);
     /// - `storage` only for `init`'s direct children, with an earlier node publishing the node
     ///   `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var` (the add at
-    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it).
+    ///   [`STORAGE_VIEW_PREFIX`]`NAME` would lie inside it);
+    /// - no view keeps [`RAW_DISK`], a path below it, `/dev` whole or `/`, but
+    ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
+    ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
+        self.check_stages(root_scope, self.nodes.len())
+    }
+
+    /// [`Config::check`] of two stages in one list (R93, [`two_stage`]): the nodes from
+    /// `second_from` on are the second stage's, whose programs may also lie below [`SYS`] and
+    /// whose parents are `init` or a supervisor of their own stage.
+    fn check_stages(&self, root_scope: &str, second_from: usize) -> Result<(), ConfigError> {
+        let disk_holder = self.nodes.iter().any(|n| n.name == DISK_HOLDER);
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
@@ -975,6 +1032,20 @@ impl Config {
                     None => return error(parent_line, format!("unknown parent \"{name}\"")),
                 },
             };
+            let second = at >= second_from;
+            if second
+                && let Parent::Supervisor(p) = parent
+                && !self.nodes[second_from..at].iter().any(|n| n.name == p.name)
+            {
+                return error(
+                    parent_line,
+                    format!(
+                        "parent \"{}\" is a supervisor of the first stage, which has read its \
+                         children before the second stage is read",
+                        p.name
+                    ),
+                );
+            }
             if node.kind == Kind::Service && node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
@@ -990,7 +1061,7 @@ impl Config {
             {
                 return error(node.line, "desktop requires init's windowd after dispd".to_string());
             }
-            check_program(node)?;
+            check_program(node, second)?;
             check_reserves(node)?;
             // The process list sees every process on the system: `privd` alone, which shows
             // it only as a snapshot after the admin box (spec §5.4).
@@ -1029,6 +1100,7 @@ impl Config {
                 );
             }
             check_keeps(node, &parent, &self.nodes)?;
+            check_raw_disk(node, disk_holder)?;
             check_storage(node, &parent, earlier)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
@@ -1076,7 +1148,7 @@ impl Config {
             if node.program.is_none() {
                 return error(node.line, "missing program".to_string());
             }
-            check_program(node)?;
+            check_program(node, false)?;
             check_reserves(node)?;
             for (_, path) in &node.publish {
                 if !below(path, DEV) {
@@ -1089,6 +1161,14 @@ impl Config {
             check_publish_overlap(node, &self.nodes[..at])?;
         }
         Ok(())
+    }
+
+    /// Whether a node publishes `path` itself (a bare path or a node pair's path; not a path
+    /// below or above one): `init` reads the second stage only if the first publishes [`SYS`].
+    pub fn publishes(&self, path: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.publish.iter().any(|(_, p)| p == path))
     }
 
     /// The nodes whose `parent` is `name`, in file order.
@@ -1118,11 +1198,17 @@ fn check_name(node: &Node, earlier: &[Node]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn check_program(node: &Node) -> Result<(), ConfigError> {
+/// A node's `program` lies below `/boot`, or with `sys` (a second-stage node, R93) below
+/// `/boot` or [`SYS`].
+fn check_program(node: &Node, sys: bool) -> Result<(), ConfigError> {
     match &node.program {
-        Some(p) if !below(p, BOOT) => error(
+        Some(p) if !below(p, BOOT) && !(sys && below(p, SYS)) => error(
             node.at(node.key_lines.program),
-            format!("program \"{p}\" is not under {BOOT}/"),
+            if sys {
+                format!("program \"{p}\" is not under {BOOT}/ or {SYS}/")
+            } else {
+                format!("program \"{p}\" is not under {BOOT}/")
+            },
         ),
         _ => Ok(()),
     }
@@ -1232,6 +1318,46 @@ fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(
         );
     }
     Ok(())
+}
+
+/// The raw disk (R81, R85): `raw_disk` only in a configuration without [`DISK_HOLDER`]
+/// (`disk_holder`) and not on it; then no keep of [`RAW_DISK`], below it, or above it (`/dev`,
+/// `/`), but [`DISK_HOLDER`]'s keep of [`RAW_DISK`] itself and any keep of a `raw_disk` node.
+fn check_raw_disk(node: &Node, disk_holder: bool) -> Result<(), ConfigError> {
+    if node.raw_disk {
+        let line = node.at(node.key_lines.raw_disk);
+        if node.name == DISK_HOLDER {
+            return error(
+                line,
+                format!("raw_disk on {DISK_HOLDER}: it keeps the raw disk {RAW_DISK} by name"),
+            );
+        }
+        if disk_holder {
+            return error(
+                line,
+                format!(
+                    "raw_disk in a configuration with {DISK_HOLDER}: only its view keeps the raw \
+                     disk {RAW_DISK}"
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let holder = node.name == DISK_HOLDER;
+    let raw = node
+        .view_keeps()
+        .into_iter()
+        .find(|&k| (inside(RAW_DISK, k) || inside(k, RAW_DISK)) && !(holder && k == RAW_DISK));
+    match raw {
+        Some(k) => error(
+            node.at(node.key_lines.ns),
+            format!(
+                "ns path \"{k}\" holds the raw disk {RAW_DISK}, which only {DISK_HOLDER}'s view \
+                 keeps (as {RAW_DISK} exactly)"
+            ),
+        ),
+        None => Ok(()),
+    }
 }
 
 /// The node's view: at most [`KEEP_MAX`] keeps, none holding [`STORAGE_NODE`], none inside

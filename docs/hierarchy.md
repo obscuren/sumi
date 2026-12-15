@@ -13,23 +13,25 @@ owner's request ("we need to begin standardising those rules"), during the Kura 
 
 Markers: [decided] the owner's decision; [proposal] the designer's, open to correction. "Phase 10"
 means the Kura Filesystem (spec `superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md`); until
-it is built, `/sys` is the system image (`sysfsd`) and the paths that need Kura do not exist yet;
-`/home`, `/etc` and `/var` are `kurafsd`'s since phase 10 stage 3 (in RAM on a disk without a
-Kura pool).
+it is built, the paths that need Kura do not exist yet; `/home`, `/etc` and `/var` are `kurafsd`'s
+since phase 10 stage 3 (in RAM on a disk without a Kura pool), and `/usr` and `/applications` since
+stage 4; `/sys` and `/bin` too since stage 4, Task 7 (before it, the system image's `sysfsd`).
 
 ## The system and software
 
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
-| `/boot` | the boot module's files: the programs that start the system and the rescue system | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided] |
+| `/boot` | the boot module's files: the programs that start the system (the early set: `init`, `nsd`, `supervisor`, `devd` and its drivers, `dispd`, `consoled`, `kurafsd`), the first stage of the service configuration (`/boot/etc/services.conf`), and the rescue system | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided]; the early set since stage 4, Task 9 (R94) |
 | `/boot/applications/Suzuri.app` | immutable system terminal on the graphical acceptance image | read-only | boot module | phase 9.9 |
-| `/sys` | the system: sealed, versioned | only the update service | Kura volume `sys` | 7.7 (image), phase 10 §9 [decided] |
+| `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
+| `/sys/services` | the service programs of the second stage (`accountd`, `ramfsd`, `logind`, `privd`), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |
+| `/sys/etc/services.conf` | the second stage of the service configuration: the services `init` starts once `kurafsd` serves `/sys` (programs below `/boot` or `/sys`), checked with the first stage, `/boot/etc/services.conf`, as one | (as `/sys`; xtask today) | (as `/sys`) | phase 10 §8.3; stage 4, Task 8 (R93) |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
-| `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (today `sysfsd`) | 7.7 [decided] |
-| `/usr` | shared files added after install, as on Unix | root, through `sudo` | Kura volume `usr` | phase 10 [decided] |
-| `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins | (as `/usr`) | (as `/usr`) | phase 10 [decided] |
-| `/applications` | system-wide Sumi App Bundles in `/applications/NAME.app/` with an `app.toml` manifest | admins, through `sudo` | Kura volume `applications` | Kura system migration and Phase 9 desktop integration [pending] |
+| `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (the volume `sys`'s directory `bin`: one file under both names) | 7.7 [decided]; served from Kura since stage 4, Task 7 |
+| `/usr` | shared files added after install, as on Unix (`0755`, root's) | root, through `sudo` | `kurafsd` (Kura volume `usr`), in every session's view | phase 10 [decided]; served since stage 4, Task 5 |
+| `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins (`0755`, root's; made by xtask in a new pool, and by every `/sys` sync, when missing) | (as `/usr`) | (as `/usr`) | phase 10 [decided]; stage 4, Task 5 |
+| `/applications` | system-wide Sumi App Bundles in `/applications/NAME.app/` with its `app.toml` | admins, through `sudo` | `kurafsd` (Kura volume `applications`), in every session's view | phase 10, desktop design §9.10 [decided]; served since stage 4, Task 5 |
 
 **Search order** [phase 10 §9]: libraries `/sys/lib`, `/usr/local/lib`, `/usr/lib`; a program started
 through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/local/bin`, `/usr/bin`
@@ -63,7 +65,8 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 
 | Path | What | In which views | Source |
 |---|---|---|---|
-| `/dev` | devices (`/dev/blk0`, `/dev/kbd0`, `/dev/rtc0`, …) | sessions keep the ones configured | phase 6 |
+| `/dev` | devices (`/dev/blk0`, `/dev/kbd0`, `/dev/rtc0`, …) | each view keeps the devices it uses by name; none keeps `/dev` whole but the services boot's tests (`raw_disk = yes`) | phase 6, phase 10 stage 4 (R85) |
+| `/dev/blk0` | the raw disk (the Kura pool's) | held by `kurafsd`'s view alone (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`) | phase 10 stage 4, Task 1 (R81, R85) [decided] |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
 | `/admin` | administration nodes (`/admin/homes`, served by `kurafsd` since stage 3; `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
 | `/admin/kurafs-storage` | `kurafsd`'s storage node: opens a service's own volume (`OpenStorage`) | `init`'s alone (`sumi-config` refuses any view that keeps it, `/admin` or `/`) | phase 10 stage 3, Task 11 [decided] |

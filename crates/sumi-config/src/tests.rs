@@ -186,11 +186,21 @@ fn example_parses_to_the_expected_nodes() {
     );
 }
 
+/// The spec's example with `raw_disk = yes` on the two nodes that keep `/dev` whole (R85: the
+/// example has no `kurafsd`, and its `devdemo` reads the disk).
+fn example_with_raw_disk() -> String {
+    EXAMPLE
+        .replace("[supervisor apps]\n", "[supervisor apps]\nraw_disk = yes\n")
+        .replace("[service devdemo]\n", "[service devdemo]\nraw_disk = yes\n")
+}
+
 /// Ruling F34: `apps` lists `/boot` itself, so the implicit `/boot` is not added a second time,
-/// and the spec's own example passes the check with `init`'s bind scope `/`.
+/// and the spec's own example passes the check with `init`'s bind scope `/`, once its two
+/// `/dev` keepers say `raw_disk = yes` (R85; as written, `apps`'s `ns` line is refused).
 #[test]
 fn example_passes_check() {
-    let config = load(EXAMPLE).unwrap();
+    fails(load(EXAMPLE), 16, "raw disk");
+    let config = load(&example_with_raw_disk()).unwrap();
     let apps = &config.nodes[1];
     assert_eq!(apps.view_keeps(), ["/boot", "/svc", "/dev"]);
 }
@@ -228,7 +238,7 @@ fn nested_keep_paths_are_refused() {
 
 #[test]
 fn children_in_file_order() {
-    let config = load(EXAMPLE).unwrap();
+    let config = load(&example_with_raw_disk()).unwrap();
     let names = |parent| {
         config
             .children_of(parent)
@@ -728,65 +738,26 @@ fn private_only_for_init_children() {
     );
 }
 
-/// `system_image` (phase 7.7 Task 3): the system image's handle, the one object whose pages
-/// may be mapped executable, goes only to `init`'s direct children, like the authorities; and
-/// in the shipped configurations only to `sysfsd`, which serves it.
+/// Phase 10 stage 4, Task 10 (R95): the system image retired with its file service, and its
+/// grant with it: `grants = system_image` is an unknown grant, alone or beside others.
 #[test]
-fn system_image_only_for_inits_children() {
-    let config =
-        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image\n").unwrap();
-    assert_eq!(config.nodes[0].grants, [Grant::SystemImage]);
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = system_image\n";
+fn system_image_grant_unknown() {
     fails(
-        load(&under_supervisor("", child)),
-        8,
-        "grant system_image is only for init's direct children",
-    );
-    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job system_image\n";
-    fails(load(&under_supervisor("", child)), 8, "system_image");
-    fails(
-        load(
-            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image system_image\n",
-        ),
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image\n"),
         4,
-        "duplicate grant system_image",
+        "unknown grant \"system_image\"",
     );
-    for (name, text, holders) in [
-        (
-            "services.conf",
-            include_str!("../../../user/conf/services.conf"),
-            &["sysfsd"][..],
-        ),
-        (
-            "testconf/services.conf",
-            include_str!("../../../user/testconf/services.conf"),
-            &[],
-        ),
-        (
-            "consoles.conf",
-            include_str!("../../../user/testconf/consoles.conf"),
-            &[],
-        ),
-        (
-            "login.conf",
-            include_str!("../../../user/testconf/login.conf"),
-            &["sysfsd"],
-        ),
-    ] {
-        let config = load(text).unwrap();
-        let got: Vec<&str> = config
-            .nodes
-            .iter()
-            .filter(|n| n.grants.contains(&Grant::SystemImage))
-            .map(|n| n.name.as_str())
-            .collect();
-        assert_eq!(got, holders, "{name}");
-    }
+    fails(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job system_image\n"),
+        4,
+        "unknown grant \"system_image\"",
+    );
+    assert!(grants("system_image").is_err());
 }
 
 /// `code_authority` (phase 7.8 Task 3; phase 10 stage 3 Task 10): the code authority, with
 /// which a holder freezes a memory object into code (`vmo_freeze`), goes only to `init`'s
-/// direct children, as the other authorities and `system_image` do, and only to the file
+/// direct children, as the other authorities do, and only to the file
 /// services that make snapshots, [`CODE_AUTHORITY_HOLDERS`] (`ramfsd` for `/tmp`, `kurafsd`
 /// for the homes): a node of any other name is refused. In the shipped and the login
 /// configuration exactly those two hold it, and the Kura boot's `kurafsd`; the other test
@@ -859,7 +830,7 @@ fn code_authority_only_for_its_holders() {
             &["kurafsd"],
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let got: Vec<&str> = config
             .nodes
             .iter()
@@ -919,7 +890,7 @@ fn process_list_only_for_privd() {
             &["privd"],
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let got: Vec<&str> = config
             .nodes
             .iter()
@@ -935,71 +906,52 @@ fn process_list_only_for_privd() {
 #[test]
 fn code_authority_grant_round_trips() {
     let config = load(
-        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\ngrants = job code_authority system_image\n",
+        "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\ngrants = job code_authority private\n",
     )
     .unwrap();
     assert_eq!(
         config.nodes[0].grants,
-        [Grant::Job, Grant::CodeAuthority, Grant::SystemImage]
+        [Grant::Job, Grant::CodeAuthority, Grant::Private]
     );
     assert_eq!(Grant::CodeAuthority.word(), "code_authority");
     let words: Vec<&str> = config.nodes[0].grants.iter().map(|g| g.word()).collect();
-    assert_eq!(words, ["job", "code_authority", "system_image"]);
+    assert_eq!(words, ["job", "code_authority", "private"]);
     assert_eq!(grants(&words.join(" ")), Ok(config.nodes[0].grants.clone()));
 }
 
-/// The system image's file service (phase 7.7 Task 3), the same in the normal and the login
-/// boots: the image (`system_image`) and nothing else (an empty view, pre-flight amendment
-/// A15: its job holds the image handle, its log and its two nodes); `/sys` and `/bin`, which
-/// only it publishes; caps for a small tree, with a cap on its kernel memory (amendment A5:
-/// its slices' records are its own job's) and a reserve; before `ramfsd` and `logind`, whose
-/// view keeps both paths (ruling H2: a view keeps only what exists when it is derived). The
-/// services and consoles boots have no `sysfsd`, and nothing there keeps its paths.
+/// `/sys` and `/bin` (phase 10 stage 4, Task 7; the system image's file service before, retired
+/// in Task 10), the same in the normal and the login boots: `kurafsd` alone publishes them,
+/// from the sealed volume `sys` (`/bin` is its directory `bin`). It starts before `ramfsd`,
+/// `logind` and `privd`, whose views keep both paths as before (ruling H2: a view keeps only
+/// what exists when it is derived). In the services and consoles boots nothing keeps either
+/// path.
 #[test]
-fn sysfsd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+fn sys_and_bin_are_kurafsds() {
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
-        let s = config.nodes.iter().find(|n| n.name == "sysfsd").unwrap();
-        assert_eq!(s.kind, Kind::Service);
-        assert_eq!(s.parent.as_deref(), Some(ROOT));
-        assert_eq!(s.program.as_deref(), Some("/boot/bin/sysfsd"));
-        assert_eq!(s.restart, Restart::Always);
-        assert_eq!(s.grants, [Grant::SystemImage]);
-        assert!(s.ns.is_empty() && s.view_keeps().is_empty());
-        assert_eq!(s.bind, None);
-        assert!(s.args.is_empty());
-        assert_eq!(
-            s.publish,
-            [
-                ("sys".to_string(), "/sys".to_string()),
-                ("bin".to_string(), "/bin".to_string())
-            ]
-        );
-        assert_eq!(s.limits.kernel_bytes, Some(Amount::Exact(2 << 20)));
-        assert_eq!(s.limits.frames, Some(Amount::Exact(512)));
-        assert_eq!(s.limits.max_priority, Some(16));
-        assert_eq!(s.limits.reserve_frames, Some(Amount::Exact(128)));
-        assert_eq!(
-            s.limits.reserve_kernel_bytes,
-            Some(Amount::Exact(512 << 10))
-        );
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("sysfsd") < at("ramfsd") && at("sysfsd") < at("logind"));
-        let publishers: Vec<&str> = config
-            .nodes
-            .iter()
-            .filter(|n| {
-                n.publish
-                    .iter()
-                    .any(|(_, p)| inside(p, "/sys") || inside(p, "/bin"))
-            })
-            .map(|n| n.name.as_str())
-            .collect();
-        assert_eq!(publishers, ["sysfsd"]);
-        // The login service's view keeps both, for its sessions' views.
-        let l = config.nodes.iter().find(|n| n.name == "logind").unwrap();
-        assert!(l.ns.iter().any(|p| p == "/sys") && l.ns.iter().any(|p| p == "/bin"));
+        for path in ["/sys", "/bin"] {
+            let publishers: Vec<&str> = config
+                .nodes
+                .iter()
+                .filter(|n| n.publish.iter().any(|(_, p)| inside(p, path)))
+                .map(|n| n.name.as_str())
+                .collect();
+            assert_eq!(publishers, ["kurafsd"], "{path}");
+        }
+        for name in ["ramfsd", "logind", "privd"] {
+            assert!(at("kurafsd") < at(name), "{name}");
+        }
+        // The login service's view keeps both, for its sessions' views; and so does the
+        // privilege service's, whose marked starts get `/sys` as `sys` (invariant A8).
+        for name in ["logind", "privd"] {
+            let n = config.nodes.iter().find(|n| n.name == name).unwrap();
+            assert!(
+                n.ns.iter().any(|p| p == "/sys") && n.ns.iter().any(|p| p == "/bin"),
+                "{name}"
+            );
+        }
     }
     for text in [
         include_str!("../../../user/testconf/services.conf"),
@@ -1007,7 +959,6 @@ fn sysfsd_is_configured() {
     ] {
         let config = load(text).unwrap();
         for node in &config.nodes {
-            assert_ne!(node.name, "sysfsd");
             assert!(
                 !node
                     .view_keeps()
@@ -1061,7 +1012,7 @@ fn ns_inside_the_parents_view() {
     let child = "[supervisor t]\nparent = s\nns = /dev\n";
     fails(load(&under_supervisor("ns = /svc", child)), 7, "/dev");
     // `init`'s view is the whole system view.
-    load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /dev /svc/x\n").unwrap();
+    load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /dev/rtc0 /svc/x\n").unwrap();
 }
 
 #[test]
@@ -1260,7 +1211,7 @@ fn errors_far_down_name_their_line() {
 /// The configurations the ramdisks carry load, and say what the boots expect.
 #[test]
 fn shipped_configs_load() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let normal = shipped_normal();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(
         names,
@@ -1268,7 +1219,6 @@ fn shipped_configs_load() {
             "devd",
             "dispd",
             "logscreen",
-            "sysfsd",
             "kurafsd",
             "accountd",
             "ramfsd",
@@ -1318,7 +1268,13 @@ fn shipped_configs_load() {
         assert_eq!(dispd.program.as_deref(), Some("/boot/bin/dispd"));
         assert_eq!(dispd.restart, Restart::Always);
         assert_eq!(dispd.grants, [Grant::Framebuffer]);
-        assert_eq!(dispd.ns, ["/boot", "/dev"], "ruling H2");
+        // Ruling H2 kept `/dev` whole for nodes bound after it starts; R85 names them (its
+        // start waits until they are bound).
+        assert_eq!(
+            dispd.ns,
+            ["/boot", "/dev/kbd0", "/dev/mouse0", "/dev/rtc0"],
+            "R85"
+        );
         assert_eq!(
             dispd.publish,
             [
@@ -1402,16 +1358,21 @@ fn shipped_configs_load() {
     assert_eq!(flood.args, ["flood"]);
     // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5, whose views keep the login
     // service (`logind` since plan 7d Task 4; the consoles boot's stand-in), published before
-    // them (ruling H2).
-    for (config, view) in [
-        (&normal, &["/boot", "/svc/display", "/admin/login"][..]),
-        (&consoles, &["/boot", "/svc/display", "/admin/login"][..]),
+    // them (ruling H2). The shipped supervisor's view keeps `/sys` too: its children are in
+    // the second stage, `/sys/etc/services.conf` (phase 10 stage 4, Task 9).
+    let view = &["/boot", "/svc/display", "/admin/login"][..];
+    for (config, supervisor_view) in [
+        (
+            &normal,
+            &["/boot", "/sys", "/svc/display", "/admin/login"][..],
+        ),
+        (&consoles, view),
     ] {
         let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
         assert_eq!(supervisor.kind, Kind::Supervisor);
         assert_eq!(supervisor.parent.as_deref(), Some(ROOT));
         assert_eq!(supervisor.restart, Restart::Always);
-        assert_eq!(supervisor.ns, view);
+        assert_eq!(supervisor.ns, supervisor_view);
         assert_eq!(supervisor.limits.max_priority, Some(16));
         let children: Vec<&str> = config
             .children_of("consoles")
@@ -1511,7 +1472,7 @@ fn shipped_configs_load() {
     let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
     assert_eq!(selftest.limits.frames, None);
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let login = shipped_login();
     let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
     for config in [&normal, &test, &login, &consoles] {
         reserves_fit(config, &drivers).unwrap();
@@ -1534,12 +1495,12 @@ fn shipped_configs_load() {
 /// which keeps the verify path, never the admin one, and holds no grant (plan 7d Task 4).
 #[test]
 fn accountd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let a = config.nodes.iter().find(|n| n.name == "accountd").unwrap();
         assert_eq!(a.parent.as_deref(), Some(ROOT));
-        assert_eq!(a.program.as_deref(), Some("/boot/bin/accountd"));
+        assert_eq!(a.program.as_deref(), Some("/sys/services/accountd"));
         assert_eq!(a.restart, Restart::Always);
         assert_eq!(a.grants, [Grant::Private]);
         // Its own volume and `/etc` (phase 10 stage 3, Task 11; used from Task 12 on).
@@ -1572,7 +1533,6 @@ fn accountd_is_configured() {
             "devd",
             "dispd",
             "logscreen",
-            "sysfsd",
             "kurafsd",
             "accountd",
             "ramfsd",
@@ -1621,22 +1581,22 @@ fn accountd_is_configured() {
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
 /// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` and
-/// `/dev` whole for the wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits
+/// `/dev/rtc0` for the wall clock (ruling K15, narrowed by R85), and no `/svc/accounts` (nothing it does waits
 /// on `accountd`). Since phase 10 stage 3 (Task 10) it publishes `/tmp` alone, and only it
 /// does: the homes and their node `/admin/homes` are `kurafsd`'s. Its one grant is the code
 /// authority (phase 7.8 Task 5): a program in `/tmp` runs from its snapshot.
 #[test]
 fn ramfsd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
         assert_eq!(r.parent.as_deref(), Some(ROOT));
-        assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
+        assert_eq!(r.program.as_deref(), Some("/sys/services/ramfsd"));
         assert_eq!(r.restart, Restart::Always);
         // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
         assert_eq!(r.grants, [Grant::CodeAuthority]);
-        assert_eq!(r.ns, ["/boot", "/dev"]);
+        assert_eq!(r.ns, ["/boot", "/dev/rtc0"]);
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
         // configuration's is the whole of `CAP_FRAMES`.
@@ -1670,13 +1630,15 @@ fn ramfsd_is_configured() {
 /// RAM without one), and the homes node `/admin/homes`, whose path and protocol stayed as
 /// `ramfsd` had them (`privd`'s view and code unchanged). It holds the code authority (a
 /// program copied into `~` runs from its snapshot), restarts always, keeps its reserve across
-/// restarts, and starts after `devd` (`/dev/blk0`) and `sysfsd`, before `accountd` and
-/// `ramfsd` (decision C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly
-/// `/tmp`. Since Task 11 it publishes the storage node, `storage:/admin/kurafs-storage`.
+/// restarts, and starts after `devd` (`/dev/blk0`), before `accountd` and `ramfsd` (decision
+/// C3). Only it publishes `/home`, `/etc` and `/var`, and `ramfsd` exactly `/tmp`. Since Task
+/// 11 it publishes the storage node, `storage:/admin/kurafs-storage`; since stage 4 (Task 5)
+/// the volumes `usr` and `applications` at `/usr` and `/applications`, and (Task 7) the sealed
+/// volume `sys` at `/sys` and its directory `bin` at `/bin`: the `publish` line's final form.
 #[test]
 fn kurafsd_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let k = config.nodes.iter().find(|n| n.name == "kurafsd").unwrap();
         assert_eq!(k.parent.as_deref(), Some(ROOT));
@@ -1685,10 +1647,15 @@ fn kurafsd_is_configured() {
         assert_eq!(k.restart, Restart::Always);
         assert!(k.keep_reserve);
         assert_eq!(k.grants, [Grant::CodeAuthority]);
-        assert_eq!(k.ns, ["/boot", "/dev"]);
+        // The raw disk, which only its view keeps, and the clock (R85).
+        assert_eq!(k.ns, ["/boot", "/dev/blk0", "/dev/rtc0"]);
         assert_eq!(
             k.publish,
             [
+                ("sys".to_string(), "/sys".to_string()),
+                ("bin".to_string(), "/bin".to_string()),
+                ("usr".to_string(), "/usr".to_string()),
+                ("applications".to_string(), "/applications".to_string()),
                 ("home".to_string(), "/home".to_string()),
                 ("etc".to_string(), "/etc".to_string()),
                 ("var".to_string(), "/var".to_string()),
@@ -1701,11 +1668,19 @@ fn kurafsd_is_configured() {
         assert_eq!(k.limits.reserve_frames, Some(Amount::Exact(2048)));
         assert_eq!(k.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("devd") < at("kurafsd") && at("sysfsd") < at("kurafsd"));
+        assert!(at("devd") < at("kurafsd"));
         assert!(at("kurafsd") < at("accountd") && at("accountd") < at("ramfsd"));
         let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
-        for path in ["/home", "/etc", "/var"] {
+        for path in [
+            "/sys",
+            "/bin",
+            "/usr",
+            "/applications",
+            "/home",
+            "/etc",
+            "/var",
+        ] {
             let publishers: Vec<&str> = config
                 .nodes
                 .iter()
@@ -1737,6 +1712,12 @@ fn kurafsd_is_configured() {
 /// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
 /// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
 const ROOT_FRAMES: u64 = 92_000;
+const DESKTOP_SYSTEM: &str = include_str!("../../../user/testconf/desktop-system.conf");
+const DESKTOP_TEST_SYSTEM: &str = concat!(
+    include_str!("../../../user/testconf/desktop-system.conf"),
+    "\n",
+    include_str!("../../../user/testconf/desktop-clients.conf")
+);
 const TERMINAL_CONFIG: &str = concat!(
     include_str!("../../../user/testconf/desktop.conf"),
     "\n",
@@ -1778,7 +1759,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
         (include_str!("../../../user/testconf/desktop.conf"), false),
         (include_str!("../../../user/conf/services.conf"), false),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         reserves_fit(&config, &drivers).unwrap();
         let mut holders = 0;
         assert_eq!(config.nodes.iter().any(|n| n.name == "windowtest"), live && text != TERMINAL_CONFIG);
@@ -2121,8 +2102,8 @@ fn service_publish_takes_node_pairs() {
 #[test]
 fn admin_devices_only_in_privds_view() {
     const ADMIN: &str = "/admin/devices";
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let holders: Vec<&str> = config
             .nodes
@@ -2158,8 +2139,8 @@ fn admin_devices_only_in_privds_view() {
 #[test]
 fn admin_homes_only_in_privds_view() {
     const HOMES: &str = "/admin/homes";
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let holders: Vec<&str> = config
             .nodes
@@ -2206,16 +2187,16 @@ fn admin_homes_only_in_privds_view() {
 }
 
 /// The login service (plan 7d Task 4) as the plan gives it, the same in the normal and the
-/// login boots: its grants, its view (ruling K15: `/svc` and `/dev` whole), its two paths, and
+/// login boots: its grants, its view (ruling K15: `/svc` whole; R85: `/dev/rtc0`), its two paths, and
 /// its caps (ruling K18), which its sessions share.
 #[test]
 fn logind_is_configured() {
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let l = config.nodes.iter().find(|n| n.name == "logind").unwrap();
         assert_eq!(l.parent.as_deref(), Some(ROOT));
-        assert_eq!(l.program.as_deref(), Some("/boot/bin/logind"));
+        assert_eq!(l.program.as_deref(), Some("/sys/services/logind"));
         assert_eq!(l.restart, Restart::Always);
         assert_eq!(l.grants, [Grant::Job, Grant::App, Grant::IdentityAuthority]);
         assert_eq!(
@@ -2224,12 +2205,14 @@ fn logind_is_configured() {
                 "/boot",
                 "/sys",
                 "/bin",
+                "/usr",
+                "/applications",
                 "/svc",
                 "/tmp",
                 "/home",
                 "/etc",
                 "/var",
-                "/dev",
+                "/dev/rtc0",
                 "/admin/accounts/verify",
                 "/admin/display/marks"
             ]
@@ -2254,7 +2237,7 @@ fn logind_is_configured() {
 
 /// The privilege service (plan 7d Task 5), the same in the normal and the login boots: the
 /// identity authority (A3) and the process list (phase 7.6 Task 4c, spec §5.4), a view of `/boot`, the paths it decides with, and since phase 7.6
-/// Task 1 what a session's view keeps (`/svc` and `/dev` whole, `/tmp`, `/home`: it derives
+/// Task 1 what a session's view keeps (`/svc` whole, `/dev/rtc0`, `/tmp`, `/home`: it derives
 /// each root program's view from its own; it still hands out nothing it opened, carried note
 /// O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it keeps) and
 /// before the consoles (ruling K16). The prompt connection is in its view only, in
@@ -2262,12 +2245,12 @@ fn logind_is_configured() {
 #[test]
 fn privd_is_configured() {
     const PROMPT: &str = "/admin/display/prompt";
-    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    let normal = shipped_normal();
+    let login = shipped_login();
     for config in [&normal, &login] {
         let p = config.nodes.iter().find(|n| n.name == "privd").unwrap();
         assert_eq!(p.parent.as_deref(), Some(ROOT));
-        assert_eq!(p.program.as_deref(), Some("/boot/bin/privd"));
+        assert_eq!(p.program.as_deref(), Some("/sys/services/privd"));
         assert_eq!(p.restart, Restart::Always);
         assert_eq!(p.grants, [Grant::IdentityAuthority, Grant::ProcessList]);
         assert_eq!(
@@ -2276,12 +2259,14 @@ fn privd_is_configured() {
                 "/boot",
                 "/sys",
                 "/bin",
+                "/usr",
+                "/applications",
                 "/svc",
                 "/tmp",
                 "/home",
                 "/etc",
                 "/var",
-                "/dev",
+                "/dev/rtc0",
                 "/admin/devices",
                 "/admin/accounts",
                 "/admin/homes",
@@ -2305,7 +2290,7 @@ fn privd_is_configured() {
         include_str!("../../../user/testconf/consoles.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         for node in &config.nodes {
             if node.name == "privd" {
                 continue;
@@ -2342,7 +2327,7 @@ fn identity_authority_only_logind_privd() {
             include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         for node in &config.nodes {
             if node.grants.contains(&Grant::IdentityAuthority) {
                 assert!(
@@ -2380,7 +2365,7 @@ fn display_marks_is_in_no_view() {
             include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         for node in &config.nodes {
             // The consoles boot's stand-in for `logind` (plan 7c Task 5), a service of its own
             // under `init`, keeps it as `logind` will.
@@ -2415,7 +2400,7 @@ fn display_marks_is_in_no_view() {
 #[test]
 fn display_and_log_reach_only_these_nodes() {
     let holders = |text: &str, path: &str| -> Vec<String> {
-        let config = load(text).unwrap();
+        let config = whole(text);
         config
             .nodes
             .iter()
@@ -3073,7 +3058,7 @@ fn consoles_fit_the_memory() {
             include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
-        let config = load(text).unwrap();
+        let config = whole(text);
         let mut sum = 0;
         let mut consoles = 0;
         for node in &config.nodes {
@@ -3153,6 +3138,8 @@ fn session_keeps_sys_and_bin() {
             "/boot",
             "/sys",
             "/bin",
+            "/usr",
+            "/applications",
             "/svc/accounts",
             "/tmp",
             "/home",
@@ -3186,7 +3173,7 @@ fn session_keeps_sys_and_bin() {
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = parse(text).unwrap();
+        let config = whole(text);
         let logind = config.nodes.iter().find(|n| n.name == "logind").unwrap();
         for keep in KEEP {
             assert!(
@@ -3214,7 +3201,7 @@ fn session_keeps_etc_and_var() {
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = parse(text).unwrap();
+        let config = whole(text);
         for name in ["logind", "privd"] {
             let node = config.nodes.iter().find(|n| n.name == name).unwrap();
             for path in ["/etc", "/var"] {
@@ -3226,16 +3213,17 @@ fn session_keeps_etc_and_var() {
 
 /// Phase 7.6 Task 1 (spec §5.1, ruling 76-D1): `privd` derives the view of every program it
 /// starts as root from its own view with the session keep list, so its own view must hold
-/// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` and
-/// `/dev` are kept whole (a whole-directory keep follows later binds: `/svc/privilege` is
-/// `privd`'s own node, bound after its view is made).
+/// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` is kept
+/// whole (a whole-directory keep follows later binds: `/svc/privilege` is `privd`'s own node,
+/// bound after its view is made); `/dev/rtc0` by name (R85: its start waits until `devd` has
+/// bound it).
 #[test]
 fn privd_view_covers_the_session_keep_list() {
     for text in [
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/login.conf"),
     ] {
-        let config = parse(text).unwrap();
+        let config = whole(text);
         let privd = config.nodes.iter().find(|n| n.name == "privd").unwrap();
         for keep in session_view::KEEP {
             assert!(
@@ -3244,7 +3232,7 @@ fn privd_view_covers_the_session_keep_list() {
                 privd.ns
             );
         }
-        for whole in ["/svc", "/dev"] {
+        for whole in ["/svc", "/dev/rtc0"] {
             assert!(
                 privd.ns.iter().any(|p| p == whole),
                 "{whole}: {:?}",
@@ -3367,4 +3355,428 @@ fn storage_and_var_do_not_mix() {
     assert!(load(&text).is_ok());
     assert_eq!(STORAGE_VIEW_PREFIX, "/var/private/");
     assert_eq!(STORAGE_NODE, "/admin/kurafs-storage");
+}
+
+/// A service `name` below `init` (lines `at`..`at + 3`) whose view keeps `ns`.
+fn keeper(name: &str, ns: &str) -> String {
+    format!("[service {name}]\nparent = init\nprogram = /boot/bin/{name}\nns = {ns}\n")
+}
+
+/// R81 (R85): only [`DISK_HOLDER`]'s view keeps [`RAW_DISK`], and only that exact path. Any
+/// other node keeping it, a path below it, `/dev` whole or `/` is refused at its `ns` line.
+/// (`/` is refused first by the storage-node rule, with its own message: P9.)
+#[test]
+fn raw_disk_kept_only_by_kurafsd() {
+    assert_eq!(RAW_DISK, "/dev/blk0");
+    assert_eq!(DISK_HOLDER, "kurafsd");
+    for keep in ["/dev/blk0", "/dev", "/dev/blk0/p1"] {
+        fails(
+            load(&keeper("dispd", &format!("/boot {keep}"))),
+            4,
+            "raw disk",
+        );
+        let text = format!("[supervisor s]\nparent = init\nns = {keep}\n");
+        fails(load(&text), 3, "raw disk");
+    }
+    assert!(load(&keeper("dispd", "/")).is_err());
+    assert!(load(&keeper("dispd", "/boot /")).is_err());
+    // Beside it is fine: the other devices, and a name that only starts like it.
+    load(&keeper(
+        "dispd",
+        "/boot /dev/kbd0 /dev/mouse0 /dev/rtc0 /dev/blk01",
+    ))
+    .unwrap();
+    // `kurafsd` keeps it, exactly.
+    let config = load(&keeper("kurafsd", "/boot /dev/blk0 /dev/rtc0")).unwrap();
+    assert_eq!(config.nodes[0].ns, ["/boot", "/dev/blk0", "/dev/rtc0"]);
+    fails(
+        load(&keeper("kurafsd", "/boot /dev/blk0/p1")),
+        4,
+        "raw disk",
+    );
+    assert!(load(&keeper("kurafsd", "/")).is_err());
+}
+
+/// R85: `kurafsd` itself may not keep `/dev` whole: its view keeps the disk and nothing else
+/// of `/dev` that it does not name.
+#[test]
+fn kurafsd_may_not_keep_dev_whole() {
+    fails(load(&keeper("kurafsd", "/boot /dev")), 4, "raw disk");
+}
+
+/// R85: `raw_disk = yes` lifts the rule for a node in a configuration without `kurafsd` (the
+/// services boot's tests, which read `blk0` with no pool on it). It is refused in a
+/// configuration that has a `kurafsd`, wherever that node stands, and on `kurafsd` itself.
+#[test]
+fn raw_disk_yes_only_without_kurafsd() {
+    let tree = "[supervisor tests]\nparent = init\nns = /boot /svc /dev\nbind = /svc\nraw_disk = yes\n\n\
+                [service devdemo]\nparent = tests\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
+                ns = /dev /svc/echo\n";
+    let config = load(tree).unwrap();
+    assert!(config.nodes.iter().all(|n| n.raw_disk));
+    assert_eq!(config.nodes[0].key_lines.raw_disk, 5);
+    let alone = "[service devdemo]\nparent = init\nprogram = /boot/bin/devdemo\nraw_disk = yes\n\
+                 ns = /dev\n";
+    assert!(load(alone).unwrap().nodes[0].raw_disk);
+    // Without the key, the child is refused even below a supervisor that has it.
+    let child_without = "[supervisor tests]\nparent = init\nns = /boot /dev\nraw_disk = yes\n\n\
+                         [service devdemo]\nparent = tests\nprogram = /boot/bin/devdemo\nns = /dev\n";
+    fails(load(child_without), 9, "raw disk");
+    // `no` is the default.
+    let no = "[service a]\nparent = init\nprogram = /boot/bin/a\nraw_disk = no\n";
+    assert!(!load(no).unwrap().nodes[0].raw_disk);
+    fails(
+        parse("[service a]\nraw_disk = maybe\n"),
+        2,
+        "bad raw_disk \"maybe\" (yes or no)",
+    );
+    // With a `kurafsd` before or after it.
+    let kurafsd = keeper("kurafsd", "/boot /dev/blk0");
+    fails(load(&format!("{kurafsd}\n{alone}")), 9, "raw disk");
+    fails(load(&format!("{alone}\n{kurafsd}")), 4, "raw disk");
+    // On `kurafsd` itself.
+    let text = "[service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\nraw_disk = yes\n\
+                ns = /boot /dev/blk0\n";
+    fails(load(text), 4, "raw disk");
+}
+
+/// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
+/// stage 4 table: `dispd` the keyboard, the mouse and the clock, `kurafsd` the disk and the
+/// clock, `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
+/// `devdemo` and `selftest` keep `/dev` whole, with `raw_disk = yes`, in a configuration
+/// without `kurafsd`.
+#[test]
+fn shipped_views_keep_no_raw_disk() {
+    let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0", "/dev/rtc0"]);
+    let kurafsd = ("kurafsd", vec!["/dev/blk0", "/dev/rtc0"]);
+    let clock = |name| (name, vec!["/dev/rtc0"]);
+    let dev_whole = |name| (name, vec!["/dev"]);
+    for (name, text, want, raw) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+            vec![
+                dispd.clone(),
+                kurafsd.clone(),
+                clock("ramfsd"),
+                clock("logind"),
+                clock("privd"),
+            ],
+            &[][..],
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+            vec![
+                dev_whole("tests"),
+                dev_whole("devdemo"),
+                dev_whole("selftest"),
+            ],
+            &["tests", "devdemo", "selftest"][..],
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+            vec![dispd.clone()],
+            &[],
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+            vec![
+                dispd.clone(),
+                kurafsd.clone(),
+                clock("ramfsd"),
+                clock("logind"),
+                clock("privd"),
+            ],
+            &[],
+        ),
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+            vec![kurafsd.clone()],
+            &[],
+        ),
+    ] {
+        let config = whole(text);
+        let got: Vec<(&str, Vec<&str>)> = config
+            .nodes
+            .iter()
+            .map(|n| {
+                let dev: Vec<&str> = n
+                    .view_keeps()
+                    .into_iter()
+                    .filter(|k| inside(k, DEV) || inside(DEV, k))
+                    .collect();
+                (n.name.as_str(), dev)
+            })
+            .filter(|(_, dev)| !dev.is_empty())
+            .collect();
+        assert_eq!(got, want, "{name}");
+        let got_raw: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.raw_disk)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got_raw, raw, "{name}");
+        assert_eq!(
+            config.nodes.iter().any(|n| n.name == DISK_HOLDER),
+            raw.is_empty() && name != "consoles.conf",
+            "{name}"
+        );
+    }
+}
+
+/// A first stage (R93): `devd` and `kurafsd`, which publishes `/sys` (lines 1–10).
+const STAGE_ONE: &str = "[service devd]\nparent = init\nprogram = /boot/bin/devd\nbind = /dev\n\
+                         publish = /svc/devices\n\n\
+                         [service kurafsd]\nparent = init\nprogram = /boot/bin/kurafsd\n\
+                         publish = sys:/sys bin:/bin\n";
+
+/// A second stage's service `name` below `parent`, run from `/sys/services/NAME` (lines
+/// 1–3), then `rest`.
+fn stage_two(name: &str, parent: &str, rest: &str) -> String {
+    format!("[service {name}]\nparent = {parent}\nprogram = /sys/services/{name}\n{rest}")
+}
+
+/// Asserts that `result` is an error at `line` whose reason contains `reason`.
+#[track_caller]
+fn two_fails(result: Result<(Config, Config), ConfigError>, line: u32, reason: &str) {
+    match result {
+        Ok(_) => panic!("loaded, expected line {line}: {reason}"),
+        Err(e) => {
+            assert_eq!(e.line, line, "{e:?}");
+            assert!(e.reason.contains(reason), "{e:?} lacks {reason:?}");
+        }
+    }
+}
+
+/// R93: the two stages are checked as one configuration and come back apart; a stage-2
+/// program may lie below `/sys` (or `/boot`), and a stage-2 node's parent may be `init`.
+#[test]
+fn two_stage_merges_and_checks() {
+    assert_eq!(BOOT_CONFIG, "/boot/etc/services.conf");
+    assert_eq!(SYSTEM_CONFIG, "/sys/etc/services.conf");
+    assert_eq!(SYS, "/sys");
+    let (first, second) = two_stage(STAGE_ONE, &stage_two("accountd", "init", "")).unwrap();
+    let names = |c: &Config| c.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&first), ["devd", "kurafsd"]);
+    assert_eq!(names(&second), ["accountd"]);
+    assert_eq!(
+        second.nodes[0].program.as_deref(),
+        Some("/sys/services/accountd")
+    );
+    assert_eq!(second.children_of(ROOT).count(), 1);
+    assert!(first.publishes(SYS));
+    assert!(!first.publishes("/bin/x"));
+    assert!(!second.publishes(SYS));
+    // A stage-2 supervisor is a parent of stage 2, and `/boot` programs are fine there too.
+    let tree = "[supervisor consoles]\nparent = init\nns = /boot /sys\n\n\
+                [service console1]\nparent = consoles\nprogram = /boot/bin/consoled\n\n\
+                [service shell]\nparent = consoles\nprogram = /sys/bin/fude\n";
+    let (_, second) = two_stage(STAGE_ONE, tree).unwrap();
+    assert_eq!(second.children_of("consoles").count(), 2);
+    // An empty second stage (the shipped one until Task 9).
+    let (first, second) = two_stage(STAGE_ONE, "# nothing yet\n").unwrap();
+    assert_eq!((first.nodes.len(), second.nodes.len()), (2, 0));
+    // Below `/sys` means below it: not `/sys` itself, nor a name that only starts like it.
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &stage_two("a", "init", "").replace("/sys/services/a", "/sys"),
+        ),
+        3,
+        "is not under /boot/ or /sys/",
+    );
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &stage_two("a", "init", "").replace("/sys/services/a", "/system/a"),
+        ),
+        3,
+        "is not under /boot/ or /sys/",
+    );
+}
+
+/// R93: a name is taken once across both stages.
+#[test]
+fn two_stage_refuses_a_name_twice() {
+    two_fails(
+        two_stage(STAGE_ONE, &stage_two("devd", "init", "")),
+        1,
+        "duplicate name \"devd\"",
+    );
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &format!(
+                "{}\n{}",
+                stage_two("a", "init", ""),
+                stage_two("a", "init", "")
+            ),
+        ),
+        5,
+        "duplicate name \"a\"",
+    );
+}
+
+/// R93: stage 1 runs before `/sys` is served, so its programs lie below `/boot` alone.
+#[test]
+fn two_stage_refuses_sys_program_in_stage_one() {
+    let first = format!("{STAGE_ONE}\n{}", stage_two("early", "init", ""));
+    two_fails(
+        two_stage(&first, ""),
+        14,
+        "program \"/sys/services/early\" is not under /boot/",
+    );
+}
+
+/// R93: a stage-2 node's parent is `init` or a stage-2 supervisor: a stage-1 supervisor has
+/// read its children already when stage 2 is read.
+#[test]
+fn two_stage_refuses_stage_one_parent_of_stage_two() {
+    let first = format!("{STAGE_ONE}\n[supervisor early]\nparent = init\n");
+    two_fails(
+        two_stage(&first, &stage_two("late", "early", "")),
+        2,
+        "parent \"early\" is a supervisor of the first stage",
+    );
+    // A stage-1 node's parent cannot be a stage-2 supervisor either: it is defined later.
+    let first = format!(
+        "{STAGE_ONE}\n{}",
+        "[service x]\nparent = late\nprogram = /boot/bin/x\n"
+    );
+    two_fails(
+        two_stage(&first, "[supervisor late]\nparent = init\n"),
+        13,
+        "parent \"late\" is defined later",
+    );
+}
+
+/// R85, R93: one check over both stages keeps the raw-disk rule global: `raw_disk = yes` in
+/// stage 2 is refused when `kurafsd` is in stage 1.
+#[test]
+fn two_stage_raw_disk_across_stages() {
+    two_fails(
+        two_stage(
+            STAGE_ONE,
+            &stage_two("probe", "init", "raw_disk = yes\nns = /dev\n"),
+        ),
+        4,
+        "raw disk",
+    );
+    // And a stage-2 view keeping what stage 1 serves is fine: `/sys` is `kurafsd`'s mount.
+    two_stage(STAGE_ONE, &stage_two("reader", "init", "ns = /boot /sys\n")).unwrap();
+}
+
+/// The two shipped stages, `first` and `second`, checked as one ([`two_stage`]) and merged
+/// into one list (stage 1's nodes first): what a test of the whole shipped configuration reads
+/// since the services moved to `/sys/etc/services.conf` (phase 10 stage 4, Task 9).
+fn shipped(first: &str, second: &str) -> Config {
+    let (first, second) = two_stage(first, second).unwrap();
+    Config {
+        nodes: first.nodes.into_iter().chain(second.nodes).collect(),
+    }
+}
+
+/// A configuration file of `user/conf` or `user/testconf` as the system reads it (phase 10
+/// stage 4, Task 9): a first stage that has a second stage on `/sys` (the shipped one, and
+/// the login boot's, which the Doom boot shares) merged with it ([`shipped`]); any other file
+/// alone.
+fn whole(text: &str) -> Config {
+    const PAIRS: [(&str, &str); 5] = [
+        (DESKTOP_CONFIG, DESKTOP_TEST_SYSTEM),
+        (TERMINAL_CONFIG, DESKTOP_SYSTEM),
+        (include_str!("../../../user/testconf/desktop.conf"), DESKTOP_SYSTEM),
+        (
+            include_str!("../../../user/conf/services.conf"),
+            include_str!("../../../user/conf/services-system.conf"),
+        ),
+        (
+            include_str!("../../../user/testconf/login.conf"),
+            include_str!("../../../user/testconf/login-system.conf"),
+        ),
+    ];
+    match PAIRS.iter().find(|(first, _)| *first == text) {
+        Some((first, second)) => shipped(first, second),
+        None => load(text).unwrap(),
+    }
+}
+
+/// The shipped pair: `user/conf/services.conf` and `user/conf/services-system.conf`.
+fn shipped_normal() -> Config {
+    shipped(
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/conf/services-system.conf"),
+    )
+}
+
+/// The login boot's pair: `user/testconf/login.conf` and `user/testconf/login-system.conf`.
+fn shipped_login() -> Config {
+    shipped(
+        include_str!("../../../user/testconf/login.conf"),
+        include_str!("../../../user/testconf/login-system.conf"),
+    )
+}
+
+/// P2 (Task 8), Task 9 (R94): the shipped second stages, `user/conf/services-system.conf` and
+/// `user/testconf/login-system.conf`, load with their first stages. Stage 1 is the early set
+/// (`devd`, `dispd`, `logscreen`, `kurafsd`, which publishes `/sys`); stage 2 holds the rest,
+/// its services run from `/sys/services/NAME`, and `consoled` from `/boot`.
+#[test]
+fn shipped_two_stages_check() {
+    let names = |c: &Config| c.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+    let roots = |c: &Config| {
+        c.children_of(ROOT)
+            .map(|n| n.name.clone())
+            .collect::<Vec<_>>()
+    };
+    let consoles = ["console1", "console2", "console3", "console4", "console5"];
+    for (first, second, extra) in [
+        (
+            include_str!("../../../user/conf/services.conf"),
+            include_str!("../../../user/conf/services-system.conf"),
+            &[][..],
+        ),
+        (
+            include_str!("../../../user/testconf/login.conf"),
+            include_str!("../../../user/testconf/login-system.conf"),
+            &["checker", "verifytest"][..],
+        ),
+    ] {
+        let (first, second) = two_stage(first, second).unwrap();
+        assert!(first.publishes(SYS));
+        assert_eq!(names(&first), ["devd", "dispd", "logscreen", "kurafsd"]);
+        let mut want_roots = vec!["accountd", "ramfsd", "logind", "privd", "consoles"];
+        want_roots.extend(extra);
+        assert_eq!(roots(&second), want_roots);
+        assert_eq!(
+            second
+                .children_of("consoles")
+                .map(|n| n.name.clone())
+                .collect::<Vec<_>>(),
+            consoles
+        );
+        for node in &second.nodes {
+            let program = node.program.as_deref();
+            match node.name.as_str() {
+                "accountd" | "ramfsd" | "logind" | "privd" => assert_eq!(
+                    program,
+                    Some(format!("/sys/services/{}", node.name).as_str())
+                ),
+                "consoles" => {
+                    assert_eq!(program, None);
+                    // It reads its children from `/sys/etc/services.conf`.
+                    assert!(node.view_keeps().contains(&SYS), "{:?}", node.ns);
+                }
+                name if consoles.contains(&name) => {
+                    assert_eq!(program, Some("/boot/bin/consoled"));
+                    assert!(!node.view_keeps().contains(&SYS), "{name}");
+                }
+                name => assert_eq!(program, Some(format!("/boot/bin/{name}").as_str())),
+            }
+        }
+    }
 }

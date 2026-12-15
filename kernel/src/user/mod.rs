@@ -387,48 +387,18 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
     (MemoryObject::over_module(bytes), Archive::new(bytes))
 }
 
-/// The rights of init's `sysimage` handle (phase 7.7, invariants M6 and B3): it can read and
-/// map the system image, map it executable, slice it and pass it on, never write it. The one
-/// handle the kernel makes with `EXECUTE`.
-pub const SYSIMAGE_RIGHTS: u32 = sumi_abi::SYSIMAGE_RIGHTS;
-
-/// The system image module's path ends in this.
-const SYSIMAGE_SUFFIX: &str = "/sumi.sysimg";
-
-/// The bytes of the system image module, the one whose path ends in `/sumi.sysimg`, if the
-/// bootloader loaded it.
-pub fn sysimage_module() -> Option<&'static [u8]> {
-    boot::modules()
-        .find(|m| m.path.ends_with(SYSIMAGE_SUFFIX))
-        .map(|m| m.bytes)
-}
-
-/// The system image (phase 7.7; the format is `sumi-sysimg`'s): a memory object over the
-/// module's own frames, in place and frozen (`MemoryObject::over_module`; phase 7.8), for
-/// init's `sysimage` handle. The image is held once, in boot memory no job pays for. The
-/// kernel does not read what is in it. Panics if the bootloader loaded no system image, or
-/// its memory does not start on a page boundary, as for the ramdisk ([`initrd`]): a boot
-/// failure, not a user-reachable path.
-pub fn sysimage() -> Arc<MemoryObject> {
-    let bytes = sysimage_module().unwrap_or_else(|| panic!("no system image module"));
-    MemoryObject::over_module(bytes)
-}
-
 /// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
 /// (each followed by a NUL). They are `debug_log`, `root_job` (with [`APP_JOB_RIGHTS`]),
 /// `identity_authority`, `hardware_authority`, `code_authority` (with
 /// [`CODE_AUTHORITY_RIGHTS`], phase 7.8: init passes it only to direct children granted
 /// `code_authority`), `initrd` (the ramdisk's memory object `initrd`, with
-/// [`INITRD_RIGHTS`]), `sysimage` (the system image's memory object `sysimage`, with
-/// [`SYSIMAGE_RIGHTS`]: the only handle here with `EXECUTE`), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
+/// [`INITRD_RIGHTS`]; no handle here has `EXECUTE` since the system image retired, phase 10
+/// stage 4), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
 /// passes it only to direct children granted `log_source`), `framebuffer` (with
 /// `FRAMEBUFFER_RIGHTS`, only if the kernel kept a framebuffer: init passes it only to direct
 /// children granted `framebuffer`, the display manager), then `debug_authority` only if SIP is
 /// off (see [`authority`]).
-pub fn init_bootstrap(
-    initrd: Arc<MemoryObject>,
-    sysimage: Arc<MemoryObject>,
-) -> (Vec<(Object, u32)>, Vec<u8>) {
+pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
         // `APP`: init starts `nsd` and the supervisors as apps of their own (hardening §4.6).
@@ -446,11 +416,10 @@ pub fn init_bootstrap(
             CODE_AUTHORITY_RIGHTS,
         ),
         (Object::Memory(initrd), INITRD_RIGHTS),
-        (Object::Memory(sysimage), SYSIMAGE_RIGHTS),
         (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
     ];
     let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0\
-        code_authority\0initrd\0sysimage\0log_source\0"
+        code_authority\0initrd\0log_source\0"
         .to_vec();
     if let Some(fb) = framebuffer::framebuffer() {
         handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
@@ -517,8 +486,8 @@ pub mod test_hooks {
         elf
     }
 
-    /// `elf` as a file of an image, as `sysfsd` hands out the files of the system image: a
-    /// slice (the file's whole pages) of an object charged to `holder` that holds it from
+    /// `elf` as a file of an image, as a file server hands out a file cut from one bigger
+    /// object it holds (the system image's file service did, phase 7.7): a slice (the file's whole pages) of an object charged to `holder` that holds it from
     /// its page `skip` on, among other bytes (`0xee`) before and after. The object and the
     /// slice.
     pub fn image_file(

@@ -125,6 +125,8 @@ impl Driver {
                 self.view,
                 &[
                     "/bin",
+                    "/usr",
+                    "/applications",
                     "/sys",
                     "/etc",
                     "/home",

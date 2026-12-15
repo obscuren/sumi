@@ -182,14 +182,14 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 ///
 /// **Only code runs** (phase 7.8). The handle of each object, the program's and the
 /// linker's, must hold [`rights::EXECUTE`] as well as [`rights::READ`]: only a handle to an
-/// object nobody can write again has it (the system image, a slice of an object with it, or
-/// what [`SYS_VMO_FREEZE`] returns). Any other object is refused with `AccessDenied`, and the
+/// object nobody can write again has it (what [`SYS_VMO_FREEZE`] returns, or a slice of an
+/// object with it). Any other object is refused with `AccessDenied`, and the
 /// kernel log says why with the child's name: `<name>: its file was not handed over as code
 /// (the handle has no EXECUTE)`, or `its run-time linker` for the second object (one line
 /// per refused call, as for the other refusals logged below).
 ///
 /// **Shared pages.** When the handle of an object (the program's or the linker's) holds
-/// [`rights::MAP`] too (a file of the system image, or a frozen object), every segment of
+/// [`rights::MAP`] too (a frozen object, or a slice of one), every segment of
 /// that file that is not writable, takes as many bytes in memory as in the file and lies at
 /// the same offset within a page in both is mapped straight from the object's pages:
 /// nothing is copied, the pages are charged to nobody but the object's owner, and they are
@@ -1040,16 +1040,11 @@ pub const VMO_ON_TOUCH_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP 
 pub const VMO_SLICE_RIGHTS: u32 =
     rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
 
-/// The rights of the system image's handle, which the kernel gives `init` as `sysimage`
-/// (phase 7.7): read it, map it, map it executable, slice it and pass it on, never write it.
-/// The one handle the kernel makes with [`rights::EXECUTE`]: executable memory comes only
-/// from the image and its slices ([`SYS_VMO_SLICE`]), whose bytes no handle can change.
-pub const SYSIMAGE_RIGHTS: u32 =
-    rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
-
-/// The rights of the handle [`SYS_VMO_FREEZE`] returns (phase 7.8): those of the system
-/// image's handle. Read it, map it, map it executable, slice it and pass it on; never write
-/// it (nothing can, once it is frozen).
+/// The rights of the handle [`SYS_VMO_FREEZE`] returns (phase 7.8): read it, map it, map it
+/// executable, slice it and pass it on; never write it (nothing can, once it is frozen). The
+/// one way to a handle with [`rights::EXECUTE`] since the system image's handle retired
+/// (phase 10 stage 4): executable memory comes only from frozen objects and their slices
+/// ([`SYS_VMO_SLICE`]), whose bytes no handle can change.
 pub const VMO_FROZEN_RIGHTS: u32 =
     rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER;
 
@@ -3562,9 +3557,8 @@ mod tests {
         assert_eq!(layout::ON_TOUCH_MAX, 272 * 1024 * 1024);
     }
 
-    /// Phase 7.7: the slice call's number, what a slice's handle can ever hold, and the
-    /// rights of the system image's handle (invariant M6: the one place `EXECUTE` comes
-    /// from, and never with `WRITE`).
+    /// Phase 7.7: the slice call's number, and what a slice's handle can ever hold (never
+    /// `WRITE`).
     #[test]
     fn slice_numbers_are_stable() {
         assert_eq!(SYS_VMO_SLICE, 73);
@@ -3573,8 +3567,7 @@ mod tests {
             rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER
         );
         assert_eq!(VMO_SLICE_RIGHTS & rights::WRITE, 0);
-        assert_eq!(SYSIMAGE_RIGHTS, VMO_SLICE_RIGHTS);
-        assert_eq!(SYSIMAGE_RIGHTS & rights::WRITE, 0);
+        assert_eq!(VMO_FROZEN_RIGHTS, VMO_SLICE_RIGHTS);
     }
 
     /// Phase 7.8: the freeze call's number, and the rights of what it returns and of the
@@ -3591,7 +3584,6 @@ mod tests {
             VMO_FROZEN_RIGHTS,
             rights::READ | rights::MAP | rights::EXECUTE | rights::DUPLICATE | rights::TRANSFER
         );
-        assert_eq!(VMO_FROZEN_RIGHTS, SYSIMAGE_RIGHTS);
     }
 
     /// `rights::ALL` holds every right, `CODE` (the newest) too, and nothing past it

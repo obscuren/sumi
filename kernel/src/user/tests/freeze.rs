@@ -27,7 +27,7 @@ use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched::ExitStatus;
 use crate::user::loader::{Image, load_linked};
 use crate::user::process::Process;
-use crate::user::{TEST_FREEZE_RACE_ELF, TEST_FREEZE_RULES_ELF, sysimage, test_hooks};
+use crate::user::{TEST_FREEZE_RACE_ELF, TEST_FREEZE_RULES_ELF, initrd, test_hooks};
 
 const PAGE: u64 = 4096;
 
@@ -185,7 +185,7 @@ ktest!(freeze_refusals_in_order, {
         MemoryObject::create_physical(&job, 0xE_0000_0000, 2 * PAGE).expect("a free range");
     let fb = framebuffer::framebuffer().expect("the framebuffer object");
     let (screen, _) = fb.claim(&job).expect("the screen is free");
-    let image = sysimage();
+    let image = initrd().0;
     let frozen = pages_object(&job, 1);
     assert_eq!(frozen.freeze(), Ok(()));
     for (what, object) in [

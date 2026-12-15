@@ -103,11 +103,12 @@ enum Toolchain {
 /// Where a program's file goes (phase 7.7 Task 4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Where {
-    /// The boot ramdisk (`/boot`): the services, the drivers, `init`, and every program a
-    /// `.conf` names or a service starts by path.
+    /// The boot ramdisk (`/boot`): the early services, the drivers, `init`, and every program
+    /// a `.conf` names under `/boot/bin` or a service starts by path.
     Boot,
     /// The system image (`/sys`, seen as `/bin` for `bin/`): Fude, the tools and the session
-    /// test programs.
+    /// test programs; and in `services/` the second stage's services (phase 10 stage 4, Task
+    /// 9), which a `.conf` names as `/sys/services/NAME`.
     Sys,
 }
 
@@ -162,15 +163,6 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         embed: None,
         place: Some((Where::Boot, "bin/echo", In::Services)),
-    },
-    // The system image's file service (phase 7.7 Task 3): where people log in (the shipped,
-    // login and Doom ramdisks), whose configurations start it.
-    Program {
-        package: "sysfsd",
-        bin: "sysfsd",
-        toolchain: Toolchain::Stable,
-        embed: None,
-        place: Some((Where::Boot, "bin/sysfsd", In::Sessions)),
     },
     // The phase 5 demo: the services boot runs it (no longer the shipped image).
     Program {
@@ -303,13 +295,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/consoled", In::All)),
     },
-    // The accounts service (plan 7d Task 2).
+    // The accounts service (plan 7d Task 2). It and `ramfsd`, `logind` and `privd` are the
+    // second stage's (phase 10 stage 4, Task 9, R94): `/sys/services/NAME`, started once
+    // `kurafsd` serves `/sys`, in the images people log in to.
     Program {
         package: "accountd",
         bin: "accountd",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/accountd", In::All)),
+        place: Some((Where::Sys, "services/accountd", In::Sessions)),
     },
     // Files in RAM: /tmp and /home (plan 7d Task 3).
     Program {
@@ -317,7 +311,7 @@ const PROGRAMS: &[Program] = &[
         bin: "ramfsd",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/ramfsd", In::All)),
+        place: Some((Where::Sys, "services/ramfsd", In::Sessions)),
     },
     // The Kura Filesystem service: /home, /etc and /var from the disk's pool (phase 10
     // stage 3).
@@ -334,7 +328,7 @@ const PROGRAMS: &[Program] = &[
         bin: "logind",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/logind", In::All)),
+        place: Some((Where::Sys, "services/logind", In::Sessions)),
     },
     // The privilege service (plan 7d Task 5; its commands `devctl`, `passwd` and `sudo` are
     // tools since plan 7e Task 6).
@@ -343,7 +337,7 @@ const PROGRAMS: &[Program] = &[
         bin: "privd",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/privd", In::All)),
+        place: Some((Where::Sys, "services/privd", In::Sessions)),
     },
     // The file and text tools (plan 7e Task 5): one binary of the `tools` package each, in
     // every ramdisk (ruling L16).
@@ -1913,13 +1907,18 @@ mod tests {
         for name in ["fude", "grep", "ls", "sessiontest", "chello"] {
             assert!(login.contains(&name), "{name}: {login:?}");
         }
-        for name in ["checker", "logind", "init", "hello-std", "sysfsd"] {
+        for name in ["checker", "logind", "init", "hello-std"] {
             assert!(!login.contains(&name), "{name}: {login:?}");
         }
         assert!(login.windows(2).all(|w| w[0] < w[1]), "{login:?}");
         let boot = boot_bin_names(Ramdisk::Login);
-        for name in ["checker", "logind", "init", "sysfsd", "verifytest"] {
+        for name in ["checker", "kurafsd", "init", "verifytest"] {
             assert!(boot.contains(&name), "{name}: {boot:?}");
+        }
+        // The second stage's services are in neither `bin/` (phase 10 stage 4, Task 9): in
+        // the image's `services/`.
+        for name in ["accountd", "ramfsd", "logind", "privd"] {
+            assert!(!boot.contains(&name) && !login.contains(&name), "{name}");
         }
         for name in ["fude", "ls", "sessiontest", "chello"] {
             assert!(!boot.contains(&name), "{name}: {boot:?}");
@@ -1956,8 +1955,9 @@ mod tests {
     }
 
     /// The names of the programs the `.conf` files of `user/conf` and `user/testconf` start
-    /// (`program = /boot/bin/<name>`).
-    fn conf_programs() -> Vec<String> {
+    /// from `dir` (`program = <dir><name>`: `/boot/bin/` or `/sys/services/`).
+    fn conf_programs(dir: &str) -> Vec<String> {
+        let prefix = format!("program = {dir}");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut names = Vec::new();
         for dir in ["user/conf", "user/testconf"] {
@@ -1968,11 +1968,7 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
                 for line in text.lines() {
-                    if let Some(name) = line
-                        .trim()
-                        .strip_prefix("program = /boot/bin/")
-                        .map(str::trim)
-                    {
+                    if let Some(name) = line.trim().strip_prefix(prefix.as_str()).map(str::trim) {
                         names.push(name.to_string());
                     }
                 }
@@ -1980,15 +1976,15 @@ mod tests {
         }
         names.sort();
         names.dedup();
-        assert!(names.len() > 15, "{names:?}");
         names
     }
 
-    /// Phase 7.7 Task 4 (the rule for the rename): a program named by a `program =` line of
-    /// any `.conf`, or started by path from a service or a services-boot test program, stays
-    /// in the ramdisk (`/boot/bin`); every other program is in the system image
-    /// (`/sys/bin`), at the same relative path, and in no ramdisk. A new program that is
-    /// neither fails here until it is placed.
+    /// Phase 7.7 Task 4 (the rule for the rename): a program named by a `program = /boot/bin/`
+    /// line of any `.conf`, or started by path from a service or a services-boot test program,
+    /// stays in the ramdisk (`/boot/bin`); every other program is in the system image
+    /// (`/sys/bin`, or `/sys/services` for the second stage's services, phase 10 stage 4), at
+    /// the same relative path, and in no ramdisk. A new program that is neither fails here
+    /// until it is placed.
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
@@ -2007,15 +2003,18 @@ mod tests {
             "windowprobe", // launched by windowtest on Desktop only
             "gallery",     // unprivileged graphical checks on Desktop only
         ];
-        let named = conf_programs();
+        let named = conf_programs("/boot/bin/");
+        assert!(named.len() > 15, "{named:?}");
         for p in PROGRAMS {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
-            // `cother` is in `share/test/` (phase 7.7 Task 9).
+            // `cother` is in `share/test/` (phase 7.7 Task 9), the second stage's services in
+            // `services/` (phase 10 stage 4, Task 9).
             let name = path
                 .strip_prefix("bin/")
                 .or_else(|| path.strip_prefix("share/test/"))
+                .or_else(|| path.strip_prefix("services/"))
                 .unwrap();
             if named.iter().any(|n| n == name) || HELPERS.contains(&name) {
                 assert_eq!(place, Where::Boot, "{name} is a service or its helper");
@@ -2035,12 +2034,66 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name}: no program"));
             assert!(matches!(p.place, Some((Where::Boot, _, _))), "{name}");
         }
+        // And every program a `.conf` names in `/sys/services` (the second stages, phase 10
+        // stage 4, Task 9) is a program of the system image there.
+        let services = conf_programs("/sys/services/");
+        assert_eq!(services, ["accountd", "logind", "privd", "ramfsd"]);
+        for name in &services {
+            let path = format!("services/{name}");
+            assert!(
+                PROGRAMS
+                    .iter()
+                    .any(|p| matches!(p.place, Some((Where::Sys, at, _)) if at == path)),
+                "{name}: no program at {path}"
+            );
+        }
         // Each is in the image of every build that holds it, and the images people log in to
         // hold Fude and the tools.
         for ramdisk in RAMDISKS {
             for p in PROGRAMS.iter().filter(|p| p.in_image(ramdisk).is_some()) {
                 assert_eq!(p.in_ramdisk(ramdisk), None, "{}", p.bin);
             }
+        }
+    }
+
+    /// Phase 10 stage 4, Task 9 (R94): the shipped boot module holds the early set alone,
+    /// `init`, `nsd`, `supervisor`, the device manager and its drivers, `dispd`, `consoled` and
+    /// `kurafsd`; the second stage's services start from `/sys`. Exactly these ten since Task
+    /// 10 retired the system image's file service.
+    #[test]
+    fn boot_module_is_the_early_set() {
+        let mut early = vec![
+            "init",
+            "nsd",
+            "supervisor",
+            "devd",
+            "i8042",
+            "rtc",
+            "virtio-blk",
+            "dispd",
+            "consoled",
+            "kurafsd",
+        ];
+        early.sort_unstable();
+        assert_eq!(boot_bin_names(Ramdisk::Normal), early);
+    }
+
+    /// Phase 10 stage 4, Task 9: the second stage's services are programs of the normal
+    /// image's `sys`, at `services/NAME`, mode 0755, and in no ramdisk; the login and Doom
+    /// images hold them there too.
+    #[test]
+    fn services_live_in_sys() {
+        for name in ["accountd", "ramfsd", "logind", "privd"] {
+            let path = format!("services/{name}");
+            let p = PROGRAMS.iter().find(|p| p.bin == name).unwrap();
+            for ramdisk in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
+                assert_eq!(p.in_image(ramdisk), Some(path.as_str()), "{ramdisk:?}");
+            }
+            for ramdisk in RAMDISKS {
+                assert_eq!(p.in_ramdisk(ramdisk), None, "{name} in {ramdisk:?}");
+            }
+            assert_eq!(crate::image::program_mode(&path), 0o755, "{path}");
+            assert!(!bin_names(Ramdisk::Normal).contains(&name), "{name}");
         }
     }
 
@@ -2141,30 +2194,42 @@ mod tests {
     }
 
     /// Every program the configurations of a build's ramdisk start (`program = /boot/bin/X` in
-    /// its `etc/services.conf` and `etc/drivers.conf`) is in that ramdisk: a program moved out
-    /// of a ramdisk (as the demos left the shipped one) takes its configuration's services
-    /// with it.
+    /// its `etc/services.conf` and `etc/drivers.conf`, and in its second stage, phase 10 stage
+    /// 4) is in that ramdisk: a program moved out of a ramdisk (as the demos left the shipped
+    /// one) takes its configuration's services with it. Every program its second stage starts
+    /// from `/sys/services/X` (Task 9) is in its image's `services/`.
     #[test]
     fn each_ramdisk_holds_what_its_configuration_starts() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for ramdisk in RAMDISKS {
             let held = boot_bin_names(ramdisk);
-            for (path, src) in crate::image::config_files(ramdisk) {
-                if path != "etc/services.conf" && path != "etc/drivers.conf" {
-                    continue;
-                }
+            let in_image: Vec<&str> = PROGRAMS
+                .iter()
+                .filter_map(|p| p.in_image(ramdisk))
+                .collect();
+            let sources = crate::image::config_files(ramdisk)
+                .into_iter()
+                .filter(|(path, _)| *path == "etc/services.conf" || *path == "etc/drivers.conf")
+                .map(|(_, src)| src)
+                .chain(crate::image::system_config(ramdisk));
+            for src in sources {
                 let text = std::fs::read_to_string(root.join(src)).unwrap();
-                let text = if path == "etc/services.conf" {
-                    crate::image::desktop_services(&text, ramdisk)
-                } else {
-                    text
-                };
-                for name in text
-                    .lines()
-                    .filter_map(|l| l.trim().strip_prefix("program = /boot/bin/"))
-                    .map(str::trim)
-                {
-                    assert!(held.contains(&name), "{ramdisk:?}: {src} starts {name}");
+                let text = crate::image::service_text(src, &text, ramdisk);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if let Some(name) = line.strip_prefix("program = /boot/bin/") {
+                        assert!(
+                            held.contains(&name.trim()),
+                            "{ramdisk:?}: {src} starts {name}"
+                        );
+                    }
+                    if let Some(name) = line.strip_prefix("program = /sys/services/") {
+                        let path = format!("services/{}", name.trim());
+                        assert!(
+                            in_image.contains(&path.as_str()),
+                            "{ramdisk:?}: {src} starts {path}"
+                        );
+                    }
                 }
             }
         }

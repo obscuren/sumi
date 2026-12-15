@@ -167,6 +167,17 @@ fn run() -> Result<ExitCode, String> {
             if let Some(message) = message {
                 eprintln!("{message}");
             }
+            // `/sys` into the kept disk, every other volume (the homes) as it is (R92).
+            if let Some(sys) = image.sys() {
+                let r = kura::sync_sys(&disk, sys, kura::now_ns())?;
+                println!(
+                    "xtask: {}: /sys synced ({} written, {} removed, {} kept)",
+                    kura::RUN_DISK,
+                    r.written,
+                    r.removed,
+                    r.kept
+                );
+            }
             let files = Files {
                 disk,
                 ..Files::shared()
@@ -235,13 +246,18 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
     let image = image::build(&root, "", false, image::Ramdisk::Normal)?;
+    let disk = root.join(qemu::DISK_IMAGE);
     kura::make_image(
-        &root.join(qemu::DISK_IMAGE),
+        &disk,
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
         image.seed(),
     )?;
+    // The shipped image's `/sys`, as every disk it boots with holds it (R92).
+    if let Some(sys) = image.sys() {
+        kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
@@ -298,19 +314,24 @@ fn boot_name(prefix: &str, test: &str) -> String {
 /// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
 /// with a fresh virtio disk: a new Kura disk ([`kura::make_image`]: a GPT whose Kura partition
 /// holds a pool with the system volumes, seeded with `image`'s accounts and `console.conf`,
-/// decision C6), [`kura::KURA_DISK_BYTES`] long.
+/// decision C6), [`kura::KURA_DISK_BYTES`] long, its volume `sys` holding `image`'s `/sys`
+/// when the image has one ([`kura::sync_sys`]; phase 10 stage 4, R92).
 fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
     let dir = Path::new(BOOTS_DIR).join(name);
     fs::create_dir_all(root.join(&dir))
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let files = Files::in_dir(&dir);
+    let disk = root.join(&files.disk);
     kura::make_image(
-        &root.join(&files.disk),
+        &disk,
         kura::KURA_DISK_BYTES,
         true,
         kura::now_ns(),
         image.seed(),
     )?;
+    if let Some(sys) = image.sys() {
+        kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
     Ok(files)
 }
 
@@ -600,7 +621,7 @@ const BLK_BOUND: qemu::Step = qemu::Step::Seen {
 };
 const BLK_UP: qemu::Step = qemu::Step::Seen {
     tag: "virtio-blk",
-    text: "blk0: 131072 sectors of 512 bytes",
+    text: "blk0: 262144 sectors of 512 bytes",
 };
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -623,14 +644,6 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "initrd",
         text: " files, ",
-    },
-    // The system image (phase 7.7 Task 1): the kernel handed `init` the second boot module
-    // as `sysimage`, and its header parses: `system image: <n> KiB, <m> entries`. The other
-    // line `init` can log for it, `system image: unusable (..)`, fails every services boot
-    // ([`SERVICES_FAIL_ON`]).
-    qemu::Step::Expect {
-        tag: "init",
-        text: " entries",
     },
     qemu::Step::Expect {
         tag: "nsd",
@@ -667,16 +680,20 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "1 users, 2 groups (from storage)",
     },
-    // The system image's file service (phase 7.7 Task 3): `/sys`, and `/bin`.
-    qemu::Step::Seen {
-        tag: "sysfsd",
-        text: "serving ",
-    },
     // The homes on Kura (phase 10 stage 3, Task 10): the pool on the boot's Kura disk, and a
     // home for root, the one account, made in it.
     qemu::Step::Seen {
         tag: "kurafsd",
         text: "pool on blk0 at commit",
+    },
+    // `/sys` and `/bin` from the sealed volume `sys` (phase 10 stage 4, Task 7; the system
+    // image's file service before), with `/usr` and `/applications`.
+    KURAFSD_SERVING,
+    // The second stage from `/sys` (Task 9, R94): `accountd`, `ramfsd`, `logind`, `privd` and
+    // the consoles' supervisor, `init`'s children there.
+    qemu::Step::Seen {
+        tag: "init",
+        text: NORMAL_SECOND_STAGE,
     },
     qemu::Step::Seen {
         tag: "kurafsd",
@@ -689,6 +706,21 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     },
     LOGIN_PROMPT,
 ];
+
+/// `kurafsd`'s line once its tree is up (phase 10 stage 4, Task 7): `/sys` and `/bin` from the
+/// sealed volume `sys`, with `/usr` and `/applications`, after `pool on blk0 at commit`.
+const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
+    tag: "kurafsd",
+    text: "serving /sys /bin /usr /applications",
+};
+
+/// `init`'s line for the shipped second stage (phase 10 stage 4, Task 9, R94): its five children
+/// of `init`, `accountd`, `ramfsd`, `logind`, `privd` and `consoles`, from `/sys`.
+const NORMAL_SECOND_STAGE: &str = "second stage: 5 services from /sys/etc/services.conf";
+
+/// `init`'s line for the login boot's second stage (Task 9): the shipped five, and `checker`
+/// and `verifytest`.
+const LOGIN_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -708,8 +740,10 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
 
 /// The no-pool boot's script (phase 10 stage 3, Task 10; ruling R49): the normal image on a
 /// disk of zeros ([`zero_disk`]: no GPT, so no Kura pool), where `kurafsd` serves a pool in
-/// RAM instead, makes root's home in it, and the system comes up to the login prompt as on a
-/// Kura disk.
+/// RAM instead and makes root's home in it. Since phase 10 stage 4, Task 9, the second stage
+/// (the accounts, `/tmp`, the logins and the consoles) is on Kura's `/sys`, which a pool in RAM
+/// does not hold, so the script stops at `kurafsd`'s lines (ruling P3); Task 11 writes its
+/// final form.
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -725,16 +759,6 @@ const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
         tag: "kurafsd",
         text: "homes made: 1",
     },
-    // An empty storage in the pool in RAM: `/boot`'s record, saved there (decision C5).
-    qemu::Step::Seen {
-        tag: "accountd",
-        text: "1 users, 2 groups (from /boot, written to storage)",
-    },
-    qemu::Step::Seen {
-        tag: "ramfsd",
-        text: "/tmp: 64 MiB and at most 43662 files per user",
-    },
-    LOGIN_PROMPT,
 ];
 
 /// Lines that fail the no-pool boot at once (besides [`NORMAL_BOOT_FAIL_ON`]): a pool found on
@@ -746,7 +770,7 @@ const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
-/// error starts nothing, a system image `init` or `sysfsd` cannot read serves no `/sys`, and a job that holds anything after its process exited (or whose
+/// error starts nothing, and a job that holds anything after its process exited (or whose
 /// usage cannot be read) may leak.
 const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("kmain", "init: exited with"),
@@ -754,8 +778,6 @@ const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("init", "namespace service nsd ended"),
     ("init", "services.conf:"),
     ("init", "cannot start nsd"),
-    ("init", "system image: unusable"),
-    ("sysfsd", "system image: unusable"),
     ("", "still holds"),
     ("", "job usage unreadable"),
 ];
@@ -899,7 +921,7 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     // GPT header, and a call to `/svc/echo`.
     qemu::Step::Seen {
         tag: "devdemo",
-        text: "blk0: 131072 sectors, sector 1 \"EFI PART\"",
+        text: "blk0: 262144 sectors, sector 1 \"EFI PART\"",
     },
     qemu::Step::Seen {
         tag: "devdemo",
@@ -1807,11 +1829,14 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "4 users, 5 groups (from storage)",
     },
-    // Phase 7.7 Task 3: the system image's file service, which the sessions' views keep
-    // (`/sys`, `/bin`).
+    // `/sys` and `/bin`, which the sessions' views keep, from the sealed volume `sys` (phase
+    // 10 stage 4, Task 7; the system image's file service before, phase 7.7 Task 3).
+    KURAFSD_SERVING,
+    // The second stage from `/sys` (Task 9): the services, the consoles, `checker` and
+    // `verifytest`.
     qemu::Step::Seen {
-        tag: "sysfsd",
-        text: "serving ",
+        tag: "init",
+        text: LOGIN_SECOND_STAGE,
     },
     // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24),
     // on Kura since phase 10 stage 3 (Task 10); `ramfsd` keeps `/tmp`.
@@ -1967,7 +1992,8 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // Plan 7d Task 3: `std` writes files as `test` under /home/test and /tmp, and is refused
     // `guest`'s home and /boot (invariant F1). Phase 7.7 Task 3: the system image in a
     // session's view: `/sys` and `/bin` read, never written (invariant N11); a `Stat`'s ids
-    // name the file (P8); a file's object is a read-only slice of the image (N11, M12).
+    // name the file (P8); a file's object is read-only (N11, M12): since phase 10 stage 4
+    // (Task 7) the frozen version `kurafsd` holds of a file of the sealed volume `sys`.
     qemu::Step::Type("stdfs\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -1984,6 +2010,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  sys_slice passed",
+    },
+    // Phase 10 stage 4, Task 7 (P8; Review Focus 2): `/bin/ls` and `/sys/bin/ls` are one file
+    // of the volume `sys`, one version.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  bin_and_sys_bin_agree passed",
     },
     // Phase 7.8 Task 5 (invariants F1, F2, J13; Review Focus 3 and 5): `ramfsd` hands out no
     // file as an object (`GetSlice` and `GetVmo` stay `UNSUPPORTED`), but a frozen snapshot
@@ -2006,6 +2038,24 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  tmp_start passed",
+    },
+    // Phase 10 stage 4 Task 5 (R88; Review Focus 1): a program in a home runs from one
+    // frozen version that `kurafsd` pays for, shared by every start (no quota of the asker's
+    // is charged); a held version keeps the old bytes once the file is written again, and
+    // the next start gets the new ones.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  snapshot_shared passed",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  snapshot_new_version passed",
+    },
+    // Task 5: `/usr` (with its four directories) and `/applications` are `kurafsd`'s
+    // volumes; `/usr/bin` is root's, `0o755`, so a plain user makes nothing in it (F1).
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  usr_is_there passed",
     },
     // Phase 7.8 Task 10 (spec §6's measurements): one compile with `tcc`, in a job of its
     // own; what it took is printed before (`tcc_cost: N ms, …`), not asserted.
@@ -2557,8 +2607,7 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "logscreen crashed"),
     ("init", "accountd crashed"),
     ("init", "ramfsd crashed"),
-    ("init", "sysfsd crashed"),
-    ("init", "sysfsd ended"),
+    ("init", "kurafsd ended"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
     ("init", "privd crashed"),
@@ -2730,6 +2779,13 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "accountd",
         text: "4 users, 5 groups (from storage)",
+    },
+    // `/sys` and `/bin` from Kura (phase 10 stage 4, Task 7).
+    KURAFSD_SERVING,
+    // The second stage from `/sys` (Task 9).
+    qemu::Step::Seen {
+        tag: "init",
+        text: LOGIN_SECOND_STAGE,
     },
     qemu::Step::Seen {
         tag: "kurafsd",
@@ -4271,12 +4327,12 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
     },
 ];
 
-/// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`])
-/// and the Kura boot's, a failed commit or an end of `kurafsd`.
+/// Lines that fail either `login-persist` boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`],
+/// an end of `kurafsd` among them since phase 10 stage 4, Task 7) and the Kura boot's failed
+/// commit.
 fn login_persist_fail_on(second: bool) -> Vec<(&'static str, &'static str)> {
     let mut fail = fail_on(FUDE_BOOT_FAIL_ON);
     fail.push(("kurafsd", " failed: "));
-    fail.push(("init", "kurafsd ended"));
     if second {
         // A home made again means the first boot's homes were lost.
         fail.push(("kurafsd", "homes made"));
@@ -5725,6 +5781,10 @@ const KIBI_DOWN: u64 = 1500;
 ///   it `chello`'s mode, 0755: no `chmod` is needed after it) and `/tmp/go` made, which
 ///   `cwait` waits for; it then prints its own second line (`x4.out: cwait: two`), from the
 ///   snapshot it was started from. A new start of the file runs the new program (`x4n.out`).
+/// - **Overwritten while it runs, in the home** (`x4h`; phase 10 stage 4 Task 5, Review
+///   Focus 1): the same with `~/w`, served by `kurafsd` from shared frozen versions (R88):
+///   the running copy prints its own second line (`x4h.out: cwait: two`) from the version it
+///   was started from, and a new start runs the new version (`x4hn.out`).
 /// - **A file with the bit that is no program** (`x5`, Review Focus 3): five bytes of text,
 ///   `chmod +x`: the snapshot is made, `Command` reads that it is too short to be a program
 ///   and refuses it (`x5e.out`), 126 (`x5.out`); nothing hangs.
@@ -5782,6 +5842,23 @@ const FUDE_CODE: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "x4n.out: chello  argc 2 argv[1] new tls 9",
+    },
+    // The same in the home (`x4h`; phase 10 stage 4 Task 5, Review Focus 1): `kurafsd`'s
+    // shared frozen versions. `/tmp/go` goes first, so `cwait` waits for the overwrite.
+    qemu::Step::Type("rm go; cp /bin/cwait ~/w; chmod +x ~/w; ~/w > x4h.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4h.out: cwait: one",
+    },
+    qemu::Step::Type("cp /bin/chello ~/w; touch go; wait\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4h.out: cwait: two",
+    },
+    qemu::Step::Type("~/w new > x4hn.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "x4hn.out: chello  argc 2 argv[1] new tls 9",
     },
     qemu::Step::Type("echo hello > n; chmod +x n; ./n 2> x5e.out; echo $? > x5.out\n"),
     qemu::Step::SeenAfter {
@@ -6883,8 +6960,7 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "logscreen crashed"),
     ("init", "accountd crashed"),
     ("init", "ramfsd crashed"),
-    ("init", "sysfsd crashed"),
-    ("init", "sysfsd ended"),
+    ("init", "kurafsd ended"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
     ("init", "privd crashed"),
@@ -8477,10 +8553,12 @@ mod tests {
         };
         assert!(seen(
             SERVICES_BOOT,
-            "blk0: 131072 sectors, sector 1 \"EFI PART\""
+            "blk0: 262144 sectors, sector 1 \"EFI PART\""
         ));
-        assert!(seen(NORMAL_BOOT, "blk0: 131072 sectors of 512 bytes"));
-        assert!(seen(SERVICES_BOOT, "blk0: 131072 sectors of 512 bytes"));
+        assert!(seen(NORMAL_BOOT, "blk0: 262144 sectors of 512 bytes"));
+        assert!(seen(SERVICES_BOOT, "blk0: 262144 sectors of 512 bytes"));
+        // The disk xtask writes for each boot (128 MiB since phase 10 stage 4, Task 6).
+        assert_eq!(262_144 * 512, kura::KURA_DISK_BYTES);
     }
 
     /// The shipped image carries no demo programs: the demos' lines (`devdemo`'s disk read
@@ -8497,7 +8575,7 @@ mod tests {
             })
         };
         let lines = [
-            ("devdemo", "blk0: 131072 sectors, sector 1 \"EFI PART\""),
+            ("devdemo", "blk0: 262144 sectors, sector 1 \"EFI PART\""),
             ("devdemo", "echo replied"),
             ("cores", "counter 400000 exact"),
         ];
@@ -8518,8 +8596,8 @@ mod tests {
 
     /// Phase 10 stage 3, Task 10: the normal boot finds the pool on its Kura disk and makes
     /// root's home there, with `/tmp` in `ramfsd`; the no-pool boot, on a disk of zeros, finds
-    /// none, serves a pool in RAM with root's home, and still reaches the normal boot's login
-    /// prompt; a pool found there fails it.
+    /// none and serves a pool in RAM with root's home (until stage 4, Task 9, it reached the
+    /// login prompt too; ruling P3); a pool found there fails it.
     #[test]
     fn homes_are_on_kura_with_or_without_a_pool() {
         let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
@@ -8538,8 +8616,17 @@ mod tests {
         ));
         assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "no pool on blk0 ("));
         assert!(seen(NORMAL_NOPOOL_BOOT, "kurafsd", "homes made: 1"));
-        let prompt = "session handed to /admin/login";
-        assert!(seen(NORMAL_NOPOOL_BOOT, "console1", prompt));
+        // Phase 10 stage 4, Task 9 (ruling P3): the second stage is on Kura's `/sys`, which a
+        // pool in RAM lacks; no step waits for a service of it (Task 11's final form).
+        for tag in ["accountd", "ramfsd", "logind", "console1"] {
+            assert!(
+                !NORMAL_NOPOOL_BOOT.iter().any(|s| matches!(
+                    s,
+                    qemu::Step::Seen { tag: t, .. } | qemu::Step::Expect { tag: t, .. } if *t == tag
+                )),
+                "{tag}"
+            );
+        }
         assert!(!seen(
             NORMAL_NOPOOL_BOOT,
             "kurafsd",
@@ -8550,6 +8637,76 @@ mod tests {
         for steps in [LOGIN_BOOT, FUDE_LOGIN] {
             assert!(seen(steps, "kurafsd", "homes made: 4"));
             assert!(seen(steps, "ramfsd", tmp));
+        }
+    }
+
+    /// Phase 10 stage 4, Task 7: `/sys` and `/bin` are `kurafsd`'s in the normal, login and
+    /// fude boots, which wait for its line after the pool's, and the login and fude boots fail
+    /// on `kurafsd` crashing or ending. (Task 10: the system image's file service is gone, and
+    /// no script or failing line names it.)
+    #[test]
+    fn sys_and_bin_are_kurafsds() {
+        let serving = "serving /sys /bin /usr /applications";
+        let seen = |steps: &[qemu::Step], tag: &str, text: &str| {
+            steps.iter().any(
+                |s| matches!(s, qemu::Step::Seen { tag: g, text: t } if *g == tag && *t == text),
+            )
+        };
+        for steps in [NORMAL_BOOT, LOGIN_BOOT, FUDE_LOGIN] {
+            assert!(seen(steps, "kurafsd", serving));
+        }
+        let at = |text: &str| {
+            NORMAL_BOOT
+                .iter()
+                .position(|s| matches!(s, qemu::Step::Seen { tag: "kurafsd", text: t } if *t == text))
+                .unwrap()
+        };
+        assert!(at("pool on blk0 at commit") < at(serving));
+        for fail in [LOGIN_BOOT_FAIL_ON, FUDE_BOOT_FAIL_ON] {
+            assert!(fail.contains(&("init", "kurafsd crashed")));
+            assert!(fail.contains(&("init", "kurafsd ended")));
+        }
+    }
+
+    /// Phase 10 stage 4, Task 9 (R94): the normal, login and fude boots wait for `init`'s
+    /// second-stage line after `kurafsd` serves `/sys`, and its count is the number of `init`'s
+    /// children in the build's second stage (`user/conf/services-system.conf`,
+    /// `user/testconf/login-system.conf`).
+    #[test]
+    fn the_second_stage_starts_from_sys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let count = |first: &str, second: &str| {
+            let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+            let (_, second) = sumi_config::two_stage(&read(first), &read(second)).unwrap();
+            second.children_of(sumi_config::ROOT).count()
+        };
+        let line = |n: usize| format!("second stage: {n} services from /sys/etc/services.conf");
+        assert_eq!(
+            NORMAL_SECOND_STAGE,
+            line(count("user/conf/services.conf", "user/conf/services-system.conf"))
+        );
+        assert_eq!(
+            LOGIN_SECOND_STAGE,
+            line(count(
+                "user/testconf/login.conf",
+                "user/testconf/login-system.conf"
+            ))
+        );
+        for (steps, text) in [
+            (NORMAL_BOOT, NORMAL_SECOND_STAGE),
+            (LOGIN_BOOT, LOGIN_SECOND_STAGE),
+            (FUDE_LOGIN, LOGIN_SECOND_STAGE),
+        ] {
+            let at = |tag: &str, want: &str| {
+                let seen = |s: &qemu::Step| {
+                    matches!(s, qemu::Step::Seen { tag: g, text: t } if *g == tag && *t == want)
+                };
+                steps
+                    .iter()
+                    .position(seen)
+                    .unwrap_or_else(|| panic!("{tag}: {want}"))
+            };
+            assert!(at("kurafsd", "serving /sys /bin /usr /applications") < at("init", text));
         }
     }
 

@@ -44,7 +44,12 @@ impl Hooks for Fixture {
         *slot = Some((i, a));
         Ok(alloc::vec![("desk_check", b)])
     }
-    fn ended(&mut self, _: &Ctx, i: usize, _: &Node) {
+    fn ended(&mut self, _: &Ctx, i: usize, node: &Node) {
+        // Indices are local to each stage. The two fault endpoints are
+        // both in the early set, never in the sealed system stage.
+        if !matches!(node.name.as_str(), "windowd" | "dispd") {
+            return;
+        }
         for slot in [&mut self.window, &mut self.display] {
             if slot.is_some_and(|p| p.0 == i) {
                 if let Some((_, h)) = slot.take() {

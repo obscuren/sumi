@@ -74,6 +74,8 @@ impl<H: Hooks> Startup<H> {
                 let paths = [
                     "/boot",
                     "/bin",
+                    "/usr",
+                    "/applications",
                     "/sys",
                     "/tmp",
                     "/etc",
@@ -162,7 +164,7 @@ impl<H: Hooks> Hooks for Startup<H> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
         if self.group.is_some()
             && node.name == "logind"
-            && node.program.as_deref() == Some("/boot/bin/logind")
+            && node.program.as_deref() == Some("/sys/services/logind")
             && node.args == ["graphical"]
             && let Ok((a, b)) = channel_create()
         {
@@ -197,6 +199,8 @@ impl<H: Hooks> Hooks for Startup<H> {
     }
     fn started(&mut self, ctx: &Ctx, i: usize, node: &Node) {
         if self.splash
+            // The second supervisor reuses indices and has its own service list.
+            && node.program.as_deref().is_some_and(|p| p.starts_with("/boot/"))
             && self.complete.insert(i)
             && let Some(h) = self.waiting
         {

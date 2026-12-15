@@ -3,7 +3,8 @@
 //! write side ([`Write`], [`SetSize`], [`Sync`]; plan 7d Task 3) is answered on a connection
 //! opened with `dir::WRITE`; a read-only server answers `UNSUPPORTED`. [`SetTimes`] (phase
 //! 7.6) sets the time of the last change; its server decides who may. [`GetSlice`] (phase 7.7)
-//! is answered only by a server whose files are ranges of one memory object (`sysfsd`);
+//! is answered only by a server whose files are frozen memory objects it can share (`kurafsd`,
+//! on `sys`; phase 10 stage 4);
 //! [`GetSnapshot`] (phase 7.8) only by a server that holds the code authority and checks the
 //! file's execute bit (`ramfsd`).
 
@@ -35,8 +36,8 @@ pub const READ_MAX: usize = 32 << 10;
 pub const WRITE_MAX: usize = 32 << 10;
 
 empty_message!(
-    /// Asks for the node's size, kind, owner, mode, time and ids (a file's; `ramfsd`, `/boot`
-    /// and `sysfsd` answer it on a directory connection too). Answered by [`StatReply`].
+    /// Asks for the node's size, kind, owner, mode, time and ids (a file's; `ramfsd` and
+    /// `/boot` answer it on a directory connection too). Answered by [`StatReply`].
     Stat = STAT
 );
 
@@ -309,8 +310,8 @@ empty_message!(
 
 empty_message!(
     /// Asks for the memory object behind the file itself, nothing copied (phase 7.7): no
-    /// quota goes with it. Answered by [`GetSliceReply`] by a server whose files are ranges
-    /// of one read-only memory object (`sysfsd`, the system image); every other file server
+    /// quota goes with it. Answered by [`GetSliceReply`] by a server that shares its files as
+    /// frozen memory objects (`kurafsd`, on the sealed volume `sys`); every other file server
     /// answers `UNSUPPORTED`, and the asker falls back to [`GetVmo`].
     GetSlice = GET_SLICE
 );

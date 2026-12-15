@@ -4,6 +4,7 @@
 use super::check::clean;
 use super::pool::{MIB, S, opts};
 use super::volume::ROOT;
+use crate::object::{INODE_VALUE, Inode};
 use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
 use crate::{
@@ -159,6 +160,95 @@ fn set_mtime_sets_mtime_and_ctime() {
     let st = p.stat(v, ROOT_OBJ).unwrap();
     assert_eq!((st.mtime_ns, st.ctime_ns), (7, 11));
     assert_eq!(p.set_mtime(v, ObjId(999), 1, 2), Err(Error::NotFound));
+}
+
+#[test]
+fn data_gen_starts_at_zero() {
+    let (mut p, v) = new_pool();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 0);
+    let d = p.create(v, ROOT_OBJ, b"d", ObjKind::Dir, ROOT, S).unwrap();
+    assert_eq!(p.stat(v, d).unwrap().data_gen, 0);
+}
+
+#[test]
+fn write_raises_data_gen() {
+    let (mut p, v) = new_pool();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, f, 0, b"one", 2 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 1);
+    // The same bytes again are still a write: a new version.
+    p.write(v, f, 0, b"one", 3 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 2);
+    p.write(v, f, 1 << 20, b"far", 4 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 3);
+    // P13: a zero-length write returns before it touches the inode.
+    assert_eq!(p.write(v, f, 0, b"", 5 * S), Ok(0));
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 3);
+}
+
+#[test]
+fn set_size_raises_data_gen() {
+    let (mut p, v) = new_pool();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    p.set_size(v, f, 10_000, 2 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 1);
+    p.set_size(v, f, 10, 3 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 2);
+    // The size it has already changes nothing.
+    p.set_size(v, f, 10, 4 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 2);
+}
+
+#[test]
+fn metadata_keeps_data_gen() {
+    let (mut p, v) = new_pool();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, f, 0, b"code", 2 * S).unwrap();
+    p.set_size(v, f, 2, 3 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 2);
+    p.set_mode(v, f, 0o755, 4 * S).unwrap();
+    p.set_owner(v, f, 7, 8, 5 * S).unwrap();
+    p.set_mtime(v, f, 1, 6 * S).unwrap();
+    p.rename(v, ROOT_OBJ, b"f", ROOT_OBJ, b"g", 7 * S).unwrap();
+    let st = p.stat(v, f).unwrap();
+    assert_eq!((st.mode, st.uid, st.ctime_ns), (0o755, 7, 7 * S));
+    assert_eq!(st.data_gen, 2);
+}
+
+#[test]
+fn data_gen_survives_commit_and_reopen() {
+    let (mut p, v) = new_pool();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    for i in 0..5u64 {
+        p.write(v, f, i * 100, b"x", (2 + i) * S).unwrap();
+    }
+    p.set_size(v, f, 1, 8 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 6);
+    p.commit(10 * S).unwrap();
+    let mut p = reopen(p);
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 6);
+    p.write(v, f, 0, b"y", 11 * S).unwrap();
+    assert_eq!(p.stat(v, f).unwrap().data_gen, 7);
+}
+
+#[test]
+fn old_inode_reads_zero() {
+    let new = Inode::new(ObjKind::File, ROOT, 1, S).encode();
+    // A pool written before data_gen: zeros in 57..85.
+    assert_eq!(new.get(57..), Some(&[0u8; 28][..]));
+    let old = Inode::decode(&new).unwrap();
+    assert_eq!(old.data_gen, 0);
+    // data_gen is bytes 57..65 (little-endian); what is past it, 65..85, is kept as read.
+    let mut v = new;
+    v[57..65].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    for (i, b) in v[65..].iter_mut().enumerate() {
+        *b = 0xa0 + i as u8;
+    }
+    let i = Inode::decode(&v).unwrap();
+    assert_eq!(i.data_gen, 0x0102_0304_0506_0708);
+    assert_eq!(i.encode(), v);
+    assert_eq!(v.len(), INODE_VALUE);
 }
 
 #[test]
@@ -583,6 +673,7 @@ impl Model {
             mtime_ns: m.mtime,
             ctime_ns: m.ctime,
             btime_ns: m.btime,
+            data_gen: 0,
         }
     }
 

@@ -62,9 +62,8 @@ use sumi_rt::{
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
 use crate::program::{Logind, NS_NS, close, encode};
 
-/// The probe: this program.
-const SELF_PATH: &str = "/boot/bin/logind";
-const PAGE: u64 = 4096;
+/// The probe: this program, a service of the second stage (phase 10 stage 4, Task 9: R94).
+const SELF_PATH: &str = "/sys/services/logind";
 
 /// A session: starting (its probe runs; nothing of the user's yet), then running (its shell).
 pub struct Session {
@@ -125,21 +124,16 @@ fn owned(h: Handle) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(h.0) }
 }
 
-/// The program at `path` of `view` as a memory object to spawn: `/boot`'s frozen copy, paid
-/// for from a quota of `logind`'s, handed over without `MAP` (`run_copied`, phase 7.8 Task
-/// 4), so the loader copies it into the session's job and none of it stays charged here.
+/// The program at `path` of `view` as a memory object to spawn: the frozen version `kurafsd`
+/// shares for a file of `/sys` (`GetSlice`, phase 10 stage 4), read, map and execute and never
+/// write, charged to none of `logind`'s quotas and none of the session's; the loader maps it
+/// into the session's job as any program of `/sys` is mapped. Nothing is copied.
 fn elf_of(view: Handle, path: &str) -> Result<Handle, String> {
     let (conn, _) = ns::open(view, path, 0, deadline_after(NS_NS))
         .map_err(|s| format!("{path}: {}", StatusName(s)))?;
-    let got = sumi_rt::file::stat(conn, deadline_after(NS_NS))
-        .map_err(|s| format!("stat {path}: {}", StatusName(s)))
-        .and_then(|size| {
-            let quota =
-                quota_create(size.div_ceil(PAGE).max(1)).map_err(|e| format!("quota: {e:?}"))?;
-            let (vmo, _) = sumi_rt::file::get_vmo(conn, quota, deadline_after(NS_NS))
-                .map_err(|s| format!("{path}: {}", StatusName(s)))?;
-            sumi_rt::file::run_copied(vmo).map_err(|e| format!("{path}: {e:?}"))
-        });
+    let got = sumi_rt::file::get_slice(conn, deadline_after(NS_NS))
+        .map_err(|s| format!("{path}: {}", StatusName(s)))
+        .and_then(|(slice, _)| slice.ok_or_else(|| format!("{path}: empty")));
     close(&[conn]);
     got
 }
