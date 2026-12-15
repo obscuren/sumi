@@ -302,7 +302,7 @@ recovery. The normal image remains console-only.
 
 [Design](../specs/2026-12-15-sumi-phase9_9-graphical-session-design.md) · [Implementation plan](2026-12-15-sumi-phase9_9-graphical-session.md)
 
-1. [ ] Integrate graphical boot, F6 startup modes, greeter, lock, login,
+1. [x] Integrate graphical boot, F6 startup modes, greeter, lock, login,
    administrative prompts and logout with `dispd`, `logind`, `accountd` and
    `privd`. Verify recovery with the desktop off, started on demand and started
    at boot. Document the normal startup choice and verify the protected UI.
@@ -316,7 +316,7 @@ recovery. The normal image remains console-only.
    existing terminal job protocol. Check raw mode, resize, Ctrl+C, selection,
    paste and a foreground borrower drawing inside the same window. Demonstrate
    return to text after a hung borrower without affecting other windows.
-4. [ ] Provide the minimal C window/event/frame interface alongside Rust.
+4. [x] Provide the minimal C window/event/frame interface alongside Rust.
    Run the 9.1a Hello examples with TCC in Suzuri for the C client and
    the Rust toolchain for the Rust client. Compare callback and explicit-loop
    traces, null callbacks and a short versioned C table. Test direct execution,
@@ -336,8 +336,21 @@ The authenticated login and normal image remain separate gates.
 **9.9 C2.** Both terminal images compiled and launched C Hello. Rust
 and C clients produced the same ten lifecycle events. Static and dynamic
 C, a short callback table and revocation also passed. Direct siblings and
-locked admission were exercised with an isolated coordinator. Actual
-console-to-desktop consent remains a login integration check.
+locked admission were exercised with an isolated coordinator. D6 added an authenticated console-to-desktop consent check.
+
+**9.9 integrated evidence.** The authenticated image starts the
+greeter, private application broker, four shell jobs and verified system
+Suzuri.app. Both output sizes cover five text sessions, clipboard and
+drag, an administrator prompt, lock, a second user, guest compilation
+and the opt-in restoration of fresh terminal windows after a reboot.
+Ctrl+Alt+G links one authenticated console until revocation or lock.
+Fude in Suzuri can list, inspect and start the system bundle.
+
+The normal image remains console-only pending the integrated Kura
+system migration, device isolation, executable snapshots, watches and
+rescue. The test broker's optional, background, capture, accessibility
+and action scenarios do not prove the corresponding end-user workflows.
+Keep those and broad file views open for integrated acceptance.
 
 ### 9.10 — Integration, recovery and release review
 

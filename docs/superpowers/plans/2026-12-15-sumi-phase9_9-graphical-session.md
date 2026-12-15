@@ -637,14 +637,41 @@ recorded independently of the protected input checks.
 
 ## E. Integration and rollback
 
-1. [ ] Validate five console starts under graphical load and F12 recovery.
+1. [x] Validate five console starts under graphical load and F12 recovery.
    Repeat the complete login, Suzuri, compiler and logout workflow.
    Run host checks, Clippy, release builds and `cargo xtask test --jobs 4`.
    Inspect captures, grants, reservations and failure logs.
-2. [ ] Check the actual integration branch before enabling normal startup.
+2. [x] Check the actual integration branch before enabling normal startup.
    Require Kura sealed views, executable snapshots, raw-device isolation
    and rescue checks. Keep fixtures and temporary grants off that image.
    Update invariants, the master ledger and outstanding release checks.
+
+### Integration status
+
+The authenticated boot is an independent acceptance image. Normal boot
+remains console-only. Main at 7d689898 does not contain the new system
+image, sealed runtime, exclusive raw-device views or installed application
+snapshots. The active storage branch has those changes in progress. This
+branch has not imported its separate R81–R95 migration. A storage merge
+will change the executable roots, supervision, quotas and image builder.
+Before release, rerun confinement for every snapshot and slice operation
+on all directory backends. Verify the `/applications` install roots,
+dynamic loader closure, broad views, directory watch overflow and rescue.
+
+Only the verified system terminal is available at authenticated login.
+The test issuers for background applications, optional grants, exported
+actions, semantic inspection, capture and automation remain isolated.
+End-user selection and revocation for those extensions still require
+a complete user-facing path. No supported bundled app is entitled to
+capture, global inspection or background execution. Do not mark the
+joint extension scenarios complete or grant these rights to Suzuri.
+Live session transfer is text-only. Checkpoint restore has no document
+authority and no access to the previous shell job.
+
+The four-job regression on the D7 code passed in 740.3 s including
+522.7 s of boots. D8 and D9 both passed the two authenticated boots.
+Focused checks covered 659 host and runner tests, Clippy and both Sumi
+build configurations. The complete suite will repeat after 9.10 changes.
 
 On failure disable new graphical admission and end the affected job.
 Revoke approvals and display leases before returning to a known console.
