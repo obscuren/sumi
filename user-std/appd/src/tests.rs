@@ -262,13 +262,13 @@ fn full_queue_preserves_ownership_lock_cancels_and_timeout_reaps() {
     );
     assert!(s.cancel(a.id));
     assert_eq!(s.take(a.id), Some(Outcome::Cancelled));
-    s.lock(true);
+    assert!(s.lock(true).is_empty());
     assert_eq!(
         s.submit(profile(), None, Intent::Action, 0, 10, 42),
         Err((Refusal::Locked, 42))
     );
     assert_eq!(s.take(a.id + 1), Some(Outcome::Cancelled));
-    s.lock(false);
+    assert!(s.lock(false).is_empty());
     let b = ask(&mut s, Intent::Launch, 4);
     assert_eq!(s.expire(STARTUP + 1), [a.instance]);
     assert_eq!(s.take(b.id), Some(Outcome::Expired));

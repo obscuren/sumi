@@ -8,6 +8,7 @@ pub mod action;
 pub mod consent;
 pub mod control;
 pub mod permissions;
+pub mod termination;
 pub const CONTEXT: u32 = 0x1500;
 pub const READY: u32 = 0x1501;
 pub const DELIVER: u32 = 0x1502;

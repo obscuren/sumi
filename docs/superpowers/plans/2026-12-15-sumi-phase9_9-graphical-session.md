@@ -39,7 +39,7 @@ dependencies become available. Record exactly which paths were run.
 
 ## A. Session transactions
 
-1. [ ] In `user-std/appd/src` add host tests for two participants,
+1. [x] In `user-std/appd/src` add host tests for two participants,
    pending saves, cancellation after one ready vote, a departing
    participant, a duplicate answer, a stale attempt and a missing
    process. Bind the attempt to the current session, stamp and
@@ -58,6 +58,21 @@ dependencies become available. Record exactly which paths were run.
    in `crates/sumi-proto/src/app` and `appd/src/driver`. Verify two
    independently running clients, one deferred save, abort and a new
    attempt. Exercise force with a blocked client on the isolated image.
+
+### A1 evidence
+
+The coordinator takes a bounded snapshot of live instances. A pending
+activation must finish before the instance receives its one prepare
+message. A waiting save can resolve once. Abort and lock invalidate
+the attempt. Commit cancels outstanding work and seals admission.
+A disappearing participant leaves the snapshot. Only the issuer can
+decide to force a blocked transaction. Protocol checks reject aliases,
+wrong sessions, unknown steps, extra bytes and handles.
+
+The focused run passed 103 protocol and 41 broker tests, lint, both
+Sumi builds and the desktop-off guest. The transaction model is live
+in the session library. Connecting private transport and participants
+is A4.
 
 ## B. Basic Suzuri
 

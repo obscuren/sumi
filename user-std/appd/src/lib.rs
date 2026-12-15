@@ -8,6 +8,7 @@ pub mod notices;
 pub mod picker;
 pub mod policy;
 pub mod programs;
+pub mod termination;
 pub mod tray;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
@@ -86,6 +87,7 @@ pub struct Session<T> {
     generation: u64,
     user: u32,
     locked: bool,
+    ending: termination::Ending,
     seq: u64,
     live: BTreeMap<Instance, Running<T>>,
     results: BTreeMap<u64, Option<Outcome>>,
@@ -99,6 +101,7 @@ impl<T> Session<T> {
             generation,
             user,
             locked: false,
+            ending: Default::default(),
             seq: 0,
             live: BTreeMap::new(),
             results: BTreeMap::new(),
@@ -144,8 +147,11 @@ impl<T> Session<T> {
         now: u64,
         deadline: u64,
     ) -> Result<(Ticket, Intent), Refusal> {
-        if self.locked {
+        if self.locked || self.committed() {
             return Err(Refusal::Locked);
+        }
+        if self.ending.busy() {
+            return Err(Refusal::Busy);
         }
         if intent == Intent::Documents && !profile.document {
             return Err(Refusal::Denied);
@@ -238,6 +244,9 @@ impl<T> Session<T> {
         ))
     }
     pub fn bind(&mut self, i: Instance, owner: Owner) -> Result<(), Refusal> {
+        if self.committed() {
+            return Err(Refusal::Locked);
+        }
         if owner.pid == 0
             || owner.app == 0
             || owner.uid != self.user
@@ -259,6 +268,9 @@ impl<T> Session<T> {
         p: Packet,
         now: u64,
     ) -> Result<(), Refusal> {
+        if self.committed() {
+            return Err(Refusal::Locked);
+        }
         if p.instance != connection {
             return Err(Refusal::Denied);
         }
@@ -293,7 +305,7 @@ impl<T> Session<T> {
     /// Call immediately before writing the payload. On a transport error
     /// retire the connection. Never issue the same request a second time.
     pub fn next(&mut self, i: Instance, now: u64) -> Option<(Packet, T)> {
-        if self.locked {
+        if self.locked || self.ending.busy() {
             return None;
         }
         let r = self.live.get_mut(&i)?;
@@ -370,6 +382,7 @@ impl<T> Session<T> {
         self.end(i, result)
     }
     fn end(&mut self, i: Instance, why: Outcome) {
+        self.ending.remove(i);
         if let Some(r) = self.live.remove(&i) {
             for w in r.pending {
                 self.results.insert(w.id, Some(why));
@@ -415,15 +428,19 @@ impl<T> Session<T> {
             })
             .min()
     }
-    pub fn lock(&mut self, locked: bool) {
+    /// Deliver the returned aborts to surviving participants.
+    #[must_use]
+    pub fn lock(&mut self, locked: bool) -> Vec<sumi_proto::app::termination::Message> {
         self.locked = locked;
         if locked {
-            for r in self.live.values_mut() {
-                for w in r.pending.drain(..) {
-                    self.results.insert(w.id, Some(Outcome::Cancelled));
-                }
+            self.cancel_pending();
+            if let Some(attempt) = self.preparing() {
+                return self
+                    .finish(attempt, termination::Decision::Abort)
+                    .expect("current attempt");
             }
         }
+        Vec::new()
     }
     pub fn take(&mut self, id: u64) -> Option<Outcome> {
         let result = (*self.results.get(&id)?)?;
