@@ -488,6 +488,17 @@ fn ramdisk(
 ) -> Result<Vec<u8>, String> {
     crate::pie::every_image_program_is_pie(programs)?;
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
+    if which == Ramdisk::Graphical {
+        let (path, _) = files
+            .iter_mut()
+            .find(|(path, _)| *path == "bin/suzuri")
+            .ok_or("graphical image needs Suzuri")?;
+        *path = "applications/Suzuri.app/bin/suzuri";
+        files.push((
+            "applications/Suzuri.app/app.toml",
+            root.join("user-std/suzuri/Suzuri.app/app.toml"),
+        ));
+    }
     files.extend(
         config_files(which)
             .into_iter()
@@ -913,7 +924,12 @@ mod tests {
             archive.find("etc/console.conf"),
             Some(&seed.console_conf[..])
         );
-        assert!(seed_of(&[0u8; 4096]).err().unwrap().contains("no etc/passwd"));
+        assert!(
+            seed_of(&[0u8; 4096])
+                .err()
+                .unwrap()
+                .contains("no etc/passwd")
+        );
     }
 
     /// A scratch folder for the tests of the image's files.

@@ -375,6 +375,20 @@ the authenticated seat with no user clients. Authority over running
 applications, protected administration on F6 and job cleanup under
 load are separate integration checks below.
 
+### D3a evidence
+
+On the isolated graphical image, init derives a fresh broker view after
+the display server has registered. A private endpoint keeps those names
+out of the login service's own namespace and allows the five console
+jobs to start independently. On authenticated handoff appd launches the
+panel, tray, switcher and launcher in separate jobs with separate roles.
+Lock and unlock now wait for a broker acknowledgement. The image carries
+Suzuri.app in the immutable boot tree. Launch from that bundle is next.
+
+Both graphical boot sizes passed including a pixel check of the panel,
+authentication, lock, resume and logout. The focused run passed 457
+host tests, Clippy and both release configurations.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

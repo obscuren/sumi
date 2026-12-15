@@ -89,14 +89,20 @@ impl Driver {
         if self.launcher.is_some() || self.program_ticket.is_some() {
             return self.answer(serial, 0, Code::Busy);
         }
+        self.install_launcher(owner, transfer.ok_or(Error::Invalid)?)?;
+        self.answer(serial, 0, Code::Reset)
+    }
+    pub(super) fn install_launcher(&mut self, owner: Owner, h: OwnedHandle) -> Result<(), Error> {
         let launcher = Launcher {
             route: Route::new(owner, Role::Launcher).map_err(|_| Error::Invalid)?,
-            h: transfer.ok_or(Error::Invalid)?,
+            h,
             book: Book::default(),
         };
-        launcher.arm(raw(&self.port))?;
+        if self.program_ticket.is_none() {
+            launcher.arm(raw(&self.port))?;
+        }
         self.launcher = Some(launcher);
-        self.answer(serial, 0, Code::Reset)
+        Ok(())
     }
     pub(super) fn launch_packet(&mut self) -> Result<(), Error> {
         let mut l = self.launcher.take().ok_or(Error::PeerClosed)?;
@@ -142,9 +148,13 @@ impl Driver {
         {
             self.program_ticket = None;
             if let Some(l) = &self.launcher
-                && l.result(serial, instance, code(result))
-                    .and_then(|_| l.arm(raw(&self.port)))
-                    .is_err()
+                && (if serial == 0 {
+                    Ok(())
+                } else {
+                    l.result(serial, instance, code(result))
+                })
+                .and_then(|_| l.arm(raw(&self.port)))
+                .is_err()
             {
                 self.launcher = None;
             }

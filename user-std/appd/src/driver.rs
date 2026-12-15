@@ -4,6 +4,7 @@
 //! one instance for the entire generation, including after process death.
 mod access;
 mod actions;
+pub(super) mod desktop;
 mod ending;
 use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
@@ -34,6 +35,7 @@ use sumi_rt::{
 };
 const ISSUER: u64 = 1;
 struct Driver {
+    desktop: Option<desktop::Desktop>,
     ending: Option<ending::Control>,
     issuer: Handle,
     launcher: Option<programs::Launcher>,
@@ -91,38 +93,50 @@ pub fn serve_session(
     wait_one(issuer, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
     let mut b = vec![0; action::MAX];
     let (owner, n, transfer) = read(issuer, &mut b)?;
-    let mut nonce = [0; 32];
-    random_get(&mut nonce)?;
-    let generation = u64::from_le_bytes(nonce[..8].try_into().unwrap()).max(1);
-    let (access, registry) = access::Access::start(owner.uid, generation, nonce)?;
-    let mut d = Driver {
-        ending: control.map(ending::Control::new),
-        issuer,
-        launcher: None,
-        tray: Default::default(),
-        inbox: appd::notices::Inbox::new(generation),
-        program_ticket: None,
-        owner,
-        view,
-        root,
-        parent,
-        port: own(port_create()?),
-        generation,
-        serial: 0,
-        registry,
-        access,
-        actions: Default::default(),
-        broker: Broker::new(generation, owner.uid).map_err(|_| Error::Invalid)?,
-        pending: Default::default(),
-        children: Default::default(),
-    };
-    if let Some(c) = &d.ending {
-        c.arm(raw(&d.port))?
-    }
+    let mut d = Driver::new(issuer, root, view, parent, control, owner)?;
     d.command(&b[..n], transfer)?;
     d.run()
 }
 impl Driver {
+    fn new(
+        issuer: Handle,
+        root: Handle,
+        view: Handle,
+        parent: Handle,
+        control: Option<OwnedHandle>,
+        owner: Stamp,
+    ) -> Result<Self, Error> {
+        let mut nonce = [0; 32];
+        random_get(&mut nonce)?;
+        let generation = u64::from_le_bytes(nonce[..8].try_into().unwrap()).max(1);
+        let (access, registry) = access::Access::start(owner.uid, generation, nonce)?;
+        let d = Driver {
+            desktop: None,
+            ending: control.map(ending::Control::new),
+            issuer,
+            launcher: None,
+            tray: Default::default(),
+            inbox: appd::notices::Inbox::new(generation),
+            program_ticket: None,
+            owner,
+            view,
+            root,
+            parent,
+            port: own(port_create()?),
+            generation,
+            serial: 0,
+            registry,
+            access,
+            actions: Default::default(),
+            broker: Broker::new(generation, owner.uid).map_err(|_| Error::Invalid)?,
+            pending: Default::default(),
+            children: Default::default(),
+        };
+        if let Some(c) = &d.ending {
+            c.arm(raw(&d.port))?
+        }
+        Ok(d)
+    }
     fn answer(&self, serial: u64, instance: u64, result: Code) -> Result<(), Error> {
         let mut b = [0; 64];
         let n = Answer {
@@ -366,6 +380,12 @@ impl Driver {
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
+            if self.desktop.is_some()
+                && let Some(index) = desktop::part_index(key)
+            {
+                self.restart_component(index)?;
+                continue;
+            }
             if key == ending::KEY {
                 if self.end_request()? {
                     return Ok(());
@@ -385,6 +405,10 @@ impl Driver {
                 // Any failure is scoped to the launcher. No request on
                 // this channel can assume the role of the issuer.
                 let _ = self.launch_packet();
+                continue;
+            }
+            if key == ISSUER && self.desktop.is_some() {
+                self.login_request()?;
                 continue;
             }
             if key == ISSUER {

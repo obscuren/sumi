@@ -18,6 +18,12 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     };
     let log = b.take("debug_log");
+    if let Some(login) = b.take("desktop-login") {
+        return match driver::desktop::serve(login, view, parent) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        };
+    }
     let result = match (b.take("issuer"), b.take("applications")) {
         (Some(issuer), Some(root)) => driver::serve_session(
             issuer,

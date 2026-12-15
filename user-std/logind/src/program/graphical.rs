@@ -1,12 +1,15 @@
 //! F6 shares the asynchronous account clients with the consoles. Its
 //! probe has a separate job, outside all five reserved text slots.
 use super::*;
+mod broker;
+pub(super) use broker::KEY_BROKER;
 use logind::dialogue::{Account, DELAY_NS, SESSIONS_MAX};
 use sumi_proto::{
     accounts::Verify,
     screen::login::{CAP, Kind, Message},
 };
 use sumi_rt::{JOB_NEW_APP, JobLimits, clock_get, deadline_after, job_create, job_kill};
+pub(super) const KEY_VIEW: u64 = 7;
 pub(super) const KEY: u64 = 4;
 pub(super) const PROBE: u64 = 5;
 
@@ -17,6 +20,7 @@ struct Session {
     probe: Option<Handle>,
     app: Option<u64>,
     locked: bool,
+    broker: Option<broker::Broker>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -33,11 +37,15 @@ enum Stage {
     Checking,
     Probe,
     Recheck,
+    Starting,
+    Locking,
+    Unlocking,
     Delay,
     Open,
     Locked,
 }
 pub(super) struct Desktop {
+    views: Option<Handle>,
     channel: Option<Handle>,
     serial: u64,
     session: Option<Session>,
@@ -48,8 +56,11 @@ pub(super) struct Desktop {
     tx: Option<u32>,
 }
 impl Desktop {
-    pub(super) fn new(on: bool) -> Self {
+    pub(super) fn new(views: Option<Handle>, port: Handle) -> Self {
+        let on = views
+            .is_some_and(|h| wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_VIEW).is_ok());
         Self {
+            views,
             channel: None,
             serial: 0,
             session: None,
@@ -153,7 +164,11 @@ impl Logind {
                     self.notify_desktop(Kind::Refused);
                 }
                 Stage::Checking => self.refused_desktop(),
-                Stage::Probe | Stage::Recheck => self.terminate_desktop(),
+                Stage::Probe
+                | Stage::Recheck
+                | Stage::Starting
+                | Stage::Locking
+                | Stage::Unlocking => self.terminate_desktop(),
                 _ => {}
             }
         }
@@ -187,7 +202,7 @@ impl Logind {
                 return Ok(());
             }
             if m.serial == self.desk.serial {
-                if self.desk.stage == Stage::Open
+                if matches!(self.desk.stage, Stage::Open | Stage::Unlocking)
                     || self.desk.session.as_ref().is_some_and(|s| !s.locked)
                 {
                     self.terminate_desktop();
@@ -247,8 +262,15 @@ impl Logind {
             }
             (Stage::Open, Kind::Lock) => {
                 self.desk.session.as_mut().ok_or(())?.locked = true;
-                self.desk.stage = Stage::Locked;
-                self.notify_desktop(Kind::Locked);
+                self.desk.stage = Stage::Locking;
+                self.desk.until = deadline_after(3 * SECOND);
+                self.desk
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.broker.as_ref())
+                    .ok_or(())?
+                    .send(m)
+                    .map_err(|_| ())?;
             }
             (Stage::Open, Kind::Logout) => self.terminate_desktop(),
             _ => return Err(()),
@@ -296,6 +318,7 @@ impl Logind {
             app: None,
             probe: None,
             locked: false,
+            broker: None,
         };
         let Ok(probe) = self.spawn_probe(job, &s.account) else {
             return self.refused_desktop();
@@ -357,10 +380,17 @@ impl Logind {
         if self.desk.stage != Stage::Recheck {
             return;
         }
-        s.locked = false;
-        self.desk.stage = Stage::Open;
-        self.desk.until = WAIT_FOREVER;
-        self.say(format_args!("desktop session {number} verified"));
-        self.notify_desktop(Kind::Accepted);
+        if let Some(b) = &s.broker {
+            let mut m = Message::signal(Kind::Accepted, self.desk.serial);
+            m.name = &s.account.name;
+            self.desk.stage = Stage::Unlocking;
+            self.desk.until = deadline_after(3 * SECOND);
+            if b.send(m).is_err() {
+                self.terminate_desktop();
+            }
+        } else if let Err(why) = self.request_view() {
+            self.say(format_args!("cannot start desktop broker {why}"));
+            self.terminate_desktop();
+        }
     }
 }

@@ -65,7 +65,7 @@ impl Driver {
         }
         Ok(())
     }
-    fn broadcast(&mut self, frames: Vec<Vote>) {
+    pub(super) fn broadcast(&mut self, frames: Vec<Vote>) {
         for q in frames {
             if let Some(child) = self.children.get(&q.instance)
                 && child.end_message(q).is_err()

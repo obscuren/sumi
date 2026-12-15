@@ -97,23 +97,24 @@ impl Driver {
         if self.tray.host.is_some() {
             return self.answer(serial, 0, Code::Busy);
         }
-        let host = Host {
-            owner,
-            h: transfer.ok_or(Error::Invalid)?,
-        };
+        self.install_tray(owner, transfer.ok_or(Error::Invalid)?)?;
+        self.answer(serial, 0, Code::Reset)
+    }
+    pub(super) fn install_tray(&mut self, owner: Owner, h: OwnedHandle) -> Result<(), Error> {
+        let host = Host { owner, h };
         host.arm(raw(&self.port))?;
         if self.inbox.is_quiet() {
             let q = sumi_exchange::notice::Message::Quiet(true)
                 .encode()
                 .map_err(|_| Error::Invalid)?;
             if channel_write(raw(&host.h), &q, &[]).is_err() {
-                return self.answer(serial, 0, Code::Failed);
+                return Err(Error::PeerClosed);
             }
         }
         self.tray.displayed = None;
         self.tray.host = Some(host);
         self.tray.publish();
-        self.answer(serial, 0, Code::Reset)
+        Ok(())
     }
     pub(super) fn tray_packet(&mut self) -> Result<(), Error> {
         let h = self.tray.host.take().ok_or(Error::PeerClosed)?;

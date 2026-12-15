@@ -480,6 +480,8 @@ mod program {
 
         fn packet(&mut self, packet: &Packet) {
             match packet.key {
+                graphical::KEY_VIEW => self.desktop_view(),
+                graphical::KEY_BROKER => self.broker_packet(),
                 graphical::KEY => self.desktop_packet(),
                 graphical::PROBE => self.desktop_probe(),
                 KEY_VERIFY => self.verified(),
@@ -738,7 +740,7 @@ mod program {
                     .iter()
                     .map(String::as_str),
             ),
-            desk: graphical::Desktop::new(std::env::args().skip(1).any(|s| s == "graphical")),
+            desk: graphical::Desktop::new(boot.take("desktop-view"), port),
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
             accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),

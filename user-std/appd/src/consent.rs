@@ -12,7 +12,6 @@ use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write,
     deadline_after, ns, wait_async,
 };
-#[cfg(feature = "desktop-tests")]
 pub fn clock_sample(view: Handle) -> Result<i64, Error> {
     use sumi_proto::{
         kind,

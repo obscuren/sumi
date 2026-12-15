@@ -9,6 +9,10 @@ fn main() -> std::process::ExitCode {
         sumi_shell::guest::launcher(h, |_| Ok(()))
     } else if let Some(h) = startup.take("bar") {
         sumi_shell::guest::bar(h, |_| Ok(()))
+    } else if let Some(h) = startup.take("switcher") {
+        sumi_shell::guest::switcher(h, |_| Ok(()))
+    } else if let Some(h) = startup.take("tray") {
+        sumi_shell::guest::tray_host(h, |_| Ok(()))
     } else {
         return std::process::ExitCode::FAILURE;
     };

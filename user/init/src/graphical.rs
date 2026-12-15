@@ -1,11 +1,13 @@
 //! Delay the optional graphical group without giving any client a
-//! supervisor endpoint. The only request is a one-shot from dispd.
+//! supervisor endpoint. Only dispd can request a start. Only logind
+//! can request the fixed application service view for a new session.
 //! Normal restart budgets apply after the first start.
 use super::*;
 use sumi_config::{Desktop, Node};
 use sumi_rt::supervise::{Hooks, StartError};
 
 const REQUEST: u64 = 5;
+const VIEW: u64 = 6;
 // Children::owns covers its timer and one key per configured service.
 const GROUP: u64 = 1 << 32;
 
@@ -13,6 +15,7 @@ pub(super) struct Startup<H> {
     pub inner: H,
     mode: Option<Desktop>,
     waiting: Option<Handle>,
+    login: Option<Handle>,
     group: Option<Children>,
     started: bool,
     splash: bool,
@@ -45,12 +48,68 @@ impl<H: Hooks> Startup<H> {
             inner,
             mode,
             waiting: None,
+            login: None,
             group,
             started: false,
         }
     }
 
     pub fn packet(&mut self, ctx: &Ctx, p: &Packet) -> bool {
+        if p.key == VIEW {
+            let Some(h) = self.login else { return true };
+            let mut info = MsgInfo::default();
+            let mut number = [0; 4];
+            let mut quota = [Handle(0)];
+            let result = sumi_rt::channel_read(h, &mut number, &mut quota, &mut info);
+            if result == Err(Error::ShouldWait) {
+                return true;
+            }
+            if result.is_err() {
+                self.login = None;
+                close(&[h]);
+                return true;
+            }
+            if info.handles == 1 && info.bytes == 4 && number != [0; 4] && self.started {
+                let paths = [
+                    "/boot",
+                    "/bin",
+                    "/sys",
+                    "/tmp",
+                    "/etc",
+                    "/home",
+                    "/admin/window/admission",
+                    "/admin/display/consent",
+                ];
+                match sumi_rt::ns::derive(
+                    ctx.view,
+                    &paths,
+                    &[],
+                    quota[0],
+                    sumi_rt::deadline_after(2_000_000_000),
+                ) {
+                    Ok(v) => {
+                        if sumi_rt::channel_write(h, &number, &[v]).is_err() {
+                            close(&[v])
+                        }
+                    }
+                    Err(e) => {
+                        ctx.log(format_args!(
+                            "cannot supply desktop view {}",
+                            sumi_rt::supervise::StatusName(e)
+                        ));
+                        let _ = sumi_rt::channel_write(h, &number, &[]);
+                    }
+                }
+            } else {
+                close(&quota[..info.handles as usize]);
+                let _ = sumi_rt::channel_write(h, &number, &[]);
+            }
+            if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, ctx.port, VIEW).is_err() {
+                self.login = None;
+                close(&[h]);
+            }
+            return true;
+        }
         if p.key == REQUEST {
             let Some(h) = self.waiting else { return true };
             let mut info = MsgInfo::default();
@@ -88,6 +147,19 @@ impl<H: Hooks> Hooks for Startup<H> {
         node: &Node,
     ) -> Result<Vec<(&'static str, Handle)>, StartError> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
+        if self.group.is_some()
+            && node.name == "logind"
+            && node.program.as_deref() == Some("/boot/bin/logind")
+            && node.args == ["graphical"]
+            && let Ok((a, b)) = channel_create()
+        {
+            if wait_async(a, SIG_READABLE | SIG_PEER_CLOSED, ctx.port, VIEW).is_ok() {
+                self.login = Some(a);
+                extra.push(("desktop-view", b));
+            } else {
+                close(&[a, b]);
+            }
+        }
         if node.name == "dispd" && self.group.is_some() && !self.started {
             let name = if self.splash {
                 "desk-splash"
@@ -125,6 +197,11 @@ impl<H: Hooks> Hooks for Startup<H> {
         self.inner.started(ctx, i, node)
     }
     fn ended(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        if node.name == "logind"
+            && let Some(h) = self.login.take()
+        {
+            close(&[h]);
+        }
         if node.name == "dispd"
             && let Some(h) = self.waiting.take()
         {

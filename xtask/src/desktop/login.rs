@@ -64,6 +64,8 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         shot("active"),
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
+    let pixels = dir.join("session.ppm");
+    let capture = format!("screendump {}", pixels.display());
     let steps = [
         ExpectAtLeast {
             tag: "job",
@@ -116,6 +118,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         },
         Pause(360),
         Monitor(&active),
+        Monitor(&capture),
         Monitor("sendkey ctrl-alt-l"),
         Expect {
             tag: "dispd",
@@ -161,6 +164,13 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
             ("windowd", "desktop stopped"),
             ("init", "cannot start windowd"),
             ("init", "logind crashed"),
+            ("init", "cannot start logind"),
+            ("init", "cannot start consoles"),
+            ("init", "cannot start privd"),
+            ("init", "cannot supply desktop view"),
+            ("logind", "cannot start desktop broker"),
+            ("logind", "desktop component"),
+            ("logind", "desktop broker disconnected"),
             ("init", "dispd crashed"),
             ("dispd", "desktop startup timed out"),
         ]),
@@ -169,5 +179,14 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Some(&monitor),
         &place.console,
     )?;
+    let data = std::fs::read(pixels).map_err(|e| e.to_string())?;
+    let (w, h, p) = qemu::ppm(&data)?;
+    if !matches!((w, h), (1280, 800) | (1920, 1200)) {
+        return Err("unexpected session size".into());
+    }
+    let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
+    if at(26, 21) != [184, 67, 46] || at(81, 7) != [38, 38, 36] {
+        return Err("no live desktop panel".into());
+    }
     Ok(())
 }
