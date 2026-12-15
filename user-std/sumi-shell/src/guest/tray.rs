@@ -1,5 +1,6 @@
 use super::*;
-use sumi_exchange::tray::{MAX, Message};
+use sumi_exchange::notice::{MAX, Message as N};
+use sumi_exchange::tray::Message;
 use sumi_proto::window::{LEAVE, MOTION};
 use sumi_rt::{
     MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, handle_close, wait_async,
@@ -7,6 +8,7 @@ use sumi_rt::{
 #[derive(Clone, Copy, Debug)]
 pub struct TrayFrame {
     pub count: usize,
+    pub progress: Option<u8>,
     pub hover: bool,
     pub confirm: bool,
     pub token: u64,
@@ -66,6 +68,21 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
                         if k.kind == MOTION && k.code == LEAVE {
                             state.reset();
                         } else if let Some((x, y)) = k.position {
+                            if state.notice.is_some() || k.kind == BUTTON && k.code == 3 {
+                                if k.kind == BUTTON
+                                    && matches!(k.value, 0 | 1)
+                                    && let Some(m) = state.notice_button(
+                                        k.code,
+                                        k.value == 1,
+                                        (0..TRAY_WIDTH as i32).contains(&x)
+                                            && (0..HEIGHT as i32).contains(&y),
+                                    )
+                                {
+                                    channel_write(h, &m.encode().map_err(|_| BAD_MESSAGE)?, &[])
+                                        .map_err(from_error)?;
+                                }
+                                continue;
+                            }
                             state.motion(x, y);
                             if k.kind == BUTTON
                                 && matches!(k.value, 0 | 1)
@@ -124,6 +141,7 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
                         state.revision(),
                         TrayFrame {
                             count: state.rows.len(),
+                            progress: state.notice.as_ref().and_then(|p| p.notice.progress),
                             hover: state.hover.is_some(),
                             confirm: state.confirm.is_some(),
                             token: state.rows.first().map_or(0, |p| p.0),
@@ -158,6 +176,15 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
                     return Err(BAD_MESSAGE);
                 }
                 sender = Some(info.stamp);
+                if b[..info.bytes as usize].starts_with(b"SN01") {
+                    match N::decode(&b[..info.bytes as usize]).map_err(|_| BAD_MESSAGE)? {
+                        N::Display(preview) => state.display(preview),
+                        N::Quiet(q) => state.quiet = q,
+                        _ => return Err(BAD_MESSAGE),
+                    }
+                    dirty = true;
+                    continue;
+                }
                 let Message::Snapshot(rows) =
                     Message::decode(&b[..info.bytes as usize]).map_err(|_| BAD_MESSAGE)?
                 else {

@@ -19,11 +19,12 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         };
         sumi_shell::guest::tray_host(h, |e| {
-            let mut b = [0; 11];
+            let mut b = [0; 12];
+            b[11] = e.progress.unwrap_or(255);
             b[0] = e.count as u8;
             b[1] = e.hover as u8;
             b[2] = e.confirm as u8;
-            b[3..].copy_from_slice(&e.token.to_le_bytes());
+            b[3..11].copy_from_slice(&e.token.to_le_bytes());
             sumi_rt::channel_write(out, &b, &[]).map_err(sumi_proto::from_error)
         })
     } else if std::os::sumi::startup::names()

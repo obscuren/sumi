@@ -10,10 +10,10 @@ use sumi_proto::app::{
 #[derive(Default)]
 pub(super) struct Actions {
     pub exports: BTreeMap<Instance, Exports>,
-    calls: BTreeMap<u64, (Instance, Method)>,
+    pub(super) calls: BTreeMap<u64, (Instance, Method)>,
     replies: BTreeMap<u64, (Message, Option<OwnedHandle>)>,
 }
-fn send(h: Handle, m: Message, doc: Option<OwnedHandle>) -> Result<(), Error> {
+pub(super) fn send(h: Handle, m: Message, doc: Option<OwnedHandle>) -> Result<(), Error> {
     let mut b = vec![0; MAX];
     let n = m.encode(&mut b).map_err(|_| Error::Invalid)?;
     if m.handles() != usize::from(doc.is_some()) {
@@ -251,6 +251,9 @@ impl Driver {
     ) -> Result<(), Error> {
         let action = self.actions.calls.remove(&id);
         let response = self.actions.replies.remove(&id);
+        if serial == 0 {
+            return Ok(());
+        }
         if action.is_some() && code == Code::Handled {
             let Some((mut m, d)) = response else {
                 return self.answer(serial, instance, Code::Uncertain);

@@ -92,6 +92,19 @@ impl Tray {
             theme,
         };
         b.field(Rect::new(0, 4, TRAY_WIDTH, 22), true, false);
+        if let Some(p) = &self.notice {
+            let v = &p.notice;
+            let name = format!("{} · {}", p.source, v.title);
+            b.label(Rect::new(6, 4, 148, 19), &name, true, false, false)?;
+            if let Some(progress) = v.progress {
+                let n = 148 * u32::from(progress) / 100;
+                b.canvas.fill(Rect::new(6, 22, n, 2), rgb(theme.seal));
+            }
+            return Ok(());
+        }
+        if self.quiet {
+            b.canvas.fill(Rect::new(155, 6, 2, 18), rgb(theme.ink));
+        }
         for (i, (token, item)) in self.rows.iter().enumerate() {
             if self.hover.is_some() && self.hover != Some(*token) {
                 continue;

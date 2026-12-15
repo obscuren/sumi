@@ -6,6 +6,7 @@ mod access;
 mod actions;
 use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
+mod notices;
 mod optional;
 mod programs;
 mod tray;
@@ -35,6 +36,7 @@ struct Driver {
     issuer: Handle,
     launcher: Option<programs::Launcher>,
     tray: tray::Registry,
+    inbox: appd::notices::Inbox,
     program_ticket: Option<(u64, u64, u64)>,
     owner: Stamp,
     view: Handle,
@@ -85,6 +87,7 @@ pub fn serve(issuer: Handle, root: Handle, view: Handle, parent: Handle) -> Resu
         issuer,
         launcher: None,
         tray: Default::default(),
+        inbox: appd::notices::Inbox::new(generation),
         program_ticket: None,
         owner,
         view,
@@ -270,6 +273,7 @@ impl Driver {
         Ok(ticket)
     }
     fn retire(&mut self, i: Instance) {
+        self.inbox.retire(i);
         self.tray.retire(i);
         self.actions.exports.remove(&i);
         self.access.retire(i);
@@ -278,6 +282,7 @@ impl Driver {
     }
     fn step(&mut self) -> Result<(), Error> {
         for expired in self.broker.expire(clock_get()) {
+            self.inbox.retire(expired);
             self.tray.retire(expired);
             self.actions.exports.remove(&expired);
             self.access.retire(expired);
@@ -321,14 +326,21 @@ impl Driver {
             {
                 self.cancel_optional();
             }
+            self.inbox
+                .protect(self.access.pending.is_some() || self.access.optional.is_some());
+            self.tray.notices(self.inbox.preview(clock_get()));
             let key = match port_wait(
                 raw(&self.port),
-                self.broker.deadline().unwrap_or(WAIT_FOREVER).min(
-                    self.access
-                        .optional
-                        .as_ref()
-                        .map_or(WAIT_FOREVER, |p| p.deadline),
-                ),
+                self.broker
+                    .deadline()
+                    .unwrap_or(WAIT_FOREVER)
+                    .min(self.inbox.deadline())
+                    .min(
+                        self.access
+                            .optional
+                            .as_ref()
+                            .map_or(WAIT_FOREVER, |p| p.deadline),
+                    ),
             ) {
                 Ok(p) => p.key,
                 Err(Error::TimedOut) => continue,
@@ -374,6 +386,11 @@ impl Driver {
             let mut lost = key & 1 == 1 || child.watch(raw(&self.port), false).is_err();
             match result {
                 Ok(Incoming::Lifecycle) => (),
+                Ok(Incoming::Notice(m, reply))
+                    if !lost && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
+                {
+                    self.post_notice(i, m, reply)
+                }
                 Ok(Incoming::Tray(m, reply))
                     if !lost && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
                 {

@@ -94,13 +94,36 @@ fn tray(mut c: Connection, start: Launch) -> Result<(), Error> {
     use sumi_app::activation::tray::Item;
     let mut d = Dispatcher::<()>::new(start);
     while d.poll().is_some() {}
-    c.register(
+    use sumi_app::activation::{actions::*, tray::Notice};
+    c.register_actions(
         &d,
         Intent::Login.bit() | Intent::Reopen.bit() | Intent::Quit.bit(),
+        vec![Method {
+            name: "show".into(),
+            arguments: vec![],
+            result: Type::Unit,
+            policy: Caller::User,
+        }],
     )?;
-    for expected in [Intent::Login, Intent::Reopen, Intent::Quit] {
+    for expected in [Intent::Login, Intent::Reopen, Intent::Action, Intent::Quit] {
         let deadline = deadline_after(35_000_000_000);
         let work = c.receive(deadline)?;
+        if expected == Intent::Action {
+            let a = c.invocation(work, deadline)?;
+            check(a.call.name == "show" && a.call.arguments.is_empty() && a.document.is_none())?;
+            c.complete_action(a.request, Value::Unit, None)?;
+            c.publish_tray_item(
+                Item {
+                    key: 1,
+                    label: "Meter opened".into(),
+                    icon: [
+                        0, 0x1f8, 0x204, 0x402, 0x801, 0x811, 0x821, 0x861, 0x402, 0x204, 0x1f8, 0,
+                    ],
+                },
+                deadline,
+            )?;
+            continue;
+        }
         check(work.intent == expected && work.transfer.is_none())?;
         if expected != Intent::Quit {
             let updated = expected == Intent::Reopen;
@@ -127,6 +150,21 @@ fn tray(mut c: Connection, start: Launch) -> Result<(), Error> {
             )?;
         }
         c.complete(work.request, Reply::Handled)?;
+        if expected == Intent::Reopen {
+            let mut item = Notice {
+                key: 3,
+                title: "Copy ready".into(),
+                detail: "Sample complete".into(),
+                progress: Some(40),
+                seconds: 20,
+                action: Some("ignored".into()),
+            };
+            check(c.post_notice(item.clone(), deadline).is_err())?;
+            item.action = Some("show".into());
+            c.post_notice(item.clone(), deadline)?;
+            item.progress = Some(100);
+            c.post_notice(item, deadline)?;
+        }
     }
     Ok(())
 }

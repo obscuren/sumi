@@ -255,6 +255,17 @@ session path separately before claiming the full B4 exit.
    stale grants and synthetic privilege escalation. Verify removal
    before acknowledgement.
 
+**C1 evidence.** The broker accepts four notices per owner and sixteen
+per session with 8 KiB aggregate payload, 32 history entries, one
+optional zero-argument action and a five-minute maximum lifetime. Quiet
+mode survives host replacement. Both desktop sizes and the second boots
+passed. Meter replaced 40% with 100%, rejected an undeclared method and
+received the registered action from a click before exiting. The preview
+shows sender, title and progress. The full history viewer is deferred.
+The focused suites passed 471 root, 382 desktop and 97 default window
+tests, strict client lint and both guest builds. Authenticated logout
+and cross-login isolation still need session verification.
+
 ## D. Integration
 
 1. [ ] Start the ordinary clients in distinct jobs on the isolated image.

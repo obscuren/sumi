@@ -149,6 +149,7 @@ pub(super) fn check(
     let programs_png = format!("screendump {} -f png", dir.join("programs.png").display());
     let filtered_png = format!("screendump {} -f png", dir.join("filtered.png").display());
     let tray_png = format!("screendump {} -f png", dir.join("tray.png").display());
+    let notice_png = format!("screendump {} -f png", dir.join("notice.png").display());
     let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
     let bar_ppm = format!("screendump {}", bar_path.display());
     let trusted = dir.join("consent.ppm");
@@ -1098,6 +1099,18 @@ pub(super) fn check(
             Expect {
                 tag: "appd",
                 text: "tray owner reopened and replaced item",
+            },
+            Expect {
+                tag: "appd",
+                text: "notice replaced with completed progress",
+            },
+            Monitor(&notice_png),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "notice invoked live action",
             },
             Monitor("mouse_button 2"),
             Pause(100),

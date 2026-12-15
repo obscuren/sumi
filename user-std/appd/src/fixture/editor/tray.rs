@@ -62,17 +62,18 @@ pub(in crate::fixture) fn exercise(
             if answer.result != ResultCode::Reset {
                 return Err(format!("tray host {answer:?}"));
             }
-            let next = || -> Check<(u8, bool, bool, u64)> {
+            let next = || -> Check<(u8, bool, bool, u64, u8)> {
                 let (stamp, b) = recv(raw(&report))?;
-                require(Owner::from(&stamp) == t.owner && b.len() == 11)?;
+                require(Owner::from(&stamp) == t.owner && b.len() == 12)?;
                 Ok((
                     b[0],
                     b[1] != 0,
                     b[2] != 0,
-                    u64::from_le_bytes(b[3..].try_into().unwrap()),
+                    u64::from_le_bytes(b[3..11].try_into().unwrap()),
+                    b[11],
                 ))
             };
-            let (n, _, _, found) = next()?;
+            let (n, _, _, found, _) = next()?;
             require(n == 1 && found != 0)?;
             if serial == 2 {
                 token = found;
@@ -82,9 +83,12 @@ pub(in crate::fixture) fn exercise(
                 let _ = debug_write(log, "replacement tray host rediscovered item");
                 let mut hovered = false;
                 let mut updated = false;
+                let mut replacement = 0;
+                let mut displayed = false;
+                let mut opened = false;
                 let mut confirmed = false;
                 loop {
-                    let (count, hover, confirm, id) = next()?;
+                    let (count, hover, confirm, id, progress) = next()?;
                     if count == 0 {
                         require(confirmed)?;
                         break;
@@ -96,10 +100,20 @@ pub(in crate::fixture) fn exercise(
                     if id != token && !updated {
                         require(hovered)?;
                         updated = true;
+                        replacement = id;
                         let _ = debug_write(log, "tray owner reopened and replaced item");
                     }
-                    if confirm && !confirmed {
+                    if progress == 100 && !displayed {
                         require(updated)?;
+                        displayed = true;
+                        let _ = debug_write(log, "notice replaced with completed progress");
+                    }
+                    if displayed && id != replacement && !opened {
+                        opened = true;
+                        let _ = debug_write(log, "notice invoked live action");
+                    }
+                    if confirm && !confirmed {
+                        require(opened)?;
                         confirmed = true;
                         let _ = debug_write(log, "tray quit confirmation shown");
                     }

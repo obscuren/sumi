@@ -17,6 +17,7 @@ impl Host {
 #[derive(Default)]
 pub(super) struct Registry {
     host: Option<Host>,
+    displayed: Option<u64>,
     entries: Tray,
     pending: std::collections::BTreeSet<u64>,
 }
@@ -24,6 +25,21 @@ fn send(h: Handle, m: M) -> Result<(), Error> {
     channel_write(h, &m.encode().map_err(|_| Error::Invalid)?, &[])
 }
 impl Registry {
+    pub(super) fn notices(&mut self, preview: Option<&sumi_exchange::notice::Preview>) {
+        let token = preview.map(|p| p.token);
+        if self.displayed == token {
+            return;
+        }
+        if let Some(h) = &self.host
+            && let Ok(b) = sumi_exchange::notice::Message::Display(preview.cloned()).encode()
+        {
+            if channel_write(raw(&h.h), &b, &[]).is_err() {
+                self.host = None;
+            } else {
+                self.displayed = token;
+            }
+        }
+    }
     fn publish(&mut self) {
         if let Some(h) = &self.host
             && send(raw(&h.h), M::Snapshot(self.entries.snapshot())).is_err()
@@ -82,6 +98,15 @@ impl Driver {
             h: transfer.ok_or(Error::Invalid)?,
         };
         host.arm(raw(&self.port))?;
+        if self.inbox.is_quiet() {
+            let q = sumi_exchange::notice::Message::Quiet(true)
+                .encode()
+                .map_err(|_| Error::Invalid)?;
+            if channel_write(raw(&host.h), &q, &[]).is_err() {
+                return self.answer(serial, 0, Code::Failed);
+            }
+        }
+        self.tray.displayed = None;
         self.tray.host = Some(host);
         self.tray.publish();
         self.answer(serial, 0, Code::Reset)
@@ -98,6 +123,13 @@ impl Driver {
         };
         if Owner::from(&stamp) != h.owner || transfer.is_some() {
             return Err(Error::AccessDenied);
+        }
+        if b[..n].starts_with(b"SN01") {
+            let m = sumi_exchange::notice::Message::decode(&b[..n]).map_err(|_| Error::Invalid)?;
+            self.notice_event(m);
+            h.arm(raw(&self.port))?;
+            self.tray.host = Some(h);
+            return Ok(());
         }
         let (token, intent) = match M::decode(&b[..n]).map_err(|_| Error::Invalid)? {
             M::Activate(token) => (token, Intent::Reopen),

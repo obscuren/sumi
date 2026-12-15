@@ -3,6 +3,7 @@
 //! Tickets remain charged until the waiting caller takes its outcome.
 pub mod actions;
 pub mod exchange;
+pub mod notices;
 #[cfg(target_os = "sumi")]
 pub mod picker;
 pub mod policy;

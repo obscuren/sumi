@@ -212,6 +212,10 @@ description="Double an integer"
 arguments=["integer"]
 result="integer"
 caller="user"
+[actions.show]
+description="Show progress"
+arguments=[]
+caller="user"
 [actions.ignored]
 description="Not registered"
 arguments=[]
