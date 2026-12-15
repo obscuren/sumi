@@ -2,6 +2,7 @@
 //! No console connection, mark ticket or borrow is ever installed there.
 use super::*;
 use sumi_proto::screen::Input;
+use sumi_proto::window::watch::Watch;
 use sumi_proto::window::{SeatInput, SeatState};
 
 pub const DESKTOP: u8 = 6;
@@ -9,6 +10,8 @@ pub const DESKTOP: u8 = 6;
 #[derive(Default)]
 pub(super) struct Desktop {
     live: bool,
+    stopping: bool,
+    watch: Option<(u64, Watch)>,
     pub(super) previous: u8,
     epoch: u64,
     changed: bool,
@@ -16,6 +19,27 @@ pub(super) struct Desktop {
 }
 
 impl State {
+    pub fn stopping(&self) -> bool {
+        self.desktop.stopping
+    }
+    /// A frame stamped with the replacement epoch proves windowd
+    /// processed the withdrawal. Until then keep the warning visible.
+    pub fn received_frame(&mut self, epoch: u64) {
+        if self.desktop.epoch == epoch {
+            self.desktop.stopping = false
+        }
+    }
+    pub fn watch(&self) -> Option<Watch> {
+        self.desktop.watch.map(|(_, w)| w)
+    }
+    pub fn stop_owner(&mut self, conn: u64) {
+        if self.desktop.watch.is_some_and(|(id, _)| id == conn) {
+            self.reset_desktop()
+        }
+    }
+    pub(super) fn begin_watch(&mut self, owner: u64, w: Watch) {
+        self.desktop.watch = Some((owner, w));
+    }
     pub fn has_desktop(&self) -> bool {
         self.desktop.live
     }
@@ -52,6 +76,7 @@ impl State {
         self.has_desktop().then_some(SeatState {
             epoch: self.desktop.epoch,
             foreground,
+            watch: self.watch(),
             enabled: foreground && !self.boxed(DESKTOP) && !self.reviewing(),
         })
     }
@@ -86,6 +111,10 @@ impl State {
         let d = &mut self.desktop;
         // Zero after exhaustion is invalid on the wire and forces retirement.
         d.epoch = d.epoch.checked_add(1).unwrap_or(0);
+        if d.watch.take().is_some() {
+            d.stopping = true;
+            self.out.push(Action::Row)
+        }
         d.input.clear();
         d.changed = true;
     }

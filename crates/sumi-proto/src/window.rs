@@ -197,9 +197,10 @@ message!(AttachedDesktop, 0x840, false, 2, {
     && v.red_shift != v.green_shift
     && v.red_shift != v.blue_shift
     && v.green_shift != v.blue_shift);
+pub mod watch;
 message!(SeatState, 0x841, true, 0, {
-    epoch: u64, foreground: bool, enabled: bool
-}, v => v.epoch != 0 && (!v.enabled || v.foreground));
+    epoch: u64, foreground: bool, enabled: bool, watch:Option<watch::Watch>
+}, v => v.epoch != 0 && (!v.enabled || v.foreground) && (v.enabled || v.watch.is_none()));
 message!(SeatInput, 0x842, true, 0, { epoch: u64, input: Input }, v => v.epoch != 0);
 message!(SeatDamage, 0x843, true, 0, {
     epoch: u64, submission: u64, damage: Damage

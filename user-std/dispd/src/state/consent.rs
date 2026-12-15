@@ -1,6 +1,7 @@
 //! Protected review, drawn from the broker's checked request. Geometry
 //! used for hit testing is exactly the geometry used to paint buttons.
 use super::*;
+use sumi_proto::window::watch::{CAPTURE, ReviewWatch, Watch};
 #[cfg(test)]
 mod tests;
 use sumi_glyphs::{GlyphCache, fill};
@@ -24,6 +25,7 @@ const SAVE: Buttons = &[LABELS[0], ("Save (S)", Choice::Once, 0x16)];
 const REPLACE: Buttons = &[LABELS[0], ("Replace (R)", Choice::Once, 0x15)];
 pub struct Consent {
     pub token: Token,
+    watch: Option<(u64, Watch)>,
     lines: Vec<String>,
     buttons: Vec<Rect>,
     labels: Buttons,
@@ -171,6 +173,7 @@ impl Consent {
             .collect();
         Some(Self {
             token,
+            watch: None,
             labels,
             lines,
             buttons,
@@ -279,6 +282,36 @@ impl State {
     pub fn review(&mut self, q: Review<'_>, cell: (u32, u32)) -> Result<(), Status> {
         self.present_review(Consent::new(q, self.whole(), cell))
     }
+    pub fn review_watch(
+        &mut self,
+        conn: u64,
+        q: ReviewWatch,
+        cell: (u32, u32),
+    ) -> Result<(), Status> {
+        let token = Token {
+            session: q.session,
+            number: q.number,
+        };
+        let action = if q.watch.operation == CAPTURE {
+            "Capture the contents of one window"
+        } else {
+            "Run commands allowed by one window"
+        };
+        let lines = vec![
+            "Sensitive access".into(),
+            String::new(),
+            action.into(),
+            format!("Requester   {}", q.requester),
+            format!("Target      {}", q.destination),
+            format!("Window {} to window {}", q.watch.owner, q.watch.target),
+            String::new(),
+            "Stop with Ctrl+Alt+Esc or by switching consoles".into(),
+        ];
+        let mut form =
+            Consent::layout(token, lines, self.whole(), cell, &LABELS[..3]).ok_or(UNSUPPORTED)?;
+        form.watch = Some((conn, q.watch));
+        self.present_review(Some(form))
+    }
     pub fn picker(&mut self, q: Pick<'_>, cell: (u32, u32)) -> Result<(), Status> {
         self.present_review(Consent::picker(q, self.whole(), cell))
     }
@@ -298,6 +331,11 @@ impl State {
     pub fn end_review(&mut self, choice: Choice) {
         if let Some(review) = self.consent.take() {
             self.reset_desktop();
+            if choice == Choice::Once
+                && let Some((id, w)) = review.watch
+            {
+                self.begin_watch(id, w)
+            }
             self.out.push(Action::Consent {
                 token: review.token,
                 choice,

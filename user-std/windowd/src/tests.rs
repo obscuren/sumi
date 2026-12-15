@@ -153,6 +153,7 @@ fn seeded_incremental_pixels_match_full_reconstruction() {
 
 fn state(epoch: u64, enabled: bool) -> SeatState {
     SeatState {
+        watch: None,
         epoch,
         foreground: enabled,
         enabled,

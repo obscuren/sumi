@@ -93,6 +93,7 @@ impl Presentation {
                 fb,
                 pitch,
                 width,
+                visible_rows,
                 scratch,
             } = target;
             let row_bytes = width
@@ -108,14 +109,15 @@ impl Presentation {
             // A narrow rectangle must never fetch the gaps between rows.
             // Contiguous strips retain the single-read full repaint path.
             let span = r.w as usize;
-            let len = count * span;
+            let visible = count.min(visible_rows.saturating_sub(start));
+            let len = visible * span;
             scratch.resize(len, 0);
             // SAFETY: exactly len initialized u32 words, exclusively borrowed
             // until the kernel finishes the read. All bit patterns are valid.
             let bytes = unsafe {
                 std::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<u8>(), len * 4)
             };
-            if span == width {
+            if span == width && visible != 0 {
                 read((start * width * 4) as u64, bytes)?;
                 self.read_bytes += bytes.len() as u64;
             } else {
@@ -124,7 +126,7 @@ impl Presentation {
                     self.read_bytes += b.len() as u64;
                 }
             }
-            for row in 0..count {
+            for row in 0..visible {
                 let dst = (start + row) * pitch;
                 let src = row * span;
                 fb.get_mut(dst + x..dst + end)
@@ -152,6 +154,7 @@ impl Presentation {
     }
 }
 pub struct Target<'a> {
+    pub visible_rows: usize,
     pub fb: &'a mut [u32],
     pub pitch: usize,
     pub width: usize,
@@ -195,11 +198,42 @@ mod tests {
         }
     }
     #[test]
+    fn trusted_row_and_padding_remain_untouched() {
+        let mut p = Presentation::default();
+        p.submit(frame(), 4, 3, 1).unwrap();
+        let mut fb = [42; 18];
+        let state = SeatState {
+            epoch: 1,
+            foreground: true,
+            enabled: true,
+            watch: None,
+        };
+        p.step(
+            &state,
+            Target {
+                fb: &mut fb,
+                pitch: 6,
+                width: 4,
+                visible_rows: 2,
+                scratch: &mut vec![],
+            },
+            |_, b| {
+                b.fill(0);
+                Ok(())
+            },
+            || 1,
+        )
+        .unwrap();
+        assert_eq!((p.read_bytes, p.written_bytes), (16, 16));
+        assert_eq!(&fb[12..], &[42; 6]);
+    }
+    #[test]
     fn padded_rows_and_epoch_changes() {
         let mut p = Presentation::default();
         let mut fb = [42; 24];
         let mut scratch = vec![];
         let state = SeatState {
+            watch: None,
             epoch: 1,
             foreground: true,
             enabled: true,
@@ -215,6 +249,7 @@ mod tests {
                     fb: &mut fb,
                     pitch: 6,
                     width: 4,
+                    visible_rows: 3,
                     scratch: &mut scratch
                 },
                 |offset, b| {
@@ -247,6 +282,7 @@ mod tests {
                     fb: &mut fb,
                     pitch: 1920,
                     width: 1920,
+                    visible_rows: 100,
                     scratch: &mut scratch,
                 },
                 |_, b| {

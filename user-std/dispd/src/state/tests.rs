@@ -625,6 +625,7 @@ fn prompt_interrupts_a_submission_and_lost_button_is_reset() {
         &state,
         Target {
             fb: &mut [],
+            visible_rows: 0,
             pitch: W as usize,
             width: W as usize,
             scratch: &mut vec![],

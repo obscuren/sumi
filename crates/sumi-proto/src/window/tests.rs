@@ -110,6 +110,7 @@ fn golden_fields_and_envelopes() {
     );
     check!(
         SeatState {
+            watch: None,
             epoch: 1,
             foreground: true,
             enabled: false
@@ -117,7 +118,7 @@ fn golden_fields_and_envelopes() {
         0x841,
         0,
         0,
-        [1, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
     );
     check!(
         SeatInput {

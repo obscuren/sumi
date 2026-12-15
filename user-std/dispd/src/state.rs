@@ -339,7 +339,10 @@ impl State {
     /// the last row. Trusted prompts always reclaim it.
     pub fn row_hidden(&self) -> bool {
         if self.front == DESKTOP {
-            return self.desktop_state().is_some_and(|s| s.enabled);
+            return self
+                .desktop_state()
+                .is_some_and(|s| s.enabled && s.watch.is_none())
+                && !self.stopping();
         }
         self.screen(self.front)
             .is_some_and(|s| s.borrow.is_some() && s.boxes.is_empty())
@@ -542,6 +545,16 @@ impl State {
             return;
         }
         self.mods.update(e.code, e.value);
+        let chord = sumi_proto::screen::mods::CTRL | sumi_proto::screen::mods::ALT;
+        if e.value == 1
+            && e.code == crate::keys::usage::ESCAPE
+            && self.mods.bits() & chord == chord
+            && self.watch().is_some()
+        {
+            self.hold(e.code, None);
+            self.reset_desktop();
+            return;
+        }
         match e.value {
             1 => {
                 if let Some(own) = own_key(e.code, self.mods.bits(), self.config.crash_key) {

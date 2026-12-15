@@ -266,6 +266,18 @@ The focused suites passed 471 root, 382 desktop and 97 default window
 tests, strict client lint and both guest builds. Authenticated logout
 and cross-login isolation still need session verification.
 
+**C2a evidence.** The private seat carries at most one approved
+operation and an exact generation and launch pair. The display offers
+no persistent choice. It draws its own stop instruction and clips
+presentation above it. Ctrl+Alt+Esc, a lost requester, device loss, a
+console switch or a protected prompt withdraws access. The stopping
+warning remains until the window server submits a frame for the new
+epoch. No client operation is enabled in this commit. Tests passed
+for denial, held keys, stale frames and clipped output without a shell.
+The focused suites passed 472 root, 386 desktop and 97 default window
+tests, strict client lint, both release builds and the desktop-off and
+fault boots.
+
 ## D. Integration
 
 1. [ ] Start the ordinary clients in distinct jobs on the isolated image.

@@ -42,7 +42,7 @@ impl Seat {
         w: u32,
         h: u32,
         epoch: u64,
-    ) -> Result<(), Status> {
+    ) -> Result<u64, Status> {
         let mut handles = [Handle(0); MSG_MAX_HANDLES];
         let mut info = MsgInfo::default();
         channel_read(self.end.0, buf, &mut handles, &mut info).map_err(from_error)?;
@@ -51,8 +51,11 @@ impl Seat {
             return Err(BAD_MESSAGE);
         }
         let msg = SeatDamage::decode(buf.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?)?;
+        let submitted = msg.epoch;
         self.copy.submit(msg, w, h, epoch)?;
-        wait_async(self.end.0, SIG_READABLE | SIG_PEER_CLOSED, port, self.key).map_err(from_error)
+        wait_async(self.end.0, SIG_READABLE | SIG_PEER_CLOSED, port, self.key)
+            .map_err(from_error)?;
+        Ok(submitted)
     }
 }
 impl Display {
@@ -158,18 +161,19 @@ impl Display {
             return;
         };
         let epoch = self.state.desktop_state().unwrap().epoch;
-        if p.data[1] & u64::from(SIG_PEER_CLOSED) != 0
-            || seat
-                .read(
-                    &mut self.buf,
-                    self.port,
-                    self.width,
-                    self.info.height,
-                    epoch,
-                )
-                .is_err()
-        {
+        if p.data[1] & u64::from(SIG_PEER_CLOSED) != 0 {
             self.retire();
+            return;
+        }
+        match seat.read(
+            &mut self.buf,
+            self.port,
+            self.width,
+            self.info.height,
+            epoch,
+        ) {
+            Ok(frame) => self.state.received_frame(frame),
+            Err(_) => self.retire(),
         }
     }
     /// Run one strip only after draining switch and prompt work. A zero
@@ -201,6 +205,11 @@ impl Display {
             &state,
             Target {
                 fb: self.fb,
+                visible_rows: if state.watch.is_some() || self.state.stopping() {
+                    self.height as usize
+                } else {
+                    self.info.height as usize
+                },
                 pitch: self.info.stride as usize,
                 width: self.width as usize,
                 scratch: &mut self.scratch,

@@ -99,6 +99,31 @@ impl Row {
 /// The row for `state`, the host name and the clock text ([`clock`]).
 pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
     let front = state.front();
+    if front == crate::state::DESKTOP
+        && !state.reviewing()
+        && state.desktop_state().is_some_and(|s| s.enabled)
+    {
+        if let Some(w) = state.watch() {
+            let operation = if w.operation == sumi_proto::window::watch::CAPTURE {
+                "Capture"
+            } else {
+                "Automation"
+            };
+            return Row {
+                left: vec![
+                    Span::front("Ctrl+Alt+Esc to stop"),
+                    Span::plain(format!(" {operation}   {} -> {}", w.owner, w.target), SEAL),
+                ],
+                right: vec![],
+            };
+        }
+        if state.stopping() {
+            return Row {
+                left: vec![Span::front("Stopping sensitive access")],
+                right: vec![],
+            };
+        }
+    }
     let mut left = vec![Span::plain("■", SEAL)];
     left.push(Span::plain(
         match state.mark(front) {

@@ -99,6 +99,7 @@ fn run(
     let mut hub = hub::Hub::new(port, log, layout.generation);
     let mut server = sumi_rt::serve::Server::new(port, _outgoing.ok_or(Error::Invalid)?)?;
     let mut seat = SeatState {
+        watch: None,
         epoch: 0,
         foreground: false,
         enabled: false,

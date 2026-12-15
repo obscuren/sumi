@@ -33,6 +33,86 @@ fn single_file_page_never_offers_a_second_selection() {
     assert!(labels.contains(&NEXT));
     assert!(!labels.contains(&OPEN[2]));
 }
+fn watch_form(s: &mut State) {
+    let q = ReviewWatch {
+        session: 33,
+        number: 4,
+        watch: Watch {
+            operation: CAPTURE,
+            generation: 2,
+            owner: 7,
+            target: 8,
+        },
+        requester: "org.sumi.reader".into(),
+        destination: "org.sumi.editor".into(),
+    };
+    s.review_watch(55, q, (8, 16)).unwrap();
+    assert!(s.watch().is_none());
+    s.take();
+    s.sent_state();
+    s.review_view().unwrap().arm(5);
+}
+#[test]
+fn denial_and_remember_never_start_capture() {
+    let mut s = start();
+    watch_form(&mut s);
+    key(&mut s, 0x15, 1);
+    assert!(s.reviewing());
+    key(&mut s, 0x15, 0);
+    key(&mut s, 7, 1);
+    assert!(!s.reviewing());
+    assert!(s.watch().is_none());
+    assert!(s.row_hidden());
+}
+#[test]
+fn trusted_stop_survives_without_any_shell() {
+    let mut s = start();
+    watch_form(&mut s);
+    key(&mut s, 0x12, 1);
+    assert_eq!(s.watch().unwrap().target, 8);
+    assert!(s.take().contains(&Action::Row));
+    assert!(!s.row_hidden());
+    assert!(
+        crate::status::row(&s, "", "")
+            .left_text()
+            .contains("Ctrl+Alt+Esc")
+    );
+    let epoch = s.pending_state().unwrap().epoch;
+    s.sent_state();
+    key(&mut s, 0x12, 0);
+    for code in [0xe0, 0xe2, 0x29] {
+        key(&mut s, code, 1)
+    }
+    assert!(s.watch().is_none());
+    let revoked = s.pending_state().unwrap();
+    assert!(revoked.epoch > epoch && revoked.watch.is_none());
+    s.sent_state();
+    for code in [0x29, 0xe2, 0xe0] {
+        key(&mut s, code, 0)
+    }
+    assert!(s.take_input().is_none());
+    s.received_frame(epoch);
+    assert!(!s.row_hidden());
+    s.received_frame(revoked.epoch);
+    assert!(s.row_hidden());
+}
+#[test]
+fn loss_of_seat_or_requester_withdraws_approval() {
+    for reason in 0..4 {
+        let mut s = start();
+        watch_form(&mut s);
+        key(&mut s, 0x12, 1);
+        s.stop_owner(54);
+        assert!(s.watch().is_some());
+        match reason {
+            0 => s.stop_owner(55),
+            1 => s.device_lost(),
+            2 => s.switch(1, 20),
+            _ => s.review(review(), (8, 16)).unwrap(),
+        }
+        assert!(s.pending_state().unwrap().watch.is_none());
+    }
+}
 fn review() -> Review<'static> {
     Review {
         token: Token {

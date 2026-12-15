@@ -618,6 +618,7 @@ impl Handler for Display {
     }
 
     fn closed(&mut self, conn: u64) {
+        self.state.stop_owner(conn);
         if self.review.as_ref().is_some_and(|p| p.conn == conn) {
             self.review = None;
             self.state.cancel_review();
