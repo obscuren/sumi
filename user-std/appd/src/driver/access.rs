@@ -237,14 +237,21 @@ impl Driver {
             code: r.code,
         };
         let until = deadline_after(STARTUP);
-        let narrow = own(ns::derive(self.view, &[], &[], quota_create(64)?, until)
-            .map_err(|_| Error::AccessDenied)?);
+        let data = self.access.policy.list().map(|_| self.access.dir.as_path());
+        let (narrow, scratch) = crate::files::view(
+            self.view,
+            self.root,
+            &entry.location.directory,
+            data,
+            &subject.installation,
+            until,
+        )?;
         let window = (!matches!(
             ticket.startup.map(|p| p.event),
             Some(sumi_proto::app::Event::Context(Intent::Login))
         ))
         .then_some((self.view, bits));
-        let child = ChildJob::start(
+        let mut child = ChildJob::start(
             self.parent,
             program,
             &entry.manifest.application.executable,
@@ -253,6 +260,7 @@ impl Driver {
             ticket,
             &mut self.broker,
         )?;
+        child.scratch = Some(scratch);
         child.watch(raw(&self.port), true)?;
         self.access.live.insert(
             ticket.instance,

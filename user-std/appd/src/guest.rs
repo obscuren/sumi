@@ -39,6 +39,7 @@ pub struct ChildJob {
     channel: OwnedHandle,
     pub instance: Instance,
     pub owner: Owner,
+    pub scratch: Option<crate::files::Scratch>,
 }
 impl ChildJob {
     pub fn start(
@@ -116,6 +117,7 @@ impl ChildJob {
             channel,
             instance: ticket.instance,
             owner,
+            scratch: None,
         };
         broker
             .bind(ticket.instance, owner)

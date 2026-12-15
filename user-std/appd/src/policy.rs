@@ -152,6 +152,10 @@ impl Policy {
     pub fn pending(&self, id: Review) -> Option<(&Check, &Rights)> {
         self.reviews.get(&id).map(|p| (&p.check, &p.missing))
     }
+    pub fn storage_lost(&mut self) {
+        self.choices = None;
+        self.cancel_all()
+    }
     pub fn cancel_all(&mut self) {
         self.reviews.clear()
     }

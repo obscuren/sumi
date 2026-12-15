@@ -108,11 +108,28 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
         Ok(info.bytes as usize)
     };
     let mut b = [0; SIZE];
-    // Only the verified Snow installation was saved by the first session.
-    for (serial, expected) in [(4, GEOMETRY | OVERLAY), (7, OVERLAY)] {
+    // Enumeration order is never authority. Locate Snow from its record.
+    let mut index = None;
+    for n in 0..16 {
+        let serial = 4 + n;
+        let len = Query {
+            serial,
+            op: Operation::List(n as u16),
+        }
+        .encode(&mut b)
+        .map_err(err)?;
+        let len = exchange(&mut b, len)?;
+        let r = Record::decode(&b[..len]).map_err(err)?;
+        if r.directory == "Snow.app" {
+            index = Some(n as u16);
+            break;
+        }
+    }
+    let index = index.ok_or("no Snow record")?;
+    for (serial, expected) in [(20, GEOMETRY | OVERLAY), (23, OVERLAY)] {
         let n = Query {
             serial,
-            op: Operation::List(0),
+            op: Operation::List(index),
         }
         .encode(&mut b)
         .map_err(err)?;
@@ -125,10 +142,10 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
                 && r.live == expected
                 && r.denied == 0,
         )?;
-        if serial == 4 {
-            for (number, expected) in [(5, ResultCode::Stale), (6, ResultCode::Reset)] {
+        if serial == 20 {
+            for (number, expected) in [(21, ResultCode::Stale), (22, ResultCode::Reset)] {
                 let mut id = r.identity;
-                if number == 5 {
+                if number == 21 {
                     id.code[0] ^= 1
                 }
                 let mut buf = [0; SIZE];
@@ -145,7 +162,7 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
         }
     }
     let n = Open {
-        serial: 8,
+        serial: 24,
         target: instance,
         directory: "Snow.app",
         intent: Intent::Reopen,
@@ -155,7 +172,7 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
     let n = exchange(&mut b, n)?;
     let answer = Answer::decode(&b[..n]).map_err(err)?;
     require(
-        answer.serial == 8 && answer.instance == instance && answer.result == ResultCode::Handled,
+        answer.serial == 24 && answer.instance == instance && answer.result == ResultCode::Handled,
     )
 }
 // init launches this isolated disposable test issuer as UID zero.
@@ -173,7 +190,15 @@ fn restored(root: Handle) -> Result<bool, String> {
     catalogue.scan(Origin::Home, root, until).map_err(err)?;
     let loc = Location::new(Origin::Home, "Snow.app").map_err(err)?;
     let entry = catalogue.get(&loc).map_err(err)?;
-    let rec = registry.get(&loc).ok_or("lost installation")?;
+    let Some(rec) = registry.get(&loc) else {
+        return Ok(false);
+    };
+    let state = rec
+        .installation
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    require(fs::read(dir.join(format!("state-{state}/identity"))).map_err(err)? == b"bin/snow")?;
     let set = pin_static(root, entry, 8 << 20, until).map_err(err)?;
     require(rec.manifest == set.source() && rec.code == set.digest())?;
     let rights = Rights::from([Scope::Overlay, Scope::Geometry(None)]);
@@ -344,7 +369,14 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     }
     fs::write(&exe, &source).map_err(err)?;
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    let resources = format!("{dir}/resources");
+    fs::create_dir(&resources).map_err(err)?;
+    let icon = format!("{resources}/icon");
+    fs::write(&icon, b"original").map_err(err)?;
     issuer_test(log, view, raw(&root), parent, "Notes.app", false)?;
+    require(fs::read(&icon).map_err(err)? == b"original")?;
+    fs::remove_file(icon).map_err(err)?;
+    fs::remove_dir(resources).map_err(err)?;
     let snow = format!("{path}/Snow.app");
     fs::create_dir(&snow).map_err(err)?;
     fs::create_dir(format!("{snow}/bin")).map_err(err)?;

@@ -23,8 +23,8 @@ use sumi_proto::{
 };
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, channel_read,
-    channel_write, clock_get, deadline_after, ns, port_create, port_wait, quota_create, random_get,
-    wait_async, wait_one,
+    channel_write, clock_get, deadline_after, port_create, port_wait, random_get, wait_async,
+    wait_one,
 };
 const ISSUER: u64 = 1;
 struct Driver {
@@ -156,6 +156,18 @@ impl Driver {
             self.registry
                 .install(entry, &set)
                 .map_err(|_| Code::Failed)?;
+            // Publish the installation before using its persistent state key.
+            if let Some(ledger) = self.access.policy.list()
+                && appd::policy::store::save(&self.access.dir, &self.registry, ledger).is_err()
+            {
+                self.cancel_optional();
+                if let Some(p) = self.access.pending.take() {
+                    self.broker.reject(p.ticket.instance, Outcome::Cancelled)
+                }
+                self.access.policy.storage_lost();
+                self.narrow(None);
+                return Err(Code::Failed);
+            }
         }
         let record = self.registry.get(&at).ok_or(Code::Stale)?;
         let program = set

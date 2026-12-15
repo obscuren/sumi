@@ -255,6 +255,21 @@ seven kurafsd and eight bundle tests. Clippy covered the protocol and
 host test targets. The RAM server binary requires the x86-64 Sumi build.
 Both cross-builds and the control boot passed.
 
+**D2a checkpoint.** Each new installation is recorded before its private
+state is exposed. The broker derives an empty namespace with data-only
+`/data`, fresh data-only `/tmp` and optional read-only `/resources`.
+Resources are untrusted data. A change to a resource cannot supply an
+executable object. Scratch cleanup is bounded to prevent an untrusted
+directory tree blocking the session. A pathological tree may leave an
+unmounted private directory until the RAM server exits.
+
+The 1280×800 guest and reboot checked missing ambient paths, read-only
+resources, fresh scratch, per-app markers and persisted Snow state.
+The D1 suites, broker and dispatcher tests and both cross-builds passed.
+Whole-home and traditional requests remain unavailable until the issuer
+can provide the actual user ceiling. No broker service account is a
+substitute for a user file grant.
+
 ## E. Typed actions and acceptance
 
 1. [ ] Bind discovery and invocation to explicit exports. Verify arguments,

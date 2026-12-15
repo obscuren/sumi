@@ -3,7 +3,7 @@
 mod consent;
 #[cfg(target_os = "sumi")]
 mod driver;
-#[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
+#[cfg(target_os = "sumi")]
 mod files;
 #[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
 mod fixture;

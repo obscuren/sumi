@@ -56,7 +56,48 @@ pub fn run() -> Result<(), Error> {
     let endpoint = startup::take("application").ok_or(Error::Invalid)?;
     let until = deadline_after(8_000_000_000);
     let (mut c, start) = Connection::start(endpoint, 0, until)?;
-    check(std::fs::read("/boot/bin/windowprobe").is_err() && std::fs::read_dir("/tmp").is_err())?;
+    use std::fs;
+    check(fs::read("/boot/bin/windowprobe").is_err())?;
+    for path in [
+        "/var/private/appd",
+        "/home",
+        "/sys",
+        "/dev",
+        "/admin",
+        "/applications",
+        "/svc",
+        "/etc",
+    ] {
+        check(fs::read_dir(path).is_err())?;
+    }
+    let exe = std::env::args().next().ok_or(Error::Invalid)?;
+    if exe.starts_with("bin/") {
+        check(
+            fs::read_dir("/tmp")
+                .map_err(|_| Error::Invalid)?
+                .next()
+                .is_none(),
+        )?;
+        fs::write("/tmp/this-run", b"ephemeral").map_err(|_| Error::Invalid)?;
+        check(fs::read("/data/../policy").is_err())?;
+        let path = "/data/identity";
+        if let Ok(previous) = fs::read(path) {
+            check(previous == exe.as_bytes())?
+        }
+        fs::write(path, exe.as_bytes()).map_err(|_| Error::Invalid)?;
+        if exe == "bin/notes" {
+            check(fs::read("/resources/icon").map_err(|_| Error::Invalid)? == b"original")?;
+            check(
+                fs::write("/resources/icon", b"bad").is_err()
+                    && fs::remove_file("/resources/icon").is_err()
+                    && fs::create_dir("/resources/new").is_err(),
+            )?;
+        } else {
+            check(fs::read_dir("/resources").is_err())?;
+        }
+    } else {
+        check(fs::read_dir("/tmp").is_err() && fs::read_dir("/data").is_err())?;
+    }
     let mut window = None;
     if start.reason == Intent::Launch {
         use std::os::sumi::handle::IntoRawHandle;
