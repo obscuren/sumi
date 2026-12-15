@@ -352,11 +352,35 @@ fn full_pool_recovery() {
         let addresses = copies(&p, &old);
         p.set_size(service, passwd, 0, t).unwrap();
         commit(&mut p, &mut t);
+        let retired = p.last_commit();
+        // Compare physical bytes and the pending key to the recovery
+        // horizon on every step, independently of private range progress.
+        let protected = |p: &P| {
+            let held = p.kept_roots().first().unwrap().commit < retired;
+            assert_eq!(
+                p.store.space().pending().contains_key(&(retired, old.addr)),
+                held
+            );
+            for &a in &addresses {
+                let at = a as usize * BLOCK;
+                let expected = if held { 4 } else { 0 };
+                assert!(
+                    p.store.disk().image()[at..at + BLOCK]
+                        .iter()
+                        .all(|&b| b == expected),
+                    "service block {a}, commit {}, protected {held}",
+                    p.last_commit()
+                );
+            }
+            held
+        };
+        assert!(protected(&p));
         let start = Instant::now();
         p.unlink(v, ROOT_OBJ, b"a", t).unwrap();
         commit(&mut p, &mut t);
         assert!(p.has_background_work());
         let mut p = reopen(p);
+        protected(&p);
         let mut batches = 0;
         let mut low = p.usage().free_blocks;
         let mut recovered = None;
@@ -369,9 +393,20 @@ fn full_pool_recovery() {
                 }
             }
             commit(&mut p, &mut t);
+            protected(&p);
             batches += 1;
             low = low.min(p.usage().free_blocks);
             assert!(batches < pages * 3, "no progress at {batches}");
+        }
+        // A fast private drain can now finish before the service write
+        // ages out. Require zeroes at the first eligible commit, with a
+        // hard bound on the wait at ten seconds per commit.
+        let drain_time = start.elapsed();
+        let mut wait = 0;
+        while protected(&p) {
+            assert!(wait < crate::ring::RECENT_SLOTS);
+            commit(&mut p, &mut t);
+            wait += 1;
         }
         assert!(
             !p.store
@@ -390,7 +425,7 @@ fn full_pool_recovery() {
             );
         }
         std::println!(
-            "pressure {mib}MiB large={} refill={} tiny={} pages={pages} low={low} batches={batches} first_write={recovered:?} elapsed={:?}",
+            "pressure {mib}MiB large={} refill={} tiny={} pages={pages} low={low} batches={batches} first_write={recovered:?} drain={drain_time:?} extra_commits={wait} elapsed={:?}",
             full.len(),
             refill.len(),
             tiny.len() + 192,

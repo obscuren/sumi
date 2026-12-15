@@ -1026,9 +1026,22 @@ guest tools, parser and server host suites. Engine and serving library
 and test Clippy checks passed with warnings denied.
 
 **Long-run checkpoint.** The original long run exposed the seed 2
-failure above. A shortened diagnostic replay with the fixed reclamation
-completed all five seeds. The complete release rerun with the original
-model checks is in progress. Leave this gate open until it finishes.
+failure above. The full fixed 512 MiB data model passed all five
+20,000-operation seeds, including every periodic check and reopen.
+
+The faster drain exposed a separate test assumption. The old test
+expected a retired service block to have been wiped by the end of the
+drain. On the fragmented 128 and 256 MiB pools the drain now took 8 and
+15 commits, down from 175 and 349 respectively. The recovery horizon
+still protected the service write. The revised test compares its pending
+key and every physical byte with the oldest retained generation on
+every step. The service bytes had to survive until eligibility and
+read as zero at the first eligible commit, 54 and 47 further commits
+respectively. Both runs passed with 3,468 and 6,155 free blocks at the
+measured lows, zero reservation overruns and zero fallbacks. Repeat with
+`cargo test --locked --offline --release -p sumi-kurafs tests::snapshot::quota::full_pool_recovery -- --ignored --exact --nocapture`.
+
+The remaining damage, power-cut and churn tests are in progress.
 
 The [operator guide](../../kura.md) covers the visible commands and
 limitations. See the [Stage 6 handoff](2026-12-14-sumi-phase10-followups.md)
