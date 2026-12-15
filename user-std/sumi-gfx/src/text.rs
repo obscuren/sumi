@@ -125,6 +125,21 @@ pub fn layout(text: &str, face: Face, size: u8, scale: u8) -> Result<Line, Error
 pub fn layout_primary(text: &str, face: Face, size: u8, scale: u8) -> Result<Line, Error> {
     layout_run(text, face, size, scale, false)
 }
+// Match the two Latin dead keys supplied by the initial keyboard layout.
+// Preserve the original cluster's byte offset and length for caret movement.
+fn accent(cluster: &str) -> Option<char> {
+    let mut chars = cluster.chars();
+    let base = chars.next()?;
+    let forms = match chars.next()? {
+        '\u{300}' => "àèìòùÀÈÌÒÙ",
+        '\u{301}' => "áéíóúÁÉÍÓÚ",
+        _ => return None,
+    };
+    if chars.next().is_some() {
+        return None;
+    }
+    forms.chars().nth("aeiouAEIOU".find(base)?)
+}
 fn layout_run(
     text: &str,
     face: Face,
@@ -164,7 +179,11 @@ fn layout_run(
     let cell = primary.metrics('M', size).advance_width.round().max(1.0);
     for (offset, cluster) in text.grapheme_indices(true) {
         let mut run = Vec::new();
-        for c in cluster.chars() {
+        let mut bytes = [0; 4];
+        let display = accent(cluster)
+            .map(|c| &*c.encode_utf8(&mut bytes))
+            .unwrap_or(cluster);
+        for c in display.chars() {
             if let Some(pair) = face.resolve(c, allow_fallback)? {
                 run.push(pair)
             } else {

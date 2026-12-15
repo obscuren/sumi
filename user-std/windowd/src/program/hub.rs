@@ -417,6 +417,7 @@ impl Hub {
             return;
         }
         let Some((_, mode)) = [
+            (0x1a, GALLERY),
             (0x12, PET),
             (0x1c, TILER),
             (0x0b, REMEMBERED),

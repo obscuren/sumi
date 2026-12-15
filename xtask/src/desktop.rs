@@ -3,6 +3,7 @@ use super::*;
 mod evidence;
 mod extensions;
 mod faults;
+mod gallery;
 mod layers;
 mod policy;
 pub(super) use faults::faults;
@@ -89,6 +90,12 @@ pub(super) fn check(
             tag: "",
             text: "sumi-test-password",
         },
+        ExpectAtLeast {
+            tag: "job",
+            text: "kernel heap,",
+            min: 91_648,
+            warn: None,
+        },
         Seen {
             tag: "logind",
             text: "5 session slots reserved",
@@ -151,6 +158,14 @@ pub(super) fn check(
         "screendump {} -f png",
         dir.join("window-menu.png").display()
     );
+    let gallery_paths =
+        ["gallery", "gallery-nl", "gallery-2x"].map(|s| dir.join(format!("{s}.ppm")));
+    let gallery_shots = gallery_paths
+        .each_ref()
+        .map(|p| format!("screendump {}", p.display()));
+    let gallery_png = gallery_paths
+        .each_ref()
+        .map(|p| format!("screendump {} -f png", p.with_extension("png").display()));
     let extension_paths = ["perch", "perch-right", "tile"].map(|s| dir.join(format!("{s}.ppm")));
     let extension_shots = extension_paths
         .each_ref()
@@ -592,6 +607,7 @@ pub(super) fn check(
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
         extensions::steps(&mut steps, &extension_shots);
+        gallery::steps(&mut steps, &gallery_shots, &gallery_png);
         steps.extend([
             Await {
                 tag: "appd",
@@ -883,6 +899,7 @@ pub(super) fn check(
             ("dispd", "does not match"),
             ("windowd", "desktop stopped"),
             ("init", "cannot start windowd"),
+            ("init", "windowtest crashed"),
             ("windowtest", "controller stopped"),
             ("appd", "bundle check failed"),
         ]),
@@ -946,6 +963,7 @@ pub(super) fn check(
         layers::check(&layer_paths, dimensions)?;
         policy::check(&policy_paths, dimensions)?;
         extensions::check(&extension_paths, dimensions)?;
+        gallery::check(&gallery_paths, dimensions)?;
         check_desk(
             &fs::read(unmapped).map_err(|e| e.to_string())?,
             dimensions,

@@ -1764,7 +1764,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
             } else if node.name == "appd" {
                 assert!(live);
                 assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
-                assert_eq!(exact(node.limits.frames), 1792);
+                assert_eq!(exact(node.limits.frames), 1536);
             } else {
                 for keep in &node.ns {
                     assert!(!matches!(
@@ -3088,9 +3088,12 @@ fn consoles_fit_the_memory() {
             } else {
                 0
             };
+        // The extra guest binaries in the disposable desktop image occupy
+        // physical frames. Check its measured floor separately from normal.
+        let floor = if name == "desktop.conf" { 91_648 } else { ROOT_FRAMES };
         assert!(
-            taken + OTHERS_MIN <= ROOT_FRAMES,
-            "{name}: {taken} frames of {ROOT_FRAMES}"
+            taken + OTHERS_MIN <= floor,
+            "{name}: {taken} frames of {floor}"
         );
     }
 }

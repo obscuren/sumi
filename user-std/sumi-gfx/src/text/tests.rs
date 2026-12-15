@@ -41,6 +41,19 @@ fn same_face_advance_includes_kerning_and_fallback_uses_its_own_mask() {
     assert_eq!(primary.glyphs[0].key.face, Face::Ui);
 }
 #[test]
+fn keyboard_accents_have_identical_masks_but_keep_their_source_offsets() {
+    for (a, b) in [("e\u{301}", "é"), ("A\u{300}", "À")] {
+        for face in [Face::Mono, Face::Ui, Face::Title] {
+            let original = layout(a, face, 18, 1).unwrap();
+            let composed = layout(b, face, 18, 1).unwrap();
+            assert_eq!(original.glyphs.len(), 1);
+            assert_eq!(original.glyphs[0].key, composed.glyphs[0].key);
+            assert_eq!(original.ink(), composed.ink());
+            assert_eq!(original.prefix(original.width()), a.len());
+        }
+    }
+}
+#[test]
 fn truncation_only_at_complete_graphemes() {
     let s = "e\u{301}🌿日本";
     let l = layout(s, Face::Ui, 13, 1).unwrap();

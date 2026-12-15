@@ -104,23 +104,27 @@ fn launch(
     );
     let (report, child_end) = channel_create()?;
     let _report = owned(report);
-    let mut child = Command::new("/boot/bin/windowprobe")
-        .current_dir("/")
-        .env_clear()
-        .session(None)
-        .terminal(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .handle("ns", narrow)
-        .handle("window", endpoint)
-        .handle("report", owned(child_end))
-        .job(owned(handle_duplicate(job.0, JOB_RIGHTS)?))
-        .spawn()
-        .map_err(|e| {
-            let _ = debug_format(log, format_args!("spawn failed {e}"));
-            Error::Invalid
-        })?;
+    let mut child = Command::new(if mode == GALLERY {
+        "/boot/bin/gallery"
+    } else {
+        "/boot/bin/windowprobe"
+    })
+    .current_dir("/")
+    .env_clear()
+    .session(None)
+    .terminal(0)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .handle("ns", narrow)
+    .handle("window", endpoint)
+    .handle("report", owned(child_end))
+    .job(owned(handle_duplicate(job.0, JOB_RIGHTS)?))
+    .spawn()
+    .map_err(|e| {
+        let _ = debug_format(log, format_args!("spawn failed {e}"));
+        Error::Invalid
+    })?;
     let proc = Handle(child.process());
     wait_async(proc, SIG_EXITED, port, 1)?;
     let mut pids = [0; 2];
@@ -174,6 +178,7 @@ fn launch(
         let _ = debug_write(log, "late exit ignored");
     }
     let gate = match mode {
+        GALLERY => 12,
         PET => 10,
         TILER => 11,
         START_FULLSCREEN => 9,
@@ -308,7 +313,16 @@ fn launch(
         }
     } else if matches!(
         mode,
-        LAUNCH | DELEGATE | SLOW | PRESSURE | ALPHA | START_FULLSCREEN | REMEMBERED | PET | TILER
+        GALLERY
+            | LAUNCH
+            | DELEGATE
+            | SLOW
+            | PRESSURE
+            | ALPHA
+            | START_FULLSCREEN
+            | REMEMBERED
+            | PET
+            | TILER
     ) {
         supervise_client(log, report, port, binding, mode, job.0)?;
     } else if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
@@ -430,6 +444,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
                 | REMEMBERED
                 | PET
                 | TILER
+                | GALLERY
                 | DELEGATE
                 | SLOW
                 | KILL_READ
@@ -506,7 +521,7 @@ fn supervise_client(
                 if !exited && port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
                     return Err(Error::PeerClosed);
                 }
-                return if close && (worker || matches!(mode, PET | TILER)) {
+                return if close && (worker || matches!(mode, GALLERY | PET | TILER)) {
                     Ok(())
                 } else {
                     Err(Error::Invalid)

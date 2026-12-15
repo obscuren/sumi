@@ -255,6 +255,13 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/windowprobe", In::Desktop)),
     },
+    Program {
+        package: "windowtest",
+        bin: "gallery",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/gallery", In::Desktop)),
+    },
     // The terminal, one per console (plan 7c Task 5).
     Program {
         package: "consoled",
@@ -1726,7 +1733,7 @@ mod tests {
     #[test]
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {
-            for binary in ["windowd", "windowtest", "windowprobe", "appd"] {
+            for binary in ["windowd", "windowtest", "windowprobe", "gallery", "appd"] {
                 assert_eq!(
                     boot_bin_names(disk).contains(&binary),
                     disk == Ramdisk::Desktop,
@@ -1939,7 +1946,7 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 9] = [
+        const HELPERS: [&str; 10] = [
             "init",
             "supervisor",
             "nsd",
@@ -1949,6 +1956,7 @@ mod tests {
             "rawcrash",
             "borrowtest",
             "windowprobe", // launched by windowtest on Desktop only
+            "gallery",     // unprivileged graphical checks on Desktop only
         ];
         let named = conf_programs();
         for p in PROGRAMS {

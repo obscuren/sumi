@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+sumi-gfx = { path = "../sumi-gfx" }
 sumi-app = { path = "../sumi-app" }
 sumi-window = { path = "../sumi-window", features = ["transfer-tests"] }
 sumi-proto = { path = "../../crates/sumi-proto" }
@@ -26,3 +27,7 @@ test=false
 name="windowprobe"
 path="src/probe.rs"
 test=false
+
+[[bin]]
+name = "gallery"
+path = "src/gallery.rs"

@@ -98,13 +98,34 @@ and console reserve unchanged. D repeats both guest sizes at these limits.
 
 ## D. Visual and integration review
 
-1. [ ] Render and inspect the same gallery at 1× and 2×, with long text,
+1. [x] Render and inspect the same gallery at 1× and 2×, with long text,
    missing characters, a local change, a custom surface, all cursor shapes
    and both active and inactive chrome. Verify pixels and input geometry.
    Use `windowtest` and `xtask/src/desktop` on the disposable image only.
 2. [ ] Run both guest sizes, recovery, controls and the four-job suite.
    Review frame timing and memory. Record actual coverage, deferred
    integrations and invariants. Commit stage close.
+
+D1 adds a separate user-std gallery executable to the disposable image
+only. On an empty F6 desktop press W. C changes the local language,
+font size and seal colour. Keys 1 and 2 change the application's raster
+scale. F4 closes it. Headless checks compare the seal, background and
+independent drawing across three captures. The 1280×800 guest and reboot
+passed. Review caught a spacing issue with decomposed acute accents.
+The keyboard's Latin grave and acute pairs now use the same glyph masks
+as their composed forms while retaining original byte offsets. The new
+test failed before the change and passed afterwards in all three faces.
+Japanese characters in this fixture deliberately show three replacements.
+There is no claim of general Japanese coverage or system-wide scale change.
+
+The initial launch incorrectly inventoried handles after consuming them.
+It now checks first. A stricter failure check also found the controller
+starting before its review node was published. Put appd first and verify
+no controller crash. The extra disposable binary left 91736 root frames.
+Check at least 91648 in the actual desktop boot and at configuration time.
+Reduce the isolated appd cap by 256 to 1536 frames, preserving the 16384
+frame allowance outside desktop, driver, display and console budgets.
+The normal-image floor remains 92000.
 
 ## Failure and rollback
 
