@@ -220,3 +220,143 @@ fn eight_mib_copy_and_reopen() {
     }
     clean(&mut p, "eight MiB");
 }
+
+#[test]
+#[ignore = "explicit recovery capacity qualification"]
+fn thousand_entry_publication() {
+    let mut p = Pool::format(SimDisk::new(256 << 20), &opts(0)).unwrap();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    let dir = p
+        .create(v, ROOT_OBJ, b"folder", ObjKind::Dir, ROOT, S)
+        .unwrap();
+    let mut actions = vec![Action::Make {
+        parent: Parent::Live(ROOT_OBJ),
+        name: b"copy".to_vec(),
+        kind: ObjKind::Dir,
+        source: Some(dir),
+        mode: 0o700,
+        mtime: S,
+    }];
+    for i in 0..1000 {
+        let name = format!("item-{i}").into_bytes();
+        let n = p.create(v, dir, &name, ObjKind::File, ROOT, S).unwrap();
+        p.write(v, n, 0, &(i as u64).to_le_bytes(), S).unwrap();
+        actions.push(Action::Make {
+            parent: Parent::Created(0),
+            name,
+            source: Some(n),
+            kind: ObjKind::File,
+            mode: 0o600,
+            mtime: S,
+        });
+        if i % 50 == 49 {
+            p.commit(S).unwrap();
+        }
+    }
+    let a = save(&mut p, v, 11);
+    let rd = p.open_snapshot(a).unwrap();
+    let mut q = job(&p, v, rd, f);
+    q.actions = actions;
+    q.mode = COPY;
+    q.name = b"copy".to_vec();
+    let start = std::time::Instant::now();
+    p.restore(&q).unwrap();
+    std::println!("1000 entries {:?}", start.elapsed());
+    let mut p = reopen(p);
+    let d = p.lookup(v, ROOT_OBJ, b"copy").unwrap().unwrap();
+    for i in 0..1000 {
+        let n = p
+            .lookup(v, d, format!("item-{i}").as_bytes())
+            .unwrap()
+            .unwrap();
+        let mut b = [0; 8];
+        assert_eq!(p.read(v, n, 0, &mut b).unwrap(), 8);
+        assert_eq!(u64::from_le_bytes(b), i as u64);
+    }
+    clean(&mut p, "1000 entries");
+}
+
+#[test]
+fn nested_publication_cuts_include_undo_and_missing_parents() {
+    for mode in [REPLACE, COPY, MERGE] {
+        let mut p = fresh();
+        let (v, f) = add(&mut p, 1, VolumeKind::File);
+        p.write(v, f, 0, b"saved", S).unwrap();
+        let a = save(&mut p, v, 11);
+        p.write(v, f, 0, b"before", 2 * S).unwrap();
+        p.commit(2 * S).unwrap();
+        let rd = p.open_snapshot(a).unwrap();
+        let mut q = job(&p, v, rd, f);
+        q.mode = mode;
+        if mode != REPLACE {
+            q.actions.clear();
+            q.name = b"other".to_vec()
+        }
+        let name = if mode == REPLACE {
+            b"a".as_slice()
+        } else {
+            b"other".as_slice()
+        };
+        if mode == REPLACE {
+            q.actions.pop();
+        }
+        for (parent, name) in [
+            (Parent::Live(ROOT_OBJ), name),
+            (Parent::Created(0), b"nested".as_slice()),
+        ] {
+            q.actions.push(Action::Make {
+                parent,
+                name: name.into(),
+                source: None,
+                kind: ObjKind::Dir,
+                mode: 0o700,
+                mtime: S,
+            });
+        }
+        q.actions.push(Action::Make {
+            parent: Parent::Created(1),
+            name: b"child".to_vec(),
+            source: Some(f),
+            kind: ObjKind::File,
+            mode: 0o600,
+            mtime: S,
+        });
+        let mut replay = SimDisk::from_image(p.disk_mut().image().to_vec());
+        p.disk_mut().start_trace();
+        let result = p.restore(&q).unwrap();
+        let trace = p.disk_mut().take_trace();
+        let mut rng = Rng::new(0xb194);
+        let mut published = 0;
+        for step in &trace {
+            replay.replay(step);
+            let disk = replay.power_cut(&mut rng);
+            let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+            let row = p.recovery_result(q.op, q.uid, q.scope).unwrap();
+            let root = p.lookup(v, ROOT_OBJ, name).unwrap();
+            let mut buf = [0; 6];
+            if row.as_ref() == Some(&result) {
+                published += 1;
+                let d = p.lookup(v, root.unwrap(), b"nested").unwrap().unwrap();
+                let g = p.lookup(v, d, b"child").unwrap().unwrap();
+                let n = p.read(v, g, 0, &mut buf).unwrap();
+                assert_eq!(&buf[..n], b"saved");
+                if mode == REPLACE {
+                    let point = p.snapshots(v).unwrap().pop().unwrap();
+                    assert_eq!(point.id.guid, result.undo);
+                    let r = p.open_snapshot(point.id).unwrap();
+                    p.snapshot_read(&r, f, 0, &mut buf).unwrap();
+                    assert_eq!(&buf, b"before");
+                }
+            } else {
+                assert_eq!(root, (mode == REPLACE).then_some(f));
+            }
+            if mode != REPLACE || row.as_ref() != Some(&result) {
+                p.read(v, f, 0, &mut buf).unwrap();
+                assert_eq!(&buf, b"before");
+            }
+            clean(&mut p, "tree cut");
+        }
+        assert!(published > 0 && published < trace.len());
+        std::println!("tree mode {mode} cuts {}", trace.len());
+    }
+}

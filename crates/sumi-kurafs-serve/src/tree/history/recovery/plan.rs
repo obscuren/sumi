@@ -1,6 +1,7 @@
 //! Derive a restore plan only from the scoped connections. During the
 //! confirmation wait keep a digest, never an open mutation or reservation.
 use super::*;
+mod folders;
 use sumi_kurafs::purge::binding;
 use sumi_kurafs::recovery::{Action, Job, Parent, ResultRow};
 use sumi_proto::kura::Id;
@@ -234,6 +235,10 @@ impl<D: Disk> Fs<D> {
         b.bind(&scope);
         b.bind(&q.id);
         b.bind(&[q.mode, q.flags & OVERWRITE]);
+        b.bind(&(q.use_saved.len() as u32).to_le_bytes());
+        for s in &q.use_saved {
+            b.bind(s.as_bytes());
+        }
         b.bind(&volume.uuid);
         b.bind(&who.uid.to_le_bytes());
         let saved = self.add_guard(&mut b, source)?;
@@ -325,9 +330,19 @@ impl<D: Disk> Fs<D> {
         }
         let old = live.map(|n| self.add_guard(&mut b, n)).transpose()?;
         if saved.directory || old.is_some_and(|x| x.directory) || q.mode == COMBINE {
-            return Err(UNSUPPORTED);
-        }
-        if old != Some(saved) {
+            self.tree_actions(
+                &mut b,
+                folders::Target {
+                    name: &name,
+                    parent,
+                    live_parent,
+                    source,
+                    live,
+                    overwrite: q.flags & OVERWRITE != 0,
+                    use_saved: &q.use_saved,
+                },
+            )?;
+        } else if old != Some(saved) {
             if let Some(n) = live {
                 self.remove_entry(&mut b, live_parent.ok_or(BUSY)?, &name, n)?;
             }

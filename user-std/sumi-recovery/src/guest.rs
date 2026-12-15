@@ -122,6 +122,16 @@ impl Recovery<Connection> {
         to: Option<&str>,
         overwrite: bool,
     ) -> Result<Prepared> {
+        self.plan_files(child, mode, to, overwrite, &[])
+    }
+    pub fn plan_files(
+        &self,
+        child: &str,
+        mode: u8,
+        to: Option<&str>,
+        overwrite: bool,
+        use_saved: &[String],
+    ) -> Result<Prepared> {
         let selected = self.selected.as_ref().ok_or(NOT_FOUND)?;
         let mut request = Transaction {
             action: PLAN,
@@ -129,6 +139,7 @@ impl Recovery<Connection> {
             child: child.into(),
             id: selected.id,
             mode,
+            use_saved: use_saved.to_vec(),
             flags: if overwrite { OVERWRITE } else { 0 },
             ..Default::default()
         };

@@ -254,6 +254,7 @@ pub(crate) struct Alloc {
     /// Blocks allocated since the last commit (less those freed at once), by kind: what the
     /// commit being written has drawn on `reserved`. Every allocation is a commit's.
     drawn: Need,
+    batch: bool,
     /// Tests: the most `drawn` came to in the commit being written, and the commits whose
     /// `drawn` went past what was reserved.
     #[cfg(test)]
@@ -301,6 +302,7 @@ impl Alloc {
             pressure: Kinds::default(),
             refused: false,
             drawn: Need::default(),
+            batch: false,
             #[cfg(test)]
             peak: Need::default(),
             #[cfg(test)]
@@ -345,6 +347,16 @@ impl Alloc {
             return Err(Error::Invalid);
         }
         let n = u64::from(blocks);
+        // Enforce the batch ceiling before changing any allocation bitmap.
+        if self.batch {
+            let (drawn, reserved) = match kind {
+                ChunkKind::Data => (self.drawn.data, self.reserved.data),
+                _ => (self.drawn.meta, self.reserved.meta),
+            };
+            if drawn.saturating_add(n) > reserved {
+                return Err(Error::NoSpace);
+            }
+        }
         let cb = self.map.chunk_blocks();
         let floor = match purpose {
             Purpose::Normal => self.margin(),
@@ -806,7 +818,14 @@ impl Alloc {
     pub(crate) fn cancel_management(&mut self, meta: u64) {
         self.reserved.meta -= meta;
     }
+    pub(crate) fn start_batch(&mut self) {
+        self.batch = true;
+    }
+    pub(crate) fn batching(&self) -> bool {
+        self.batch
+    }
     pub(crate) fn reset_reserved(&mut self) {
+        self.batch = false;
         #[cfg(test)]
         {
             if self.peak.meta > self.reserved.meta || self.peak.data > self.reserved.data {

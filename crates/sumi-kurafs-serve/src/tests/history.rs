@@ -343,3 +343,181 @@ fn replacing_a_file_requires_home_authority_and_a_fresh_plan() {
     fs.pool_mut().snapshot_read(&r, obj, 0, &mut bytes).unwrap();
     assert_eq!(&bytes, b"six");
 }
+
+#[test]
+fn folders_merge_exact_and_undo_preserve_every_live_byte() {
+    use crate::RecoveryScope;
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    let d = fs.mkdir(h, "project", 0o700, &test(), NOW).unwrap();
+    let sub = fs.mkdir(d, "sub", 0o700, &test(), NOW).unwrap();
+    let f = put(&mut fs, sub, "leaf", &test(), b"one").unwrap();
+    fs.mkdir(d, "empty", 0o700, &test(), NOW).unwrap();
+    put(&mut fs, d, "old", &test(), b"only").unwrap();
+    let (saved, _) = point(&mut fs, 21);
+    fs.unlink(d, "empty", &test(), NOW).unwrap();
+    fs.unlink(d, "old", &test(), NOW).unwrap();
+    let extra = put(&mut fs, d, "extra", &test(), b"keep").unwrap();
+    let clash = put(&mut fs, d, "empty", &test(), b"now-file").unwrap();
+    fs.write(f, 0, b"two", NOW).unwrap();
+    let mut q = Browse::history("project");
+    q.action = SELECT;
+    q.id = saved.guid;
+    let mut pin = None;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    let s = RecoveryScope {
+        pin: pin.as_ref().unwrap(),
+        destination: None,
+        home: true,
+    };
+    let base = Transaction {
+        action: PLAN,
+        path: q.path,
+        id: q.id,
+        mode: COMBINE,
+        ..Default::default()
+    };
+    let t = base.clone();
+    let plan = fs.review_restore(&s, &t, [7; 16], NOW).unwrap();
+    assert_ne!(plan.report.undo, [0; 16]);
+    assert_eq!(plan.report.skipped, 2);
+    let apply = Transaction {
+        action: APPLY,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..t
+    };
+    fs.execute_restore(&s, &apply, &plan).unwrap();
+    assert_eq!(fs.lookup(d, "extra", &test()).unwrap(), extra);
+    assert_eq!(fs.lookup(d, "empty", &test()).unwrap(), clash);
+    assert_eq!(fs.read(f, 0, 3).unwrap(), b"two");
+    let old = fs.lookup(d, "old", &test()).unwrap();
+    assert_eq!(fs.read(old, 0, 8).unwrap(), b"only");
+    let plan = fs.review_restore(&s, &base, [9; 16], NOW).unwrap();
+    assert_eq!(plan.report.phase, UNCHANGED);
+    let mut pick = Transaction {
+        use_saved: std::vec!["empty".into()],
+        ..base.clone()
+    };
+    assert!(fs.review_restore(&s, &pick, [29; 16], NOW).is_err());
+    pick.use_saved = std::vec!["sub/leaf".into()];
+    let plan = fs.review_restore(&s, &pick, [30; 16], NOW).unwrap();
+    assert_ne!(plan.report.undo, [0; 16]);
+    assert_eq!(plan.report.removed, 1);
+    assert_eq!(plan.report.skipped, 1);
+    let apply = Transaction {
+        action: APPLY,
+        flags: LOSSES,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..pick
+    };
+    fs.execute_restore(&s, &apply, &plan).unwrap();
+    let f = fs.lookup(d, "sub/leaf", &test()).unwrap();
+    assert_eq!(read_all(&mut fs, f), b"one");
+    assert_eq!(fs.lookup(d, "extra", &test()).unwrap(), extra);
+    assert_eq!(fs.lookup(d, "empty", &test()).unwrap(), clash);
+    let exact = Transaction {
+        mode: EXACT,
+        ..base
+    };
+    let plan = fs.review_restore(&s, &exact, [10; 16], NOW).unwrap();
+    let mut apply = Transaction {
+        action: APPLY,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..exact.clone()
+    };
+    assert!(fs.execute_restore(&s, &apply, &plan).is_err());
+    apply.flags = LOSSES;
+    fs.write(f, 0, b"six", NOW).unwrap();
+    assert!(fs.execute_restore(&s, &apply, &plan).is_err());
+    let plan = fs.review_restore(&s, &exact, [11; 16], NOW).unwrap();
+    apply.op = plan.report.op;
+    apply.digest = plan.report.digest;
+    let receipt = fs.execute_restore(&s, &apply, &plan).unwrap();
+    assert_ne!(receipt.undo, [0; 16]);
+    let mut fs = reopen(fs);
+    let new = fs.lookup(h, "project/sub/leaf", &test()).unwrap();
+    assert_eq!(fs.read(new, 0, 3).unwrap(), b"one");
+    assert!(fs.lookup(h, "project/extra", &test()).is_err());
+    let empty = fs.lookup(h, "project/empty", &test()).unwrap();
+    assert!(fs.read_dir(empty, &test(), 0, 200).unwrap().0.is_empty());
+    let point = fs.pool().snapshots(saved.volume).unwrap().pop().unwrap().id;
+    assert_eq!(point.guid, receipt.undo);
+    let r = fs.pool_mut().open_snapshot(point).unwrap();
+    for (node, expected) in [
+        (extra, b"keep".as_slice()),
+        (clash, b"now-file".as_slice()),
+        (f, b"six".as_slice()),
+    ] {
+        let Node::In { obj, .. } = node else {
+            unreachable!()
+        };
+        let mut bytes = [0; 12];
+        let n = fs.pool_mut().snapshot_read(&r, obj, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..n], expected);
+    }
+}
+
+#[test]
+fn folders_missing_parent_consent_and_denied_descendants() {
+    use crate::RecoveryScope;
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    let a = fs.mkdir(h, "parent", 0o700, &test(), NOW).unwrap();
+    let b = fs.mkdir(a, "child", 0o700, &test(), NOW).unwrap();
+    let d = fs.mkdir(b, "data", 0o700, &test(), NOW).unwrap();
+    put(&mut fs, d, "f", &test(), b"hello").unwrap();
+    fs.set_mode(d, "f", 0, &test(), NOW).unwrap();
+    let (hidden, _) = point(&mut fs, 21);
+    fs.set_mode(d, "f", 0o600, &test(), NOW).unwrap();
+    let (saved, _) = point(&mut fs, 22);
+    for (dir, key) in [(d, "f"), (b, "data"), (a, "child"), (h, "parent")] {
+        fs.unlink(dir, key, &test(), NOW).unwrap();
+    }
+    fs.commit(NOW).unwrap();
+    let mut pin = None;
+    for id in [hidden.guid, saved.guid] {
+        let mut q = Browse::history("parent/child/data");
+        q.id = id;
+        q.action = SELECT;
+        fs.browse(h, &test(), &q, &mut pin).unwrap();
+        let s = RecoveryScope {
+            pin: pin.as_ref().unwrap(),
+            destination: None,
+            home: false,
+        };
+        let t = Transaction {
+            action: PLAN,
+            path: q.path,
+            id,
+            mode: AS_COPY,
+            ..Default::default()
+        };
+        let review = fs.review_restore(&s, &t, [65; 16], NOW);
+        if id == hidden.guid {
+            assert!(review.is_err());
+            continue;
+        }
+        let plan = review.unwrap();
+        assert_eq!(plan.report.missing, 2);
+        assert_eq!(plan.report.created, 4);
+        let mut apply = Transaction {
+            action: APPLY,
+            op: plan.report.op,
+            digest: plan.report.digest,
+            ..t
+        };
+        assert!(fs.execute_restore(&s, &apply, &plan).is_err());
+        assert!(fs.lookup(h, "parent", &test()).is_err());
+        apply.flags = PARENTS;
+        let out = fs.execute_restore(&s, &apply, &plan).unwrap();
+        let path = out.destination.strip_prefix("/home/test/").unwrap();
+        let n = fs.lookup(h, &format!("{path}/f"), &test()).unwrap();
+        assert_eq!(read_all(&mut fs, n), b"hello");
+        assert!(fs.lookup(h, "parent/child/data", &test()).is_err());
+    }
+}

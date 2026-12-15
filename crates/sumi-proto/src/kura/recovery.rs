@@ -287,6 +287,8 @@ pub struct Transaction {
     pub home: Id,
     pub mode: u8,
     pub flags: u8,
+    /// Sorted file conflicts relative to the selected folder.
+    pub use_saved: Vec<String>,
     pub op: Id,
     pub digest: [u8; 32],
 }
@@ -322,6 +324,18 @@ impl Transaction {
                 if !self.to.is_empty() {
                     relative(&self.to)?
                 }
+                if !self.use_saved.is_empty() {
+                    if self.mode != COMBINE
+                        || self.flags & OVERWRITE != 0
+                        || self.use_saved.len() > 4096
+                        || self.use_saved.windows(2).any(|p| p[0] >= p[1])
+                    {
+                        return Err(BAD_MESSAGE);
+                    }
+                    for path in &self.use_saved {
+                        relative(path)?;
+                    }
+                }
                 if !(AS_COPY..=COMBINE).contains(&self.mode)
                     || self.id == zero
                     || self.to.is_empty() != (self.destination == zero)
@@ -356,6 +370,10 @@ impl<'a> Body<'a> for Transaction {
         w.bytes(&self.home)?;
         w.u8(self.mode)?;
         w.u8(self.flags)?;
+        w.u16(self.use_saved.len() as u16)?;
+        for s in &self.use_saved {
+            w.str16(s, crate::PATH_MAX)?;
+        }
         w.bytes(&self.op)?;
         w.bytes(&self.digest)
     }
@@ -373,6 +391,17 @@ impl<'a> Body<'a> for Transaction {
             home: id(r)?,
             mode: r.u8()?,
             flags: r.u8()?,
+            use_saved: {
+                let n = r.u16()?;
+                if n > 4096 {
+                    return Err(BAD_MESSAGE);
+                }
+                let mut files = Vec::new();
+                for _ in 0..n {
+                    files.push(r.str16(crate::PATH_MAX)?.into())
+                }
+                files
+            },
             op: id(r)?,
             digest: r.take(32)?.try_into().map_err(|_| BAD_MESSAGE)?,
         };
@@ -462,6 +491,15 @@ mod transactions {
         let mut bytes = [0; 512];
         let n = q.encode(&mut bytes).unwrap();
         assert_eq!(q, Transaction::decode(&bytes[..n]).unwrap());
+        q.use_saved = alloc::vec!["dir/a".into(), "f".into()];
+        assert!(q.encode(&mut bytes).is_err());
+        q.mode = COMBINE;
+        let n = q.encode(&mut bytes).unwrap();
+        assert_eq!(q, Transaction::decode(&bytes[..n]).unwrap());
+        q.use_saved.reverse();
+        assert!(q.encode(&mut bytes).is_err());
+        q.use_saved.clear();
+        q.mode = EXACT;
         q.to = "b".into();
         assert!(q.encode(&mut bytes).is_err());
         q.destination = [2; 16];

@@ -643,6 +643,18 @@ impl<D: Disk> Pool<D> {
         releases: crate::data::Releases,
         purpose: Purpose,
     ) -> Result<(), Error> {
+        if self.history.restoring && self.store.space().batching() {
+            // The one-shot metadata ceiling is already reserved. Continue
+            // charging new data pages and account for guarantees normally.
+            return self.reserve_for(
+                vol,
+                Need {
+                    meta: 0,
+                    data: need.data,
+                },
+                Purpose::Normal,
+            );
+        }
         if releases.shared > 0 {
             // Each decrement can dirty a path and one sibling per level.
             let height = self

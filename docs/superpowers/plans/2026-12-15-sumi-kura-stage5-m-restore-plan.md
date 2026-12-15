@@ -219,6 +219,27 @@ Clippy passed. Guest service latency and pressure remain M.7 checks.
 unrelated live identities. Restoring the pre-image recovers every
 overwritten file and every removed branch.
 
+**16 December 2026 · verification**
+
+The planner walks both trees by name, checks each component and binds
+metadata and object versions before generating bottom-up removals and
+top-down creates. A merge retains the live identity for unchanged files
+and all type conflicts. The default keeps differing live files. The
+protocol also accepts sorted individual choices or all differing files.
+Changing a merge always protects the pre-merge state, including additions
+alone. A no-op needs no new point. Every change invalidates volume watches.
+
+The first 1,000-entry test over-reserved per-operation split estimates.
+One enforced reservation across large batches plus a full dry run now
+passes on 256 MiB SimDisk (15 ms for 1,000 directories, 60 ms for the
+separate 8 MiB file). Service tests cover sibling copy under two missing
+parents, refusal without consent, inaccessible saved children, a deep
+same-length race, an empty folder, a type clash, one selected conflict,
+retained identities and undo after reopen. The nested trace checked 24
+replace, 12 copy and 24 merge cuts plus 24 file cuts with a physical walk.
+These are host measurements. Real writer latency, terminal review and
+remaining adversarial cases belong to M.6 and M.7.
+
 ## M.6 · Scripting and CLI integration
 
 - [ ] Extend `user-std/tools/src/specs.rs`, `user-std/tools/src/bin/kura.rs` and

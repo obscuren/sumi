@@ -140,9 +140,11 @@ impl Job {
         id
     }
     pub fn destructive(&self) -> bool {
-        self.actions
-            .iter()
-            .any(|a| matches!(a, Action::Remove { .. }))
+        (self.mode == MERGE && !self.actions.is_empty())
+            || self
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Remove { .. }))
     }
 }
 impl<D: Disk> Pool<D> {
@@ -304,6 +306,21 @@ impl<D: Disk> Pool<D> {
             if self.preimage(q, Some(&rd))? != before {
                 return Err(Error::Invalid);
             }
+        }
+        if q.actions.len() > 16 {
+            // Summing a worst-case B-tree split for every create, write and
+            // mtime update makes a 1000-file directory exceed a small disk.
+            // Reserve a hard envelope and prove actual fit in a complete
+            // dry publication. Never draw beyond it on either run.
+            self.reserve_for(
+                q.dest,
+                Need {
+                    meta: 128 + 3 * q.actions.len() as u64,
+                    data: 0,
+                },
+                Purpose::Normal,
+            )?;
+            self.store.space_mut().start_batch();
         }
         let mut made = Vec::new();
         let mut times = Vec::new();
