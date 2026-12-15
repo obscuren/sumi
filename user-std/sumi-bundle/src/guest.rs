@@ -123,6 +123,24 @@ impl Program {
 /// Reopen relative to the original authority, check the review and pin
 /// the exact executable. Never use GetVmo as a fallback for a mutable file.
 pub fn pin_static(root: Handle, e: &Entry, limit: u64, until: u64) -> Result<CodeSet<Program>> {
+    pin_from(root, e, limit, until, false)
+}
+/// Only for the immutable /boot/applications connection held by the login
+/// broker. Bootfs freezes its GetVmo copy. No writable origin falls back
+/// to this path on an unavailable snapshot.
+pub fn pin_boot(root: Handle, e: &Entry, limit: u64, until: u64) -> Result<CodeSet<Program>> {
+    if e.location.origin != Origin::System {
+        return Err(Error::Invalid("boot origin"));
+    }
+    pin_from(root, e, limit, until, true)
+}
+fn pin_from(
+    root: Handle,
+    e: &Entry,
+    limit: u64,
+    until: u64,
+    boot: bool,
+) -> Result<CodeSet<Program>> {
     let dir = open(root, &e.location.directory, kind::DIR, until)?;
     let current = Entry::parse(e.location.clone(), &manifest(&dir, until)?)?;
     if current.source != e.source {
@@ -135,8 +153,21 @@ pub fn pin_static(root: Handle, e: &Entry, limit: u64, until: u64) -> Result<Cod
         return Err(Error::Limit);
     }
     let quota = quota_create(size.div_ceil(4096)).map_err(|_| Error::Limit)?;
-    let (vm, len) = file::get_snapshot(raw(&f), quota, until).map_err(|_| Error::Unavailable)?;
-    let vmo = own(vm.ok_or(Error::Missing)?);
+    let (vmo, len) = if boot {
+        let (h, n) = file::get_vmo(raw(&f), quota, until).map_err(|_| Error::Unavailable)?;
+        let image = own(h);
+        // Verify execute rights before parsing, hashing or publishing.
+        drop(own(sumi_rt::handle_duplicate(
+            raw(&image),
+            file::RUN_COPIED_RIGHTS,
+        )
+        .map_err(|_| Error::Unavailable)?));
+        (image, n)
+    } else {
+        let (vm, len) =
+            file::get_snapshot(raw(&f), quota, until).map_err(|_| Error::Unavailable)?;
+        (own(vm.ok_or(Error::Missing)?), len)
+    };
     if size != len {
         return Err(Error::Changed);
     }

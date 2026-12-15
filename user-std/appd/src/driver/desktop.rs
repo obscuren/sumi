@@ -14,6 +14,161 @@ use sumi_rt::{
     job_kill, ns, process_info, quota_create,
 };
 
+mod clients;
+use appd::terminal::{Role, Route, Selection};
+use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
+const PANEL: u64 = ending::KEY - 10;
+const CLIENTS: u64 = 1 << 62;
+struct Panel {
+    channel: OwnedHandle,
+    route: Route,
+}
+impl Panel {
+    fn arm(&self, port: Handle) -> Result<(), Error> {
+        wait_async(
+            raw(&self.channel),
+            SIG_READABLE | SIG_PEER_CLOSED,
+            port,
+            PANEL,
+        )
+    }
+}
+fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
+    let until = deadline_after(STARTUP);
+    let mut list = Catalogue::default();
+    list.scan(Origin::System, d.root, until)
+        .map_err(|_| Error::Invalid)?;
+    let loc = Location::new(Origin::System, "Suzuri.app").map_err(|_| Error::Invalid)?;
+    let entry = list.get(&loc).map_err(|_| Error::Invalid)?.clone();
+    let code = pin_boot(d.root, &entry, 4 << 20, until).map_err(|_| Error::AccessDenied)?;
+    if d.registry.get(&loc).is_none() {
+        d.registry
+            .install(&entry, &code)
+            .map_err(|_| Error::Invalid)?;
+    }
+    let record = d.registry.get(&loc).ok_or(Error::Invalid)?.clone();
+    if !appd::terminal::verifies(&entry, &record) || code.digest() != record.code {
+        return Err(Error::AccessDenied);
+    }
+    Ok((entry, record))
+}
+impl Driver {
+    pub(super) fn open_terminal(&mut self, line: Option<&str>) -> Result<Ticket, Code> {
+        let d = self.desktop.as_mut().ok_or(Code::Denied)?;
+        let until = deadline_after(STARTUP);
+        let draft = line
+            .map(appd::terminal::prepare_draft)
+            .transpose()
+            .map_err(|_| Code::Denied)?;
+        let code = pin_boot(self.root, &d.entry, 4 << 20, until).map_err(|_| Code::Stale)?;
+        let image = self
+            .registry
+            .launch_static(&d.entry.location, &d.record, code)
+            .map_err(|_| Code::Stale)?;
+        let profile = Profile {
+            installation: d.record.installation,
+            multiple: true,
+            document: false,
+            background: false,
+        };
+        let ticket = self
+            .broker
+            .submit(profile, None, Intent::Launch, clock_get(), until, None)
+            .map_err(|_| Code::Busy)?;
+        let launch = || -> Result<(), Error> {
+            let ns = own(ns::derive(
+                self.view,
+                &["/bin", "/sys", "/etc", "/home", "/tmp"],
+                &[],
+                quota_create(64)?,
+                until,
+            )
+            .map_err(|_| Error::AccessDenied)?);
+            let (issuer, peer) = pair()?;
+            let (local, exchange) = pair()?;
+            let role = Terminal {
+                direct: Some(peer),
+                draft,
+                exchange,
+                home: env("HOME")?,
+                user: env("USER")?,
+                zone: env("TZ")?,
+            };
+            let child = ChildJob::spawn(
+                self.parent,
+                image,
+                "/boot/applications/Suzuri.app/bin/suzuri",
+                ns,
+                Some((self.view, 0)),
+                ticket,
+                &mut self.broker,
+                Some(role),
+            )?;
+            let port = raw(&self.port);
+            child.watch(port, true)?;
+            d.clients
+                .attach(&self.broker, &child, self.view, port, issuer, local)?;
+            self.children.insert(ticket.instance, child);
+            Ok(())
+        };
+        if launch().is_err() {
+            self.broker.reject(ticket.instance, Outcome::Lost);
+        }
+        Ok(ticket)
+    }
+    fn panel_request(&mut self) -> Result<(), Error> {
+        let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        let panel = d.panel.as_mut().ok_or(Error::PeerClosed)?;
+        let mut buf = [0; 256];
+        let (stamp, n, transfer) = read(raw(&panel.channel), &mut buf)?;
+        if transfer.is_some() {
+            return Err(Error::AccessDenied);
+        }
+        let (_, action) = self
+            .broker
+            .receive_program(
+                &mut panel.route,
+                &Default::default(),
+                Owner::from(&stamp),
+                &buf[..n],
+                Some((&d.entry, &d.record)),
+            )
+            .map_err(|_| Error::Invalid)?;
+        panel.arm(raw(&self.port))?;
+        if matches!(action, Ok(Selection::Terminal(None)))
+            && let Ok(t) = self.open_terminal(None)
+        {
+            self.desktop.as_mut().unwrap().panel_tickets.push(t.id);
+        }
+        Ok(())
+    }
+    pub(super) fn desktop_event(&mut self, key: u64) -> Result<bool, Error> {
+        if self.desktop.is_none() {
+            return Ok(false);
+        }
+        if let Some(index) = part_index(key) {
+            self.restart_component(index)?;
+        } else if key == PANEL {
+            if !matches!(self.panel_request(), Ok(()) | Err(Error::ShouldWait)) {
+                self.desktop.as_mut().unwrap().panel = None;
+            }
+        } else if (CLIENTS..PANEL).contains(&key) {
+            let d = self.desktop.as_mut().unwrap();
+            if let Some(i) = d.clients.dispatch(
+                key,
+                &self.broker,
+                &self.children,
+                d.locked || self.broker.preparing().is_some(),
+            ) {
+                self.retire(i)
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
 struct Job(OwnedHandle);
 impl Drop for Job {
     fn drop(&mut self) {
@@ -27,6 +182,11 @@ struct Part {
     _peer: Option<OwnedHandle>,
 }
 pub(super) struct Desktop {
+    pub(super) entry: Entry,
+    pub(super) record: Record,
+    panel: Option<Panel>,
+    pub(super) panel_tickets: Vec<u64>,
+    pub(super) clients: clients::Clients,
     parts: Vec<Part>,
     failures: [(u64, u8); 4],
     locked: bool,
@@ -59,20 +219,27 @@ pub(crate) fn serve(login: Handle, view: Handle, parent: Handle) -> Result<(), E
     .map_err(|_| Error::AccessDenied)?
     .0);
     let mut d = Driver::new(login, raw(&root), view, parent, None, owner)?;
-    let mut parts = Vec::new();
-    for c in Component::ALL {
-        let part = d.start_component(c).inspect_err(|_| {
-            let _ = send(login, Login::signal(Kind::Refused, c as u64));
-        })?;
-        parts.push(part);
-    }
+    let (entry, record) = system(&mut d).inspect_err(|_| {
+        let _ = send(login, Login::signal(Kind::Refused, 10));
+    })?;
     d.desktop = Some(Desktop {
-        parts,
+        entry,
+        record,
+        panel: None,
+        panel_tickets: Vec::new(),
+        clients: clients::Clients::new(d.generation, d.owner.uid)?,
+        parts: Vec::new(),
         failures: Default::default(),
         locked: false,
         last: 0,
         controller: None,
     });
+    for c in Component::ALL {
+        let part = d.start_component(c).inspect_err(|_| {
+            let _ = send(login, Login::signal(Kind::Refused, c as u64));
+        })?;
+        d.desktop.as_mut().unwrap().parts.push(part);
+    }
     d.watch_issuer()?;
     send(login, Login::signal(Kind::Ready, 0))?;
     d.run()
@@ -118,6 +285,9 @@ impl Driver {
             .handle("ns", empty)
             .handle(name, right)
             .job(own(handle_duplicate(j, JOB_RIGHTS)?));
+        if matches!(c, Component::Panel | Component::Launcher) {
+            cmd.env("SUMI_TERMINAL", "1");
+        }
         if c == Component::Panel {
             cmd.env("USER", env("USER")?).env("TZ", env("TZ")?).env(
                 "SUMI_BOOT_UTC",
@@ -140,6 +310,15 @@ impl Driver {
         };
         let lease = Lease::component(self.view, raw(&left), owner, c, deadline_after(STARTUP))?;
         let peer = match c {
+            Component::Panel => {
+                let panel = Panel {
+                    channel: left,
+                    route: Route::new(owner, Role::Panel).map_err(|_| Error::Invalid)?,
+                };
+                panel.arm(raw(&self.port))?;
+                self.desktop.as_mut().ok_or(Error::Invalid)?.panel = Some(panel);
+                None
+            }
             Component::Tray => {
                 self.install_tray(owner, left)?;
                 None
@@ -209,6 +388,7 @@ impl Driver {
         };
         desktop.locked = !desktop.locked;
         let frames = self.broker.lock(desktop.locked);
+        desktop.clients.lock(desktop.locked, &self.broker)?;
         self.broadcast(frames);
         self.watch_issuer()?;
         send(

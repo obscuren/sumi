@@ -28,22 +28,27 @@ impl Launcher {
         .map_err(|_| Error::Invalid)?;
         channel_write(raw(&self.h), &b[..n], &[])
     }
-    fn list(&mut self, root: Handle, serial: u64) -> Result<(), Error> {
+    fn list(&mut self, root: Handle, serial: u64, origin: Origin) -> Result<(), Error> {
         let mut catalogue = Catalogue::default();
         let until = deadline_after(STARTUP);
-        if catalogue.scan(Origin::Home, root, until).is_err() {
+        if catalogue.scan(origin, root, until).is_err() {
             self.book.invalidate();
             return self.result(serial, 0, Code::Failed);
         }
         let entries = catalogue
-            .list(Origin::Home)
+            .list(origin)
             .map(|e| {
                 let digest = if e
                     .manifest
                     .supported(&["geometry", "overlay", "desktop"])
                     .is_ok()
                 {
-                    pin_static(root, e, 8 << 20, until).ok().map(|s| s.digest())
+                    let pin = if origin == Origin::System {
+                        sumi_bundle::guest::pin_boot
+                    } else {
+                        pin_static
+                    };
+                    pin(root, e, 8 << 20, until).ok().map(|s| s.digest())
                 } else {
                     None
                 };
@@ -114,10 +119,24 @@ impl Driver {
         // A home-only issuer never advertises an installed system terminal.
         let (serial, selection) = self
             .broker
-            .receive_program(&mut l.route, &l.book, Owner::from(&stamp), &buf[..n], None)
+            .receive_program(
+                &mut l.route,
+                &l.book,
+                Owner::from(&stamp),
+                &buf[..n],
+                self.desktop.as_ref().map(|d| (&d.entry, &d.record)),
+            )
             .map_err(|_| Error::AccessDenied)?;
         match selection {
-            Ok(Selection::Scan) => l.list(self.root, serial)?,
+            Ok(Selection::Scan) => l.list(
+                self.root,
+                serial,
+                if self.desktop.is_some() {
+                    Origin::System
+                } else {
+                    Origin::Home
+                },
+            )?,
             Ok(Selection::Ordinary(choice)) => {
                 let ticket = {
                     let open = Open {
@@ -133,7 +152,10 @@ impl Driver {
                     Err(why) => l.result(serial, 0, why)?,
                 }
             }
-            Ok(Selection::Terminal(_)) => l.result(serial, 0, Code::Denied)?,
+            Ok(Selection::Terminal(draft)) => match self.open_terminal(draft.as_deref()) {
+                Ok(t) => self.program_ticket = Some((t.id, serial, t.instance.serial)),
+                Err(why) => l.result(serial, 0, why)?,
+            },
             Err(why) => l.result(serial, 0, why)?,
         }
         if self.program_ticket.is_none() {

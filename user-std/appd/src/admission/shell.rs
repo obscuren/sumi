@@ -24,7 +24,9 @@ struct Job {
 }
 pub struct Listener {
     view: Handle,
-    port: OwnedHandle,
+    port: Handle,
+    _owned: Option<OwnedHandle>,
+    base: u64,
     issuer: OwnedHandle,
     grant: Grant,
     seq: u64,
@@ -44,15 +46,38 @@ fn arm(h: Handle, port: Handle, key: u64) -> Result<(), Error> {
 impl Listener {
     pub fn new(view: Handle, issuer: OwnedHandle, grant: Grant) -> Result<Self, Error> {
         let port = own(port_create()?);
-        arm(raw(&issuer), raw(&port), SHELL)?;
+        let mut listener = Self::shared(view, issuer, grant, raw(&port), 0)?;
+        listener._owned = Some(port);
+        Ok(listener)
+    }
+    /// The caller reserves a unique aligned 32-bit range for this listener.
+    pub fn shared(
+        view: Handle,
+        issuer: OwnedHandle,
+        grant: Grant,
+        port: Handle,
+        base: u64,
+    ) -> Result<Self, Error> {
+        if base & u32::MAX as u64 != 0 {
+            return Err(Error::Invalid);
+        }
+        arm(raw(&issuer), port, base + SHELL)?;
         Ok(Self {
             view,
             issuer,
             grant,
             port,
+            _owned: None,
+            base,
             seq: 0,
             jobs: BTreeMap::new(),
         })
+    }
+    pub fn suspend(&mut self) {
+        self.jobs.retain(|_, j| j.live.is_some());
+    }
+    pub fn resume(&mut self, grant: Grant) {
+        self.grant = grant;
     }
     fn offer<T>(&mut self, broker: &Session<T>) -> Result<Event, Error> {
         let mut b = [0; 24];
@@ -71,7 +96,7 @@ impl Listener {
             .take(info.handles as usize)
             .map(own)
             .collect::<Vec<_>>();
-        arm(h, raw(&self.port), SHELL)?;
+        arm(h, self.port, self.base + SHELL)?;
         let offer =
             Offer::decode(&b[..info.bytes as usize], owned.len()).map_err(|_| Error::Invalid)?;
         let process = owned.pop().ok_or(Error::Invalid)?;
@@ -83,9 +108,13 @@ impl Listener {
         else {
             return Ok(Event::Refused);
         };
-        self.seq = self.seq.checked_add(2).ok_or(Error::Invalid)?;
-        let key = self.seq;
-        let p = raw(&self.port);
+        self.seq = self
+            .seq
+            .checked_add(2)
+            .filter(|v| *v < u32::MAX as u64)
+            .ok_or(Error::Invalid)?;
+        let key = self.base + self.seq;
+        let p = self.port;
         wait_async(raw(&process), SIG_EXITED, p, key)?;
         arm(raw(&channel), p, key + 1)?;
         self.jobs.insert(
@@ -101,8 +130,19 @@ impl Listener {
     /// No work or grant is inferred from a packet key. Stale notifications
     /// from either end are harmless because keys are never reused.
     pub fn step<T>(&mut self, broker: &Session<T>, until: u64) -> Result<Event, Error> {
-        let wake = port_wait(raw(&self.port), until)?.key;
-        if wake == SHELL {
+        if self._owned.is_none() {
+            return Err(Error::Invalid);
+        }
+        let wake = port_wait(self.port, until)?.key;
+        self.dispatch(broker, wake, until)
+    }
+    pub fn dispatch<T>(
+        &mut self,
+        broker: &Session<T>,
+        wake: u64,
+        until: u64,
+    ) -> Result<Event, Error> {
+        if wake == self.base + SHELL {
             return self.offer(broker);
         }
         let key = wake & !1;

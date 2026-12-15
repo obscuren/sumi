@@ -64,9 +64,13 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         shot("active"),
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
+    let terminal = shot("suzuri");
+    let original = format!("screendump {}", dir.join("original.ppm").display());
+    let copied = format!("screendump {}", dir.join("copied.ppm").display());
+    let second = shot("second");
     let pixels = dir.join("session.ppm");
     let capture = format!("screendump {}", pixels.display());
-    let steps = [
+    let mut steps = vec![
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
@@ -119,6 +123,66 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Pause(360),
         Monitor(&active),
         Monitor(&capture),
+        Monitor("sendkey meta_l-ret"),
+        Await {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(300),
+        Type("echo desktop\n"),
+        Pause(250),
+        Monitor(&terminal),
+        Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
+        Pause(450),
+        Monitor(&original),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move -110 -110"),
+        Monitor("mouse_move 110 110"),
+        Monitor("mouse_move 0 12"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move 56 0"),
+        Monitor("mouse_button 0"),
+        Monitor("sendkey meta_l-c"),
+        Pause(300),
+        Monitor("sendkey meta_l-spc"),
+        Pause(460),
+        Type("suz"),
+        Pause(300),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(480),
+        Type("echo "),
+        Monitor("sendkey meta_l-v"),
+        Pause(330),
+        Monitor("sendkey ret"),
+        Pause(350),
+        Monitor(&copied),
+        Monitor(&second),
+        Type("exit\n"),
+        Pause(550),
+    ];
+    // Open a third terminal from the panel after the search result has exited.
+    steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
+    steps.extend([
+        Monitor("mouse_move 25 -14"),
+        Pause(150),
+        Monitor("mouse_button 1"),
+        Pause(100),
+        Monitor("mouse_button 0"),
+        Pause(380),
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(480),
         Monitor("sendkey ctrl-alt-l"),
         Expect {
             tag: "dispd",
@@ -155,7 +219,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
             tag: "dispd",
             text: "front 1 matches its buffer",
         },
-    ];
+    ]);
     qemu::run_until(
         cmd,
         &steps,
@@ -187,6 +251,25 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
     if at(26, 21) != [184, 67, 46] || at(81, 7) != [38, 38, 36] {
         return Err("no live desktop panel".into());
+    }
+    // The second Fude prompt renders the pasted word after "echo ".
+    // Check all eight cells, away from the mouse cursor, and reject blank cells.
+    let cells = |name: &str, x: usize| -> Result<Vec<u8>, String> {
+        let bytes = std::fs::read(dir.join(name)).map_err(|e| e.to_string())?;
+        let (width, height, pix) = qemu::ppm(&bytes)?;
+        if (width, height) != (w, h) {
+            return Err("clipboard capture size".into());
+        }
+        let mut out = Vec::new();
+        for row in 116..135 {
+            let start = 3 * (w * row + x);
+            out.extend_from_slice(&pix[start..start + 64 * 3]);
+        }
+        Ok(out)
+    };
+    let word = cells("original.ppm", 108)?;
+    if word.iter().all(|v| *v == word[0]) || word != cells("copied.ppm", 300)? {
+        return Err("clipboard text did not reach second shell".into());
     }
     Ok(())
 }

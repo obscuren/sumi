@@ -172,7 +172,7 @@ impl<T> Session<T> {
         let id = self
             .seq
             .checked_add(1)
-            .filter(|v| *v < (1 << 62) - 1) // reserve the last odd key for session control
+            .filter(|v| *v < (1 << 61)) // upper key ranges belong to desktop and review ports
             .ok_or(Refusal::Busy)?;
         let existing = if let Some(i) = target {
             if self.live.get(&i).is_none_or(|r| r.profile != profile) {

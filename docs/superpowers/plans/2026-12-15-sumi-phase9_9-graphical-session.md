@@ -389,6 +389,26 @@ Both graphical boot sizes passed including a pixel check of the panel,
 authentication, lock, resume and logout. The focused run passed 457
 host tests, Clippy and both release configurations.
 
+### D3b evidence
+
+The authenticated desktop resolves Suzuri.app from /boot/applications.
+Bootfs provides an immutable, frozen GetVmo copy. Check execute rights,
+manifest and code before installing and before each launch. Writable
+bundle roots retain the separate mandatory snapshot path. The panel and
+launcher routes only start an exact system installation. Fude receives
+the account environment and ordinary directories without /boot, /admin
+or /dev. Each terminal has a separate shell endpoint and clipboard
+connection. The driver consumes physical input evidence on the live
+window lease. Lock cancels pending requests and suspends child admission.
+
+Both graphical sizes passed Super+Enter, a command in Fude, mouse
+selection, copy, launcher search for Suzuri, opening a second job,
+paste and execution, shell exit and a fresh launch from the panel.
+All eight pasted cells match the original rendered text. The guest then
+locked and resumed with windows open. The focused run passed 479 tests,
+strict lint and both builds. Login-coordinated application voting and
+multi-user cleanup are subsequent checks.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

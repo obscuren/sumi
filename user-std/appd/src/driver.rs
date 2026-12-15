@@ -306,6 +306,9 @@ impl Driver {
         Ok(ticket)
     }
     fn retire(&mut self, i: Instance) {
+        if let Some(d) = &mut self.desktop {
+            d.clients.retire(i);
+        }
         self.inbox.retire(i);
         self.tray.retire(i);
         self.actions.exports.remove(&i);
@@ -315,6 +318,9 @@ impl Driver {
     }
     fn step(&mut self) -> Result<(), Error> {
         for expired in self.broker.expire(clock_get()) {
+            if let Some(d) = &mut self.desktop {
+                d.clients.retire(expired);
+            }
             self.inbox.retire(expired);
             self.tray.retire(expired);
             self.actions.exports.remove(&expired);
@@ -322,6 +328,10 @@ impl Driver {
             self.children.remove(&expired);
         }
         self.tray.settle(&mut self.broker);
+        if let Some(d) = &mut self.desktop {
+            d.panel_tickets.retain(|id| self.broker.take(*id).is_none());
+            d.clients.expire();
+        }
         self.program_reply();
         self.check_exports();
         let mut failed = Vec::new();
@@ -370,6 +380,11 @@ impl Driver {
                     .unwrap_or(WAIT_FOREVER)
                     .min(self.inbox.deadline())
                     .min(
+                        self.desktop
+                            .as_ref()
+                            .map_or(WAIT_FOREVER, |d| d.clients.deadline()),
+                    )
+                    .min(
                         self.access
                             .optional
                             .as_ref()
@@ -380,10 +395,7 @@ impl Driver {
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
-            if self.desktop.is_some()
-                && let Some(index) = desktop::part_index(key)
-            {
-                self.restart_component(index)?;
+            if self.desktop_event(key)? {
                 continue;
             }
             if key == ending::KEY {

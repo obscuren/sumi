@@ -80,7 +80,6 @@ impl ChildJob {
             None,
         )
     }
-    #[cfg(feature = "desktop-tests")]
     pub fn exchange(
         &self,
         q: sumi_proto::window::admission::Evidence,
