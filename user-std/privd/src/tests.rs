@@ -249,6 +249,22 @@ fn policy_refuses_others() {
 /// A grant remembered for a session covers that session only, and only for its time; the
 /// test policy remembers nothing (ruling K24).
 #[test]
+fn administrative_approval_cannot_cross_a_desktop_lock() {
+    let mut p = privilege(SHIPPED);
+    let user = who(1000, &[ADMIN], 77);
+    let wanted = Wanted::Restart("i8042".into());
+    let desktop = session(sumi_proto::sessions::GRAPHICAL, 1);
+    let Decision::Ask(ask) = p.decide(&user, NOW, Some(&desktop), &wanted, 0) else {
+        panic!()
+    };
+    p.granted(&user, Some(&desktop), &wanted, &ask.rule, SECOND);
+    assert!(matches!(
+        p.decide(&user, NOW, Some(&desktop), &wanted, 2 * SECOND),
+        Decision::Ask(_)
+    ));
+}
+
+#[test]
 fn remembered_per_session() {
     let mut p = privilege(SHIPPED);
     let test = who(1000, &[ADMIN], 77);

@@ -77,6 +77,8 @@ impl<H: Hooks> Startup<H> {
                     "/tmp",
                     "/etc",
                     "/home",
+                    "/svc/accounts",
+                    "/svc/privilege",
                     "/admin/window/admission",
                     "/admin/display/consent",
                 ];

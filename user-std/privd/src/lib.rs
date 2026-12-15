@@ -400,7 +400,9 @@ impl Privilege {
         let Some(rule) = self.policy.decide(action, who.uid, &groups) else {
             return Decision::Refused;
         };
-        if session.is_some() && self.remember.covers((who.app, who.uid), action, now_ns) {
+        if session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL)
+            && self.remember.covers((who.app, who.uid), action, now_ns)
+        {
             return Decision::Remembered(rule);
         }
         let ask = Ask {
@@ -432,7 +434,8 @@ impl Privilege {
         rule: &Rule,
         now_ns: u64,
     ) {
-        if session.is_some() {
+        // Desktop administrative requests always require one trusted action.
+        if session.is_some_and(|s| s.console != sumi_proto::sessions::GRAPHICAL) {
             self.remember
                 .grant((who.app, who.uid), wanted.action(), now_ns, rule);
         }

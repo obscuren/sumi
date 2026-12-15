@@ -41,7 +41,13 @@ impl<'a> Body<'a> for SessionOf {
 
 codec!(SessionOf);
 
-/// The reply to [`SessionOf`]: the session's console (1–5), its screen's ticket as the console
+/// F6 is a graphical session with a required nonzero screen ticket.
+/// Keep the terminal protocol restricted to the five real consoles.
+pub const GRAPHICAL: u8 = 6;
+fn valid_screen(n: u8, ticket: Ticket) -> bool {
+    valid_console(n) || (n == GRAPHICAL && ticket != [0; 16])
+}
+/// The reply to [`SessionOf`] carries the session's screen and its ticket as the console
 /// last handed it over (for `dispd`'s marks and prompt), its user and its number (from 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionReply {
@@ -55,7 +61,7 @@ impl<'a> Body<'a> for SessionReply {
     const ORDINAL: u32 = SESSION_OF;
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        if !valid_console(self.console) || self.session == 0 {
+        if !valid_screen(self.console, self.ticket) || self.session == 0 {
             return Err(BAD_MESSAGE);
         }
         w.u8(self.console)?;
@@ -69,7 +75,7 @@ impl<'a> Body<'a> for SessionReply {
         let ticket = Ticket::try_from(r.take(16)?).map_err(|_| BAD_MESSAGE)?;
         let uid = r.u32()?;
         let session = r.u32()?;
-        if !valid_console(console) || session == 0 {
+        if !valid_screen(console, ticket) || session == 0 {
             return Err(BAD_MESSAGE);
         }
         Ok(SessionReply {

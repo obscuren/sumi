@@ -71,6 +71,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let pixels = dir.join("session.ppm");
     let capture = format!("screendump {}", pixels.display());
     let other = shot("other");
+    let admin = shot("admin");
     let empty = format!("screendump {}", dir.join("empty.ppm").display());
     let hello = shot("hello");
     let clean = format!("screendump {}", dir.join("clean.ppm").display());
@@ -204,6 +205,21 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         },
         Pause(250),
     ]);
+    steps.extend([
+        Type("ps -a\n"),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(280),
+        Monitor(&admin),
+        pass,
+        Expect {
+            tag: "privd",
+            text: "processes.list  for shelltest: granted (password)",
+        },
+        Pause(400),
+    ]);
     for (key, started) in keys.iter().zip(&starts) {
         steps.extend([
             Monitor(key),
@@ -263,6 +279,12 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Pause(350),
         Monitor(&other),
         Monitor(&empty),
+        Type("ps -a\n"),
+        Expect {
+            tag: "privd",
+            text: "processes.list  for guest: refused (policy)",
+        },
+        Pause(330),
         Type("tcc -o hello /sys/share/examples/hello.c && ./hello\n"),
         Expect {
             tag: "windowd",

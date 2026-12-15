@@ -3627,7 +3627,7 @@ fn sessions_messages() {
     assert_eq!(SESSION_OF, 0xD00);
     check_message!(900, SessionOf, SessionOf { app: 0 });
     check_message!(901, SessionOf, SessionOf { app: u64::MAX });
-    for (seed, console, session) in [(902, 1, 1), (903, 5, u32::MAX)] {
+    for (seed, console, session) in [(902, 1, 1), (903, 5, u32::MAX), (904, 6, 9)] {
         check_message!(
             seed,
             SessionReply,
@@ -3646,7 +3646,9 @@ fn sessions_messages() {
         uid: 1000,
         session: 1,
     };
-    for console in [0u8, 6, 12, 255] {
+    let unbound = SessionReply { console: 6, ticket: [0; 16], ..good };
+    assert_eq!(unbound.encode(&mut buf), Err(BAD_MESSAGE));
+    for console in [0u8, 7, 12, 255] {
         let bad = SessionReply { console, ..good };
         assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
         let n = good.encode(&mut buf).unwrap();

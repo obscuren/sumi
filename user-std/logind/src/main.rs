@@ -572,7 +572,7 @@ mod program {
                         session: s.number,
                     })
                 })
-                .ok_or(NOT_FOUND)
+                .map_or_else(|| self.desk.session_of(q.app), Ok)
         }
 
         /// How many sessions `uid` has, starting or running (`SESSIONS_OF_UID`).

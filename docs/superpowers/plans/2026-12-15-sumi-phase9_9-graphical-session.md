@@ -445,6 +445,23 @@ window against the desktop background avoids that false positive. Both
 sizes now participate in the complete regression. The fault boot and
 208 xtask tests passed, including a check on the assembled caps.
 
+### D3e evidence
+
+The session lookup now resolves the requester's application and UID in
+the live graphical job using kernel process information. Only an open,
+unlocked session can answer. A fresh nonzero display ticket on every
+successful recheck routes the trusted prompt to F6. Off-seat, stale and
+protected requests fail. The terminal view now includes /svc/accounts
+and /svc/privilege. The shell components still have empty views.
+Graphical administration requires a fresh decision for each action.
+
+Both sizes passed an administrative process listing after unlock and
+a second user's policy refusal. The capture shows the protected row and
+the session, action and account in the prompt. The login protocol,
+service and xtask checks passed 629 tests with both release builds and
+the console-only control. Tests reject a reused pre-lock ticket and a
+zero F6 ticket. The console protocol remains limited to 1 through 5.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

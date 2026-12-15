@@ -15,6 +15,7 @@ pub(super) const PROBE: u64 = 5;
 
 struct Session {
     job: Handle,
+    ticket: [u8; 16],
     number: u32,
     account: Account,
     probe: Option<Handle>,
@@ -98,6 +99,44 @@ impl Desktop {
         self.retry = WAIT_FOREVER;
         self.send(Message::signal(Kind::Ready, 0))
     }
+    /// Resolve a live application by kernel membership. Handles for the
+    /// privilege service are only in the terminal view. Application ids
+    /// and the account name supplied by clients are never evidence.
+    pub(super) fn session_of(&self, app: u64) -> Result<SessionReply, Status> {
+        let s = self
+            .session
+            .as_ref()
+            .or(self.draining.as_ref())
+            .ok_or(NOT_FOUND)?;
+        let mut pids = [0; logind::budget::GRAPHICAL.processes as usize];
+        let count = sumi_rt::job_list(s.job, &mut pids).map_err(|_| UNAVAILABLE)?;
+        let live = pids
+            .get(..usize::try_from(count).map_err(|_| UNAVAILABLE)?)
+            .ok_or(UNAVAILABLE)?;
+        for &pid in live {
+            let Ok(p) = sumi_rt::process_info(s.job, pid) else {
+                continue;
+            };
+            if p.app != app {
+                continue;
+            }
+            if self.stage != Stage::Open
+                || s.locked
+                || s.ticket == [0; 16]
+                || p.uid != s.account.uid
+                || p.state != sumi_abi::PROCESS_RUNNING
+            {
+                return Err(UNAVAILABLE);
+            }
+            return Ok(SessionReply {
+                console: sumi_proto::sessions::GRAPHICAL,
+                ticket: s.ticket,
+                uid: s.account.uid,
+                session: s.number,
+            });
+        }
+        Err(NOT_FOUND)
+    }
     pub(super) fn uid(&self) -> Option<u32> {
         self.session
             .as_ref()
@@ -135,6 +174,7 @@ impl Logind {
                 return self.disconnected();
             };
             msg.name = &s.account.name;
+            msg.ticket = s.ticket;
         }
         if self.desk.send(msg).is_err() {
             self.disconnected();
@@ -362,6 +402,7 @@ impl Logind {
         };
         let mut s = Session {
             job,
+            ticket: [0; 16],
             number,
             account,
             app: None,
@@ -428,8 +469,11 @@ impl Logind {
         if self.desk.stage != Stage::Recheck {
             return;
         }
+        if sumi_rt::random_get(&mut s.ticket).is_err() || s.ticket == [0; 16] {
+            return self.terminate_desktop();
+        }
         if let Some(b) = &s.broker {
-            let mut m = Message::signal(Kind::Accepted, self.desk.serial);
+            let mut m = Message::signal(Kind::Resume, self.desk.serial);
             m.name = &s.account.name;
             self.desk.stage = Stage::Unlocking;
             self.desk.until = deadline_after(3 * SECOND);

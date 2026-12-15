@@ -78,7 +78,15 @@ impl Driver {
         let launch = || -> Result<(), Error> {
             let ns = own(ns::derive(
                 self.view,
-                &["/bin", "/sys", "/etc", "/home", "/tmp"],
+                &[
+                    "/bin",
+                    "/sys",
+                    "/etc",
+                    "/home",
+                    "/tmp",
+                    "/svc/accounts",
+                    "/svc/privilege",
+                ],
                 &[],
                 quota_create(64)?,
                 until,
@@ -388,7 +396,7 @@ impl Driver {
         desktop.last = m.serial;
         let reply = match (desktop.locked, m.kind) {
             (false, Kind::Lock) => Kind::Locked,
-            (true, Kind::Accepted) if m.name == env("USER")? => Kind::Ready,
+            (true, Kind::Resume) if m.name == env("USER")? => Kind::Ready,
             _ => return Err(Error::AccessDenied),
         };
         desktop.locked = !desktop.locked;

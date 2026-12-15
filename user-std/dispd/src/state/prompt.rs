@@ -119,7 +119,12 @@ impl State {
     /// `ticket` (zeros: the screen in front): shown at once if its screen has none, else
     /// queued. Its answer comes as [`Action::Answer`].
     pub fn prompt(&mut self, id: u64, ticket: &Ticket, asked: Asked) -> Status {
-        let n = if *ticket == [0; 16] {
+        let n = if self.desktop_ticket(ticket) {
+            if self.front != super::DESKTOP {
+                return BUSY;
+            }
+            super::DESKTOP
+        } else if *ticket == [0; 16] {
             self.front
         } else {
             match self.by_ticket(ticket) {

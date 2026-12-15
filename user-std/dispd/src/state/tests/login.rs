@@ -21,6 +21,7 @@ fn type_in(s: &mut State, codes: &[u16]) {
 fn accept(s: &mut State, serial: u64, name: &str) -> bool {
     let mut m = Message::signal(Kind::Accepted, serial);
     m.name = name;
+    m.ticket = [100 + serial as u8; 16];
     s.login_reply(m).unwrap()
 }
 
@@ -134,5 +135,16 @@ fn lock_resets_the_epoch_and_only_the_same_account_can_return() {
     assert!(!accept(&mut s, 3, "b"));
     assert!(accept(&mut s, 3, "a"));
     assert_eq!(s.user(6), "a");
+    assert!(s.desktop_state().unwrap().enabled);
+    let ask = || Asked {
+        program: "session 1".into(),
+        user: "a".into(),
+        action: "list processes".into(),
+    };
+    assert_eq!(s.prompt(41, &[101; 16], ask()), NOT_FOUND);
+    assert_eq!(s.prompt(42, &[103; 16], ask()), OK);
+    assert!(!s.desktop_state().unwrap().enabled);
+    assert!(s.shown_box(6).is_some());
+    s.prompt_gone(42);
     assert!(s.desktop_state().unwrap().enabled);
 }

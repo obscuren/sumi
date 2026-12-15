@@ -25,8 +25,9 @@ pub enum Kind {
     Waiting,
     Abort,
     Force,
+    Resume,
 }
-const ALL: [Kind; 13] = [
+const ALL: [Kind; 14] = [
     Kind::Attach,
     Kind::Ready,
     Kind::Verify,
@@ -40,12 +41,15 @@ const ALL: [Kind; 13] = [
     Kind::Waiting,
     Kind::Abort,
     Kind::Force,
+    Kind::Resume,
 ];
 
 /// Borrow caller-owned, zeroising storage. Deliberately omit Debug.
 pub struct Message<'a> {
     pub kind: Kind,
     pub serial: u64,
+    /// Only logind and dispd see this fresh screen ticket.
+    pub ticket: [u8; 16],
     pub name: &'a str,
     pub secret: &'a [u8],
 }
@@ -54,6 +58,7 @@ impl<'a> Message<'a> {
         Self {
             kind,
             serial,
+            ticket: [0; 16],
             name: "",
             secret: &[],
         }
@@ -61,7 +66,8 @@ impl<'a> Message<'a> {
     fn validate(&self) -> Result<(), Status> {
         use Kind::*;
         if (self.serial == 0) != matches!(self.kind, Attach | Ready)
-            || self.name.is_empty() == matches!(self.kind, Verify | Accepted)
+            || (self.ticket != [0; 16]) != (self.kind == Accepted)
+            || self.name.is_empty() == matches!(self.kind, Verify | Accepted | Resume)
             || self.name.chars().any(char::is_control)
             || (!self.secret.is_empty() && self.kind != Verify)
         {
@@ -73,7 +79,7 @@ impl<'a> Message<'a> {
         self.validate()?;
         let mut w = Writer::new(b);
         w.header(&Header::new(LOGIN))?;
-        w.u16(1)?;
+        w.u16(2)?;
         w.u16(
             ALL.iter()
                 .position(|k| *k == self.kind)
@@ -81,13 +87,16 @@ impl<'a> Message<'a> {
                 + 1,
         )?;
         w.u64(self.serial)?;
+        if self.kind == Kind::Accepted {
+            w.bytes(&self.ticket)?
+        }
         w.str8(self.name, NAME_LEN_MAX)?;
         w.blob(self.secret, PASSWORD_MAX)?;
         Ok(w.len())
     }
     pub fn decode(b: &'a [u8], handles: usize) -> Result<Self, Status> {
         let mut r = Reader::new(b);
-        if r.header()? != Header::new(LOGIN) || r.u16()? != 1 {
+        if r.header()? != Header::new(LOGIN) || r.u16()? != 2 {
             return Err(BAD_MESSAGE);
         }
         let kind = *ALL
@@ -99,6 +108,11 @@ impl<'a> Message<'a> {
         let m = Self {
             kind,
             serial: r.u64()?,
+            ticket: if kind == Kind::Accepted {
+                r.take(16)?.try_into().map_err(|_| BAD_MESSAGE)?
+            } else {
+                [0; 16]
+            },
             name: r.str8(NAME_LEN_MAX)?,
             secret: r.blob(PASSWORD_MAX)?,
         };
@@ -122,7 +136,10 @@ mod tests {
                     7
                 },
             );
-            if matches!(kind, Kind::Verify | Kind::Accepted) {
+            if kind == Kind::Accepted {
+                m.ticket = [42; 16]
+            }
+            if matches!(kind, Kind::Verify | Kind::Accepted | Kind::Resume) {
                 m.name = "user"
             }
             let full = [42; PASSWORD_MAX];
@@ -133,6 +150,7 @@ mod tests {
             let n = m.encode(&mut buf).unwrap();
             let reply = Message::decode(&buf[..n], count).unwrap();
             assert_eq!(reply.kind, kind);
+            assert_eq!(reply.ticket, m.ticket);
             assert_eq!(reply.serial, m.serial);
             assert_eq!(reply.name, m.name);
             assert_eq!(reply.secret.len(), m.secret.len());
@@ -149,6 +167,8 @@ mod tests {
     fn votes_cannot_carry_secret_bytes() {
         let mut msg = Message::signal(Kind::Accepted, 1);
         msg.name = "a";
+        assert!(msg.encode(&mut [0; CAP]).is_err());
+        msg.ticket = [1; 16];
         msg.secret = b"x";
         assert!(msg.encode(&mut [0; CAP]).is_err());
     }

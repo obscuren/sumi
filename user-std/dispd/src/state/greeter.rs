@@ -42,6 +42,7 @@ pub(super) struct Gate {
     serial: u64,
     phase: Phase,
     user: Option<String>,
+    ticket: [u8; 16],
     name: Zeroizing<String>,
     secret: Zeroizing<String>,
     password: bool,
@@ -58,6 +59,7 @@ impl Gate {
             serial: 0,
             phase: Phase::Offline,
             user: None,
+            ticket: [0; 16],
             name: Zeroizing::new(String::with_capacity(NAME_LEN_MAX)),
             secret: Zeroizing::new(String::with_capacity(PASSWORD_MAX)),
             password: false,
@@ -193,6 +195,9 @@ impl State {
     pub fn protected(&self) -> bool {
         self.gate.as_ref().is_some_and(|g| g.phase != Phase::Open)
     }
+    pub(super) fn desktop_ticket(&self, ticket: &[u8; 16]) -> bool {
+        *ticket != [0; 16] && self.gate.as_ref().is_some_and(|g| &g.ticket == ticket)
+    }
     pub fn login_user(&self) -> Option<&str> {
         self.gate.as_ref()?.user.as_deref()
     }
@@ -325,8 +330,11 @@ impl State {
             (Phase::Offline, Kind::Ready) => g.enter(Phase::Entry),
             (Phase::Checking, Kind::Refused) => g.enter(Phase::Refused),
             (Phase::Checking, Kind::Accepted)
-                if self.front == DESKTOP && g.user.as_deref().is_none_or(|u| u == m.name) =>
+                if m.ticket != [0; 16]
+                    && self.front == DESKTOP
+                    && g.user.as_deref().is_none_or(|u| u == m.name) =>
             {
+                g.ticket = m.ticket;
                 g.user = Some(m.name.to_owned());
                 g.enter(Phase::Open);
             }
@@ -336,6 +344,7 @@ impl State {
             }
             (Phase::Locking, Kind::Locked) => g.enter(Phase::Entry),
             (_, Kind::Ended) => {
+                g.ticket = [0; 16];
                 g.user = None;
                 g.enter(Phase::Entry);
             }
