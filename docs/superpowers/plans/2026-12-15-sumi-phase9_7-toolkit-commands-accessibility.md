@@ -53,7 +53,7 @@ and a changed appearance. Repaint the entire lease by default.
    cycles, disabled and unsupported states, context menus and deferral.
    Implement validation, shortcut lookup and execution. Check I2 stays
    opt-in. Commit the public API.
-2. [ ] Test the editor provider with two views, delayed Save As, edit during
+2. [x] Test the editor provider with two views, delayed Save As, edit during
    save, cancellation, delayed close and an uncertain result. Ensure an old
    result cannot answer for a new model. Commit the fixture provider.
 3. [ ] Extend trusted navigation and save staging in appd, dispd and the
@@ -67,6 +67,13 @@ once, cancelling if the route or handler changed. The 17 toolkit tests
 include four command cases. Strict Clippy and the release build passed.
 Commands register no external actions. That still requires appd's
 manifest and live I2 registration.
+
+B2 adds a small model under windowtest. A pending save owns its bytes
+and optional new binding. Completion matches a generation and serial.
+Five provider tests and the gallery painting test passed, including
+edits during Save As, last-view decisions, stale completion and
+uncertain publication. Clippy and the desktop release build passed.
+The guest still needs the actual editor connection in D.
 
 ## C. Access and exchange
 
