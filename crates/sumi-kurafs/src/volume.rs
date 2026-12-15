@@ -10,7 +10,7 @@
 //!                 o..o+16 uuid (the caller's, spec §22)  o+16 kind (VolumeKind)
 //!                 o+17..o+113 root BlockPtr of the volume's tree  o+113..o+121 created_commit
 //!                 o+121..o+129 next_obj  o+129..o+137 limit (0)  o+137..o+145 reserve (0)
-//!                 o+145..o+153 newest_snapshot (0 if none)  o+153..o+161 flags (0)
+//!                 o+145..o+153 newest_snapshot (0 if none)  o+153..o+161 pending home (uid << 1 | 1)
 //!                 o+161..o+289 key_slot [u8; 128] (0)
 //!                 o+289..o+297 next_snapshot (from 1), o+297..o+305 warning (0)
 //! TY_VOLUME       pool tree, obj 0 (no volume has id 0), off 0 (8 bytes): the id the next
@@ -116,13 +116,13 @@ pub struct VolumeInfo {
 
 /// Policy fields and monotone snapshot numbering, preserved across rewrites.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Room {
-    limit: u64,
-    reserve: u64,
+pub(crate) struct Room {
+    pub(crate) limit: u64,
+    pub(crate) reserve: u64,
     newest_snapshot: u64,
     next_snapshot: u64,
-    warning: u64,
-    flags: u64,
+    pub(crate) warning: u64,
+    pub(crate) flags: u64,
     key_slot: [u8; KEY_SLOT],
 }
 
@@ -139,7 +139,7 @@ impl Room {
 }
 
 /// A live volume.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Vol {
     pub(crate) name: String,
     pub(crate) uuid: [u8; 16],
@@ -157,7 +157,7 @@ pub(crate) struct Vol {
     /// Data extents let go since the last commit, which releases them (data.rs). Every one is
     /// in the root last committed, so a removed volume drops them: its walk releases them.
     pub(crate) let_go: Vec<BlockPtr>,
-    room: Room,
+    pub(crate) room: Room,
 }
 
 /// A removed volume whose tree is being freed.
@@ -197,7 +197,7 @@ struct Stalled {
 }
 
 /// The pool's volumes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Volumes {
     pub(crate) live: BTreeMap<u64, Vol>,
     dead: BTreeMap<u64, Dead>,
@@ -348,7 +348,15 @@ fn decode_volume(id: u64, v: &[u8]) -> Option<Vol> {
     key_slot.copy_from_slice(v.get(o + 161..o + 161 + KEY_SLOT)?);
     let next_snapshot = rd64(v, o + 289)?;
     let newest_snapshot = rd64(v, o + 145)?;
-    if newest_snapshot >= next_snapshot || rd64(v, o + 153)? != 0 {
+    let flags = rd64(v, o + 153)?;
+    if newest_snapshot >= next_snapshot
+        || (flags != 0
+            && (flags & 1 == 0
+                || flags >> 33 != 0
+                || kind != VolumeKind::File
+                || !name.starts_with("home/")
+                || uuid == [0; 16]))
+    {
         return None;
     }
     Some(Vol {
@@ -665,7 +673,11 @@ impl<D: Disk> Pool<D> {
     pub fn volume(&mut self, name: &str) -> Result<Option<VolId>, Error> {
         self.usable()?;
         check_volume_name(name)?;
-        Ok(self.find_volume(name)?.0.map(|(_, id)| VolId(id)))
+        let id = self.find_volume(name)?.0.map(|(_, id)| VolId(id));
+        if let Some(v) = id {
+            self.check_attached(v)?;
+        }
+        Ok(id)
     }
 
     /// Every live volume, by id.
@@ -675,6 +687,7 @@ impl<D: Disk> Pool<D> {
             .vols
             .live
             .iter()
+            .filter(|(_, v)| v.room.flags == 0)
             .map(|(&id, v)| VolumeInfo {
                 id: VolId(id),
                 uuid: v.uuid,
@@ -689,6 +702,7 @@ impl<D: Disk> Pool<D> {
     /// its blocks are released by the commits after the next one (module header).
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), Error> {
         self.writable()?;
+        self.check_attached(vol)?;
         if self.stage_on(vol) {
             return Err(Error::Busy);
         }
@@ -714,6 +728,7 @@ impl<D: Disk> Pool<D> {
         cookie: Option<u64>,
         removed_in: u64,
     ) -> Result<(), Error> {
+        self.policy.owners.discard(VolId(id));
         let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
         // Its last durable root still owns uncommitted range splits.
         // Previously committed ranges remain separate until fully drained.
@@ -761,6 +776,12 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Live volume `vol` (`NotFound` if there is none).
+    pub(crate) fn check_attached(&self, v: VolId) -> Result<(), Error> {
+        if self.vol(v)?.room.flags != 0 {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
     pub(crate) fn vol(&self, vol: VolId) -> Result<&Vol, Error> {
         self.vols.live.get(&vol.0).ok_or(Error::NotFound)
     }
@@ -772,6 +793,7 @@ impl<D: Disk> Pool<D> {
 
     /// The value under `key` in volume `vol`'s tree.
     pub(crate) fn vget(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .get(&mut self.cache, &mut self.store, key)
@@ -780,6 +802,7 @@ impl<D: Disk> Pool<D> {
 
     /// The greatest object id with an item in volume `vol`'s tree (`None` for an empty tree).
     pub(crate) fn highest_obj(&mut self, vol: VolId) -> Result<Option<u64>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .last_key(&mut self.cache, &mut self.store)
@@ -789,6 +812,7 @@ impl<D: Disk> Pool<D> {
 
     /// Sets `key` to `value` in volume `vol`'s tree.
     pub(crate) fn vput(&mut self, vol: VolId, key: Key, value: &[u8]) -> Result<(), Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .insert(&mut self.cache, &mut self.store, key, value)
@@ -798,6 +822,7 @@ impl<D: Disk> Pool<D> {
 
     /// Removes `key` from volume `vol`'s tree; returns its value.
     pub(crate) fn vdel(&mut self, vol: VolId, key: &Key) -> Result<Option<Vec<u8>>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .remove(&mut self.cache, &mut self.store, key)
@@ -813,6 +838,7 @@ impl<D: Disk> Pool<D> {
         to: &Key,
         max: usize,
     ) -> Result<Vec<(Key, Vec<u8>)>, Error> {
+        self.check_attached(vol)?;
         let v = self.vols.live.get_mut(&vol.0).ok_or(Error::NotFound)?;
         v.tree
             .range(&mut self.cache, &mut self.store, from, to, max)
@@ -1200,7 +1226,7 @@ impl<D: Disk> Pool<D> {
 
 /// Keep only bounded headers on the catalogue path. Data and retention trees
 /// are walked separately, so a list cannot certify its own reachability.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Catalogue {
     pub(crate) rows: BTreeMap<(u64, u64), crate::format::history::Snapshot>,
 }

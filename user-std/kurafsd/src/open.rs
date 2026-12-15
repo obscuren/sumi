@@ -61,6 +61,8 @@ pub enum At {
 /// What a connection reaches, and as whom.
 pub struct Conn {
     pub at: At,
+    /// Descended from the storage capability provisioned for accountd.
+    pub account: bool,
     pub access: dir::Access,
     pub who: Who,
     /// `kind::DIR`, `kind::FILE` or `kind::SERVICE`.
@@ -76,6 +78,7 @@ impl Conn {
     fn bare(at: At, kind: u32) -> Conn {
         Conn {
             at,
+            account: false,
             access: dir::Access::Normal,
             who: Who::nobody(),
             kind,
@@ -220,15 +223,26 @@ pub fn open<D: Disk>(
     let t = now();
     let (path, flags, mode) = (open.path, open.flags, open.mode);
     // An open that may make or cut a file is a change (items 55 and 58).
+    let account = open
+        .from
+        .and_then(|id| conns.get(&id))
+        .is_some_and(|c| c.account)
+        && access == dir::Access::Normal;
+    if account && let Node::In { vol, .. } = from {
+        fs.pool_mut().storage_scope(Some(vol)).map_err(status)?;
+    }
     let opened = if flags & (CREATE | TRUNCATE) != 0 {
         fs.with_room(t, |fs| fs.open(from, path, flags, mode, &who, t))
     } else {
         fs.open(from, path, flags, mode, &who, t)
-    }?;
+    };
+    fs.pool_mut().storage_scope(None).map_err(status)?;
+    let opened = opened?;
     conns.insert(
         open.conn,
         Conn {
             at: At::Tree(opened.node),
+            account,
             access,
             who,
             kind: opened.kind,
@@ -381,6 +395,7 @@ mod tests {
         fs.commit(NOW).unwrap();
         let conn = |at, kind| Conn {
             at: At::Tree(at),
+            account: false,
             access: Default::default(),
             who: root.clone(),
             kind,
@@ -426,7 +441,7 @@ mod tests {
                 send!($id, $msg, sender, 0, true)
             };
         }
-        assert_eq!(send!(1, &request, sender, 0, ENABLED), Err(UNSUPPORTED));
+        assert_eq!(send!(1, &request, sender, 0, false), Err(UNSUPPORTED));
         assert_eq!(send!(1, &request, sender, 1, true), Err(BAD_MESSAGE));
         assert_eq!(send!(2, &dest), denied);
         conns.get_mut(&1).unwrap().read = false;

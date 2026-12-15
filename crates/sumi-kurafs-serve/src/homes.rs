@@ -16,12 +16,10 @@
 //! - **A service's storage** ([`Fs::open_storage`]) is the `Service` volume `service/NAME`,
 //!   root `0/0/0o700`, made the first time it is asked for.
 //!
-//! The walks ([`Fs::owns_any`], the skeleton check) keep a stack of their own, never
-//! recursion, so a deep tree cannot fault the service; they read a directory a page at a time,
-//! never whole, and stop once the answer is known (`Fs::page`). Each costs a walk of what it
-//! reads: a full walk of the `File` volumes per `useradd`, fine at this size (a Minor for large
-//! pools).
+//! A checked owner index covers live and saved roots. The skeleton check
+//! reads one directory page at a time and never recurses.
 
+mod removal;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -132,36 +130,9 @@ impl<D: Disk> Fs<D> {
         }
     }
 
-    /// Whether `uid` owns any object in any `File` volume (module header): the volumes'
-    /// roots and everything below them, walked a page at a time (`Fs::page`) until the
-    /// first object found.
+    /// Service and sealed roots never participate in ownership checks.
     pub fn owns_any(&mut self, uid: u32) -> Result<bool, Status> {
-        let vols = self.pool.volumes().map_err(status)?;
-        for v in vols.into_iter().filter(|v| v.kind == VolumeKind::File) {
-            if self.pool.stat(v.id, ROOT_OBJ).map_err(status)?.uid == uid {
-                return Ok(true);
-            }
-            // The directories being read, each with the cursor of its next page.
-            let mut stack = Vec::from([(ROOT_OBJ, 0u64)]);
-            while let Some(&(dir, start)) = stack.last() {
-                let (entries, next) = self.page(v.id, dir, start)?;
-                if let (Some(next), Some(top)) = (next, stack.last_mut()) {
-                    top.1 = next;
-                } else {
-                    stack.pop();
-                }
-                for e in entries {
-                    let st = self.pool.stat(v.id, e.obj).map_err(status)?;
-                    if st.uid == uid {
-                        return Ok(true);
-                    }
-                    if st.kind == ObjKind::Dir {
-                        stack.push((e.obj, 0));
-                    }
-                }
-            }
-        }
-        Ok(false)
+        self.pool.owns_uid(uid).map_err(status)
     }
 
     /// Makes `name`'s home for `uid` and `gid` with the skeleton `skel` (plan "Homes on Kura";
@@ -180,6 +151,9 @@ impl<D: Disk> Fs<D> {
         now: u64,
     ) -> Result<(), Status> {
         path::check_name(name).map_err(|_| BAD_PATH)?;
+        if !self.pool.pending_homes().map_err(status)?.is_empty() {
+            return Err(sumi_proto::BUSY);
+        }
         let vol_name = format!("{HOME_PREFIX}{name}");
         if self.pool.volume(&vol_name).map_err(status)?.is_some()
             || (!again && self.owns_any(uid)?)
@@ -274,6 +248,17 @@ impl<D: Disk> Fs<D> {
         skel: &[SkelEntry],
         _now: u64,
     ) -> Result<(), Status> {
+        let v = self.check_removal(name, uid, recursive, skel)?;
+        self.pool.remove_volume(v).map_err(status)
+    }
+
+    fn check_removal(
+        &mut self,
+        name: &str,
+        uid: u32,
+        recursive: bool,
+        skel: &[SkelEntry],
+    ) -> Result<VolId, Status> {
         path::check_name(name).map_err(|_| BAD_PATH)?;
         let vol = self
             .volume_id(&format!("{HOME_PREFIX}{name}"))?
@@ -284,7 +269,7 @@ impl<D: Disk> Fs<D> {
         if !recursive && !self.is_skeleton_only(vol, skel)? {
             return Err(NOT_EMPTY);
         }
-        self.pool.remove_volume(vol).map_err(status)
+        Ok(vol)
     }
 
     /// Whether the volume `vol` holds only the skeleton `skel` (phase 7.6, ruling 76-C8 I5):
@@ -373,6 +358,18 @@ impl<D: Disk> Fs<D> {
     /// (`0/0/0o700`) if it is not there (plan "Service storage"). `BAD_MESSAGE` for a name
     /// outside `[a-z0-9-]{1,32}`.
     pub fn open_storage(&mut self, name: &str, now: u64) -> Result<Node, Status> {
+        self.open_storage_limited(name, None, now)
+    }
+    /// An omitted cap preserves the volume's persistent settings.
+    pub fn open_storage_limited(
+        &mut self,
+        name: &str,
+        limit: Option<u64>,
+        now: u64,
+    ) -> Result<Node, Status> {
+        if limit.is_some_and(|x| x < 8192) {
+            return Err(BAD_MESSAGE);
+        }
         if !storage_name_ok(name) {
             return Err(BAD_MESSAGE);
         }
@@ -386,6 +383,22 @@ impl<D: Disk> Fs<D> {
                     .map_err(status)?
             }
         };
+        if !self
+            .pool
+            .volumes()
+            .map_err(status)?
+            .iter()
+            .any(|v| v.id == vol && v.kind == VolumeKind::Service)
+        {
+            return Err(IO);
+        }
+        if let Some(limit) = limit {
+            let mut limits = self.pool.limits(vol).map_err(status)?;
+            if limits.limit != limit {
+                limits.limit = limit;
+                self.pool.set_limits(vol, limits, now).map_err(status)?;
+            }
+        }
         Ok(Node::In { vol, obj: ROOT_OBJ })
     }
     /// One Service volume for desktop state. nsd receives only the

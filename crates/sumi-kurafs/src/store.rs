@@ -82,6 +82,15 @@ impl<D: Disk> Store<D> {
         &self.alloc
     }
 
+    pub(crate) fn fork(&mut self) -> Store<crate::quota::Trial<'_>> {
+        Store {
+            disk: crate::quota::Trial::new(&mut self.disk),
+            alloc: self.alloc.clone(),
+            events: Vec::new(),
+            read_only: false,
+        }
+    }
+
     /// The allocation state, to load it from disk or change it.
     pub(crate) fn space_mut(&mut self) -> &mut Alloc {
         &mut self.alloc

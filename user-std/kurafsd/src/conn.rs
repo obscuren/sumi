@@ -13,8 +13,10 @@ use sumi_proto::file::{
     SET_TIMES_NOW, SetSize, SetTimes, Stat, StatReply, Sync, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::homes::{MAKE_HOME, MakeHome, REMOVE_HOME, RemoveHome};
-use sumi_proto::storage::{OPEN_DESKTOP, OPEN_STORAGE, OpenDesktop, OpenStorage};
+use sumi_proto::homes::{MAKE_HOME, MakeHome, RECONCILE, REMOVE_HOME, RemoveHome};
+use sumi_proto::storage::{
+    OPEN_DESKTOP, OPEN_LIMITED, OPEN_STORAGE, OpenDesktop, OpenLimited, OpenStorage,
+};
 use sumi_proto::{BAD_MESSAGE, IO, NO_SPACE, OK, Status, UNSUPPORTED, from_error, kind};
 use sumi_ramfs::{PAGE, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
@@ -207,18 +209,7 @@ impl Kurafsd {
                 }
                 made
             }),
-            REMOVE_HOME => RemoveHome::decode(msg).map(|m| {
-                let (fs, skel) = (&mut self.fs, &self.skel);
-                let removed =
-                    fs.with_room(t, |fs| fs.remove_home(m.name, m.uid, m.recursive, skel, t));
-                match removed {
-                    Ok(()) => self.say(format_args!("removed /home/{}", m.name)),
-                    Err(s) => {
-                        self.say(format_args!("removing /home/{}: {}", m.name, StatusName(s)))
-                    }
-                }
-                removed
-            }),
+            REMOVE_HOME => Err(denied()),
             _ => Err(UNSUPPORTED),
         };
         status(header, done.and_then(|r| r))
@@ -261,11 +252,16 @@ impl Kurafsd {
                 }
             };
         }
-        if header.ordinal != OPEN_STORAGE {
+        if !matches!(header.ordinal, OPEN_STORAGE | OPEN_LIMITED) {
             close(handles);
             return Some(Reply::status(header, UNSUPPORTED));
         }
-        let (request, end) = match (OpenStorage::decode(msg), handles) {
+        let decoded = if header.ordinal == OPEN_LIMITED {
+            OpenLimited::decode(msg).map(|r| (r.name, Some(r.limit)))
+        } else {
+            OpenStorage::decode(msg).map(|r| (r.name, None))
+        };
+        let ((name, limit), end) = match (decoded, handles) {
             (Ok(request), &[end]) => (request, end),
             (Err(s), _) => {
                 close(handles);
@@ -277,13 +273,13 @@ impl Kurafsd {
             }
         };
         let t = now();
-        let name = request.name;
         let volume = format!("{STORAGE_PREFIX}{name}");
         let there = matches!(self.fs.pool_mut().volume(&volume), Ok(Some(_)));
         let opened = if there {
-            self.fs.open_storage(name, t)
+            self.fs.open_storage_limited(name, limit, t)
         } else {
-            self.fs.with_room(t, |fs| fs.open_storage(name, t))
+            self.fs
+                .with_room(t, |fs| fs.open_storage_limited(name, limit, t))
         };
         match opened {
             Ok(node) => {
@@ -313,7 +309,9 @@ impl Kurafsd {
             let key = server.next_key();
             let status = match server.adopt_node(a.end, a.conn) {
                 Ok(()) => {
-                    self.conns.insert(key, storage_node(a.node));
+                    let mut node = storage_node(a.node);
+                    node.account = a.name == "accountd";
+                    self.conns.insert(key, node);
                     self.say(format_args!("storage for {} opened", a.name));
                     OK
                 }
@@ -592,9 +590,22 @@ impl Handler for Kurafsd {
             // A slice's version may be added to the cache (`ramfsd` answers none).
             At::Tree(_) if c.kind == kind::FILE && header.ordinal == file::GET_SLICE => heap_room(),
             At::Homes if header.ordinal == MAKE_HOME => heap_room(),
-            At::Storage if matches!(header.ordinal, OPEN_STORAGE | OPEN_DESKTOP) => heap_room(),
+            At::Storage if matches!(header.ordinal, OPEN_STORAGE | OPEN_LIMITED | OPEN_DESKTOP) => {
+                heap_room()
+            }
             _ => Ok(()),
         };
+        let probed = probed.and_then(|()| {
+            if c.account
+                && let At::Tree(Node::In { vol, .. }) = c.at
+            {
+                self.fs
+                    .pool_mut()
+                    .storage_scope(Some(vol))
+                    .map_err(sumi_kurafs_serve::status)?;
+            }
+            Ok(())
+        });
         let reply = match (probed, c.at) {
             (Err(s), _) => {
                 if snapshot || storage {
@@ -628,6 +639,33 @@ impl Handler for Kurafsd {
                         .request(&mut self.fs, r, now(), dir::cloning::ENABLED),
                 ))
             }
+            (
+                Ok(()),
+                At::Tree(Node::In {
+                    obj: sumi_kurafs::ROOT_OBJ,
+                    ..
+                }),
+            ) if c.account && matches!(header.ordinal, REMOVE_HOME | RECONCILE) => {
+                let r = if !handles.is_empty()
+                    || header.txid == 0
+                    || header.flags != 0
+                    || header.status != OK
+                {
+                    Err(BAD_MESSAGE)
+                } else if header.ordinal == REMOVE_HOME {
+                    heap_room()
+                        .and_then(|()| RemoveHome::decode(msg))
+                        .and_then(|m| {
+                            self.fs
+                                .prepare_removal(m.name, m.uid, m.recursive, &self.skel, now())
+                        })
+                } else if msg.len() == HEADER_LEN {
+                    heap_room().and_then(|()| self.fs.reconcile_homes(now()).map(|_| ()))
+                } else {
+                    Err(BAD_MESSAGE)
+                };
+                Some(status(&header, r))
+            }
             (Ok(()), At::Tree(node)) if c.kind == kind::DIR => {
                 if header.ordinal == dir::publish::STAGE {
                     if !handles.is_empty() || header.txid == 0 {
@@ -643,6 +681,7 @@ impl Handler for Kurafsd {
             (Ok(()), At::Tree(_)) if snapshot => Some(self.snapshot(&c, &header, msg, handles)),
             (Ok(()), At::Tree(_)) => self.file_request(conn, &c, &header, msg),
         };
+        let _ = self.fs.pool_mut().storage_scope(None);
         self.conns.insert(conn, c);
         reply
     }

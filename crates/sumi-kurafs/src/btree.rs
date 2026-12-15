@@ -101,7 +101,7 @@ pub(crate) enum NodeRef {
 }
 
 /// A changed node's contents; an interior node's children may be dirty themselves.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Body {
     Leaf(Vec<(Key, Vec<u8>)>),
     Interior {
@@ -111,7 +111,7 @@ enum Body {
 }
 
 /// A node of the slab.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Dirty {
     body: Body,
     /// The clean node this is a copy of: released when this one is written or dropped.
@@ -119,7 +119,7 @@ struct Dirty {
 }
 
 /// A node of the clean cache.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Clean {
     ptr: BlockPtr,
     tree: u64,
@@ -128,7 +128,7 @@ struct Clean {
 }
 
 /// The nodes of every tree of a pool: changed ones (the slab) and clean ones read from disk.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct NodeCache {
     slab: Vec<Option<Dirty>>,
     vacant: Vec<usize>,
@@ -921,7 +921,7 @@ fn drain_in<D: Disk>(
 /// [`Tree::write_dirty`]. Its dirty nodes live in the [`NodeCache`] it changed them through, so
 /// a tree is always used with the same cache; a tree dropped while dirty leaves its dirty nodes
 /// in that cache's slab.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Tree {
     pub(crate) id: u64,
     pub(crate) root: NodeRef,

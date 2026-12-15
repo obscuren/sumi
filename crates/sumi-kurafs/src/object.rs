@@ -208,6 +208,8 @@ impl<D: Disk> Pool<D> {
     /// Removes every item of object `obj`: its inode, and its data, which the next commit
     /// releases (data.rs; its dirty pages are forgotten).
     pub(crate) fn remove_object(&mut self, vol: VolId, obj: ObjId) -> Result<(), Error> {
+        let owner = self.inode(vol, obj)?.uid;
+        self.policy.owners.update(vol, Some(owner), None);
         self.vol_mut(vol)?.data.remove(&obj.0);
         self.release_tail(vol, obj, 0)?;
         let from = Key {
@@ -304,12 +306,15 @@ impl<D: Disk> Pool<D> {
         &mut self,
         vol: VolId,
         obj: ObjId,
-        f: impl FnOnce(&mut Inode),
+        f: impl Fn(&mut Inode) + Copy,
     ) -> Result<(), Error> {
         self.writable()?;
+        self.admit(vol, |p| p.change_inode(vol, obj, f))?;
         let mut inode = self.inode(vol, obj)?;
         self.reserve_volume(vol, Need::call(0, 0), Default::default(), Purpose::Normal)?;
+        let old = inode.uid;
         f(&mut inode);
+        self.policy.owners.update(vol, Some(old), Some(inode.uid));
         let r = self.put_inode(vol, obj, &inode);
         self.settled(r)
     }

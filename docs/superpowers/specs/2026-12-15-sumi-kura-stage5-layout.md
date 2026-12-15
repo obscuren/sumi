@@ -1,4 +1,4 @@
-# Kura Stage 5 B–E · Disk layout and ownership
+# Kura Stage 5 B–F · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -40,7 +40,7 @@ checks the entire range against one chunk of the matching kind.
 The volume name has a one-byte length `L` in 1–64 followed by its bytes.
 Relative to `1 + L` the fields are UUID at 0, kind at 16, live root at 17,
 creation commit at 113, next object at 121, limit at 129, reserve at 137,
-newest active local number at 145 (zero if absent), flags at 153 (zero),
+newest active local number at 145 (zero if absent), flags at 153 (zero or a pending home),
 128-byte key slot at 161, next local number at 289 and warning at 297.
 The last two fields are new. Their initial values are one and zero.
 
@@ -292,7 +292,63 @@ of 205. The first sharing transaction checks this additional headroom
 before mutation. Every subsequent normal metadata reservation keeps
 at least 477 credits free, including after remount. The allocator charges
 both stripes. This is a conservative floor for the shared transfer.
-F will review combined pressure across all writers and jobs.
+See [combined pressure](#capacity-and-reversible-removal) for writer admission.
+
+## Capacity and reversible removal
+
+Bit 4 of `ro_compat` (`POLICY_RO`) is required before a volume can carry
+a nonzero limit, reservation, warning or pending-home flag. A zero limit
+is unlimited. Values are physical bytes. A warning or guarantee cannot
+exceed a finite limit. `storage = own SIZE` accepts bytes, K, M, G or
+KiB, MiB, GiB with a minimum of 8192 for the two root stripes. A restart
+with an omitted size keeps any existing cap. Lowering a cap does not
+discard bytes.
+
+For each revision, count live metadata twice, data once and subtract
+the extra live references of shared extents. Include detached ranges
+and private staging. Sum retained bytes by inclusive birth and exclusive
+retirement. Intersect each range with ordered active, chargeable and
+draining cuts. A charge held during draining is part of quota, never an
+extra physical allocation. The manual catalogue budget is 2048 bytes per
+point. Two copies of a 405-byte descriptor and 61-byte binding at half
+fill require 1864 bytes. Round up to half a page. The 4096-row bound
+also applies to empty snapshots. Usage and owner indexes derive from
+checked roots and can be discarded on restart. A cold ownership query
+reads live inodes in pages of 96. Retained UID intervals are rebuilt
+when the active root vector changes. Incremental live counts follow
+creation, clone publication, replacement, chown, unlink and volume death.
+
+For capped operations, fork allocator state, dirty trees, pending work
+and the current generation. Project the real write path on an isolated
+block overlay before accepting growth. The overlay discards repairs as
+well as ordinary writes. Grouped writers see all earlier accepted calls.
+A denied charge does not request pressure trimming. This trades memory
+and CPU for exact admission. Cost scales with the dirty generation and
+the volume scanned, which needs measurement under the final workload.
+
+For maximum height H = 8 the base reservation is 2 × (2H + 2) = 36
+metadata blocks. Take the larger of that and four split paths of
+2h + 1 blocks for volume edits, allowing one level above the durable
+root. Add dirty pages, pending extents, list paths and shared claims
+separately. Keep 8H = 64 blocks for commit paths, plus bitmap pages
+and an admitted background batch. Metadata consumes two stripes.
+The existing 3% freeing margin and shared-work floor are independent
+of a 2% system allowance rounded up. Only descendants of the supervisor's
+accountd storage node can use that allowance on that service volume.
+Protect other volumes' unspent guarantees in both placement calculations.
+
+At most one home can have flags `(uid << 1) | 1`. Its descriptor retains
+the original name, UUID, volume number and checked tree. It cannot have
+history or outstanding range work. Hide the volume and reject stale node
+access until the serialized account operation resolves. Pending state
+survives failure of any service. When `new.ready` exists, a remaining
+`NAME.new` supersedes `NAME`. Otherwise ignore the temporary files.
+An active matching name and UID restores the original home. Only an
+absent UID recorded as retired permits removal. Newly allocated users
+can already be in the retired set. An unreadable or ambiguous record
+keeps the home protected and prevents seeding. Apply this protocol
+before boot-time home creation, after accountd recovery and after a
+removal, including a failed preparation or lost reply.
 
 ## Roots and phases
 

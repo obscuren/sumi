@@ -243,6 +243,8 @@ pub enum Storage {
     /// A Kura volume of its own, `service/NAME` in `kurafsd`'s pool, which `init` adds to its
     /// view at `/var/private/NAME` and hands over as the start handle `storage`.
     Own,
+    /// As `Own`, with a persistent volume limit in bytes.
+    OwnLimited(u64),
 }
 
 /// The devices a driver is for (§13.1).
@@ -629,6 +631,33 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
     Ok(grants)
 }
 
+/// Persistent pool bytes, independent of the service's memory limits.
+fn storage_size(text: &str) -> Option<Storage> {
+    let mut args = text.split_whitespace();
+    if args.next()? != "own" {
+        return None;
+    }
+    let size = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    let digits = size.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    if !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(match size.strip_prefix(digits)? {
+            "" => 1,
+            "K" | "KiB" => 1024,
+            "M" | "MiB" => 1 << 20,
+            "G" | "GiB" => 1 << 30,
+            _ => return None,
+        })?;
+    (n >= 8192).then_some(Storage::OwnLimited(n))
+}
+
 fn limits(value: &str) -> Result<Limits, String> {
     let mut limits = Limits::default();
     for item in value.split_whitespace() {
@@ -834,6 +863,9 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
         Key::Storage => {
             node.storage = match value {
                 "own" => Some(Storage::Own),
+                x if x.split_whitespace().next() == Some("own") => {
+                    Some(storage_size(x).ok_or_else(|| format!("bad storage \"{value}\" (own)"))?)
+                }
                 _ => return Err(format!("bad storage \"{value}\" (own)")),
             };
             lines.storage = line;

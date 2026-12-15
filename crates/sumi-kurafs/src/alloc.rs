@@ -83,10 +83,12 @@ pub(crate) enum Purpose {
     Freeing,
 }
 
-/// Metadata blocks every mutating call reserves.
-pub(crate) const RESERVE_PER_OP: u64 = 36;
-/// Metadata blocks held for the next commit's own writes, at all times.
-pub(crate) const COMMIT_RESERVE: u64 = 64;
+/// Two fully split paths with a new root and descriptor each. For
+/// deeper directory edits volume_need additionally budgets four paths.
+pub(crate) const RESERVE_PER_OP: u64 = 2 * (2 * crate::format::MAX_HEIGHT as u64 + 2);
+/// Four pairs of paths for pool, chunk, pending and background metadata.
+/// Reserve changed bitmap pages and range batches separately.
+pub(crate) const COMMIT_RESERVE: u64 = 8 * crate::format::MAX_HEIGHT as u64;
 /// Extents let go per metadata block a call reserves for its pending lists (decision 6): a
 /// `TY_PENDING` value holds 85, and tree growth makes 100 a safe divisor.
 pub(crate) const EXTENTS_PER_META: u64 = 100;
@@ -221,6 +223,8 @@ fn bitmap_bytes(chunk_blocks: u64) -> usize {
 pub(crate) struct Alloc {
     map: ChunkMap,
     meta_floor: u64,
+    system: u64,
+    guarantees: u64,
     spaces: BTreeMap<u64, Space>,
     /// The pending set: `(freed_in, addr) -> blocks`.
     pending: BTreeMap<(u64, u64), u16>,
@@ -282,6 +286,8 @@ impl Alloc {
         Alloc {
             map,
             meta_floor: 0,
+            system: 0,
+            guarantees: 0,
             spaces,
             pending: BTreeMap::new(),
             pending_at: BTreeMap::new(),
@@ -620,6 +626,48 @@ impl Alloc {
         self.meta_floor = crate::snapshot::SHARED_STEP_META;
     }
 
+    pub(crate) fn system_blocks(&self) -> u64 {
+        self.system
+    }
+    pub(crate) fn meta_margin(&self) -> u64 {
+        self.margin().max(self.meta_floor)
+    }
+    pub(crate) fn protect(&mut self, blocks: u64) {
+        self.system = self.map.data_region_blocks().div_ceil(50);
+        self.guarantees = blocks;
+    }
+    pub(crate) fn can_protect(&self, pledged: u64, unspent: u64, need: Need) -> bool {
+        let floor = self.meta_margin().saturating_mul(2) + self.system + COMMIT_RESERVE * 2;
+        if pledged.saturating_add(floor) > self.map.data_region_blocks() {
+            return false;
+        }
+        let Some(r) = self.reserved.plus(need) else {
+            return false;
+        };
+        let Some(room) = self.left(self.outstanding(r), 0) else {
+            return false;
+        };
+        let other = unspent.saturating_add(self.system);
+        room.meta >= self.meta_margin().saturating_add(other.div_ceil(2))
+            && room.data >= self.margin().saturating_add(other)
+    }
+    pub(crate) fn reserve_for(
+        &mut self,
+        need: Need,
+        purpose: Purpose,
+        own: u64,
+        system: bool,
+    ) -> Result<(), Error> {
+        let saved = (self.guarantees, self.system);
+        self.guarantees = self.guarantees.saturating_sub(own);
+        if system {
+            self.system = 0;
+        }
+        let r = self.reserve(need, purpose);
+        (self.guarantees, self.system) = saved;
+        r
+    }
+
     pub(crate) fn fits_normal(&self, need: Need) -> bool {
         let Some(total) = self.reserved.plus(need) else {
             return false;
@@ -676,16 +724,30 @@ impl Alloc {
             };
         };
         let margin = self.margin();
-        let floor = |needed: u64, min: u64| {
-            if purpose == Purpose::Normal && needed > 0 {
-                margin.max(min)
-            } else {
-                0
-            }
+        let hold = if purpose == Purpose::Normal {
+            self.system.saturating_add(self.guarantees)
+        } else {
+            0
+        };
+        let meta = if purpose == Purpose::Normal && need.meta > 0 {
+            self.meta_margin()
+        } else {
+            0
+        };
+        let data = if purpose == Purpose::Normal && need.data > 0 {
+            margin
+        } else {
+            0
         };
         Kinds {
-            meta: room.meta < r.meta.saturating_add(floor(need.meta, self.meta_floor)),
-            data: room.data < r.data.saturating_add(floor(need.data, 0)),
+            meta: room.meta
+                < r.meta
+                    .saturating_add(meta)
+                    .saturating_add(if need.meta > 0 { hold.div_ceil(2) } else { 0 }),
+            data: room.data
+                < r.data
+                    .saturating_add(data)
+                    .saturating_add(if need.data > 0 { hold } else { 0 }),
         }
     }
 
@@ -840,6 +902,13 @@ impl Alloc {
     /// Blocks pending release.
     pub(crate) fn pending_blocks(&self) -> u64 {
         self.spaces.values().map(|s| s.pending).sum()
+    }
+
+    pub(crate) fn pending_physical(&self) -> u64 {
+        self.spaces
+            .values()
+            .map(|s| s.pending * if s.kind == ChunkKind::Data { 1 } else { 2 })
+            .sum()
     }
 
     /// The pending set, `(freed_in, addr) -> blocks`, ordered by commit.

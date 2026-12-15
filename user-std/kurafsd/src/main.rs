@@ -462,11 +462,15 @@ mod program {
             fs.set_commit_interval(ns);
         }
         let skel = skel_files();
-        let passwd = pool_file(&mut fs, "etc", &["passwd"])
-            .or_else(|| std::fs::read(BOOT_PASSWD).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        let made = match fs.homes_from(&passwd, &skel, now()) {
+        let passwd = fs.reconcile_homes(now()).map(|r| {
+            r.unwrap_or_else(|| {
+                pool_file(&mut fs, "etc", &["passwd"])
+                    .or_else(|| std::fs::read(BOOT_PASSWD).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            })
+        });
+        let made = match passwd.and_then(|passwd| fs.homes_from(&passwd, &skel, now())) {
             Ok((_, made)) => {
                 // Quiet when every home is there: a line only for a start that made some.
                 if made > 0 {

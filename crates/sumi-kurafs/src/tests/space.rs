@@ -189,7 +189,10 @@ fn full_pool_still_frees() {
         Err(Error::NoSpace)
     );
     let (room, _) = p.store.space().room();
-    assert_eq!(room.unwrap().data, 0, "the data room is gone");
+    assert!(
+        room.unwrap().data <= p.store.space().system_blocks(),
+        "only protected data remains"
+    );
 
     // The inline file's cut to nothing needs no data block (K7, R19).
     p.set_size(v, tiny, 0, t).unwrap();
@@ -1067,20 +1070,21 @@ fn refused_write_shortens_the_keep() {
         }
     }
     commit(&mut p, &mut t);
-    let o = p
-        .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
-        .unwrap();
     for _ in 0..70 {
         commit(&mut p, &mut t);
     }
+    let o = p
+        .create(v, ROOT_OBJ, b"probe", ObjKind::File, ROOT, t)
+        .unwrap();
+    commit(&mut p, &mut t);
     let data = body(9, 3 * PAGE);
     let call = Need::call(3, 0);
     let room = |p: &Pool<SimDisk>| {
         let (room, margin) = p.store.space().room();
         let room = room.unwrap();
         (
-            room.meta >= call.meta + margin,
-            room.data >= call.data + margin,
+            room.meta >= call.meta + margin + p.store.space().system_blocks().div_ceil(2),
+            room.data >= call.data + margin + p.store.space().system_blocks(),
         )
     };
     let mut made = 0u64;
@@ -1141,7 +1145,7 @@ fn a_release_reserves_its_bitmap_writes() {
     let data_chunks = |p: &Pool<SimDisk>| p.store.chunks().count(ChunkKind::Data);
     let mut files = Vec::new();
     while data_chunks(&p) < 4 {
-        for _ in 0..32 {
+        for _ in 0..16 {
             let i = files.len() as u64;
             let name = format!("f{i:05}").into_bytes();
             let o = p

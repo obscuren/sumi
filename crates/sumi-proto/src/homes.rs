@@ -24,6 +24,8 @@ use crate::{BAD_MESSAGE, Status, path};
 pub const MAKE_HOME: u32 = 0x1000;
 /// [`RemoveHome`] (a bare status).
 pub const REMOVE_HOME: u32 = 0x1001;
+/// Bare request on accountd's private storage root only.
+pub const RECONCILE: u32 = 0x1002;
 
 /// The longest name: an account's.
 pub const NAME_MAX: usize = NAME_LEN_MAX;

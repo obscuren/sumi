@@ -97,7 +97,7 @@ const WINDOW: u64 = PAGE * WINDOW_PAGES;
 const WINDOW_EXTENTS: usize = BIG as usize;
 
 /// A file's data not written yet (module header).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct Dirt {
     /// Page index -> its `BLOCK` bytes. Bytes past the file's size are zeros.
     pages: BTreeMap<u64, Vec<u8>>,
@@ -478,6 +478,7 @@ impl<D: Disk> Pool<D> {
     ) -> Result<usize, Error> {
         self.writable()?;
         let mut inode = self.file_inode(vol, obj)?;
+        self.admit(vol, |p| p.write(vol, obj, offset, data, now_ns))?;
         let len = u64::try_from(data.len()).map_err(|_| Error::TooBig)?;
         let end = offset
             .checked_add(len)
@@ -514,6 +515,9 @@ impl<D: Disk> Pool<D> {
         let mut inode = self.file_inode(vol, obj)?;
         if size > MAX_FILE {
             return Err(Error::TooBig);
+        }
+        if size > inode.size {
+            self.admit(vol, |p| p.set_size(vol, obj, size, now_ns))?;
         }
         if size == inode.size {
             return Ok(());

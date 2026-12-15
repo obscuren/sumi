@@ -57,6 +57,52 @@ impl<'a> Body<'a> for OpenStorage<'a> {
 
 codec!(OpenStorage<'a>);
 
+/// A named service with a persistent byte cap, including metadata stripes.
+pub const OPEN_LIMITED: u32 = 0x1102;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenLimited<'a> {
+    pub name: &'a str,
+    pub limit: u64,
+}
+impl<'a> Body<'a> for OpenLimited<'a> {
+    const ORDINAL: u32 = OPEN_LIMITED;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        storage_name(self.name)?;
+        if self.limit < 8192 {
+            return Err(BAD_MESSAGE);
+        }
+        w.str8(self.name, NAME_MAX)?;
+        w.u64(self.limit)
+    }
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let name = r.str8(NAME_MAX)?;
+        storage_name(name)?;
+        let limit = r.u64()?;
+        if limit < 8192 {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Self { name, limit })
+    }
+}
+codec!(OpenLimited<'a>);
+
+#[cfg(test)]
+#[test]
+fn cap_never_decodes_as_an_unlimited_request() {
+    let mut b = [0; 96];
+    let x = OpenLimited {
+        name: "accountd",
+        limit: 1 << 32,
+    };
+    let n = x.encode(&mut b).unwrap();
+    assert_eq!(OpenLimited::decode(&b[..n]), Ok(x));
+    assert!(OpenStorage::decode(&b[..n]).is_err());
+    assert!(OpenLimited::decode(&b[..n - 1]).is_err());
+    assert!(OpenLimited { limit: 8191, ..x }.encode(&mut b).is_err());
+    b[n - 8..n].fill(0);
+    assert!(OpenLimited::decode(&b[..n]).is_err());
+}
+
 /// Only init's storage connection accepts this request. A successful
 /// reply binds the supplied server end to one user's desktop state.
 /// No path or other service name can be supplied.

@@ -3,6 +3,7 @@
 //! and service storage as volumes (`homes.rs`), the commit policy (`policy.rs`) and frozen
 //! versions (`versions.rs`).
 
+mod account_lifecycle;
 mod f1;
 mod homes;
 mod policy;

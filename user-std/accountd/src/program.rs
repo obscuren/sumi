@@ -29,6 +29,41 @@ use sumi_rt::{
 
 use crate::store::{self, SaveError};
 
+/// Only the supervisor-supplied storage handle has this authority.
+fn home_request(storage: Handle, request: &mut [u8]) -> Result<(), Status> {
+    let ordinal = Header::decode(request)?.ordinal;
+    let mut reply = [0; sumi_proto::HEADER_LEN];
+    let info = sumi_rt::call(
+        storage,
+        request,
+        &[],
+        &mut reply,
+        &mut [],
+        sumi_rt::deadline_after(10_000 * MS),
+    )
+    .map_err(|_| IO)?;
+    let h = Header::decode(&reply)?;
+    if info.bytes as usize != reply.len()
+        || info.handles != 0
+        || h.flags != 0
+        || h.ordinal != ordinal
+        || h.txid == 0
+        || h.txid != Header::decode(request)?.txid
+    {
+        return Err(IO);
+    }
+    if h.status == OK {
+        Ok(())
+    } else {
+        Err(h.status)
+    }
+}
+fn resolve(storage: Handle) -> Result<(), Status> {
+    let mut msg = [0; sumi_proto::HEADER_LEN];
+    Header::new(sumi_proto::homes::RECONCILE).encode(&mut msg)?;
+    home_request(storage, &mut msg)
+}
+
 const MS: u64 = 1_000_000;
 /// The timer's port key (below the server's keys).
 const KEY_TIMER: u64 = 1;
@@ -142,7 +177,7 @@ struct Accountd {
     /// which a change that cannot be saved goes back to (phase 10 stage 3, decision C4).
     record: Record,
     /// Whether it has its own storage ([`store::STORAGE`]; phase 10 stage 3, decision C5).
-    storage: bool,
+    storage: Option<Handle>,
     /// Why it must exit, as the line to log: the loop sends the replies made, logs it and
     /// exits with 5 (its storage's server gone, ruling R75; a save that failed at or after
     /// its marker, ruling R76; the last record not loading back).
@@ -228,7 +263,7 @@ impl Accountd {
             return Err(IO);
         }
         let record = self.accounts.record();
-        if self.storage {
+        if self.storage.is_some() {
             if let Err(e) = store::save(Path::new(store::STORAGE), &record) {
                 // Every failure first: the change is not kept, not even until the exit.
                 self.undo();
@@ -421,9 +456,42 @@ impl Accountd {
     }
 
     /// An admin connection's request.
+    fn remove_with_home(&mut self, msg: &[u8]) -> Result<(), Status> {
+        let m = sumi_proto::homes::RemoveHome::decode(msg)?;
+        let user = self.accounts.user_by_name(m.name).ok_or(NOT_FOUND)?;
+        if user.uid != m.uid || sumi_accounts::system_account(m.uid) {
+            return Err(denied());
+        }
+        let storage = self.storage.ok_or(UNSUPPORTED)?;
+        if self.exit.is_some() {
+            return Err(IO);
+        }
+        // Serialize the entire operation on the account actor. If prepare
+        // succeeded but its reply was lost, resolve against the old record.
+        let mut req = msg.to_vec();
+        let prepared = home_request(storage, &mut req);
+        let result = prepared
+            .and_then(|()| self.accounts.remove_user(m.name).map_err(refused))
+            .and_then(|()| self.changed());
+        // After-marker errors restart accountd. Recovery must finish the
+        // record before deciding, never use the in-memory rollback.
+        if self.exit.is_none() && resolve(storage).is_err() {
+            self.exit = Some("unresolved home removal, restarting with storage".to_string());
+            return Err(IO);
+        }
+        result
+    }
+
     fn admin(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
         if self.access.get(&conn) == Some(&Access::Admin { spent: true }) {
             return Some(Reply::status(header, denied()));
+        }
+        if header.ordinal == sumi_proto::homes::REMOVE_HOME {
+            let result = self.remove_with_home(msg);
+            if result.is_ok() {
+                self.access.insert(conn, Access::Admin { spent: true });
+            }
+            return Some(Reply::status(header, result.err().unwrap_or(OK)));
         }
         // `Some(user)`: an added user, answered with its `UserReply`; `None`: a bare `OK`.
         let result = match header.ordinal {
@@ -836,6 +904,12 @@ pub fn main() -> ExitCode {
         }
     };
     close(&[hashes]);
+    if let Some(h) = storage
+        && resolve(h).is_err()
+    {
+        let _ = debug_write(log, "cannot reconcile pending homes");
+        return ExitCode::from(5);
+    }
     let _ = debug_format(
         log,
         format_args!(
@@ -904,7 +978,7 @@ pub fn main() -> ExitCode {
         watched: false,
         accounts,
         record,
-        storage: storage.is_some(),
+        storage,
         exit: None,
         access: BTreeMap::new(),
         gate: Gate::new(),

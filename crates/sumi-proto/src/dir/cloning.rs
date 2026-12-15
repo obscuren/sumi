@@ -4,8 +4,8 @@
 use super::*;
 use crate::{OK, from_error};
 
-/// Public availability awaits Stage 5 F's quota admission checks.
-pub const ENABLED: bool = false;
+/// Clone batches use the same quota projection as ordinary writes.
+pub const ENABLED: bool = true;
 /// Register a readable regular file on its connection.
 pub const CLONE_SOURCE: u32 = 0x19;
 /// Publish a fresh name on a writable directory connection.

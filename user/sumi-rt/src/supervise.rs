@@ -542,9 +542,16 @@ fn start_steps(
     if ctx.new_apps {
         wait_for_keeps(ctx, node)?;
         let storage = match node.storage {
-            Some(Storage::Own) => {
+            Some(storage) => {
+                let cap = match storage {
+                    Storage::Own => None,
+                    Storage::OwnLimited(n) => Some(n),
+                };
                 let path = alloc::format!("{STORAGE_VIEW_PREFIX}{}", node.name);
-                Some((path, open_storage(ctx, StorageTarget::Service(&node.name))?))
+                Some((
+                    path,
+                    open_storage(ctx, StorageTarget::Service(&node.name, cap))?,
+                ))
             }
             None => None,
         };
@@ -871,7 +878,7 @@ pub fn desktop_storage(ctx: &Ctx, uid: u32) -> Result<Handle, StartError> {
 
 #[derive(Clone, Copy)]
 enum StorageTarget<'a> {
-    Service(&'a str),
+    Service(&'a str, Option<u64>),
     Desktop(u32),
 }
 
@@ -909,14 +916,13 @@ fn open_storage(ctx: &Ctx, target: StorageTarget<'_>) -> Result<Handle, StartErr
 
 /// Step 2 on the storage connection `conn`: sends `OpenStorage { name }` with the server end of
 /// a new channel and waits for its bare status; the client end on `OK` (else it is closed).
-fn storage_request(
-    ctx: &Ctx,
-    conn: Handle,
-    target: StorageTarget<'_>,
-) -> Result<Handle, Status> {
-    let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX];
+fn storage_request(ctx: &Ctx, conn: Handle, target: StorageTarget<'_>) -> Result<Handle, Status> {
+    let mut msg = [0u8; HEADER_LEN + 1 + storage::NAME_MAX + 8];
     let n = match target {
-        StorageTarget::Service(name) => OpenStorage { name }.encode(&mut msg)?,
+        StorageTarget::Service(name, Some(limit)) => {
+            storage::OpenLimited { name, limit }.encode(&mut msg)?
+        }
+        StorageTarget::Service(name, None) => OpenStorage { name }.encode(&mut msg)?,
         StorageTarget::Desktop(uid) => storage::OpenDesktop { uid }.encode(&mut msg)?,
     };
     let (client, server) = channel_create().map_err(from_error)?;

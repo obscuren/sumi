@@ -1399,6 +1399,14 @@ fn kura_snapshot_check(
         .volume(KURAFSTEST_VOLUME)
         .map_err(|e| format!("{e:?}"))?
         .ok_or("snapshot boot missing home")?;
+    let service = pool
+        .volume("service/kurafstest")
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("missing kurafstest storage")?;
+    let cap = pool.limits(service).map_err(|e| format!("{e:?}"))?.limit;
+    if cap != 8 << 20 {
+        return Err(format!("kurafstest storage limit {cap}, expected 8 MiB"));
+    }
     let now = kura::now_ns();
     let request = SnapshotRequest {
         principal: 0,

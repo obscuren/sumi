@@ -112,8 +112,9 @@ impl<D: Disk> Fs<D> {
         now: u64,
         mut f: impl FnMut(&mut Self) -> Result<T, Status>,
     ) -> Result<T, Status> {
+        self.pool.take_quota_refusal();
         let r = match f(self) {
-            Err(s) if s == NO_SPACE => {
+            Err(s) if s == NO_SPACE && !self.pool.take_quota_refusal() => {
                 self.commit(now)?;
                 f(self)
             }

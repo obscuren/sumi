@@ -787,18 +787,11 @@ impl Shared {
         (made, None)
     }
 
-    /// `accounts.remove NAME` (spec §5.2 steps 2 to 5; rulings 76-C2, 76-C8 I4, I5): the user
-    /// looked up (`NOT_FOUND`; a system account `Invalid`, before anything changes); a user
-    /// with a session is `BUSY` (`userdel: bob is logged in`); the home goes first, in one
-    /// step (`NOT_EMPTY` without `files` unless it holds only the skeleton; none there: there
-    /// is nothing to remove), then the user. If the user cannot be removed, the home is made
-    /// again (empty but for the skeleton) and the error answered. Once the user is removed,
-    /// `logind` looks each of the uid's sessions up again and ends them
-    /// (`END_SESSIONS_OF_UID`, review I3): a login that raced the count started none that
-    /// outlives the removal.
+    /// One serialized account operation. A persistent accountd coordinates
+    /// the durable detach. Only legacy RAM-only boots use the homes endpoint.
     fn remove_user(&self, name: &str, files: bool) -> Status {
-        let (uid, gid) = match self.user_named(name) {
-            Ok(Some(ids)) => ids,
+        let uid = match self.user_named(name) {
+            Ok(Some((uid, _))) => uid,
             Ok(None) => return NOT_FOUND,
             Err(why) => {
                 self.say(LOG_WARN, format_args!("{why}"));
@@ -816,50 +809,28 @@ impl Shared {
                 return UNAVAILABLE;
             }
         }
-        let recursive = files;
-        let gone = match encode(|b| {
-            RemoveHome {
-                name,
-                uid,
-                recursive,
-            }
-            .encode(b)
-        }) {
-            Ok(req) => self.homes(req),
-            Err(_) => BAD_MESSAGE,
-        };
-        let had_home = match gone {
-            OK => true,
-            NOT_FOUND => false,
-            s => return s,
-        };
-        let removed = encode(|b| RemoveUser { name }.encode(b))
-            .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
-        // Unless `accountd` refused it cleanly (then nothing was removed), the user may be
-        // gone: a lost answer too (`UNAVAILABLE`) may follow a removal (rereview m2).
-        if matches!(removed, OK | UNAVAILABLE) {
-            self.end_sessions_of_uid(uid);
-        }
-        if removed != OK && had_home {
-            let again = true;
-            let back = encode(|b| {
-                MakeHome {
+        let request = || {
+            encode(|b| {
+                RemoveHome {
                     name,
                     uid,
-                    gid,
-                    again,
+                    recursive: files,
                 }
                 .encode(b)
             })
-            .map_or(BAD_MESSAGE, |req| self.homes(req));
-            self.say(
-                LOG_WARN,
-                format_args!(
-                    "{name} stays ({}); its home made again: {}",
-                    StatusName(removed),
-                    StatusName(back)
-                ),
-            );
+        };
+        let mut removed = request().map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        if removed == UNSUPPORTED {
+            match request().map_or(BAD_MESSAGE, |req| self.homes(req)) {
+                OK | NOT_FOUND => {}
+                s => return s,
+            }
+            removed = encode(|b| RemoveUser { name }.encode(b))
+                .map_or(BAD_MESSAGE, |mut req| self.admin(&mut req).0);
+        }
+        // Recheck racing logins even if the outcome was lost.
+        if matches!(removed, OK | UNAVAILABLE | sumi_proto::IO) {
+            self.end_sessions_of_uid(uid);
         }
         removed
     }

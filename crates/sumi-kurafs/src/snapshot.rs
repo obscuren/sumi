@@ -87,7 +87,7 @@ pub struct HoldToken {
     pub token: Guid,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct History {
     pub(crate) lease: alloc::sync::Weak<()>,
     pub(crate) catalogue: Catalogue,
@@ -100,7 +100,7 @@ pub(crate) struct History {
     creating: Vec<(Row, Snapshot)>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Records {
     pub(crate) stage: Option<crate::clone::Stage>,
     sets: BTreeMap<Guid, (u64, [u8; 32])>,
@@ -431,6 +431,9 @@ impl<D: Disk> Pool<D> {
         let mut members = Vec::new();
         for v in volumes {
             let vol = self.vol(VolId(v))?;
+            if vol.room.flags != 0 {
+                return Err(Error::Busy);
+            }
             if vol.kind == VolumeKind::Service || vol.uuid == [0; 16] {
                 return Err(Error::Invalid);
             }
@@ -464,6 +467,11 @@ impl<D: Disk> Pool<D> {
             s.validate_attributes().map_err(|_| Error::InvalidName)?;
             members.push(id((v, n), &s));
             plan.push(((v, n), s));
+        }
+        if req.kind != Kind::Automatic {
+            for ((vol, _), _) in &plan {
+                self.admit_point(VolId(*vol))?;
+            }
         }
         // Each member updates its volume header and inserts a catalogue
         // value. Allow a full split path for each plus the binding record.
@@ -619,7 +627,7 @@ impl<D: Disk> Pool<D> {
             need.meta = need.meta.checked_add(extra).ok_or(Error::NoSpace)?;
         }
         let need = self.volume_need(vol, need, releases.total)?;
-        self.reserve(need, purpose)
+        self.reserve_for(vol, need, purpose)
     }
 
     pub(crate) fn volume_need(
@@ -628,6 +636,19 @@ impl<D: Disk> Pool<D> {
         mut need: Need,
         extents: u64,
     ) -> Result<Need, Error> {
+        // Up to four paths (two directory keys and two inodes), both
+        // halves of each split and a root. Include one level of growth
+        // above the sealed root. Further splits in the group are paid
+        // for by the calls that grew it.
+        let levels = self
+            .vol(vol)?
+            .disk_root
+            .map_or(1, |r| u64::from(r.level) + 2)
+            .min(MAX_HEIGHT as u64);
+        need.meta = need
+            .meta
+            .checked_add((4 * (2 * levels + 1)).saturating_sub(crate::allocator::RESERVE_PER_OP))
+            .ok_or(Error::NoSpace)?;
         if let Some((_, s)) = self
             .history
             .catalogue

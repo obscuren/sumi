@@ -3284,6 +3284,37 @@ const STORAGE_PUBLISHER: &str = "[service kurafsd]\nparent = init\nprogram = /bo
 /// [`Storage::Own`], and only `init`'s direct children take it; a service below a supervisor
 /// is refused at its `storage` line, and supervisors and drivers do not take the key at all.
 #[test]
+fn persistent_storage_cap() {
+    let parse_storage = |x: &str| {
+        load(&format!(
+            "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = {x}\n"
+        ))
+    };
+    for (x, n) in [
+        ("own 8192", 8192),
+        ("own 8K", 8192),
+        ("own 8MiB", 8 << 20),
+        ("own 8GiB", 8 << 30),
+    ] {
+        assert_eq!(
+            parse_storage(x).unwrap().nodes[1].storage,
+            Some(Storage::OwnLimited(n))
+        );
+    }
+    for x in [
+        "own 8191",
+        "own -9K",
+        "own 0",
+        "own 50%",
+        "own 8M 9M",
+        "own 18446744073709551615G",
+        "own 4MB",
+    ] {
+        assert!(parse_storage(x).is_err(), "{x}");
+    }
+}
+
+#[test]
 fn storage_only_for_inits_children() {
     let text = format!(
         "{STORAGE_PUBLISHER}\n[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = own\n"
@@ -3330,10 +3361,10 @@ fn storage_needs_a_storage_publisher() {
     assert!(load(&format!("{STORAGE_PUBLISHER}\n{user}")).is_ok());
 }
 
-/// C2: `storage` takes `own` and nothing else (a size such as `own 16M` is not built).
+/// Reject unknown storage modes and invalid size syntax.
 #[test]
 fn storage_takes_only_own() {
-    for bad in ["own 16M", "shared", "own own", "yes", "Own"] {
+    for bad in ["own 16MB", "shared", "own own", "yes", "Own"] {
         let text = format!("[service a]\nparent = init\nprogram = /boot/bin/a\nstorage = {bad}\n");
         fails(parse(&text), 4, &format!("bad storage \"{bad}\" (own)"));
     }

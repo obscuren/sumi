@@ -5,7 +5,7 @@
 //!
 //! - **The first boot** (no `data` yet): writes `data` ([`DATA_LEN`] bytes of [`pattern`]) and
 //!   `note` ([`NOTE_1`]) and `sync_all`s both: `wrote and synced`. Then its own storage (Task
-//!   11, `storage = own`): it writes [`STORAGE_FILE`] ([`STORAGE_KEPT`]) in
+//!   11, `storage = own 8MiB`): it writes [`STORAGE_FILE`] ([`STORAGE_KEPT`]) in
 //!   [`STORAGE_DIR`] and syncs it: `storage written`; its view holds that path alone of
 //!   `/var` (no `/var/log`): `storage alone`. Then writes `uncommitted` ([`UNCOMMITTED_LEN`]
 //!   bytes of [`UNCOMMITTED_BYTE`]) with no sync: `uncommitted change made`, and waits for

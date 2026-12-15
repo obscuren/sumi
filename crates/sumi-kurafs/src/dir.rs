@@ -362,6 +362,7 @@ impl<D: Disk> Pool<D> {
         now_ns: u64,
     ) -> Result<ObjId, Error> {
         self.writable()?;
+        self.admit(vol, |p| p.create(vol, dir, name, kind, owner, now_ns))?;
         check_name(name)?;
         if kind == ObjKind::Symlink {
             return Err(Error::Invalid);
@@ -435,6 +436,7 @@ impl<D: Disk> Pool<D> {
         let v = self.vol_mut(vol)?;
         v.next_obj = next;
         v.dirty = true;
+        self.policy.owners.update(vol, None, Some(inode.uid));
         self.vput(vol, inode_key(obj), &inode.encode())?;
         self.vput(vol, key, &encode_entry(obj, inode.kind, name))?;
         self.put_inode(vol, dir, parent)
@@ -495,6 +497,9 @@ impl<D: Disk> Pool<D> {
         now_ns: u64,
     ) -> Result<(), Error> {
         self.writable()?;
+        self.admit(vol, |p| {
+            p.rename(vol, from_dir, from_name, to_dir, to_name, now_ns)
+        })?;
         check_name(from_name)?;
         check_name(to_name)?;
         let from = self.dir_inode(vol, from_dir)?;

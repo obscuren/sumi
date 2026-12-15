@@ -246,7 +246,8 @@ use alloc::vec::Vec;
 
 /// Active sets and resumable work are writable. B's inspection-only
 /// fixtures remain fenced, including the experimental clone counts.
-pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO | WORK_RO | CLONE_RO;
+pub(crate) const KNOWN_RO_COMPAT: u64 =
+    SNAPSHOT_RO | WORK_RO | CLONE_RO | crate::format::history::POLICY_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -291,8 +292,11 @@ pub struct Usage {
     pub pending_blocks: u64,
 }
 
+mod projection;
+
 /// An open pool.
 pub struct Pool<D: Disk> {
+    pub(crate) policy: crate::quota::State,
     pub(crate) store: Store<D>,
     pub(crate) cache: NodeCache,
     pub(crate) chunk_tree: Tree,
@@ -511,6 +515,7 @@ impl<D: Disk> Pool<D> {
             blocks: n,
         };
         let mut pool = Pool {
+            policy: Default::default(),
             store,
             cache,
             chunk_tree,
@@ -549,6 +554,7 @@ impl<D: Disk> Pool<D> {
             device_key(DEVICE_ID),
             &encode_device(&device),
         )?;
+        pool.install_policy()?;
         pool.commit_as(0, opts.now_ns)?;
         // The labels last: a disk cut before them holds no pool.
         let bytes = label.encode();
@@ -608,6 +614,7 @@ impl<D: Disk> Pool<D> {
         let kept = found.ring.kept();
         let time = kept.iter().map(|h| h.time_ns).max().unwrap_or(slot.time_ns);
         let mut pool = Pool {
+            policy: Default::default(),
             store,
             cache: NodeCache::new(),
             chunk_tree: Tree::open(CHUNK_TREE, slot.chunk_root),
@@ -655,6 +662,7 @@ impl<D: Disk> Pool<D> {
             pool.validate_history_before_write(&unreadable)
                 .map_err(open_err)?;
         }
+        pool.install_policy().map_err(open_err)?;
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
         }
@@ -1212,6 +1220,7 @@ impl<D: Disk> Pool<D> {
         self.freed_pages = 0;
         self.space_rebuilt = None;
         self.after_durable();
+        self.policy.changed();
         Ok(k)
     }
 
@@ -1405,6 +1414,9 @@ impl<D: Disk> Pool<D> {
         self.write_volumes(n)?;
         self.write_ranges(n)?;
         self.finish_history(n)?;
+        if self.ro_compat & crate::format::history::POLICY_RO != 0 {
+            self.install_policy()?;
+        }
         if !self.metadata_due() {
             return Ok(false);
         }

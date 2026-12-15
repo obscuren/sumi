@@ -261,7 +261,9 @@ impl<D: Disk> Pool<D> {
         if session.done || !self.history.lease.ptr_eq(&Arc::downgrade(&session.pin)) {
             return Err(Error::Invalid);
         }
-        let result = self.clone_batch(session, now, admit);
+        let result = self
+            .admit(session.vol, |p| p.clone_batch(session, now, |_| Ok(())))
+            .and_then(|_| self.clone_batch(session, now, admit));
         if !matches!(result, Ok(None)) {
             self.history.lease = Default::default();
             session.done = true;
@@ -403,7 +405,7 @@ impl<D: Disk> Pool<D> {
             extents: limit,
             publishing,
         })?;
-        self.reserve(reservation, Purpose::Normal)?;
+        self.reserve_for(v, reservation, Purpose::Normal)?;
         let result = (|| {
             if prior.is_none() {
                 let vol = self.vol_mut(v)?;

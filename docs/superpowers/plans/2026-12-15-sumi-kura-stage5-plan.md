@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–E verified · F–L pending**
+**15 December 2026 · A–F verified · G–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -529,24 +529,24 @@ cargo clippy --locked --offline --no-deps --manifest-path user-std/Cargo.toml --
 
 ## F · Quotas, capacity and account lifecycle
 
-- [ ] Build birth-range sums, live and retained usage, exception support,
+- [x] Build birth-range sums, live and retained usage, exception support,
   unique bytes, owner index and limits. Compare every transition to full
   set arithmetic. Include removal of an older manual point that changes
   charges on younger automatic lists without freeing a block.
-- [ ] Recompute `Need`, `RESERVE_PER_OP`, `COMMIT_RESERVE` and the freeing
+- [x] Recompute `Need`, `RESERVE_PER_OP`, `COMMIT_RESERVE` and the freeing
   margin in `alloc.rs` from worst-case splits, bitmap pages, duplicate
   stripes, work batches and outstanding writers. Separate system capability,
   per-volume guarantee and freeing headroom. Reject overcommit before
   mutation. Test simultaneous reservations against the same last block.
-- [ ] Carry `storage = own SIZE` through `sumi-config`, service startup and
+- [x] Carry `storage = own SIZE` through `sumi-config`, service startup and
   storage provisioning. Prove an ordinary UID 0 connection cannot spend
   the system reserve. Exercise account updates, restart, service cap and
   service zeroing on a full pool.
-- [ ] Replace `homes.rs::owns_any` walks with the checked index. Coordinate
+- [x] Replace `homes.rs::owns_any` walks with the checked index. Coordinate
   reversible removal in `privd`, `accountd` and `kurafsd` before boot-time
   home creation. Test refusal, lost reply after commit, same-name reuse,
   login race, held history, `again` and a crash at every service boundary.
-- [ ] Fill fragmented 128 and 256 MiB images, including metadata pressure
+- [x] Fill fragmented 128 and 256 MiB images, including metadata pressure
   from tiny files and repeated manual snapshots. Demonstrate deletion of
   a file larger than the margin can process in one step. Measure batches,
   minimum free space and time until a new small write succeeds.
@@ -554,6 +554,51 @@ cargo clippy --locked --offline --no-deps --manifest-path user-std/Cargo.toml --
 **Exit** — no acknowledged mutation can become an uncommittable dirty
 batch due to reservation error. No failed account removal loses the original
 home. No quota-only failure consumes automatic history.
+
+### F verification · 15 December 2026
+
+Built on E (`dbf628c6`). Enabled the public clone protocol after capped
+clone admission and recovery passed. The owner requested the whole-system
+review after Stage 5. The separate purge proof still belongs to K.
+
+- Compared charged, automatic, live, unique and catalogue totals with
+  physical stripe sets walked independently, including shared data,
+  dirty writers, a lower cap, remount and removal of a manual point
+  whose blocks stay on the younger automatic list. A quota-only refusal
+  preserved the automatic point and commit number. Tested two reservations
+  against the final ordinary block.
+- Exercised private record recovery after prepare, each staged record
+  component relevant to UID lifetime, ready marker, partial renames,
+  marker removal and loss of the final reply. Checked exact file contents
+  and UUID on rollback, refusal with history, stale ticket rejection,
+  reusing a name, malformed input, a lower service cap and restart.
+  The guest exposed a bad assumption in the first implementation.
+  Issued UIDs can be active and already reserved against reuse. An active
+  matching record now restores the home even in that case.
+- Ran `tests::snapshot::quota::full_pool_recovery` in release with
+  `--ignored --exact --nocapture`. Both images had 32 manual points,
+  fragmented large files and tiny files. Ordinary writes to the service
+  failed at pressure. A delegated account record write committed, survived
+  reopen and was physically zeroed after truncation. No reservation
+  overrun occurred. The first small write succeeded immediately after
+  the unlink commit and reopen, before further background batches.
+  Timings are local SimDisk observations.
+
+| MiB | Sparse pages | Tiny files | Minimum free blocks during drain | Drain commits | First write | Drain elapsed |
+|---|---|---|---|---|---|---|
+| 128 | 999 | 338 | 3075 | 175 | 15.84 ms | 31.47 ms |
+| 256 | 1982 | 207 | 5819 | 349 | 29.24 ms | 64.68 ms |
+
+- Ran locked offline tests for both Kura crates, `sumi-accounts`,
+  `sumi-config`, `sumi-proto` and `xtask`, the user-std host suites
+  for `kurafsd`, `privd`, `accountd`, tools and cp, and Clippy on the
+  Kura libraries and tests with warnings denied. Replayed 256 release
+  power-cut iterations at seed 52481.
+- Disposable boot groups exercised the Kura write, saved home, restart,
+  fence and offline checks, service cap readback, system alias reboot,
+  `login-accounts` including the active-session refusal, `login-persist`
+  across two boots and `fude-tools`. The phase-wide randomized qualification,
+  calendar notices and destructive purge gate remain separate.
 
 ## G · History in ordinary guest programs
 

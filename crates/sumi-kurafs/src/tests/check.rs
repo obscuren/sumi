@@ -796,7 +796,7 @@ fn a_refused_rebuild_never_shortens_the_keep() {
     let mut made = 0u64;
     loop {
         let (room, margin) = p.store.space().room();
-        if room.unwrap().meta < call.meta + margin {
+        if room.unwrap().meta < call.meta + margin + p.store.space().system_blocks().div_ceil(2) {
             break;
         }
         made += 1;
@@ -855,7 +855,12 @@ fn a_refused_rebuild_never_shortens_the_keep() {
         "{events:?}"
     );
 
-    // Open's rebuild reservation that does not fit: rebuilt anyway, no pressure.
+    // The single-page repair can fit even when the full rebuild cannot.
+    // Reinject the fault on the current page before testing open.
+    let page = data_bitmap_page(&mut p, v, files[1].1);
+    for at in copies(&p, &page) {
+        smash(&mut p, at);
+    }
     let mut p = reopen(p, Mode::ReadWrite);
     assert!(p.take_events().contains(&Event::SpaceRebuilt));
     assert_eq!(p.store.space().pressure(), Kinds::default(), "open");
@@ -886,7 +891,7 @@ fn open_rebuild_reserves_after_the_release() {
     let mut made = 0u64;
     loop {
         let (room, margin) = p.store.space().room();
-        if room.unwrap().meta < call.meta + margin {
+        if room.unwrap().meta < call.meta + margin + p.store.space().system_blocks().div_ceil(2) {
             break;
         }
         made += 1;
