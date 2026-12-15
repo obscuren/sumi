@@ -136,7 +136,7 @@ SX01. It carries UTF-8 data. Other types remain model-only.
    desktop image. Capture keyboard traversal and real open, edit and save.
    Verify the on-disk result and invoke Save from the scoped semantic test
    client. Retain the protected picker and console checks.
-2. [ ] Run host, Clippy, release builds, the two resolutions and the full
+2. [x] Run host, Clippy, release builds, the two resolutions and the full
    four-job suite. Check memory peaks and document any remaining integration
    limits in the master and invariant ledger. Commit stage close.
 
@@ -182,7 +182,15 @@ replacement and logout. The current guest wire supports text.
 The two guest sizes and their reboots passed. After reviewing the
 captures, tightened Cut to wait for offer acceptance and an unchanged
 selection and refused publication to a scope with neither right. Both
-have focused tests. Include these changes in the D2 regression.
+have focused tests. D2 included both changes.
+
+At 7987b4cb, `cargo xtask test --jobs 4` passed in 536.3 s including
+415.5 s of boots. The desktop boots took 93.6 s and 112.9 s. The control
+and fault images took 6.8 s and 23.3 s. Across the run the lowest
+sampled root headroom was 27,675 frames. The desktop samples peaked at
+14,239 frames for dispd, 9,584 for windowd, 4,660 for windowtest and
+1,579 for appd. The focused host tests, strict desktop Clippy and both
+Sumi builds passed. C2 and C3 remain open for the integration above.
 
 ## Failure and rollback
 

@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**15 December 2026 · 9.8 design · 9.7 regression running · session integration pending**
+**15 December 2026 · 9.8 output integration · 9.7 regression passed · session integration pending**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
