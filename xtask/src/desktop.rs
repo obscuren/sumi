@@ -1103,6 +1103,15 @@ pub(super) fn check(
                 tag: "appd",
                 text: "programs reopened",
             },
+            Expect {
+                tag: "appd",
+                text: "replacement launcher bound",
+            },
+            Monitor("sendkey meta_l-spc"),
+            Expect {
+                tag: "appd",
+                text: "replacement programs visible",
+            },
             Monitor("sendkey n"),
             Monitor("sendkey o"),
             Monitor("sendkey t"),

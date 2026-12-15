@@ -312,12 +312,19 @@ impl Menu {
             .map_err(|_| Error::Mask)?;
         b.canvas.fill(Rect::new(24, 20, 2, 2), rgb(theme.seal));
         b.label(
-            Rect::new(34, 3, w - 61, 22),
-            &self.heading,
+            Rect::new(34, 3, w - 88, 22),
+            &self.headings[self.page],
             true,
             false,
             false,
         )?;
+        if self.headings.len() > 1 {
+            for (x, name) in [(190, "<"), (212, ">")] {
+                let r = Rect::new(x, 3, 21, 21);
+                b.field(r, false, false);
+                b.label(r, name, true, true, false)?;
+            }
+        }
         b.canvas
             .fill(Rect::new(5, 25, w - 10, 1), rgb(theme.shadow));
         b.canvas.fill(Rect::new(5, 26, w - 10, 1), rgb(theme.light));

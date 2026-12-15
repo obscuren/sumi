@@ -130,7 +130,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                             match bar.release(hit, e.code) {
                                 Some(Action::Manage(q)) => manage(&mut w, &q)?,
                                 Some(Action::Menu(t)) if popup.is_none() => {
-                                    let Some(m) = Menu::open(&bar, t) else {
+                                    let Some(mut m) = Menu::open(&bar, t) else {
                                         continue;
                                     };
                                     let Some(p) = displayed.parts.iter().find(|p| p.target == t)
@@ -138,6 +138,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                                         continue;
                                     };
                                     key = key.checked_add(1).ok_or(BAD_MESSAGE)?;
+                                    m.paginate(style.theme.ui_size).map_err(|_| BAD_MESSAGE)?;
                                     match Popup::open(&mut w, m, p.rect.x as u32, key) {
                                         Ok(win) => popup = Some(win),
                                         Err(

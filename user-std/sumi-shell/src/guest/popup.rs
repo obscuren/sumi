@@ -64,6 +64,8 @@ impl Popup {
                             (KEY, 0x28, 1, _) => {
                                 return Ok(self.menu.choose(bar).or(Some(Action::Redraw)));
                             }
+                            (KEY, 0x4f, 1 | 2, _) => self.menu.turn(1),
+                            (KEY, 0x50, 1 | 2, _) => self.menu.turn(-1),
                             (KEY, 0x51, 1 | 2, _) => self.menu.step(1),
                             (KEY, 0x52, 1 | 2, _) => self.menu.step(-1),
                             (MOTION, _, _, Some((x, y))) => self.menu.hover(x, y),

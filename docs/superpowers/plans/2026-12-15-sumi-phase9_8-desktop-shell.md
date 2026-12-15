@@ -105,11 +105,11 @@ must supply trusted profiles independently of bundle manifests.
 1. [x] Test panel and tray placement, hit testing, invalidation of the old
    work area, fullscreen occlusion, modal and key focus. Test the public
    subscription and management interface with a second implementation.
-2. [ ] Draw the bottom bar using theme metrics. Use a single measured
+2. [x] Draw the bottom bar using theme metrics. Use a single measured
    layout for painting and hit testing. Exercise window switching, menus,
    polite close, full labels, overflow, desktops, clock and empty states.
    Verify changes from a different client. Commit the bar.
-3. [ ] Bind the launcher and switcher shortcuts through public requests.
+3. [x] Bind the launcher and switcher shortcuts through public requests.
    Test activation, repeats, lost modifier release, Escape, cancellation
    on seat loss, component death and duplicate bindings. Implement the
    recent-first switcher and keyboard-only launcher. Check stable IDs
@@ -307,6 +307,17 @@ root frames and a 9,174 frame peak for windowd.
    host tests, Clippy, release builds and the full four-job regression.
    Update invariant and master ledgers. Identify any blocked integration
    work explicitly before moving to 9.9.
+
+### D1 evidence
+
+The 1280 × 800 guest and its second boot passed. After a successful
+cold launch the test killed the launcher while it held the chooser
+and the application was still running. A replacement reopened the
+same verified instance. Long context titles now have measured pages
+with Left, Right and clickable arrows. The host checks a multibyte
+title, combining marks, a cancelled click and stable menu bounds.
+The focused suites passed 472 root, 389 desktop and 99 default window
+tests. Strict desktop Clippy and both Sumi builds passed.
 
 ## Failure and rollback
 

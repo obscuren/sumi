@@ -26,6 +26,35 @@ fn hostile_titles_are_one_bounded_label_and_long_names_do_not_cover_the_clock() 
 }
 
 #[test]
+fn full_title_is_readable_without_changing_the_action_or_popup_bounds() {
+    let mut bar = model(3);
+    let name = "Wé e\u{301} ".repeat(14);
+    bar.items.iter_mut().find(|i| i.id == 3).unwrap().title = Some(name.clone());
+    let mut m = Menu::open(&bar, Target::Window(3)).unwrap();
+    let action = m.choose(&bar);
+    let height = m.height();
+    m.paginate(14).unwrap();
+    assert!(m.headings.len() > 1);
+    assert_eq!(m.headings.concat(), name);
+    assert!(m.headings.iter().all(|s| !s.starts_with('\u{301}')));
+    m.click(&bar, 220, 10, true);
+    m.click(&bar, 199, 10, false);
+    assert_eq!(m.page, 0);
+    m.click(&bar, 220, 10, true);
+    m.click(&bar, 220, 10, false);
+    assert_eq!(m.page, 1);
+    m.turn(-1);
+    assert_eq!(m.page, 0);
+    m.turn(-1);
+    assert_eq!(m.page, m.headings.len() - 1);
+    assert_eq!(m.choose(&bar), action);
+    assert_eq!(m.height(), height);
+    let mut pixels = vec![0; (height * Menu::WIDTH) as usize];
+    m.paint(&mut pixels, &mut Default::default(), &Default::default())
+        .unwrap();
+}
+
+#[test]
 fn minimize_is_reversed_by_activation_and_not_a_resize_of_a_parked_window() {
     let mut bar = model(3);
     bar.items.iter_mut().find(|i| i.id == 3).unwrap().state = MINIMIZED;

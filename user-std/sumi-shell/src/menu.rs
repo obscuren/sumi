@@ -4,7 +4,9 @@ use super::*;
 use sumi_proto::window::{MAXIMIZED, NORMAL};
 
 pub struct Menu {
-    pub(crate) heading: String,
+    pub(crate) headings: Vec<String>,
+    pub(crate) page: usize,
+    page_press: Option<i32>,
     pub(crate) rows: Vec<(String, Action)>,
     pub(crate) selected: usize,
     pub(crate) offset: usize,
@@ -60,7 +62,9 @@ impl Menu {
             _ => return None,
         };
         Some(Self {
-            heading,
+            headings: vec![heading],
+            page: 0,
+            page_press: None,
             rows,
             selected: 0,
             offset: 0,
@@ -68,11 +72,40 @@ impl Menu {
             desktop,
         })
     }
+    /// Keep a fixed popup size. A long context title can be read with
+    /// the two header arrows or Left and Right on the keyboard.
+    pub fn paginate(&mut self, size: u8) -> Result<(), sumi_gfx::text::Error> {
+        use sumi_gfx::text::{Face, layout_primary};
+        let title = self.headings.concat();
+        let mut tail = title.as_str();
+        let mut parts = Vec::new();
+        while !tail.is_empty() {
+            let line = layout_primary(tail, Face::Title, size, 1)?;
+            let n = line.prefix(Self::WIDTH - 88);
+            if n == 0 {
+                return Ok(());
+            }
+            parts.push(tail[..n].to_string());
+            tail = &tail[n..];
+        }
+        if !parts.is_empty() {
+            self.headings = parts;
+            self.page = 0
+        }
+        Ok(())
+    }
+    pub fn turn(&mut self, delta: i32) {
+        self.pressed = None;
+        self.page_press = None;
+        self.page =
+            (self.page as i64 + i64::from(delta)).rem_euclid(self.headings.len() as i64) as usize;
+    }
     pub fn height(&self) -> u32 {
         32 + 22 * self.rows.len().min(Self::ROWS) as u32
     }
     pub fn step(&mut self, delta: i32) {
         self.pressed = None;
+        self.page_press = None;
         self.selected =
             (self.selected as i64 + i64::from(delta)).rem_euclid(self.rows.len() as i64) as usize;
         self.offset = self
@@ -109,6 +142,16 @@ impl Menu {
         }
     }
     pub fn click(&mut self, bar: &Bar, x: i32, y: i32, down: bool) -> Option<Action> {
+        let arrow = (self.headings.len() > 1 && (3..25).contains(&y) && (190..234).contains(&x))
+            .then_some(if x < 212 { -1 } else { 1 });
+        if down {
+            self.page_press = arrow
+        } else if let Some(a) = self.page_press.take() {
+            if arrow == Some(a) {
+                self.turn(a)
+            }
+            return None;
+        }
         let hit = self.hit(x, y);
         if down {
             self.pressed = hit;

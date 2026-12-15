@@ -174,21 +174,8 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
     };
     use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write};
     let (a, b) = channel_create().map_err(err)?;
-    let (report, tx) = (own(a), own(b));
-    let t = Task::launch(view, parent, Some(tx), "launcher")?;
-    let lease =
-        Lease::component(view, raw(&t.h), t.owner, Component::Launcher, until()).map_err(err)?;
-    let (a, b) = channel_create().map_err(err)?;
     let (local, remote) = (own(a), own(b));
-    let endpoint = t.h;
-    let owner = t.owner;
     let worker = std::thread::spawn(move || -> Check<()> {
-        let mut bind = b"SL01".to_vec();
-        bind.extend(1u64.to_le_bytes());
-        bind.extend(owner.pid.to_le_bytes());
-        bind.extend(owner.app.to_le_bytes());
-        channel_write(raw(&remote), &bind, &[raw(&endpoint)]).map_err(err)?;
-        let _ = endpoint.into_raw_handle();
         let receive = |h: Handle| -> Check<(Stamp, Vec<u8>)> {
             let mut buf = vec![0; 64];
             wait_one(
@@ -202,38 +189,66 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
             buf.truncate(info.bytes as usize);
             Ok((info.stamp, buf))
         };
-        let (_, reply) = receive(raw(&remote))?;
-        require(Answer::decode(&reply).map_err(err)?.result == ResultCode::Reset)?;
         let mut instance = None;
-        for (tag, label) in [
-            (1, "launcher bound"),
-            (2, "programs visible"),
-            (3, "programs filtered"),
-            (4, "launcher cold launch handled"),
-            (2, "programs reopened"),
-            (3, "programs filtered again"),
-            (4, "launcher Reopen handled"),
-        ] {
-            loop {
-                let (stamp, data) =
-                    receive(raw(&report)).map_err(|why| format!("{label} {why}"))?;
-                require(Owner::from(&stamp) == owner)?;
-                if data.len() == 1 && (data[0] == 2 || data[0] == 3) && data[0] < tag {
-                    continue;
-                }
-                if tag == 4 {
-                    let reply = Answer::decode(&data).map_err(err)?;
-                    if reply.result != ResultCode::Handled {
-                        return Err(format!("launcher refused {reply:?}"));
+        for serial in 1u64..=2 {
+            let (a, b) = channel_create().map_err(err)?;
+            let (report, tx) = (own(a), own(b));
+            let t = Task::launch(view, parent, Some(tx), "launcher")?;
+            let lease = Lease::component(view, raw(&t.h), t.owner, Component::Launcher, until())
+                .map_err(err)?;
+            let endpoint = t.h;
+            let owner = t.owner;
+            let mut bind = b"SL01".to_vec();
+            bind.extend(serial.to_le_bytes());
+            bind.extend(owner.pid.to_le_bytes());
+            bind.extend(owner.app.to_le_bytes());
+            channel_write(raw(&remote), &bind, &[raw(&endpoint)]).map_err(err)?;
+            let _ = endpoint.into_raw_handle();
+            let (_, reply) = receive(raw(&remote))?;
+            require(Answer::decode(&reply).map_err(err)?.result == ResultCode::Reset)?;
+            let sequence: &[(u8, &str)] = if serial == 1 {
+                &[
+                    (1, "launcher bound"),
+                    (2, "programs visible"),
+                    (3, "programs filtered"),
+                    (4, "launcher cold launch handled"),
+                    (2, "programs reopened"),
+                ]
+            } else {
+                &[
+                    (1, "replacement launcher bound"),
+                    (2, "replacement programs visible"),
+                    (3, "programs filtered again"),
+                    (4, "launcher Reopen handled"),
+                ]
+            };
+            for &(tag, label) in sequence {
+                loop {
+                    let (stamp, data) =
+                        receive(raw(&report)).map_err(|why| format!("{label} {why}"))?;
+                    require(Owner::from(&stamp) == owner)?;
+                    if data.len() == 1 && (data[0] == 2 || data[0] == 3) && data[0] < tag {
+                        continue;
                     }
-                    require(instance.is_none_or(|old| old == reply.instance))?;
-                    instance = Some(reply.instance);
-                } else {
-                    require(data == [tag])?;
+                    if tag == 4 {
+                        let reply = Answer::decode(&data).map_err(err)?;
+                        if reply.result != ResultCode::Handled {
+                            return Err(format!("launcher refused {reply:?}"));
+                        }
+                        require(instance.is_none_or(|old| old == reply.instance))?;
+                        instance = Some(reply.instance);
+                    } else {
+                        require(data == [tag])?;
+                    }
+                    let _ = debug_write(log, label);
+                    break;
                 }
-                let _ = debug_write(log, label);
-                break;
             }
+            drop(t._guard);
+            let mut child = t.child;
+            wait_one(Handle(child.process()), SIG_EXITED, until()).map_err(err)?;
+            let _ = child.wait().map_err(err)?;
+            lease.release(until()).map_err(err)?;
         }
         Ok(())
     });
@@ -243,11 +258,6 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
         .join()
         .map_err(|_| "launcher issuer panicked".to_string())??;
     result.map_err(err)?;
-    drop(t._guard);
-    let mut child = t.child;
-    wait_one(Handle(child.process()), SIG_EXITED, until()).map_err(err)?;
-    let _ = child.wait().map_err(err)?;
-    lease.release(until()).map_err(err)?;
     Ok(())
 }
 
