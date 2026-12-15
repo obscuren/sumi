@@ -3,8 +3,95 @@
 //! stat followed by an unconditional rename.
 use super::*;
 pub const PUBLISH: u32 = 12;
-/// Two byte strings plus the destination and header fit in one message.
-pub const LIMIT: usize = 30 * 1024;
+/// Larger requests use sequential Part messages on a dedicated directory connection.
+pub const LIMIT: usize = 96 * 1024;
+pub const MAX_REQUEST: usize = 2 * LIMIT + 512;
+pub const STAGE: u32 = 13;
+pub const CHUNK: usize = 48 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part<'a> {
+    pub token: u64,
+    pub offset: u32,
+    pub total: u32,
+    pub data: &'a [u8],
+}
+impl Part<'_> {
+    fn check(&self) -> Result<(), Status> {
+        let total = self.total as usize;
+        let offset = self.offset as usize;
+        if self.token == 0
+            || total > MAX_REQUEST
+            || total <= sumi_abi::MSG_MAX_BYTES
+            || offset >= total
+            || !offset.is_multiple_of(CHUNK)
+            || self.data.len() != CHUNK.min(total - offset)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(())
+    }
+}
+impl<'a> Body<'a> for Part<'a> {
+    const ORDINAL: u32 = STAGE;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.u64(self.token)?;
+        w.u32(self.offset)?;
+        w.u32(self.total)?;
+        w.blob(self.data, CHUNK)
+    }
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != crate::OK {
+            return Err(BAD_MESSAGE);
+        }
+        let p = Self {
+            token: r.u64()?,
+            offset: r.u32()?,
+            total: r.u32()?,
+            data: r.blob(CHUNK)?,
+        };
+        p.check()?;
+        Ok(p)
+    }
+}
+codec!(Part<'a>);
+/// Hold at most one stream for a connection. A broken stream is discarded.
+/// The directory service owns the connection and limits aggregate storage.
+#[derive(Default)]
+pub struct Assembly {
+    token: u64,
+    total: u32,
+    bytes: Vec<u8>,
+}
+impl Assembly {
+    pub fn push(&mut self, part: Part<'_>) -> Result<Option<Vec<u8>>, Status> {
+        let mut pending = core::mem::take(self);
+        part.check()?;
+        if part.offset == 0 {
+            if pending.token != 0 {
+                return Err(BAD_MESSAGE);
+            }
+            pending
+                .bytes
+                .try_reserve_exact(part.total as usize)
+                .map_err(|_| crate::NO_SPACE)?;
+            pending.total = part.total;
+            pending.token = part.token;
+        }
+        if part.token != pending.token
+            || part.total != pending.total
+            || part.offset as usize != pending.bytes.len()
+        {
+            return Err(BAD_MESSAGE);
+        }
+        pending.bytes.extend_from_slice(part.data);
+        if pending.bytes.len() == pending.total as usize {
+            return Ok(Some(pending.bytes));
+        }
+        *self = pending;
+        Ok(None)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prior<'a> {
     pub service: u64,
@@ -76,8 +163,40 @@ codec!(Publish<'a>);
 mod tests {
     use super::*;
     #[test]
-    fn publish_is_bounded_and_names_exactly_one_child() {
+    fn stage_cannot_skip_repeat_or_mix() {
+        let mut a = Assembly::default();
+        let data = alloc::vec![9;CHUNK];
+        let first = Part {
+            token: 1,
+            offset: 0,
+            total: (CHUNK * 2) as u32,
+            data: &data,
+        };
+        let last = Part {
+            offset: CHUNK as u32,
+            ..first
+        };
+        assert!(a.push(last).is_err());
+        for bad in [
+            first,
+            Part { token: 2, ..last },
+            Part { total: 1, ..last },
+            Part { data: &[], ..last },
+        ] {
+            assert_eq!(a.push(first), Ok(None));
+            assert!(a.push(bad).is_err());
+            assert!(a.push(last).is_err());
+        }
         let mut buf = alloc::vec![0;sumi_abi::MSG_MAX_BYTES];
+        let n = first.encode(&mut buf).unwrap();
+        assert!(Part::decode(&buf[..n - 1]).is_err());
+        assert_eq!(a.push(Part::decode(&buf[..n]).unwrap()), Ok(None));
+        assert_eq!(a.push(last).unwrap().unwrap(), data.repeat(2));
+        assert!(a.push(last).is_err())
+    }
+    #[test]
+    fn publish_is_bounded_and_names_exactly_one_child() {
+        let mut buf = alloc::vec![0;MAX_REQUEST];
         let data = alloc::vec![8;LIMIT];
         let q = Publish {
             name: "draft.txt",

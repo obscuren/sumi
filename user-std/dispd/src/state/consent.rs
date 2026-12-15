@@ -19,6 +19,7 @@ const OPEN: Buttons = &[
     ("Open 1", Choice::Once, 0x1e),
     ("Open 2", Choice::Remember, 0x1f),
 ];
+const NEXT: (&str, Choice, u16) = ("Next (N)", Choice::Deny, 0x11);
 const SAVE: Buttons = &[LABELS[0], ("Save (S)", Choice::Once, 0x16)];
 const REPLACE: Buttons = &[LABELS[0], ("Replace (R)", Choice::Once, 0x15)];
 pub struct Consent {
@@ -95,6 +96,26 @@ impl Consent {
                 lines.push(format!("1   {}", q.first));
                 lines.push(format!("2   {second}"));
                 OPEN
+            }
+            Purpose::Page {
+                second,
+                number,
+                count,
+            } => {
+                lines.push(format!("Open for reading    Page {number} of {count}"));
+                lines.push(format!("1   {}", q.first));
+                if let Some(name) = second {
+                    lines.push(format!("2   {name}"))
+                }
+                const SINGLE: Buttons = &[OPEN[0], OPEN[1]];
+                const SINGLE_MORE: Buttons = &[OPEN[0], OPEN[1], NEXT];
+                const MORE: Buttons = &[OPEN[0], OPEN[1], OPEN[2], NEXT];
+                match (count > 1, second.is_some()) {
+                    (false, false) => SINGLE,
+                    (false, true) => OPEN,
+                    (true, false) => SINGLE_MORE,
+                    (true, true) => MORE,
+                }
             }
             Purpose::Create => {
                 lines.push("Save a new file".into());

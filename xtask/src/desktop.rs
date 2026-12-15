@@ -750,6 +750,32 @@ pub(super) fn check(
             Pause(150),
             Monitor("sendkey r"),
             Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey n"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "appd",
+                text: "second page selected without sibling access",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "abandoned transfer and 96 KiB replacement passed",
+            },
+            Expect {
                 tag: "appd",
                 text: "confirmed replacement passed",
             },

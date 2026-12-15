@@ -56,7 +56,7 @@ and a changed appearance. Repaint the entire lease by default.
 2. [x] Test the editor provider with two views, delayed Save As, edit during
    save, cancellation, delayed close and an uncertain result. Ensure an old
    result cannot answer for a new model. Commit the fixture provider.
-3. [ ] Extend trusted navigation and save staging in appd, dispd and the
+3. [x] Extend trusted navigation and save staging in appd, dispd and the
    filesystem. Check page changes, stable selection, conflicts and restart.
    Keep the destination outside the application namespace. Commit only
    verified transfer sizes and operations.
@@ -74,6 +74,25 @@ Five provider tests and the gallery painting test passed, including
 edits during Save As, last-view decisions, stale completion and
 uncertain publication. Clippy and the desktop release build passed.
 The guest still needs the actual editor connection in D.
+
+B3 verified a paged protected browser and a 96 KiB maximum document.
+Read up to 256 entries in one granted directory and present up to 64
+regular files with unambiguous ASCII labels of at most 56 bytes. N cycles
+pages. Bind both objects before showing each page. The selected handle
+is read-only. Save As still requires a single approved destination name.
+Reject oversized directories instead of silently truncating the listing.
+
+Larger replacements stage a bounded encoded request on a dedicated Kura
+connection. Enforce sequential 48 KiB parts, at most two partial requests
+and a five-second idle limit checked at admission. Closing the channel
+releases partial state. Only the complete request enters the existing
+compare, rename and sync operation. The 1280×800 guest and reboot passed,
+including page two, a disconnected partial request and a byte-for-byte
+96 KiB replacement. The 9.5 conflict, cancellation and restart checks
+remain in the suite. Host tests passed for the protocol (100), tree (42),
+appd (29), display (61) and Kura service (7). Strict host Clippy covered
+the broker, display and Kura tests. The standalone host Kura executable
+has 21 pre-existing unused guest definitions. Both guest builds passed.
 
 ## C. Access and exchange
 

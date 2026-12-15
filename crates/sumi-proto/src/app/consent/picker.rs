@@ -9,7 +9,14 @@ use crate::{
 pub const PICK: u32 = 0x150a;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose<'a> {
-    Open { second: &'a str },
+    Open {
+        second: &'a str,
+    },
+    Page {
+        second: Option<&'a str>,
+        number: u8,
+        count: u8,
+    },
     Create,
     Replace,
 }
@@ -20,7 +27,7 @@ pub struct Pick<'a> {
     pub first: &'a str,
     pub purpose: Purpose<'a>,
 }
-fn label(s: &str) -> bool {
+pub fn label(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 56
         && s.trim() == s
@@ -43,6 +50,19 @@ fn start<'a>(b: &'a [u8]) -> Result<(Reader<'a>, Token), Status> {
 }
 impl<'a> Pick<'a> {
     fn check(self) -> Result<Self, Status> {
+        if let Purpose::Page {
+            second,
+            number,
+            count,
+        } = self.purpose
+            && (number == 0
+                || number > count
+                || count > 32
+                || (number < count && second.is_none())
+                || second.is_some_and(|s| !label(s) || s == self.first))
+        {
+            return Err(BAD_MESSAGE);
+        }
         if !label(self.first)
             || !label(self.app)
             || matches!(self.purpose,Purpose::Open{second} if !label(second)||second==self.first)
@@ -65,6 +85,19 @@ impl<'a> Pick<'a> {
             }
             Purpose::Create => w.u8(2)?,
             Purpose::Replace => w.u8(3)?,
+            Purpose::Page {
+                second,
+                number,
+                count,
+            } => {
+                w.u8(4)?;
+                w.u8(number)?;
+                w.u8(count)?;
+                w.bool(second.is_some())?;
+                if let Some(s) = second {
+                    w.str8(s, 56)?
+                }
+            }
         }
         Ok(w.len())
     }
@@ -78,6 +111,11 @@ impl<'a> Pick<'a> {
             },
             2 => Purpose::Create,
             3 => Purpose::Replace,
+            4 => Purpose::Page {
+                number: r.u8()?,
+                count: r.u8()?,
+                second: if r.bool()? { Some(r.str8(56)?) } else { None },
+            },
             _ => return Err(BAD_MESSAGE),
         };
         r.end()?;
@@ -96,6 +134,7 @@ pub enum Selection {
     Cancel,
     First,
     Second,
+    Next,
 }
 impl Selection {
     pub fn encode(self, token: Token, b: &mut [u8]) -> Result<usize, Status> {
@@ -114,6 +153,7 @@ impl Selection {
             0 => Self::Cancel,
             1 => Self::First,
             2 => Self::Second,
+            3 => Self::Next,
             _ => return Err(BAD_MESSAGE),
         };
         r.end()?;
@@ -136,7 +176,21 @@ mod tests {
             first: "one.txt",
             purpose: Purpose::Open { second: "two.txt" },
         };
-        for purpose in [q.purpose, Purpose::Create, Purpose::Replace] {
+        for purpose in [
+            q.purpose,
+            Purpose::Create,
+            Purpose::Replace,
+            Purpose::Page {
+                second: None,
+                number: 2,
+                count: 2,
+            },
+            Purpose::Page {
+                second: Some("more"),
+                number: 1,
+                count: 2,
+            },
+        ] {
             let p = Pick { purpose, ..q };
             let n = p.encode(&mut b).unwrap();
             assert_eq!(Pick::decode(&b[..n]), Ok(p));

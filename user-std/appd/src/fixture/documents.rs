@@ -62,6 +62,52 @@ pub(super) fn exercise(
     tx.write(b"nal").map_err(err)?;
     tx.commit().map_err(|why| format!("publish {why:?}"))?;
     require(fs::read(&target).map_err(err)? == b"final")?;
+    let document = appd::picker::browse(view, raw(&folder()?), "org.sumi.notes")
+        .map_err(err)?
+        .ok_or("cancelled browser")?;
+    require(
+        sumi_rt::file::read_all(raw(&document), 128, deadline_after(STARTUP)).map_err(err)?
+            == b"only the second file",
+    )?;
+    drop(document);
+    let _ = debug_write(log, "second page selected without sibling access");
+    use sumi_proto::dir::publish::{CHUNK, LIMIT, Part};
+    let prior = vec![0x31; LIMIT];
+    fs::write(&target, &prior).map_err(err)?;
+    {
+        let abandoned = folder()?;
+        let mut b = vec![0; sumi_abi::MSG_MAX_BYTES];
+        let n = Part {
+            token: 1,
+            offset: 0,
+            total: LIMIT as u32,
+            data: &prior[..CHUNK],
+        }
+        .encode(&mut b)
+        .map_err(err)?;
+        let mut reply = [0; 16];
+        sumi_rt::call(
+            raw(&abandoned),
+            &mut b[..n],
+            &[],
+            &mut reply,
+            &mut [],
+            deadline_after(STARTUP),
+        )
+        .map_err(err)?;
+        require(sumi_proto::Header::decode(&reply).map_err(err)?.status == sumi_proto::OK)?;
+    }
+    require(fs::read(&target).map_err(err)? == prior)?;
+    let mut tx = SaveAs::begin(view, folder()?, "org.sumi.notes", "Saved.txt", LIMIT)
+        .map_err(err)?
+        .ok_or("missing large save")?;
+    let replacement: Vec<_> = (0..LIMIT).map(|i| (i % 251) as u8).collect();
+    for chunk in replacement.chunks(8191) {
+        tx.write(chunk).map_err(err)?;
+    }
+    tx.commit().map_err(|why| format!("staged save {why:?}"))?;
+    require(fs::read(&target).map_err(err)? == replacement)?;
+    let _ = debug_write(log, "abandoned transfer and 96 KiB replacement passed");
     for f in [first, second, target] {
         fs::remove_file(f).map_err(err)?;
     }

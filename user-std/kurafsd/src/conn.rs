@@ -41,6 +41,7 @@ pub struct Kurafsd {
     pub code: Option<Handle>,
     /// The `SYNC`s waiting for the commit after the drain, and their headers.
     pub syncs: Vec<(u64, Header)>,
+    pub stages: BTreeMap<u64, (u64, dir::publish::Assembly)>,
     /// The storage ends an `OPEN_STORAGE` opened, waiting for the server to adopt them
     /// ([`Kurafsd::adopt_storage`], right after the request's packet).
     pub adopting: Vec<Adopting>,
@@ -90,6 +91,43 @@ impl Kurafsd {
         let _ = debug_format(self.log, args);
     }
 
+    fn publish(&mut self, node: Node, who: &Who, header: &Header, msg: &[u8]) -> Reply {
+        let t = now();
+        status(
+            header,
+            dir::publish::Publish::decode(msg).and_then(|q| {
+                let mut nonce = [0u8; 16];
+                sumi_rt::random_get(&mut nonce).map_err(from_error)?;
+                let stage = format!(".publish-{:032x}", u128::from_le_bytes(nonce));
+                self.fs
+                    .with_room(t, |fs| fs.publish(node, q, &stage, who, t))?;
+                self.fs.sync(t)
+            }),
+        )
+    }
+    // Each directory stream is private. Keep at most two incomplete
+    // transfers for at most five seconds between chunks, reclaimed on
+    // disconnect, protocol error, or when admitting the next chunk.
+    fn stage(&mut self, conn: u64, node: Node, who: &Who, header: &Header, msg: &[u8]) -> Reply {
+        use dir::publish::Part;
+        let now = sumi_rt::clock_get();
+        self.stages.retain(|_, (until, _)| *until > now);
+        let mut a = self.stages.remove(&conn).map(|p| p.1).unwrap_or_default();
+        if self.stages.len() >= 2 {
+            return Reply::status(header, sumi_proto::BUSY);
+        }
+        let result = Part::decode(msg).and_then(|part| a.push(part));
+        match result {
+            Err(e) => Reply::status(header, e),
+            Ok(None) => {
+                self.stages
+                    .insert(conn, (now.saturating_add(5_000_000_000), a));
+                Reply::status(header, OK)
+            }
+            Ok(Some(bytes)) => self.publish(node, who, header, &bytes),
+        }
+    }
+
     /// A directory connection's request; every change goes through `with_room`.
     fn dir_request(&mut self, node: Node, who: &Who, header: &Header, msg: &[u8]) -> Reply {
         let t = now();
@@ -128,16 +166,7 @@ impl Kurafsd {
                 Unlink::decode(msg)
                     .and_then(|m| fs.with_room(t, |fs| fs.unlink(node, m.path, who, t))),
             ),
-            dir::publish::PUBLISH => status(
-                header,
-                dir::publish::Publish::decode(msg).and_then(|q| {
-                    let mut nonce = [0u8; 16];
-                    sumi_rt::random_get(&mut nonce).map_err(from_error)?;
-                    let stage = format!(".publish-{:032x}", u128::from_le_bytes(nonce));
-                    fs.with_room(t, |fs| fs.publish(node, q, &stage, who, t))?;
-                    fs.sync(t)
-                }),
-            ),
+            dir::publish::PUBLISH => self.publish(node, who, header, msg),
             dir::RENAME => status(
                 header,
                 Rename::decode(msg)
@@ -458,6 +487,9 @@ impl Handler for Kurafsd {
             close(handles);
             return None;
         };
+        if header.ordinal != dir::publish::STAGE {
+            self.stages.remove(&conn);
+        }
         let tree = matches!(c.at, At::Tree(_));
         if tree {
             if let Some(code) = c.access.intercept(header, msg, handles.len()) {
@@ -477,7 +509,7 @@ impl Handler for Kurafsd {
         // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
         let probed = match c.at {
             At::Tree(_)
-                if header.ordinal == dir::publish::PUBLISH
+                if matches!(header.ordinal, dir::publish::PUBLISH | dir::publish::STAGE)
                     || needs_heap_room(c.kind, header.ordinal) =>
             {
                 heap_room()
@@ -499,7 +531,16 @@ impl Handler for Kurafsd {
                 Some(Reply::status(&header, UNSUPPORTED))
             }
             (Ok(()), At::Tree(node)) if c.kind == kind::DIR => {
-                Some(self.dir_request(node, &c.who, &header, msg))
+                if header.ordinal == dir::publish::STAGE {
+                    if !handles.is_empty() || header.txid == 0 {
+                        self.stages.remove(&conn);
+                        Some(Reply::status(&header, BAD_MESSAGE))
+                    } else {
+                        Some(self.stage(conn, node, &c.who, &header, msg))
+                    }
+                } else {
+                    Some(self.dir_request(node, &c.who, &header, msg))
+                }
             }
             (Ok(()), At::Tree(_)) if snapshot => Some(self.snapshot(&c, &header, msg, handles)),
             (Ok(()), At::Tree(_)) => self.file_request(conn, &c, &header, msg),
@@ -510,6 +551,7 @@ impl Handler for Kurafsd {
 
     fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
+        self.stages.remove(&conn);
         // A sync whose connection went needs no answer.
         self.syncs.retain(|&(c, _)| c != conn);
     }

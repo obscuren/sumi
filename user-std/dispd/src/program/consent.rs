@@ -63,6 +63,7 @@ impl Display {
             let selection = match choice {
                 Choice::Once => Selection::First,
                 Choice::Remember => Selection::Second,
+                Choice::Deny => Selection::Next,
                 _ => Selection::Cancel,
             };
             selection.encode(token, &mut b)

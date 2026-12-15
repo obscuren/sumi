@@ -1,4 +1,22 @@
 use super::*;
+#[test]
+fn single_file_page_never_offers_a_second_selection() {
+    let mut s = start();
+    let q = Pick {
+        token: review().token,
+        app: "Editor",
+        first: "third",
+        purpose: Purpose::Page {
+            second: None,
+            number: 2,
+            count: 2,
+        },
+    };
+    s.picker(q, (8, 16)).unwrap();
+    let labels = s.review_view().unwrap().labels;
+    assert!(labels.contains(&NEXT));
+    assert!(!labels.contains(&OPEN[2]));
+}
 fn review() -> Review<'static> {
     Review {
         token: Token {

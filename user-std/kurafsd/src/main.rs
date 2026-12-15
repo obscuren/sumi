@@ -500,6 +500,7 @@ mod program {
             conns: BTreeMap::new(),
             code,
             syncs: Vec::new(),
+            stages: BTreeMap::new(),
             adopting: Vec::new(),
         };
         let mut cadence = Cadence {
