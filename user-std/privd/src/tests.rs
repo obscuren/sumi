@@ -385,6 +385,8 @@ fn program_path_takes_bin_sys_and_boot() {
         "/admin/x",
         "/boot/../admin/devices",
         "/boot/bin/../../admin/sessions",
+        "/usr/bin/cgreet2",
+        "/usr/local/bin/cgreet2",
         "/bin/../x",
         "/bin/../admin/devices",
         "/sys/../admin/devices",
@@ -742,7 +744,7 @@ fn only_shells_get_job() {
 
 /// Phase 7.6 Task 1 (spec §5.1 item 5; rulings 76-C5, 76-C8 I1): a root program's environment
 /// is built afresh, as Linux's `sudo` does with `env_reset`. Kept from the asker: `TERM`,
-/// `LANG`, every `LC_*`, and `TZ` only without a `/`; set: `PATH=/bin`, root's `HOME`,
+/// `LANG`, every `LC_*`, and `TZ` only without a `/`; set: `PATH=/bin:/usr/local/bin:/usr/bin`, root's `HOME`,
 /// `USER`, `LOGNAME` and `SHELL`, and the asker's `SUDO_USER`, `SUDO_UID`, `SUDO_GID`;
 /// nothing else (so no `PATH` and no `HOME` of the asker's choosing, the roads to code the box
 /// never named).
@@ -771,7 +773,7 @@ fn root_environment_is_reset() {
         ("LANG", "C.UTF-8"),
         ("LC_ALL", "C"),
         ("TZ", "CET-1"),
-        ("PATH", "/bin"),
+        ("PATH", "/bin:/usr/local/bin:/usr/bin"),
         ("HOME", "/home/root"),
         ("USER", "root"),
         ("LOGNAME", "root"),

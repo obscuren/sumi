@@ -2773,7 +2773,7 @@ fn monitored_login_boot(
 /// first steps ([`FUDE_STACKS`]), `fude-nested` `fude-editor`'s second half ([`FUDE_NESTED`]),
 /// `fude-sudo` `fude-libs`'s ([`FUDE_SUDO`]), `fude-ps` `fude-tools`'s ([`FUDE_PS`]) and
 /// `fude-wait` `fude-jobs`'s ([`FUDE_WAIT`]), appended so that the others keep their places.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 20] = [
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 21] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -2794,6 +2794,7 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 20] = [
     ("fude-sudo", FUDE_SUDO),
     ("fude-ps", FUDE_PS),
     ("fude-wait", FUDE_WAIT),
+    ("fude-usr", FUDE_USR),
 ];
 
 /// The boots of the login image whose shell is Fude but which are not [`FUDE_BOOTS`] (phase
@@ -6625,6 +6626,63 @@ const FUDE_LIBS: &[qemu::Step] = &[
     },
 ];
 
+/// R98. A private Login disk for this boot. A copied file needs its execute bit
+/// before it can supply code. Check each installation before relying on lookup.
+/// A bare sudo name resolves under /bin only. An explicit /usr path is refused
+/// before any prompt. The marked loader's independent check is in FUDE_SUDO.
+const FUDE_USR: &[qemu::Step] = &[
+    qemu::Step::Forbid { tag: "privd", text: "failed (" },
+    qemu::Step::Forbid { tag: "checker", text: "u1.out: cgreet: first" },
+    qemu::Step::Type("cd /tmp; pwd > u0.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "u0.out: /tmp" },
+    qemu::Step::Type("sudo cp /sys/lib/libshout.so /usr/lib/libloud.so; echo $? > u1copy.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "u1copy.out: 0" },
+    qemu::Step::Type("sudo chmod +x /usr/lib/libloud.so; echo $? > u1mode.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "u1mode.out: 0" },
+    qemu::Step::Type("LD_PRELOAD=libloud.so cgreet > u1.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "u1.out: cgreet: preloaded 5 uid 1002" },
+    qemu::Step::Type("sudo cp /sys/lib/second/libgreet.so /usr/lib/libgreet.so; echo $? > u2copy.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "u2copy.out: 0" },
+    qemu::Step::Type("sudo chmod +x /usr/lib/libgreet.so; echo $? > u2mode.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "u2mode.out: 0" },
+    qemu::Step::Type("cgreet > u2.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "u2.out: cgreet: first 5 uid 1002" },
+    qemu::Step::Type("sudo cp /sys/bin/cgreet /usr/bin/cgreet2; echo $? > u3copy.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "u3copy.out: 0" },
+    qemu::Step::Type("sudo chmod +x /usr/bin/cgreet2; echo $? > u3mode.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "u3mode.out: 0" },
+    qemu::Step::Type("cgreet2 > u3.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "u3.out: cgreet: first 5 uid 1002" },
+    qemu::Step::Type("sudo cgreet2 2> u4e.out; echo $? > u4.out\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Allow { tag: "privd", text: "failed (" },
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root cgreet2 for shelltest: failed (cgreet2: no such file or directory)",
+    },
+    qemu::Step::Forbid { tag: "privd", text: "failed (" },
+    qemu::Step::SeenAfter { tag: "checker", text: "u4e.out: sudo: cgreet2: UNAVAILABLE" },
+    qemu::Step::Expect { tag: "checker", text: "u4.out: 3" },
+    qemu::Step::Type("sudo /usr/bin/cgreet2 2> u4pe.out; echo $? > u4p.out\n"),
+    qemu::Step::SeenAfter { tag: "checker", text: "u4pe.out: sudo: /usr/bin/cgreet2: BAD_MESSAGE" },
+    qemu::Step::Expect { tag: "checker", text: "u4p.out: 3" },
+    qemu::Step::Type("echo $PATH > u5.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "u5.out: /bin:/usr/local/bin:/usr/bin" },
+];
+
 /// The `fude-sudo` boot's command lines (phase 7.6 Task 8: the `sudo` steps of `fude-libs`,
 /// moved as they were, so that each runs under 80 s). Its first line is `cd /tmp` (pre-flight
 /// A19: the relative files below land where `checker` reads).
@@ -6670,7 +6728,7 @@ const FUDE_LIBS: &[qemu::Step] = &[
 /// - **s12, `stacktest sudo-view-file`**: `sudo cat /tmp/x` in a view whose `/tmp` holds an
 ///   `x` that says `made`: `s12.out: real`, the system's `/tmp/x`.
 /// - **s13, the `PATH` road**: `PATH=/tmp/p:/bin sudo fude -c id`, `cfake` first in that
-///   `PATH`: `uid=0(root)` (the root program's `PATH` is `/bin`).
+///   `PATH`: `uid=0(root)` (the root program searches the system first).
 /// - **s14, the `HOME` road**: `HOME=/tmp/h sudo fude`, interactive (an init file is read
 ///   only then), whose `/tmp/h/.config/fude/init` would write `s14f.out: fake`: the root
 ///   shell's `$HOME` is `/home/root`, and the planted file is never run.
@@ -9748,7 +9806,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 20);
+        assert_eq!(FUDE_BOOTS.len(), 21);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -9864,7 +9922,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 20);
+        assert_eq!(FUDE_BOOTS.len(), 21);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -9975,7 +10033,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 20);
+        assert_eq!(FUDE_BOOTS.len(), 21);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -10011,7 +10069,7 @@ mod tests {
     /// `relro_libc: stored` from before those lines are typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 20);
+        assert_eq!(FUDE_BOOTS.len(), 21);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -10122,7 +10180,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 20);
+        assert_eq!(FUDE_BOOTS.len(), 21);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -10153,7 +10211,8 @@ mod tests {
                 "fude-nested",
                 "fude-sudo",
                 "fude-ps",
-                "fude-wait"
+                "fude-wait",
+                "fude-usr"
             ]
         );
         let count = pipeline_count();
@@ -10812,6 +10871,8 @@ mod tests {
                 .collect();
             if name == "fude-start" {
                 assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
+            } else if name == "fude-usr" {
+                assert_eq!(allowed, [("privd", "failed (")]);
             } else if ["fude-term", "fude-libs", "fude-tcc", "fude-tcc-static"].contains(&name) {
                 assert_eq!(allowed, [("", KILLED)]);
             } else {

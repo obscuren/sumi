@@ -31,7 +31,7 @@
 //! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
 //!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
 //!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4). The C library is there
-//!   (phase 7.7 Task 6): `/sys/etc` also lists `ld-musl-x86_64.path`, which reads `/sys/lib`;
+//!   (phase 7.7 Task 6): `/sys/etc` also lists `ld-musl-x86_64.path`, which lists the system and installation libraries;
 //!   `/sys/lib` lists `libc.so`, `ld-musl-x86_64.so.1` (two names of one file: the same
 //!   length) and the four start files. The compiler is there (phase 7.8 Task 10): the
 //!   headers (`/sys/include/stdio.h`, `sumi-posix`'s `/sys/include/sumi/interrupt.h`), TCC's
@@ -460,7 +460,7 @@ fn sys_tree() -> Result<(), String> {
         fs::read_to_string("/sys/etc/ld-musl-x86_64.path"),
         "read /sys/etc/ld-musl-x86_64.path",
     )?;
-    if path != "/sys/lib\n" {
+    if path != "/sys/lib\n/usr/local/lib\n/usr/lib\n" {
         return Err(format!("/sys/etc/ld-musl-x86_64.path holds {path:?}"));
     }
     let lib = names("/sys/lib")?;

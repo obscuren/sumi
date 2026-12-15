@@ -33,9 +33,13 @@ stage 4; `/sys` and `/bin` too since stage 4, Task 7 (before it, the system imag
 | `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins (`0755`, root's; made by xtask in a new pool, and by every `/sys` sync, when missing) | (as `/usr`) | (as `/usr`) | phase 10 [decided]; stage 4, Task 5 |
 | `/applications` | system-wide Sumi App Bundles in `/applications/NAME.app/` with its `app.toml` | admins, through `sudo` | `kurafsd` (Kura volume `applications`), in every session's view | phase 10, desktop design §9.10 [decided]; served since stage 4, Task 5 |
 
-**Search order** [phase 10 §9]: libraries `/sys/lib`, `/usr/local/lib`, `/usr/lib`; a program started
-through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/local/bin`, `/usr/bin`
-[proposal].
+**Search order (Kura Stage 4, R98).** Console sessions, Suzuri shells and the
+environment rebuilt by `privd` use `PATH=/bin:/usr/local/bin:/usr/bin`.
+The dynamic linker's default search order is `/sys/lib`, `/usr/local/lib`,
+then `/usr/lib`. Installed programs and libraries need execute permission.
+`sudo` resolves bare command names directly under `/bin`. Explicit paths
+must be under `/bin/`, `/sys/bin/` or `/boot/`. A marked program can only
+load library code through the trusted system connection (A8).
 
 ## Settings and state
 

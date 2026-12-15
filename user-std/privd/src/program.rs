@@ -867,7 +867,7 @@ impl Shared {
     /// ruling R4, invariant A8). The program's `ns` is a view `privd` derives from its own
     /// with the session keep list ([`Shared::root_view`]), so every file it and its children
     /// reach and every program they start is the system's as a session sees it, never a view
-    /// the asker made. Its environment is built here ([`root_environment`]): `PATH=/bin`,
+    /// the asker made. Its environment is built here ([`root_environment`]): `PATH=/bin:/usr/local/bin:/usr/bin`,
     /// root's `HOME`, the asker's `TERM`, `LANG`, `LC_*` and a `TZ` naming no file, and
     /// nothing else of the asker's. The asker still chooses the arguments and the working
     /// directory (kept as a path, unchecked: if root cannot enter it, the program's relative

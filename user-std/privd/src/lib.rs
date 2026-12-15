@@ -844,7 +844,7 @@ pub const KEPT_VARIABLES: [&str; 2] = ["TERM", "LANG"];
 /// the asker's passed on. Kept from `asker`: `TERM`, `LANG`, every `LC_*`, and `TZ` only if
 /// it is a POSIX rule ([`tz_is_a_rule`]: a `TZ` naming a file would reach the root program's
 /// unmarked children, whose musl reads it); otherwise `TZ` is the system's rule
-/// ([`RootAccount::zone`]). Set: `PATH=/bin`; `HOME` and `SHELL` from `root`;
+/// ([`RootAccount::zone`]). Set: `PATH=/bin:/usr/local/bin:/usr/bin`; `HOME` and `SHELL` from `root`;
 /// `USER` and `LOGNAME` `root`; `SUDO_USER`, `SUDO_UID` and `SUDO_GID` from `asker_ids` (the asker's
 /// uid, gid and name, from the stamp). Nothing else: no `PATH`, `HOME`, `FUDE_INIT` or
 /// `XDG_CONFIG_HOME` of the asker's, which would choose code the box never named; the
@@ -864,7 +864,7 @@ pub fn root_environment(
     let mut env: Vec<(String, String)> =
         asker.iter().filter(|(k, v)| kept(k, v)).cloned().collect();
     for (name, value) in [
-        ("PATH", "/bin".to_string()),
+        ("PATH", sumi_config::session_view::COMMAND_PATH.to_string()),
         ("HOME", root.home.clone()),
         ("USER", "root".to_string()),
         ("LOGNAME", "root".to_string()),

@@ -938,6 +938,7 @@ dependencies = [
  "sumi-abi",
  "sumi-app",
  "sumi-blit",
+ "sumi-config",
  "sumi-exchange",
  "sumi-glyphs",
  "sumi-proto",

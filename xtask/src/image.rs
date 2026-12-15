@@ -62,7 +62,7 @@ const LINKER: &str = "lib/ld-musl-x86_64.so.1";
 /// The file musl's linker reads the folders it looks for libraries in from (it takes the
 /// name from its own: `<two folders up>/etc/ld-musl-x86_64.path`), and what it says.
 /// Without the file musl would look in `/lib`, `/usr/local/lib` and `/usr/lib`.
-const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n");
+const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n/usr/local/lib\n/usr/lib\n");
 
 /// Whether the system image of the build `which` (with the kernel's tests or not) holds the
 /// C library, and with it (phase 7.8 Task 10, ruling 78-D16) its headers and the compiler:
@@ -1303,7 +1303,7 @@ mod tests {
         // The name a program asks for is the ABI's one path, below `/sys`.
         assert_eq!(format!("/sys/{LINKER}"), crate::pie::INTERP_PATH);
         // musl's linker looks for libraries where this file says: `/sys/lib`.
-        assert_eq!(data("etc/ld-musl-x86_64.path"), b"/sys/lib\n");
+        assert_eq!(data("etc/ld-musl-x86_64.path"), b"/sys/lib\n/usr/local/lib\n/usr/lib\n");
         assert_eq!(data("lib/Scrt1.o"), b"start");
         assert_eq!(data("include/stdio.h"), b"h");
         for path in ["etc/ld-musl-x86_64.path", "lib/Scrt1.o", "include/stdio.h"] {

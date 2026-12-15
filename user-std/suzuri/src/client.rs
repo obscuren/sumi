@@ -71,7 +71,7 @@ impl Shell {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("SHELL", "/bin/fude")
-            .env("PATH", "/bin")
+            .env("PATH", sumi_config::session_view::COMMAND_PATH)
             .env("EDITOR", "kibi")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

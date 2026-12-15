@@ -105,7 +105,7 @@ impl Account {
             ("USER", self.name.clone()),
             ("LOGNAME", self.name.clone()),
             ("SHELL", self.shell.clone()),
-            ("PATH", "/bin".into()),
+            ("PATH", sumi_config::session_view::COMMAND_PATH.into()),
             ("TERM", "xterm-256color".into()),
             ("COLORTERM", "truecolor".into()),
             ("EDITOR", "kibi".into()),
@@ -492,17 +492,16 @@ mod tests {
         }
     }
 
-    /// Phase 7.7 Task 4: a session's `PATH` is `/bin`, the system image's programs (what
-    /// `/boot/bin` held until then), and nothing of `/boot`: the services are not commands.
+    /// The sealed system wins over both installation directories.
     #[test]
-    fn path_is_bin() {
+    fn path_starts_with_system_commands() {
         let env = account().shell_environment(7, &zone());
         let paths: Vec<&str> = env
             .iter()
             .filter(|(name, _)| *name == "PATH")
             .map(|(_, v)| v.as_str())
             .collect();
-        assert_eq!(paths, ["/bin"]);
+        assert_eq!(paths, ["/bin:/usr/local/bin:/usr/bin"]);
     }
 
     /// Phase 7.6 (kibi): a new session's `EDITOR` is `kibi`, Sumi's default text editor

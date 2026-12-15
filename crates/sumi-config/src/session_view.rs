@@ -10,6 +10,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Search installed commands after the sealed system commands. This is the
+/// child's environment. The privilege broker resolves its initial program separately.
+pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
+
 /// The paths a session's view keeps. `/sys` and `/bin` are the system image, read-only
 /// (phase 7.7): the libraries a session's programs are linked to, and the image's programs.
 /// `/usr` and `/applications` are `kurafsd`'s volumes (phase 10 stage 4): what admins add after

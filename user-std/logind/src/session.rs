@@ -21,7 +21,7 @@
 //!   `VERIFY`, through the identity authority: ruling K17), with the handles `tty` (the session
 //!   connection, moved: `logind` keeps no copy, ruling K19), `fd:0`–`fd:2` and `tty:job` (the
 //!   dialogue's job), `job` and `ns` (the session's view), and the start-up environment
-//!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin`, `TERM=xterm-256color`,
+//!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin:/usr/local/bin:/usr/bin`, `TERM=xterm-256color`,
 //!   `COLORTERM=truecolor`, `EDITOR=kibi` (phase 7.6), `TZ` (the `timezone` of
 //!   `/etc/console.conf`, read once at start, `UTC0` if it is no rule: phase 7.6 Task 3) and
 //!   `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
