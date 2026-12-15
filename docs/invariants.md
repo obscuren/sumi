@@ -2,7 +2,7 @@
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 15 December 2026** · Kura Stage 4 on the Codex desktop integration branch. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 15 December 2026** · Kura Stage 4 and shutdown on the Codex desktop integration branch. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -1552,6 +1552,77 @@ This is the library's half of spec §21.2. It is numbered K-S1, not K9: K9 (a se
 *Why:* the library's rules (K1 to K3, K8) are proved on a simulated disk. Nothing else shows that the same code, built for Sumi and reading through a virtio device with its request limits, leaves a disk that the Mac opens, nor that a commit that returned is on that disk. A bug in the adapter (a wrong offset, a short read taken for success, a flush that does not flush) would show here and nowhere in the host tests.
 *Where:* `crates/sumi-kurafs`; `BlkDisk`, `open_pool`, `rtc_now_ns`, `first_boot`, `second_boot` user/testprogs/src/bin/kuratest.rs (the boot's ramdisk is `user/testconf/kura.conf`); `kura_boot_files`, `kura_boot_check`, `kura_disk_differences` and the boot task `kura` of `service_boots` xtask/src/main.rs; `make_image`, `open_pool`, `check_image` xtask/src/kura.rs.
 *Checked by:* the `kura` boot of `cargo xtask test` (also `cargo xtask test --boots`): boot 1 must log `wrote commit` and `uncommitted change made`, boot 2 `read back passed` and never `wrote commit`, and `kuratest` must log no `FAILED`; then `kura_disk_differences` on the Mac. xtask/src/kura.rs's host tests: `make_image_writes_a_clean_pool_with_the_system_volumes`, `make_image_keeps_an_existing_pool`, `make_image_fresh_replaces_it`, `make_image_refuses_a_foreign_file` (a disk is made once, kept after, and a file that is not a Kura disk is refused before it is touched) and `file_disk_checks_ranges`. **tested** (the failure lines of the host check are never exercised; see the stage 2 plan's minors).
+
+## 17. Shutdown and power
+
+**O1. Only init holds the kernel power authority.** The bootstrap creates
+one handle with `POWER` alone. It cannot be duplicated or transferred.
+Outside panic recovery, the kernel requires this handle for `system_power`.
+The kernel reserves ACPI power and reset ports. Drivers with hardware
+authority remain trusted, including the keyboard controller's reset line.
+
+*Where* — `kernel/src/object/authority.rs`, `object/ioport.rs`,
+`user/syscalls/power.rs` and `arch/x86_64/acpi.rs` in the kernel.
+*Checked by* — `power_authority_only_in_init_bootstrap`,
+`system_power_refuses` and `acpi_s5_found`.
+
+**O2. The power mount is confined to privileged views.** Only `privd`
+and the root programs it starts get `/admin/power` from `init`.
+The panel sends a fixed action. Privilege policy, live group membership,
+a fresh protected prompt and a matching graphical session ticket govern
+the request. The panel receives no power handle.
+
+*Where* — `sumi-config`, `session_view::ROOT_EXTRA`, `privd::Wanted`,
+`Shared::power`, `Shared::root_view` and `user/init/src/power.rs`.
+*Checked by* — `power_node_rules`, `notice_node_kept_by_none`,
+`session_keep_lacks_power`, `privd_keeps_the_power_node`,
+`desktop_power_is_closed_and_uses_the_sudo_rule` and the
+`shutdown-cancel` and `desktop-power` boots.
+
+**O3. Stopping a group disables restarts and visits live children in
+reverse start order.** A desktop application vote precedes service stop.
+The deferred graphical group stops before the system services, then the
+boot services. Each group sends `STOP` and kills overdue jobs.
+
+*Where* — `sumi_supervise::Supervisor::stop_all`, `Children::stop_all_with`,
+the init event loop and the session termination paths in `logind` and `appd`.
+*Checked by* — `stop_all_reverse`, `stop_all_skips_waiting`,
+`start_after_stop_all_starts_nothing` and the `services`, `shutdown` and
+`desktop-power` boots.
+
+**O4. A clean stop commits and flushes Kura before power-off.** A failed
+close or a killed filesystem service is an unclean stop. The supervisor
+reports the failure and continues. The raw disk service remains available
+through the final commit.
+
+*Where* — `kurafsd`'s `close`, `sumi_kurafs_serve::Fs::close` and
+the first-stage service graph.
+*Checked by* — `stop_after_answered_write_is_committed`,
+`close_of_a_failed_pool_is_io` and the `shutdown` boot. The latter delays
+periodic commits for an hour, checks the clean close, boots the same disk,
+reads the file back and runs the host checker.
+
+**O5. Every shutdown wait is bounded.** A desktop vote expires after
+120 seconds. Init allows 180 seconds for the complete handshake, including
+job drainage. A timeout cannot approve a forced exit. Each notice open
+has a one-second deadline. Once service stop starts, budget each live
+direct child's `stop_wait` and up to two extra seconds for a kill.
+Nested supervisors have to cover their children.
+
+*Where* — `Power::poll`, `Logout::expire`, `check_stop_wait` and
+`Children::stop_all_with`.
+*Checked by* — `expired_power_request_never_commits_a_late_vote`,
+`supervisor_stop_wait_covers_children`, `devd_covers_its_drivers`,
+`final_step_requires_successful_exit` and the deaf child in `services`.
+
+**O6. Broadcast text cannot inject terminal controls.** Init cleans the
+bounded message before retaining it. The display filters control characters
+again and forwards just the action and deadline to the desktop clock.
+
+*Where* — `sumi_power::clean_message`, `dispd::status::announce` and
+`Display::send_countdown`.
+*Checked by* — `clean_message_cases`, `shutdown_messages_round_trip`,
+`shutdown_messages_and_countdown` and `shutdown-cancel`.
 
 ## Trust assumptions
 

@@ -46,14 +46,42 @@ the log. Switch back to F6 to continue.
 | Interrupt a command | Ctrl+C |
 | Reclaim the terminal from a pixel borrower | Super+Backspace |
 | Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
-| Lock the desktop | Ctrl+Alt+L |
-| End the desktop session | Ctrl+Alt+Q, then Enter. Escape cancels. |
+| Lock the desktop | Sumi → Lock Screen or Ctrl+Alt+L |
+| End the desktop session | Sumi → Log Out… or Ctrl+Alt+Q, then Enter. Escape cancels. |
 
 One linked console can launch windows on this desktop. Both logins
 must be yours. Lock and logout revoke the link. Ordinary commands do
 not require a link. If logout is waiting for an application, return
 to the session to save work or explicitly confirm force quit. A timeout
 cannot make that decision for you.
+
+## Shut down or restart
+
+Choose **Sumi → Shut Down…** or **Sumi → Restart…**. Check the action
+in the protected password box and enter your password to confirm. Escape
+cancels the request. Both actions use the same policy as `sudo`.
+The login screen has no power controls.
+
+From Fude in Suzuri or on a text console, use any of these commands.
+
+| Command | Result |
+|---|---|
+| `sudo shutdown now` or `sudo poweroff` | Shut down immediately |
+| `sudo reboot` or `sudo shutdown -r now` | Restart the same VM and disk |
+| `sudo shutdown +5 Save your work` | Schedule power-off in five minutes and announce it on the text consoles |
+| `sudo shutdown -r 22:30` | Restart at the next local 22:30 |
+| `sudo shutdown -c` | Cancel a pending schedule |
+
+With no time, `shutdown` defaults to one minute. A new schedule replaces
+the previous one. The desktop clock and text console status row show the
+countdown. The schedule belongs to the machine and survives logout.
+
+At the deadline, an open desktop gives apps a chance to save. If the
+protected dialog lists blockers, Escape returns you to the session. F
+followed by Enter explicitly forces the exit and can lose unsaved work.
+A locked or busy desktop can decline shutdown. Unlock it and try again.
+Once the service stop begins, the log screen shows progress. Let Sumi
+close Kura and power off. Closing the QEMU window yourself cuts power.
 
 ## Try an application
 
@@ -149,6 +177,8 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask desktop --faults --headless` | Supervision, stalled services, loss of display and console recovery |
 | `cargo xtask desktop --control --headless` | Console-only comparison |
 | `cargo xtask doom-boot` | Fude in Suzuri, the menu shortcut and the text console with test accounts |
+| `cargo xtask shutdown-boot` | Refusal, cancellation, reboot and an unsynced file read back after power-off |
+| `cargo xtask desktop-power` | Session menu, Fude countdown, warm restart, second login and power-off |
 | `cargo xtask test --jobs 4` | Full project regression |
 
 The default desktop command without `--login` exercises the isolated

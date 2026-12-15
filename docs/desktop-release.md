@@ -64,6 +64,35 @@ a published SDK belong to Phase 10. The isolated editor, reader, tray
 fixture, gallery and diagnostic issuer are test inputs. None is a
 supported installed product.
 
+## Shutdown integration on the Kura branch
+
+The [shutdown phase](superpowers/specs/2026-12-14-sumi-shutdown-design.md#14-changes-during-integration)
+extends this review through `7971d731`. On 15 December 2026,
+`cargo xtask test --jobs 4` passed with the local Doom configuration
+and isolated test accounts. The first complete passing run took 791.8 s.
+All 4,988 tracked files outside `docs/` matched the tested copy. The
+run included 2,168 passing host tests, 457 tests in the main kernel boot
+and the additional single-test and panic boots. Seven extended storage
+tests are excluded by default. The ordinary and graphical Doom checks
+both ran, including launch from Fude.
+
+- `shutdown` checked service order and the actual QEMU exit. A file
+  written without `sync` survived a second boot with periodic commits
+  delayed for one hour.
+- In a separate disposable negative control, the filesystem service
+  ignored `STOP`. Init killed it at 20 seconds. The second boot reported
+  the file missing. This change is absent from the shipped sources.
+- `shutdown-cancel` checked denial from an ordinary shell, delivery
+  to all five text consoles, cancellation, a second cancellation and reset.
+- `desktop-power` locked and unlocked the session, dismissed logout,
+  cancelled a protected restart prompt, scheduled and cancelled shutdown
+  from Suzuri, performed a warm restart with a live terminal, signed in
+  again and powered off. Application veto, expiry and explicit force are
+  also covered by lifecycle and broker tests.
+
+The interactive target is QEMU q35. Physical firmware and the unauthenticated
+greeter remain outside this check. See [shutdown follow-ups](superpowers/plans/2026-12-14-sumi-phase10-followups.md#shutdown).
+
 ## Verification scope
 
 Implementation snapshot `681cd5b4` on `codex/phase9-1-graphical-api`.

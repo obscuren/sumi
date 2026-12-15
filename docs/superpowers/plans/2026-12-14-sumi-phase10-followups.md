@@ -83,3 +83,18 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
 - `/var/log` and `/var/state` are `0755`, root's, readable in every session (T13-m2): review what a future writer puts there.
 - The `storage` start handle carries `init`'s stamp (uid 0) (T11-m3): before services get their own uids it must carry the service's.
 - Final-review candidates still open: T7-m1 (two more `NO_SPACE` after `rm` on a full disk, R71) and T12-m1 (`read_to_end` leaving hash bytes unzeroed). The final fix wave closed T3-m2 (`run/disk.img` renamed on any open error), T12-m7 (`undo()` missing in two `accountd` branches) and T14-m4 (p3 lost its exit-status check).
+
+## Shutdown
+
+The integrated stop path covers the authenticated desktop and both
+service stages. Track these separately from the Stage 5 storage work.
+
+- Give console jobs a save and exit protocol. Today `logind` closes their
+  jobs on stop. Graphical applications already take part in voting.
+- Design an authenticated greeter action and a policy for the power button.
+- Check S5 and reset on physical machines. Firmware that needs `\_PTS`
+  or a general AML interpreter is outside the present ACPI subset.
+- Extend polite stop to selected service restarts. Keep crash recovery and
+  explicit forced termination available independently.
+- Exercise power loss during a failed final flush in the Stage 6 rescue
+  matrix. A failed close must remain visible as an unclean shutdown.

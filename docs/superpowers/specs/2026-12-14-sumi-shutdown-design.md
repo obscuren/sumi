@@ -1,5 +1,9 @@
 # Shutdown: `sudo shutdown`, power-off and reboot (design)
 
+**Integration update, 15 December 2026.** Section 14 records the implementation
+on the Kura Stage 4 desktop branch and supersedes the earlier single-stage
+assumptions. Wire numbers in this document reflect the merged protocol.
+
 Written 2026-12-14, on main at 5cb8391 (phase 10 stage 3 merged). A small phase of its own, built
 before Kura stage 4. The owner settled the shape in conversation (section 3, **[decided]**); the
 rest is mine, marked **[ruling]** with what it costs if it is wrong (section 12), or
@@ -181,10 +185,10 @@ either way). No box appears: the tool never asks `privd` itself. **[decided]**
 
 On a connection opened at `/admin/power` (served by `init`, section 6.1):
 
-- `SCHEDULE` (`0x1200`): `Schedule { action: u8 (1 power off, 2 reboot), delay_s: u32, message:
+- `SCHEDULE` (`0x1900`): `Schedule { action: u8 (1 power off, 2 reboot), delay_s: u32, message:
   &str }`. Answered `OK`; `BUSY` once the stop has begun; `INVALID` for a bad action, a delay
   over a week, or a message over `MESSAGE_MAX` (200 bytes) or not UTF-8.
-- `CANCEL` (`0x1201`): `Cancel { message: &str }`. Answered `OK`, `NOT_FOUND` (nothing pending)
+- `CANCEL` (`0x1901`): `Cancel { message: &str }`. Answered `OK`, `NOT_FOUND` (nothing pending)
   or `BUSY` (the stop has begun).
 
 `init` cleans a message before it keeps it: every control character (U+0000–U+001F, U+007F,
@@ -243,7 +247,7 @@ the stop.
 - `sumi_rt::supervise::start_child` makes a channel per instance and gives the child its end as
   the start handle `lifecycle`; the supervisor keeps the other end in `Running`. Every child of
   every supervisor gets one (`init`, `supervisor`, `devd`).
-- The message (`sumi_proto::lifecycle`): `STOP` (`0x1210`), `Stop { reason: u8 }` (1 power off,
+- The message (`sumi_proto::lifecycle`): `STOP` (`0x1910`), `Stop { reason: u8 }` (1 power off,
   2 reboot). No reply: exiting is the answer.
 - A child that gets `STOP` does what it must (section 6.5) and exits with 0. One that ignores it
   is killed at its deadline. A peer-closed `lifecycle` means nothing (when a supervisor ends,
@@ -259,7 +263,7 @@ reaches it, section 8). It opens the node in its own view for each notice and cl
 so a restarted `dispd` is no problem. Each send has a 1 s deadline; a failure is logged
 (`notice not shown: {why}`) and never delays the schedule. **[ruling]**
 
-`NOTICE` (`0x0840`, `sumi_proto::screen`): `Notice { kind: u8 (1 scheduled, 2 reminder,
+`NOTICE` (`0x0860`, `sumi_proto::screen`): `Notice { kind: u8 (1 scheduled, 2 reminder,
 3 cancelled, 4 going down), action: u8, deadline_ns: u64 (monotonic), message: &str }`.
 
 ### 6.4 The stop
@@ -395,7 +399,7 @@ the values found on q35 (`acpi_s5_found`).
   hour and `h:mm` above, in `STATUS_WARN` in the last minute. The row is redrawn every second
   only while a countdown shows. The clock stays. **[ruling]** The exact layout is **[builder]**.
 - **Broadcast lines.** For each notice `dispd` sends one text to each console screen (1–5) as a
-  new screen message `BROADCAST` (`0x0841`, `Broadcast { text }`); `consoled` writes it into its
+  new screen message `BROADCAST` (`0x0861`, `Broadcast { text }`); `consoled` writes it into its
   terminal on a fresh line, as output, with a blank line before and after. The texts (made by
   `dispd`, host tested):
   - scheduled or reminder: `Broadcast message (Sun 14 Dec 14:00 CET): The system will power off
@@ -507,7 +511,7 @@ the values found on q35 (`acpi_s5_found`).
 | `kurafsd`'s test argument `commit_interval_s` | Test-only code in a service, as `exit_after_commit` already is. |
 | `HH:MM` past today means tomorrow; a message needs a time before it | One parser branch. |
 | Message limit 200 bytes, control characters replaced by `?` | A longer message is refused; change a constant. |
-| `/admin/power` and `/admin/display/notice` as paths; `0x1200`, `0x1201`, `0x1210`, `0x0840`, `0x0841` as numbers; syscall 79; `rights::POWER = 1 << 14` | Renames. |
+| `/admin/power` and `/admin/display/notice` as paths; `0x1900`, `0x1901`, `0x1910`, `0x0860`, `0x0861` as numbers; syscall 79; `rights::POWER = 1 << 14` | Renames. |
 | The authority's rights are `POWER` alone (no `DUPLICATE`, `TRANSFER`) | If a later power-manager service should hold it, add the rights then. |
 | S5 by the `_S5_` scan without `\_PTS`; ACPI enabled through `SMI_CMD` first; a halt if it does not take | Some real machines need `\_PTS`; an AML interpreter is a phase of its own. |
 | Notices best effort, never delaying the schedule | A `dispd` down at that moment misses one line. |
@@ -522,3 +526,63 @@ the values found on q35 (`acpi_s5_found`).
   waiting on its connections, or answers `UNAVAILABLE`) before its last commit.
 - The xtask `Ends` step's form (QEMU's exit status and a timeout).
 - The task order and split (the plan).
+
+## 14. Changes during integration
+
+### Boot and service order
+
+`init` binds `/admin/power` before starting services. The boot configuration
+publishes the private display notice node. The second stage, loaded from
+sealed `/sys`, gives `privd` access to power. The old single-stage
+assumptions about service order and storage no longer apply.
+
+The power scheduler uses the absolute deadline of the existing port wait
+and checks it on each loop iteration, including under traffic. The wire
+uses `0x1900` and `0x1901` for schedule and cancel, `0x1910` for stop
+and `0x0860` and `0x0861` for notices and broadcasts. This leaves the
+desktop protocol's existing ordinals intact.
+
+At the deadline, graphical session negotiation runs first. After approval,
+`init` stops the deferred window services, then the second-stage children,
+then the boot group. The last group closes Kura before the log screen,
+display and device supervisor. A failed close is logged, and stop continues.
+The final power operation is still syscall 79 on the private authority.
+
+### Session controls and application lifecycle
+
+The authenticated panel can ask for lock, logout, restart or shutdown.
+The broker checks the panel route, sender and sequence. Lock and logout
+enter the same protected paths as their keyboard shortcuts. For restart
+and shutdown the panel specifies a fixed operation. `privd` applies
+the `run-as-root` policy, shows the exact action in a protected password
+box and rechecks the graphical session ticket before acting. The password
+box serves as confirmation. No shell text, arbitrary program, reusable
+grant or power handle crosses this route.
+
+The power deadline applies to both the menu and command-line requests.
+Init sends a zero session number with a fresh reply channel on the private
+graphical login route. Ordinary namespace replies have nonzero session
+numbers. Only the matching channel can approve this attempt. With no
+active session, idle graphical login can acknowledge immediately. A
+locked or transitioning session declines. While approval is outstanding
+the schedule is busy.
+
+For an open session, `logind` asks `appd` to prepare with the existing
+`Shutdown` reason. The broker gathers application votes. An application
+may cancel, and the protected display offers return or explicit force
+when a participant blocks. After a successful commit, login waits for
+the session job to drain before allowing power-off. A cancellation
+withdraws the request. An unanswered vote expires after 120 seconds,
+and init bounds the entire exchange at 180 seconds. A late reply cannot
+authorize another attempt. The shell clock displays the deadline and
+remaining time. Only text consoles receive the announcement message.
+
+### Verification
+
+`cargo xtask shutdown-boot` creates a test-only login ramdisk with a
+one-hour commit interval, keeping the same sealed system. The one-shot
+`verifytest` exits during startup. The remaining test checker exercises
+deadline enforcement. The console reboot check uses `-no-reboot` to
+require a successful process exit. Interactive launches and the
+`desktop-power` test allow a warm restart. The latter signs in again
+before shutting down. All three checks also run under `cargo xtask test`.

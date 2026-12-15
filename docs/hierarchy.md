@@ -77,6 +77,8 @@ load library code through the trusted system connection (A8).
 | `/dev/blk0` | the raw disk (the Kura pool's) | held by `kurafsd`'s view alone (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`) | phase 10 stage 4, Task 1 (R81, R85) [decided] |
 | `/svc` | services anyone may reach (`/svc/accounts`, `/svc/privilege`, …) | sessions | phase 6 |
 | `/admin` | administration nodes (`/admin/homes`, served by `kurafsd` since stage 3; `/admin/kurafs`, …) | only the views configured for each | 7d, phase 10 |
+| `/admin/power` | Schedule or cancel a power-off or restart with `init` | `privd` and programs it starts as root | [Shutdown §5](superpowers/specs/2026-12-14-sumi-shutdown-design.md) |
+| `/admin/display/notice` | Deliver shutdown notices to `dispd` | Only `init` retains the mount | Shutdown §6.3 |
 | `/admin/kurafs-storage` | `kurafsd`'s storage node: opens a service's own volume (`OpenStorage`) | `init`'s alone (`sumi-config` refuses any view that keeps it, `/admin` or `/`) | phase 10 stage 3, Task 11 [decided] |
 
 ## Disks and rescue

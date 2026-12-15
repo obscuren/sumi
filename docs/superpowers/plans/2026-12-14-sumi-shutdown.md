@@ -2,6 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Integration record, 15 December 2026.** Tasks 1–7 came from the
+shutdown branch. Tasks 8–12 and authenticated desktop integration landed
+on the Stage 4 worktree. The original task checklists below are the
+historical procedure. See the [design changes](../specs/2026-12-14-sumi-shutdown-design.md#14-changes-during-integration)
+and the build record below for the actual implementation and verification.
+
 **Goal:** `sudo shutdown now` stops every service in reverse start order (each told `STOP`, then killed at its deadline), `kurafsd` commits a last time, and the kernel turns the machine off through ACPI S5 (or restarts it); a pending shutdown counts down on every console and `shutdown -c` cancels it.
 
 **Architecture:** Four parts and a docs task.
@@ -59,9 +65,9 @@
 - `SLP_EN = 1 << 13`, `SLP_TYP_SHIFT = 10`, `SCI_EN = 1`.
 
 **Protocols (Task 3, `crates/sumi-proto`)**
-- `sumi_proto::power`: `SCHEDULE: u32 = 0x1200` (`Schedule { action: u8, delay_s: u32, message: &str }`), `CANCEL: u32 = 0x1201` (`Cancel { message: &str }`); `ACTION_POWER_OFF: u8 = 1`, `ACTION_REBOOT: u8 = 2`; `MESSAGE_MAX: usize = 200`; `DELAY_MAX_S: u32 = 604_800`. Replies are bare statuses: `OK`, `BUSY`, `NOT_FOUND`, `INVALID`.
-- `sumi_proto::lifecycle`: `STOP: u32 = 0x1210` (`Stop { reason: u8 }`, reason = the `ACTION_*` value).
-- `sumi_proto::screen`: `NOTICE: u32 = 0x0840` (`Notice { kind: u8, action: u8, deadline_ns: u64, message: &str }`; `NOTICE_SCHEDULED = 1`, `NOTICE_REMINDER = 2`, `NOTICE_CANCELLED = 3`, `NOTICE_GOING_DOWN = 4`), `BROADCAST: u32 = 0x0841` (`Broadcast { text: &str }`, at most 512 bytes).
+- `sumi_proto::power`: `SCHEDULE: u32 = 0x1900` (`Schedule { action: u8, delay_s: u32, message: &str }`), `CANCEL: u32 = 0x1901` (`Cancel { message: &str }`); `ACTION_POWER_OFF: u8 = 1`, `ACTION_REBOOT: u8 = 2`; `MESSAGE_MAX: usize = 200`; `DELAY_MAX_S: u32 = 604_800`. Replies are bare statuses: `OK`, `BUSY`, `NOT_FOUND`, `INVALID`.
+- `sumi_proto::lifecycle`: `STOP: u32 = 0x1910` (`Stop { reason: u8 }`, reason = the `ACTION_*` value).
+- `sumi_proto::screen`: `NOTICE: u32 = 0x0860` (`Notice { kind: u8, action: u8, deadline_ns: u64, message: &str }`; `NOTICE_SCHEDULED = 1`, `NOTICE_REMINDER = 2`, `NOTICE_CANCELLED = 3`, `NOTICE_GOING_DOWN = 4`), `BROADCAST: u32 = 0x0861` (`Broadcast { text: &str }`, at most 512 bytes).
 
 **Schedule (Task 3, `crates/sumi-power`, lib `sumi_power`)**
 - `pub enum Action { PowerOff, Reboot }`; `pub struct Pending { pub action: Action, pub deadline_ns: u64, pub message: String }`.
@@ -322,8 +328,31 @@
 
 ## Rulings made during the build
 
-(none yet)
+- Integrated the two boot stages and the existing desktop protocol.
+  `b9075de4` preserves the shutdown history and incorporates the pending
+  supervisor and power work.
+- `159dc61f` adds the three tools and `9b9c0689` the display notices.
+  The absolute port deadline replaces a separate timer object.
+- `c00299c9` adds the authenticated menu and app negotiation.
+  `be15373d` extends the panel clock and prevents expired votes from
+  committing a shutdown.
+- `a8450361` adds the console and graphical checks. `7971d731` tests
+  an actual warm restart and a second login in interactive QEMU's mode.
+- The delayed-commit image derives directly from the login archive.
+  Only its first-stage configuration changes. The test checks that
+  `verifytest` exited normally before stop and that the live checker
+  reached its deadline.
+
+
+## Verification record
+
+The [desktop release review](../../desktop-release.md#shutdown-integration-on-the-kura-branch)
+records the host, kernel and guest checks. An isolated negative control
+also verified that an ignored stop loses the unsynced file. The no-pool
+handler can stop without opening a filesystem. No user disk or account
+seed was used by the automated boots.
 
 ## Minors left
 
-(none yet)
+See [Shutdown follow-ups](2026-12-14-sumi-phase10-followups.md#shutdown)
+for console job shutdown, the greeter, hardware coverage and restarts.

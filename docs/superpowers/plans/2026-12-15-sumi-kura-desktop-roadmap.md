@@ -44,6 +44,14 @@ and [follow-ups](2026-12-14-sumi-phase10-followups.md).
    Doom installation adds a Sumi menu action. The Stage 4 build record
    tracks the combined checks and remaining review items.
 
+### Shutdown integration, 15 December 2026
+
+The [shutdown design](../specs/2026-12-14-sumi-shutdown-design.md)
+now covers both service stages and the authenticated desktop. The
+[operator guide](../../desktop.md) covers the menu and Fude. Review
+`shutdown-boot` and `desktop-power` with the Stage 4 changes.
+The greeter, physical power button and rescue path remain separate work.
+
 ### Proposed order after Stage 4
 
 1. Review the combined branch, including accounts, both boot modes,
