@@ -1,7 +1,7 @@
 //! One reader per surface. Reply matching and queued events are shared
 //! by polling, blocking waits and the exclusive drawing lease.
 use super::LeaseState;
-use std::collections::VecDeque;
+use alloc::{collections::VecDeque, vec, vec::Vec};
 use sumi_proto::{
     BAD_MESSAGE, Header, OK, Stamp, Status, from_error,
     header::set_txid,
@@ -13,7 +13,7 @@ use sumi_rt::{
     channel_read, channel_write, deadline_after, handle_close, quota_create, vm, wait_one,
 };
 
-type Result<T> = std::result::Result<T, Status>;
+type Result<T> = core::result::Result<T, Status>;
 const TIMEOUT: u64 = 5_000_000_000;
 
 struct Owned(Handle);
@@ -100,7 +100,7 @@ impl Window {
         request.txid = 1;
         request.encode(&mut bytes)?;
         channel_write(startup, &bytes, &[a.0, b.0, c.0, d.0]).map_err(from_error)?;
-        std::mem::forget((a, b, c, d));
+        core::mem::forget((a, b, c, d));
         wait_one(
             startup,
             SIG_READABLE | SIG_PEER_CLOSED,
@@ -118,19 +118,23 @@ impl Window {
             return Err(BAD_MESSAGE);
         }
         let endpoint = end.0;
-        std::mem::forget(end);
+        core::mem::forget(end);
         let mut win = Self::connect(endpoint, title, w, h)?;
         win.component = true;
         Ok(win)
     }
     /// One direct admission from an authorised shell. Each child owns
     /// exactly one startup channel regardless of the number of siblings.
+    #[cfg(feature = "std")]
     pub fn direct(title: &str, w: u32, h: u32) -> Result<Self> {
-        let startup = Owned(
-            sumi_rt::bootstrap()
-                .take("direct")
-                .ok_or(sumi_proto::UNAVAILABLE)?,
-        );
+        let hnd = sumi_rt::bootstrap()
+            .take("direct")
+            .ok_or(sumi_proto::UNAVAILABLE)?;
+        Self::direct_from(hnd, title, w, h)
+    }
+    /// Takes an owned request channel already removed from bootstrap.
+    pub fn direct_from(request_channel: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
+        let startup = Owned(request_channel);
         let request = direct::open();
         channel_write(startup.0, &request, &[]).map_err(from_error)?;
         wait_one(
@@ -150,7 +154,7 @@ impl Window {
             return Err(BAD_MESSAGE);
         }
         let raw = endpoint.0;
-        std::mem::forget(endpoint);
+        core::mem::forget(endpoint);
         Self::connect(raw, title, w, h)
     }
     /// Takes ownership of a reserved endpoint, including on failure.
@@ -275,7 +279,7 @@ impl Window {
             self.tx = self.tx.checked_add(1).ok_or(BAD_MESSAGE)?;
             set_txid(&mut bytes, self.tx)?;
             channel_write(endpoint, &bytes[..n], &[a, b]).map_err(from_error)?;
-            std::mem::forget(pair);
+            core::mem::forget(pair);
             wait_one(
                 endpoint,
                 SIG_READABLE | SIG_PEER_CLOSED,
@@ -482,7 +486,7 @@ impl Window {
         )
         .map_err(from_error)?;
         if let Some(h) = given {
-            std::mem::forget(h);
+            core::mem::forget(h);
         }
         let reply = self.receive(Some((self.tx, op)), deadline_after(TIMEOUT));
         let Ok(Some((bytes, h))) = reply else {
@@ -744,8 +748,8 @@ impl Window {
             &[self._session.as_ref().ok_or(BAD_MESSAGE)?.0, self.surface.0],
         )
         .map_err(from_error)?;
-        std::mem::forget(self._session);
-        std::mem::forget(self.surface);
+        core::mem::forget(self._session);
+        core::mem::forget(self.surface);
         Ok(())
     }
     fn desktop_supported(&self) -> bool {
@@ -906,7 +910,7 @@ impl Frame<'_> {
     pub fn pixels(&mut self) -> &mut [u32] {
         let b = &self.window.buffers[self.index];
         // SAFETY: checked packed length and alignment, unique lease and mapping.
-        unsafe { std::slice::from_raw_parts_mut(b.addr as *mut u32, b.len as usize / 4) }
+        unsafe { core::slice::from_raw_parts_mut(b.addr as *mut u32, b.len as usize / 4) }
     }
     pub fn commit(self) -> Result<u64> {
         let w = self.window;

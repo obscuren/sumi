@@ -1,7 +1,7 @@
 //! A prepare vote never destroys a window. The caller routes these
 //! messages only over its authenticated activation endpoint.
 use super::{Dispatcher, Event, Phase, Request, Token, Vote};
-use std::collections::VecDeque;
+use alloc::collections::VecDeque;
 use sumi_proto::app::termination::{Attempt, Message, Reason, Step};
 #[derive(Default)]
 pub(super) struct Ballot {

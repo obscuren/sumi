@@ -188,10 +188,11 @@ pub fn host(built: &Built) -> Command {
 }
 
 /// The names Sumi's static start file keeps besides `_start` ([`static_start_command`]'s
-/// `-u`): musl's system-call hook, which `libc.a` calls, and `<sumi/interrupt.h>`'s
+/// `-u`): the window ABI, musl's system-call hook and `<sumi/interrupt.h>`'s
 /// function, which a static C program may call as a dynamic one does (Task 11's review, m1:
 /// `--gc-sections` dropped it, and such a program did not link).
-pub const STATIC_START_KEEPS: [&str; 2] = ["__sumi_syscall", "sumi_interrupt_fd"];
+pub const STATIC_START_KEEPS: [&str; 3] =
+    ["__sumi_syscall", "sumi_interrupt_fd", "sumi_window_v1"];
 
 /// The relocatable link (`rust-lld -flavor gnu -r`) of `sumi-posix`'s static library `lib`
 /// into Sumi's static start file `out`, with the script `script` ([`STATIC_START_SCRIPT`]):
@@ -374,8 +375,8 @@ pub fn static_start_shape(elf: &[u8]) -> Result<(), String> {
             },
         )
     };
-    // `_start`, and the one name a C program calls that nothing in the start file itself does.
-    for wanted in ["_start", "sumi_interrupt_fd"] {
+    // Check both public hooks even when the start file has no callers.
+    for wanted in ["_start", "sumi_interrupt_fd", "sumi_window_v1"] {
         if !defines(wanted)? {
             return Err(format!("does not define {wanted}"));
         }
@@ -1341,6 +1342,7 @@ mod tests {
             ("_start", true, true),
             ("__sumi_syscall", true, true),
             ("sumi_interrupt_fd", true, true),
+            ("sumi_window_v1", true, true),
         ];
         let good = [".text", ".rodata", ".data.rel.ro", ".data", ".bss"];
         assert_eq!(static_start_shape(&object(ET_REL, &good, &start)), Ok(()));
@@ -1371,6 +1373,8 @@ mod tests {
         // program to call, as a dynamic one can.
         let e = static_start_shape(&object(ET_REL, &good, &start[..2])).unwrap_err();
         assert_eq!(e, "does not define sumi_interrupt_fd");
+        let e = static_start_shape(&object(ET_REL, &good, &start[..3])).unwrap_err();
+        assert_eq!(e, "does not define sumi_window_v1");
         // Not a relocatable object.
         let e = static_start_shape(&object(3, &good, &start)).unwrap_err();
         assert_eq!(e, "is not a relocatable object (ET_REL)");
@@ -1406,6 +1410,8 @@ mod tests {
                 "__sumi_syscall",
                 "-u",
                 "sumi_interrupt_fd",
+                "-u",
+                "sumi_window_v1",
                 "--strip-debug",
                 "--discard-all",
                 "-T",

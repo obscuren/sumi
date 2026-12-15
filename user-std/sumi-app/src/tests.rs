@@ -8,6 +8,22 @@ const L: Launch = Launch {
 };
 #[derive(Default)]
 struct Log(Vec<Event<u32>>);
+
+#[test]
+fn direct_window_is_bound_once_at_launch_completion() {
+    let empty = Launch { generation: 0, window: 0, ..L };
+    let mut d = Dispatcher::<()>::new(empty);
+    assert!(!d.attach_direct(12, 3));
+    assert_eq!(d.poll(), Some(Event::WillFinishLaunching(empty)));
+    assert_eq!(d.poll(), Some(Event::DidFinishLaunching(empty)));
+    assert!(!d.attach_direct(12, 0));
+    assert!(d.attach_direct(12, 3));
+    assert!(!d.attach_direct(12, 4));
+    assert_eq!(d.poll(), Some(Event::Ready));
+    d.opened();
+    assert_eq!(d.poll(), Some(Event::DidOpen(3)));
+    assert!(!d.attach_direct(13, 1));
+}
 impl Delegate<u32> for Log {
     fn will_finish_launching(&mut self, c: Launch) {
         self.0.push(Event::WillFinishLaunching(c))

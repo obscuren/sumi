@@ -257,6 +257,13 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Boot, "bin/sumi-shell", In::Terminal)),
     },
     Program {
+        package: "borrowtest",
+        bin: "windowhello",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/windowhello", In::Terminal)),
+    },
+    Program {
         package: "suzuri",
         bin: "suzuri",
         toolchain: Toolchain::Std,
@@ -1756,6 +1763,7 @@ mod tests {
     #[test]
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {
+            assert_eq!(boot_bin_names(disk).contains(&"windowhello"), disk == Ramdisk::Terminal);
             assert_eq!(boot_bin_names(disk).contains(&"sumi-shell"), disk == Ramdisk::Terminal);
             assert_eq!(boot_bin_names(disk).contains(&"suzuri"), disk == Ramdisk::Terminal);
             for binary in ["windowd", "appd"] {
@@ -1978,7 +1986,8 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 12] = [
+        const HELPERS: [&str; 13] = [
+            "windowhello",
             "sumi-shell",
             "suzuri",
             "init",

@@ -114,7 +114,7 @@ bytes. Pass them once through a private channel into the line editor.
 
 ## 6. Interoperation and release
 
-Provide the minimal C window, event, frame and callback surface from
+Provide the [minimal C window, event, frame and callback surface](2026-12-15-sumi-phase9_9-c-window-abi.md) from
 9.1a alongside Rust. Use sized versioned callback tables, safe defaults
 for absent entries, one reader per endpoint, bounded event queues and
 explicit lease ownership. Keep synthetic commands distinct from input.

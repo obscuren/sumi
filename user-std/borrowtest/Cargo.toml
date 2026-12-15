@@ -14,7 +14,14 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "windowhello"
+path = "src/bin/windowhello.rs"
+test = false
+bench = false
+
 [dependencies]
+sumi-app = { path = "../sumi-app" }
 sumi-window = { path = "../sumi-window" }
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }

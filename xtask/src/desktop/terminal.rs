@@ -31,6 +31,7 @@ pub(crate) fn check(
     let before = format!("screendump {}", pixels.display());
     let after = format!("screendump {}", resized.display());
     let (menu, draft, command) = (shot("menu"), shot("draft"), shot("command"));
+    let hello_png = shot("hello-c");
     let mut steps = vec![
         ExpectAtLeast {
             tag: "job",
@@ -201,6 +202,105 @@ pub(crate) fn check(
         Expect {
             tag: "appd",
             text: "direct child retired",
+        },
+        Pause(300),
+        Type(
+            "tcc -o hello hello.c && tcc -o check check.c && tcc -static -o sc check.c && echo ok > built\n",
+        ),
+        Expect {
+            tag: "appd",
+            text: "TCC built window clients",
+        },
+        Pause(260),
+        Type("./hello > cout && echo ok > hellook\n"),
+        Expect {
+            tag: "appd",
+            text: "attached hello client",
+        },
+        Pause(450),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified hello client",
+        },
+        Pause(260),
+        Type("./check > cd && echo ok > cdok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached cd client",
+        },
+        Pause(450),
+        Monitor(&hello_png),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified cd client",
+        },
+        Pause(260),
+        Type("./check loop > cl && echo ok > clok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached cl client",
+        },
+        Pause(450),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified cl client",
+        },
+        Pause(260),
+        Type("./rusthello > rd && echo ok > rdok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached rd client",
+        },
+        Pause(450),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified rd client",
+        },
+        Pause(260),
+        Type("./rusthello loop > rl && echo ok > rlok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached rl client",
+        },
+        Pause(450),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified rl client",
+        },
+        Pause(300),
+        Type("./sc > static && echo ok > staticok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached static client",
+        },
+        Pause(450),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified static client",
+        },
+        Pause(300),
+        Type("./check lost > loss || echo ok > lostok\n"),
+        Expect {
+            tag: "appd",
+            text: "C disconnect delivered once",
         },
         Pause(300),
         Type("exit\n"),

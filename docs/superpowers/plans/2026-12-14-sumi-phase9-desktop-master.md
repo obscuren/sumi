@@ -333,6 +333,12 @@ instances with their own Fude sessions. Both resolutions passed the
 clipboard, resize, foreground loan, hung borrower and cleanup checks.
 The authenticated login and normal image remain separate gates.
 
+**9.9 C2.** Both terminal images compiled and launched C Hello. Rust
+and C clients produced the same ten lifecycle events. Static and dynamic
+C, a short callback table and revocation also passed. Direct siblings and
+locked admission were exercised with an isolated coordinator. Actual
+console-to-desktop consent remains a login integration check.
+
 ### 9.10 — Integration, recovery and release review
 
 1. [ ] Replay every Phase 9 acceptance row below on the integrated branch.

@@ -130,6 +130,7 @@ name = "borrowtest"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-app",
  "sumi-proto",
  "sumi-rt",
  "sumi-window",
@@ -811,9 +812,11 @@ name = "sumi-posix"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-app",
  "sumi-elf",
  "sumi-proto",
  "sumi-rt",
+ "sumi-window",
 ]
 
 [[package]]

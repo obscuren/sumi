@@ -330,6 +330,7 @@ pub fn libc_so_link_command(
             "--defsym={}={}",
             INTERRUPT_EXPORT.0, INTERRUPT_EXPORT.1
         ))
+        .arg("--defsym=sumi_window_v1=__sumi_window_v1")
         .args([
             "--exclude-libs=ALL",
             "-z",
@@ -937,13 +938,14 @@ pub const INTERRUPT_EXPORT: (&str, &str) = ("sumi_interrupt_fd", "__sumi_interru
 /// ([`INTERRUPT_EXPORT`]); and `sqrt`, one of musl's math functions, which `sumi-posix`'s
 /// weak hidden copies of the same names once kept out of the dynamic symbols (phase 7.8
 /// Task 11: a dynamic `-lm` program did not link).
-const LIBC_SO_EXPORTS: [&str; 6] = [
+const LIBC_SO_EXPORTS: [&str; 7] = [
     "__dls2b",
     "__dls3",
     "__libc_start_main",
     "malloc",
     "sqrt",
     "sumi_interrupt_fd",
+    "sumi_window_v1",
 ];
 
 /// Checks a built sysroot. `libc.a`: `no_raw_syscalls` (invariant T5), that it calls
@@ -1373,6 +1375,7 @@ mod tests {
             "--exclude-libs=ALL",
             // Phase 7.7 Task 9: the one symbol of `sumi-posix` a program binds by name.
             "--defsym=sumi_interrupt_fd=__sumi_interrupt_fd",
+            "--defsym=sumi_window_v1=__sumi_window_v1",
             "--gc-sections",
             "--no-undefined",
             // Ruling 77-T6-headers: only the dynamic symbols stay, the ones musl's linker

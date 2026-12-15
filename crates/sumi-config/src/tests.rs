@@ -1768,7 +1768,12 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(exact(node.limits.frames), 4920);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" && text == TERMINAL_CONFIG {
-                assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission"]);
+                // The system image supplies TCC's headers and runtime. Only
+                // appd samples the clock on the private display endpoint.
+                assert_eq!(node.ns, [
+                    "/boot", "/bin", "/sys", "/tmp", "/admin/window/admission",
+                    "/admin/display/consent",
+                ]);
                 assert_eq!(exact(node.limits.frames), 4920 + 2064);
                 assert_eq!(exact(node.limits.kernel_bytes), 28 << 20);
             } else if node.name == "appd" {

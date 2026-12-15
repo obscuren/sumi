@@ -33,6 +33,8 @@ pub mod calls;
 mod dlstart;
 pub mod errno;
 pub mod fd;
+#[cfg(target_os = "sumi")]
+mod gui;
 pub mod mem;
 pub mod start;
 #[cfg(target_os = "sumi")]

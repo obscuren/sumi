@@ -239,7 +239,7 @@ C3 and D3.
    authenticated broker. Check two siblings, stale channels, executable
    replacement and propagation through the actual Fude spawn path.
    Test authorised console targeting and locked-session refusal.
-2. [ ] Add the minimal C interface, headers and Hello source. Test
+2. [x] Add the minimal C interface, headers and Hello source. Test
    version, short table, missing callbacks, commit, event polling,
    shutdown, disconnect and duplicate release. Build with TCC and
    execute in Suzuri. Compare Rust delegate and explicit traces.
@@ -267,6 +267,26 @@ approval in the test coordinator. Actual consent from a logged-in user
 on F1–F5 belongs to D. The 512 MiB profile still admits two ordinary
 window families total, including Suzuri. The focused run passed 827
 tests, Clippy and both Sumi builds.
+
+### C2 evidence
+
+The [C interface](../specs/2026-12-15-sumi-phase9_9-c-window-abi.md)
+shares the Rust dispatcher and transport. The runtime exposes one
+versioned entry in both libc and the static start file. Direct launch
+uses the same one-shot admission. Both terminal boots compiled Hello,
+the C check and its static build using TCC in Fude. Rust and C delegate
+and explicit-loop clients matched all ten traced events. The checks
+include a partial callback slot, unsupported versions, missing callbacks,
+duplicate frame release, stale commit, deferred close, re-entry and
+disconnect during an open window. The test broker's compiler view
+includes the read-only system image. The panel and launcher get neither
+the compiler view nor the display consent endpoint.
+
+The two terminal runs completed in about 66 seconds each. Host checks
+passed 365 tests, Clippy, C syntax checks and both release builds. The
+first full run caught a stale list of broker paths. All 83 configuration
+tests passed after checking the exact terminal image view. A complete
+rerun is tracked separately.
 
 ## D. Login and protected presentation
 

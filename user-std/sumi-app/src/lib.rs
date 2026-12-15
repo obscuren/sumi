@@ -1,7 +1,11 @@
-#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(all(target_os = "sumi", feature = "std"), feature(sumi_ext))]
 //! Application lifecycle. An adapter supplies platform
 //! events. Both delivery styles borrow this same main-thread dispatcher.
-use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
+extern crate alloc;
+use alloc::{collections::VecDeque, rc::Rc};
+use core::marker::PhantomData;
+#[cfg(feature = "std")]
 pub mod notifications;
 mod termination;
 pub use sumi_proto::app::termination::{Attempt, Reason};
@@ -158,7 +162,7 @@ enum Phase {
 pub struct Dispatcher<E> {
     ballot: termination::Ballot,
     held: VecDeque<E>,
-    presence: Option<std::rc::Weak<std::cell::Cell<Option<u32>>>>,
+    presence: Option<alloc::rc::Weak<core::cell::Cell<Option<u32>>>>,
     staying: bool,
     target: Launch,
     queue: VecDeque<Event<E>>,
@@ -203,7 +207,7 @@ impl<E> Dispatcher<E> {
     fn visible_background(&self) -> bool {
         self.presence
             .as_ref()
-            .and_then(std::rc::Weak::upgrade)
+            .and_then(alloc::rc::Weak::upgrade)
             .is_some_and(|p| p.get().is_some())
     }
     fn after_last(&mut self) {
@@ -211,6 +215,24 @@ impl<E> Dispatcher<E> {
         if !self.staying {
             self.quit()
         }
+    }
+    /// A direct client can create its first window during did-finish.
+    /// No identity can change after Ready or while launch events remain.
+    pub fn attach_direct(&mut self, generation: u64, window: u64) -> bool {
+        if self.phase != Phase::Launching
+            || self.target.instance.is_some()
+            || self.target.reason != sumi_proto::app::Intent::Direct
+            || self.target.generation != 0
+            || self.target.window != 0
+            || generation == 0
+            || window == 0
+            || !matches!(self.queue.front(), Some(Event::Ready))
+        {
+            return false;
+        }
+        self.target.generation = generation;
+        self.target.window = window;
+        true
     }
     pub fn ended(&self) -> bool {
         self.phase == Phase::Ended
@@ -424,7 +446,7 @@ impl<E> Dispatcher<E> {
             }
             if vote == Vote::Allow {
                 // Freeze now, even when Abort arrives before the next poll.
-                self.queue = std::mem::take(&mut self.queue)
+                self.queue = core::mem::take(&mut self.queue)
                     .into_iter()
                     .filter_map(|e| match e {
                         Event::Source(v) => {
@@ -591,9 +613,9 @@ impl<E> Dispatcher<E> {
         true
     }
 }
-#[cfg(target_os = "sumi")]
+#[cfg(all(target_os = "sumi", feature = "std"))]
 pub mod activation;
-#[cfg(target_os = "sumi")]
+#[cfg(all(target_os = "sumi", feature = "std"))]
 pub mod inbox;
 #[cfg(test)]
 mod tests;

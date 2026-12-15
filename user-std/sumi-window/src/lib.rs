@@ -1,4 +1,6 @@
-//! An explicit-loop client for the private 9.2 window endpoint.
+#![cfg_attr(not(feature = "std"), no_std)]
+//! One shared surface transport for Rust and the C runtime.
+extern crate alloc;
 #[cfg(target_os = "sumi")]
 mod transport;
 #[cfg(target_os = "sumi")]

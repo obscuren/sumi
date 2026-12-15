@@ -102,9 +102,30 @@ impl Login {
         crate::files::confine(raw(&etc), sumi_proto::dir::Access::ReadOnly, until())
             .map_err(err)?;
         let quota = quota_create(64).map_err(err)?;
+        if enable_direct {
+            for (file, bytes) in [
+                (
+                    "hello.c",
+                    include_bytes!("../../../../user/c/window/hello.c").as_slice(),
+                ),
+                (
+                    "check.c",
+                    include_bytes!("../../../../user/c/window/check.c").as_slice(),
+                ),
+            ] {
+                fs::write(format!("{home}/{file}"), bytes).map_err(err)?;
+            }
+            let out = format!("{home}/rusthello");
+            fs::write(&out, fs::read("/boot/bin/windowhello").map_err(err)?).map_err(err)?;
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).map_err(err)?;
+        }
         let narrow = own(ns::derive(
             self.view,
-            &["/bin"],
+            if enable_direct {
+                &["/bin", "/sys"]
+            } else {
+                &["/bin"]
+            },
             &[
                 ("/tmp", Handle(private.into_raw_handle())),
                 ("/etc", Handle(etc.into_raw_handle())),
@@ -393,8 +414,8 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
                 grant,
             )
             .map_err(err)?;
-            let deadline = until();
             let mut next = || -> Check<Event> {
+                let deadline = until();
                 loop {
                     let e = listener.step(&login.broker, deadline).map_err(err)?;
                     if e != Event::Pending {
@@ -413,6 +434,27 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
             require(next()? == Event::Exited(child))?;
             written(&home, "window-closed", "ok")?;
             let _ = debug_write(log, "direct child retired");
+            written(&home, "built", "ok\n")?;
+            let _ = debug_write(log, "TCC built window clients");
+            for sample in ["hello", "cd", "cl", "rd", "rl", "static"] {
+                let event = next()?;
+                let Event::Attached(o) = event else {
+                    return Err(format!("hello admission {sample} {event:?}"));
+                };
+                let _ = debug_format(log, format_args!("attached {sample} client"));
+                require(next()? == Event::Exited(o))?;
+                written(&home, &format!("{sample}ok"), "ok\n")?;
+                if sample != "hello" {
+                    written(&home, sample, "1\n2\n3\n4\n7\n8\n9\n10\n11\n12\n")?;
+                }
+                let _ = debug_format(log, format_args!("verified {sample} client"));
+            }
+            require(matches!(next()?, Event::Attached(_)))?;
+            written(&home, "mapped", "ok")?;
+            drop(listener);
+            written(&home, "lostok", "ok\n")?;
+            written(&home, "loss", "1\n2\n3\n4\nlost\n")?;
+            let _ = debug_write(log, "C disconnect delivered once");
         }
         if name == "draft" {
             std::thread::sleep(std::time::Duration::from_millis(650));
