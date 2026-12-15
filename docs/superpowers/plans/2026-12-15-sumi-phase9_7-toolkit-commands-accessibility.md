@@ -121,6 +121,15 @@ separate handles. The broker can request deletion only on an acknowledged
 move. Nine exchange and 19 toolkit tests passed, with Clippy and the
 release build. Cross-process enforcement remains in C3.
 
+C3a introduces a broker-only evidence request on the bound family
+lease. A fresh copy cannot be spent as paste, or spent again for
+activation. Windowd rechecks mapping, seat, focus and time. The exchange
+channel compares kernel stamps, and Route checks exact user, process,
+job, surface and revision. The API is unadvertised until the issuer
+can supply scoped channels. Windowd's 83 library and two integration
+tests, 10 exchange tests and broker checks passed. The wire is versioned
+SX01. It carries UTF-8 data. Other types remain model-only.
+
 ## D. Guest and review
 
 1. [ ] Exercise the gallery and editor as independent Sumi jobs in the

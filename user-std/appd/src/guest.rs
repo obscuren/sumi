@@ -1,6 +1,9 @@
 //! An instance owns one killable job and a fresh channel. All partial
 //! spawn paths tear down the job. No program search occurs after review.
 mod admission;
+#[cfg(feature = "desktop-tests")]
+pub(crate) use admission::Lease;
+#[cfg(not(feature = "desktop-tests"))]
 use admission::Lease;
 use appd::{Owner, Session, Ticket};
 use std::os::sumi::{

@@ -62,6 +62,14 @@ impl Lease {
         let mut req = scope(self.binding, rights).map_err(|_| Error::Invalid)?;
         self.update(&mut req, SCOPE, until)
     }
+    #[cfg(feature = "desktop-tests")]
+    pub fn identity(&self) -> (u64, u64) {
+        (self.binding.generation, self.binding.launch)
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn exchange(&self, q: Evidence, until: u64) -> Result<(), Error> {
+        self.update(&mut q.encode(self.binding), EXCHANGE, until)
+    }
     pub fn optional(&self, op: u32, q: sumi_proto::app::permissions::Request) -> Result<(), Error> {
         let mut req = proof(op, self.binding, q).map_err(|_| Error::Invalid)?;
         self.update(&mut req, op, sumi_rt::deadline_after(1_000_000_000))

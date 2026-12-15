@@ -60,6 +60,57 @@ impl Binding {
 /// the corresponding optional operation. Ordinary SCOPE can never widen.
 pub const PROVE: u32 = 0x1314;
 pub const CONFIRM: u32 = 0x1315;
+/// Verify a live bound surface. A physical operation consumes the original
+/// gesture in exactly the same slot as activation and optional access.
+pub const EXCHANGE: u32 = 0x1316;
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Purpose {
+    Active,
+    Copy,
+    Cut,
+    Paste,
+    Primary,
+    Open,
+    SaveAs,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Evidence {
+    pub purpose: Purpose,
+    pub epoch: u64,
+    pub serial: u64,
+}
+impl Evidence {
+    pub fn encode(self, b: Binding) -> [u8; 70] {
+        let mut out = [0; 70];
+        out[..52].copy_from_slice(&b.encode(Header::new(EXCHANGE)));
+        out[52..54].copy_from_slice(&(self.purpose as u16).to_le_bytes());
+        out[54..62].copy_from_slice(&self.epoch.to_le_bytes());
+        out[62..].copy_from_slice(&self.serial.to_le_bytes());
+        out
+    }
+    pub fn decode(b: &[u8]) -> Result<Self, Status> {
+        use Purpose::*;
+        if b.len() != 70 || Header::decode(b)?.ordinal != EXCHANGE {
+            return Err(BAD_MESSAGE);
+        }
+        let purpose = *[Active, Copy, Cut, Paste, Primary, Open, SaveAs]
+            .get(u16::from_le_bytes([b[52], b[53]]) as usize)
+            .ok_or(BAD_MESSAGE)?;
+        let epoch = u64::from_le_bytes(b[54..62].try_into().unwrap());
+        let serial = u64::from_le_bytes(b[62..].try_into().unwrap());
+        if (purpose == Active && (epoch != 0 || serial != 0))
+            || (purpose != Active && (serial == 0 || epoch == 0))
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Self {
+            purpose,
+            epoch,
+            serial,
+        })
+    }
+}
 pub const PROOF_SIZE: usize = 70;
 use crate::app::permissions::Request;
 pub fn proof(op: u32, b: Binding, request: Request) -> Result<[u8; PROOF_SIZE], Status> {

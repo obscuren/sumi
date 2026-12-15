@@ -8,6 +8,7 @@ pub struct Keyboard {
     accent: Option<char>,
     next: u64,
     ticket: Option<Gesture>,
+    usage: Option<admission::Purpose>,
 }
 impl Keyboard {
     pub fn reset(&mut self) {
@@ -96,8 +97,32 @@ impl Keyboard {
             serial: self.next,
             expires,
         };
+        use admission::Purpose;
+        use sumi_proto::screen::mods::SUPER;
+        self.usage = match (e.kind, e.code, e.mods) {
+            (KEY, 6, SUPER) => Some(Purpose::Copy),
+            (KEY, 0x1b, SUPER) => Some(Purpose::Cut),
+            (KEY, 0x19, SUPER) => Some(Purpose::Paste),
+            (KEY, 0x12, SUPER) => Some(Purpose::Open),
+            (KEY, 0x16, SUPER) => Some(Purpose::SaveAs),
+            (BUTTON, 3, 0) => Some(Purpose::Primary),
+            _ => None,
+        };
         self.ticket = Some(ticket.clone());
         Ok(Some(ticket))
+    }
+    pub fn exchange(&mut self, q: admission::Evidence, now: u64) -> Result<(), Status> {
+        if self.usage != Some(q.purpose) {
+            return Err(UNAVAILABLE);
+        }
+        self.consume(
+            &Activate {
+                epoch: q.epoch,
+                serial: q.serial,
+                target: 0,
+            },
+            now,
+        )
     }
     pub fn consume(&mut self, q: &Activate, now: u64) -> Result<(), Status> {
         let t = self.ticket.as_ref().ok_or(UNAVAILABLE)?;

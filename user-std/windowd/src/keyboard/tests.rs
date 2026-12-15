@@ -1,5 +1,33 @@
 use super::*;
 use sumi_proto::screen::mods;
+#[test]
+fn clipboard_is_bound_to_the_actual_physical_operation() {
+    use admission::{Evidence, Purpose::*};
+    let mut k = Keyboard::default();
+    let q = Evidence {
+        purpose: Paste,
+        epoch: 1,
+        serial: 1,
+    };
+    k.issue(1, 10, &[key(6, 1, mods::SUPER)]).unwrap();
+    assert!(k.exchange(q, 11).is_err());
+    k.exchange(Evidence { purpose: Copy, ..q }, 11).unwrap();
+    assert!(
+        k.consume(
+            &Activate {
+                epoch: 1,
+                serial: 1,
+                target: 3
+            },
+            11
+        )
+        .is_err()
+    );
+    k.issue(1, 20, &[key(0x19, 1, mods::SUPER)]).unwrap();
+    let q = Evidence { serial: 2, ..q };
+    k.exchange(q, 21).unwrap();
+    assert!(k.exchange(q, 22).is_err());
+}
 fn key(code: u16, value: i32, mods: u16) -> LocalInput {
     LocalInput {
         kind: KEY,

@@ -35,7 +35,7 @@ impl Dispatch<'_> {
         }
         let binding = Binding::decode(&b[..52])?;
         let mask = u16::from_le_bytes([b[52], b[53]]);
-        if mask & !rights::ALL != 0 || binding.pid == 0 {
+        if (h.ordinal != EXCHANGE && mask & !rights::ALL != 0) || binding.pid == 0 {
             return Err(BAD_MESSAGE);
         }
         let i = self
@@ -48,6 +48,9 @@ impl Dispatch<'_> {
         let c = slot.client.as_mut().ok_or(NOT_FOUND)?;
         if h.ordinal != SCOPE {
             let old = slot.scope.ok_or(NOT_FOUND)?;
+            if h.ordinal == EXCHANGE {
+                return c.exchange(self.desk, Evidence::decode(b)?);
+            }
             let (_, q) = parse_proof(b)?;
             if h.ordinal == PROVE {
                 c.consume_permission(self.desk, q)?;
@@ -92,7 +95,7 @@ impl Handler for Dispatch<'_> {
         handles: &[Handle],
     ) -> Option<Reply> {
         if let Ok(h) = Header::decode(b)
-            && matches!(h.ordinal, SCOPE | PROVE | CONFIRM)
+            && matches!(h.ordinal, SCOPE | PROVE | CONFIRM | EXCHANGE)
         {
             for h in handles {
                 let _ = handle_close(*h);

@@ -1,0 +1,265 @@
+//! Private session endpoints. The server owns the peer mapping and
+//! directions. Never accept a caller identity from a request body.
+use super::{
+    Error, Peer, Result,
+    semantics::{MAX, Request, Snapshot, Surface, Synthetic},
+};
+use sumi_proto::window::admission::{Binding, Evidence};
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Message {
+    Start(u64),
+    Publish(Snapshot),
+    Inspect,
+    Invoke(Request),
+    Perform(Synthetic),
+    Denied,
+    Applied,
+    Cancelled,
+    Input(Evidence),
+    Document(String),
+    Save(String),
+    Saved,
+    Fetch(u64),
+    Data(u64, String),
+    Insert(u64, String),
+    Accepted(u64),
+    Offered(u64),
+    Ready,
+    End,
+}
+const MAX_WIRE: usize = MAX + 32;
+fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
+    b.split_off(..N)
+        .ok_or(Error::Invalid)?
+        .try_into()
+        .map_err(|_| Error::Invalid)
+}
+fn number(b: &mut &[u8]) -> Result<u64> {
+    let n = u64::from_le_bytes(get(b)?);
+    if n == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(n)
+}
+fn read_text(b: &mut &[u8]) -> Result<String> {
+    let len = u16::from_le_bytes(get(b)?) as usize;
+    if len > MAX {
+        return Err(Error::TooLarge);
+    }
+    let bytes = b.split_off(..len).ok_or(Error::Invalid)?;
+    Ok(std::str::from_utf8(bytes)
+        .map_err(|_| Error::Invalid)?
+        .into())
+}
+fn write_text(b: &mut Vec<u8>, s: &str) -> Result<()> {
+    if s.len() > MAX {
+        return Err(Error::TooLarge);
+    }
+    b.extend((s.len() as u16).to_le_bytes());
+    b.extend(s.as_bytes());
+    Ok(())
+}
+fn request(b: &mut &[u8]) -> Result<Request> {
+    let surface = Surface {
+        session: number(b)?,
+        generation: number(b)?,
+        window: number(b)?,
+    };
+    let q = Request {
+        surface,
+        revision: number(b)?,
+        node: number(b)?,
+        action: get::<1>(b)?[0],
+    };
+    if !q.action.is_power_of_two() {
+        return Err(Error::Invalid);
+    }
+    Ok(q)
+}
+fn write_request(b: &mut Vec<u8>, q: Request) {
+    for n in [
+        q.surface.session,
+        q.surface.generation,
+        q.surface.window,
+        q.revision,
+        q.node,
+    ] {
+        b.extend(n.to_le_bytes())
+    }
+    b.push(q.action)
+}
+impl Message {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        use Message::*;
+        let mut b = b"SX01".to_vec();
+        b.push(match self {
+            Start(_) => 1,
+            Publish(_) => 2,
+            Inspect => 3,
+            Invoke(_) => 4,
+            Perform(_) => 5,
+            Denied => 6,
+            Applied => 7,
+            Cancelled => 8,
+            Input(_) => 9,
+            Document(_) => 10,
+            Save(_) => 11,
+            Saved => 12,
+            Fetch(_) => 13,
+            Data(..) => 14,
+            Insert(..) => 15,
+            Accepted(_) => 16,
+            Offered(_) => 17,
+            Ready => 18,
+            End => 19,
+        });
+        match self {
+            Start(n) | Fetch(n) | Offered(n) | Accepted(n) => b.extend(n.to_le_bytes()),
+            Publish(s) => b.extend(s.encode()?),
+            Invoke(q) => write_request(&mut b, *q),
+            Perform(s) => {
+                b.extend(s.caller.uid.to_le_bytes());
+                b.extend(s.caller.app.to_le_bytes());
+                b.extend(s.caller.pid.to_le_bytes());
+                if s.caller.session != s.request.surface.session {
+                    return Err(Error::Invalid);
+                }
+                write_request(&mut b, s.request)
+            }
+            Input(q) => b.extend(&q.encode(Binding::default())[52..]),
+            Document(s) | Save(s) => write_text(&mut b, s)?,
+            Data(n, s) | Insert(n, s) => {
+                b.extend(n.to_le_bytes());
+                write_text(&mut b, s)?;
+            }
+            _ => {}
+        }
+        Ok(b)
+    }
+    pub fn decode(mut b: &[u8]) -> Result<Self> {
+        use Message::*;
+        if b.len() > MAX_WIRE || get::<4>(&mut b)? != *b"SX01" {
+            return Err(Error::Invalid);
+        }
+        let msg = match get::<1>(&mut b)?[0] {
+            1 => Start(number(&mut b)?),
+            2 => return Snapshot::decode(b).map(Publish),
+            3 => Inspect,
+            4 => Invoke(request(&mut b)?),
+            5 => {
+                let uid = u32::from_le_bytes(get(&mut b)?);
+                let app = number(&mut b)?;
+                let pid = number(&mut b)?;
+                let request = request(&mut b)?;
+                let caller = Peer {
+                    session: request.surface.session,
+                    uid,
+                    app,
+                    pid,
+                };
+                Perform(Synthetic { caller, request })
+            }
+            6 => Denied,
+            7 => Applied,
+            8 => Cancelled,
+            9 => {
+                let mut buf = Evidence {
+                    purpose: sumi_proto::window::admission::Purpose::Active,
+                    epoch: 0,
+                    serial: 0,
+                }
+                .encode(Binding::default());
+                buf[52..].copy_from_slice(&get::<18>(&mut b)?);
+                Input(Evidence::decode(&buf).map_err(|_| Error::Invalid)?)
+            }
+            10 => Document(read_text(&mut b)?),
+            11 => Save(read_text(&mut b)?),
+            12 => Saved,
+            13 => Fetch(number(&mut b)?),
+            14 => Data(number(&mut b)?, read_text(&mut b)?),
+            15 => Insert(number(&mut b)?, read_text(&mut b)?),
+            16 => Accepted(number(&mut b)?),
+            17 => Offered(number(&mut b)?),
+            18 => Ready,
+            19 => End,
+            _ => return Err(Error::Invalid),
+        };
+        if !b.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(msg)
+    }
+}
+#[cfg(target_os = "sumi")]
+pub mod channel {
+    use super::*;
+    use sumi_rt::{
+        Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one,
+    };
+    pub fn send(h: Handle, m: &Message) -> Result<()> {
+        channel_write(h, &m.encode()?, &[]).map_err(|_| Error::Unavailable)
+    }
+    pub fn receive(
+        h: Handle,
+        expected: Option<sumi_proto::Stamp>,
+        until: u64,
+    ) -> Result<(sumi_proto::Stamp, Message)> {
+        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, until).map_err(|_| Error::Unavailable)?;
+        let mut b = vec![0; MAX_WIRE];
+        let mut info = MsgInfo::default();
+        channel_read(h, &mut b, &mut [], &mut info).map_err(|_| Error::Unavailable)?;
+        if info.stamp.pid == 0 || info.handles != 0 || expected.is_some_and(|s| s != info.stamp) {
+            return Err(Error::Denied);
+        }
+        Ok((info.stamp, Message::decode(&b[..info.bytes as usize])?))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Message::*;
+    #[test]
+    fn strict_frames() {
+        let q = Request {
+            surface: Surface {
+                session: 1,
+                generation: 2,
+                window: 3,
+            },
+            node: 4,
+            revision: 6,
+            action: 2,
+        };
+        for msg in [
+            Inspect,
+            Invoke(q),
+            Perform(Synthetic {
+                request: q,
+                caller: Peer {
+                    session: 1,
+                    uid: 0,
+                    app: 2,
+                    pid: 3,
+                },
+            }),
+            Input(Evidence {
+                purpose: sumi_proto::window::admission::Purpose::Paste,
+                epoch: 7,
+                serial: 8,
+            }),
+            Save("draft".into()),
+            Data(14, "café".into()),
+            Fetch(22),
+            End,
+        ] {
+            let mut b = msg.encode().unwrap();
+            assert_eq!(Message::decode(&b), Ok(msg));
+            for i in 0..b.len() {
+                assert!(Message::decode(&b[..i]).is_err());
+            }
+            b.push(0);
+            assert!(Message::decode(&b).is_err())
+        }
+        assert!(Data(1, "x".repeat(MAX + 1)).encode().is_err());
+    }
+}
