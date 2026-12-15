@@ -26,6 +26,29 @@ fn step(d: &mut SimDisk, at: u64, b: &Block) -> Result<(), DiskError> {
     }
     Ok(())
 }
+const TRAILER: usize = BLOCK - SECTOR;
+
+// All changed bytes, including the seal, fit in the final sector.
+// A different sector or a noncanonical trailer is a hard failure.
+fn fence_step(d: &mut SimDisk, at: u64, b: &Block) -> Result<(), DiskError> {
+    d.write(at * PAGE + TRAILER as u64, &b[TRAILER..])?;
+    d.flush()?;
+    if &block(d, at)? != b {
+        return Err(DiskError::Io);
+    }
+    Ok(())
+}
+
+fn transitional_slot(found: &Block, old: &Block, new: &Block) -> bool {
+    found
+        .as_chunks::<SECTOR>()
+        .0
+        .iter()
+        .zip(old.as_chunks::<SECTOR>().0)
+        .zip(new.as_chunks::<SECTOR>().0)
+        .all(|((actual, before), after)| actual == before || actual == after)
+}
+
 struct Manifest {
     n: u64,
     old: Image,
@@ -137,8 +160,8 @@ impl Manifest {
     }
     fn active(&self, at: u64) -> Block {
         let mut b = clear_fence(opts(0).pool_uuid, at);
-        b[32..40].copy_from_slice(&self.generation.to_le_bytes());
-        b[40..72].copy_from_slice(&self.signature);
+        b[TRAILER..TRAILER + 8].copy_from_slice(&self.generation.to_le_bytes());
+        b[TRAILER + 8..TRAILER + 40].copy_from_slice(&self.signature);
         let digest = blake3::hash(&b[..BLOCK - 32]);
         b[BLOCK - 32..].copy_from_slice(digest.as_bytes());
         b
@@ -161,7 +184,10 @@ impl Manifest {
         for (&at, old) in &self.old {
             let found = block(d, at)?;
             let new = self.new[&at];
-            if found != *old && found != new {
+            if found != *old
+                && found != new
+                && (count != 2 || !transitional_slot(&found, old, &new))
+            {
                 return Err(DiskError::Io);
             }
             original &= found == *old;
@@ -170,7 +196,7 @@ impl Manifest {
         if count < 2 {
             if original {
                 for at in [a, b] {
-                    step(d, at, &self.active(at))?;
+                    fence_step(d, at, &self.active(at))?;
                 }
             } else if count != 1 || !published {
                 return Err(DiskError::Io);
@@ -206,7 +232,7 @@ impl Manifest {
             }
         }
         for at in [a, b] {
-            step(d, at, &clear_fence(opts(0).pool_uuid, at))?;
+            fence_step(d, at, &clear_fence(opts(0).pool_uuid, at))?;
         }
         Ok(())
     }
@@ -259,8 +285,13 @@ fn crash_reentry_and_exclusive_write_trace() {
                     || fence_blocks(m.n).contains(&at)
                     || m.quarantine.contains(&at)
             );
-            assert_eq!(bytes.len(), BLOCK);
-            assert_eq!(off % PAGE, 0);
+            if fence_blocks(m.n).contains(&at) {
+                assert_eq!(bytes.len(), SECTOR);
+                assert_eq!(off % PAGE, TRAILER as u64);
+            } else {
+                assert_eq!(bytes.len(), BLOCK);
+                assert_eq!(off % PAGE, 0);
+            }
         }
         replay.replay(op);
         for mut cut in [
@@ -273,19 +304,72 @@ fn crash_reentry_and_exclusive_write_trace() {
             let _ = m.run(&mut second, false);
             let mut restart = second.power_cut(&mut rng);
             m.verify(&mut restart);
-            let recovery = m.run(&mut restart, false);
+            m.run(&mut restart, false).unwrap();
             m.verify(&mut restart);
-            if recovery.is_ok() {
-                assert!(Pool::open(&mut restart, Mode::ReadOnly).is_ok())
-            } else {
-                assert!(Pool::open(&mut restart, Mode::ReadOnly).is_err())
-            }
-            if m.run(&mut cut, false).is_ok() {
-                assert!(Pool::open(&mut cut, Mode::ReadOnly).is_ok())
-            }
+            assert!(Pool::open(&mut restart, Mode::ReadOnly).is_ok());
+            m.run(&mut cut, false).unwrap();
+            assert!(Pool::open(&mut cut, Mode::ReadOnly).is_ok());
             m.verify(&mut cut);
         }
     }
+}
+
+#[test]
+fn each_sector_must_match_the_manifest_for_that_exact_slot() {
+    let (m, mut d) = Manifest::fixture();
+    let [a, b] = fence_blocks(m.n);
+    for at in [a, b] {
+        assert_eq!(
+            m.active(at)[..TRAILER],
+            clear_fence(opts(0).pool_uuid, at)[..TRAILER]
+        );
+        fence_step(&mut d, at, &m.active(at)).unwrap();
+    }
+    let mut tested = 0;
+    for (&at, old) in &m.old {
+        let new = m.new[&at];
+        if old == &new {
+            continue;
+        }
+        tested += 1;
+        for mask in 0..256 {
+            let mut torn = *old;
+            for (i, (sector, replacement)) in torn
+                .as_chunks_mut::<SECTOR>()
+                .0
+                .iter_mut()
+                .zip(new.as_chunks::<SECTOR>().0)
+                .enumerate()
+            {
+                if mask & (1 << i) != 0 {
+                    *sector = *replacement
+                }
+            }
+            assert!(transitional_slot(&torn, old, &new));
+            // A byte outside either approved image must never be treated as
+            // a torn sector, even with both valid active fences.
+            torn[SECTOR * 5 + 23] ^= 0x70;
+            assert!(!transitional_slot(&torn, old, &new));
+        }
+        let mut broken = *old;
+        broken[SECTOR * 5 + 23] ^= 0x70;
+        step(&mut d, at, &broken).unwrap();
+        let writes = d.writes();
+        assert!(m.run(&mut d, false).is_err());
+        assert_eq!(d.writes(), writes);
+        m.verify(&mut d);
+        step(&mut d, at, old).unwrap();
+    }
+    assert!(tested >= 4);
+    let old = block(&mut d, a).unwrap();
+    d.corrupt(a * PAGE + TRAILER as u64, &[1]);
+    let writes = d.writes();
+    assert!(m.run(&mut d, false).is_err());
+    assert_eq!(d.writes(), writes);
+    m.verify(&mut d);
+    fence_step(&mut d, a, &old).unwrap();
+    m.run(&mut d, false).unwrap();
+    m.verify(&mut d);
 }
 
 #[test]
@@ -326,7 +410,8 @@ fn a_refusing_device_or_unreadable_position_cannot_report_success() {
         assert!(m.run(&mut fail, true).is_err());
         let mut restart = fail.power_cut(&mut Rng::new(0x5bcc + i as u64));
         m.verify(&mut restart);
-        let _ = m.run(&mut restart, false);
+        m.run(&mut restart, false).unwrap();
+        assert!(Pool::open(&mut restart, Mode::ReadOnly).is_ok());
         m.verify(&mut restart);
     }
 }

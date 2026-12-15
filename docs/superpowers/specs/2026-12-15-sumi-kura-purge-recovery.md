@@ -65,6 +65,17 @@ Each has 64 recent and 10 timed positions. Maintenance records are
 and identifies the pool and its **own** block. Normal clear is the
 existing exact canonical byte string. Never treat bad magic as clear.
 
+The first experiment changed the generation near the start of the record
+and the seal in the last sector. A cut could persist just one, leaving an
+unknowable phase. For the sector-cut model, keep the first 3584 bytes
+identical to canonical clear. Put generation at 3584, the 32-byte
+manifest digest at 3592 and the seal at 4064. Issue a single final-sector
+write per transition. Confirm the full 4096 bytes on readback. A device
+with a torn **individual** sector still requires offline intervention.
+While both active records and manifests verify, a partially replaced slot
+may be completed only if each of its eight sectors matches the old or
+final bytes at that exact position. Never accept arbitrary invalid slots.
+
 Use the strictly increasing candidate commit as the operation generation,
 strictly greater than every old slot. Reject exhaustion. Bind the old
 ring digest, candidate slot digest, operation nonce, manifest locations,
@@ -82,7 +93,7 @@ a wider range or allocates another cursor.
 | Two clear records | Normal selection only. No maintenance writes, even if a manifest happens to survive. |
 | Invalid, unreadable, wrong generation, contradictory twins, foreign address or unknown slot | Refuse progress, including attempted repair, until separately verified offline. |
 | One active and one clear, complete old ring | No publication yet. Revalidate entire staging and approval before finishing activation, otherwise remain blocked. |
-| Both active, every position matches its old or final image | Revalidate manifests and candidate, replace remaining old positions, flush and read back every copy. A torn position without proof of origin stops progress. |
+| Both active, every sector matches its old or final image | Revalidate manifests and candidate, replace remaining old positions, flush and read back every copy. A torn position without proof of origin stops progress. |
 | Both active, exact final ring | No selectable old or work root. Revalidate exclusive set and new ownership before every replay. Zero only quarantine, flush and read back. Repeat the whole set after any failure. |
 | One active and one clear, exact final ring | Revalidate all final slots, audit, manifests and zero ranges. Only complete clearing after the checks pass. No wipe through a single active record. |
 | Two clear, verified new generation | Query the durable receipt by nonce. A retry never resolves a possibly replaced pathname. |
@@ -98,6 +109,15 @@ after reuse cannot match the exact final ring on any later commit.
 Never use a guard from a previous operation without repeating admission.
 Interrupted clearing is fail-closed. A device that can resurrect a
 complete previously flushed disk state is outside the Disk contract.
+
+## Sector-cut qualification
+
+The single-unlink experiment now requires convergence after both the
+original interruption and a further failed recovery. For each changed
+position it checks all 256 old/new sector subsets, then injects a byte
+outside both versions. All eight purge tests pass in release mode.
+The experiment still takes its trusted manifest from the harness. It
+provides no authority to activate a production fence.
 
 ## Bounds and review findings
 
