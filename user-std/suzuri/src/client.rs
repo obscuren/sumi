@@ -88,6 +88,9 @@ impl Shell {
         if let Some(issuer) = startup::take("direct-issuer") {
             cmd.handle("direct-issuer", issuer);
         }
+        if let Some(commands) = startup::take("app-issuer") {
+            cmd.handle("app-issuer", commands);
+        }
         if let Some(line) = startup::take("editor-draft") {
             cmd.handle("editor-draft", line);
         }

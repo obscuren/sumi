@@ -139,6 +139,9 @@ impl Driver {
         Ok(d)
     }
     fn answer(&self, serial: u64, instance: u64, result: Code) -> Result<(), Error> {
+        Self::answer_to(self.issuer, serial, instance, result)
+    }
+    fn answer_to(to: Handle, serial: u64, instance: u64, result: Code) -> Result<(), Error> {
         let mut b = [0; 64];
         let n = Answer {
             serial,
@@ -147,7 +150,7 @@ impl Driver {
         }
         .encode(&mut b)
         .map_err(|_| Error::Invalid)?;
-        channel_write(self.issuer, &b[..n], &[])
+        channel_write(to, &b[..n], &[])
     }
     fn command(&mut self, b: &[u8], transfer: Option<OwnedHandle>) -> Result<(), Error> {
         if b.starts_with(b"ST01") {
@@ -178,7 +181,7 @@ impl Driver {
                 return Err(Error::Invalid);
             }
             self.serial = q.serial;
-            self.permissions(q)?;
+            self.permissions(self.issuer, q)?;
             return self.watch_issuer();
         }
         let open = Open::decode(b, usize::from(transfer.is_some())).map_err(|_| Error::Invalid)?;
@@ -329,6 +332,7 @@ impl Driver {
             self.children.remove(&expired);
         }
         self.settle_restores();
+        self.settle_shells();
         self.tray.settle(&mut self.broker);
         if let Some(d) = &mut self.desktop {
             d.panel_tickets.retain(|id| self.broker.take(*id).is_none());

@@ -52,6 +52,7 @@ pub struct ChildJob {
 /// Only a verified system terminal receives a private shell subtree.
 /// The program name and the manifest alone never select this profile.
 pub struct Terminal {
+    pub commands: Option<OwnedHandle>,
     pub placement: Option<appd::checkpoint::Placement>,
     pub draft: Option<OwnedHandle>,
     pub direct: Option<OwnedHandle>,
@@ -155,6 +156,9 @@ impl ChildJob {
         if let Some(t) = terminal {
             if let Some(issuer) = t.direct {
                 cmd.handle("direct-issuer", issuer);
+            }
+            if let Some(commands) = t.commands {
+                cmd.handle("app-issuer", commands);
             }
             if let Some(line) = t.draft {
                 cmd.handle("editor-draft", line);

@@ -15,6 +15,7 @@ use sumi_rt::{
 };
 
 mod clients;
+mod commands;
 use appd::admission::shell::{Event, Listener};
 use sumi_exchange::link::{Link, PREFIX};
 const CONSOLE: u64 = 3 << 60;
@@ -138,7 +139,9 @@ impl Driver {
             .map_err(|_| Error::AccessDenied)?);
             let (issuer, peer) = pair()?;
             let (local, exchange) = pair()?;
+            let (control, commands) = pair()?;
             let role = Terminal {
+                commands: Some(commands),
                 placement,
                 direct: Some(peer),
                 draft,
@@ -161,6 +164,8 @@ impl Driver {
             child.watch(port, true)?;
             d.clients
                 .attach(&self.broker, &child, self.view, port, issuer, local)?;
+            let shell = commands::Shell::new(control, child.owner, port, ticket.instance)?;
+            d.shells.insert(ticket.instance, shell);
             self.children.insert(ticket.instance, child);
             Ok(())
         };
@@ -205,6 +210,8 @@ impl Driver {
             if !matches!(self.panel_request(), Ok(()) | Err(Error::ShouldWait)) {
                 self.desktop.as_mut().unwrap().panel = None;
             }
+        } else if (commands::SHELLS..CONSOLE).contains(&key) {
+            self.shell_command(key);
         } else if (CONSOLE..CLIENTS).contains(&key) {
             let d = self.desktop.as_mut().unwrap();
             if let Some((base, l)) = &mut d.console
@@ -247,6 +254,7 @@ struct Part {
 }
 pub(super) struct Desktop {
     appearance: String,
+    shells: BTreeMap<Instance, commands::Shell>,
     console: Option<(u64, Listener)>,
     attempts: Option<reopen::Attempts>,
     pub(super) entry: Entry,
@@ -296,6 +304,7 @@ pub(crate) fn serve(
     })?;
     d.desktop = Some(Desktop {
         appearance: appd::settings::appearance(std::path::Path::new(&env("HOME")?)),
+        shells: BTreeMap::new(),
         console: None,
         attempts: None,
         entry,
@@ -509,6 +518,19 @@ impl Driver {
             _ => return Err(Error::AccessDenied),
         };
         desktop.console = None;
+        if desktop.locked {
+            // Never execute a command queued during the protected interval.
+            // A caller which raced unlock must reconnect in a new terminal.
+            desktop.shells.retain(|_, shell| {
+                if !shell.queued() {
+                    return true;
+                }
+                if let Some(t) = shell.pending {
+                    desktop.panel_tickets.push(t.id);
+                }
+                false
+            });
+        }
         desktop.locked = !desktop.locked;
         let frames = self.broker.lock(desktop.locked);
         desktop.clients.lock(desktop.locked, &self.broker)?;

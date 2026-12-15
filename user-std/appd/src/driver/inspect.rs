@@ -7,14 +7,14 @@ use sumi_proto::app::{
     permissions::{self, Identity, Operation, Query, Record},
 };
 impl Driver {
-    pub(super) fn permissions(&mut self, q: Query) -> Result<(), Error> {
+    pub(super) fn permissions(&mut self, to: Handle, q: Query) -> Result<(), Error> {
         let Some(ledger) = self.access.policy.list() else {
-            return self.answer(q.serial, 0, Code::Failed);
+            return Self::answer_to(to, q.serial, 0, Code::Failed);
         };
         match q.op {
             Operation::List(n) => {
                 let Some((at, r)) = self.registry.entries().nth(n as usize) else {
-                    return self.answer(q.serial, 0, Code::Stale);
+                    return Self::answer_to(to, q.serial, 0, Code::Stale);
                 };
                 let who = Subject {
                     user: self.owner.uid,
@@ -49,7 +49,7 @@ impl Driver {
                 }
                 .encode(&mut b)
                 .map_err(|_| Error::Invalid)?;
-                channel_write(self.issuer, &b[..n], &[])
+                channel_write(to, &b[..n], &[])
             }
             Operation::Reset(id, mask) => {
                 let who = Subject {
@@ -62,7 +62,7 @@ impl Driver {
                     .entries()
                     .any(|(_, r)| r.code == who.code && r.installation == who.installation)
                 {
-                    return self.answer(q.serial, 0, Code::Stale);
+                    return Self::answer_to(to, q.serial, 0, Code::Stale);
                 }
                 let scopes = [
                     (bits::OVERLAY, Scope::Overlay),
@@ -81,7 +81,12 @@ impl Driver {
                     store::save(&self.access.dir, &self.registry, ledger).is_ok()
                 });
                 self.narrow(saved.then_some((who, mask)));
-                self.answer(q.serial, 0, if saved { Code::Reset } else { Code::Failed })
+                Self::answer_to(
+                    to,
+                    q.serial,
+                    0,
+                    if saved { Code::Reset } else { Code::Failed },
+                )
             }
         }
     }

@@ -143,6 +143,7 @@ impl Login {
             (None, None)
         };
         let role = Terminal {
+            commands: None,
             placement: None,
             draft,
             direct,

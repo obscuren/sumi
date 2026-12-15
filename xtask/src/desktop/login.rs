@@ -81,6 +81,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
     let dropped = ppm("dropped");
     let drag = shot("drag");
     let admin = shot("admin");
+    let listing = shot("shell-apps");
     let resumed = shot("resumed");
     let empty = format!("screendump {}", dir.join("empty.ppm").display());
     let hello = shot("hello");
@@ -389,6 +390,19 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             text: "processes.list  for guest: refused (policy)",
         },
         Pause(330),
+        Type("app list --running && app permissions && app run Suzuri\n"),
+        Expect {
+            tag: "windowd",
+            text: "client frame 1 pid",
+        },
+        Pause(900),
+        Type("exit\n"),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(450),
+        Monitor(&listing),
         Type("tcc -o hello /sys/share/examples/hello.c && ./hello\n"),
         Expect {
             tag: "windowd",

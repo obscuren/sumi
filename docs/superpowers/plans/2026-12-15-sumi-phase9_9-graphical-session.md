@@ -599,6 +599,25 @@ compositor tests cover a pending frame during theme change, stale and
 repeated updates and restoring the system appearance on lease loss.
 This is a login snapshot. Live file notifications need storage watches.
 
+### D8 evidence
+
+Each verified Suzuri launch gives its immediate Fude process a separate
+application command channel. The broker binds the first caller stamp to
+that terminal's app and account and checks subsequent PID, monotonic
+serial, session and lock state. Only the authenticated system terminal
+can launch this way. The broker rechecks the installation and executable
+and supplies no command text. Shell commands cannot impersonate the
+login controller, install a desktop component, transfer handles or
+approve requests. Queued work at unlock loses its channel. Each launch
+has one tracked reply and a failed client cannot take down its siblings.
+
+Both graphical sizes used the unprivileged guest's Fude shell to list
+instances, inspect permissions and run Suzuri by name. The second job
+exited and the first prompt then compiled and ran C Hello. The initial
+instance was foreground and ready, its optional permission sets empty.
+The current system bundle exports no application actions. Other I2
+actions, resets, activation and quit remain on the separate test issuer.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.
