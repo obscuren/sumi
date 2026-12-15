@@ -213,15 +213,15 @@ stage 4 and authenticated 9.9 integration. Retest them before release.
 
 [Design](../specs/2026-12-15-sumi-phase9_6-drawing-typography-theme-design.md) · [Implementation plan](2026-12-15-sumi-phase9_6-drawing-typography-theme.md)
 
-1. [ ] Reuse `sumi-blit`, `sumi-style`, `sumi-font` and `sumi-glyphs` where
+1. [x] Reuse `sumi-blit`, `sumi-style`, `sumi-font` and `sumi-glyphs` where
    applicable. Define `sumi-gfx` over ordinary offscreen and window buffers.
    Cover clipping, images, text metrics, alpha, primitives and bounded caches.
-2. [ ] Implement versioned theme snapshots, role colours, metrics, cursors,
+2. [x] Implement versioned theme snapshots, role colours, metrics, cursors,
    locale fallback and invalidation. Keep system defaults available before
    login. Load per-user preferences only inside the session. Deliver theme,
    locale and display changes on the main thread. Prove typed local observers
    can unsubscribe or post another change without nested callbacks.
-3. [ ] Review the drawing gallery against the ink palette and approved
+3. [x] Review the drawing gallery against the ink palette and approved
    typography. Exercise long translated strings, direction changes, missing
    glyphs and synthetic 1×/2× outputs. Document initial font coverage and
    review missing-glyph cases before adopting screenshot baselines.
@@ -229,6 +229,11 @@ stage 4 and authenticated 9.9 integration. Retest them before release.
 **Exit.** Standard frames and controls measure and render consistently.
 Theme and scale changes repaint correctly. A custom-skinned client retains
 its own appearance. Neither the compositor nor raw clients depend on widgets.
+
+The 9.6 drawing and notification APIs passed the four-job suite on
+2b712326. The gallery switches local preferences and raster scale.
+Persistent user preference loading belongs to the login session in 9.9.
+The initial fonts still use replacements for uncovered scripts.
 
 ### 9.7 — Toolkit, commands and accessibility
 

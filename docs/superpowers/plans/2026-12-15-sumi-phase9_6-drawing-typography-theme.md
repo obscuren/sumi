@@ -102,7 +102,7 @@ and console reserve unchanged. D repeats both guest sizes at these limits.
    missing characters, a local change, a custom surface, all cursor shapes
    and both active and inactive chrome. Verify pixels and input geometry.
    Use `windowtest` and `xtask/src/desktop` on the disposable image only.
-2. [ ] Run both guest sizes, recovery, controls and the four-job suite.
+2. [x] Run both guest sizes, recovery, controls and the four-job suite.
    Review frame timing and memory. Record actual coverage, deferred
    integrations and invariants. Commit stage close.
 
@@ -126,6 +126,17 @@ Check at least 91648 in the actual desktop boot and at configuration time.
 Reduce the isolated appd cap by 256 to 1536 frames, preserving the 16384
 frame allowance outside desktop, driver, display and console budgets.
 The normal-image floor remains 92000.
+
+D2 verified the frozen D1 tree at 2b712326. The full four-job suite
+passed in 521.9 seconds including 404.7 seconds of guest checks. The
+control took 6.8 seconds, 1280×800 took 88.2, 1920×1200 took 107.1 and
+the fault cases took 23.2. The lowest sampled free count was 27583
+frames. Sampled peaks were 9585 for windowd, 14239 for dispd, 4665 for
+windowtest and 647 for appd. The captured gallery now renders both
+forms of the acute accent correctly. The three Japanese replacements
+are expected. The per-user settings source still requires the 9.9
+session. Scale two in the gallery exercises drawing within the same
+display, without a second physical display.
 
 ## Failure and rollback
 
