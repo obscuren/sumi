@@ -222,7 +222,7 @@ pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String>
     image::assemble(place.root, image, "sumi.boot=graphical", None, &place.files)?;
     let dir = place.root.join(place.files.esp.parent().unwrap());
     let monitor = dir.join(MONITOR_SOCKET);
-    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    let mut cmd = qemu::command_allowing_reset(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
     let menu = format!("screendump {} -f png", dir.join("session.png").display());
@@ -317,6 +317,86 @@ pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String>
         },
         Pause(600),
     ]);
+    let scheduled = format!("screendump {} -f png", dir.join("scheduled.png").display());
+    script.extend([
+        Type("sudo shutdown +5\n"),
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(280),
+        pass,
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "notice: scheduled power off at",
+        },
+        Pause(1500),
+        Monitor(&scheduled),
+        Type("sudo shutdown -c\n"),
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(280),
+        pass,
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "notice: cancelled power off",
+        },
+        Pause(500),
+    ]);
+    // Exercise a real warm restart, including the second graphical login.
+    // The console reboot test separately requires exit under -no-reboot.
+    select(&mut script, 7);
+    script.extend([
+        enter,
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(300),
+        pass,
+        Within(10),
+        Expect {
+            tag: "init",
+            text: "waiting for desktop applications",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 ended, job empty",
+        },
+        Expect {
+            tag: "init",
+            text: "reboot: stopping the system",
+        },
+        Expect {
+            tag: "kurafsd",
+            text: "pool closed clean at commit",
+        },
+        Expect {
+            tag: "power",
+            text: "restarting through acpi reset register",
+        },
+        Within(35),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        pass,
+        Within(12),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(900),
+    ]);
     select(&mut script, 8);
     script.extend([
         enter,
@@ -375,7 +455,7 @@ pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String>
             ("init", "notice not shown"),
         ],
         false,
-        Duration::from_secs(155),
+        Duration::from_secs(200),
         Some(&monitor),
         &place.console,
     )

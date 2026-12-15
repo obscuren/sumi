@@ -293,7 +293,9 @@ pub fn run(
     headless: bool,
     timeout: Option<u64>,
 ) -> Result<bool, String> {
-    let mut cmd = base_command(root, files, CORES);
+    // A user-requested restart should boot the same disk again. Ordinary
+    // boot checks keep -no-reboot so an unexpected reset still fails them.
+    let mut cmd = machine_command(root, files, CORES, true);
     if headless {
         cmd.args(["-display", "none"]);
     }
