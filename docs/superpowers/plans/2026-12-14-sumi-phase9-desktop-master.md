@@ -232,6 +232,8 @@ its own appearance. Neither the compositor nor raw clients depend on widgets.
 
 ### 9.7 — Toolkit, commands and accessibility
 
+[Design](../specs/2026-12-15-sumi-phase9_7-toolkit-commands-accessibility-design.md) · [Implementation plan](2026-12-15-sumi-phase9_7-toolkit-commands-accessibility.md)
+
 1. [ ] Build retained layout, focus traversal, invalidation and custom canvases.
    Start with labels, buttons, text and password fields, lists, menus, scrolling
    and dialogs. Add controls as required by the shell, login and picker.

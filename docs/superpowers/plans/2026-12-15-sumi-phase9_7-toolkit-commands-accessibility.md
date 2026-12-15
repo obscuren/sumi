@@ -1,0 +1,80 @@
+# Phase 9.7 — Toolkit, commands and accessibility
+
+[Design](../specs/2026-12-15-sumi-phase9_7-toolkit-commands-accessibility-design.md)
+· [Master plan](2026-12-14-sumi-phase9-desktop-master.md)
+
+## Review
+
+Reviewed against 2b712326 and 9.1 §§9–11 and 9.1a §§5–8 and 10.
+`sumi-window` already separates raw keys from committed text, reports
+focus epochs and supplies leased slices. `sumi-gfx` supplies measured
+grapheme boundaries, scaled drawing and role colours. Reuse those APIs.
+Never reuse the last buffer's contents without a valid lease history.
+`sumi-app` owns lifecycle dispatch and asynchronous close decisions.
+Use the same command path from both entry styles. Add no privilege to
+`windowd` for standard controls.
+
+The existing picker transfers one read-only file and compares original
+bytes when publishing. Its two labels and one-message size ceiling require
+separate changes. Preserve the existing failure behaviour and the Kura
+restart checks. There is no authenticated login issuer on the normal
+image yet. Keep the new integration cases on the isolated image, with
+real jobs and independent private channels. The 9.5 live policy covers
+three window operations. Additional operations require their own enforcing
+endpoint and revocation tests before advertising a grant.
+
+## A. Controls and layout
+
+1. [ ] Add host-tested `user-std/sumi-ui`. Test pathological dimensions,
+   missing IDs, depth, width competition, clipped hit testing, stale focus,
+   modal traversal, stopped clicks and node retirement.
+2. [ ] Implement retained construction and bounded layout, damage, rows,
+   columns, grids, splitters, scrolling, labels, buttons, fields, lists,
+   menus, dialogs and custom canvases. Check theme and display invalidation.
+3. [ ] Test editing and password redaction, graphemes, preedit cancellation,
+   disabled and inactive visual states. Render at both scales. Commit
+   independently tested library parts after Clippy and the release build.
+
+## B. Commands, documents and picker
+
+1. [ ] Test responder order and auxiliary windows, modal and bound commands,
+   cycles, disabled and unsupported states, context menus and deferral.
+   Implement validation, shortcut lookup and execution. Check I2 stays
+   opt-in. Commit the public API.
+2. [ ] Test the editor provider with two views, delayed Save As, edit during
+   save, cancellation, delayed close and an uncertain result. Ensure an old
+   result cannot answer for a new model. Commit the fixture provider.
+3. [ ] Extend trusted navigation and save staging in appd, dispd and the
+   filesystem. Check page changes, stable selection, conflicts and restart.
+   Keep the destination outside the application namespace. Commit only
+   verified transfer sizes and operations.
+
+## C. Access and exchange
+
+1. [ ] Test and implement bounded semantic trees with password redaction,
+   revisions, independent read and invoke grants, synthetic origin and stale
+   action rejection. Exercise real channel boundaries before enabling them.
+2. [ ] Test and implement lazy session offers, primary selection preference,
+   paste authorisation, drag type negotiation, cancellation, replacement,
+   timeout and provider death. Verify successful and failed moves, including
+   destination death after accepting. Retire offers on logout.
+3. [ ] Connect each authorised operation to its current session and process.
+   Deny unbound requests. Commit semantic and transfer work separately.
+
+## D. Guest and review
+
+1. [ ] Exercise the gallery and editor as independent Sumi jobs in the
+   desktop image. Capture keyboard traversal and real open, edit and save.
+   Verify the on-disk result and invoke Save from the scoped semantic test
+   client. Retain the protected picker and console checks.
+2. [ ] Run host, Clippy, release builds, the two resolutions and the full
+   four-job suite. Check memory peaks and document any remaining integration
+   limits in the master and invariant ledger. Commit stage close.
+
+## Failure and rollback
+
+Revoke outstanding grants, close channels and retire test jobs first.
+Keep files and unresolved edits intact. Disable the affected endpoint
+when the backing service cannot enforce an operation. Remove test image
+wiring before removing libraries. Consoles and direct raw windows must
+continue to work without a toolkit.
