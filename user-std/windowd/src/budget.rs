@@ -8,7 +8,9 @@ const IMAGE: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
         .div_ceil(4096);
 const AUX: u64 = (480u64 * 300 * 4).div_ceil(4096);
-const SERVICE_PAGES: u64 = 1500;
+// Service, embedded font data, one parsed title face and at most
+// four clipped title planes. The retained image and copy pool are separate.
+const SERVICE_PAGES: u64 = 2012;
 const SERVICE_KERNEL: u64 = 4 << 20;
 const CREATOR_PER_APP: u64 =
     3 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (3 << 20);
@@ -20,7 +22,7 @@ pub struct Limits {
 impl Limits {
     pub fn desktop() -> Self {
         Self {
-            pages: 11008,
+            pages: 11520,
             kernel: 34 << 20,
         }
     }

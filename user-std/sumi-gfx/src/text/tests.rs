@@ -36,6 +36,9 @@ fn same_face_advance_includes_kerning_and_fallback_uses_its_own_mask() {
     let line = layout(&ch.to_string(), Face::Ui, 19, 1).unwrap();
     assert_eq!(line.missing(), 0);
     assert_eq!(line.glyphs[0].key.face, Face::Mono);
+    let primary = layout_primary(&ch.to_string(), Face::Ui, 19, 1).unwrap();
+    assert_eq!(primary.missing(), 1);
+    assert_eq!(primary.glyphs[0].key.face, Face::Ui);
 }
 #[test]
 fn truncation_only_at_complete_graphemes() {

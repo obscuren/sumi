@@ -52,12 +52,15 @@ impl Face {
             .as_ref()
             .map_err(|e| *e)
     }
-    fn resolve(self, c: char) -> Result<Option<(Face, u16)>, Error> {
+    fn resolve(self, c: char, allow_fallback: bool) -> Result<Option<(Face, u16)>, Error> {
         let fallback = match self {
             Self::Mono | Self::Title => Self::Ui,
             Self::Ui => Self::Mono,
         };
         for face in [self, fallback] {
+            if face != self && !allow_fallback {
+                break;
+            }
             let i = face.font()?.lookup_glyph_index(c);
             if i != 0 {
                 return Ok(Some((face, i)));
@@ -115,6 +118,20 @@ impl Line {
     }
 }
 pub fn layout(text: &str, face: Face, size: u8, scale: u8) -> Result<Line, Error> {
+    layout_run(text, face, size, scale, true)
+}
+/// Use only the selected face in memory-constrained services. A client
+/// title cannot force the compositor to parse another font.
+pub fn layout_primary(text: &str, face: Face, size: u8, scale: u8) -> Result<Line, Error> {
+    layout_run(text, face, size, scale, false)
+}
+fn layout_run(
+    text: &str,
+    face: Face,
+    size: u8,
+    scale: u8,
+    allow_fallback: bool,
+) -> Result<Line, Error> {
     if text.len() > MAX_LINE {
         return Err(Error::TooLong);
     }
@@ -148,12 +165,15 @@ pub fn layout(text: &str, face: Face, size: u8, scale: u8) -> Result<Line, Error
     for (offset, cluster) in text.grapheme_indices(true) {
         let mut run = Vec::new();
         for c in cluster.chars() {
-            if let Some(pair) = face.resolve(c)? {
+            if let Some(pair) = face.resolve(c, allow_fallback)? {
                 run.push(pair)
             } else {
                 // Draw a single visible replacement per unsupported cluster.
                 run.clear();
-                run.push(face.resolve('\u{fffd}')?.unwrap_or((face, 0)));
+                run.push(
+                    face.resolve('\u{fffd}', allow_fallback)?
+                        .unwrap_or((face, 0)),
+                );
                 line.missing += 1;
                 break;
             }

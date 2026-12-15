@@ -52,6 +52,30 @@ fn layer(surface: u64, commit: u64, x: u32, y: u32) -> Image {
     }
 }
 #[test]
+fn appearance_changes_wait_for_the_previous_lease_and_keep_custom_pixels() {
+    let l = screen93();
+    let mut d = Desk::default();
+    let mut a = sumi_gfx::appearance::Appearance::new(72);
+    d.state(state(1, true)).unwrap();
+    let mut pixels = vec![0; 403 * 234];
+    d.publish(&l, layer(1, 1, 0, 0), "Sumi", vec![0x102030; 16000])
+        .unwrap();
+    let f = d.paint(&l, &mut pixels).unwrap().unwrap();
+    let frozen = pixels.clone();
+    a.update(72, 2, "font=18").unwrap();
+    assert!(!d.appearance(&l, 2, &a.snapshot()));
+    assert!(d.appearance(&l, 72, &a.snapshot()));
+    assert!(!d.appearance(&l, 72, &a.snapshot()));
+    assert!(d.paint(&l, &mut pixels).unwrap().is_none());
+    assert_eq!(pixels, frozen);
+    ack(&mut d, f, true);
+    let next = d.paint(&l, &mut pixels).unwrap().unwrap();
+    assert_ne!(pixels, frozen);
+    assert_eq!(pixels[50 * 403 + 64], 0x102030);
+    ack(&mut d, next, true);
+    assert!(d.paint(&l, &mut pixels).unwrap().is_none());
+}
+#[test]
 fn cover_and_uncover_do_not_lose_content_or_touch_the_frozen_copy() {
     let l = screen93();
     let mut d = Desk::default();

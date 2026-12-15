@@ -66,7 +66,7 @@ passed. Guest memory and gallery review remain in D.
    cursor hotspots, old revisions, language and region lookup, formatting and
    mirrored placement. Implement roles and display invalidation in
    `sumi-gfx` using `sumi-style` constants. Do not read an ambient home.
-3. [ ] Connect appearance to frame and client painting. Preserve desktop
+3. [x] Connect appearance to frame and client painting. Preserve desktop
    authority and window management behaviour. Check host and Sumi builds,
    then commit each independently verified part.
 
@@ -84,6 +84,17 @@ fields reject the change. Regional tests cover US English and Dutch
 number and date formats, language fallback, and mirrored leading placement.
 Ten named masks expose a hotspot, outline and fill. Application-selected
 cursor transport and authenticated preference loading remain separate.
+
+C3 uses the shared title layout and cursor mask in windowd. Title changes
+and appearance changes rasterise bounded coverage once. The existing
+recovery menu keeps its fixed boot raster. Both Sumi builds, strict Clippy,
+the configuration checks, 15 graphics tests and 82 server tests plus two
+integration tests passed. The first large guest reached 9583 sampled server
+frames and 4665 launcher frames. The revised bound dedicates 2012 pages
+to server overhead including only the title face. Untrusted titles cannot
+load another face. Move 512 frames from the test launcher to the server
+for caps of 5888 and 11520 respectively. Keep the aggregate, image credits
+and console reserve unchanged. D repeats both guest sizes at these limits.
 
 ## D. Visual and integration review
 

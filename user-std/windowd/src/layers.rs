@@ -14,6 +14,7 @@ pub(crate) struct Layer {
 pub(crate) struct Content {
     pub pixels: Vec<u32>,
     pub title: String,
+    pub caption: crate::caption::Caption,
 }
 pub(crate) type Store = BTreeMap<u64, Content>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]

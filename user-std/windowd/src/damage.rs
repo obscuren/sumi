@@ -14,6 +14,9 @@ pub(super) fn between(l: &AttachedDesktop, old: Option<Scene>, new: Scene) -> Da
     let Some(old) = old else {
         return Damage { rects: vec![full] };
     };
+    if old.theme != new.theme {
+        return Damage { rects: vec![full] };
+    }
     let mut rects = Vec::with_capacity(2);
     let active = |s: &Scene| {
         if s.focused {

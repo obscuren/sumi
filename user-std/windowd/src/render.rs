@@ -1,38 +1,12 @@
 //! Reconstruct each dirty span from the scene. The cursor is always last.
 use crate::state::Hit;
+use sumi_gfx::appearance::{Cursor, Theme};
 use sumi_proto::{screen::Rect, window::AttachedDesktop};
-use sumi_style::{
-    BEVEL_LIGHT, BEVEL_SHADOW, DESK, FACE, FACE_PRESSED, INK, OUTLINE, PAPER, Rgb, TITLE_ACTIVE,
-    TITLE_ACTIVE_TEXT,
-};
-
-// Hotspot at (0,0). Paper outline, ink fill, inverted while pressed.
-const ARROW: [&[u8]; 21] = [
-    b"o",
-    b"oo",
-    b"o#o",
-    b"o##o",
-    b"o###o",
-    b"o####o",
-    b"o#####o",
-    b"o######o",
-    b"o#######o",
-    b"o########o",
-    b"o#########o",
-    b"o##########o",
-    b"o###########o",
-    b"o#######oooooo",
-    b"o###oo##o",
-    b"o##o o###o",
-    b"o#o   o##o",
-    b"oo    o###o",
-    b"o      o##o",
-    b"       ooo",
-    b"        o",
-];
+use sumi_style::Rgb;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scene {
+    pub theme: Theme,
     pub x: u32,
     pub y: u32,
     pub focused: bool,
@@ -67,7 +41,7 @@ impl Scene {
             x: self.x,
             y: self.y,
             w: 14,
-            h: ARROW.len() as u32,
+            h: 21,
         }
     }
     pub fn draw<const CULL: bool>(
@@ -78,6 +52,7 @@ impl Scene {
         store: &crate::layers::Store,
         #[cfg(feature = "desktop-tests")] fixture: &[u32],
     ) {
+        let theme = self.theme;
         let fmt = sumi_blit::Format {
             red_shift: l.red_shift,
             green_shift: l.green_shift,
@@ -85,9 +60,9 @@ impl Scene {
         };
         let pack = |c: Rgb| fmt.pixel(c.0, c.1, c.2);
         let (ink, paper) = if self.buttons == 0 {
-            (pack(INK), pack(PAPER))
+            (pack(theme.ink), pack(theme.paper))
         } else {
-            (pack(PAPER), pack(INK))
+            (pack(theme.paper), pack(theme.ink))
         };
         let mut visible = [None; crate::layers::CAPACITY];
         for (l, out) in self
@@ -102,7 +77,7 @@ impl Scene {
         for y in r.y..r.y + r.h {
             let at = (y * l.stride) as usize;
             let row = &mut pixels[at..at + l.width as usize];
-            row[r.x as usize..(r.x + r.w) as usize].fill(pack(DESK));
+            row[r.x as usize..(r.x + r.w) as usize].fill(pack(theme.desk));
             // The benchmark layer is used only on an empty test desk.
             #[cfg(feature = "desktop-tests")]
             {
@@ -128,11 +103,11 @@ impl Scene {
                 let Some(range) = span(r, image.geometry.outer(), y) else {
                     continue;
                 };
-                let title = &back.title;
+                let title = &back.caption;
                 let (title_bg, title_fg) = if self.focused && self.layers.top() == Some(layer) {
-                    (TITLE_ACTIVE, TITLE_ACTIVE_TEXT)
+                    (theme.title, theme.title_text)
                 } else {
-                    (sumi_style::TITLE_INACTIVE, sumi_style::TITLE_INACTIVE_TEXT)
+                    (theme.inactive, theme.inactive_text)
                 };
 
                 let g = image.geometry;
@@ -154,7 +129,7 @@ impl Scene {
                                     p
                                 }
                             } else {
-                                pack(FACE)
+                                pack(theme.face)
                             };
                             continue;
                         }
@@ -164,36 +139,29 @@ impl Scene {
                                 && (4..14).contains(&b)
                                 && (a.abs_diff(b) <= 1 || (a + b).abs_diff(17) <= 1)
                             {
-                                INK
+                                theme.ink
                             } else if a == 17 || b == 0 {
-                                BEVEL_LIGHT
+                                theme.light
                             } else if a == 0 || b == 17 {
-                                OUTLINE
+                                theme.outline
                             } else {
-                                FACE
+                                theme.face
                             }
                         }
                         Hit::Grip if right > 0 && bottom > 0 => match (right + bottom) % 5 {
-                            0 => OUTLINE,
-                            1 => BEVEL_LIGHT,
-                            _ => FACE,
+                            0 => theme.outline,
+                            1 => theme.light,
+                            _ => theme.face,
                         },
                         Hit::Title if (9..21).contains(&u) && (10..22).contains(&v) => {
                             if (u < 15) ^ (v < 16) {
-                                BEVEL_LIGHT
+                                theme.light
                             } else {
-                                FACE_PRESSED
+                                theme.pressed
                             }
                         }
                         Hit::Title if u >= 29 && right >= 32 => {
-                            use sumi_font::{CELL_H, CELL_W, glyph};
-                            let col = (u - 29) as usize;
-                            let line =
-                                (v as usize).wrapping_sub(16usize.saturating_sub(CELL_H / 2));
-                            if line < CELL_H
-                                && let Some(ch) = title.chars().nth(col / CELL_W)
-                            {
-                                let alpha = glyph(ch)[line * CELL_W + col % CELL_W] as u32;
+                            if let Some(alpha) = title.coverage(u - 29, v) {
                                 let blend = |a: u8, b: u8| {
                                     ((u32::from(a) * (255 - alpha) + u32::from(b) * alpha) / 255)
                                         as u8
@@ -205,10 +173,10 @@ impl Scene {
                             }
                         }
                         Hit::Title => title_bg,
-                        _ if u.min(v).min(right).min(bottom) == 0 => OUTLINE,
-                        _ if u == 1 || v == 1 => BEVEL_LIGHT,
-                        _ if right == 1 || bottom == 1 => BEVEL_SHADOW,
-                        _ => FACE,
+                        _ if u.min(v).min(right).min(bottom) == 0 => theme.outline,
+                        _ if u == 1 || v == 1 => theme.light,
+                        _ if right == 1 || bottom == 1 => theme.shadow,
+                        _ => theme.face,
                     };
                     row[x] = pack(rgb);
                 }
@@ -222,7 +190,6 @@ impl Scene {
                 }
             }
             if let Some(span) = span(r, cursor, y) {
-                let mask = ARROW[(y - self.y) as usize];
                 for x in span {
                     if self.picking {
                         let a = x - self.x as usize;
@@ -234,9 +201,9 @@ impl Scene {
                         }
                         continue;
                     }
-                    match mask.get(x - self.x as usize) {
-                        Some(b'o') => row[x] = paper,
-                        Some(b'#') => row[x] = ink,
+                    match Cursor::Arrow.sample((x - self.x as usize) as u8, (y - self.y) as u8) {
+                        Some(false) => row[x] = paper,
+                        Some(true) => row[x] = ink,
                         _ => {}
                     }
                 }

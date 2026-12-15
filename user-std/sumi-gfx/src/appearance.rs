@@ -25,6 +25,11 @@ pub struct Theme {
     pub mono_size: u8,
     pub spacing: u8,
 }
+impl Default for Theme {
+    fn default() -> Self {
+        Self::SYSTEM
+    }
+}
 impl Theme {
     pub const SYSTEM: Self = Self {
         paper: style::PAPER,

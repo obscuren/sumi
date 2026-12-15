@@ -3,6 +3,7 @@
 #[cfg(any(test, target_os = "sumi"))]
 pub mod budget;
 pub mod buffers;
+mod caption;
 #[cfg(target_os = "sumi")]
 pub mod client;
 mod controls;
@@ -53,6 +54,7 @@ pub struct Desk {
     scene: Option<Scene>,
     suspended: bool,
     store: Store,
+    appearance: Option<(u64, u64)>,
     placements: std::collections::BTreeMap<u64, state::Geometry>,
     close_requests: std::collections::BTreeSet<u64>,
     owners: std::collections::BTreeMap<u64, observe::Owner>,
@@ -165,6 +167,34 @@ impl Desk {
             s.focused = false;
         }
     }
+    /// Called only by the session adapter. A transition updates the pending
+    /// scene while an already submitted frame keeps its exact old pixels.
+    pub fn appearance(
+        &mut self,
+        layout: &AttachedDesktop,
+        session: u64,
+        snapshot: &sumi_gfx::appearance::Snapshot,
+    ) -> bool {
+        if session == 0
+            || snapshot.session != session
+            || snapshot.version != 1
+            || snapshot.revision == 0
+            || self
+                .appearance
+                .is_some_and(|(id, r)| id != session || r >= snapshot.revision)
+        {
+            return false;
+        }
+        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
+        if scene.theme.ui_size != snapshot.theme.ui_size {
+            for content in self.store.values_mut() {
+                content.caption = caption::Caption::new(&content.title, snapshot.theme.ui_size);
+            }
+        }
+        scene.theme = snapshot.theme;
+        self.appearance = Some((session, snapshot.revision));
+        true
+    }
     pub fn publish(
         &mut self,
         l: &AttachedDesktop,
@@ -233,9 +263,16 @@ impl Desk {
         {
             scene.marker = 0;
         }
+        if let Some(old) = self.store.get_mut(&image.surface)
+            && old.title == title
+        {
+            old.pixels = pixels;
+            return Ok(());
+        }
         self.store.insert(
             image.surface,
             Content {
+                caption: caption::Caption::new(title, scene.theme.ui_size),
                 title: title.into(),
                 pixels,
             },
