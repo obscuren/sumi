@@ -501,6 +501,33 @@ boot passed, including both kill barriers, stalled input, restart,
 give-up and return to the console. The previous full run remains a
 failed run until a repeat passes.
 
+### D4b evidence
+
+The issuer takes one text offer on a real left press in a selection.
+Only windowd knows the pointer position. It checks the source grab,
+focus, seat, hit on release and original destination again at delivery.
+Hover sends a preview flag only. Escape, expiry, source or target loss,
+and protected input invalidate the transfer. Suzuri uses its normal
+paste checks. This route implements copy between terminals. It does
+not offer file moves, rich formats or deletion.
+
+Both graphical sizes verified the preview border, exact unchanged prompt
+during hover and after Escape, and the eight delivered glyphs on a
+second drag. The two-user check now parks the pointer and compares the
+entire desktop above the panel. Host checks include either participant
+exiting between release and fetch, wrong launches, replay and expiry.
+760 focused tests passed, including xtask and the protocol tests.
+
+At 1920×1200 a half-screen terminal previously exited during resize.
+The new check requires the actual 952×1138 commit and keeps it alive
+through unlock. The desktop used 7,294 pages at lock. The old 6,984
+cap double-counted pixel loan buffers, which dispd creates with
+vmo_create_charged against the borrower. In the authenticated profile
+only, 3,072 pages move from dispd to the desktop, now 16,384 and
+10,056 respectively. Six 2,194-page console screens plus 1,792 overhead
+fit. Startup reserves, five console caps and the 16,384-page margin
+are unchanged. Both sizes passed including F12 and full job drain.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

@@ -29,6 +29,12 @@ pub enum Message {
     Primary(bool),
     Selected(u64),
     FetchPrimary(u64, u64),
+    DragMotion,
+    DragRelease,
+    DragCancel,
+    Preview(bool),
+    FetchDrag(u64),
+    DropText(u64, String),
 }
 const MAX_WIRE: usize = MAX + 32;
 fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
@@ -119,9 +125,16 @@ impl Message {
             Primary(true) => 21,
             Selected(_) => 22,
             FetchPrimary(..) => 23,
+            DragMotion => 24,
+            DragRelease => 25,
+            DragCancel => 26,
+            Preview(false) => 27,
+            Preview(true) => 28,
+            FetchDrag(_) => 29,
+            DropText(..) => 30,
         });
         match self {
-            Start(n) | Fetch(n) | Offered(n) | Accepted(n) | Selected(n) => {
+            Start(n) | Fetch(n) | Offered(n) | Accepted(n) | Selected(n) | FetchDrag(n) => {
                 if *n == 0 {
                     return Err(Error::Invalid);
                 }
@@ -147,7 +160,10 @@ impl Message {
             }
             Input(q) => b.extend(&q.encode(Binding::default())[52..]),
             Document(s) | Save(s) => write_text(&mut b, s)?,
-            Data(n, s) | Insert(n, s) => {
+            Data(n, s) | Insert(n, s) | DropText(n, s) => {
+                if *n == 0 {
+                    return Err(Error::Invalid);
+                }
                 b.extend(n.to_le_bytes());
                 write_text(&mut b, s)?;
             }
@@ -205,6 +221,13 @@ impl Message {
             21 => Primary(true),
             22 => Selected(number(&mut b)?),
             23 => FetchPrimary(number(&mut b)?, number(&mut b)?),
+            24 => DragMotion,
+            25 => DragRelease,
+            26 => DragCancel,
+            27 => Preview(false),
+            28 => Preview(true),
+            29 => FetchDrag(number(&mut b)?),
+            30 => DropText(number(&mut b)?, read_text(&mut b)?),
             _ => return Err(Error::Invalid),
         };
         if !b.is_empty() {
@@ -277,6 +300,13 @@ mod tests {
             Primary(true),
             Selected(9),
             FetchPrimary(1, 9),
+            DragMotion,
+            DragRelease,
+            DragCancel,
+            Preview(true),
+            Preview(false),
+            FetchDrag(7),
+            DropText(1, "copy".into()),
             End,
         ] {
             let mut b = msg.encode().unwrap();

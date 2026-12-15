@@ -10,6 +10,7 @@ use sumi_exchange::{
 };
 use sumi_proto::window::admission::Purpose;
 
+mod drag;
 struct Client {
     peer: Peer,
     direct: Option<Listener>,
@@ -41,6 +42,7 @@ struct Pending {
 pub(in crate::driver) struct Clients {
     clients: BTreeMap<Instance, Client>,
     transfers: Session,
+    drag: Option<drag::Drag>,
     primary: bool,
     selection: Option<(Peer, u64)>,
     pending: Option<Pending>,
@@ -50,6 +52,7 @@ impl Clients {
         Ok(Self {
             clients: Default::default(),
             primary: false,
+            drag: None,
             selection: None,
             transfers: Session::new(session, user).map_err(|_| Error::Invalid)?,
             pending: None,
@@ -125,6 +128,12 @@ impl Clients {
     pub(in crate::driver) fn retire(&mut self, i: Instance) {
         if let Some(c) = self.clients.remove(&i) {
             if self
+                .drag
+                .is_some_and(|d| d.src == c.peer || d.hover == Some(c.peer))
+            {
+                self.end_drag()
+            }
+            if self
                 .pending
                 .is_some_and(|p| p.src == c.peer || p.dst == c.peer)
             {
@@ -137,10 +146,15 @@ impl Clients {
         }
     }
     pub(in crate::driver) fn deadline(&self) -> u64 {
-        self.pending.map_or(WAIT_FOREVER, |p| p.until)
+        self.pending
+            .map_or(WAIT_FOREVER, |p| p.until)
+            .min(self.drag.map_or(WAIT_FOREVER, |d| d.until))
     }
     pub(in crate::driver) fn expire(&mut self) {
-        if self.deadline() <= clock_get() {
+        if self.drag.is_some_and(|d| d.until <= clock_get()) {
+            self.end_drag()
+        }
+        if self.pending.is_some_and(|p| p.until <= clock_get()) {
             self.cancel()
         }
         self.transfers.expire(clock_get());
@@ -148,6 +162,7 @@ impl Clients {
     pub(super) fn lock(&mut self, locked: bool, broker: &Broker) -> Result<(), Error> {
         if locked {
             self.cancel();
+            self.end_drag();
             self.transfers.suspend();
         }
         for (&i, c) in &mut self.clients {
@@ -195,12 +210,19 @@ impl Clients {
             return Some(i);
         }
         if protected {
+            self.end_drag();
             self.cancel();
             return self.send(peer, Clip::Denied).err().map(|_| i);
         }
-        self.message(peer, child, m).err().map(|_| i)
+        self.message(peer, child, children, m).err().map(|_| i)
     }
-    fn message(&mut self, peer: Peer, child: &ChildJob, m: Clip) -> Result<(), Error> {
+    fn message(
+        &mut self,
+        peer: Peer,
+        child: &ChildJob,
+        jobs: &BTreeMap<Instance, ChildJob>,
+        m: Clip,
+    ) -> Result<(), Error> {
         use Clip::*;
         match m {
             Selected(v) => {
@@ -227,11 +249,28 @@ impl Clients {
                 }
                 Ok(())
             }
+            DragMotion | DragRelease => {
+                self.update_drag(peer, jobs, m == DragRelease);
+                Ok(())
+            }
+            DragCancel => {
+                if self.drag.is_some_and(|d| d.src == peer) {
+                    self.end_drag()
+                }
+                Ok(())
+            }
             Input(q) => {
+                if !matches!(
+                    q.purpose,
+                    Purpose::Copy | Purpose::Paste | Purpose::Primary | Purpose::Drag
+                ) {
+                    return self.send(peer, Denied);
+                }
                 if child.exchange(q, deadline_after(500_000_000)).is_err() {
                     return self.send(peer, Denied);
                 }
                 match q.purpose {
+                    Purpose::Drag => self.begin_drag(peer, child, q.serial),
                     Purpose::Copy => {
                         if self
                             .pending
@@ -298,6 +337,11 @@ impl Clients {
                 else {
                     return Ok(());
                 };
+                let drop = p.ticket.offer.slot == Slot::Drag;
+                if drop && self.target(jobs, Purpose::Deliver) != Some(p.dst) {
+                    self.end_drag();
+                    return Ok(());
+                }
                 let Ok(d) = self.transfers.deliver(
                     peer,
                     p.ticket,
@@ -313,6 +357,7 @@ impl Clients {
                 if d.destination != p.dst {
                     return Err(Error::Invalid);
                 }
+                let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
                 self.pending = Some(Pending {
                     delivered: true,
                     ..p
@@ -320,7 +365,11 @@ impl Clients {
                 if self
                     .send(
                         p.dst,
-                        Insert(id, String::from_utf8(bytes).map_err(|_| Error::Invalid)?),
+                        if drop {
+                            DropText(id, text)
+                        } else {
+                            Insert(id, text)
+                        },
                     )
                     .is_err()
                 {
@@ -335,6 +384,9 @@ impl Clients {
                 {
                     self.pending = None;
                     let _ = self.transfers.finish(peer, p.ticket, true, clock_get());
+                    if p.ticket.offer.slot == Slot::Drag {
+                        self.end_drag()
+                    }
                 }
                 Ok(())
             }
@@ -346,7 +398,14 @@ impl Clients {
                         p.src == peer
                     }
                 }) {
-                    self.cancel()
+                    if self
+                        .pending
+                        .is_some_and(|p| p.ticket.offer.slot == Slot::Drag)
+                    {
+                        self.end_drag()
+                    } else {
+                        self.cancel()
+                    }
                 }
                 Ok(())
             }

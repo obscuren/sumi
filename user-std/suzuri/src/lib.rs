@@ -39,6 +39,7 @@ pub struct Pane {
     draw: Renderer,
     selection: Option<(usize, usize)>,
     dragging: bool,
+    preview: bool,
     dirty: bool,
     cursor: bool,
 }
@@ -75,6 +76,7 @@ impl Pane {
                 draw,
                 selection: None,
                 dragging: false,
+                preview: false,
                 dirty: true,
                 cursor: true,
             },
@@ -151,6 +153,23 @@ impl Pane {
             *last = at;
         }
         self.dragging = !end;
+    }
+    pub fn preview(&mut self, active: bool) {
+        self.dirty |= active != self.preview;
+        self.preview = active;
+    }
+    pub fn in_selection(&self, t: &Terminal, p: (i32, i32)) -> bool {
+        let (x, y) = p;
+        let pad = PADDING as i32;
+        if x < pad
+            || y < pad
+            || (x - pad) as usize >= t.cols() * self.cell.0 as usize
+            || (y - pad) as usize >= t.rows() * self.cell.1 as usize
+        {
+            return false;
+        }
+        self.range(t)
+            .is_some_and(|(a, b)| a < b && (a..=b).contains(&self.index(t, p)))
     }
     fn range(&self, t: &Terminal) -> Option<(usize, usize)> {
         let (a, b) = self.selection?;
@@ -238,6 +257,17 @@ impl Pane {
                     for px in &mut dst[start..start + self.cell.0 as usize] {
                         *px ^= 0x00ff_ffff
                     }
+                }
+            }
+        }
+        if self.preview {
+            let accent = XRGB.pixel(184, 67, 46);
+            for (y, row) in dst.chunks_exact_mut(w as usize).enumerate() {
+                if y < 3 || y + 3 >= h as usize {
+                    row.fill(accent)
+                } else {
+                    row[..3].fill(accent);
+                    row[w as usize - 3..].fill(accent);
                 }
             }
         }

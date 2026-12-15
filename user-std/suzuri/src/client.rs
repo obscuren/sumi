@@ -108,6 +108,8 @@ struct Clipboard {
     selection: Option<String>,
     proposed: Option<String>,
     paste: Option<u64>,
+    drag: Option<String>,
+    held: bool,
 }
 impl Clipboard {
     fn new(session: u64) -> Result<Self, Error> {
@@ -126,6 +128,8 @@ impl Clipboard {
             selection: None,
             proposed: None,
             paste: None,
+            drag: None,
+            held: false,
         })
     }
     fn send(&self, m: Message) -> Result<(), Error> {
@@ -133,6 +137,15 @@ impl Clipboard {
     }
     fn gesture(&mut self, g: Gesture, p: &Pane, tty: &Tty) -> Result<(), Error> {
         let purpose = match self.action.take() {
+            Some(Shortcut::Drag) => {
+                if let Some(text) = p.selected(&tty.term).filter(|s| !s.is_empty()) {
+                    self.drag = Some(text);
+                    self.held = true;
+                    Purpose::Drag
+                } else {
+                    return Ok(());
+                }
+            }
             Some(Shortcut::Copy) if self.proposed.is_none() => {
                 let Some(text) = p.selected(&tty.term) else {
                     return Ok(());
@@ -156,11 +169,66 @@ impl Clipboard {
             serial: g.serial,
         }))
     }
-    fn receive(&mut self, focus: Option<u64>, p: &mut Pane, tty: &mut Tty) -> Result<(), Error> {
+    fn cancel_drag(&mut self) -> Result<(), Error> {
+        self.held = false;
+        if self.drag.take().is_some() {
+            self.send(Message::DragCancel)?
+        }
+        Ok(())
+    }
+    fn motion(&mut self, events: &[LocalInput]) -> Result<(), Error> {
+        if !self.held {
+            return Ok(());
+        }
+        if events
+            .iter()
+            .any(|e| matches!((e.kind, e.value), (KEY | BUTTON, 1)))
+        {
+            return self.cancel_drag();
+        }
+        if events
+            .iter()
+            .any(|e| (e.kind, e.code, e.value) == (BUTTON, 1, 0))
+        {
+            self.held = false;
+            self.send(Message::DragRelease)
+        } else if events.iter().any(|e| e.kind == MOTION) {
+            self.send(Message::DragMotion)
+        } else {
+            Ok(())
+        }
+    }
+    fn receive(
+        &mut self,
+        enabled: bool,
+        focus: Option<u64>,
+        p: &mut Pane,
+        tty: &mut Tty,
+    ) -> Result<(), Error> {
         use Message::*;
         let (_, m) = channel::receive(raw(&self.channel), Some(self.issuer), deadline_after(WAIT))
             .map_err(bad)?;
         match m {
+            Preview(on) => p.preview(on && enabled),
+            FetchDrag(id) => {
+                if enabled
+                    && !self.held
+                    && let Some(data) = self.drag.take()
+                {
+                    self.send(Data(id, data))?
+                } else {
+                    self.send(Denied)?
+                }
+            }
+            DropText(id, text) => {
+                p.preview(false);
+                if enabled && let Some(out) = p.paste(&mut tty.term, &mut tty.jobs, &text) {
+                    tty.apply(out);
+                    self.send(Accepted(id))?
+                } else {
+                    self.send(Cancelled)?
+                }
+            }
             Primary(on) => {
                 self.primary = on;
                 self.selection = None
@@ -185,7 +253,8 @@ impl Clipboard {
             }
             Offered(_) => self.offer = self.proposed.take(),
             Insert(id, s) => {
-                if self.paste.take().is_some_and(|epoch| Some(epoch) == focus)
+                if enabled
+                    && self.paste.take().is_some_and(|epoch| Some(epoch) == focus)
                     && let Some(out) = p.paste(&mut tty.term, &mut tty.jobs, &s)
                 {
                     tty.apply(out);
@@ -268,6 +337,8 @@ pub fn run() -> Result<(), Error> {
                     focus = f.focused.then_some(f.epoch);
                     clip.action = None;
                     clip.paste = None;
+                    clip.cancel_drag()?;
+                    pane.preview(false);
                     pane.clear();
                     blink = true;
                     next = deadline_after(BLINK);
@@ -293,6 +364,14 @@ pub fn run() -> Result<(), Error> {
                             *x = x.saturating_mul(scale);
                             *y = y.saturating_mul(scale)
                         }
+                    }
+                    let cancelling = clip.held
+                        && events
+                            .iter()
+                            .any(|e| (e.kind, e.code, e.value) == (KEY, 0x29, 1));
+                    clip.motion(&events)?;
+                    if cancelling && edits.is_empty() {
+                        continue;
                     }
                     let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
                     tty.apply(out);
@@ -337,7 +416,12 @@ pub fn run() -> Result<(), Error> {
         }
         if receive {
             receive = false;
-            clip.receive(focus, &mut pane, &mut tty)?;
+            clip.receive(
+                !loans.active() && !app.prepared() && ready,
+                focus,
+                &mut pane,
+                &mut tty,
+            )?;
             arm(raw(&clip.channel), port, CLIP)?;
         }
         while let Some(e) = app.poll() {

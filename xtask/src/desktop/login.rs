@@ -35,12 +35,12 @@ pub(crate) fn launch(
             ExitCode::FAILURE
         });
     }
-    check(&place, timeout.unwrap_or(90), cmdline)?;
+    check(&place, timeout.unwrap_or(120), cmdline, large)?;
     eprintln!("xtask: {name} passed");
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), String> {
+pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> Result<(), String> {
     let dir = place.root.join(place.files.esp.parent().unwrap());
     let monitor = dir.join(MONITOR_SOCKET);
     let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
@@ -73,6 +73,12 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let other = shot("other");
     let primary = shot("primary");
     let separate = format!("screendump {}", dir.join("separate.ppm").display());
+    let ppm = |name: &str| format!("screendump {}", dir.join(format!("{name}.ppm")).display());
+    let before = ppm("before");
+    let hover = ppm("hover");
+    let cancel = ppm("cancel");
+    let dropped = ppm("dropped");
+    let drag = shot("drag");
     let admin = shot("admin");
     let empty = format!("screendump {}", dir.join("empty.ppm").display());
     let hello = shot("hello");
@@ -200,8 +206,55 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Monitor(&separate),
         Monitor("sendkey ctrl-c"),
         Pause(300),
+        Monitor("sendkey meta_l-left"),
+        Expect {
+            tag: "windowd",
+            text: if large {
+                "size=952x1138 serial=2"
+            } else {
+                "size=632x738 serial=2"
+            },
+        },
+        Pause(500),
+        Type("printf '\\033[2J\\033[H'\n"),
+        Pause(360),
+        Type("echo "),
         Monitor("sendkey meta_l-tab"),
         Pause(470),
+        Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
+        Pause(460),
+        Monitor("mouse_move -24 -21"),
+        Monitor("mouse_button 1"),
+        Monitor("mouse_move 56 0"),
+        Monitor("mouse_button 0"),
+        Pause(300),
+        Monitor(&before),
+        Monitor("mouse_move -48 0"),
+        Monitor("mouse_button 1"),
+        Pause(240),
+        Monitor("mouse_move -82 -46"),
+        Pause(340),
+        Monitor(&drag),
+        Monitor(&hover),
+        Monitor("sendkey esc"),
+        Pause(230),
+        Monitor("mouse_button 0"),
+        Pause(330),
+        Monitor(&cancel),
+        Monitor("mouse_move 82 46"),
+        Monitor("mouse_button 1"),
+        Pause(240),
+        Monitor("mouse_move -82 -46"),
+        Pause(300),
+        Monitor("mouse_button 0"),
+        Pause(520),
+        Monitor(&dropped),
+        Monitor("sendkey meta_l-tab"),
+        Pause(440),
+        Monitor("sendkey ctrl-c"),
+        Pause(320),
+        Monitor("sendkey meta_l-tab"),
+        Pause(430),
         Type("exit\n"),
         Pause(550),
     ];
@@ -293,6 +346,13 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
             text: "desktop session 7 verified",
         },
         Pause(460),
+    ]);
+    // On the first post-login present the compositor may relocate the
+    // pointer to a previously focused title. Park it outside every old
+    // surface before comparing the whole application area.
+    steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
+    steps.extend([
+        Pause(240),
         Monitor(&clean),
         Monitor("sendkey meta_l-ret"),
         Expect {
@@ -388,11 +448,9 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let next = std::fs::read(dir.join("clean.ppm")).map_err(|e| e.to_string())?;
     let (nw, nh, np) = qemu::ppm(&next)?;
     if (nw, nh) != (w, h)
-        || (80..550).any(|y| {
-            let i = 3 * (y * w + 96);
-            // The first capture has a pointer at screen centre. The
-            // panel test parked it below the old window before logout.
-            np[i..i + 728 * 3].chunks_exact(3).any(|rgb| rgb != &p[..3])
+        || (0..h - 30).any(|y| {
+            let i = 3 * y * w;
+            np[i..i + w * 3].chunks_exact(3).any(|rgb| rgb != &p[..3])
         })
     {
         return Err("previous user pixels on new desktop".into());
@@ -438,6 +496,39 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         })
     {
         return Err("middle click changed the clipboard or failed to paste the selection".into());
+    }
+    // Reedline may draw an inline history suggestion. Capture the prompt
+    // before the drag, while the target already lacks keyboard focus.
+    let bytes = std::fs::read(dir.join("before.ppm")).map_err(|e| e.to_string())?;
+    let (width, height, prior) = qemu::ppm(&bytes)?;
+    if (width, height) != (w, h) {
+        return Err("drag baseline size".into());
+    }
+    for (name, preview, delivered) in [
+        ("hover", true, false),
+        ("cancel", false, false),
+        ("dropped", false, true),
+    ] {
+        let bytes = std::fs::read(dir.join(format!("{name}.ppm"))).map_err(|e| e.to_string())?;
+        let (width, height, pix) = qemu::ppm(&bytes)?;
+        if (width, height) != (w, h) {
+            return Err("drag capture size".into());
+        }
+        let at = 3 * (w * 60 + 5);
+        if (pix[at..at + 3] == [184, 67, 46]) != preview {
+            return Err(format!("{name} drag indicator"));
+        }
+        for row in 0..19 {
+            let i = 3 * ((36 + row) * w + 204);
+            let j = row * 64 * 3;
+            if delivered {
+                if pix[i..i + 192] != word[j..j + 192] {
+                    return Err(format!("{name} drag text row {row}"));
+                }
+            } else if pix[i..i + 192] != prior[i..i + 192] {
+                return Err(format!("{name} disclosed text before drop"));
+            }
+        }
     }
     Ok(())
 }

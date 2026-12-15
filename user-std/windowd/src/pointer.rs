@@ -104,7 +104,7 @@ impl Pointer {
     }
     // A shell button is an input target even when the desk has no key
     // window. It never acquires application keyboard focus or a gesture.
-    fn passive_at(s: &Scene) -> Option<&Layer> {
+    pub(super) fn passive_at(s: &Scene) -> Option<&Layer> {
         use sumi_proto::window::desktop::{PANEL, TRAY};
         if s.layers.top().is_some_and(|l| {
             l.image

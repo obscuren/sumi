@@ -80,6 +80,9 @@ impl ChildJob {
             None,
         )
     }
+    pub fn launch_id(&self) -> Option<u64> {
+        self._lease.as_ref().map(|l| l.identity().1)
+    }
     pub fn exchange(
         &self,
         q: sumi_proto::window::admission::Evidence,

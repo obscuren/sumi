@@ -15,6 +15,7 @@ pub enum Shortcut {
     Paste,
     Select,
     Middle,
+    Drag,
 }
 impl Pane {
     /// One event can yield either a text edit or a control sequence.
@@ -32,6 +33,9 @@ impl Pane {
         for (i, k) in events.iter().enumerate() {
             if let Some(p) = k.position {
                 match (k.kind, k.code, k.value) {
+                    (BUTTON, 1, 1) if k.mods == 0 && self.in_selection(term, p) => {
+                        shortcut = Some(Shortcut::Drag)
+                    }
                     (BUTTON, 1, 1) => self.start(term, p),
                     (BUTTON, 1, 0) if self.dragging => {
                         self.extend(term, p, true);

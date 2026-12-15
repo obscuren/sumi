@@ -365,17 +365,31 @@ impl Client {
     /// a removed grant. Observation survives loss of a drawing role.
     pub fn exchange(
         &mut self,
-        desk: &Desk,
+        desk: &mut Desk,
+        launch: u64,
         q: sumi_proto::window::admission::Evidence,
     ) -> Result<(), Status> {
+        use sumi_proto::window::admission::Purpose;
         let s = self.live.as_mut().ok_or(sumi_proto::UNAVAILABLE)?;
+        if matches!(q.purpose, Purpose::Hover | Purpose::Drop | Purpose::Deliver)
+            && s.mapped
+            && !s.lost
+            && !desk.suspended
+        {
+            return desk.drag_target(s.state.id, q, clock_get());
+        }
         if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
             return Err(sumi_proto::UNAVAILABLE);
         }
         if q.purpose == sumi_proto::window::admission::Purpose::Active {
             return Ok(());
         }
-        s.keyboard.exchange(q, clock_get())
+        let now = clock_get();
+        s.keyboard.exchange(q, now)?;
+        if q.purpose == Purpose::Drag {
+            desk.drag_start(s.state.id, launch, q, now)?;
+        }
+        Ok(())
     }
     pub fn consume_permission(
         &mut self,

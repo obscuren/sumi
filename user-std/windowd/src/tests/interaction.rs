@@ -49,6 +49,107 @@ fn rect(d: &Desk) -> sumi_proto::screen::Rect {
 const DOWN: (u16, u16, i32) = (BUTTON, 1, 1);
 const UP: (u16, u16, i32) = (BUTTON, 1, 0);
 #[test]
+fn drag_needs_a_live_source_grab_and_a_release_over_the_same_visible_target() {
+    use sumi_proto::window::admission::{Evidence, Purpose};
+    for stop in 0..10 {
+        let (mut d, l) = mapped();
+        let mut g = Geometry::new((1024, 690), 160, 120).unwrap();
+        g.content.x = 750;
+        g.content.y = 290;
+        d.publish(
+            &l,
+            Image {
+                surface: 11,
+                commit: 1,
+                geometry: g,
+            },
+            "Target",
+            vec![0; 160 * 120],
+        )
+        .unwrap();
+        assert!(d.raise(9));
+        let press = Evidence {
+            purpose: Purpose::Drag,
+            epoch: 1,
+            serial: 4,
+        };
+        let q = |purpose| Evidence {
+            purpose,
+            epoch: 88,
+            serial: 4,
+        };
+        assert!(d.drag_start(9, 88, press, 8).is_err());
+        run(
+            &mut d,
+            &l,
+            &[
+                (REL, 0, -2000),
+                (REL, 1, -2000),
+                (REL, 0, 512),
+                (REL, 1, 345),
+                DOWN,
+            ],
+        );
+        d.drag_start(9, 88, press, 9).unwrap();
+        assert!(d.drag_target(11, q(Purpose::Hover), 10).is_err());
+        run(&mut d, &l, &[(REL, 0, 290)]);
+        d.drag_target(11, q(Purpose::Hover), 11).unwrap();
+        assert!(d.drag_target(11, q(Purpose::Drop), 11).is_err());
+        match stop {
+            1 => {
+                run(&mut d, &l, &[(sumi_proto::input::KEY, 0x29, 1)]);
+            }
+            2 => d.state(state(2, false)).unwrap(),
+            3 => d.remove_surface(11),
+            4 => {
+                run(&mut d, &l, &[(REL, 0, 170)]);
+            }
+            _ => {}
+        }
+        run(&mut d, &l, &[UP]);
+        assert!(d.drag_target(11, q(Purpose::Deliver), 13).is_err());
+        assert!(
+            d.drag_target(
+                11,
+                Evidence {
+                    epoch: 89,
+                    ..q(Purpose::Drop)
+                },
+                14
+            )
+            .is_err()
+        );
+        assert!(d.drag_target(9, q(Purpose::Drop), 14).is_err());
+        assert_eq!(
+            d.drag_target(11, q(Purpose::Drop), 14).is_ok(),
+            stop == 0 || stop >= 5
+        );
+        match stop {
+            5 => d.remove_surface(9),
+            6 => d.remove_surface(11),
+            7 => d.state(state(2, false)).unwrap(),
+            8 => {
+                run(&mut d, &l, &[(sumi_proto::input::KEY, 0x29, 1)]);
+            }
+            9 => {
+                assert!(
+                    d.drag_target(11, q(Purpose::Deliver), 2_000_000_007)
+                        .is_err()
+                );
+                continue;
+            }
+            _ => {}
+        }
+        assert!(d.drag_target(11, q(Purpose::Drop), 15).is_err());
+        assert_eq!(
+            d.drag_target(11, q(Purpose::Deliver), 16).is_ok(),
+            stop == 0
+        );
+        assert!(d.drag_target(11, q(Purpose::Deliver), 17).is_err());
+    }
+}
+
+#[test]
 fn hover_scroll_and_relative_motion_keep_local_coordinates() {
     use sumi_proto::window::{ENTER, LEAVE, RELATIVE, RELATIVE_X, SCROLL};
     let (mut d, l) = mapped();

@@ -96,6 +96,10 @@ pub enum Purpose {
     Primary,
     Open,
     SaveAs,
+    Drag,
+    Hover,
+    Drop,
+    Deliver,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Evidence {
@@ -117,9 +121,11 @@ impl Evidence {
         if b.len() != 70 || Header::decode(b)?.ordinal != EXCHANGE {
             return Err(BAD_MESSAGE);
         }
-        let purpose = *[Active, Copy, Cut, Paste, Primary, Open, SaveAs]
-            .get(u16::from_le_bytes([b[52], b[53]]) as usize)
-            .ok_or(BAD_MESSAGE)?;
+        let purpose = *[
+            Active, Copy, Cut, Paste, Primary, Open, SaveAs, Drag, Hover, Drop, Deliver,
+        ]
+        .get(u16::from_le_bytes([b[52], b[53]]) as usize)
+        .ok_or(BAD_MESSAGE)?;
         let epoch = u64::from_le_bytes(b[54..62].try_into().unwrap());
         let serial = u64::from_le_bytes(b[62..].try_into().unwrap());
         if (purpose == Active && (epoch != 0 || serial != 0))

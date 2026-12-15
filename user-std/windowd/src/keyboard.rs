@@ -107,6 +107,7 @@ impl Keyboard {
             (KEY, 0x19, SUPER) => Some(Purpose::Paste),
             (KEY, 0x12, SUPER) => Some(Purpose::Open),
             (KEY, 0x16, SUPER) => Some(Purpose::SaveAs),
+            (BUTTON, 1, 0) => Some(Purpose::Drag),
             (BUTTON, 3, 0) => Some(Purpose::Primary),
             _ => None,
         };

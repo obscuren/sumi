@@ -8,6 +8,7 @@ mod caption;
 pub mod client;
 mod controls;
 mod damage;
+mod drag;
 pub mod keyboard;
 mod layers;
 mod menu;
@@ -47,6 +48,7 @@ pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
 #[derive(Default)]
 pub struct Desk {
     grab: Grab,
+    drag: Option<drag::Drag>,
     pointer: pointer::Pointer,
     held: [u64; 4],
     controls: controls::Controls,
@@ -79,6 +81,7 @@ impl Desk {
         self.outstanding.is_none() && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
+        self.drag = None;
         self.end_pick();
         self.pointer.reset();
         self.held = [0; 4];
@@ -145,6 +148,9 @@ impl Desk {
         }
     }
     pub fn remove_surface(&mut self, id: u64) {
+        if self.drag.is_some_and(|d| d.owns(id)) {
+            self.drag = None;
+        }
         if self.front() == Some(id) {
             self.reset_grab();
         }
@@ -320,6 +326,17 @@ impl Desk {
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
+            if let Some(drag) = &mut self.drag {
+                match (e.kind, e.code, e.value) {
+                    (BUTTON, 1, 0) if matches!(self.grab, Grab::Client(1)) => {
+                        if !drag.release(scene, e.time_ns) {
+                            self.drag = None;
+                        }
+                    }
+                    (BUTTON, _, _) | (sumi_proto::input::KEY, _, 1) => self.drag = None,
+                    _ => {}
+                }
+            }
             let key = |s: &Scene| {
                 s.layers
                     .top()

@@ -366,12 +366,15 @@ pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
         Ramdisk::Graphical => {
             let base = base
                 .replace("[service dispd]", "[service dispd]\nargs = graphical")
+                // Six HD console screens belong to dispd. Pixel loans and
+                // the F6 buffer are charged through their clients' quotas.
+                .replace("frames:19456 max_priority:24", "frames:16384 max_priority:24")
                 .replace("[service logind]", "[service logind]\nargs = graphical")
                 // Increase the aggregate cap by exactly the unreserved
                 // desktop allocation. Keep all five slot reserves intact.
                 .replace(
                     "kernel_bytes:24M frames:65536",
-                    "kernel_bytes:52M frames:72520",
+                    "kernel_bytes:52M frames:75592",
                 );
             format!(
                 "{base}\n{}",
@@ -902,7 +905,10 @@ mod tests {
         };
         let login = &node("logind").limits;
         let desktop = frames("logind") - 65536;
-        assert_eq!(desktop, 6984);
+        assert_eq!(desktop, 10056);
+        assert!(frames("dispd") >= 6 * 2194 + 1792);
+        assert_eq!(frames("dispd") + desktop, 19456 + 6984);
+        assert_eq!(node("dispd").limits.reserve_frames, Some(Amount::Exact(4096)));
         assert_eq!(login.kernel_bytes, Some(Amount::Exact(52 << 20)));
         assert_eq!(login.reserve_frames, Some(Amount::Exact(12648)));
         assert_eq!(login.reserve_kernel_bytes, Some(Amount::Exact(7 << 20)));

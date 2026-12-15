@@ -36,6 +36,32 @@ fn bytes(out: &[Out]) -> Vec<u8> {
         .collect()
 }
 #[test]
+fn drag_matches_selected_cells_and_previews_without_editing() {
+    let (mut pane, mut t, mut jobs, _) = fixture();
+    t.feed(b"suminine");
+    pane.start(&t, (10, 10));
+    pane.extend(&t, (35, 10), true);
+    assert!(!pane.in_selection(&t, (-1, 10)));
+    assert!(!pane.in_selection(&t, (55, 10)));
+    let down = LocalInput {
+        kind: BUTTON,
+        position: Some((18, 10)),
+        ..key(1, 0)
+    };
+    assert_eq!(
+        pane.input(&mut t, &mut jobs, &[down], &[]).1,
+        Some(Shortcut::Drag)
+    );
+    let mut px = vec![0; 720 * 440];
+    pane.preview(true);
+    pane.paint(&t, &mut px).unwrap();
+    assert_eq!(px[0], XRGB.pixel(184, 67, 46));
+    assert_eq!(pane.selected(&t).as_deref(), Some("sumi"));
+    pane.preview(false);
+    pane.paint(&t, &mut px).unwrap();
+    assert_ne!(px[0], XRGB.pixel(184, 67, 46));
+}
+#[test]
 fn resize_once_per_grid_and_reject_bad_frames() {
     let (mut p, mut t, _, _) = fixture();
     assert!(p.resize(&mut t, 1, 440).is_err());

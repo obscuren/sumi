@@ -7526,7 +7526,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         boots.push(boot(root, live, name.into(), graphical, move |_, place, o| {
             let cmdline = "sumi.boot=graphical";
             image::assemble(place.root, graphical, cmdline, large.then_some(MEASURE_RESOLUTION), &place.files)?;
-            desktop::login::check(place, 120, cmdline)?;
+            desktop::login::check(place, 120, cmdline, large)?;
             o.pass(format!("xtask: {name} boot passed"));
             Ok(())
         }));

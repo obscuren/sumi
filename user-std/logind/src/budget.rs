@@ -111,7 +111,7 @@ pub fn slot_limits(in_force: &JobLimits) -> JobLimits {
 /// Keep the desktop's cap separate from the five console slots.
 /// It has no reservation and may never eat a console's startup reserve.
 pub const GRAPHICAL: JobLimits = JobLimits {
-    frames: 6984,
+    frames: 10056,
     kernel_bytes: 28 << 20,
     processes: 32,
     threads: 64,
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn desktop_and_all_five_slots_fit_without_spending_each_others_caps() {
         let cap = JobLimits {
-            frames: 72520,
+            frames: 75592,
             kernel_bytes: 52 << 20,
             ..JobLimits::UNLIMITED
         };
