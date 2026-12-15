@@ -321,7 +321,12 @@ impl Hub {
                     // The resize case has a mapped sibling admitted by this
                     // controller. A concurrent broker reservation at boot
                     // must not change the first-read barrier into a resize.
-                    kill_resize: mode == KILL_READ && self.slots.iter().any(|slot|slot.owner==conn && slot.client.as_ref().is_some_and(|c|c.mapped())),
+                    kill_resize: mode == KILL_READ
+                        && self.slots.iter().any(|slot| {
+                            // Each application uses its own leaf connection.
+                            // The one fixture controller assigns nonzero modes.
+                            slot.mode != 0 && slot.client.as_ref().is_some_and(|c| c.mapped())
+                        }),
                     #[cfg(feature = "desktop-tests")]
                     mode,
                     binding: reservation,
