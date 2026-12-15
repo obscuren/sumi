@@ -1,16 +1,29 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! Test-image client. Requires exactly the same window and input rights as the probe.
 #[cfg(any(test, target_os = "sumi"))]
+#[path = "gallery/editor.rs"]
+mod editor;
+#[cfg(any(test, target_os = "sumi"))]
 #[path = "gallery/paint.rs"]
 mod paint;
+#[cfg(any(test, target_os = "sumi"))]
+#[path = "gallery/widgets.rs"]
+mod widgets;
 #[cfg(not(target_os = "sumi"))]
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
-    if run().is_ok() {
-        std::process::ExitCode::SUCCESS
+    let result = if std::os::sumi::startup::names()
+        .iter()
+        .any(|s| s == "exchange")
+    {
+        editor::guest::run()
     } else {
-        std::process::ExitCode::FAILURE
+        run()
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(s) => std::process::ExitCode::from((s as u8).max(1)),
     }
 }
 #[cfg(target_os = "sumi")]
@@ -56,6 +69,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     while app.poll().is_some() {}
     let mut style = Appearance::new(generation);
     let mut text = Text::default();
+    let mut controls = widgets::Controls::new();
     let mut scale = 1;
     let mut revision = 1;
     let mut config = None;
@@ -74,6 +88,11 @@ fn run() -> Result<(), sumi_proto::Status> {
             Event::Input(input) if focus == Some(input.epoch) => {
                 for k in input.events {
                     if k.kind != KEY || k.value != 1 || k.mods != 0 {
+                        continue;
+                    }
+                    if controls.key(k.code) {
+                        revision += 1;
+                        dirty = true;
                         continue;
                     }
                     match k.code {
@@ -143,8 +162,14 @@ fn run() -> Result<(), sumi_proto::Status> {
         {
             let w = c.width * u32::from(c.scale);
             let h = c.height * u32::from(c.scale);
-            paint::draw(f.pixels(), w, h, scale, &style.snapshot(), &mut text)
-                .map_err(|_| BAD_MESSAGE)?;
+            if controls.visible {
+                controls
+                    .render(f.pixels(), w, h, scale, &style.snapshot(), &mut text)
+                    .map_err(|_| BAD_MESSAGE)?;
+            } else {
+                paint::draw(f.pixels(), w, h, scale, &style.snapshot(), &mut text)
+                    .map_err(|_| BAD_MESSAGE)?;
+            }
             let id = f.commit()?;
             presented = Some((id, scale, revision));
             dirty = false;

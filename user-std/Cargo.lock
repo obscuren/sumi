@@ -1059,9 +1059,11 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-app",
+ "sumi-exchange",
  "sumi-gfx",
  "sumi-proto",
  "sumi-rt",
+ "sumi-ui",
  "sumi-window",
 ]
 

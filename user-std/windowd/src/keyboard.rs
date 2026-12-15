@@ -9,6 +9,7 @@ pub struct Keyboard {
     next: u64,
     ticket: Option<Gesture>,
     usage: Option<admission::Purpose>,
+    chooser: bool,
 }
 impl Keyboard {
     pub fn reset(&mut self) {
@@ -99,6 +100,7 @@ impl Keyboard {
         };
         use admission::Purpose;
         use sumi_proto::screen::mods::SUPER;
+        self.chooser = matches!((e.kind, e.code, e.mods), (KEY, 0x28, 0) | (BUTTON, 1, 0));
         self.usage = match (e.kind, e.code, e.mods) {
             (KEY, 6, SUPER) => Some(Purpose::Copy),
             (KEY, 0x1b, SUPER) => Some(Purpose::Cut),
@@ -112,7 +114,13 @@ impl Keyboard {
         Ok(Some(ticket))
     }
     pub fn exchange(&mut self, q: admission::Evidence, now: u64) -> Result<(), Status> {
-        if self.usage != Some(q.purpose) {
+        if self.usage != Some(q.purpose)
+            && !(self.chooser
+                && matches!(
+                    q.purpose,
+                    admission::Purpose::Open | admission::Purpose::SaveAs
+                ))
+        {
             return Err(UNAVAILABLE);
         }
         self.consume(

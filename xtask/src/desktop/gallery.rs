@@ -1,5 +1,10 @@
 use super::*;
-pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 3], png: &'a [String; 3]) {
+pub(super) fn steps<'a>(
+    s: &mut Vec<qemu::Step<'a>>,
+    shots: &'a [String; 3],
+    png: &'a [String; 3],
+    controls: &'a str,
+) {
     for (i, key, msg) in [
         (0, "sendkey w", "gallery presented scale=1 revision=1"),
         (1, "sendkey c", "gallery presented scale=1 revision=2"),
@@ -17,6 +22,28 @@ pub(super) fn steps<'a>(s: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 3], png
         ]);
     }
     s.extend([
+        Monitor("sendkey 1"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=4",
+        },
+        Monitor("sendkey w"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=5",
+        },
+        Monitor("sendkey down"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=6",
+        },
+        Monitor("sendkey tab"),
+        Expect {
+            tag: "windowtest",
+            text: "gallery presented scale=1 revision=7",
+        },
+        Pause(180),
+        Monitor(controls),
         Monitor("sendkey f4"),
         Expect {
             tag: "windowtest",

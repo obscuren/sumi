@@ -84,6 +84,13 @@ debug = false
 [profile.dev]
 panic = "abort"
 
+# The disposable desktop image carries three clients in this package.
+# Reduce their permanent boot pages while keeping server optimisations.
+[profile.release.package.windowtest]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
 # The tools (plan 7e Task 5) go into every ramdisk, whose pages the machine holds for good, so
 # they are built small: without symbols, optimised for size, as one unit each (2.3 MB for the
 # sixteen rather than 3.6 MB). The login boot's 512 MiB machine has little more than `ramfsd`'s

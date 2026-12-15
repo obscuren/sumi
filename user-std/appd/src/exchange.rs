@@ -54,7 +54,7 @@ impl Route {
     /// Update from an issuer decision. A protected takeover or revocation
     /// drops previously collected content before acknowledging the change.
     pub fn update(&mut self, active: bool, read: bool, invoke: bool) {
-        self.active = active;
+        self.active = active && (read || invoke);
         self.scope.update(active && read, active && invoke);
         if !active || (!read && !invoke) {
             self.mirror = Mirror::new(self.surface)
@@ -125,6 +125,9 @@ mod tests {
         assert!(r.publish(&app, s.clone()).is_err());
         r.update(true, true, false);
         assert!(r.publish(&reader, s.clone()).is_err());
+        r.update(true, false, false);
+        assert!(r.publish(&app, s.clone()).is_err());
+        r.update(true, true, false);
         r.publish(&app, s).unwrap();
         assert!(r.inspect(&reader).is_ok());
         assert!(r.invoke(&reader, q).is_err());

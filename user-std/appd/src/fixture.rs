@@ -2,6 +2,7 @@
 //! shipped image. Exercise a real bundle in an exclusive private directory.
 mod actions;
 mod documents;
+mod editor;
 mod trigger;
 use super::guest::*;
 use appd::{Outcome, Profile, STARTUP};
@@ -435,6 +436,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     issuer_test(log, view, raw(&root), parent, "Map.app", false, None)?;
     let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
     documents::exercise(log, view, raw(&root), parent)?;
+    editor::exercise(log, view, parent).map_err(|why| format!("editor {why}"))?;
     actions::exercise(log, view, raw(&root), parent, &path, &exe)?;
     fs::remove_file(icon).map_err(err)?;
     fs::remove_dir(resources).map_err(err)?;

@@ -2,10 +2,22 @@
 //! The child owns all content. There is no framebuffer or display handle here.
 #[cfg(target_os = "sumi")]
 mod bundle;
+#[cfg(target_os = "sumi")]
+mod reader;
 #[cfg(not(target_os = "sumi"))]
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
+    if std::os::sumi::startup::names()
+        .iter()
+        .any(|s| s == "exchange")
+    {
+        return if reader::run().is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     if std::os::sumi::startup::names()
         .iter()
         .any(|s| s == "application")

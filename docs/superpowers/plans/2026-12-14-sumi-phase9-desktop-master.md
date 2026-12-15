@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**14 December 2026 · 9.5 in progress · 9.4 complete**
+**15 December 2026 · 9.7 in progress · 9.6 verified · 9.5 integration pending**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -239,7 +239,7 @@ The initial fonts still use replacements for uncovered scripts.
 
 [Design](../specs/2026-12-15-sumi-phase9_7-toolkit-commands-accessibility-design.md) · [Implementation plan](2026-12-15-sumi-phase9_7-toolkit-commands-accessibility.md)
 
-1. [ ] Build retained layout, focus traversal, invalidation and custom canvases.
+1. [x] Build retained layout, focus traversal, invalidation and custom canvases.
    Start with labels, buttons, text and password fields, lists, menus, scrolling
    and dialogs. Add controls as required by the shell, login and picker.
 2. [ ] Connect shortcuts, menus, toolbar actions and the optional palette to

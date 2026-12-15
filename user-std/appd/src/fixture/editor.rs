@@ -1,0 +1,382 @@
+//! Isolated issuer. Two ordinary processes in separate jobs. Only this
+//! issuer owns the folder, scoped window lease and protected display path.
+use super::*;
+use appd::{
+    Owner,
+    exchange::{Route, authenticate},
+    picker::{SaveAs, browse},
+};
+use std::{
+    os::sumi::{
+        handle::OwnedHandle,
+        process::{ChildExt, CommandExt},
+    },
+    process::{Child, Command, Stdio},
+};
+use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits};
+use sumi_exchange::{
+    semantics::{Role, Snapshot, Surface},
+    transfer::{Format, Gesture, Operation, Payload, Session as Transfers, Slot},
+    wire::{
+        Message::{self, *},
+        channel,
+    },
+};
+use sumi_proto::{
+    Stamp,
+    window::admission::{Evidence, Purpose},
+};
+use sumi_rt::{
+    SIG_EXITED, channel_create, handle_duplicate, job_create, job_kill, job_list, process_info,
+    wait_one,
+};
+type Check<T> = Result<T, String>;
+fn until() -> u64 {
+    deadline_after(STARTUP)
+}
+struct Guard(OwnedHandle);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = job_kill(raw(&self.0));
+    }
+}
+struct Task {
+    _guard: Guard,
+    child: Child,
+    h: OwnedHandle,
+    owner: Owner,
+    stamp: Option<Stamp>,
+}
+impl Task {
+    fn start(view: Handle, parent: Handle, window: Option<OwnedHandle>) -> Check<Self> {
+        let program = if window.is_some() {
+            "/boot/bin/gallery"
+        } else {
+            "/boot/bin/windowprobe"
+        };
+        let limits = JobLimits {
+            frames: if window.is_some() { 2048 } else { 512 },
+            kernel_bytes: 3 << 20,
+            processes: 1,
+            threads: 2,
+            max_priority: 16,
+            ..JobLimits::UNLIMITED
+        };
+        let guard = Guard(own(job_create(parent, &limits, JOB_NEW_APP).map_err(err)?));
+        let j = raw(&guard.0);
+        let narrow =
+            own(ns::derive(view, &[], &[], quota_create(64).map_err(err)?, until()).map_err(err)?);
+        let (left, right) = channel_create().map_err(err)?;
+        let h = own(left);
+        let mut c = Command::new(program);
+        c.current_dir("/")
+            .env_clear()
+            .session(None)
+            .terminal(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .handle("ns", narrow)
+            .handle("exchange", own(right))
+            .job(own(handle_duplicate(j, JOB_RIGHTS).map_err(err)?));
+        if let Some(window) = window {
+            c.handle("window", window);
+        }
+        let child = c.spawn().map_err(|e| format!("spawn {program} {e}"))?;
+        let mut pids = [0; 2];
+        require(job_list(j, &mut pids).map_err(err)? == 1)?;
+        let p = process_info(j, pids[0]).map_err(err)?;
+        let owner = Owner {
+            uid: p.uid,
+            pid: p.pid,
+            app: p.app,
+        };
+        Ok(Self {
+            _guard: guard,
+            child,
+            h,
+            owner,
+            stamp: None,
+        })
+    }
+    fn send(&self, m: Message) -> Check<()> {
+        channel::send(raw(&self.h), &m).map_err(err)
+    }
+    fn recv(&mut self) -> Check<(Stamp, Message)> {
+        let (stamp, m) =
+            channel::receive(raw(&self.h), self.stamp, deadline_after(125_000_000_000)).map_err(
+                |e| {
+                    let _ = wait_one(
+                        Handle(self.child.process()),
+                        SIG_EXITED,
+                        deadline_after(50_000_000),
+                    );
+                    format!(
+                        "receive pid={} {e:?} exit={:?}",
+                        self.owner.pid,
+                        self.child.try_wait()
+                    )
+                },
+            )?;
+        require(Owner::from(&stamp) == self.owner)?;
+        self.stamp = Some(stamp);
+        Ok((stamp, m))
+    }
+    fn join(mut self) -> Check<()> {
+        wait_one(Handle(self.child.process()), SIG_EXITED, until()).map_err(err)?;
+        require(self.child.wait().map_err(err)?.success())
+    }
+}
+fn invoke(reader: &mut Task, route: &mut Route, app: &Task, lease: &Lease) -> Check<()> {
+    let active = || {
+        lease
+            .exchange(
+                Evidence {
+                    purpose: Purpose::Active,
+                    epoch: 0,
+                    serial: 0,
+                },
+                until(),
+            )
+            .map_err(err)
+    };
+    let (s, m) = reader.recv()?;
+    require(m == Inspect && route.inspect(&s).is_err())?;
+    reader.send(Denied)?;
+    route.update(true, true, false);
+    let (s, m) = reader.recv()?;
+    require(m == Inspect)?;
+    active()?;
+    reader.send(Publish(
+        Snapshot::decode(&route.inspect(&s).map_err(err)?).map_err(err)?,
+    ))?;
+    let (s, Invoke(q)) = reader.recv()? else {
+        return Err("missing invoke".into());
+    };
+    require(route.invoke(&s, q).is_err())?;
+    reader.send(Denied)?;
+    route.update(true, false, true);
+    let (s, m) = reader.recv()?;
+    require(m == Inspect && route.inspect(&s).is_err())?;
+    reader.send(Denied)?;
+    let (s, Invoke(q)) = reader.recv()? else {
+        return Err("missing approved action".into());
+    };
+    active()?;
+    let action = route.invoke(&s, q).map_err(err)?;
+    route.update(false, false, false);
+    app.send(Perform(action))
+}
+pub(super) fn exercise(log: Handle, view: Handle, parent: Handle) -> Check<()> {
+    let session = clock_get().max(1);
+    let path = format!("{}/editor-{session}", appd::policy::store::DIRECTORY);
+    fs::create_dir(&path).map_err(err)?;
+    let folder = || -> Check<_> {
+        Ok(own(ns::open(
+            view,
+            &path,
+            sumi_proto::dir::DIRECTORY,
+            until(),
+        )
+        .map_err(err)?
+        .0))
+    };
+    let original = format!("{path}/Draft.txt");
+    let result = format!("{path}/Copy.txt");
+    fs::write(&original, b"Sumi").map_err(err)?;
+    let (mut lease, endpoint) = Lease::reserve(view, until()).map_err(err)?;
+    let mut editor = Task::start(view, parent, Some(endpoint))?;
+    lease.bind(editor.owner, until()).map_err(err)?;
+    lease.scope(0, until()).map_err(err)?;
+    editor.send(Start(session))?;
+    let (generation, window) = lease.identity();
+    let surface = Surface {
+        session,
+        generation,
+        window,
+    };
+    let mut clipboard = Transfers::new(session, editor.owner.uid).map_err(err)?;
+    let mut offer = None;
+    let mut pending = None;
+    let mut saved = None;
+    let mut reader = None;
+    let mut authorised = false;
+    let mut synthetic = false;
+    let mut finished = false;
+    let mut revision = 0;
+    let mut last_text = None;
+    let mut last_focus = None;
+    loop {
+        let (stamp, m) = editor.recv()?;
+        let sender = authenticate(session, editor.owner, &stamp).map_err(err)?;
+        match m {
+            Publish(s) => {
+                require(s.surface == surface && s.revision > revision)?;
+                revision = s.revision;
+                let field = s
+                    .nodes
+                    .iter()
+                    .find(|n| n.role == Role::Field)
+                    .ok_or("no field")?;
+                let text = field.value.as_deref().ok_or("missing value")?;
+                let focus = s.nodes.iter().find(|n| n.focused).map(|n| n.id);
+                if focus != last_focus {
+                    last_focus = focus;
+                    if s.nodes.iter().any(|n| n.focused && n.label == "Open") {
+                        let _ = debug_write(log, "editor tab focused Open");
+                    }
+                    if field.focused {
+                        let _ = debug_write(log, "editor field focused");
+                    }
+                }
+                if last_text.as_deref() != Some(text) {
+                    last_text = Some(text.to_owned());
+                    let _ =
+                        debug_format(log, format_args!("editor published {} bytes", text.len()));
+                }
+                if !finished
+                    && !synthetic
+                    && saved.as_ref().is_some_and(|body: &String| body != text)
+                    && s.nodes
+                        .iter()
+                        .any(|n| n.role == Role::Button && n.label == "Save" && n.enabled)
+                {
+                    let mut assist = Task::start(view, parent, None)?;
+                    let mut route = Route::new(surface, editor.owner, assist.owner).map_err(err)?;
+                    route.update(true, false, true);
+                    route.publish(&stamp, s).map_err(err)?;
+                    // Revoke inspection until it is expressly granted. The first call
+                    // is denied even though an up-to-date snapshot exists.
+                    assist.send(Start(session))?;
+                    invoke(&mut assist, &mut route, &editor, &lease)?;
+                    reader = Some(assist);
+                    synthetic = true;
+                    authorised = true;
+                    let _ = debug_write(log, "scoped reader invoked Save without input access");
+                }
+            }
+            Ready => {
+                let _ = debug_write(log, "editor ready");
+            }
+            Input(q) => {
+                lease
+                    .exchange(q, until())
+                    .map_err(|e| format!("evidence {:?} {e:?}", q.purpose))?;
+                match q.purpose {
+                    Purpose::Open => {
+                        if let Some(f) =
+                            browse(view, raw(&folder()?), "org.sumi.editor").map_err(err)?
+                        {
+                            let bytes =
+                                sumi_rt::file::read_all(raw(&f), 4096, until()).map_err(err)?;
+                            let text = String::from_utf8(bytes).map_err(err)?;
+                            if text.chars().any(char::is_control) {
+                                editor.send(Denied)?
+                            } else {
+                                editor.send(Document(text))?
+                            }
+                        } else {
+                            editor.send(Cancelled)?
+                        }
+                    }
+                    Purpose::SaveAs => authorised = true,
+                    Purpose::Copy | Purpose::Cut => {
+                        let o = clipboard
+                            .offer(sender, Slot::Clipboard, vec![Format::Text], false)
+                            .map_err(err)?;
+                        offer = Some(o);
+                        editor.send(Offered(o.serial))?;
+                        let _ = debug_write(log, "editor offered text lazily");
+                    }
+                    Purpose::Paste => {
+                        require(lease.exchange(q, until()).is_err())?;
+                        clipboard
+                            .gesture(sender, Gesture::Paste, clock_get())
+                            .map_err(err)?;
+                        let t = clipboard
+                            .request(
+                                sender,
+                                offer.ok_or("no offer")?,
+                                Format::Text,
+                                Operation::Copy,
+                                clock_get(),
+                            )
+                            .map_err(err)?;
+                        require(clipboard.fetch(t).map_err(err)?.0 == sender)?;
+                        pending = Some(t);
+                        editor.send(Fetch(t.serial))?;
+                    }
+                    _ => editor.send(Denied)?,
+                }
+            }
+            Data(serial, data) => {
+                let t = pending.ok_or("no fetch")?;
+                require(t.serial == serial)?;
+                let delivery = clipboard
+                    .deliver(
+                        sender,
+                        t,
+                        Payload::<()>::Bytes(data.into_bytes()),
+                        clock_get(),
+                    )
+                    .map_err(err)?;
+                require(delivery.destination == sender)?;
+                let Payload::Bytes(bytes) = delivery.payload else {
+                    return Err("wrong type".into());
+                };
+                editor.send(Insert(serial, String::from_utf8(bytes).map_err(err)?))?;
+            }
+            Accepted(serial) => {
+                let t = pending.take().ok_or("no delivery")?;
+                require(t.serial == serial)?;
+                clipboard
+                    .finish(sender, t, true, clock_get())
+                    .map_err(err)?;
+                let _ = debug_write(log, "editor pasted and refused replay");
+            }
+            Save(text) if authorised => {
+                authorised = false;
+                require(text.len() <= 4096)?;
+                let Some(mut tx) =
+                    SaveAs::begin(view, folder()?, "org.sumi.editor", "Copy.txt", text.len())
+                        .map_err(err)?
+                else {
+                    editor.send(Cancelled)?;
+                    continue;
+                };
+                tx.write(text.as_bytes()).map_err(err)?;
+                tx.commit().map_err(err)?;
+                require(fs::read_to_string(&result).map_err(err)? == text)?;
+                saved = Some(text);
+                editor.send(Saved)?;
+                if !synthetic {
+                    let _ = debug_write(log, "keyboard save verified on Kura");
+                }
+            }
+            Applied if synthetic => {
+                let mut r = reader.take().ok_or("reader missing")?;
+                r.send(Applied)?;
+                require(r.recv()?.1 == End)?;
+                r.join()?;
+                finished = true;
+                let _ = debug_write(log, "semantic save verified on Kura");
+            }
+            End => break,
+            _ => return Err("unexpected exchange packet".into()),
+        }
+    }
+    editor.join()?;
+    clipboard.logout();
+    lease.release(until()).map_err(err)?;
+    require(
+        finished
+            && fs::read(&result).map_err(err)? == b"ink."
+            && fs::read(&original).map_err(err)? == b"Sumi",
+    )?;
+    for f in [original, result] {
+        fs::remove_file(f).map_err(err)?
+    }
+    fs::remove_dir(path).map_err(err)?;
+    let _ = debug_write(log, "editor and reader jobs drained");
+    Ok(())
+}

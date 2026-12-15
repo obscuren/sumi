@@ -237,7 +237,7 @@ pub fn draw(
             p,
             h as i32 - 44,
             iw,
-            "1   Normal       2   Double size       C   Change language and accent       F4   Close",
+            "1   Normal      2   Double size      C   Language and accent      W   Controls      F4   Close",
             Face::Ui,
             t.ui_size,
             ink,

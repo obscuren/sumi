@@ -128,6 +128,7 @@ pub(super) fn check(
     let png = format!("screendump {} -f png", dir.join("desk.png").display());
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
+    let editor = format!("screendump {} -f png", dir.join("editor.png").display());
     let review = format!("screendump {} -f png", dir.join("consent.png").display());
     let restored = format!("screendump {} -f png", dir.join("restored.png").display());
     let app_paths =
@@ -158,6 +159,7 @@ pub(super) fn check(
         "screendump {} -f png",
         dir.join("window-menu.png").display()
     );
+    let controls = format!("screendump {} -f png", dir.join("controls.png").display());
     let gallery_paths =
         ["gallery", "gallery-nl", "gallery-2x"].map(|s| dir.join(format!("{s}.ppm")));
     let gallery_shots = gallery_paths
@@ -607,7 +609,7 @@ pub(super) fn check(
         layers::steps(&mut steps, &layer_shots);
         policy::steps(&mut steps, &policy_shots, large, &menu);
         extensions::steps(&mut steps, &extension_shots);
-        gallery::steps(&mut steps, &gallery_shots, &gallery_png);
+        gallery::steps(&mut steps, &gallery_shots, &gallery_png, &controls);
         steps.extend([
             Await {
                 tag: "appd",
@@ -778,6 +780,95 @@ pub(super) fn check(
             Expect {
                 tag: "appd",
                 text: "confirmed replacement passed",
+            },
+            Expect {
+                tag: "appd",
+                text: "editor ready",
+            },
+            Monitor("sendkey tab"),
+            Expect {
+                tag: "appd",
+                text: "editor tab focused Open",
+            },
+            Monitor("sendkey shift-tab"),
+            Expect {
+                tag: "appd",
+                text: "editor field focused",
+            },
+            Monitor("sendkey meta_l-o"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey 1"),
+            Expect {
+                tag: "appd",
+                text: "editor published 4 bytes",
+            },
+            Monitor("sendkey meta_l-a"),
+            Pause(180),
+            Monitor("sendkey meta_l-c"),
+            Expect {
+                tag: "appd",
+                text: "editor offered text lazily",
+            },
+            Pause(150),
+            Monitor("sendkey right"),
+            Pause(180),
+            Monitor("sendkey meta_l-v"),
+            Expect {
+                tag: "appd",
+                text: "editor pasted and refused replay",
+            },
+            Expect {
+                tag: "appd",
+                text: "editor published 8 bytes",
+            },
+            Monitor("sendkey meta_l-a"),
+            Pause(150),
+            Monitor("sendkey i"),
+            Pause(150),
+            Monitor("sendkey n"),
+            Pause(150),
+            Monitor("sendkey k"),
+            Expect {
+                tag: "appd",
+                text: "editor published 3 bytes",
+            },
+            Monitor(&editor),
+            Monitor("sendkey meta_l-s"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey s"),
+            Expect {
+                tag: "appd",
+                text: "keyboard save verified on Kura",
+            },
+            Pause(300),
+            Monitor("sendkey dot"),
+            Expect {
+                tag: "appd",
+                text: "scoped reader invoked Save without input access",
+            },
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Pause(150),
+            Monitor("sendkey r"),
+            Expect {
+                tag: "appd",
+                text: "semantic save verified on Kura",
+            },
+            Pause(200),
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "appd",
+                text: "editor and reader jobs drained",
             },
             Expect {
                 tag: "appd",

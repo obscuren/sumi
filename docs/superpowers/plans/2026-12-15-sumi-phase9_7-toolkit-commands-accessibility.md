@@ -96,7 +96,7 @@ has 21 pre-existing unused guest definitions. Both guest builds passed.
 
 ## C. Access and exchange
 
-1. [ ] Test and implement bounded semantic trees with password redaction,
+1. [x] Test and implement bounded semantic trees with password redaction,
    revisions, independent read and invoke grants, synthetic origin and stale
    action rejection. Exercise real channel boundaries before enabling them.
 2. [ ] Test and implement lazy session offers, primary selection preference,
@@ -132,13 +132,57 @@ SX01. It carries UTF-8 data. Other types remain model-only.
 
 ## D. Guest and review
 
-1. [ ] Exercise the gallery and editor as independent Sumi jobs in the
+1. [x] Exercise the gallery and editor as independent Sumi jobs in the
    desktop image. Capture keyboard traversal and real open, edit and save.
    Verify the on-disk result and invoke Save from the scoped semantic test
    client. Retain the protected picker and console checks.
 2. [ ] Run host, Clippy, release builds, the two resolutions and the full
    four-job suite. Check memory peaks and document any remaining integration
    limits in the master and invariant ledger. Commit stage close.
+
+D1 runs the test editor and its reader as two direct application jobs.
+The editor shares the gallery executable and uses the explicit
+`sumi-app` dispatcher. Its file view is empty. The reader shares the
+probe executable, with no window, document or physical input endpoint.
+It first fails inspection, then finds Save by role and name, fails
+invocation with inspection only, loses inspection and finally invokes
+Save. The test issuer models those grant changes on private channels.
+The protected display owns both save confirmations. No test grant is
+issued by the ordinary session launcher.
+
+The keyboard case opens Draft.txt through the protected picker. Super+A,
+Super+C, Right and Super+V exercise a lazy text offer and single-use paste
+in the editor. Super+A and typing replace the contents. Super+S writes
+the copy. A later edit and the reader's Save replace it. Verify the
+exact original and final Kura bytes. F4 closes the clean document.
+The test document is a single line of at most 4096 bytes. The browser
+and publication service have independent limits. This case does not
+grant a general directory to the editor. The gallery's W page adds
+fields, a list, a menu, enabled and disabled buttons and Tab traversal.
+
+The first guest found that initial focus can precede mapping. Enable
+text only after the first presented frame. A protected picker may
+suspend the seat while an application is about to submit. A live
+connection refusing that frame waits for the next redraw. Both the
+application and the protected display are checked during the same
+automated desktop run.
+
+A size-optimised release profile for the three test clients recovered
+97 root frames on the initial editor build. The isolated controller
+budget is now 5120 frames, with 2304 for the issuer and its children.
+The combined budget and the normal image are unchanged.
+
+The release review still needs real policy and session wiring for
+assistive grants, cross-application offers, primary selection, drag
+and drop and handle-based file transfers. Leave those operations
+unadvertised until each enforcing endpoint is active. The host model
+checks destination death after acceptance, cancelled moves, timeout,
+replacement and logout. The current guest wire supports text.
+
+The two guest sizes and their reboots passed. After reviewing the
+captures, tightened Cut to wait for offer acceptance and an unchanged
+selection and refused publication to a scope with neither right. Both
+have focused tests. Include these changes in the D2 regression.
 
 ## Failure and rollback
 

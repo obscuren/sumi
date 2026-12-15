@@ -28,6 +28,40 @@ fn clipboard_is_bound_to_the_actual_physical_operation() {
     k.exchange(q, 21).unwrap();
     assert!(k.exchange(q, 22).is_err());
 }
+#[test]
+fn keyboard_confirmation_can_only_open_the_trusted_chooser() {
+    use admission::{Evidence, Purpose::*};
+    let mut k = Keyboard::default();
+    let q = Evidence {
+        purpose: Open,
+        epoch: 1,
+        serial: 1,
+    };
+    k.issue(1, 11, &[key(0x28, 1, 0)]).unwrap();
+    assert!(
+        k.exchange(
+            Evidence {
+                purpose: Paste,
+                ..q
+            },
+            12
+        )
+        .is_err()
+    );
+    k.exchange(q, 12).unwrap();
+    assert!(
+        k.exchange(
+            Evidence {
+                purpose: SaveAs,
+                ..q
+            },
+            13
+        )
+        .is_err()
+    );
+    k.issue(1, 14, &[key(4, 1, 0)]).unwrap();
+    assert!(k.exchange(Evidence { serial: 2, ..q }, 15).is_err());
+}
 fn key(code: u16, value: i32, mods: u16) -> LocalInput {
     LocalInput {
         kind: KEY,
