@@ -73,8 +73,21 @@ fn appearance_changes_wait_for_the_previous_lease_and_keep_custom_pixels() {
     let next = d.paint(&l, &mut pixels).unwrap().unwrap();
     assert_ne!(pixels, frozen);
     assert_eq!(pixels[50 * 403 + 64], 0x102030);
+    d.retain_appearance(&l, Some(72));
+    assert_eq!(d.appearance, Some((72, 2)));
     ack(&mut d, next, true);
     assert!(d.paint(&l, &mut pixels).unwrap().is_none());
+    d.retain_appearance(&l, None);
+    assert!(d.appearance.is_none());
+    assert_eq!(
+        d.scene.as_ref().unwrap().theme,
+        sumi_gfx::appearance::Theme::SYSTEM
+    );
+    assert!(d.appearance(
+        &l,
+        73,
+        &sumi_gfx::appearance::Appearance::new(73).snapshot()
+    ));
 }
 #[test]
 fn cover_and_uncover_do_not_lose_content_or_touch_the_frozen_copy() {

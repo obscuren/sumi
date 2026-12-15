@@ -246,6 +246,7 @@ struct Part {
     _peer: Option<OwnedHandle>,
 }
 pub(super) struct Desktop {
+    appearance: String,
     console: Option<(u64, Listener)>,
     attempts: Option<reopen::Attempts>,
     pub(super) entry: Entry,
@@ -294,6 +295,7 @@ pub(crate) fn serve(
         let _ = send(login, Login::signal(Kind::Refused, 10));
     })?;
     d.desktop = Some(Desktop {
+        appearance: appd::settings::appearance(std::path::Path::new(&env("HOME")?)),
         console: None,
         attempts: None,
         entry,
@@ -349,7 +351,9 @@ impl Driver {
         .map_err(|_| Error::AccessDenied)?);
         let (left, right) = pair()?;
         let mut cmd = Command::new("/boot/bin/sumi-shell");
+        let appearance = &self.desktop.as_ref().ok_or(Error::Invalid)?.appearance;
         cmd.env_clear()
+            .env("SUMI_APPEARANCE", appearance)
             .current_dir("/")
             .session(None)
             .terminal(0)
@@ -383,6 +387,9 @@ impl Driver {
             app: p.app,
         };
         let lease = Lease::component(self.view, raw(&left), owner, c, deadline_after(STARTUP))?;
+        if c == Component::Panel {
+            lease.appearance(appearance, deadline_after(STARTUP))?;
+        }
         let peer = match c {
             Component::Panel => {
                 let panel = Panel {

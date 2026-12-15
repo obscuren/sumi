@@ -5,6 +5,22 @@ pub struct Settings {
     pub primary: bool,
     pub reopen: bool,
 }
+/// Take one bounded snapshot per authenticated login. No component
+/// receives a directory handle or unparsed home data.
+pub fn appearance(home: &std::path::Path) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    if std::fs::File::open(home.join(".sumi-appearance"))
+        .and_then(|f| f.take(1025).read_to_string(&mut text))
+        .is_ok()
+        && sumi_gfx::appearance::Appearance::new(1)
+            .update(1, 2, &text)
+            .is_ok()
+    {
+        return text;
+    }
+    String::new()
+}
 impl Settings {
     pub fn parse(b: &[u8]) -> Option<Self> {
         if b.len() > 4096 {

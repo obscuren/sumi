@@ -583,6 +583,22 @@ approval, removal, replacement, lock and an unsuccessful relaunch after
 unlock. Console exit and desktop job drain completed. The display tests
 also exercise another user, stale replies and input before paint.
 
+### D7 evidence
+
+At login appd reads at most 1,025 bytes of `~/.sumi-appearance`.
+The same parser as the drawing API validates the complete file before
+passing settings to the four shell roles. They have no home directory
+handle. Only the authenticated owner of the panel lease can publish the
+same settings to the compositor. Removing the panel clears its palette.
+Missing, invalid or oversized settings select the system defaults.
+The protected login and administrator interface keep their own style.
+
+Both sizes compared the seal pixels before logout, after reboot with a
+custom value and after a malformed preference on the next login. The
+compositor tests cover a pending frame during theme change, stale and
+repeated updates and restoring the system appearance on lease loss.
+This is a login snapshot. Live file notifications need storage watches.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

@@ -9,6 +9,7 @@ publish = false
 desktop-tests = ["dep:sumi-config"]
 
 [dependencies]
+sumi-gfx = { path = "../sumi-gfx" }
 sumi-config = { path = "../../crates/sumi-config", optional = true }
 sumi-exchange = { path = "../sumi-exchange" }
 blake3 = { version = "=1.8.7", default-features = false, features = ["pure", "no_sse2", "no_sse41", "no_avx2", "no_avx512"] }

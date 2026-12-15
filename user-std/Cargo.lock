@@ -54,6 +54,7 @@ dependencies = [
  "sumi-bundle",
  "sumi-config",
  "sumi-exchange",
+ "sumi-gfx",
  "sumi-proto",
  "sumi-rt",
 ]

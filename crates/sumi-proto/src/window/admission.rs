@@ -86,6 +86,27 @@ pub const CONFIRM: u32 = 0x1315;
 /// Verify a live bound surface. A physical operation consumes the original
 /// gesture in exactly the same slot as activation and optional access.
 pub const EXCHANGE: u32 = 0x1316;
+/// Private issuer request. Only the bound panel's owner can publish this
+/// session's validated, bounded appearance file once per panel launch.
+pub const APPEARANCE: u32 = 0x1319;
+pub fn appearance_request(b: &[u8]) -> Result<(Binding, &str), Status> {
+    if !(52..=1076).contains(&b.len()) {
+        return Err(BAD_MESSAGE);
+    }
+    let h = Header::decode(b)?;
+    if h.ordinal != APPEARANCE || h.flags != 0 || h.status != 0 || h.txid == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let binding = Binding::decode(&b[..52])?;
+    if binding.pid == 0 || binding.app == 0 || binding.launch == 0 || binding.generation == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let text = core::str::from_utf8(&b[52..]).map_err(|_| BAD_MESSAGE)?;
+    if text.contains('\0') {
+        return Err(BAD_MESSAGE);
+    }
+    Ok((binding, text))
+}
 #[repr(u16)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Purpose {
@@ -170,6 +191,30 @@ pub fn parse_proof(bytes: &[u8]) -> Result<(Binding, Request), Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn appearance_is_bound_and_bounded() {
+        let binding = Binding {
+            uid: 7,
+            app: 2,
+            pid: 3,
+            generation: 4,
+            launch: 5,
+        };
+        let mut h = Header::new(APPEARANCE);
+        let mut b = [b'a'; 1077];
+        b[..52].copy_from_slice(&binding.encode(h));
+        assert!(appearance_request(&b[..52]).is_err());
+        h.txid = 1;
+        b[..52].copy_from_slice(&binding.encode(h));
+        assert_eq!(appearance_request(&b[..52]), Ok((binding, "")));
+        assert!(appearance_request(&b[..1076]).is_ok());
+        assert!(appearance_request(&b).is_err());
+        for v in [0, 255] {
+            b[52] = v;
+            assert!(appearance_request(&b[..53]).is_err());
+        }
+        assert!(appearance_request(&b[..51]).is_err());
+    }
     #[test]
     fn optional_access_requires_a_gesture_and_one_reply_channel() {
         let mut b = [0; Request::SIZE];

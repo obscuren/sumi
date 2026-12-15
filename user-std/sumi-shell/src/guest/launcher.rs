@@ -95,7 +95,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let mut model = Launcher::default();
     model.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
     let mut text = Text::default();
-    let style = Appearance::new(generation).snapshot();
+    let style = session_appearance(generation);
     let mut config = None;
     let mut armed = false;
     let mut bound = false;

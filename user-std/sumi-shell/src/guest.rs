@@ -25,6 +25,16 @@ use sumi_window::{Event, Window};
 type Result<T> = std::result::Result<T, Status>;
 const SECOND: u64 = 1_000_000_000;
 
+fn session_appearance(generation: u64) -> std::rc::Rc<sumi_gfx::appearance::Snapshot> {
+    Appearance::load(
+        generation,
+        std::env::var("SUMI_APPEARANCE")
+            .ok()
+            .as_deref()
+            .map(str::as_bytes),
+    )
+    .snapshot()
+}
 struct Clock {
     epoch: i64,
     zone: sumi_tz::Rule,
@@ -69,7 +79,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     bar.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
     let mut launch_serial = 0u64;
     let mut text = Text::default();
-    let style = Appearance::new(generation).snapshot();
+    let style = session_appearance(generation);
     let mut config: Option<Configure> = None;
     let mut layout = None;
     let mut pending = None;

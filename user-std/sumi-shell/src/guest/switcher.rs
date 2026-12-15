@@ -26,7 +26,7 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
     let mut model = Switcher::default();
     let mut bar = Bar::new(generation);
     let mut text = Text::default();
-    let theme = Appearance::new(generation).snapshot();
+    let theme = session_appearance(generation);
     let mut config = None;
     let mut showing = false;
     let mut watching = false;

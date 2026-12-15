@@ -153,6 +153,8 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
         Monitor(&terminal),
         Type("echo primary=on > .sumi-desktop\n"),
         Type("echo reopen=on >> .sumi-desktop\n"),
+        Pause(300),
+        Type("echo seal=972921 > .sumi-appearance\n"),
         Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),

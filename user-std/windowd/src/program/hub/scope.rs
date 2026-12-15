@@ -5,6 +5,7 @@ mod placement;
 use sumi_proto::app::consent as rights;
 use sumi_proto::window::desktop;
 pub(crate) struct Dispatch<'a> {
+    pub layout: &'a AttachedDesktop,
     pub hub: &'a mut Hub,
     pub desk: &'a mut Desk,
 }
@@ -22,6 +23,29 @@ fn grant(mask: u16) -> windowd::observe::Grants {
     g
 }
 impl Dispatch<'_> {
+    fn set_appearance(&mut self, conn: u64, b: &[u8], info: &MsgInfo) -> Result<(), Status> {
+        let (binding, text) = sumi_proto::window::admission::appearance_request(b)?;
+        if info.handles != 0
+            || self.hub.brokers.get(&conn) != Some(&info.stamp)
+            || !self.hub.slots.iter().any(|s| {
+                s.owner == conn
+                    && s.component == Some(Component::Panel)
+                    && s.binding == binding
+                    && s.client.is_some()
+            })
+        {
+            return Err(from_error(Error::AccessDenied));
+        }
+        let mut a = sumi_gfx::appearance::Appearance::new(binding.launch);
+        a.update(binding.launch, 2, text).map_err(|_| BAD_MESSAGE)?;
+        if !self
+            .desk
+            .appearance(self.layout, binding.launch, &a.snapshot())
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(())
+    }
     fn scope(&mut self, conn: u64, h: Header, b: &[u8], info: &MsgInfo) -> Result<(), Status> {
         if h.txid == 0
             || h.status != OK
@@ -100,6 +124,15 @@ impl Handler for Dispatch<'_> {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
+        if let Ok(h) = Header::decode(b)
+            && h.ordinal == sumi_proto::window::admission::APPEARANCE
+        {
+            for &end in handles {
+                let _ = handle_close(end);
+            }
+            let status = self.set_appearance(conn, b, info).err().unwrap_or(OK);
+            return (h.txid != 0).then(|| Reply::status(&h, status));
+        }
         use sumi_proto::window::placement::{READ, RESTORE};
         if let Ok(h) = Header::decode(b)
             && matches!(h.ordinal, READ | RESTORE)

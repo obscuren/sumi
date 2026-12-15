@@ -116,6 +116,7 @@ fn run(
                 &p,
                 &mut hub::Dispatch {
                     hub: &mut hub,
+                    layout: &layout,
                     desk: &mut desk,
                 },
             ),

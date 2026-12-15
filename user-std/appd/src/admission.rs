@@ -147,6 +147,15 @@ impl Lease {
             endpoint.ok_or(Error::Invalid)?,
         ))
     }
+    pub fn appearance(&self, text: &str, until: u64) -> Result<(), Error> {
+        use sumi_proto::window::admission::APPEARANCE;
+        if text.len() > 1024 {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = self.binding.encode(Header::new(APPEARANCE)).to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+        self.update(&mut bytes, APPEARANCE, until)
+    }
     pub fn placement(&self, until: u64) -> Result<crate::checkpoint::Placement, Error> {
         use sumi_proto::window::placement::{Placement, READ, SIZE};
         let mut req = self.binding.encode(Header::new(READ));

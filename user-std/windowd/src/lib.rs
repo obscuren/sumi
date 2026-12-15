@@ -180,6 +180,18 @@ impl Desk {
             s.focused = false;
         }
     }
+    /// Panel leases are global and never reused in this compositor. Drop
+    /// the previous palette before a new issuer can publish its own.
+    pub fn retain_appearance(&mut self, layout: &AttachedDesktop, panel: Option<u64>) {
+        if let Some((id, _)) = self.appearance
+            && Some(id) != panel
+        {
+            self.appearance = None;
+            let defaults = sumi_gfx::appearance::Appearance::new(id);
+            self.appearance(layout, id, &defaults.snapshot());
+            self.appearance = None;
+        }
+    }
     /// Called only by the session adapter. A transition updates the pending
     /// scene while an already submitted frame keeps its exact old pixels.
     pub fn appearance(

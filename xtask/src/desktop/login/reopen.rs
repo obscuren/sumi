@@ -10,6 +10,7 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
     let shot = |f: &str| format!("screendump {}", dir.join(f).display());
     let choice = format!("{} -f png", shot("console-access.png"));
     let direct = format!("{} -f png", shot("console-client.png"));
+    let reset = shot("default-appearance.ppm");
     let first = shot("restored.ppm");
     let other = shot("switched.ppm");
     let image = format!("{} -f png", shot("restored.png"));
@@ -49,6 +50,8 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
             Pause(650),
             Monitor(&other),
             Type("echo reopen=off > .sumi-desktop\n"),
+            Pause(300),
+            Type("echo invalid > .sumi-appearance\n"),
             Pause(450),
             Monitor("sendkey ctrl-alt-q"),
             Expect {
@@ -83,6 +86,7 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
                 text: "size=632x",
             },
             Pause(1300),
+            Monitor(&reset),
             // A console with no authenticated user cannot be selected.
             Monitor("sendkey ctrl-alt-g"),
             Expect {
@@ -243,6 +247,15 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
     let load = |name: &str| std::fs::read(dir.join(name)).map_err(|e| e.to_string());
     let before = load("separate.ppm")?;
     let (w, h, p) = qemu::ppm(&before)?;
+    let seal = |px: &[u8]| {
+        let at = 3 * ((h - 30 + 21) * w + 26);
+        [px[at], px[at + 1], px[at + 2]]
+    };
+    let default = load("default-appearance.ppm")?;
+    let (dw, dh, frame) = qemu::ppm(&default)?;
+    if (dw, dh) != (w, h) || seal(frame) != seal(p) || seal(frame) == [0x97, 0x29, 0x21] {
+        return Err("invalid appearance did not restore the system seal".into());
+    }
     let mut normal = false;
     let mut snapped = false;
     for name in ["restored.ppm", "switched.ppm"] {
@@ -250,6 +263,9 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
         let (width, height, px) = qemu::ppm(&data)?;
         if (width, height) != (w, h) {
             return Err("restore resolution changed".into());
+        }
+        if seal(px) != [0x97, 0x29, 0x21] {
+            return Err(format!("session seal was {:?}", seal(px)));
         }
         let prompt = |x: usize, y: usize| {
             (0..19).all(|row| {

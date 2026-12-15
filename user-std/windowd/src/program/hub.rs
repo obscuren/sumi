@@ -661,6 +661,12 @@ impl Hub {
             for id in self.erase.drain(..) {
                 desk.remove_surface(id);
             }
+            let panel = self
+                .slots
+                .iter()
+                .find(|s| s.component == Some(Component::Panel) && s.client.is_some())
+                .map(|s| s.binding.launch);
+            desk.retain_appearance(layout, panel);
             desk.reflow(layout);
             self.apply(|c| c.sync(desk, state));
             if self.erase.is_empty() {

@@ -26,7 +26,7 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
         app.default_action(&e);
     }
     w.role(TRAY, CLOCK + 8, 0)?;
-    let style = Appearance::new(generation).snapshot();
+    let style = session_appearance(generation);
     let mut text = Text::default();
     let mut config = None;
     let mut state = Tray::default();
