@@ -4,6 +4,7 @@ mod actions;
 mod documents;
 mod editor;
 mod ending;
+pub(super) mod terminal;
 mod trigger;
 use super::guest::*;
 use appd::{Outcome, Profile, STARTUP};

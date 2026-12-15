@@ -1,0 +1,388 @@
+//! One port multiplexes the window, lifecycle, clipboard, child process
+//! and all terminal streams. Each channel has exactly one reader.
+use consoled::session::{JOB_KEYS, KEY_SESSION, Tty};
+use std::{
+    os::sumi::{
+        handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+        process::{ChildExt, CommandExt},
+        startup,
+    },
+    process::{Child, Command, Stdio},
+};
+use sumi_app::{
+    Dispatcher,
+    activation::{Connection, Incoming},
+};
+use sumi_exchange::wire::{Message, channel};
+use sumi_proto::{
+    UNAVAILABLE,
+    app::{Intent, Reply},
+    window::{
+        admission::{Evidence, Purpose},
+        *,
+    },
+};
+use sumi_rt::{
+    Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, clock_get, deadline_after,
+    handle_duplicate, job_kill, port_create, port_wait, wait_async,
+};
+use sumi_window::{Event, Window};
+use suzuri::{Pane, Shortcut};
+const WINDOW: u64 = 1;
+const APP: u64 = 3;
+const CHILD: u64 = 4;
+const CLIP: u64 = 5;
+const BLINK: u64 = 530_000_000;
+const WAIT: u64 = 10_000_000_000;
+fn bad<T>(_: T) -> Error {
+    Error::Invalid
+}
+fn raw(h: &OwnedHandle) -> Handle {
+    Handle(h.as_raw_handle())
+}
+fn own(h: Handle) -> OwnedHandle {
+    // SAFETY: caller transfers a freshly returned live handle.
+    unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+fn take(name: &str) -> Result<OwnedHandle, Error> {
+    startup::take(name).ok_or(Error::Invalid)
+}
+
+struct Shell {
+    job: OwnedHandle,
+    child: Child,
+}
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = job_kill(raw(&self.job));
+    }
+}
+impl Shell {
+    fn launch(tty: &mut Tty) -> Result<Self, Error> {
+        let job = take("shell-job")?;
+        let dup = || handle_duplicate(raw(&job), sumi_abi::JOB_RIGHTS).map(own);
+        let (n, ends) = tty.shell().map_err(bad)?;
+        let [session, input, output, error, command] = ends.map(own);
+        let mut cmd = Command::new("/bin/fude");
+        let home = std::env::var("HOME").map_err(bad)?;
+        cmd.current_dir(home)
+            .env("SUMI_TTY_JOB", n.to_string())
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("SHELL", "/bin/fude")
+            .env("PATH", "/bin")
+            .env("EDITOR", "kibi")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .terminal(0b111)
+            .session(None)
+            .handle("tty", session)
+            .handle("tty:job", command)
+            .handle("fd:0", input)
+            .handle("fd:1", output)
+            .handle("fd:2", error)
+            .handle("job", dup()?)
+            .job(dup()?);
+        let child = cmd.spawn().map_err(bad)?;
+        let shell = Self { job, child };
+        wait_async(Handle(shell.child.process()), SIG_EXITED, tty.port, CHILD)?;
+        Ok(shell)
+    }
+}
+
+struct Clipboard {
+    channel: OwnedHandle,
+    issuer: sumi_proto::Stamp,
+    action: Option<Shortcut>,
+    offer: Option<String>,
+    proposed: Option<String>,
+    paste: Option<u64>,
+}
+impl Clipboard {
+    fn new(session: u64) -> Result<Self, Error> {
+        let h = take("exchange")?;
+        let (issuer, m) = channel::receive(raw(&h), None, deadline_after(WAIT)).map_err(bad)?;
+        if m != Message::Start(session) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(Self {
+            channel: h,
+            issuer,
+            action: None,
+            offer: None,
+            proposed: None,
+            paste: None,
+        })
+    }
+    fn send(&self, m: Message) -> Result<(), Error> {
+        channel::send(raw(&self.channel), &m).map_err(bad)
+    }
+    fn gesture(&mut self, g: Gesture, p: &Pane, tty: &Tty) -> Result<(), Error> {
+        let purpose = match self.action.take() {
+            Some(Shortcut::Copy) if self.proposed.is_none() => {
+                let Some(text) = p.selected(&tty.term) else {
+                    return Ok(());
+                };
+                self.proposed = Some(text);
+                Purpose::Copy
+            }
+            Some(Shortcut::Paste) if self.paste.is_none() => {
+                self.paste = Some(g.epoch);
+                Purpose::Paste
+            }
+            _ => return Ok(()),
+        };
+        self.send(Message::Input(Evidence {
+            purpose,
+            epoch: g.epoch,
+            serial: g.serial,
+        }))
+    }
+    fn receive(&mut self, focus: Option<u64>, p: &mut Pane, tty: &mut Tty) -> Result<(), Error> {
+        use Message::*;
+        let (_, m) = channel::receive(raw(&self.channel), Some(self.issuer), deadline_after(WAIT))
+            .map_err(bad)?;
+        match m {
+            Fetch(id) => {
+                if let Some(s) = &self.offer {
+                    self.send(Data(id, s.clone()))?
+                } else {
+                    self.send(Denied)?
+                }
+            }
+            Offered(_) => self.offer = self.proposed.take(),
+            Insert(id, s) => {
+                if self.paste.take().is_some_and(|epoch| Some(epoch) == focus)
+                    && let Some(out) = p.paste(&mut tty.term, &mut tty.jobs, &s)
+                {
+                    tty.apply(out);
+                    self.send(Accepted(id))?
+                } else {
+                    self.send(Cancelled)?
+                }
+            }
+            Cancelled | Denied => {
+                self.paste = None;
+                self.proposed = None
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(())
+    }
+}
+fn arm(h: Handle, port: Handle, key: u64) -> Result<(), Error> {
+    wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, key)
+}
+
+pub fn run() -> Result<(), Error> {
+    let (mut connection, mut start) =
+        Connection::start(take("application")?, 0, deadline_after(WAIT))?;
+    let mut clip = Clipboard::new(start.generation)?;
+    let mut win = Window::connect_ordered(
+        Handle(take("window")?.into_raw_handle()),
+        "Suzuri",
+        720,
+        440,
+    )
+    .map_err(bad)?;
+    start.window = win.identity().1;
+    let mut app = Dispatcher::<()>::new(start);
+    while let Some(e) = app.poll() {
+        app.default_action(&e)
+    }
+    let port = own(port_create()?);
+    let port = raw(&port);
+    let (mut pane, term) = Pane::new(720, 440).map_err(bad)?;
+    let mut tty = Tty::new(port, term, pane.cell_size(), None, false);
+    let _shell = Shell::launch(&mut tty)?;
+    let mut serial = None;
+    let mut focus = None;
+    let mut ready = false;
+    let mut visible = false;
+    let mut arm_window = true;
+    let mut blink = true;
+    let mut next = deadline_after(BLINK);
+    let mut receive = false;
+    let mut scale = 1;
+    arm(raw(&clip.channel), port, CLIP)?;
+    loop {
+        while let Some(e) = win.poll().map_err(bad)? {
+            match e {
+                Event::Configure(c) => {
+                    app.configured(&c);
+                    scale = i32::from(c.scale);
+                    if let Some(size) = pane
+                        .resize(
+                            &mut tty.term,
+                            c.width * u32::from(c.scale),
+                            c.height * u32::from(c.scale),
+                        )
+                        .map_err(bad)?
+                    {
+                        tty.send_resized(size)
+                    }
+                    serial = Some(c.serial);
+                    pane.invalidate();
+                }
+                Event::Activity(a) => {
+                    app.activity(&a);
+                }
+                Event::Focus(f) => {
+                    if !win.tracks_activity() {
+                        app.focus(f.focused)
+                    }
+                    focus = f.focused.then_some(f.epoch);
+                    clip.action = None;
+                    clip.paste = None;
+                    pane.clear();
+                    blink = true;
+                    next = deadline_after(BLINK);
+                    pane.cursor(f.focused);
+                }
+                event @ (Event::Input(_) | Event::Ordered(_)) if ready && !app.prepared() => {
+                    let (epoch, mut events, edits) = match event {
+                        Event::Input(v) => (v.epoch, v.events, Vec::new()),
+                        Event::Ordered(v) => (v.epoch, v.events, v.edits),
+                        _ => unreachable!(),
+                    };
+                    if focus != Some(epoch) {
+                        continue;
+                    }
+                    for k in &mut events {
+                        if let Some((x, y)) = &mut k.position {
+                            *x = x.saturating_mul(scale);
+                            *y = y.saturating_mul(scale)
+                        }
+                    }
+                    let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
+                    tty.apply(out);
+                    clip.action = action;
+                }
+                Event::Gesture(g) if Some(g.epoch) == focus && !app.prepared() => {
+                    clip.gesture(g, &pane, &tty)?
+                }
+                Event::FrameDone(_) => {
+                    if !visible {
+                        app.opened();
+                        visible = true
+                    }
+                    if !ready && focus.is_some() {
+                        match win.set_text_input(true) {
+                            Ok(()) => {
+                                connection.register(
+                                    &app,
+                                    Intent::Launch.bit() | Intent::New.bit() | Intent::Quit.bit(),
+                                )?;
+                                arm(connection.handle(), port, APP)?;
+                                ready = true
+                            }
+                            Err(UNAVAILABLE) if win.connected() => (),
+                            Err(e) => return Err(bad(e)),
+                        }
+                    }
+                }
+                Event::Redraw | Event::Discarded(_) => pane.invalidate(),
+                Event::Close => app.close(),
+                _ => (),
+            }
+        }
+        if receive {
+            receive = false;
+            clip.receive(focus, &mut pane, &mut tty)?;
+            arm(raw(&clip.channel), port, CLIP)?;
+        }
+        while let Some(e) = app.poll() {
+            match e {
+                sumi_app::Event::WillClose => {
+                    let _ = win.destroy();
+                    app.destroyed();
+                    while let Some(e) = app.poll() {
+                        app.default_action(&e)
+                    }
+                    return Ok(());
+                }
+                sumi_app::Event::WillTerminate => return Ok(()),
+                _ => app.default_action(&e),
+            }
+        }
+        connection.flush_votes(&mut app)?;
+        let replies = tty.term.take_replies();
+        if !replies.is_empty() {
+            let out = tty.jobs.replies(&replies);
+            tty.apply(out);
+        }
+        if clock_get() >= next {
+            blink = !blink;
+            pane.cursor(blink && focus.is_some());
+            next = deadline_after(BLINK);
+        }
+        if pane.needs_frame(&mut tty.term)
+            && let Some(serial) = serial
+            && win.prepare(serial).map_err(bad)?
+            && let Some(mut frame) = win.frame()
+        {
+            pane.paint(&tty.term, frame.pixels()).map_err(bad)?;
+            match frame.commit() {
+                Ok(_) => pane.committed(),
+                Err(UNAVAILABLE) if win.connected() => pane.committed(),
+                Err(e) => return Err(bad(e)),
+            }
+            continue;
+        }
+        if arm_window {
+            win.arm(port, WINDOW).map_err(bad)?;
+            arm_window = false
+        }
+        let until = tty
+            .term
+            .sync_deadline()
+            .map(|t| {
+                deadline_after(
+                    t.saturating_duration_since(std::time::Instant::now())
+                        .as_nanos()
+                        .min(BLINK as u128) as u64,
+                )
+            })
+            .unwrap_or(next)
+            .min(next);
+        let packet = match port_wait(port, until) {
+            Err(Error::TimedOut) => continue,
+            r => r?,
+        };
+        match packet.key {
+            WINDOW => arm_window = true,
+            KEY_SESSION => {
+                tty.session_requests(0);
+                if !tty.connected() {
+                    app.quit()
+                }
+            }
+            APP => {
+                match connection.incoming(deadline_after(WAIT))? {
+                    Incoming::Work(w) => {
+                        if w.intent == Intent::Quit {
+                            app.quit()
+                        }
+                        connection.complete(w.request, Reply::Handled)?;
+                    }
+                    Incoming::Termination(q) => {
+                        if !app.session_message(q) {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                }
+                arm(connection.handle(), port, APP)?;
+            }
+            CLIP => receive = true,
+            CHILD => {
+                if !visible {
+                    return Err(Error::Invalid);
+                }
+                app.quit()
+            }
+            k if k >= JOB_KEYS => tty.job_packet(k),
+            _ => return Err(Error::Invalid),
+        }
+    }
+}

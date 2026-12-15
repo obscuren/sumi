@@ -53,6 +53,14 @@ pub struct ChildJob {
     pub owner: Owner,
     pub scratch: Option<crate::files::Scratch>,
 }
+/// Only a verified system terminal receives a private shell subtree.
+/// The program name and the manifest alone never select this profile.
+pub struct Terminal {
+    pub exchange: OwnedHandle,
+    pub user: String,
+    pub home: String,
+    pub zone: String,
+}
 impl ChildJob {
     pub fn start(
         parent: Handle,
@@ -62,6 +70,38 @@ impl ChildJob {
         window_view: Option<(Handle, u16)>,
         ticket: Ticket,
         broker: &mut Broker,
+    ) -> Result<Self, Error> {
+        Self::spawn(
+            parent,
+            program,
+            name,
+            view,
+            window_view,
+            ticket,
+            broker,
+            None,
+        )
+    }
+    #[cfg(feature = "desktop-tests")]
+    pub fn exchange(
+        &self,
+        q: sumi_proto::window::admission::Evidence,
+        until: u64,
+    ) -> Result<(), Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .exchange(q, until)
+    }
+    pub fn spawn(
+        parent: Handle,
+        program: Program,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+        terminal: Option<Terminal>,
     ) -> Result<Self, Error> {
         let context = ticket.startup.ok_or(Error::Invalid)?;
         let until = sumi_rt::deadline_after(appd::STARTUP);
@@ -74,9 +114,13 @@ impl ChildJob {
         };
         let limits = JobLimits {
             frames: if window.is_some() { 5632 } else { 768 },
-            kernel_bytes: 4 << 20,
-            processes: 1,
-            threads: 2,
+            kernel_bytes: if terminal.is_some() {
+                12 << 20
+            } else {
+                4 << 20
+            },
+            processes: if terminal.is_some() { 7 } else { 1 },
+            threads: if terminal.is_some() { 18 } else { 2 },
             max_priority: 16,
             ..JobLimits::UNLIMITED
         };
@@ -99,6 +143,28 @@ impl ChildJob {
             .job(own(handle_duplicate(j, JOB_RIGHTS)?));
         if let Some(w) = window {
             cmd.handle("window", w);
+        }
+        if let Some(t) = terminal {
+            let shell = own(job_create(
+                j,
+                &JobLimits {
+                    frames: 2304,
+                    kernel_bytes: 8 << 20,
+                    processes: 6,
+                    threads: 16,
+                    max_priority: 16,
+                    ..JobLimits::UNLIMITED
+                },
+                0,
+            )?);
+            // Strip APP even when the creator has it. Fude never gets the job
+            // containing Suzuri or any other window.
+            cmd.env("HOME", t.home)
+                .env("USER", &t.user)
+                .env("LOGNAME", &t.user)
+                .env("TZ", t.zone)
+                .handle("shell-job", own(handle_duplicate(raw(&shell), JOB_RIGHTS)?))
+                .handle("exchange", t.exchange);
         }
         let child = cmd.spawn().map_err(|_| Error::Invalid)?;
         let proc = Handle(child.process());

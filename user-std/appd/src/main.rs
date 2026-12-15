@@ -28,6 +28,11 @@ fn main() -> std::process::ExitCode {
         )
         .map_err(|e| format!("session ended {e:?}")),
         #[cfg(feature = "desktop-tests")]
+        (None, None) if std::env::args().nth(1).as_deref() == Some("terminal") => match log {
+            Some(log) => fixture::terminal::run(log, view, parent),
+            None => Err("missing log".into()),
+        },
+        #[cfg(feature = "desktop-tests")]
         (None, None) => match (log, b.take("outgoing")) {
             (Some(log), Some(o)) => fixture::run(log, view, parent, o),
             _ => Err("missing test endpoint".into()),

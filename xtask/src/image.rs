@@ -80,6 +80,7 @@ pub(crate) fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
                 | Ramdisk::Login
                 | Ramdisk::Doom
                 | Ramdisk::Desktop
+                | Ramdisk::Terminal
                 | Ramdisk::DesktopControl
         )
 }
@@ -319,6 +320,7 @@ pub enum Ramdisk {
     /// Isolated desktop boot and its no-compositor control.
     Desktop,
     DesktopControl,
+    Terminal,
     /// The Doom boot's (plan 7.5 Task 3, ruling 75-L11): the login boot's, with Doom and the
     /// owner's WAD added ([`compile_doom`]). Built only when Doom is configured
     /// ([`crate::doom::configured`]), and a local build only (invariant T6): the login image
@@ -359,6 +361,10 @@ const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
 /// Read the optional service only for the image that contains its binary.
 pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
     match which {
+        Ramdisk::Terminal => format!(
+            "{base}\n{}",
+            include_str!("../../user/testconf/desktop-terminal.conf")
+        ),
         Ramdisk::Desktop => format!(
             "{base}\n{}",
             include_str!("../../user/testconf/desktop-window.conf")
@@ -384,7 +390,7 @@ pub(crate) fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
         Ramdisk::Login | Ramdisk::Doom => LOGIN_CONFIG_FILES,
-        Ramdisk::Desktop | Ramdisk::DesktopControl => DESKTOP_CONFIG_FILES,
+        Ramdisk::Desktop | Ramdisk::Terminal | Ramdisk::DesktopControl => DESKTOP_CONFIG_FILES,
         Ramdisk::Kura => KURA_CONFIG_FILES,
     };
     CONFIG_FILES
@@ -487,7 +493,7 @@ fn ramdisk(
     }
     for (path, src) in files {
         let mut data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
-        if which == Ramdisk::Desktop && path == "etc/services.conf" {
+        if matches!(which, Ramdisk::Desktop | Ramdisk::Terminal) && path == "etc/services.conf" {
             data = desktop_services(
                 std::str::from_utf8(&data).map_err(|e| e.to_string())?,
                 which,

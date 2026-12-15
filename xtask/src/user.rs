@@ -25,6 +25,8 @@ enum In {
     Login,
     /// Isolated desktop image only.
     Desktop,
+    Graphical,
+    Terminal,
     /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
     /// (plan 7e: Fude).
     Sessions,
@@ -40,6 +42,8 @@ impl In {
     fn holds(self, ramdisk: Ramdisk) -> bool {
         match self {
             In::All => true,
+            In::Graphical => matches!(ramdisk, Ramdisk::Desktop | Ramdisk::Terminal),
+            In::Terminal => ramdisk == Ramdisk::Terminal,
             In::Desktop => ramdisk == Ramdisk::Desktop,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
@@ -50,6 +54,7 @@ impl In {
                     | Ramdisk::Login
                     | Ramdisk::Doom
                     | Ramdisk::Desktop
+                    | Ramdisk::Terminal
                     | Ramdisk::DesktopControl
             ),
             In::Kura => ramdisk == Ramdisk::Kura,
@@ -59,6 +64,7 @@ impl In {
                     | Ramdisk::Login
                     | Ramdisk::Doom
                     | Ramdisk::Desktop
+                    | Ramdisk::Terminal
                     | Ramdisk::DesktopControl
                     | Ramdisk::Kura
             ),
@@ -232,14 +238,21 @@ const PROGRAMS: &[Program] = &[
         bin: "windowd",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/windowd", In::Desktop)),
+        place: Some((Where::Boot, "bin/windowd", In::Graphical)),
     },
     Program {
         package: "appd",
         bin: "appd",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Boot, "bin/appd", In::Desktop)),
+        place: Some((Where::Boot, "bin/appd", In::Graphical)),
+    },
+    Program {
+        package: "suzuri",
+        bin: "suzuri",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/suzuri", In::Terminal)),
     },
     Program {
         package: "windowtest",
@@ -1334,6 +1347,7 @@ pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
         | Ramdisk::Consoles
         | Ramdisk::Login
         | Ramdisk::Desktop
+        | Ramdisk::Terminal
         | Ramdisk::DesktopControl
         | Ramdisk::Kura => false,
     }
@@ -1733,7 +1747,14 @@ mod tests {
     #[test]
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {
-            for binary in ["windowd", "windowtest", "windowprobe", "gallery", "appd"] {
+            assert_eq!(boot_bin_names(disk).contains(&"suzuri"), disk == Ramdisk::Terminal);
+            for binary in ["windowd", "appd"] {
+                assert_eq!(
+                    boot_bin_names(disk).contains(&binary),
+                    matches!(disk, Ramdisk::Desktop | Ramdisk::Terminal)
+                );
+            }
+            for binary in ["windowtest", "windowprobe", "gallery"] {
                 assert_eq!(
                     boot_bin_names(disk).contains(&binary),
                     disk == Ramdisk::Desktop,
@@ -1741,7 +1762,7 @@ mod tests {
                 );
             }
         }
-        for disk in [Ramdisk::Desktop, Ramdisk::DesktopControl] {
+        for disk in [Ramdisk::Desktop, Ramdisk::Terminal, Ramdisk::DesktopControl] {
             assert!(boot_bin_names(disk).contains(&"kurafsd"));
             assert!(bin_names(disk).contains(&"fude"));
             assert!(!boot_bin_names(disk).contains(&"checker"));
@@ -1750,7 +1771,8 @@ mod tests {
         }
     }
 
-    const RAMDISKS: [Ramdisk; 8] = [
+    const RAMDISKS: [Ramdisk; 9] = [
+        Ramdisk::Terminal,
         Ramdisk::Desktop,
         Ramdisk::DesktopControl,
         Ramdisk::Normal,
@@ -1946,7 +1968,8 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 10] = [
+        const HELPERS: [&str; 11] = [
+            "suzuri",
             "init",
             "supervisor",
             "nsd",

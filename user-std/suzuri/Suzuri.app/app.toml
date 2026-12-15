@@ -1,0 +1,10 @@
+[application]
+id = "org.sumi.suzuri"
+name = "Suzuri"
+version = "1.0"
+executable = "bin/suzuri"
+category = "System"
+
+[lifecycle]
+single_instance = false
+background = false

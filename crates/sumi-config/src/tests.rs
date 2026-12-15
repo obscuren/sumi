@@ -1737,6 +1737,11 @@ fn kurafsd_is_configured() {
 /// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
 /// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
 const ROOT_FRAMES: u64 = 92_000;
+const TERMINAL_CONFIG: &str = concat!(
+    include_str!("../../../user/testconf/desktop.conf"),
+    "\n",
+    include_str!("../../../user/testconf/desktop-terminal.conf")
+);
 const DESKTOP_CONFIG: &str = concat!(
     include_str!("../../../user/testconf/desktop.conf"),
     "\n",
@@ -1748,19 +1753,24 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
     let path = "/admin/display/desktop";
     for (text, live) in [
         (DESKTOP_CONFIG, true),
+        (TERMINAL_CONFIG, true),
         (include_str!("../../../user/testconf/desktop.conf"), false),
         (include_str!("../../../user/conf/services.conf"), false),
     ] {
         let config = load(text).unwrap();
         reserves_fit(&config, &drivers).unwrap();
         let mut holders = 0;
-        assert_eq!(config.nodes.iter().any(|n| n.name == "windowtest"), live);
+        assert_eq!(config.nodes.iter().any(|n| n.name == "windowtest"), live && text != TERMINAL_CONFIG);
         for node in &config.nodes {
             if node.name == "windowtest" {
                 assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window", "/test/review"]);
                 // Shared launcher ceiling across both application jobs and the controller.
                 assert_eq!(exact(node.limits.frames), 4920);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
+            } else if node.name == "appd" && text == TERMINAL_CONFIG {
+                assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission"]);
+                assert_eq!(exact(node.limits.frames), 4920 + 2064);
+                assert_eq!(exact(node.limits.kernel_bytes), 28 << 20);
             } else if node.name == "appd" {
                 assert!(live);
                 assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
@@ -3023,6 +3033,7 @@ fn consoles_fit_the_memory() {
     const OTHERS_MIN: u64 = 16384;
     for (name, text) in [
         ("desktop.conf", DESKTOP_CONFIG),
+        ("terminal.conf", TERMINAL_CONFIG),
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
@@ -3074,7 +3085,7 @@ fn consoles_fit_the_memory() {
             "{name}: the supervisor holds its consoles"
         );
         assert_eq!(cap("consoles"), SUPERVISOR_FRAMES, "{name}");
-        if name == "desktop.conf" {
+        if matches!(name, "desktop.conf" | "terminal.conf") {
             // Six 1920 × 1170 screens, two full-size borrow buffers,
             // service overhead and at least twice the driver reserve.
             assert!(cap("dispd") >= 6 * 2194 + 2 * 2250 + 1792);
@@ -3083,14 +3094,14 @@ fn consoles_fit_the_memory() {
         let taken = sum
             + cap("dispd")
             + cap("devd")
-            + if name == "desktop.conf" {
-                cap("windowd") + cap("windowtest") + cap("appd")
+            + if matches!(name, "desktop.conf" | "terminal.conf") {
+                cap("windowd") + cap("appd") + if name == "desktop.conf" { cap("windowtest") } else { 0 }
             } else {
                 0
             };
         // The extra guest binaries in the disposable desktop image occupy
         // physical frames. Check its measured floor separately from normal.
-        let floor = if name == "desktop.conf" { 91_264 } else { ROOT_FRAMES };
+        let floor = if matches!(name, "desktop.conf" | "terminal.conf") { 91_264 } else { ROOT_FRAMES };
         assert!(
             taken + OTHERS_MIN <= floor,
             "{name}: {taken} frames of {floor}"

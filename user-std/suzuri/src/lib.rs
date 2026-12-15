@@ -49,6 +49,9 @@ fn check((w, h): (u32, u32), cell: (u32, u32)) -> Result<(), InvalidSize> {
     }
 }
 impl Pane {
+    pub fn cell_size(&self) -> (u32, u32) {
+        self.cell
+    }
     pub fn new(w: u32, h: u32) -> Result<(Self, Bounded), InvalidSize> {
         let glyphs = GlyphCache::new(FONT, FONT_MONO_PX, XRGB);
         let cell = glyphs.cell_size();

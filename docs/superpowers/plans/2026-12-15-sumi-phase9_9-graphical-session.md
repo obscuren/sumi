@@ -127,7 +127,7 @@ image left 91,649 root frames. Reprice before enlarging the image.
    selection, scrollback bounds and terminal rendering with `sumi-term`
    and the shared console jobs. Cover raw mode, cooked input, committed
    text, Ctrl+C and resize without double delivery.
-2. [ ] Run one real Fude job in each of two windows. Keep foreground
+2. [x] Run one real Fude job in each of two windows. Keep foreground
    and background input separate. Test paste, close, child exit, and
    return of all stream and job resources. Measure both resolutions.
 3. [ ] Add bounded pixel loans. Exercise a drawing client, resize,
@@ -167,6 +167,33 @@ and output draining. Both release builds, the console-only control
 and desktop fault boots passed. The desktop baseline now checks the
 same image floor as the B1 capacity test. The fault boot reported
 91,647 frames at startup.
+
+### B2b evidence
+
+The terminal image runs the production window server. Its isolated
+issuer stages the Suzuri App Bundle from boot files, pins code before
+each launch and uses the ordinary application connection. Each instance
+has its own private home, a read-only settings directory containing
+the machine name and a shell job without APP. Neither Fude nor a child
+gets a surface or a connection to the issuer. The fixture controls the
+two launches and clipboard checks. This is separate from system login.
+
+Both sizes passed with two Fude sessions. The first wrote a file, ran
+a foreground sleep, interrupted it with Ctrl+C and resumed. A real mouse
+selection and Super+C offered text. Super+V delivered that selection to
+the second job with both replay attempts refused. The second wrote the
+expected bytes, snapped left, ran another command and exited. The first
+retained focus and working state after return. Closing it through the
+window menu drained the job. Both releases checked zero processes,
+threads, frames and kernel bytes. F12 and F1 recovered.
+
+The 1280 × 800 and 1920 × 1200 runs sampled 2,720 and 2,956 pages
+respectively for the resized second job. The smaller first image used
+2,193 pages at launch. The terminal image reassigns the old controller
+and issuer caps to appd and its descendants. The five console slots
+and 16,384-frame margin remain intact. The original walkthrough and
+reboot passed after the tty extraction. The focused run passed 508
+host tests, strict lint and both builds.
 
 ## C. Direct execution and C
 

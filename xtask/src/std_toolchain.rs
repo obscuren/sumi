@@ -373,6 +373,9 @@ pub fn build(
     if image == crate::image::Ramdisk::Desktop && packages.contains(&("windowd", "windowd")) {
         cmd.args(["--features", "windowd/desktop-tests,dispd/desktop-tests,appd/desktop-tests"]);
     }
+    if image == crate::image::Ramdisk::Terminal && packages.contains(&("appd", "appd")) {
+        cmd.args(["--features", "appd/desktop-tests"]);
+    }
     let mut names: Vec<&str> = packages.iter().map(|&(p, _)| p).collect();
     names.sort_unstable();
     names.dedup();

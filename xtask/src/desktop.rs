@@ -6,6 +6,7 @@ mod faults;
 mod gallery;
 mod layers;
 mod policy;
+pub(super) mod terminal;
 pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
@@ -16,18 +17,26 @@ pub(super) fn launch(
     large: bool,
     control: bool,
     fault: bool,
+    terminal: bool,
     timeout: Option<u64>,
 ) -> Result<ExitCode, String> {
     if fault && (!headless || control || large) {
         return Err("use desktop --headless --faults alone".into());
     }
-    let disk = if control {
+    if terminal && (fault || control) {
+        return Err("use desktop --terminal without --control or --faults".into());
+    }
+    let disk = if terminal {
+        Ramdisk::Terminal
+    } else if control {
         Ramdisk::DesktopControl
     } else {
         Ramdisk::Desktop
     };
     let image = image::compile(root, false, disk)?;
-    let name = if fault {
+    let name = if terminal {
+        if large { "terminal-hd" } else { "terminal" }
+    } else if fault {
         "desk-faults"
     } else if control {
         "desk-off"
@@ -45,6 +54,11 @@ pub(super) fn launch(
     if fault {
         faults(&place, &image, timeout.unwrap_or(120))?;
         eprintln!("xtask: desk-faults passed");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if terminal && headless {
+        terminal::check(&place, &image, large, timeout.unwrap_or(90))?;
+        eprintln!("xtask: {name} passed");
         return Ok(ExitCode::SUCCESS);
     }
     if headless {

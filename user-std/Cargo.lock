@@ -920,11 +920,16 @@ name = "suzuri"
 version = "0.1.0"
 dependencies = [
  "consoled",
+ "sumi-abi",
+ "sumi-app",
  "sumi-blit",
+ "sumi-exchange",
  "sumi-glyphs",
  "sumi-proto",
+ "sumi-rt",
  "sumi-style",
  "sumi-term",
+ "sumi-window",
 ]
 
 [[package]]

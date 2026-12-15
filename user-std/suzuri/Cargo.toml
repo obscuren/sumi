@@ -12,5 +12,13 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-blit = { path = "../../crates/sumi-blit" }
 sumi-glyphs = { path = "../sumi-glyphs" }
 sumi-style = { path = "../../crates/sumi-style" }
+sumi-window = { path = "../sumi-window" }
+sumi-app = { path = "../sumi-app" }
+sumi-exchange = { path = "../sumi-exchange" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
