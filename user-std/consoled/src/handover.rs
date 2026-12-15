@@ -20,8 +20,7 @@ use sumi_rt::{
 };
 
 use crate::program::{
-    Console, KEY_LOGIN, KEY_LOGIN_REPLY, KEY_RETICKET, KEY_SESSION, OPEN_NS, SECOND, close,
-    status_of,
+    Console, KEY_LOGIN, KEY_LOGIN_REPLY, KEY_RETICKET, OPEN_NS, SECOND, close, status_of,
 };
 
 /// Where a console hands its session over.
@@ -33,6 +32,12 @@ const HANDOVER_TXID: u32 = 1;
 /// The `txid` of a `Reticket` (the one request on its connection).
 const RETICKET_TXID: u32 = 1;
 
+#[derive(Default)]
+pub struct Handover {
+    pending: Option<(Handle, Handle)>,
+    waiting_said: bool,
+    reticket: Option<Handle>,
+}
 impl Console {
     /// Arms the login timer: the next try, or the end of the wait for an answer. Each call
     /// sets a fresh deadline, even when the timer is already watched, so a timer left from an
@@ -41,7 +46,7 @@ impl Console {
     fn arm_login(&mut self) {
         self.login_deadline = deadline_after(LOGIN_RETRY_NS);
         if let Err(e) = timer_set(self.login_timer, self.login_deadline) {
-            return self.say(format_args!("login timer: {e:?}"));
+            return self.tty.say(format_args!("login timer: {e:?}"));
         }
         self.watch_login_timer();
     }
@@ -51,9 +56,9 @@ impl Console {
         if self.login_armed {
             return;
         }
-        match wait_async(self.login_timer, SIG_SIGNALED, self.port, KEY_LOGIN) {
+        match wait_async(self.login_timer, SIG_SIGNALED, self.tty.port, KEY_LOGIN) {
             Ok(()) => self.login_armed = true,
-            Err(e) => self.say(format_args!("login timer: {e:?}")),
+            Err(e) => self.tty.say(format_args!("login timer: {e:?}")),
         }
     }
 
@@ -70,10 +75,10 @@ impl Console {
 
     /// Nobody to hand the session to yet: say so once, try again later.
     fn login_waits(&mut self, why: &str) {
-        if !self.session.waiting_said {
-            self.session.waiting_said = true;
+        if !self.handover.waiting_said {
+            self.handover.waiting_said = true;
             self.note("waiting for the login service");
-            self.say(format_args!("waiting for {LOGIN}: {why}"));
+            self.tty.say(format_args!("waiting for {LOGIN}: {why}"));
         }
         self.arm_login();
     }
@@ -81,12 +86,12 @@ impl Console {
     /// Hands a new session connection to `/admin/login` (the login timer fired, or the
     /// console has no session). A handover whose answer did not come in time is given up.
     pub fn login(&mut self) {
-        if let Some((conn, ours)) = self.session.pending.take() {
+        if let Some((conn, ours)) = self.handover.pending.take() {
             close(&[conn, ours]);
             self.login_waits("no answer");
             return;
         }
-        if self.session.conn.is_some() {
+        if self.tty.connected() {
             return;
         }
         let conn = match ns::open(self.view, LOGIN, 0, deadline_after(OPEN_NS)) {
@@ -119,19 +124,19 @@ impl Console {
         if let Err(e) = wait_async(
             conn,
             SIG_READABLE | SIG_PEER_CLOSED,
-            self.port,
+            self.tty.port,
             KEY_LOGIN_REPLY,
         ) {
             close(&[conn, ours]);
             return self.login_waits(&format!("{e:?}"));
         }
-        self.session.pending = Some((conn, ours));
+        self.handover.pending = Some((conn, ours));
         self.arm_login();
     }
 
     /// The answer to the handover.
     pub fn login_reply(&mut self) {
-        let Some((conn, ours)) = self.session.pending else {
+        let Some((conn, ours)) = self.handover.pending else {
             return;
         };
         let mut buf = [0u8; 64];
@@ -149,8 +154,8 @@ impl Console {
                 }
             }
             Err(Error::ShouldWait) => {
-                if self.watch(conn, KEY_LOGIN_REPLY).is_err() {
-                    self.session.pending = None;
+                if self.tty.watch(conn, KEY_LOGIN_REPLY).is_err() {
+                    self.handover.pending = None;
                     close(&[conn, ours]);
                     self.login_waits("cannot watch the answer");
                 }
@@ -158,35 +163,34 @@ impl Console {
             }
             Err(e) => from_error(e),
         };
-        self.session.pending = None;
+        self.handover.pending = None;
         close(&[conn]);
         if status != OK {
             close(&[ours]);
             return self.login_waits(&format!("AttachConsole: {}", StatusName(status)));
         }
-        if let Err(e) = self.watch(ours, KEY_SESSION) {
+        if let Err(e) = self.tty.attach(ours) {
             close(&[ours]);
             return self.login_waits(&format!("{e:?}"));
         }
-        self.session.conn = Some(ours);
-        self.session.waiting_said = false;
-        self.say(format_args!("session handed to {LOGIN}"));
+        self.handover.waiting_said = false;
+        self.tty.say(format_args!("session handed to {LOGIN}"));
     }
 
     /// The screen was attached again: its ticket was `old` and is `self.ticket` now. If the
     /// login service holds this console's session (or is being handed one), it is told
     /// (`Reticket`); an earlier `Reticket` still waiting is given up.
     pub fn reticket(&mut self, old: Ticket) {
-        if let Some(conn) = self.session.reticket.take() {
+        if let Some(conn) = self.handover.reticket.take() {
             close(&[conn]);
         }
-        if self.session.conn.is_none() && self.session.pending.is_none() {
+        if !self.tty.connected() && self.handover.pending.is_none() {
             return;
         }
         let conn = match ns::open(self.view, LOGIN, 0, deadline_after(OPEN_NS)) {
             Ok((conn, _)) => conn,
             Err(s) => {
-                return self.say(format_args!(
+                return self.tty.say(format_args!(
                     "cannot tell {LOGIN} the new ticket: {}",
                     StatusName(s)
                 ));
@@ -208,22 +212,23 @@ impl Console {
             wait_async(
                 conn,
                 SIG_READABLE | SIG_PEER_CLOSED,
-                self.port,
+                self.tty.port,
                 KEY_RETICKET,
             )
         });
         match sent {
-            Ok(()) => self.session.reticket = Some(conn),
+            Ok(()) => self.handover.reticket = Some(conn),
             Err(e) => {
                 close(&[conn]);
-                self.say(format_args!("cannot tell {LOGIN} the new ticket: {e:?}"));
+                self.tty
+                    .say(format_args!("cannot tell {LOGIN} the new ticket: {e:?}"));
             }
         }
     }
 
     /// The answer to a `Reticket`: logged if it is not `OK`.
     pub fn reticket_reply(&mut self) {
-        let Some(conn) = self.session.reticket.take() else {
+        let Some(conn) = self.handover.reticket.take() else {
             return;
         };
         let mut buf = [0u8; 64];
@@ -244,12 +249,12 @@ impl Console {
                 if wait_async(
                     conn,
                     SIG_READABLE | SIG_PEER_CLOSED,
-                    self.port,
+                    self.tty.port,
                     KEY_RETICKET,
                 )
                 .is_ok()
                 {
-                    self.session.reticket = Some(conn);
+                    self.handover.reticket = Some(conn);
                 } else {
                     close(&[conn]);
                 }
@@ -259,9 +264,9 @@ impl Console {
         };
         close(&[conn]);
         if status == OK {
-            self.say(format_args!("new ticket handed to {LOGIN}"));
+            self.tty.say(format_args!("new ticket handed to {LOGIN}"));
         } else {
-            self.say(format_args!(
+            self.tty.say(format_args!(
                 "{LOGIN} refused the new ticket: {}",
                 StatusName(status)
             ));

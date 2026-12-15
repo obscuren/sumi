@@ -103,7 +103,8 @@ pub(super) fn check(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_648,
+            // Same conservative 512 MiB image floor as consoles_fit_the_memory.
+            min: 91_264,
             warn: None,
         },
         Seen {

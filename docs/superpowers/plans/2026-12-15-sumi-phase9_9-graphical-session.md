@@ -157,6 +157,17 @@ floor for the capacity test drops by the same 384 pages to 91,264.
 The 16,384-page reserve is unchanged. The application executable and
 the real shell are B2.
 
+### B2a evidence
+
+Moved the existing tty server into the consoled library. Physical
+display attachment, login handover, screen tickets and the log stay
+in the console binary. The window host can create a session and front
+job with the same connection slots, streams, mode changes, interruption
+and output draining. Both release builds, the console-only control
+and desktop fault boots passed. The desktop baseline now checks the
+same image floor as the B1 capacity test. The fault boot reported
+91,647 frames at startup.
+
 ## C. Direct execution and C
 
 1. [ ] Issue a fresh admission per graphical child through the existing

@@ -1,6 +1,6 @@
 //! The session and job connections (spec §12.2; phase 7.5b spec §5): the sessions' requests
 //! (the handover to `/admin/login` is in `handover.rs`), each job's connection and streams,
-//! and the hang-up. What a request means is decided by [`consoled::jobs::Jobs`]; this file
+//! and the hang-up. What a request means is decided by [`crate::jobs::Jobs`]; this file
 //! makes the system calls.
 //!
 //! The console's own session (session 0) has its connection, handed to `/admin/login`; each
@@ -20,19 +20,19 @@
 //! §5.5.1, §5.5.2, rulings 76-T5a-eof and 76-T5a-flush), its stdout and
 //! stderr (`consoled` keeps the read ends, the job gets write ends with `WRITE` only), and,
 //! while one is open, its `OpenInput` stream. Output from every job, in front or not, is shown;
-//! input goes where [`Jobs`](consoled::jobs::Jobs) says. Untrusted bytes from the session's
+//! input goes where [`Jobs`](crate::jobs::Jobs) says. Untrusted bytes from the session's
 //! holder and the jobs are decoded by `sumi-proto` and answered with a status, never a panic;
 //! handles they send are closed.
 //!
 //! `BORROW` (spec §9.2) is the one request that carries a handle (the job's quota, which pays
 //! for the buffers): from the job in front only, it goes on to `dispd` on the screen
 //! connection with a `txid` of `consoled`'s own, and the job's answer waits until `dispd`'s
-//! comes ([`Console::borrow_reply`]), which `consoled` hands on with its handles. The
+//! comes ([`Tty::borrow_reply`]), which `consoled` hands on with its handles. The
 //! console's own buffer is never given to anyone, so the console comes back as it was.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use consoled::jobs::{CONN_SLOTS, Refused, Target, map_newlines};
+use crate::jobs::{CONN_SLOTS, Refused, Target, map_newlines};
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::screen;
 use sumi_proto::term::{
@@ -47,11 +47,194 @@ use sumi_rt::{
 };
 use sumi_term::modes;
 
-use crate::program::{Console, KEY_SESSION, READS_PER_WAKE, close, status_of};
+use crate::{
+    history::Bounded,
+    jobs::{Jobs, Out},
+};
+use sumi_proto::screen::TakeBack;
+use sumi_rt::{debug_format, handle_close};
+use sumi_term::discipline::SessionEvent;
+pub const KEY_SESSION: u64 = 2;
+pub const READS_PER_WAKE: usize = 64;
+
+pub fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+/// The status of a bare reply header (or the decoder's, if it is not one).
+pub fn status_of(reply: &[u8]) -> sumi_proto::Status {
+    Header::decode(reply).map_or_else(|s| s, |h| h.status)
+}
+
+/// A tty and its job channels. The host owns the port and optional
+/// borrowing service. A window host has no screen ticket or login path.
+pub struct Tty {
+    pub port: Handle,
+    log: Option<Handle>,
+    pub log_frames: bool,
+    pub term: Bounded,
+    pub cell: (u32, u32),
+    pub jobs: Jobs,
+    pub display: Option<Handle>,
+    session: Session,
+}
+
+impl Tty {
+    pub fn new(
+        port: Handle,
+        term: Bounded,
+        cell: (u32, u32),
+        log: Option<Handle>,
+        log_frames: bool,
+    ) -> Self {
+        Self {
+            port,
+            term,
+            cell,
+            log,
+            log_frames,
+            jobs: Jobs::new(),
+            display: None,
+            session: Session::default(),
+        }
+    }
+    pub fn connected(&self) -> bool {
+        self.session.conn.is_some()
+    }
+    /// Takes the server end on success. A stale packet cannot replace a live session.
+    pub fn attach(&mut self, conn: Handle) -> Result<(), Error> {
+        if self.connected() {
+            return Err(Error::Invalid);
+        }
+        self.watch(conn, KEY_SESSION)?;
+        self.session.conn = Some(conn);
+        Ok(())
+    }
+    /// A window owns both the terminal and shell launch. Hand out the same
+    /// four endpoints as OPEN_JOB and put the shell in front before spawn.
+    pub fn shell(&mut self) -> Result<(u32, [Handle; 5]), Status> {
+        if self.connected() {
+            return Err(BUSY);
+        }
+        let (ours, theirs) = channel_create().map_err(from_error)?;
+        if let Err(e) = self.attach(ours) {
+            close(&[ours, theirs]);
+            return Err(from_error(e));
+        }
+        let (job, ends) = match self.create_job(0) {
+            Ok(v) => v,
+            Err(e) => {
+                close(&[theirs]);
+                self.hang_up();
+                return Err(e);
+            }
+        };
+        let outs = match self.jobs.set_front(job) {
+            Ok(v) => v,
+            Err(e) => {
+                close(&ends);
+                close(&[theirs]);
+                self.hang_up();
+                return Err(refused(e));
+            }
+        };
+        self.apply(outs);
+        let [input, output, error, command] = ends;
+        Ok((job, [theirs, input, output, error, command]))
+    }
+    pub fn say(&self, args: std::fmt::Arguments<'_>) {
+        if let Some(log) = self.log {
+            let _ = debug_format(log, args);
+        }
+    }
+
+    /// The text area's size: cells and pixels.
+    pub fn size(&self) -> sumi_proto::term::Size {
+        let (cols, rows) = (self.term.cols(), self.term.rows());
+        sumi_proto::term::Size {
+            cols: cols as u16,
+            rows: rows as u16,
+            width: cols as u32 * self.cell.0,
+            height: rows as u32 * self.cell.1,
+        }
+    }
+
+    /// Carries out what the jobs ask, in order.
+    pub fn apply(&mut self, outs: Vec<Out>) {
+        for out in outs {
+            match out {
+                Out::Echo(bytes) => self.term.feed(&bytes),
+                Out::Input {
+                    job,
+                    target,
+                    mut bytes,
+                    unseen,
+                    raw,
+                } => {
+                    self.session_input(job, target, &bytes, unseen, raw);
+                    // What was typed may be a password: no copy stays in the heap once it is
+                    // written (phase 7.6 Task 7; what the job's stream took is the job's).
+                    sumi_term::discipline::wipe(&mut bytes);
+                }
+                Out::CloseStdin { job } => self.close_stdin(job),
+                Out::NewStdin { job } => self.new_stdin(job),
+                Out::NoNewStdin { job } => {
+                    self.no_new_stdin(job, format_args!("{} waiting", crate::jobs::PENDING_MAX))
+                }
+                Out::Event { session, event } => self.session_event(session, event),
+                Out::EndBorrow => self.end_borrow(),
+                Out::CloseJob { job, map_newline } => self.close_job(job, map_newline),
+                Out::CloseSession { session } => self.close_subsession(session),
+                Out::Restore { job } => {
+                    self.term.reset();
+                    if self.log_frames {
+                        self.say(format_args!("terminal restored (job {job} ended)"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The screen connection, if attached.
+    pub fn display_conn(&self) -> Option<Handle> {
+        self.display
+    }
+
+    /// The borrow is over: its job ended, left the front (another job, or none, was set in
+    /// front), or the session hung up. `TAKE_BACK` tells `dispd`. The write does not fail in
+    /// practice (`consoled` has at most one `Damage` in flight, so the channel is never full).
+    /// Were it to, a borrower that ended still ends the borrow as its channels close (D11);
+    /// one that only left the front would keep the screen until it ends, or until
+    /// Ctrl+Alt+Backspace.
+    pub fn end_borrow(&mut self) {
+        let Some(conn) = self.display else { return };
+        let mut buf = [0u8; 32];
+        if let Ok(len) = TakeBack.encode(&mut buf) {
+            let _ = channel_write(conn, &buf[..len], &[]);
+        }
+    }
+
+    /// Sends `event` on session `session`'s connection.
+    fn session_event(&mut self, session: u32, event: SessionEvent) {
+        let kind = match event {
+            SessionEvent::Interrupt => sumi_proto::term::EVENT_INTERRUPT,
+            SessionEvent::Suspend => sumi_proto::term::EVENT_SUSPEND,
+            SessionEvent::Quit => sumi_proto::term::EVENT_QUIT,
+        };
+        self.send_session_event(session, kind);
+    }
+}
+impl Drop for Tty {
+    fn drop(&mut self) {
+        self.hang_up()
+    }
+}
 
 /// The first port key of the jobs: job `j`'s keys are `JOB_KEYS + 256j + kind`, the kind its
 /// stdout, its stderr, or one of its connections (`KIND_CONN + slot`, the slot one
-/// [`Jobs::connect`](consoled::jobs::Jobs::connect) gave).
+/// [`Jobs::connect`](crate::jobs::Jobs::connect) gave).
 pub const JOB_KEYS: u64 = 1 << 32;
 const KIND_STDOUT: u64 = 0;
 const KIND_STDERR: u64 = 1;
@@ -118,28 +301,21 @@ impl JobIo {
 /// The sessions: the console's own session's connection, a handover in flight, the
 /// sub-sessions' connections, and the jobs' handles.
 #[derive(Default)]
-pub struct Session {
+struct Session {
     pub(crate) conn: Option<Handle>,
     /// The sub-sessions' connections, by number.
     subs: BTreeMap<u32, Handle>,
-    /// A handover waiting for its answer: the `/admin/login` connection and the session
-    /// connection's server end.
-    pub(crate) pending: Option<(Handle, Handle)>,
-    /// Whether the wait for the login service was shown (once per wait).
-    pub(crate) waiting_said: bool,
     /// Whether the log already says that a write failed for want of kernel memory
-    /// ([`Console::wrote`]).
+    /// ([`Tty::wrote`]).
     pub(crate) no_memory_said: bool,
     /// Whether the log already says that Ctrl+D could not make a new stdin (until one is
-    /// made again: [`Console::new_stdin`]).
+    /// made again: [`Tty::new_stdin`]).
     new_stdin_said: bool,
     jobs: BTreeMap<u32, JobIo>,
     /// A `BORROW` sent on to `dispd`, waiting for its answer.
     borrow: Option<PendingBorrow>,
     /// The `txid` of the last `BORROW` sent on.
     borrow_txid: u32,
-    /// A `Reticket` waiting for its answer: its `/admin/login` connection (ruling K20).
-    pub(crate) reticket: Option<Handle>,
 }
 
 /// A job's `BORROW`, sent on to `dispd`.
@@ -284,7 +460,7 @@ fn body_reply(
     }
 }
 
-impl Console {
+impl Tty {
     /// Writes `reply` on `conn`; its handles are closed if the write fails.
     fn send(&mut self, conn: Handle, reply: Reply) {
         let (bytes, handles) = reply;
@@ -312,7 +488,7 @@ impl Console {
         }
     }
 
-    pub(crate) fn watch(&self, h: Handle, key: u64) -> Result<(), Error> {
+    pub fn watch(&self, h: Handle, key: u64) -> Result<(), Error> {
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, key)
     }
 
@@ -426,7 +602,7 @@ impl Console {
     /// which reaches only a job that session opened itself (`Jobs::connect_in`), or
     /// `ConnectAgain` from one of the job's own connections (`from` is `None`; phase 7.5b
     /// spec §5.1). `NOT_FOUND` for a job there is not, or not the session's; `BUSY` past
-    /// [`CONNS_PER_JOB`](consoled::jobs::CONNS_PER_JOB).
+    /// [`CONNS_PER_JOB`](crate::jobs::CONNS_PER_JOB).
     fn connect(&mut self, header: &Header, from: Option<u32>, job: u32) -> Reply {
         let connected = match from {
             Some(session) => self.jobs.connect_in(session, job),
@@ -492,15 +668,23 @@ impl Console {
     /// `OpenJob` on `session`'s connection: a job of that session, its streams and its
     /// connection.
     fn open_job(&mut self, session: u32, header: &Header) -> Reply {
+        let (job, theirs) = match self.create_job(session) {
+            Ok(v) => v,
+            Err(status) => return status_reply(header, status),
+        };
+        body_reply(header, |b| JobOpened { job }.encode(b), theirs.to_vec())
+    }
+
+    fn create_job(&mut self, session: u32) -> Result<(u32, [Handle; 4]), Status> {
         let job = match self.jobs.open_in(session) {
             Ok(j) => j,
-            Err(r) => return status_reply(header, refused(r)),
+            Err(r) => return Err(refused(r)),
         };
         let (io, theirs) = match job_handles() {
             Ok(h) => h,
             Err(e) => {
                 self.jobs.ended(job);
-                return status_reply(header, from_error(e));
+                return Err(from_error(e));
             }
         };
         let watched = self
@@ -512,12 +696,10 @@ impl Console {
             io.close_all();
             close(&theirs);
             self.jobs.ended(job);
-            return status_reply(header, from_error(e));
+            return Err(from_error(e));
         }
         self.session.jobs.insert(job, io);
-        // If this reply cannot be written its handles close, and the job ends when its
-        // connection's `PEER_CLOSED` is read.
-        body_reply(header, |b| JobOpened { job }.encode(b), theirs.to_vec())
+        Ok((job, theirs))
     }
 
     /// A packet of one of the jobs' keys, or of a sub-session's connection.
@@ -953,7 +1135,7 @@ impl Console {
     /// sub-session ends with it (D13), and if it was in front the terminal is restored
     /// (invariant D10).
     ///
-    /// [`Jobs::leftover`]: consoled::jobs::Jobs::leftover
+    /// [`Jobs::leftover`]: crate::jobs::Jobs::leftover
     fn job_ended(&mut self, job: u32) {
         let left = self.unread(job);
         let mut outs = self.jobs.leftover(job, &left);
@@ -1010,7 +1192,7 @@ impl Console {
     /// Key input (or the terminal's replies) for job `job`; what goes into its stdin is
     /// recorded with its marks, `unseen` and `raw` ([`Jobs::delivered`]).
     ///
-    /// [`Jobs::delivered`]: consoled::jobs::Jobs::delivered
+    /// [`Jobs::delivered`]: crate::jobs::Jobs::delivered
     pub fn session_input(
         &mut self,
         job: u32,
@@ -1072,7 +1254,7 @@ impl Console {
     /// the stdin stays closed as before 7.6 ([`Jobs::new_stdin_failed`]), and the log says so
     /// once (until one is made again).
     ///
-    /// [`Jobs::new_stdin_failed`]: consoled::jobs::Jobs::new_stdin_failed
+    /// [`Jobs::new_stdin_failed`]: crate::jobs::Jobs::new_stdin_failed
     pub fn new_stdin(&mut self, job: u32) {
         if !self.session.jobs.contains_key(&job) {
             return;
@@ -1170,8 +1352,5 @@ impl Console {
             close(&[conn]);
         }
         self.jobs.hang_up();
-        self.say(format_args!("the session ended; handing over a new one"));
-        self.clear_screen();
-        self.login();
     }
 }
