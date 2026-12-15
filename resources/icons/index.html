@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sumi — System icons</title>
+<style>
+@font-face{font-family:Plex;src:url(../../docs/superpowers/specs/2026-12-06-desktop-mockups/fonts/IBMPlexSans-Regular.ttf)}
+@font-face{font-family:Plex;font-weight:600;src:url(../../docs/superpowers/specs/2026-12-06-desktop-mockups/fonts/IBMPlexSans-SemiBold.ttf)}
+*{box-sizing:border-box}
+body{background:#8f8e89;color:#262624;font:14px Plex,sans-serif;margin:16px}
+main{max-width:1060px;margin:auto;background:#c9c8c3;border:1px solid #5e5e5a;box-shadow:inset 1px 1px #e4e3de,inset -1px -1px #8c8b86,3px 3px #0002;padding:4px}
+header,nav,footer{display:flex;align-items:center;gap:7px}
+header{background:#4a4a47;color:#ecebe6;padding:4px 8px;font-weight:600}
+header:before{content:'';background:#b8432e;width:9px;height:9px}
+small{margin-left:auto;font-weight:400;font-size:13px}
+nav{padding:6px 2px;flex-wrap:wrap}
+button,select{background:#c9c8c3;border:1px solid;border-color:#e4e3de #696863 #696863 #e4e3de;padding:3px 10px;color:inherit;font:inherit;border-radius:0}
+button[aria-pressed=true],button:active{border-color:#696863 #e4e3de #e4e3de #696863;background:#bdbcb7}
+section,footer{border:1px solid;border-color:#8c8b86 #e4e3de #e4e3de #8c8b86}
+section{background:#d8d7d2;padding:4px 16px 14px;overflow:auto}
+h2{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:600;margin:9px 0 6px}
+h2:after{content:'';flex:1;border-top:1px solid #0003;border-bottom:1px solid #fff5}
+.row{display:grid;grid-template-columns:repeat(6,minmax(118px,1fr));gap:4px}
+a{color:inherit;text-decoration:none}a:hover{text-decoration:underline}
+a{margin:0;display:grid;justify-items:center;gap:4px;padding:4px 0}
+img{display:block;width:var(--size,72px);height:var(--size,72px)}
+footer{padding:3px 7px;margin-top:4px;font-size:13px}
+</style>
+<main>
+<header>Sumi — System icons</header>
+<nav>Size <button>24</button><button>48</button><button aria-pressed="true">72</button><button>96</button>
+<label>Background <select><option value="#d8d7d2">Paper</option><option value="#8f8e89">Desktop</option><option value="#4a4a47">Selection</option></select></label>
+</nav>
+<section>
+<h2>Applications</h2>
+<div class="row">
+  <a href="applications/files.png"><img src="applications/files.png" alt="">Files</a>
+  <a href="applications/terminal.png"><img src="applications/terminal.png" alt="">Terminal</a>
+  <a href="applications/notes.png"><img src="applications/notes.png" alt="">Notes</a>
+  <a href="applications/settings.png"><img src="applications/settings.png" alt="">Settings</a>
+  <a href="applications/devices.png"><img src="applications/devices.png" alt="">Devices</a>
+  <a href="applications/system-monitor.png"><img src="applications/system-monitor.png" alt="">System Monitor</a>
+</div>
+<h2>Places</h2>
+<div class="row">
+  <a href="places/home.png"><img src="places/home.png" alt="">Home</a>
+  <a href="places/folder.png"><img src="places/folder.png" alt="">Folder</a>
+  <a href="places/documents.png"><img src="places/documents.png" alt="">Documents</a>
+  <a href="places/downloads.png"><img src="places/downloads.png" alt="">Downloads</a>
+  <a href="places/pictures.png"><img src="places/pictures.png" alt="">Pictures</a>
+  <a href="places/trash.png"><img src="places/trash.png" alt="">Trash</a>
+</div>
+<h2>Documents</h2>
+<div class="row">
+  <a href="documents/text.png"><img src="documents/text.png" alt="">Text</a>
+  <a href="documents/markdown.png"><img src="documents/markdown.png" alt="">Markdown</a>
+  <a href="documents/source-code.png"><img src="documents/source-code.png" alt="">Source code</a>
+  <a href="documents/image.png"><img src="documents/image.png" alt="">Image</a>
+  <a href="documents/audio.png"><img src="documents/audio.png" alt="">Audio</a>
+  <a href="documents/archive.png"><img src="documents/archive.png" alt="">Archive</a>
+</div>
+<h2>Storage, network and input</h2>
+<div class="row">
+  <a href="hardware/kura-disk.png"><img src="hardware/kura-disk.png" alt="">Kura disk</a>
+  <a href="hardware/usb-drive.png"><img src="hardware/usb-drive.png" alt="">USB drive</a>
+  <a href="hardware/workstation.png"><img src="hardware/workstation.png" alt="">Workstation</a>
+  <a href="hardware/file-server.png"><img src="hardware/file-server.png" alt="">File server</a>
+  <a href="hardware/keyboard.png"><img src="hardware/keyboard.png" alt="">Keyboard</a>
+  <a href="hardware/mouse.png"><img src="hardware/mouse.png" alt="">Mouse</a>
+</div>
+<h2>System</h2>
+<div class="row">
+  <a href="system/configuration.png"><img src="system/configuration.png" alt="">Configuration</a>
+  <a href="system/shell-script.png"><img src="system/shell-script.png" alt="">Shell script</a>
+  <a href="system/launch.png"><img src="system/launch.png" alt="">Launch</a>
+  <a href="system/lock.png"><img src="system/lock.png" alt="">Lock</a>
+  <a href="system/log-out.png"><img src="system/log-out.png" alt="">Log out</a>
+  <a href="system/shut-down.png"><img src="system/shut-down.png" alt="">Shut down</a>
+</div>
+</section>
+<footer>Open an icon to view its original PNG. <small>Preview sizes in pixels</small></footer>
+</main>
+<script>
+const sheet = document.querySelector('section')
+const buttons = document.querySelectorAll('button')
+for (const button of buttons) {
+  button.onclick = () => {
+    for (const other of buttons) other.setAttribute('aria-pressed', other === button)
+    sheet.style.setProperty('--size', button.textContent + 'px')
+  }
+}
+const background = document.querySelector('select')
+background.onchange = () => {
+  sheet.style.background = background.value
+  sheet.style.color = background.selectedIndex === 2 ? '#ecebe6' : '#1f1f1e'
+}
+</script>
