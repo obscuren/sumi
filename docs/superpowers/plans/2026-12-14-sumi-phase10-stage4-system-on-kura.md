@@ -706,7 +706,14 @@ persistent login, Kura remount, both desktop resolutions and fault
 recovery. Console Doom produced a 240-colour title screen. Desktop
 Doom reached frame 70 from the menu, showed 184 colours in the sampled
 title region, quit, allowed a fresh terminal and left an empty session
-job on logout. The standard command excludes seven long Kura tests.
+job on logout.
+
+All seven Kura tests excluded from the standard command passed separately
+in 2,155.72 s with `cargo test --locked --offline --release -p sumi-kurafs
+-- --ignored --test-threads=1`. These covered the deep tree, power cuts
+during writes and keep shortening, data against a model, 50,000 damaged
+or random disk images, 2,000 randomized operation sequences with power
+cuts, and space pressure during commit.
 
 ## Minors left
 
