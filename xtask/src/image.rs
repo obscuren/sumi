@@ -671,6 +671,19 @@ pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String
     )
 }
 
+/// Standalone login. Only the interactive command may seed local accounts.
+/// The multi-boot runner uses `compile` and always gets the test users.
+pub fn compile_graphical(root: &Path, headless: bool) -> Result<Image, String> {
+    let which = Ramdisk::Graphical;
+    compile_with(
+        root,
+        false,
+        which,
+        crate::accounts::source(which, !headless),
+        None,
+    )
+}
+
 /// The Doom boot's image (plan 7.5 Task 3): the normal kernel and [`Ramdisk::Doom`], with
 /// Doom built ([`crate::doom::build`]) and `doom`'s WAD. A local build only (invariant T6).
 pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<Image, String> {

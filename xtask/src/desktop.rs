@@ -1,4 +1,4 @@
-//! Disposable desktop boots. The interactive run uses the same disk seeding as CI.
+//! Disposable desktop boots. Interactive login uses a separate local account seed.
 use super::*;
 mod evidence;
 mod extensions;

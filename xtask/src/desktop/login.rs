@@ -1,4 +1,4 @@
-//! Standalone login boot using production binaries and disposable accounts.
+//! Standalone login boot. Interactive and scripted sessions never share a disk.
 use super::*;
 mod reopen;
 mod soak;
@@ -10,8 +10,22 @@ pub(crate) fn launch(
     timeout: Option<u64>,
     cmdline: &str,
 ) -> Result<ExitCode, String> {
-    let image = image::compile(root, false, Ramdisk::Graphical)?;
-    let name = if large { "graphical-hd" } else { "graphical" };
+    let image = image::compile_graphical(root, headless)?;
+    let name = match (headless, large) {
+        (true, false) => "graphical",
+        (true, true) => "graphical-hd",
+        (false, false) => "graphical-local",
+        (false, true) => "graphical-local-hd",
+    };
+    if !headless {
+        // The freshly seeded Kura disk also contains the owner's password hashes.
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root.join(BOOTS_DIR).join(name))
+            .map_err(|e| format!("cannot create private desktop directory: {e}"))?;
+    }
     let files = boot_files(root, name, &image)?;
     let place = Place {
         root,

@@ -1,20 +1,25 @@
 # Running the Sumi desktop
 
 This checkout contains a graphical acceptance image. The normal boot
-still starts the text consoles. The graphical image has disposable
-accounts and a separate Kura disk. The test runner assembles a fresh
-disk for each run. Keep personal files out of it.
+still starts the text consoles. Each graphical launch seeds a fresh
+Kura disk. The graphical desktop does not use the persistent disk of
+`cargo xtask run`. Files and account changes made in this guest will
+be lost on the next launch.
 
 ## Start a session
 
 From the repository root, with the project toolchain and QEMU installed,
 run `cargo xtask desktop --login`. Add `--large` for 1920×1200. The
-default is 1280×800. The disposable logins are `shelltest` and
-`guest`. See [the test account file](../user/testconf/accounts)
-and [the image builder](../xtask/src/accounts.rs). The graphical login
-and the five console logins share the same account service. Enter
-your username, press Enter, type the password and press Enter again.
-The greeter also accepts Tab and pointer clicks.
+default is 1280×800. Interactive login uses the accounts, groups and
+passwords in this worktree's Git-ignored `conf/accounts.local`. Provide
+at least one account in the [normal account format](../xtask/src/accounts.rs).
+A missing, invalid or empty file stops the launch. Restart the VM with
+the same command after changing the file.
+
+The graphical login and the five console logins share the same account
+service. Enter your username, press Enter, type the password and press
+Enter again. The greeter uses the US keyboard layout and accepts Tab
+and pointer clicks.
 
 The greeter owns the display until login completes. Ctrl+Alt+F1 through
 F5 switch to text consoles. Ctrl+Alt+F6 returns to the graphical session.
@@ -50,6 +55,9 @@ cannot make that decision for you.
 ## Try an application
 
 Suzuri is an ordinary Rust application in a **Sumi App Bundle**.
+The broker opens `/boot/applications/Suzuri.app` in its private view.
+Fude in a terminal cannot browse `/boot`. Use the `app` commands below.
+The planned system-wide [bundle directory](hierarchy.md) is `/applications`.
 See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
 [the event loop](../user-std/suzuri/src/client.rs) and
 [the delegate client](../user-std/windowtest/src/application.rs).
@@ -102,6 +110,10 @@ For example, `seal=972921` changes the shell accent on the next login.
 Malformed files use defaults. Protected forms retain their system style.
 
 ## Repeat the checks
+
+The scripted `--login --headless` and `cargo xtask test` graphical boots
+use only `shelltest` and `guest` from [the test account file](../user/testconf/accounts).
+They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
