@@ -635,6 +635,29 @@ static SYSTEM: OnceLock<System> = OnceLock::new();
 /// `SESSION_RIGHTS` (list, describe, hand on). `ps` lists the session through it.
 static SESSION: OnceLock<OwnedHandle> = OnceLock::new();
 
+/// Only the immediate shell is given a launch channel. Each ordinary child
+/// gets a distinct request channel. The broker binds it to the process
+/// returned by spawn. A stopped desktop must never prevent a text command.
+fn direct_child(command: &mut Command) -> Option<(Handle, OwnedHandle)> {
+    static DIRECT: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    let desktop = DIRECT.get_or_init(|| startup::take("direct-issuer")).as_ref()?;
+    let (a, b) = sumi_rt::channel_create().ok()?;
+    command.handle("direct", owned(b));
+    Some((Handle(desktop.as_raw_handle()), owned(a)))
+}
+
+fn offer_direct(desktop: Handle, channel: OwnedHandle, child: &std::process::Child) {
+    let Ok(wait) = handle_duplicate(Handle(child.process()), rights::WAIT | rights::TRANSFER) else {
+        return;
+    };
+    let process = owned(wait);
+    let offer = sumi_proto::window::direct::Offer(u64::from(child.id())).encode();
+    if channel_write(desktop, &offer, &[Handle(channel.as_raw_handle()), wait]).is_ok() {
+        let _ = channel.into_raw_handle();
+        let _ = process.into_raw_handle();
+    }
+}
+
 /// A duplicate of [`SESSION`] for one start, if the shell has one.
 fn session_for_a_launch() -> io::Result<Option<OwnedHandle>> {
     let Some(session) = SESSION.get() else {
@@ -1074,8 +1097,13 @@ impl launcher::Spawner for SumiSpawner {
         if let Some(list) = launch.list {
             command.handle("list", list.h);
         }
+        // Never widen a narrowed launch. The child never gets the issuer.
+        let direct = if launch.session { direct_child(&mut command) } else { None };
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;
+        if let Some((desktop, channel)) = direct {
+            offer_direct(desktop, channel, &child);
+        }
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;
         let (process, ctl) = child.into_handles();
         let killer = owned(

@@ -1,7 +1,15 @@
 //! A lease never leaves appd. Only the returned raw window endpoint
 //! goes into the child. Closing the lease revokes the whole family.
-use super::{own, raw};
-use appd::Owner;
+use crate::Owner;
+use std::os::sumi::handle::{AsRawHandle, FromRawHandle};
+pub mod shell;
+fn own(h: Handle) -> OwnedHandle {
+    // SAFETY: this module only adopts newly returned live handles.
+    unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+fn raw(h: &OwnedHandle) -> Handle {
+    Handle(h.as_raw_handle())
+}
 use std::os::sumi::handle::OwnedHandle;
 use sumi_proto::{Header, OK, Stamp, kind, window::admission::*};
 use sumi_rt::{Error, Handle, call, ns};
@@ -41,7 +49,6 @@ fn request(
 impl Lease {
     /// Only the issuer selects the profile. The process identity comes
     /// from its job. A fresh channel per join keeps transfer errors local.
-    #[cfg(feature = "desktop-tests")]
     pub fn component(
         view: Handle,
         startup: Handle,
@@ -144,11 +151,9 @@ impl Lease {
         let mut req = scope(self.binding, rights).map_err(|_| Error::Invalid)?;
         self.update(&mut req, SCOPE, until)
     }
-    #[cfg(feature = "desktop-tests")]
     pub fn identity(&self) -> (u64, u64) {
         (self.binding.generation, self.binding.launch)
     }
-    #[cfg(feature = "desktop-tests")]
     pub fn exchange(&self, q: Evidence, until: u64) -> Result<(), Error> {
         self.update(&mut q.encode(self.binding), EXCHANGE, until)
     }
@@ -166,20 +171,25 @@ impl Lease {
         Ok(())
     }
     pub fn bind(&mut self, owner: Owner, until: u64) -> Result<(), Error> {
+        self.bind_as(owner, until, BIND)
+    }
+    pub fn bind_direct(&mut self, owner: Owner, until: u64) -> Result<(), Error> {
+        self.bind_as(owner, until, sumi_proto::window::direct::BIND_DIRECT)
+    }
+    fn bind_as(&mut self, owner: Owner, until: u64, op: u32) -> Result<(), Error> {
         let b = Binding {
             app: owner.app,
             pid: owner.pid,
             uid: owner.uid,
             ..self.binding
         };
-        let (reply, server, _) = request(raw(&self.connection), BIND, b, until)?;
+        let (reply, server, _) = request(raw(&self.connection), op, b, until)?;
         if server != self.server || reply != b {
             return Err(Error::AccessDenied);
         }
         self.binding = b;
         Ok(())
     }
-    #[cfg(feature = "desktop-tests")]
     pub fn release(self, until: u64) -> Result<(), Error> {
         let (reply, server, _) = request(raw(&self.connection), EXIT, self.binding, until)?;
         if server != self.server || reply != self.binding {

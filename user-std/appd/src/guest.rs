@@ -1,10 +1,6 @@
 //! An instance owns one killable job and a fresh channel. All partial
 //! spawn paths tear down the job. No program search occurs after review.
-mod admission;
-#[cfg(feature = "desktop-tests")]
-pub(crate) use admission::Lease;
-#[cfg(not(feature = "desktop-tests"))]
-use admission::Lease;
+pub(crate) use appd::admission::Lease;
 use appd::{Owner, Session, Ticket};
 use std::os::sumi::{
     handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
@@ -57,6 +53,7 @@ pub struct ChildJob {
 /// The program name and the manifest alone never select this profile.
 pub struct Terminal {
     pub draft: Option<OwnedHandle>,
+    pub direct: Option<OwnedHandle>,
     pub exchange: OwnedHandle,
     pub user: String,
     pub home: String,
@@ -146,6 +143,9 @@ impl ChildJob {
             cmd.handle("window", w);
         }
         if let Some(t) = terminal {
+            if let Some(issuer) = t.direct {
+                cmd.handle("direct-issuer", issuer);
+            }
             if let Some(line) = t.draft {
                 cmd.handle("editor-draft", line);
             }

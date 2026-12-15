@@ -2,7 +2,10 @@
 //! A single owner serialises reservations for one authenticated session.
 //! Tickets remain charged until the waiting caller takes its outcome.
 pub mod actions;
+#[cfg(target_os = "sumi")]
+pub mod admission;
 pub mod checkpoint;
+pub mod direct;
 pub mod exchange;
 pub mod notices;
 #[cfg(target_os = "sumi")]
@@ -89,6 +92,7 @@ pub struct Session<T> {
     generation: u64,
     user: u32,
     locked: bool,
+    direct_epoch: u64,
     ending: termination::Ending,
     seq: u64,
     live: BTreeMap<Instance, Running<T>>,
@@ -103,6 +107,7 @@ impl<T> Session<T> {
             generation,
             user,
             locked: false,
+            direct_epoch: 1,
             ending: Default::default(),
             seq: 0,
             live: BTreeMap::new(),
@@ -435,6 +440,8 @@ impl<T> Session<T> {
     pub fn lock(&mut self, locked: bool) -> Vec<sumi_proto::app::termination::Message> {
         self.locked = locked;
         if locked {
+            // No pending or queued shell child may cross a lock boundary.
+            self.direct_epoch = self.direct_epoch.checked_add(1).unwrap_or(0);
             self.cancel_pending();
             if let Some(attempt) = self.preparing() {
                 return self

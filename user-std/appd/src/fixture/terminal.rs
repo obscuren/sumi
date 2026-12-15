@@ -1,6 +1,7 @@
 //! Isolated issuer. Stage the distribution manifest and the boot executable
 //! together, pin the actual code and start two independent application jobs.
 use super::*;
+mod siblings;
 use std::os::sumi::handle::{IntoRawHandle, OwnedHandle};
 use sumi_exchange::{
     Peer,
@@ -15,6 +16,7 @@ fn until() -> u64 {
     deadline_after(30_000_000_000)
 }
 struct App {
+    issuer: Option<OwnedHandle>,
     child: ChildJob,
     channel: OwnedHandle,
     generation: u64,
@@ -51,9 +53,9 @@ struct Login {
 }
 impl Login {
     fn start(&mut self, home: &str) -> Check<App> {
-        self.open(home, None)
+        self.open(home, None, false)
     }
-    fn open(&mut self, home: &str, line: Option<&str>) -> Check<App> {
+    fn open(&mut self, home: &str, line: Option<&str>, enable_direct: bool) -> Check<App> {
         let draft = line
             .map(appd::terminal::prepare_draft)
             .transpose()
@@ -113,8 +115,15 @@ impl Login {
         .map_err(err)?);
         let (a, b) = channel_create().map_err(err)?;
         let channel = own(a);
+        let (issuer, direct) = if enable_direct {
+            let (tx, rx) = channel_create().map_err(err)?;
+            (Some(own(tx)), Some(own(rx)))
+        } else {
+            (None, None)
+        };
         let role = Terminal {
             draft,
+            direct,
             exchange: own(b),
             user: "root".into(),
             home: "/tmp".into(),
@@ -132,6 +141,7 @@ impl Login {
         )
         .map_err(|e| format!("terminal job {e:?}"))?;
         let app = App {
+            issuer,
             child,
             channel,
             generation: self.generation,
@@ -356,7 +366,7 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
             draft.is_none()
         })?;
         let home = format!("{path}/{name}");
-        let app = login.open(&home, draft.as_deref())?;
+        let mut app = login.open(&home, draft.as_deref(), name == "shortcut")?;
         if name != "panel" {
             let mut b = [0; 64];
             let n = Answer {
@@ -372,6 +382,37 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
         if name == "shortcut" {
             written(&home, "checked", "ok")?;
             let _ = debug_write(log, "child view checked");
+            use appd::admission::shell::{Event, Listener};
+            let grant = login
+                .broker
+                .terminal_grant(app.child.instance)
+                .map_err(err)?;
+            let mut listener = Listener::new(
+                login.view,
+                app.issuer.take().ok_or("missing issuer")?,
+                grant,
+            )
+            .map_err(err)?;
+            let deadline = until();
+            let mut next = || -> Check<Event> {
+                loop {
+                    let e = listener.step(&login.broker, deadline).map_err(err)?;
+                    if e != Event::Pending {
+                        return Ok(e);
+                    }
+                }
+            };
+            let event = next()?;
+            let Event::Attached(child) = event else {
+                return Err(format!("direct admission {event:?}"));
+            };
+            require(child.pid != app.child.owner.pid && child.app == app.child.owner.app)?;
+            written(&home, "window-shown", "ok")?;
+            fs::write(format!("{home}/borrowtest"), b"replaced after exec").map_err(err)?;
+            let _ = debug_write(log, "direct survived replacement");
+            require(next()? == Event::Exited(child))?;
+            written(&home, "window-closed", "ok")?;
+            let _ = debug_write(log, "direct child retired");
         }
         if name == "draft" {
             std::thread::sleep(std::time::Duration::from_millis(650));
@@ -386,5 +427,5 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
     launcher.stop()?;
     panel.stop()?;
     let _ = debug_write(log, "shell components drained");
-    Ok(())
+    siblings::siblings(log, login, path)
 }

@@ -47,7 +47,7 @@ impl Dispatch<'_> {
         let slot = &mut self.hub.slots[i];
         // Component grants are immutable. Closing the lease revokes
         // them. Generic permission messages can never widen or replace one.
-        if slot.component.is_some() {
+        if slot.component.is_some() || slot.direct {
             return Err(from_error(Error::AccessDenied));
         }
         let c = slot.client.as_mut().ok_or(NOT_FOUND)?;

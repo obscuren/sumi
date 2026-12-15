@@ -190,6 +190,19 @@ pub(crate) fn check(
             tag: "appd",
             text: "child view checked",
         },
+        Type("./borrowtest window\n"),
+        Expect {
+            tag: "appd",
+            text: "direct survived replacement",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "direct child retired",
+        },
+        Pause(300),
         Type("exit\n"),
         Expect {
             tag: "appd",
@@ -249,6 +262,25 @@ pub(crate) fn check(
         Expect {
             tag: "appd",
             text: "shell components drained",
+        },
+        Expect {
+            tag: "appd",
+            text: "two direct siblings visible",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "one direct sibling remains",
+        },
+        Pause(300),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "both direct siblings closed",
         },
         Monitor("sendkey ctrl-alt-f12"),
         Expect {

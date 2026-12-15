@@ -213,6 +213,7 @@ message!(SeatShown, 0x844, true, 0, {
 
 pub mod admission;
 pub mod desktop;
+pub mod direct;
 pub mod fixture;
 
 pub const MAJOR: u16 = 1;

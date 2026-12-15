@@ -85,6 +85,9 @@ impl Shell {
             .handle("fd:2", error)
             .handle("job", dup()?)
             .job(dup()?);
+        if let Some(issuer) = startup::take("direct-issuer") {
+            cmd.handle("direct-issuer", issuer);
+        }
         if let Some(line) = startup::take("editor-draft") {
             cmd.handle("editor-draft", line);
         }

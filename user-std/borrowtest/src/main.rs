@@ -233,13 +233,77 @@ fn run(mode: &str, tty: Handle) -> Result<(), String> {
     }
 }
 
+/// Exercise the shell's ordinary direct path without using a fixture
+/// endpoint, bundle identity or special access.
+fn direct(name: &str) -> Result<(), sumi_proto::Status> {
+    use sumi_window::{Event, Window};
+    let mut window = Window::direct("Direct child", 320, 200)?;
+    if Window::direct("Replay", 320, 200).is_ok()
+        || [
+            "application",
+            "app-issuer",
+            "direct-issuer",
+            "exchange",
+            "window",
+            "bar",
+            "admission",
+            "session-control",
+        ]
+        .iter()
+        .any(|key| bootstrap().take(key).is_some())
+    {
+        return Err(sumi_proto::BAD_MESSAGE);
+    }
+    let mut serial = None;
+    let mut painted = false;
+    loop {
+        match window.wait()? {
+            Event::Configure(c) => {
+                serial = Some(c.serial);
+                painted = false;
+            }
+            Event::FrameDone(_) if !painted => {
+                painted = true;
+                std::fs::write(format!("/tmp/{name}-shown"), b"ok")
+                    .map_err(|_| sumi_proto::BAD_MESSAGE)?;
+            }
+            Event::Close => {
+                window.destroy()?;
+                std::fs::write(format!("/tmp/{name}-closed"), b"ok")
+                    .map_err(|_| sumi_proto::BAD_MESSAGE)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let Some(s) = serial
+            && window.prepare_single(s)?
+            && let Some(mut f) = window.frame()
+        {
+            f.pixels().fill(if name == "right" {
+                0x006a404a
+            } else {
+                0x00304b61
+            });
+            f.commit()?;
+            serial = None;
+        }
+    }
+}
 fn main() -> ExitCode {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if matches!(mode.as_str(), "window" | "left" | "right") {
+        return if direct(&mode).is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if mode == "view" {
         let mut b = bootstrap();
         let private = [
             "application",
             "app-issuer",
+            "direct-issuer",
             "window",
             "editor-draft",
             "exchange",

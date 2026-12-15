@@ -123,6 +123,36 @@ impl Window {
         win.component = true;
         Ok(win)
     }
+    /// One direct admission from an authorised shell. Each child owns
+    /// exactly one startup channel regardless of the number of siblings.
+    pub fn direct(title: &str, w: u32, h: u32) -> Result<Self> {
+        let startup = Owned(
+            sumi_rt::bootstrap()
+                .take("direct")
+                .ok_or(sumi_proto::UNAVAILABLE)?,
+        );
+        let request = direct::open();
+        channel_write(startup.0, &request, &[]).map_err(from_error)?;
+        wait_one(
+            startup.0,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(TIMEOUT),
+        )
+        .map_err(from_error)?;
+        let mut info = MsgInfo::default();
+        let mut end = [Handle(0)];
+        let mut b = [0; 16];
+        channel_read(startup.0, &mut b, &mut end, &mut info).map_err(from_error)?;
+        let endpoint = (info.handles == 1)
+            .then(|| Owned(end[0]))
+            .ok_or(BAD_MESSAGE)?;
+        if info.stamp.pid == 0 || info.bytes != 16 || b != request {
+            return Err(BAD_MESSAGE);
+        }
+        let raw = endpoint.0;
+        std::mem::forget(endpoint);
+        Self::connect(raw, title, w, h)
+    }
     /// Takes ownership of a reserved endpoint, including on failure.
     pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
         Self::open(endpoint, title, w, h, false, false)

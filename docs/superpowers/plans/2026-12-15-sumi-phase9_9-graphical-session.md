@@ -235,7 +235,7 @@ C3 and D3.
 
 ## C. Direct execution and C
 
-1. [ ] Issue a fresh admission per graphical child through the existing
+1. [x] Issue a fresh admission per graphical child through the existing
    authenticated broker. Check two siblings, stale channels, executable
    replacement and propagation through the actual Fude spawn path.
    Test authorised console targeting and locked-session refusal.
@@ -246,6 +246,27 @@ C3 and D3.
 3. [ ] Run program discovery and deliberate launches through the
    session broker. Ensure a direct program cannot impersonate an installed
    bundle, inherit the issuer or request a protected screen.
+
+### C1 evidence
+
+Fude passes each unnarrowed child a new request channel, reports the
+spawned PID to the authorised broker and transfers a wait-only process
+handle. A plain command needs no graphical round trip. The one-shot
+request must come from the right PID, user and application job. Windowd
+permits distinct direct siblings in an ordinary job and refuses scope
+upgrades on these leases. The broker drops the lease on exit. A lock
+invalidates unredeemed grants, including after unlock.
+
+Both guest sizes passed. The child started in Suzuri, verified its
+private handles, rejected a second window request and survived replacement
+of the executable after launch. A separate Fude pipeline in an explicitly
+authorised job opened two simultaneous sibling windows. Closing one left
+the other live, and both closed cleanly. The issuer checked an absent
+approval and refused a locked desktop. This boot supplies the console
+approval in the test coordinator. Actual consent from a logged-in user
+on F1–F5 belongs to D. The 512 MiB profile still admits two ordinary
+window families total, including Suzuri. The focused run passed 827
+tests, Clippy and both Sumi builds.
 
 ## D. Login and protected presentation
 

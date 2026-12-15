@@ -4,9 +4,9 @@
 mod scope;
 use super::*;
 pub(super) use scope::Dispatch;
-use sumi_proto::window::admission::*;
 #[cfg(feature = "desktop-tests")]
 use sumi_proto::window::fixture::*;
+use sumi_proto::window::{admission::*, direct::BIND_DIRECT};
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Stamp, Status, dir, from_error, kind};
 use sumi_rt::{
     Packet,
@@ -25,6 +25,7 @@ impl Drop for Barrier {
 
 use windowd::budget::Limits;
 struct Slot {
+    direct: bool,
     component: Option<Component>,
     owner: u64,
     #[cfg(feature = "desktop-tests")]
@@ -184,6 +185,7 @@ impl Hub {
             )
             .map_err(from_error)?;
             self.slots.push(Slot {
+                direct: false,
                 component: Some(profile),
                 owner: conn,
                 binding,
@@ -312,6 +314,7 @@ impl Hub {
                     handles.push(remote);
                 }
                 self.slots.push(Slot {
+                    direct: false,
                     component: None,
                     owner: conn,
                     #[cfg(feature = "desktop-tests")]
@@ -332,12 +335,18 @@ impl Hub {
                 }
                 reservation
             }
-            BIND if b.pid != 0 && b.app != 0 && b.pid != owner.pid && b.app != owner.app => {
-                if self
-                    .slots
-                    .iter()
-                    .any(|s| s.binding.pid == b.pid || s.binding.app == b.app)
-                {
+            BIND | BIND_DIRECT
+                if b.pid != 0 && b.app != 0 && b.pid != owner.pid && b.app != owner.app =>
+            {
+                let direct = h.ordinal == BIND_DIRECT;
+                if direct && broker.is_none() {
+                    return Err(NOT_FOUND);
+                }
+                if self.slots.iter().any(|s| {
+                    s.binding.pid == b.pid
+                        || (s.binding.app == b.app
+                            && (!direct || s.component.is_some() || s.binding.uid != b.uid))
+                }) {
                     return Err(BUSY);
                 }
                 let s = self
@@ -364,6 +373,12 @@ impl Hub {
                     };
                     c.identity = Some(k);
                     c.saved = self.cache.get(k);
+                }
+                if direct {
+                    // This grant is permanently basic. No installation,
+                    // standing grant, optional upgrade or shell role.
+                    s.scope = Some(0);
+                    s.direct = true;
                 }
                 c.binding = b;
                 s.binding = b;

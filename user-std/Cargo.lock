@@ -132,6 +132,7 @@ dependencies = [
  "sumi-abi",
  "sumi-proto",
  "sumi-rt",
+ "sumi-window",
 ]
 
 [[package]]
