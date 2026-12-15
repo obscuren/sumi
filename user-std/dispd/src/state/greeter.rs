@@ -32,8 +32,11 @@ pub struct Form<'a> {
     pub dots: usize,
     pub password: bool,
     pub locked: bool,
+    pub pointer: Option<(u32, u32)>,
 }
 pub(super) struct Gate {
+    pointer: Option<(u32, u32)>,
+    pressed: Option<u8>,
     serial: u64,
     phase: Phase,
     user: Option<String>,
@@ -48,6 +51,8 @@ pub(super) struct Gate {
 impl Gate {
     fn new() -> Self {
         Self {
+            pointer: None,
+            pressed: None,
             serial: 0,
             phase: Phase::Offline,
             user: None,
@@ -62,6 +67,7 @@ impl Gate {
     }
     fn enter(&mut self, phase: Phase) {
         self.phase = phase;
+        self.pressed = None;
         self.secret.zeroize();
         self.until = None;
         self.armed = false;
@@ -158,6 +164,8 @@ impl Gate {
 }
 impl State {
     pub fn require_login(&mut self) {
+        self.cancel_review();
+        self.cancel_desktop_boxes();
         self.gate = Some(Gate::new());
         self.reset_desktop();
     }
@@ -183,6 +191,7 @@ impl State {
             dots: g.secret.chars().count(),
             password: g.password,
             locked: g.user.is_some(),
+            pointer: g.pointer,
         })
     }
     pub fn login_painted(&mut self) {
@@ -198,6 +207,42 @@ impl State {
             g.interrupt()
         }
     }
+    pub(super) fn login_pointer(&mut self, e: &InputEvent) {
+        let Some(g) = self.gate.as_mut() else { return };
+        let (w, h) = (self.config.width, self.config.full_height);
+        if w < 420 || h < 500 || !g.armed || !matches!(g.phase, Phase::Entry | Phase::Refused) {
+            return;
+        }
+        let (x, y) = g.pointer.get_or_insert((w / 2, h / 2));
+        let (left, top) = ((w - 380) / 2, h / 2 - 18);
+        let hit = match (x.saturating_sub(left), y.saturating_sub(top)) {
+            (108..358, 46..72) if g.user.is_none() => Some(0),
+            (108..358, 82..108) => Some(1),
+            (260..358, 128..160) => Some(2),
+            _ => None,
+        };
+        g.dirty = true;
+        match (e.kind, e.code, e.value) {
+            (input::REL, 0, v) => *x = x.saturating_add_signed(v).min(w - 16),
+            (input::REL, 1, v) => {
+                *y = y
+                    .saturating_add_signed(v)
+                    .min(self.config.height.saturating_sub(16))
+            }
+            (input::BUTTON, 1, 1) => g.pressed = hit,
+            (input::BUTTON, 1, 0) if g.pressed.take() == hit => match hit {
+                Some(0) => g.password = false,
+                Some(1) => g.password = true,
+                Some(2) => {
+                    g.password = true;
+                    g.key(usage::ENTER, 0, e.time_ns);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     pub(super) fn login_key(&mut self, e: &InputEvent) -> bool {
         if self.front != DESKTOP {
             return false;

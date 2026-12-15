@@ -363,10 +363,15 @@ const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
 /// Read the optional service only for the image that contains its binary.
 pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
     match which {
-        Ramdisk::Graphical => format!(
-            "{base}\n{}",
-            include_str!("../../user/testconf/desktop-login.conf")
-        ),
+        Ramdisk::Graphical => {
+            let base = base
+                .replace("[service dispd]", "[service dispd]\nargs = graphical")
+                .replace("[service logind]", "[service logind]\nargs = graphical");
+            format!(
+                "{base}\n{}",
+                include_str!("../../user/testconf/desktop-login.conf")
+            )
+        }
         Ramdisk::Terminal => format!(
             "{base}\n{}",
             include_str!("../../user/testconf/desktop-terminal.conf")
@@ -396,7 +401,9 @@ pub(crate) fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
         Ramdisk::Login | Ramdisk::Doom => LOGIN_CONFIG_FILES,
-        Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal | Ramdisk::DesktopControl => DESKTOP_CONFIG_FILES,
+        Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal | Ramdisk::DesktopControl => {
+            DESKTOP_CONFIG_FILES
+        }
         Ramdisk::Kura => KURA_CONFIG_FILES,
     };
     CONFIG_FILES
@@ -499,7 +506,11 @@ fn ramdisk(
     }
     for (path, src) in files {
         let mut data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
-        if matches!(which, Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal) && path == "etc/services.conf" {
+        if matches!(
+            which,
+            Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal
+        ) && path == "etc/services.conf"
+        {
             data = desktop_services(
                 std::str::from_utf8(&data).map_err(|e| e.to_string())?,
                 which,

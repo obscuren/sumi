@@ -353,6 +353,28 @@ shell, all copy credits and the 16,384-frame margin for other jobs are
 unchanged. The HD terminal, supervisor failure/retry and graphical boots
 passed after the change, with 480 focused host tests and Clippy.
 
+### D2a–b evidence
+
+The protected form is painted by dispd after arming a fresh connection
+to logind on the private marks endpoint. The login path reuses the
+asynchronous account verifier and the session identity probe. A separate
+job keeps all five reserved console slots free. The first accepted
+login and every unlock must pass a UID recheck. The username is fixed
+on lock. A lost display connection tears down the graphical job.
+
+Both resolutions passed an incorrect password, retry delay, a partially
+typed password followed by F1 and F6, successful login, Ctrl+Alt+L,
+unlock, Ctrl+Alt+Q with Enter confirmation, F12 and F1. The monitor
+suppresses individual credential keystrokes and timeout formatting.
+Visual inspection caught a missing compound path in the ensō. The
+rasteriser now preserves all 163 strokes using nonzero winding and
+checks the mask's coverage. Host checks passed 428 tests. The form
+follows 03 with the existing trusted monospace renderer and the login
+indicator. Pre-login shutdown remains unavailable. This check reaches
+the authenticated seat with no user clients. Authority over running
+applications, protected administration on F6 and job cleanup under
+load are separate integration checks below.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

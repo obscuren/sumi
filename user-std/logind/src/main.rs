@@ -63,6 +63,7 @@ mod session;
 
 #[cfg(target_os = "sumi")]
 mod program {
+    mod graphical;
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::ExitCode;
 
@@ -176,7 +177,7 @@ mod program {
 
         /// Sends `bytes` (a whole request), opening the connection first if there is none: its
         /// `txid`.
-        fn send(&mut self, view: Handle, port: Handle, bytes: &mut [u8]) -> Result<u32, String> {
+        fn connection(&mut self, view: Handle, port: Handle) -> Result<Handle, String> {
             let conn = match self.conn {
                 Some(c) => c,
                 None => {
@@ -208,6 +209,10 @@ mod program {
                     client
                 }
             };
+            Ok(conn)
+        }
+        fn send(&mut self, view: Handle, port: Handle, bytes: &mut [u8]) -> Result<u32, String> {
+            let conn = self.connection(view, port)?;
             self.txid = self.txid.wrapping_add(1).max(1);
             let txid = self.txid;
             set_txid(bytes, txid).map_err(|s| format!("txid: {}", StatusName(s)))?;
@@ -303,6 +308,7 @@ mod program {
         pub zone: sumi_tz::Rule,
         /// How long a password prompt waits for a line (`password_idle`, phase 7.6 Task 7).
         pub password_idle_ns: u64,
+        desk: graphical::Desktop,
         verify: Client,
         marks: Client,
         accounts: Client,
@@ -402,6 +408,9 @@ mod program {
                 .filter(|(_, s)| s.uid == uid)
                 .map(|(id, s)| (id, s.number))
                 .collect();
+            if self.desk.uid() == Some(uid) {
+                self.terminate_desktop();
+            }
             let mut all = true;
             for &(id, number) in &sessions {
                 all &= self.recheck(id, number, uid);
@@ -425,6 +434,10 @@ mod program {
                         UserReply::decode(&reply).is_ok_and(|r| r.user.name == check.name.as_str());
                     self.refused(check, verdict, known);
                 } else if let Some((id, number)) = self.rechecks.remove(&txid) {
+                    if id == 0 {
+                        self.desktop_rechecked(number, &reply);
+                        continue;
+                    }
                     // Only a plain "no such account" ends it (uids are never given twice in a
                     // boot, so the uid's account cannot be someone else's).
                     if status_of(&reply) == NOT_FOUND {
@@ -435,6 +448,9 @@ mod program {
             if gone.is_some() {
                 for (_, (check, verdict)) in std::mem::take(&mut self.lookups) {
                     self.refused(check, verdict, false);
+                }
+                if self.rechecks.values().any(|(id, _)| *id == 0) {
+                    self.terminate_desktop();
                 }
                 self.rechecks.clear();
             }
@@ -464,6 +480,8 @@ mod program {
 
         fn packet(&mut self, packet: &Packet) {
             match packet.key {
+                graphical::KEY => self.desktop_packet(),
+                graphical::PROBE => self.desktop_probe(),
                 KEY_VERIFY => self.verified(),
                 KEY_MARKS => {
                     let (replies, gone) = self.marks.take(self.port, &mut self.buf);
@@ -720,6 +738,7 @@ mod program {
                     .iter()
                     .map(String::as_str),
             ),
+            desk: graphical::Desktop::new(std::env::args().skip(1).any(|s| s == "graphical")),
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
             accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),
@@ -736,7 +755,8 @@ mod program {
         };
         logind.make_slots();
         loop {
-            let packet = match port_wait(port, WAIT_FOREVER) {
+            let packet = match port_wait(port, logind.desktop_deadline()) {
+                Err(Error::TimedOut) => continue,
                 Ok(p) => p,
                 Err(e) => {
                     say(format_args!("port: {e:?}"));

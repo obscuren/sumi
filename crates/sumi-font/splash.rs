@@ -17,17 +17,21 @@ pub fn build(root: &Path, output: &Path) {
         .split_once("<path d=\"M")
         .unwrap()
         .1
-        .split_once('Z')
+        .split_once("Z\"")
         .unwrap()
         .0;
-    let mut edges = path
-        .split('L')
-        .map(|s| {
-            let (x, y) = s.split_once(',').unwrap();
-            (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap())
-        })
-        .collect::<Vec<_>>();
-    edges.push(edges[0]);
+    let mut edges = Vec::new();
+    for polygon in path.split("ZM") {
+        let mut points = polygon
+            .split('L')
+            .map(|s| {
+                let (x, y) = s.split_once(',').unwrap();
+                (x.parse::<f64>().unwrap(), y.parse::<f64>().unwrap())
+            })
+            .collect::<Vec<_>>();
+        points.push(points[0]);
+        edges.extend(points.windows(2).map(|p| (p[0], p[1])));
+    }
     const SIZE: usize = 110;
     const N: usize = 4;
     let coord = |p: usize| (p as f64 + 0.5) * 200.0 / (SIZE * N) as f64;
@@ -36,18 +40,24 @@ pub fn build(root: &Path, output: &Path) {
     for row in 0..SIZE * N {
         let y = coord(row);
         let mut crossings = Vec::new();
-        for e in edges.windows(2) {
-            let ((a, b), (c, d)) = (e[0], e[1]);
+        for &((a, b), (c, d)) in &edges {
             if (b > y) != (d > y) {
-                crossings.push(a + (y - b) * (c - a) / (d - b));
+                crossings.push((a + (y - b) * (c - a) / (d - b), if d > b { 1 } else { -1 }));
             }
         }
-        crossings.sort_by(f64::total_cmp);
+        // SVG defaults to nonzero winding. Overlapping brush strokes
+        // must not erase one another.
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut pending = crossings.into_iter().peekable();
+        let mut winding = 0;
         for col in 0..SIZE * N {
             let x = coord(col);
             let u = (cos * (x - 42.6) - sin * (y - 138.8)) / 12.3;
             let v = (sin * (x - 42.6) + cos * (y - 138.8)) / 7.6;
-            if u * u + v * v <= 1. || crossings.partition_point(|p| *p < x) % 2 == 1 {
+            while let Some((_, direction)) = pending.next_if(|p| p.0 < x) {
+                winding += direction;
+            }
+            if u * u + v * v <= 1. || winding != 0 {
                 mask[(row / N) * SIZE + col / N] += 1;
             }
         }

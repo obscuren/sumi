@@ -51,6 +51,19 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     } else {
         "desktop waiting desk-boot"
     };
+    let shot = |label: &str| {
+        format!(
+            "screendump {} -f png",
+            dir.join(format!("{label}.png")).display()
+        )
+    };
+    let (entry, locked, refused, active) = (
+        shot("greeter"),
+        shot("locked"),
+        shot("refused"),
+        shot("active"),
+    );
+    let pass = Secret(qemu::Protected("sumi-test-password\n"));
     let steps = [
         ExpectAtLeast {
             tag: "job",
@@ -73,6 +86,61 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         Seen {
             tag: "logind",
             text: "5 session slots reserved",
+        },
+        Await {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Monitor(&entry),
+        Type("shelltest\n"),
+        Secret(qemu::Protected("wrong\n")),
+        Await {
+            tag: "dispd",
+            text: "protected form Refused",
+        },
+        Monitor(&refused),
+        Type("shelltest\n"),
+        Secret(qemu::Protected("unfinished")),
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "dispd",
+            text: "front 1 matches its buffer",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Pause(300),
+        Type("shelltest\n"),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(360),
+        Monitor(&active),
+        Monitor("sendkey ctrl-alt-l"),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Monitor(&locked),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(250),
+        Monitor("sendkey ctrl-alt-q"),
+        Expect {
+            tag: "dispd",
+            text: "protected form Confirm",
+        },
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 ended",
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
         },
         Monitor("sendkey ctrl-alt-f12"),
         Expect {

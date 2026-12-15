@@ -32,6 +32,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enso_has_a_brush_and_a_clear_centre() {
+        let ink = ENSO.iter().filter(|&&c| c >= 128).count();
+        assert!((1000..4200).contains(&ink), "{ink}");
+        assert_eq!(ENSO[55 * 110 + 55], 0);
+    }
+
+    #[test]
     fn space_is_blank() {
         assert!(glyph(' ').iter().all(|&b| b == 0));
     }

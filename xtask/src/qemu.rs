@@ -412,6 +412,15 @@ pub fn run_test(
     })
 }
 
+/// Scripted test credential. Never include it in monitor or timeout diagnostics.
+#[derive(Clone, Copy)]
+pub struct Protected<'a>(pub &'a str);
+impl std::fmt::Debug for Protected<'_> {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// One step of a boot check's script ([`run_until`]).
 #[derive(Clone, Copy, Debug)]
 pub enum Step<'a> {
@@ -436,6 +445,7 @@ pub enum Step<'a> {
     /// character ([`type_keys`]: printable ASCII and `\n` for Return), each held
     /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
     Type(&'a str),
+    Secret(Protected<'a>),
     /// Wait this many milliseconds before the next monitor command or typed key; met as soon
     /// as it is reached (phase 7.6: a program started by a typed line, kibi, has its job in
     /// front before the keys meant for it are typed).
@@ -916,6 +926,7 @@ impl<'a> Script<'a> {
     fn monitor_commands(&self) -> Option<Result<Vec<String>, String>> {
         match self.steps.get(self.next) {
             Some(Step::Monitor(command)) => Some(Ok(vec![command.to_string()])),
+            Some(Step::Secret(Protected(text))) => Some(type_keys(text).map_err(|_| "invalid protected input".to_string())),
             Some(Step::Type(text)) => Some(
                 type_keys(text).map_err(|c| format!("step {}: no key types {c:?}", self.next + 1)),
             ),
@@ -927,7 +938,7 @@ impl<'a> Script<'a> {
     /// go: [`TYPE_GAP`] after a key of a `Type` step, else [`MONITOR_GAP`].
     fn monitor_gap(&self) -> Duration {
         match self.steps.get(self.next) {
-            Some(Step::Type(_)) => TYPE_GAP,
+            Some(Step::Type(_) | Step::Secret(_)) => TYPE_GAP,
             _ => MONITOR_GAP,
         }
     }
@@ -1150,6 +1161,7 @@ fn run_watched(
                 Err(e) => break Err(e),
             };
             let gap = script.monitor_gap();
+            let secret = matches!(script.steps.get(script.next), Some(Step::Secret(_)));
             let mut failed = None;
             for command in &commands {
                 let command = command.as_str();
@@ -1173,12 +1185,14 @@ fn run_watched(
                         let answer = answer
                             .rsplit_once(command)
                             .map_or(answer.as_str(), |(_, a)| a);
-                        console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                        if !secret {
+                            console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                        }
                         last_sent = Instant::now();
                         next_send = last_sent + gap;
                     }
                     Err(e) => {
-                        failed = Some(e);
+                        failed = Some(if secret { "protected input failed".into() } else { e });
                         break;
                     }
                 }

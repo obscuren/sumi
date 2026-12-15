@@ -1,0 +1,366 @@
+//! F6 shares the asynchronous account clients with the consoles. Its
+//! probe has a separate job, outside all five reserved text slots.
+use super::*;
+use logind::dialogue::{Account, DELAY_NS, SESSIONS_MAX};
+use sumi_proto::{
+    accounts::Verify,
+    screen::login::{CAP, Kind, Message},
+};
+use sumi_rt::{JOB_NEW_APP, JobLimits, clock_get, deadline_after, job_create, job_kill};
+pub(super) const KEY: u64 = 4;
+pub(super) const PROBE: u64 = 5;
+
+struct Session {
+    job: Handle,
+    number: u32,
+    account: Account,
+    probe: Option<Handle>,
+    app: Option<u64>,
+    locked: bool,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(h) = self.probe.take() {
+            close(&[h]);
+        }
+        let _ = job_kill(self.job);
+        close(&[self.job]);
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Idle,
+    Checking,
+    Probe,
+    Recheck,
+    Delay,
+    Open,
+    Locked,
+}
+pub(super) struct Desktop {
+    channel: Option<Handle>,
+    serial: u64,
+    session: Option<Session>,
+    stage: Stage,
+    retry: u64,
+    until: u64,
+    backoff: u64,
+    tx: Option<u32>,
+}
+impl Desktop {
+    pub(super) fn new(on: bool) -> Self {
+        Self {
+            channel: None,
+            serial: 0,
+            session: None,
+            stage: Stage::Idle,
+            retry: if on { 0 } else { WAIT_FOREVER },
+            until: WAIT_FOREVER,
+            backoff: 0,
+            tx: None,
+        }
+    }
+    fn send(&self, m: Message<'_>) -> Result<(), ()> {
+        let mut b = [0; CAP];
+        let n = m.encode(&mut b).map_err(|_| ())?;
+        channel_write(self.channel.ok_or(())?, &b[..n], &[]).map_err(|_| ())
+    }
+    fn connect(&mut self, marks: Handle, port: Handle) -> Result<(), ()> {
+        let mut b = [0; CAP];
+        let n = Message::signal(Kind::Attach, 0)
+            .encode(&mut b)
+            .map_err(|_| ())?;
+        let (a, t) = channel_create().map_err(|_| ())?;
+        if wait_async(a, SIG_READABLE | SIG_PEER_CLOSED, port, KEY).is_err()
+            || channel_write(marks, &b[..n], &[t]).is_err()
+        {
+            close(&[a, t]);
+            return Err(());
+        }
+        self.channel = Some(a);
+        self.serial = 0;
+        self.retry = WAIT_FOREVER;
+        self.send(Message::signal(Kind::Ready, 0))
+    }
+    pub(super) fn uid(&self) -> Option<u32> {
+        self.session.as_ref().map(|s| s.account.uid)
+    }
+}
+impl Logind {
+    fn drop_desktop(&mut self) {
+        if let Some(s) = self.desk.session.take() {
+            let uid = s.account.uid;
+            if let Some(c) = self.per_user.get_mut(&uid) {
+                *c -= 1;
+                if *c == 0 {
+                    self.per_user.remove(&uid);
+                }
+            }
+            let n = s.number;
+            drop(s);
+            self.say(format_args!("desktop session {n} ended"));
+        }
+        self.desk.until = WAIT_FOREVER;
+        self.desk.stage = Stage::Idle;
+    }
+    fn disconnected(&mut self) {
+        self.drop_desktop();
+        if let Some(h) = self.desk.channel.take() {
+            close(&[h]);
+        }
+        self.desk.retry = deadline_after(SECOND);
+    }
+    fn notify_desktop(&mut self, kind: Kind) {
+        let mut msg = Message::signal(kind, self.desk.serial);
+        if kind == Kind::Accepted {
+            let Some(s) = &self.desk.session else {
+                return self.disconnected();
+            };
+            msg.name = &s.account.name;
+        }
+        if self.desk.send(msg).is_err() {
+            self.disconnected();
+        }
+    }
+    pub(super) fn terminate_desktop(&mut self) {
+        self.drop_desktop();
+        self.notify_desktop(Kind::Ended);
+    }
+    fn refused_desktop(&mut self) {
+        self.desk.stage = Stage::Delay;
+        self.desk.backoff = deadline_after(DELAY_NS);
+        self.desk.until = self.desk.backoff;
+    }
+    pub(super) fn desktop_deadline(&mut self) -> u64 {
+        let now = clock_get();
+        if self.desk.retry <= now {
+            self.desk.retry = deadline_after(SECOND);
+            if let Ok(h) = self.marks.connection(self.view, self.port)
+                && self.desk.connect(h, self.port).is_err()
+            {
+                self.disconnected();
+            }
+        }
+        if self.desk.until <= now {
+            self.desk.until = WAIT_FOREVER;
+            match self.desk.stage {
+                Stage::Delay => {
+                    self.desk.stage = if self.desk.session.is_some() {
+                        Stage::Locked
+                    } else {
+                        Stage::Idle
+                    };
+                    self.notify_desktop(Kind::Refused);
+                }
+                Stage::Checking => self.refused_desktop(),
+                Stage::Probe | Stage::Recheck => self.terminate_desktop(),
+                _ => {}
+            }
+        }
+        self.desk.retry.min(self.desk.until)
+    }
+    pub(super) fn desktop_packet(&mut self) {
+        let Some(h) = self.desk.channel else { return };
+        let mut b = Zeroizing::new(vec![0; CAP]);
+        let mut info = MsgInfo::default();
+        match channel_read(h, &mut b, &mut [], &mut info) {
+            Err(Error::ShouldWait) => return,
+            Ok(()) if info.handles == 0 => {
+                let Ok(m) = Message::decode(&b[..info.bytes as usize], 0) else {
+                    return self.disconnected();
+                };
+                if self.desktop_command(m).is_err() {
+                    return self.disconnected();
+                }
+            }
+            _ => return self.disconnected(),
+        }
+        if self.desk.channel == Some(h)
+            && wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY).is_err()
+        {
+            self.disconnected();
+        }
+    }
+    fn desktop_command(&mut self, m: Message<'_>) -> Result<(), ()> {
+        if m.kind == Kind::Cancel {
+            if m.serial < self.desk.serial {
+                return Ok(());
+            }
+            if m.serial == self.desk.serial {
+                if self.desk.stage == Stage::Open
+                    || self.desk.session.as_ref().is_some_and(|s| !s.locked)
+                {
+                    self.terminate_desktop();
+                } else {
+                    self.desk.stage = if self.desk.session.is_some() {
+                        Stage::Locked
+                    } else {
+                        Stage::Idle
+                    };
+                    self.desk.until = WAIT_FOREVER;
+                }
+            }
+            self.desk.serial = m.serial;
+            return Ok(());
+        }
+        if m.serial <= self.desk.serial {
+            return Err(());
+        }
+        self.desk.serial = m.serial;
+        match (self.desk.stage, m.kind) {
+            (Stage::Idle | Stage::Locked, Kind::Verify) => {
+                if self.desk.tx.is_some()
+                    || clock_get() < self.desk.backoff
+                    || self
+                        .desk
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.account.name != m.name)
+                {
+                    self.refused_desktop();
+                    return Ok(());
+                }
+                let mut b = Zeroizing::new(vec![0; 4096]);
+                let v = Verify {
+                    name: m.name,
+                    password: m.secret,
+                };
+                let tx = v
+                    .encode(&mut b)
+                    .ok()
+                    .and_then(|n| self.verify(&mut b[..n]).ok());
+                if let Some(tx) = tx {
+                    self.desk.tx = Some(tx);
+                    self.desk.stage = Stage::Checking;
+                    self.desk.until = deadline_after(15 * SECOND);
+                    self.checks.insert(
+                        tx,
+                        Check {
+                            id: 0,
+                            check: m.serial,
+                            name: Zeroizing::new(m.name.to_owned()),
+                        },
+                    );
+                } else {
+                    self.refused_desktop();
+                }
+            }
+            (Stage::Open, Kind::Lock) => {
+                self.desk.session.as_mut().ok_or(())?.locked = true;
+                self.desk.stage = Stage::Locked;
+                self.notify_desktop(Kind::Locked);
+            }
+            (Stage::Open, Kind::Logout) => self.terminate_desktop(),
+            _ => return Err(()),
+        }
+        Ok(())
+    }
+    pub(crate) fn desktop_verified(&mut self, check: Check, verdict: Verdict) {
+        self.desk.tx = None;
+        if check.check != self.desk.serial || self.desk.stage != Stage::Checking {
+            return;
+        }
+        let Verdict::Accepted { account, sessions } = verdict else {
+            return self.refused_desktop();
+        };
+        if account.name != *check.name {
+            return self.refused_desktop();
+        }
+        if let Some(s) = &self.desk.session {
+            if !s.locked || s.account != account {
+                return self.refused_desktop();
+            }
+            return self.check_desktop();
+        }
+        if sessions >= SESSIONS_MAX {
+            return self.refused_desktop();
+        }
+        let Some(number) = self.sessions.checked_add(1) else {
+            return self.refused_desktop();
+        };
+        let limits = JobLimits {
+            frames: 6984,
+            kernel_bytes: 28 << 20,
+            processes: 32,
+            threads: 64,
+            max_priority: 16,
+            ..JobLimits::UNLIMITED
+        };
+        let Ok(job) = job_create(self.job, &limits, JOB_NEW_APP) else {
+            return self.refused_desktop();
+        };
+        let mut s = Session {
+            job,
+            number,
+            account,
+            app: None,
+            probe: None,
+            locked: false,
+        };
+        let Ok(probe) = self.spawn_probe(job, &s.account) else {
+            return self.refused_desktop();
+        };
+        s.probe = Some(probe);
+        if wait_async(probe, SIG_READABLE | SIG_PEER_CLOSED, self.port, PROBE).is_err() {
+            return self.refused_desktop();
+        }
+        self.sessions = number;
+        *self.per_user.entry(s.account.uid).or_default() += 1;
+        self.desk.stage = Stage::Probe;
+        self.desk.session = Some(s);
+    }
+    pub(super) fn desktop_probe(&mut self) {
+        let Some(s) = &mut self.desk.session else {
+            return;
+        };
+        let Some(h) = s.probe else { return };
+        let mut info = MsgInfo::default();
+        let mut b = [0];
+        match channel_read(h, &mut b, &mut [], &mut info) {
+            Err(Error::ShouldWait) => return,
+            Ok(())
+                if info.bytes == 1
+                    && b == [1]
+                    && info.handles == 0
+                    && info.stamp.uid == s.account.uid
+                    && info.stamp.app != 0 =>
+            {
+                s.probe = None;
+                close(&[h]);
+                s.app = Some(info.stamp.app);
+                self.check_desktop();
+            }
+            _ => self.terminate_desktop(),
+        }
+    }
+    fn check_desktop(&mut self) {
+        let Some(s) = &self.desk.session else { return };
+        let (number, uid) = (s.number, s.account.uid);
+        self.desk.stage = Stage::Recheck;
+        if !self.recheck(0, number, uid) {
+            self.terminate_desktop()
+        }
+    }
+    pub(super) fn desktop_rechecked(&mut self, number: u32, reply: &[u8]) {
+        let Some(s) = &mut self.desk.session else {
+            return;
+        };
+        if s.number != number {
+            return;
+        }
+        if status_of(reply) != OK
+            || !UserReply::decode(reply)
+                .is_ok_and(|r| r.user.uid == s.account.uid && r.user.name == s.account.name)
+        {
+            return self.terminate_desktop();
+        }
+        if self.desk.stage != Stage::Recheck {
+            return;
+        }
+        s.locked = false;
+        self.desk.stage = Stage::Open;
+        self.desk.until = WAIT_FOREVER;
+        self.say(format_args!("desktop session {number} verified"));
+        self.notify_desktop(Kind::Accepted);
+    }
+}

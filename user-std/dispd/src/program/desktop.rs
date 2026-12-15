@@ -150,6 +150,10 @@ impl Display {
         if self.seat.take().is_some() {
             if self.state.has_desktop() {
                 self.state.retire_desktop();
+                if self.graphical {
+                    self.login = None;
+                    self.state.require_login();
+                }
                 self.say(format_args!("desktop retired"));
             } else {
                 self.say(format_args!("desktop registration rolled back"));

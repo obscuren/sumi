@@ -71,6 +71,7 @@ mod borrow;
 mod consent;
 mod desktop;
 mod devices;
+mod login;
 mod prompt;
 
 use devices::{open_device, wall_clock};
@@ -213,6 +214,9 @@ struct Display {
     borrows: BTreeMap<u64, BorrowIo>,
     borrow_seq: u64,
     seat: Option<desktop::Seat>,
+    login: Option<login::Link>,
+    graphical: bool,
+    phase: Option<dispd::state::Phase>,
     seat_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
@@ -571,6 +575,10 @@ impl Handler for Display {
             return None;
         };
         let access = self.access.get(&conn).copied();
+        if access == Some(Access::Marks) && header.ordinal == sumi_proto::screen::login::LOGIN {
+            self.attach_login(info, msg, handles);
+            return None;
+        }
         if access == Some(Access::Screen) && header.ordinal == BORROW && header.txid != 0 {
             return Some(self.borrow(conn, &header, msg, handles));
         }
@@ -654,6 +662,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
         return;
     }
     match packet.key {
+        login::KEY => d.login_event(),
         KEY_MINUTE => {
             d.row();
             d.arm_minute();
@@ -859,12 +868,18 @@ fn run() -> u8 {
         borrows: BTreeMap::new(),
         borrow_seq: 0,
         seat: None,
+        login: None,
+        graphical: std::env::args().nth(1).as_deref() == Some("graphical"),
+        phase: None,
         seat_seq: 0,
         scratch: Vec::new(),
         prompts: BTreeMap::new(),
         prompt_seq: 0,
         review: None,
     };
+    if d.graphical {
+        d.state.require_login();
+    }
     if splash.is_none() {
         d.clear();
         d.row();
@@ -948,6 +963,7 @@ fn run() -> u8 {
             }
         }
         let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
+        let until = until.min(d.state.login_deadline().unwrap_or(WAIT_FOREVER));
         let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));
         match port_wait(port, d.seat_deadline().min(until)) {
             Ok(p) => handle(&mut d, &mut server, &p),
@@ -966,6 +982,8 @@ fn run() -> u8 {
         if d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
             d.state.cancel_review();
         }
+        d.state.poll_login(clock_get());
+        d.send_login();
         match d.state.poll_start(clock_get()) {
             Ok(true) => d.say(format_args!("desktop registration complete")),
             Err(_) => d.say(format_args!("desktop startup timed out")),
@@ -974,6 +992,11 @@ fn run() -> u8 {
         d.act(&server);
         let attached = d.state.has_desktop();
         d.pump_seat();
+        if d.state.protected() {
+            d.paint_login();
+        } else {
+            d.phase = None;
+        }
         // A failed send can restore the console without another wake.
         if attached && !d.state.has_desktop() {
             d.act(&server);

@@ -260,7 +260,7 @@ impl Logind {
     }
 
     /// Starts the probe in the session's job `session` as `account`: its channel end.
-    fn spawn_probe(&self, session: Handle, account: &Account) -> Result<Handle, String> {
+    pub(crate) fn spawn_probe(&self, session: Handle, account: &Account) -> Result<Handle, String> {
         let elf = elf_of(self.view, SELF_PATH)?;
         let (ours, theirs) = match channel_create() {
             Ok(pair) => pair,

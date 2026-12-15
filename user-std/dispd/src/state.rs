@@ -516,6 +516,7 @@ impl State {
         let boxed = self.boxed(self.front) || self.reviewing();
         if e.kind != input::KEY {
             if self.front == DESKTOP && self.protected() {
+                self.login_pointer(e);
                 return;
             }
             if e.kind == input::BUTTON {

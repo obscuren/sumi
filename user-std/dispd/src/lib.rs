@@ -5,6 +5,7 @@ pub mod access;
 pub mod adminbox;
 pub mod copy;
 pub mod keys;
+pub mod login;
 pub mod outbox;
 pub mod seat;
 pub mod settings;
