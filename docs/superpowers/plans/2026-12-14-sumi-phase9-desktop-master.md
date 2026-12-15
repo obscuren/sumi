@@ -3,6 +3,7 @@
 **15 December 2026 · 9.10 release review · normal graphical startup on hold**
 
 See the [desktop guide](../../desktop.md) and [release evidence](../../desktop-release.md).
+The [Kura handoff and proposed 9.11 and Phase 10 roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) records the next steps.
 A checked task records the stated scope. Where an isolated proof and
 a login path differ, the release matrix identifies both.
 
