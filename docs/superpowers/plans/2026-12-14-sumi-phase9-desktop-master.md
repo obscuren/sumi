@@ -1,6 +1,10 @@
 # Phase 9 — Desktop master implementation plan
 
-**15 December 2026 · 9.8 output integration · 9.7 regression passed · session integration pending**
+**15 December 2026 · 9.10 release review · normal graphical startup on hold**
+
+See the [desktop guide](../../desktop.md) and [release evidence](../../desktop-release.md).
+A checked task records the stated scope. Where an isolated proof and
+a login path differ, the release matrix identifies both.
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -15,12 +19,30 @@ adds the event contract and L1–L11 traces. This plan assigns the work
 and evidence to stages. Individual patches, exact protocol fields and test
 scripts belong in the stage plans. Each graphical milestone includes an automated interaction check.
 
+## Implementation status on this branch
+
+Use the stage plans for individual commit evidence. Open tasks below
+remain release work even when their isolated implementation has passed.
+
+| Stage | Verified milestones | Remaining scope |
+|---|---|---|
+| 9.1 and 9.1a | Graphical and lifecycle contracts | See the G and L evidence by row. |
+| 9.2 | A–D, first window through interactive client lifecycle | The normal profile stays console-only. |
+| 9.3 | A–B, bounded composition and multiple clients | Measurements cover a single software output. |
+| 9.4 | A–D, policy, surfaces, fullscreen, input and scoped extensions | Authenticated extension selection is open. |
+| 9.5 | A–C, D1, D2a, D3 and E, including consent and the scoped picker | D2 needs the installed runtime and broad file views. |
+| 9.6 | A–D, drawing, typography, appearance and gallery | Font coverage is limited. |
+| 9.7 | A–B, C semantics and text paths, D editor and reader | C still needs richer transfers and integrated clients. |
+| 9.8 | A, B1–B3, B4a, C and D isolated checks | Background controls, notification actions and watch recovery remain open. |
+| 9.9 | A–C, D login, lock, logout, console link and restore, E review | D3 and D4 have open integration work. The image has one verified bundle. |
+| 9.10 | A image and storage checks, B sustained use, C regression and release decision | Rerun on the merged storage tree before sign-off. |
+
 ## 1. Design baseline and next review
 
 - [x] 9.1 records the graphical API and application model.
 - [x] 9.1a records the approved lifecycle choices A–J, proposed event ordering,
   equivalent Rust and C examples, and acceptance traces. Both design documents
-  are complete. Runtime conformance still needs to be demonstrated.
+  are complete. See the release matrix for runtime coverage and gaps.
 - [x] Review the 9.2 plan against the contracts and current services. The
   revised plan assigns R1–R12 to tasks and tests.
 
@@ -60,9 +82,9 @@ manifest parsing or a document framework.
 a supervisor-started test session with isolated accounts and a disposable disk.
 Exercise real handles, jobs and grants from the start. Never add a test login
 bypass to the shipped image. Introduce the real session boundary and budget
-design in 9.2, exercise it with the launcher in 9.5, and enable the normal
-graphical login path in 9.9. The console-only configuration must stay bootable
-throughout. Early frame controls and consent fixtures use existing drawing
+design in 9.2, exercise it with the launcher in 9.5, and test authenticated
+graphical login in 9.9. Gate normal startup on the release review.
+The console-only configuration must stay bootable throughout. Early frame controls and consent fixtures use existing drawing
 primitives. Move shared presentation into the toolkit when available.
 
 ## 3. Baseline and dependencies
@@ -179,7 +201,7 @@ can be moved and dismissed without ending its parent shell.
    association choice, install, move, upgrade and removal. Bind decisions to
    verified code identity across execution and library loads. Test replacement
    between review and launch. Leave signing and distribution for later.
-2. [ ] Build the launcher boundary (proposed `appd`), app jobs, per-user
+2. [ ] Build the launcher boundary (`appd`), app jobs, per-user
    limits, private state and narrowed views. Separate installed, direct shell,
    development and explicitly authorised console launches. Race two opens
    against single-instance startup. Apply the 9.1a §4 default and multi-instance
@@ -195,7 +217,7 @@ can be moved and dismissed without ending its parent shell.
    restart. If a scope cannot be enforced, withhold it and record the blocker.
 5. [x] Bind exported actions to typed argument checks, caller policy and
    authenticated instances. Keep launch, activation and quit observable through
-   the proposed `app` tool. Make continuing background apps discoverable.
+   the `app` tool. Make continuing background apps discoverable.
    Deliver I2 typed calls and results first. Keep I3 object, property and event
    operations unadvertised until their individual permissions are enforced.
 
@@ -207,7 +229,8 @@ the executable cannot inherit its predecessor's privileges by name.
 **9.5 integration.** The isolated launch, consent, picker, typed action and
 Fude paths passed the four-job suite. See the detailed plan E3 for evidence.
 Installed and dynamic bundles and the two broad file views await Kura
-stage 4 and authenticated 9.9 integration. Retest them before release.
+stage 4 and further integration. The 9.9 login runs only the verified
+system terminal bundle. Retest the remaining profiles before release.
 
 ### 9.6 — Drawing, typography and theme
 
@@ -232,7 +255,7 @@ its own appearance. Neither the compositor nor raw clients depend on widgets.
 
 The 9.6 drawing and notification APIs passed the four-job suite on
 2b712326. The gallery switches local preferences and raster scale.
-Persistent user preference loading belongs to the login session in 9.9.
+The 9.9 login loads per-user appearance settings with safe defaults.
 The initial fonts still use replacements for uncovered scripts.
 
 ### 9.7 — Toolkit, commands and accessibility
@@ -262,8 +285,9 @@ No protected value appears in the tree or primary selection.
 
 The editor and gallery run in the test image. A separate reader has
 exercised scoped semantic Save. The text clipboard path is verified
-within the editor. Primary selection, cross-application offers and drag
-and drop still require live session integration before release.
+within the editor. The authenticated 9.9 login adds terminal-to-terminal
+text offers, opt-in primary selection and drag and drop. Richer transfer
+and installed assistive clients still need integration.
 
 ### 9.8 — Desktop shell and replaceable components
 
@@ -293,10 +317,11 @@ apps available.
 
 **9.8 integration.** The isolated shell, notifications, one-window
 capture and synthetic commands passed the complete d9b07b97 regression.
-The 9.9 login owns the remaining joint component startup, available
-destinations, user selection of sensitive targets, long-lived background
-policy and logout cleanup. Automatic discovery still needs Kura watch
-recovery. The normal image remains console-only.
+The 9.9 login starts all four components and drains them on logout.
+The launcher offers the verified system terminal. User selection of
+sensitive targets and background policy still need integrated clients.
+Automatic discovery needs Kura watch recovery. The normal image
+remains console-only.
 
 ### 9.9 — Graphical session and basic Suzuri
 
@@ -361,18 +386,25 @@ Keep those and broad file views open for integrated acceptance.
    under memory pressure, device reconnect, a service restart, a full disk
    and a second login. Repeat resize, open/close and switch loops to expose
    cumulative resource loss.
-2. [ ] Compare performance with 9.2 and 9.3 baselines under the same machine
+2. [x] Compare performance with 9.2 and 9.3 baselines under the same machine
    settings. Investigate regressions and review the final visual evidence.
-3. [ ] Audit service grants, message validation, protected surfaces, app
+3. [x] Audit service grants, message validation, protected surfaces, app
    isolation, restart paths and feature negotiation. Record measured limits,
    known gaps and each shipped invariant with a named check.
-4. [ ] Run the complete regression suite and automate the acceptance walkthrough.
+4. [x] Run the complete regression suite and automate the acceptance walkthrough.
    Reconcile the current names and phase references in maintained documentation.
    Hand Phase 10 a list of supported features, explicit omissions and fixtures.
 
 **Exit.** All mandatory Phase 9 evidence is reproducible. Escalate unresolved
 isolation, protected-input, data-loss or recovery failures before sign-off.
 Record the scope and consequence of any proposed deferral for owner review.
+
+**9.10 decision.** The full regression on `681cd5b4` passed in 730.7 s.
+All eight desktop cases passed, including the authenticated walkthrough.
+Normal startup remains gated on the integrated Kura image and
+the open checks in the [release review](../../desktop-release.md).
+In particular, isolated fault injection cannot establish installed
+system recovery or full-volume logout.
 
 ## 5. Evidence and review
 
@@ -406,7 +438,8 @@ Record the scope and consequence of any proposed deferral for owner review.
 ### Coverage of the 9.1 acceptance criteria
 
 These rows assign responsibility for evidence. None is a pass claim.
-9.10 repeats the complete set. Simulated output changes and test identities
+The [9.10 matrix](../../desktop-release.md) records the available evidence and gaps.
+Simulated output changes and test identities
 cover hardware or distribution mechanisms deferred beyond Phase 9.
 
 | Spec check | First evidence → integrated proof |

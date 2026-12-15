@@ -22,13 +22,14 @@ Kura pool).
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
 | `/boot` | the boot module's files: the programs that start the system and the rescue system | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided] |
+| `/boot/applications/Suzuri.app` | immutable system terminal on the graphical acceptance image | read-only | boot module | phase 9.9 |
 | `/sys` | the system: sealed, versioned | only the update service | Kura volume `sys` | 7.7 (image), phase 10 §9 [decided] |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
 | `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (today `sysfsd`) | 7.7 [decided] |
 | `/usr` | shared files added after install, as on Unix | root, through `sudo` | Kura volume `usr` | phase 10 [decided] |
 | `/usr/local/bin`, `/usr/local/lib`, `/usr/bin`, `/usr/lib` | programs and libraries added by admins | (as `/usr`) | (as `/usr`) | phase 10 [decided] |
-| `/applications` | graphical programs for everyone, each in `/applications/NAME/` with its `app.toml` | admins, through `sudo` | Kura volume `applications` | phase 10, desktop design §9.10 [decided] |
+| `/applications` | system-wide Sumi App Bundles in `/applications/NAME.app/` with an `app.toml` manifest | admins, through `sudo` | Kura volume `applications` | Kura system migration and Phase 9 desktop integration [pending] |
 
 **Search order** [phase 10 §9]: libraries `/sys/lib`, `/usr/local/lib`, `/usr/lib`; a program started
 through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/local/bin`, `/usr/bin`
@@ -44,6 +45,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 | `/var/log` | logs, once a log service exists (created empty in phase 10) | the log service | `kurafsd` (Kura volume `var`) | phase 10 §21.10 [proposal] |
 | `/var/state/NAME` | a service's ordinary state, readable by admins like any file | that service | `kurafsd` (Kura volume `var`) | 2026-12-12 [proposal] |
 | `/var/private/NAME` | a service's **own storage** (`storage = own`): present only in that service's own view; empty in every other view, root's included | that service alone | `kurafsd` (Kura volume `service/NAME`), added to that view by `init` (Derive's `add`, Task 11) | phase 10 §10.1 [decided 2026-12-12; built in stage 3] |
+| `/var/private/appd` | desktop policy, registry and restore data in the authenticated broker view only | the session broker | private Kura service volume with one leaf per UID | phase 9.9 on the [authenticated image](desktop.md) |
 | `/var/private/accountd` | `accountd`'s record: `passwd`, `group`, `hashes`, `retired` (`0600`); a change goes through `NAME.new` and the empty marker `new.ready`; seeded on a new disk | `accountd` alone | `kurafsd` (Kura volume `service/accountd`) | phase 10 stage 3, decisions C4–C6 [decided] |
 | `/var/lib` | *compatibility*: a view of `/var/state` for ported software | (as `/var/state`) | | phase 13 or later [proposal] |
 
@@ -53,7 +55,7 @@ through `sudo` loads only from `/sys/lib` (A8) [decided]. `PATH`: `/bin`, `/usr/
 |---|---|---|---|---|
 | `/home` | the homes, one per person (root's, `0755`) | (its entries are volumes) | `kurafsd` | 7d, phase 10 [decided] |
 | `/home/NAME` | a person's files (`0700`) | that person (F1) | `kurafsd` (Kura volume `home/NAME`) | phase 10 [decided] |
-| `~/applications` | a person's own graphical programs, in their launcher and Files | that person | (their home) | phase 10 [decided] |
+| `~/applications` | per-user Sumi App Bundles in `~/applications/NAME.app/` | that person | (their home) | phase 10 [decided] |
 | `~/.config` | a person's settings (`~/.config/fude/init`, `~/.config/sumi/…`) | that person | (their home) | 7e, desktop design |
 | `/tmp` | scratch, in RAM, lost at every start (`1777`) | anyone (sticky) | `ramfsd` | 7d [decided] |
 

@@ -113,18 +113,37 @@ the full suite with the affected packages rebuilt.
 
 ## C. Regression and handoff
 
-1. [ ] Run `cargo xtask test --jobs 4` on the final code snapshot.
+1. [x] Run `cargo xtask test --jobs 4` on the final code snapshot.
    Inspect every failed case and rerun after corrections. Preserve
    negative checks and original thresholds. Verify the diff and
    commit boundaries. Document the exact tested source and commands.
-2. [ ] Reconcile `docs/names.md`, `docs/hierarchy.md`, the invariant
+2. [x] Reconcile `docs/names.md`, `docs/hierarchy.md`, the invariant
    ledger and the master plan with the tested paths. Write a runnable
    desktop guide and a G/L evidence matrix. Record performance with
    units and limitations, user-visible gaps and unresolved dependencies.
-3. [ ] Decide release eligibility separately from test completion.
+3. [x] Decide release eligibility separately from test completion.
    Assign an owner and retest to every open boundary. Record the
    supported Phase 10 starting points, fixtures and intentional omissions.
    Never change the default boot without a passing integration gate.
+
+### C evidence and decision
+
+Implementation commit `681cd5b4` passed `cargo xtask test --jobs 4` in
+730.7 s including 551.1 s of boots. All eight desktop cases passed on
+the rebuilt snapshot. The standard runner omitted the optional Doom
+boot and left seven long Kura tests ignored. Focused runner and host
+checks, Clippy and the two Sumi builds passed. The [release review](../../desktop-release.md)
+gives the commands, timings, matrix, measured limits and remaining
+integration checks. The [desktop guide](../../desktop.md) covers the
+interactive workflow and the boundary between test and system apps.
+
+**Hold normal graphical startup.** The application, login and compiler
+walkthrough is reproducible with disposable accounts. The branch does
+not include the Kura system migration. Installed bundle isolation,
+real user-facing extension review, richer exchange, full-volume logout
+and recovery on the target layout remain open. The master integration
+task stays unchecked. No shipped service was opted into graphical
+startup by this review.
 
 ## Rollback
 
