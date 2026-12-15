@@ -31,7 +31,8 @@ pub const HISTORY_BITS: u64 = HISTORY_RO
     | CLONE_RO
     | POLICY_RO
     | TIME_RO
-    | crate::snapshot::spans::PURGE_RO;
+    | crate::snapshot::spans::PURGE_RO
+    | crate::recovery::RECOVERY_RO;
 pub const TY_REMOVAL: u8 = 23;
 pub const TY_RANGE: u8 = 24;
 pub const TY_SET: u8 = 21;

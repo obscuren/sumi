@@ -1,4 +1,31 @@
-# Kura Stage 5 B–K · Disk layout and ownership
+# Kura Stage 5 B–M · Disk layout and ownership
+
+## M recovery journal
+
+Read-only compatibility bit 128 introduces type 35, keyed by operation
+ID in the same low/high order as management results. Its low half is the
+reviewed generation. Unknown operations from earlier generations cannot
+execute. The 512 most recent results are retained. The value encodes
+version (1 byte), phase (1), UID (4), scope digest (32), intent digest
+(32), commit (8), undo GUID (16), undo number (8), UTC ns (8) and the
+resolved, relative Kura destination, at most 914 bytes. Decode canonical
+components, key, phase, bounds and undo pairing on load and on the
+independent walk. A receipt is private and grants no data access.
+
+Phase 1 is the manual pre-image publication. It includes every accepted
+dirty write in that snapshot cut. Phases 2–4 mean copy, replacement
+and merge respectively. A destructive operation advances the same row
+in its second generation. A fresh copy has no prepared generation.
+Expired plans cannot execute. Restart never resumes an overwrite.
+Receipt eviction leaves the independent manual snapshot intact.
+
+No new staging tree is selectable. The normal commit walk owns all new
+data and metadata, and the same two ring publications cover the pre-image
+and the final live tree. The write projection runs both generations on
+an isolated disk overlay before the writer starts. Prohibit shortening
+the rewind history to satisfy a restoration. Exact extents are read
+from the selected saved root, in pages of 16, with transfers of at most
+64 KiB. Bound copied physical payload to 8 MiB per publication.
 
 ## K extensions
 

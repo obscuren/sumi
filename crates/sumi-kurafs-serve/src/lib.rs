@@ -57,7 +57,7 @@ pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS};
 pub use status::status;
 pub use sumi_kurafs::{Pool, ROOT_OBJ};
 pub use tree::{
-    Entry, FileVersion, Fs, HOME_PREFIX, HistoryPin, LiveCopy, Node, Opened, SYS_VOLUME, Stat,
-    point_name,
+    Entry, FileVersion, Fs, HOME_PREFIX, HistoryPin, LiveCopy, Node, Opened, RecoveryScope,
+    RestorePlan, SYS_VOLUME, Stat, point_name,
 };
 pub use versions::{Ask, Budget, Version, VersionKey, Versions};

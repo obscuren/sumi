@@ -78,3 +78,120 @@ pub fn connect(path: &str) -> Result<Recovery<Connection>> {
     let _ = handle_close(view);
     res
 }
+
+use sumi_proto::kura::recovery::{
+    APPLY, AS_COPY, LINK, LOSSES, OVERWRITE, PARENTS, PLAN, RESULT, Report, Transaction, UNCHANGED,
+};
+/// Keep every paired channel live until the one-shot decision is made.
+pub struct Prepared {
+    pub report: Report,
+    request: Transaction,
+    _destination: Option<Recovery<Connection>>,
+    _home: Option<Connection>,
+}
+impl Connection {
+    fn request(&self, q: &Transaction) -> Result<Report> {
+        let mut buf = vec![0; WIRE];
+        let n = q.encode(&mut buf)?;
+        Report::decode(&self.send(&mut buf[..n])?)
+    }
+    fn link(&self) -> Result<Id> {
+        Ok(self
+            .request(&Transaction {
+                action: LINK,
+                ..Default::default()
+            })?
+            .op)
+    }
+    fn home() -> Result<Self> {
+        let view = ns::root().ok_or(UNAVAILABLE)?;
+        let r = ns::open(view, "/home", dir::DIRECTORY, deadline_after(5_000_000_000));
+        let _ = handle_close(view);
+        Ok(Self {
+            handle: r?.0,
+            anchor: "/home".into(),
+            absolute: "/home".into(),
+        })
+    }
+}
+impl Recovery<Connection> {
+    pub fn plan(
+        &self,
+        child: &str,
+        mode: u8,
+        to: Option<&str>,
+        overwrite: bool,
+    ) -> Result<Prepared> {
+        let selected = self.selected.as_ref().ok_or(NOT_FOUND)?;
+        let mut request = Transaction {
+            action: PLAN,
+            path: self.source.path().into(),
+            child: child.into(),
+            id: selected.id,
+            mode,
+            flags: if overwrite { OVERWRITE } else { 0 },
+            ..Default::default()
+        };
+        let destination = to.map(connect).transpose()?;
+        if let Some(target) = &destination {
+            request.to = target.source.path().into();
+            // An alternate target must have an existing parent.
+            if request.to.contains('/') {
+                return Err(NOT_FOUND);
+            }
+            request.destination = target.transport.link()?;
+        }
+        let home = if mode == AS_COPY {
+            None
+        } else {
+            Connection::home().ok()
+        };
+        if let Some(h) = &home {
+            request.home = h.link()?
+        }
+        let report = self.transport.request(&request)?;
+        Ok(Prepared {
+            request,
+            report,
+            _destination: destination,
+            _home: home,
+        })
+    }
+    pub fn commit(&self, mut plan: Prepared, parents: bool, losses: bool) -> Result<Report> {
+        if plan.report.phase == UNCHANGED {
+            return Ok(plan.report);
+        }
+        let q = &mut plan.request;
+        q.action = APPLY;
+        q.op = plan.report.op;
+        q.digest = plan.report.digest;
+        if parents {
+            q.flags |= PARENTS
+        }
+        if losses {
+            q.flags |= LOSSES
+        }
+        let r = self.transport.request(q)?;
+        if r.op != q.op
+            || r.digest != q.digest
+            || r.phase != q.mode
+            || r.destination != plan.report.destination
+            || r.undo != plan.report.undo
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(r)
+    }
+    pub fn result(&self, op: Id) -> Result<Report> {
+        let r = self.transport.request(&Transaction {
+            action: RESULT,
+            path: self.source.path().into(),
+            op,
+            ..Default::default()
+        })?;
+        if r.op != op || r.phase == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(r)
+    }
+}

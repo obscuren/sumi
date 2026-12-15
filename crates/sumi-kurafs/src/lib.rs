@@ -59,6 +59,7 @@ pub use removal::PendingHome;
 mod pool;
 pub mod purge;
 pub mod quota;
+pub mod recovery;
 mod ring;
 mod snapshot;
 mod space;

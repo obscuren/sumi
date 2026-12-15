@@ -97,6 +97,7 @@ pub struct HoldToken {
 
 #[derive(Default, Clone)]
 pub(crate) struct History {
+    pub(crate) restoring: bool,
     pending: Option<timing::Pending>,
     submitting: Option<(Guid, journal::Receipt)>,
     pub(crate) lease: alloc::sync::Weak<()>,
@@ -118,6 +119,7 @@ impl History {
 
 #[derive(Default, Clone)]
 pub(crate) struct Records {
+    pub(crate) recoveries: BTreeMap<Guid, crate::recovery::ResultRow>,
     ledger: timing::Ledger,
     results: BTreeMap<Guid, journal::Receipt>,
     pub(crate) stage: Option<crate::clone::Stage>,
@@ -149,7 +151,7 @@ fn key((obj, off): Row) -> Key {
     }
 }
 
-fn binding_key(ty: u8, guid: Guid) -> Key {
+pub(crate) fn binding_key(ty: u8, guid: Guid) -> Key {
     let (a, b) = guid.split_at(8);
     Key {
         ty,
@@ -157,7 +159,7 @@ fn binding_key(ty: u8, guid: Guid) -> Key {
         off: crate::format::rd64(b, 0),
     }
 }
-fn binding_id(k: Key) -> Guid {
+pub(crate) fn binding_id(k: Key) -> Guid {
     let mut result = [0; 16];
     result[..8].copy_from_slice(&k.obj.to_le_bytes());
     result[8..].copy_from_slice(&k.off.to_le_bytes());

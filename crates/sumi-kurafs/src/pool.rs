@@ -251,7 +251,8 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
     | CLONE_RO
     | crate::format::history::POLICY_RO
     | crate::format::history::TIME_RO
-    | crate::snapshot::spans::PURGE_RO;
+    | crate::snapshot::spans::PURGE_RO
+    | crate::recovery::RECOVERY_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -785,6 +786,11 @@ impl<D: Disk> Pool<D> {
                             {
                                 records.load_time(*k, v, slot.commit).map_err(w)?
                             }
+                            crate::recovery::TY_RECOVERY
+                                if slot.ro_compat & crate::recovery::RECOVERY_RO != 0 =>
+                            {
+                                records.add_recovery(*k, v, slot.commit).map_err(w)?
+                            }
                             crate::snapshot::spans::TY_TRACE
                                 if slot.ro_compat & crate::snapshot::spans::PURGE_RO != 0 =>
                             {
@@ -1295,7 +1301,7 @@ impl<D: Disk> Pool<D> {
         self.publish_event()?;
         self.step_work(n)?;
         let wrote = match self.write_trees(n) {
-            Err(Error::NoSpace) => {
+            Err(Error::NoSpace) if !self.history.restoring => {
                 #[cfg(test)]
                 {
                     self.fallbacks = self.fallbacks.saturating_add(1);

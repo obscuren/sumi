@@ -71,6 +71,10 @@ pub struct Conn {
     pub account: bool,
     /// Only the namespace opener can start personal recovery.
     pub opener: Option<(u64, u64)>,
+    #[cfg(target_os = "sumi")]
+    pub link: Option<([u8; 16], u64)>,
+    #[cfg(target_os = "sumi")]
+    pub pending: Option<(Box<sumi_kurafs_serve::RestorePlan>, u64)>,
     pub recovery: Option<sumi_kurafs_serve::HistoryPin>,
     pub _pin: Option<sumi_kurafs::SnapshotReader>,
     pub access: dir::Access,
@@ -90,6 +94,10 @@ impl Conn {
             at,
             permit: None,
             opener: None,
+            #[cfg(target_os = "sumi")]
+            link: None,
+            #[cfg(target_os = "sumi")]
+            pending: None,
             recovery: None,
             account: false,
             _pin: None,
@@ -276,6 +284,10 @@ pub fn open<D: Disk>(
             at: At::Tree(opened.node),
             permit: None,
             opener: open.on_behalf_of.map(|s| (s.pid, s.app)),
+            #[cfg(target_os = "sumi")]
+            link: None,
+            #[cfg(target_os = "sumi")]
+            pending: None,
             recovery: None,
             _pin: fs.pin(opened.node)?,
             account,
@@ -433,6 +445,10 @@ mod tests {
             at: At::Tree(at),
             permit: None,
             opener: None,
+            #[cfg(target_os = "sumi")]
+            link: None,
+            #[cfg(target_os = "sumi")]
+            pending: None,
             recovery: None,
             account: false,
             _pin: None,

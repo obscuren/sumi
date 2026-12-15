@@ -618,6 +618,7 @@ impl Handler for Kurafsd {
                     kura::MANAGE
                         | kura::VERSIONS
                         | kura::recovery::BROWSE
+                        | kura::recovery::TRANSACT
                         | kura::NOTICE
                         | dir::watch::WATCH
                         | dir::publish::PUBLISH
@@ -745,12 +746,101 @@ impl Handler for Kurafsd {
             (Ok(()), At::Tree(node))
                 if matches!(
                     header.ordinal,
-                    kura::MANAGE | kura::VERSIONS | kura::recovery::BROWSE | kura::NOTICE
+                    kura::MANAGE
+                        | kura::VERSIONS
+                        | kura::recovery::BROWSE
+                        | kura::recovery::TRANSACT
+                        | kura::NOTICE
                 ) =>
             {
                 let r = (|| {
                     if !handles.is_empty() || header.txid == 0 || info.stamp.pid == 0 {
                         return Err(BAD_MESSAGE);
+                    }
+                    if header.ordinal == kura::recovery::TRANSACT {
+                        use kura::recovery::{
+                            APPLY, LINK, PLAN, RESULT, Report, Transaction, WIRE,
+                        };
+                        use sumi_kurafs_serve::RecoveryScope;
+                        if c.access != dir::Access::Normal
+                            || c.kind != kind::DIR
+                            || Who::from_stamp(&info.stamp) != c.who
+                            || c.opener != Some((info.stamp.pid, info.stamp.app))
+                        {
+                            return Err(denied());
+                        }
+                        let q = Transaction::decode(msg)?;
+                        let mono = sumi_rt::clock_get();
+                        let mut nonce = [0u8; 16];
+                        if matches!(q.action, LINK | PLAN) {
+                            sumi_rt::random_get(&mut nonce).map_err(from_error)?;
+                        }
+                        let report = match q.action {
+                            LINK => {
+                                c.link = Some((nonce, mono));
+                                Report {
+                                    op: nonce,
+                                    ..Report::default()
+                                }
+                            }
+                            RESULT => self.fs.restore_result(node, &c.who, &q.path, q.op)?,
+                            PLAN | APPLY => {
+                                let resolve = |token: [u8; 16]| -> Result<Option<Node>, Status> {
+                                    if token == [0; 16] {
+                                        return Ok(None);
+                                    }
+                                    let mut found = None;
+                                    for conn in self.conns.values() {
+                                        if conn.opener != c.opener
+                                            || conn.who != c.who
+                                            || conn.access != dir::Access::Normal
+                                            || !conn.link.is_some_and(|(key, t)| {
+                                                key == token
+                                                    && mono.saturating_sub(t) < 120_000_000_000
+                                            })
+                                        {
+                                            continue;
+                                        }
+                                        let At::Tree(n) = conn.at else {
+                                            return Err(denied());
+                                        };
+                                        if found.replace(n).is_some() {
+                                            return Err(denied());
+                                        }
+                                    }
+                                    found.map(Some).ok_or(sumi_proto::BUSY)
+                                };
+                                let pin = c
+                                    .recovery
+                                    .as_ref()
+                                    .filter(|h| {
+                                        h.pid == info.stamp.pid
+                                            && h.anchor == node
+                                            && h.who == c.who
+                                    })
+                                    .ok_or(denied())?;
+                                let scope = RecoveryScope {
+                                    pin,
+                                    destination: resolve(q.destination)?,
+                                    home: resolve(q.home)? == Some(Node::Homes),
+                                };
+                                if q.action == PLAN {
+                                    c.pending = None;
+                                    let plan = self.fs.review_restore(&scope, &q, nonce, now())?;
+                                    let report = plan.report.clone();
+                                    c.pending = Some((Box::new(plan), mono));
+                                    report
+                                } else {
+                                    let (plan, t) = c.pending.take().ok_or(sumi_proto::BUSY)?;
+                                    if mono.saturating_sub(t) >= 120_000_000_000 {
+                                        return Err(sumi_proto::BUSY);
+                                    }
+                                    self.fs.execute_restore(&scope, &q, &plan)?
+                                }
+                            }
+                            _ => return Err(BAD_MESSAGE),
+                        };
+                        return Ok(reply_with(&header, WIRE, |b| report.encode(b)));
                     }
                     if header.ordinal == kura::recovery::BROWSE {
                         use kura::recovery::{Browse, SELECT, WIRE};
@@ -777,6 +867,7 @@ impl Handler for Kurafsd {
                                 return Err(sumi_proto::BUSY);
                             }
                         }
+                        c.pending = None;
                         let response = self.fs.browse(node, &c.who, &q, &mut c.recovery)?;
                         if let Some(s) = c.recovery.as_mut() {
                             s.pid = pid;

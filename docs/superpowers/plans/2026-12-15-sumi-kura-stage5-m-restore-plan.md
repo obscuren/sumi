@@ -171,6 +171,27 @@ as part of integrated M.7 qualification.
 No stale plan, disk fault or quota refusal can destroy an edit the
 writer accepted after the last snapshot.
 
+**16 December 2026 · verification**
+
+`Pool::preview_recovery` simulates the prepared and final commits,
+including quotas. The actual operation uses an exclusive serving turn
+and the existing CoW writer with rewind shortening disabled. No client
+wait occurs in this turn. A failure once the real writer starts stops
+the mount for authoritative reopen. Recovery receipts are described
+in [the layout](../specs/2026-12-15-sumi-kura-stage5-layout.md).
+
+The new service tests reject missing home authority and same-size edits
+between plan and apply. Engine tests cover unsynced data, a second undo,
+a sparse copy, collision, quota refusal and reply replay. An early
+reopen failure exposed the missing checker feature mask bit. After
+correction, seed `0x54a9` exercised 24 file publication cuts, observing
+seven untouched, 15 prepared and two completed states. All retained the
+expected bytes. The separately selected 8 MiB copy on a 256 MiB SimDisk
+took 53.9 ms for projection and publication, then passed byte comparison
+and a clean walk after reopen. Routine regression passed 263 engine,
+85 serving and 118 protocol tests. The Sumi image built and strict
+Clippy passed. Guest service latency and pressure remain M.7 checks.
+
 ## M.5 · Folder recovery
 
 - [ ] Expand the change model to include empty folders, metadata changes,

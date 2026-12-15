@@ -757,6 +757,11 @@ impl Walk {
                         self.pool_item(what);
                     }
                 }
+                crate::recovery::TY_RECOVERY if r.history & crate::recovery::RECOVERY_RO != 0 => {
+                    if let Err(what) = records.add_recovery(k, &v, r.commit) {
+                        self.pool_item(what);
+                    }
+                }
                 crate::snapshot::spans::TY_TRACE
                     if r.history & crate::snapshot::spans::PURGE_RO != 0 =>
                 {

@@ -1,6 +1,8 @@
 //! Recovery operations are relative to the already opened directory.
 //! Only a successful exact selection creates a reader.
 use super::*;
+mod plan;
+pub use plan::{RecoveryScope, RestorePlan};
 use sumi_proto::kura::recovery::*;
 #[derive(Debug)]
 pub struct HistoryPin {

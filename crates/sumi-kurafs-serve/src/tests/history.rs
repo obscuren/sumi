@@ -273,3 +273,73 @@ fn saved_connections_are_immutable_and_pinned() {
     assert!(fs.read(f, 0, 3).is_err());
     assert!(fs.read_dir(history, &test(), key, 4096).is_err());
 }
+
+#[test]
+fn replacing_a_file_requires_home_authority_and_a_fresh_plan() {
+    use crate::RecoveryScope;
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    let f = put(&mut fs, h, "note", &test(), b"one").unwrap();
+    let (saved, _) = point(&mut fs, 21);
+    let mut q = Browse::history("note");
+    q.action = SELECT;
+    q.id = saved.guid;
+    let mut pin = None;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    let mut t = Transaction {
+        action: PLAN,
+        path: q.path,
+        id: q.id,
+        mode: EXACT,
+        ..Default::default()
+    };
+    fs.write(f, 0, b"two", NOW).unwrap();
+    let scope = RecoveryScope {
+        pin: pin.as_ref().unwrap(),
+        destination: None,
+        home: false,
+    };
+    assert!(fs.review_restore(&scope, &t, [7; 16], NOW).is_err());
+    let scope = RecoveryScope {
+        home: true,
+        ..scope
+    };
+    let plan = fs.review_restore(&scope, &t, [7; 16], NOW).unwrap();
+    assert_ne!(plan.report.undo, [0; 16]);
+    fs.write(f, 0, b"six", NOW).unwrap();
+    t.action = APPLY;
+    t.op = plan.report.op;
+    t.digest = plan.report.digest;
+    t.flags = LOSSES;
+    assert!(fs.execute_restore(&scope, &t, &plan).is_err());
+    assert_eq!(fs.read(f, 0, 3).unwrap(), b"six");
+    t.action = PLAN;
+    t.op = [0; 16];
+    t.digest = [0; 32];
+    t.flags = 0;
+    let plan = fs.review_restore(&scope, &t, [8; 16], NOW).unwrap();
+    t.action = APPLY;
+    t.op = plan.report.op;
+    t.digest = plan.report.digest;
+    t.flags = LOSSES;
+    let result = fs.execute_restore(&scope, &t, &plan).unwrap();
+    assert_eq!(result.phase, EXACT);
+    assert!(fs.read(f, 0, 3).is_err());
+    let live = fs.lookup(h, "note", &test()).unwrap();
+    assert_eq!(fs.read(live, 0, 3).unwrap(), b"one");
+    assert_eq!(
+        fs.restore_result(h, &test(), "note", result.op)
+            .unwrap()
+            .undo,
+        result.undo
+    );
+    let point = fs.pool().snapshots(saved.volume).unwrap().pop().unwrap().id;
+    let r = fs.pool_mut().open_snapshot(point).unwrap();
+    let Node::In { obj, .. } = f else {
+        unreachable!()
+    };
+    let mut bytes = [0; 3];
+    fs.pool_mut().snapshot_read(&r, obj, 0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"six");
+}

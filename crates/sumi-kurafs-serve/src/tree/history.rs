@@ -44,7 +44,7 @@ pub struct FileVersion {
 }
 
 mod recovery;
-pub use recovery::HistoryPin;
+pub use recovery::{HistoryPin, RecoveryScope, RestorePlan};
 enum State<T> {
     Missing,
     Hidden,
