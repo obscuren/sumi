@@ -43,6 +43,7 @@ const TREE_NODES: [&str; 7] = ["sys", BIN_NODE, "usr", "applications", "home", "
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum At {
     ControlNode,
+    Audit(u64, u64),
     Control,
     Approved,
     Spent,
@@ -196,6 +197,14 @@ pub fn open<D: Disk>(
                 // The homes node and the storage node: only an open of `""` on each, a homes
                 // or a storage connection; the write flags a service that writes no file
                 // ignores are refused.
+                // The private control view has its own root. Never intercept
+                // this name on the public /var volume or a user tree.
+                At::ControlNode if open.path == "var/state/kurafsd/events" && open.flags == 0 => {
+                    heap_room()?;
+                    let (first, size) = fs.pool().event_range();
+                    conns.insert(open.conn, Conn::bare(At::Audit(first, size), kind::FILE));
+                    return Ok(kind::FILE);
+                }
                 node @ (At::AdminNode | At::StorageNode | At::ControlNode) => {
                     if !open.path.is_empty() {
                         return Err(NOT_FOUND);
@@ -214,7 +223,12 @@ pub fn open<D: Disk>(
                     conns.insert(open.conn, Conn::bare(at, kind::SERVICE));
                     return Ok(kind::SERVICE);
                 }
-                At::Control | At::Approved | At::Spent | At::Homes | At::Storage => {
+                At::Audit(..)
+                | At::Control
+                | At::Approved
+                | At::Spent
+                | At::Homes
+                | At::Storage => {
                     return Err(NOT_FOUND);
                 }
                 _ if base.kind != kind::DIR => return Err(NOT_DIR),
@@ -529,6 +543,24 @@ mod tests {
             on_behalf_of,
         };
         open(fs, conns, &args, || NOW)
+    }
+
+    #[test]
+    fn events_are_only_in_the_private_view() {
+        let mut fs = fs();
+        let mut c = BTreeMap::new();
+        let uid = stamp(10, 0, 1);
+        let path = "var/state/kurafsd/events";
+        open_on(&mut fs, &mut c, None, 1, "control", NODE, None).unwrap();
+        open_on(&mut fs, &mut c, None, 2, "home", NODE, None).unwrap();
+        assert_eq!(
+            open_on(&mut fs, &mut c, Some(1), 3, path, 0, Some(&uid)),
+            Ok(kind::FILE)
+        );
+        assert!(matches!(c[&3].at, At::Audit(..)));
+        for (from, flags) in [(1, WRITE), (2, 0), (3, 0)] {
+            assert!(open_on(&mut fs, &mut c, Some(from), 4, path, flags, Some(&uid)).is_err());
+        }
     }
 
     #[test]

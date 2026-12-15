@@ -250,6 +250,7 @@ pub(crate) struct Alloc {
     /// The kinds a refused reservation found short of room while blocks of that kind were
     /// pending (R18): the next commit shortens the keep ([`Alloc::take_pressure`]).
     pressure: Kinds,
+    refused: bool,
     /// Blocks allocated since the last commit (less those freed at once), by kind: what the
     /// commit being written has drawn on `reserved`. Every allocation is a commit's.
     drawn: Need,
@@ -298,6 +299,7 @@ impl Alloc {
             log: BTreeMap::new(),
             reserved: HELD,
             pressure: Kinds::default(),
+            refused: false,
             drawn: Need::default(),
             #[cfg(test)]
             peak: Need::default(),
@@ -682,6 +684,10 @@ impl Alloc {
     /// the next commit's fresh start would not cure (the room itself is short, not taken by
     /// this commit's other calls) raises the pressure of each short kind with pending blocks
     /// (module header "Pressure").
+    pub(crate) fn take_refusal(&mut self) -> bool {
+        core::mem::take(&mut self.refused)
+    }
+
     pub(crate) fn reserve(&mut self, need: Need, purpose: Purpose) -> Result<(), Error> {
         self.reserve_as(need, purpose, true)
     }
@@ -698,6 +704,7 @@ impl Alloc {
         let short = self.short(self.outstanding(total), need, purpose);
         if short.meta || short.data {
             if press {
+                self.refused = true;
                 let fresh = HELD.plus(need).map_or(
                     Kinds {
                         meta: true,
@@ -757,8 +764,7 @@ impl Alloc {
         p.meta || p.data
     }
 
-    /// Tests: the pressure raised so far.
-    #[cfg(test)]
+    /// Pending releases get the first chance to satisfy this refusal.
     pub(crate) fn pressure(&self) -> Kinds {
         self.pressure
     }

@@ -1,4 +1,4 @@
-# Kura Stage 5 B–G · Disk layout and ownership
+# Kura Stage 5 B–H · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -367,6 +367,38 @@ History traversal starts from each authorised saved root. A saved child
 connection acquires its own reader pin. Opaque page keys distinguish views
 and revisions. Version pages also bind the live comparison, name and UID.
 Data generation exhaustion fails before the first changing write.
+
+## Retention and event records
+
+Time metadata uses feature bit 32. Pool records use the following keys.
+
+| Kind | Object and offset | Payload |
+|---|---|---|
+| 27 | 0 and 0 | Five u64 values for UTC high water, clock state, sequence, pressure commit and suppressed diagnostics |
+| 28 | Volume and 0 | Last selected UTC hour, retained across point removal |
+| 29 | Sequence modulo 10,000 and 0 | 64-byte event with sequence, time, actor, owner, reason, volume, object or cut number and target ID |
+| 30 | Owner UID and sequence | Independent copy of the pending notice, at most 8,192 in total |
+
+Automatic bucket bits 0 and 1 retain the first daily and weekly points.
+The remaining bits store the UTC hour. Use the actual cut time for expiry
+and clamp calendar dates at month ends. Clock states 1 and 2 suspend
+time-based work. Bit 2 preserves a jump quarantine, including across a
+subsequent invalid sample. Restart restarts the monotonic hour of evidence.
+A pressure publication prevents further retirement until its transfer has
+completed and no older rewind root blocks release. The service retries
+writes only after the allocator itself reported shortage. Quota refusals
+cannot trigger trimming.
+
+The private control view serves `/var/state/kurafsd/events` relative
+to its own root. Public `/var` never resolves to this stream. Fixed
+256-byte lines allow offset reads with no private file copy per reader.
+Reopen on a stale range after rotation. The panel receives only a summary
+and ID through its broker. Acknowledgement requires the expected process,
+the displayed ID and an authenticated owner connection. Console delivery
+acknowledges after flushing its message. A lost acknowledgement permits
+repeat delivery. Diagnostics about existing pool health and keep shortening
+are observed at the next service tick, so a failed pool can lack its last
+diagnostic. Automatic edits and their required notices publish together.
 
 ## Roots and phases
 

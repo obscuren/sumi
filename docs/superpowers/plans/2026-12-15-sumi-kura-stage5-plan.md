@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–G verified · H–L pending**
+**15 December 2026 · A–H verified · I–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -647,15 +647,15 @@ reran both boots successfully. No private accounts or user disk.
 
 ## H · Time, pressure and durable events
 
-- [ ] Extend `user-std/kurafsd/src/main.rs` cadence with an injectable clock.
+- [x] Extend `user-std/kurafsd/src/main.rs` cadence with an injectable clock.
   Test invalid RTC, DST, repeated midnight, leap day, month ends, backward
   movement, large jumps, long shutdown and duplicate wakeup after restart.
   Prove the 24-hour, 14-day and two-calendar-month selections independently.
-- [ ] Build the private event record and acknowledged owner notices. Hook
+- [x] Build the private event record and acknowledged owner notices. Hook
   login warnings into text and graphical sessions. Fill and wrap the
   10,000-entry record. Verify a pending notice survives wrap and a crash
   either side of acknowledgement without leaking to another login.
-- [ ] Test simultaneous low space and expiry across multiple homes, ties,
+- [x] Test simultaneous low space and expiry across multiple homes, ties,
   oldest held point, delayed release, no eligible point, writer retry and
   protected four-volume sets. Verify pressure trimming cannot consume all
   history while a single blocked release is outstanding. Exercise clean
@@ -664,6 +664,35 @@ reran both boots successfully. No private accounts or user disk.
 **Exit** — each automatic creation, expiry or pressure decision matches
 the reference calendar and is durably explained. Every service volume
 remains absent from all snapshot paths.
+
+### H verification · 15 December 2026
+
+Based on G (`2f6a2109`). The locked offline Kura release suite passed 242
+tests, with eight ignored tests reserved for L. Including serving, xtask,
+account, config, policy, protocol, services and tools, 895 checks passed.
+Both filesystem libraries passed Clippy with warnings denied. Re-ran the
+237 xtask tests after the final guest script change.
+
+Injected UTC and monotonic samples at ISO week boundaries, month ends and
+leap day. UTC alone determines tiers, independent of DST or repeated local
+midnight. Exercised identical times across homes, repeated wake after a
+cut, regression, missing time, long shutdown, a second restart during the
+one-hour wait, hold, pin, delayed release and a protected system set.
+Replayed the writes and flushes around creation, pressure and acknowledgement
+with torn images (seed family `0x5a00`). A pending notice survived 10,001
+later diagnostics. An artificial flood at nanosecond intervals exhausted
+ordinary space when old timed roots were still required. Separate tests now
+cover overload on 32 MiB and normal wrap on 256 MiB at 31-second intervals.
+An unnecessary diagnostic commit in a pool without automatic history
+changed the existing pressure retry count. Removed it and re-ran the test.
+
+Disposable guests passed Kura with offline checks, normal and alias reboot,
+accounts, persistence and Fude tools. The first stronger check ran before
+newly seeded homes reached their first commit. Waited one group interval
+and reran the guest. The fixture requires an automatic entry, a distinct
+manual cut, deleted-file recovery and quota readback across reboot.
+Panel and console acknowledgement paths compile for the guest. The
+combined two-user and shutdown qualification remains in L.
 
 ## I · Directory watches
 

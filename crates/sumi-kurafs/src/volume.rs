@@ -717,7 +717,11 @@ impl<D: Disk> Pool<D> {
             .map(|(c, _)| c);
         let removed_in = self.next_commit()?;
         // Its blocks are released by the walk, a commit's background work (COMMIT_RESERVE).
-        self.reserve(Need::call(0, 0), Purpose::Freeing)?;
+        let mut need = Need::call(0, 0);
+        if self.has_bucket(vol.0) {
+            need.meta += 2 * crate::format::MAX_HEIGHT as u64 + 1;
+        }
+        self.reserve(need, Purpose::Freeing)?;
         let r = self.remove_volume_in(vol.0, cookie, removed_in);
         self.settled(r)
     }
@@ -728,6 +732,7 @@ impl<D: Disk> Pool<D> {
         cookie: Option<u64>,
         removed_in: u64,
     ) -> Result<(), Error> {
+        self.forget_bucket(id)?;
         self.policy.owners.discard(VolId(id));
         let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
         // Its last durable root still owns uncommitted range splits.

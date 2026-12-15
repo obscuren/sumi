@@ -577,12 +577,13 @@ impl Handler for Kurafsd {
         // Requests that may grow the heap find room first (a heap that cannot grow answers
         // `NO_SPACE`, never an abort); the rest are served anyway, so room can be given back.
         let probed = match c.at {
-            At::Control | At::Approved => heap_room(),
+            At::Audit(..) | At::Control | At::Approved => heap_room(),
             At::Tree(_)
                 if matches!(
                     header.ordinal,
                     kura::MANAGE
                         | kura::VERSIONS
+                        | kura::NOTICE
                         | dir::publish::PUBLISH
                         | dir::publish::STAGE
                         | dir::cloning::CLONE
@@ -619,6 +620,31 @@ impl Handler for Kurafsd {
             }
             (Ok(()), At::Homes) => Some(self.homes_request(&header, msg)),
             (Ok(()), At::Storage) => self.storage_request(conn, &header, msg, handles),
+            (Ok(()), At::Audit(first, size)) => Some(match header.ordinal {
+                file::STAT if Stat::decode(msg).is_ok() => {
+                    reply_with(&header, StatReply::LEN, |b| {
+                        StatReply {
+                            kind: kind::FILE,
+                            size,
+                            mode: 0o400,
+                            ..Default::default()
+                        }
+                        .encode(b)
+                    })
+                }
+                file::READ => match Read::decode(msg).and_then(|r| {
+                    self.fs
+                        .pool()
+                        .event_read(first, size, r.offset, (r.len as usize).min(READ_MAX))
+                        .map_err(sumi_kurafs_serve::status)
+                }) {
+                    Ok(data) => reply_with(&header, HEADER_LEN + 4 + data.len(), |b| {
+                        ReadReply { bytes: &data }.encode(b)
+                    }),
+                    Err(s) => Reply::status(&header, s),
+                },
+                _ => Reply::status(&header, denied()),
+            }),
             (Ok(()), At::Control | At::Approved | At::Spent) => {
                 let prior = core::mem::replace(&mut c.at, At::Spent);
                 let r = (|| {
@@ -653,7 +679,9 @@ impl Handler for Kurafsd {
                 })();
                 Some(r.unwrap_or_else(|s| Reply::status(&header, s)))
             }
-            (Ok(()), At::Tree(node)) if matches!(header.ordinal, kura::MANAGE | kura::VERSIONS) => {
+            (Ok(()), At::Tree(node))
+                if matches!(header.ordinal, kura::MANAGE | kura::VERSIONS | kura::NOTICE) =>
+            {
                 let r = (|| {
                     if !handles.is_empty() || header.txid == 0 || info.stamp.pid == 0 {
                         return Err(BAD_MESSAGE);
@@ -682,6 +710,36 @@ impl Handler for Kurafsd {
                         || Who::from_stamp(&info.stamp) != c.who
                     {
                         return Err(denied());
+                    }
+                    if header.ordinal == kura::NOTICE {
+                        let q = kura::Notice::decode(msg)?;
+                        if q.kind != 0 {
+                            return Err(BAD_MESSAGE);
+                        }
+                        let mut out = kura::Notice {
+                            id: 0,
+                            kind: 0,
+                            number: 0,
+                        };
+                        if q.id != 0 {
+                            self.fs.sync(now())?;
+                            self.fs
+                                .pool_mut()
+                                .acknowledge(c.who.uid, q.id, now())
+                                .map_err(sumi_kurafs_serve::status)?;
+                        } else if let Some(a) = self
+                            .fs
+                            .pool_mut()
+                            .login_notice(c.who.uid, now())
+                            .map_err(sumi_kurafs_serve::status)?
+                        {
+                            out = kura::Notice {
+                                id: a.seq,
+                                kind: a.reason as u8,
+                                number: a.number,
+                            };
+                        }
+                        return Ok(reply_with(&header, 64, |b| out.encode(b)));
                     }
                     let q = kura::Request::decode(msg)?;
                     let page = self.fs.personal(c.who.uid, &q, now())?;

@@ -269,6 +269,7 @@ mod program {
         timer: Handle,
         /// The monotonic deadline the timer is armed for, and whether a wait on it is queued.
         armed: Option<u64>,
+        next_history: u64,
         watched: bool,
         /// The test argument's count, if armed, and the commits made by this instance.
         exit_after: Option<u64>,
@@ -279,7 +280,12 @@ mod program {
         /// Wake for the next commit (wall time) or clone expiry (monotonic).
         fn arm(&mut self, k: &Kurafsd, at: Option<u64>) {
             let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
-            let Some(deadline) = commit.into_iter().chain(k.copies.deadline()).min() else {
+            let Some(deadline) = commit
+                .into_iter()
+                .chain(k.copies.deadline())
+                .chain(Some(self.next_history))
+                .min()
+            else {
                 return;
             };
             if self.watched && self.armed.is_some_and(|a| a <= deadline) {
@@ -535,10 +541,12 @@ mod program {
             port,
             timer,
             armed: None,
+            next_history: clock_get(),
             watched: false,
             exit_after,
             commits: 0,
         };
+        let mut history = sumi_kurafs::Cadence::default();
         loop {
             cadence.arm(&k, k.fs.next_commit_at());
             let packet = match port_wait(port, WAIT_FOREVER) {
@@ -587,6 +595,14 @@ mod program {
             if k.fs.pool().is_failed() {
                 let _ = debug_write(log, "the pool failed; stopping (a restart reopens it)");
                 return ExitCode::from(5);
+            }
+            let mono = clock_get();
+            if stop.is_none() && mono >= cadence.next_history {
+                let t = now();
+                let more = k.fs.history_tick(&mut history, t, mono).unwrap_or(false);
+                // Yield between decisions. Slow down on refusal and idle.
+                cadence.next_history =
+                    mono.saturating_add(if more { 250_000_000 } else { 60_000_000_000 });
             }
             if let Some(n) = stop {
                 let _ = debug_format(log, format_args!("stopping after commit {n} (test)"));

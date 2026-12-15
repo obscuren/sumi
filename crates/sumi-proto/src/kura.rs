@@ -14,6 +14,52 @@ use alloc::{
 pub const MANAGE: u32 = 0x1120;
 pub const PREPARE: u32 = 0x1121;
 pub const VERSIONS: u32 = 0x1122;
+
+/// On a stamped personal /home connection only. A zero ID fetches
+/// the oldest outstanding notice. A nonzero ID acknowledges just that row.
+pub const NOTICE: u32 = 0x1123;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Notice {
+    pub id: u64,
+    pub kind: u8,
+    pub number: u64,
+}
+impl Notice {
+    pub fn summary(self) -> Option<&'static str> {
+        match self.kind {
+            3 => Some("Snapshot trimmed"),
+            11 => Some("File cleaned"),
+            12 => Some("History cleaned"),
+            13 => Some("File purged"),
+            15 => Some("Quota warning"),
+            _ => None,
+        }
+    }
+}
+impl<'a> Body<'a> for Notice {
+    const ORDINAL: u32 = NOTICE;
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.id)?;
+        w.u8(self.kind)?;
+        w.u64(self.number)
+    }
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != OK {
+            return Err(BAD_MESSAGE);
+        }
+        let n = Self {
+            id: r.u64()?,
+            kind: r.u8()?,
+            number: r.u64()?,
+        };
+        if (n.kind == 0 && n.number != 0) || (n.kind != 0 && (n.id == 0 || n.summary().is_none())) {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(n)
+    }
+}
+codec!(Notice);
+
 pub const MAX: usize = 1024;
 pub type Id = [u8; 16];
 

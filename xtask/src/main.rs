@@ -4555,11 +4555,16 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
 const LOGIN_PERSIST_1: &[qemu::Step] = &[
     // Kura history through the ordinary command view. Resolve the saved
     // path from the surviving parent after replacing and removing a file.
+    // The four freshly seeded homes share a group commit before the
+    // scheduler can select each owner's first hourly root.
+    qemu::Step::Pause(LOGIN_PERSIST_WAIT_MS),
+    qemu::Step::Type("kura snap --list > /tmp/ka.out 2>&1\n"),
+    qemu::Step::Expect { tag: "checker", text: " automatic " },
     qemu::Step::Type("cd ~; echo original > note; kura snap sample > /tmp/ks.out 2>&1\n"),
     qemu::Step::Expect { tag: "checker", text: "ks.out: committed" },
     qemu::Step::Type("echo changed > note; rm note; kura versions note > /tmp/kv.out 2>&1\n"),
-    qemu::Step::Expect { tag: "checker", text: "kv.out: 1 " },
-    qemu::Step::Type("cp .versions/*-sample-1/note restored; cat restored > /tmp/kr.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "-sample-" },
+    qemu::Step::Type("cp .versions/*-sample-*/note restored; cat restored > /tmp/kr.out\n"),
     qemu::Step::Expect { tag: "checker", text: "kr.out: original" },
     qemu::Step::Type("kura volume create docs > /tmp/km.out 2>&1\n"),
     qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },

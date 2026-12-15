@@ -26,6 +26,7 @@ const POWER: u64 = ending::KEY - 11;
 const PANEL: u64 = ending::KEY - 10;
 const CLIENTS: u64 = 1 << 62;
 struct Panel {
+    notice: Option<(Owner, u64)>,
     channel: OwnedHandle,
     route: Route,
 }
@@ -192,6 +193,16 @@ impl Driver {
         let (stamp, n, transfer) = read(raw(&panel.channel), &mut buf)?;
         if transfer.is_some() {
             return Err(Error::AccessDenied);
+        }
+        if let Some((owner, id)) = panel.notice
+            && Owner::from(&stamp) == owner
+            && n == 12
+            && buf[..4] == *b"KACK"
+            && buf[4..12] == id.to_le_bytes()
+        {
+            panel.notice = None;
+            let _ = sumi_rt::kura::notice(self.view, id, deadline_after(1_000_000_000));
+            return panel.arm(raw(&self.port));
         }
         let (_, action) = self
             .broker
@@ -448,7 +459,15 @@ impl Driver {
         if matches!(c, Component::Panel | Component::Launcher) {
             cmd.env("SUMI_TERMINAL", "1");
         }
+        let mut notice = None;
         if c == Component::Panel {
+            if let Ok(Some(n)) = sumi_rt::kura::notice(self.view, 0, deadline_after(1_000_000_000))
+                && let Some(title) = n.summary()
+            {
+                notice = Some(n.id);
+                cmd.env("SUMI_KURA_ID", n.id.to_string())
+                    .env("SUMI_KURA_TEXT", title);
+            }
             if self.desktop.as_ref().is_some_and(|d| d.doom) {
                 cmd.env("SUMI_SHORTCUT", "Doom");
             }
@@ -478,6 +497,7 @@ impl Driver {
         let peer = match c {
             Component::Panel => {
                 let panel = Panel {
+                    notice: notice.map(|id| (owner, id)),
                     channel: left,
                     route: Route::new(owner, Role::Panel).map_err(|_| Error::Invalid)?,
                 };

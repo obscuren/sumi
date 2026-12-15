@@ -722,6 +722,13 @@ impl Walk {
                         Err(what) => self.pool_item(what),
                     }
                 }
+                crate::snapshot::timing::TY_CLOCK..=crate::snapshot::timing::TY_NOTICE
+                    if r.history & crate::format::history::TIME_RO != 0 =>
+                {
+                    if let Err(what) = records.load_time(k, &v, r.commit) {
+                        self.pool_item(what);
+                    }
+                }
                 crate::snapshot::TY_RESULT
                     if r.history & crate::format::history::POLICY_RO != 0 =>
                 {
@@ -759,6 +766,11 @@ impl Walk {
                 Ok(vs) => {
                     if r.history & crate::pool::KNOWN_RO_COMPAT != 0
                         && let Err(what) = records.validate_work(&catalogue, &vs, r.commit)
+                    {
+                        self.pool_item(what);
+                    }
+                    if r.history & crate::format::history::TIME_RO != 0
+                        && let Err(what) = records.check_time(&vs, &catalogue)
                     {
                         self.pool_item(what);
                     }
@@ -1294,6 +1306,7 @@ impl<D: Disk> Pool<D> {
         let r = self.store.space().reserved();
         let own = COMMIT_RESERVE
             .saturating_add(self.history.submission_meta())
+            .saturating_add(self.history.audit_meta())
             .saturating_add(self.space_rebuilt.unwrap_or(0))
             .saturating_add(self.freed_pages);
         self.chunk_tree.is_dirty()

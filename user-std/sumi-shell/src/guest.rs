@@ -64,6 +64,13 @@ pub struct Presented {
 }
 pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> Result<()> {
     let time = Clock::new()?;
+    // The panel has no filesystem namespace. Its trusted parent supplies
+    // a fixed summary and accepts only the matching acknowledgement.
+    let mut notice = std::env::var("SUMI_KURA_ID")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .zip(std::env::var("SUMI_KURA_TEXT").ok());
+    let mut notice_until = None;
     let mut w = Window::join_component(startup, "Sumi", 160, HEIGHT)?;
     let (generation, window) = w.identity();
     let mut app = sumi_app::Dispatcher::<()>::new(sumi_app::Launch {
@@ -88,6 +95,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     let mut armed = false;
     let mut minute = None;
     let mut countdown = None;
+    let mut shown: Option<u64> = None;
     const NOTICE_KEY: u64 = u64::MAX;
     let watch = |port| {
         sumi_rt::wait_async(
@@ -192,8 +200,16 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     layout = Some(drawn);
                     app.opened();
                     report(data)?;
+                    if let Some(id) = shown.take() {
+                        let mut ack = [0; 12];
+                        ack[..4].copy_from_slice(b"KACK");
+                        ack[4..].copy_from_slice(&id.to_le_bytes());
+                        let _ = sumi_rt::channel_write(startup, &ack, &[]);
+                        notice_until = Some(clock_get().saturating_add(12 * SECOND));
+                    }
                 }
                 Event::Discarded(_) => {
+                    shown = None;
                     pending = None;
                     dirty = true;
                 }
@@ -244,6 +260,11 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 continue;
             }
         }
+        if notice_until.is_some_and(|at| clock_get() >= at) {
+            notice = None;
+            notice_until = None;
+            dirty = true;
+        }
         let now = time.now();
         let tick = if countdown.is_some() {
             now
@@ -271,6 +292,12 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     Some((restart, deadline)) => {
                         power_clock(restart, deadline, clock_get(), now, &time.zone)
                     }
+                    None if let Some((id, text)) = &notice => {
+                        if notice_until.is_none() {
+                            shown = Some(*id);
+                        }
+                        text.clone()
+                    }
                     None => clock(&time.user, now, &time.zone),
                 },
             )
@@ -293,7 +320,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
             w.arm(port, 1)?;
             armed = true;
         }
-        let deadline = deadline_after(if countdown.is_some() {
+        let deadline = deadline_after(if countdown.is_some() || notice_until.is_some() {
             SECOND
         } else {
             (60 - now.rem_euclid(60)) as u64 * SECOND

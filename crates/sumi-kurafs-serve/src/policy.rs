@@ -104,6 +104,47 @@ impl<D: Disk> Fs<D> {
         Ok(self.pool.last_commit())
     }
 
+    /// One calendar decision between drains, always outside client edits.
+    pub fn history_tick(
+        &mut self,
+        timer: &mut sumi_kurafs::Cadence,
+        now: u64,
+        mono: u64,
+    ) -> Result<bool, Status> {
+        if self.pool.dirty() {
+            return Ok(true);
+        }
+        let mut damage = false;
+        let mut shortened = false;
+        for e in self.pool.take_events() {
+            if matches!(e, sumi_kurafs::Event::KeepShortened { .. }) {
+                shortened = true;
+            } else {
+                damage = true;
+            }
+        }
+        if damage {
+            self.pool
+                .diagnostic(sumi_kurafs::Reason::Damage, now)
+                .map_err(crate::status)?;
+        }
+        if shortened {
+            self.pool
+                .diagnostic(sumi_kurafs::Reason::Shortened, now)
+                .map_err(crate::status)?;
+        }
+        let random = self.random_id;
+        let result = self
+            .pool
+            .schedule(timer, Some(now), mono, || {
+                random().map_err(|_| sumi_kurafs::Error::Invalid)
+            })
+            .map_err(crate::status)?;
+        if self.pool.has_background_work() {
+            self.first_change.get_or_insert(now);
+        }
+        Ok(result.is_some())
+    }
     /// Calls `f`, a changing call, by items 55 and 58 (module header): answered `NO_SPACE`, it
     /// commits once and calls `f` once more, and that answer is the answer. `Ok` counts as a
     /// change made at `now`. A failed commit is its status (`IO`), and `f` is not called again.
@@ -113,10 +154,32 @@ impl<D: Disk> Fs<D> {
         mut f: impl FnMut(&mut Self) -> Result<T, Status>,
     ) -> Result<T, Status> {
         self.pool.take_quota_refusal();
+        self.pool.take_allocation_refusal();
         let r = match f(self) {
             Err(s) if s == NO_SPACE && !self.pool.take_quota_refusal() => {
                 self.commit(now)?;
-                f(self)
+                self.pool.take_allocation_refusal();
+                let retry = f(self);
+                if matches!(&retry,Err(s) if *s==NO_SPACE)
+                    && !self.pool.take_quota_refusal()
+                    && self.pool.take_allocation_refusal()
+                    && !self.pool.dirty()
+                    && !self.pool.has_background_work()
+                {
+                    let Ok(op) = (self.random_id)() else {
+                        return retry;
+                    };
+                    match self.pool.trim_one(now, op) {
+                        Ok(true) => {
+                            self.first_change = self.pool.has_background_work().then_some(now);
+                            f(self)
+                        }
+                        _ if self.pool.is_failed() => Err(IO),
+                        _ => retry,
+                    }
+                } else {
+                    retry
+                }
             }
             r => r,
         };

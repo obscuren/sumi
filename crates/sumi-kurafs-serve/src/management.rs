@@ -193,7 +193,7 @@ impl<D: Disk> Fs<D> {
                             vol: v,
                             label: q.label.as_bytes(),
                             id: random()?,
-                            utc_ns: (now != 0).then_some(now),
+                            utc_ns: (now >= 946_684_800_000_000_000).then_some(now),
                         },
                         Drop => {
                             let s = self

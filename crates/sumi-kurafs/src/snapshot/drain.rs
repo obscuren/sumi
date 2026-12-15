@@ -25,7 +25,7 @@ pub(super) struct Receipt {
     pub(super) set: Guid,
     principal: u64,
     pub(super) cut: u64,
-    state: Removal,
+    pub(super) state: Removal,
 }
 impl Receipt {
     fn encode(self) -> [u8; 80] {

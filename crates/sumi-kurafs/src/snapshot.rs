@@ -17,6 +17,7 @@ use alloc::{
 
 mod drain;
 mod journal;
+pub(crate) mod timing;
 #[cfg(test)]
 pub(crate) use drain::MAX_STEP_META;
 pub(crate) use drain::SHARED_STEP_META;
@@ -93,6 +94,7 @@ pub struct HoldToken {
 
 #[derive(Default, Clone)]
 pub(crate) struct History {
+    pending: Option<timing::Pending>,
     submitting: Option<(Guid, journal::Receipt)>,
     pub(crate) lease: alloc::sync::Weak<()>,
     pub(crate) catalogue: Catalogue,
@@ -107,6 +109,7 @@ pub(crate) struct History {
 
 #[derive(Default, Clone)]
 pub(crate) struct Records {
+    ledger: timing::Ledger,
     results: BTreeMap<Guid, journal::Receipt>,
     pub(crate) stage: Option<crate::clone::Stage>,
     sets: BTreeMap<Guid, (u64, [u8; 32])>,

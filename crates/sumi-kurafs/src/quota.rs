@@ -389,6 +389,9 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
+    pub fn take_allocation_refusal(&mut self) -> bool {
+        self.store.space_mut().take_refusal()
+    }
     pub fn take_quota_refusal(&mut self) -> bool {
         core::mem::take(&mut self.policy.denied)
     }

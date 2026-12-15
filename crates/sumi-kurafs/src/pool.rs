@@ -246,8 +246,11 @@ use alloc::vec::Vec;
 
 /// Active sets and resumable work are writable. B's inspection-only
 /// fixtures remain fenced, including the experimental clone counts.
-pub(crate) const KNOWN_RO_COMPAT: u64 =
-    SNAPSHOT_RO | WORK_RO | CLONE_RO | crate::format::history::POLICY_RO;
+pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
+    | WORK_RO
+    | CLONE_RO
+    | crate::format::history::POLICY_RO
+    | crate::format::history::TIME_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -775,6 +778,12 @@ impl<D: Disk> Pool<D> {
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
+                            crate::snapshot::timing::TY_CLOCK
+                                ..=crate::snapshot::timing::TY_NOTICE
+                                if slot.ro_compat & crate::format::history::TIME_RO != 0 =>
+                            {
+                                records.load_time(*k, v, slot.commit).map_err(w)?
+                            }
                             crate::snapshot::TY_RESULT
                                 if slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
                             {
@@ -827,6 +836,11 @@ impl<D: Disk> Pool<D> {
         if slot.ro_compat & SNAPSHOT_RO != 0 {
             records
                 .validate(&history, &self.vols)
+                .map_err(|_| bad(root))?;
+        }
+        if slot.ro_compat & crate::format::history::TIME_RO != 0 {
+            records
+                .check_time(&self.vols, &history)
                 .map_err(|_| bad(root))?;
         }
         self.history.catalogue = history;
@@ -1187,6 +1201,7 @@ impl<D: Disk> Pool<D> {
     /// is durable. Returns the number that became durable.
     fn commit_as(&mut self, n: u64, time: u64) -> Result<u64, Error> {
         self.publish_result()?;
+        self.publish_event()?;
         self.step_work(n)?;
         let wrote = match self.write_trees(n) {
             Err(Error::NoSpace) => {
