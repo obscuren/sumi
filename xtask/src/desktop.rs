@@ -652,6 +652,21 @@ pub(super) fn check(
                 tag: "appd",
                 text: "approved overlay twice across session restart",
             },
+            Expect {
+                tag: "windowd",
+                text: "size=320x200 serial=1",
+            },
+            Pause(200),
+            Monitor("sendkey j"),
+            Expect {
+                tag: "dispd",
+                text: "protected review shown",
+            },
+            Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "optional geometry accepted and gesture replay refused",
+            },
             Pause(200),
         ]);
         if large {

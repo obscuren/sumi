@@ -32,6 +32,7 @@ struct Slot {
     mode: u32,
     binding: Binding,
     scope: Option<u16>,
+    proof: Option<(sumi_proto::app::permissions::Request, u64)>,
     client: Option<Client>,
     #[cfg(feature = "desktop-tests")]
     barrier: Option<Barrier>,
@@ -234,6 +235,7 @@ impl Hub {
                     mode,
                     binding: reservation,
                     scope: None,
+                    proof: None,
                     client: Some(client),
                     #[cfg(feature = "desktop-tests")]
                     barrier,

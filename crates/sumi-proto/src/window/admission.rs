@@ -55,3 +55,84 @@ impl Binding {
         self.pid != 0 && self.pid == s.pid && self.app == s.app && self.uid == s.uid
     }
 }
+
+/// Only the stamped lease owner can consume a gesture and then confirm
+/// the corresponding optional operation. Ordinary SCOPE can never widen.
+pub const PROVE: u32 = 0x1314;
+pub const CONFIRM: u32 = 0x1315;
+pub const PROOF_SIZE: usize = 70;
+use crate::app::permissions::Request;
+pub fn proof(op: u32, b: Binding, request: Request) -> Result<[u8; PROOF_SIZE], Status> {
+    if !matches!(op, PROVE | CONFIRM) || !request.valid() {
+        return Err(BAD_MESSAGE);
+    }
+    let mut out = [0; PROOF_SIZE];
+    out[..52].copy_from_slice(&b.encode(Header::new(op)));
+    out[52..54].copy_from_slice(&request.rights.to_le_bytes());
+    out[54..62].copy_from_slice(&request.epoch.to_le_bytes());
+    out[62..70].copy_from_slice(&request.serial.to_le_bytes());
+    Ok(out)
+}
+pub fn parse_proof(bytes: &[u8]) -> Result<(Binding, Request), Status> {
+    if bytes.len() != PROOF_SIZE || !matches!(Header::decode(bytes)?.ordinal, PROVE | CONFIRM) {
+        return Err(BAD_MESSAGE);
+    }
+    let q = Request {
+        rights: u16::from_le_bytes(bytes[52..54].try_into().unwrap()),
+        epoch: u64::from_le_bytes(bytes[54..62].try_into().unwrap()),
+        serial: u64::from_le_bytes(bytes[62..].try_into().unwrap()),
+    };
+    if !q.valid() {
+        return Err(BAD_MESSAGE);
+    }
+    Ok((Binding::decode(&bytes[..52])?, q))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn optional_access_requires_a_gesture_and_one_reply_channel() {
+        let mut b = [0; Request::SIZE];
+        let q = Request {
+            rights: 3,
+            epoch: 1,
+            serial: 32,
+        };
+        let n = q.encode(&mut b).unwrap();
+        assert_eq!(n, b.len());
+        assert_eq!(Request::decode(&b, 1), Ok(q));
+        for n in [0, 2] {
+            assert!(Request::decode(&b, n).is_err());
+        }
+        for k in 0..b.len() {
+            assert!(Request::decode(&b[..k], 1).is_err());
+        }
+        let id = Binding {
+            launch: 6,
+            pid: 93,
+            ..Default::default()
+        };
+        for op in [PROVE, CONFIRM] {
+            let mut m = proof(op, id, q).unwrap();
+            assert_eq!(parse_proof(&m), Ok((id, q)));
+            for k in 0..m.len() {
+                assert!(parse_proof(&m[..k]).is_err());
+            }
+            m[53] = 1;
+            assert!(parse_proof(&m).is_err());
+        }
+        assert!(proof(SCOPE, id, q).is_err());
+        for bad in [
+            Request { rights: 0, ..q },
+            Request { epoch: 0, ..q },
+            Request { serial: 0, ..q },
+            Request {
+                rights: 0xffff,
+                ..q
+            },
+        ] {
+            assert!(bad.encode(&mut b).is_err());
+            assert!(proof(PROVE, id, bad).is_err());
+        }
+    }
+}

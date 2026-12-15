@@ -127,3 +127,66 @@ impl Connection {
         self.complete(id, status)
     }
 }
+
+/// A nonblocking permission result. Include the handle in the app's wait
+/// set. Dropping this object releases the reply endpoint.
+pub struct Permission {
+    local: OwnedHandle,
+    broker: Stamp,
+    serial: u64,
+    instance: u64,
+}
+impl Permission {
+    pub fn handle(&self) -> Handle {
+        Handle(self.local.as_raw_handle())
+    }
+    pub fn finish(self) -> Result<sumi_proto::app::control::ResultCode, Error> {
+        use sumi_proto::app::control::Answer;
+        let mut b = [0; 64];
+        let mut info = MsgInfo::default();
+        channel_read(self.handle(), &mut b, &mut [], &mut info)?;
+        let a = Answer::decode(&b[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
+        if info.stamp != self.broker || a.serial != self.serial || a.instance != self.instance {
+            return Err(Error::AccessDenied);
+        }
+        Ok(a.result)
+    }
+}
+impl Connection {
+    /// Request manifest-declared optional access from a current user gesture.
+    /// This consumes the same gesture as window activation.
+    pub fn request_access(
+        &self,
+        gesture: sumi_proto::window::Gesture,
+        rights: u16,
+    ) -> Result<Permission, Error> {
+        use std::os::sumi::handle::IntoRawHandle;
+        use sumi_proto::app::permissions::Request;
+        if !self.registered {
+            return Err(Error::Invalid);
+        }
+        let mut b = [0; Request::SIZE];
+        let q = Request {
+            epoch: gesture.epoch,
+            serial: gesture.serial,
+            rights,
+        };
+        let n = q.encode(&mut b).map_err(|_| Error::Invalid)?;
+        let (a, z) = sumi_rt::channel_create()?;
+        // SAFETY: channel_create transferred two fresh handles.
+        let (local, remote) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(a.0),
+                OwnedHandle::from_raw_handle(z.0),
+            )
+        };
+        channel_write(self.handle(), &b[..n], &[z])?;
+        let _ = remote.into_raw_handle();
+        Ok(Permission {
+            local,
+            broker: self.broker,
+            serial: q.serial,
+            instance: self.instance.serial,
+        })
+    }
+}

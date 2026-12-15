@@ -60,17 +60,17 @@ impl Lease {
     }
     pub fn scope(&self, rights: u16, until: u64) -> Result<(), Error> {
         let mut req = scope(self.binding, rights).map_err(|_| Error::Invalid)?;
+        self.update(&mut req, SCOPE, until)
+    }
+    pub fn optional(&self, op: u32, q: sumi_proto::app::permissions::Request) -> Result<(), Error> {
+        let mut req = proof(op, self.binding, q).map_err(|_| Error::Invalid)?;
+        self.update(&mut req, op, sumi_rt::deadline_after(1_000_000_000))
+    }
+    fn update(&self, req: &mut [u8], op: u32, until: u64) -> Result<(), Error> {
         let mut bytes = [0; 16];
-        let info = call(
-            raw(&self.connection),
-            &mut req,
-            &[],
-            &mut bytes,
-            &mut [],
-            until,
-        )?;
+        let info = call(raw(&self.connection), req, &[], &mut bytes, &mut [], until)?;
         let h = Header::decode(&bytes[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
-        if info.stamp != self.server || h.ordinal != SCOPE || h.status != OK || h.flags != 0 {
+        if info.stamp != self.server || h.ordinal != op || h.status != OK || h.flags != 0 {
             return Err(Error::AccessDenied);
         }
         Ok(())

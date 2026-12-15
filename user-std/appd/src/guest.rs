@@ -38,7 +38,6 @@ pub struct ChildJob {
     child: Child,
     channel: OwnedHandle,
     pub instance: Instance,
-    #[cfg(feature = "desktop-tests")]
     pub owner: Owner,
 }
 impl ChildJob {
@@ -116,7 +115,6 @@ impl ChildJob {
             child,
             channel,
             instance: ticket.instance,
-            #[cfg(feature = "desktop-tests")]
             owner,
         };
         broker
@@ -148,6 +146,12 @@ impl ChildJob {
             Ok(false)
         }
     }
+    pub fn optional(&self, op: u32, q: sumi_proto::app::permissions::Request) -> Result<(), Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .optional(op, q)
+    }
     pub fn restrict(&self, mask: u16) -> Result<(), Error> {
         self._lease
             .as_ref()
@@ -175,17 +179,38 @@ impl ChildJob {
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, 2)?;
         // A reply already queued when the process exits is still authoritative.
         let _ = port_wait(port, until)?;
-        self.read_reply(broker)
+        self.read_reply(broker).and_then(|q| {
+            if q.is_none() {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            }
+        })
     }
-    pub fn read_reply(&self, broker: &mut Broker) -> Result<(), Error> {
+    pub fn read_reply(
+        &self,
+        broker: &mut Broker,
+    ) -> Result<Option<(sumi_proto::app::permissions::Request, OwnedHandle)>, Error> {
         let h = raw(&self.channel);
         let mut b = [0; SIZE];
         let mut info = MsgInfo::default();
-        channel_read(h, &mut b, &mut [], &mut info)?;
+        let mut handles = [Handle(0)];
+        channel_read(h, &mut b, &mut handles, &mut info)?;
+        if info.handles == 1 {
+            let reply = own(handles[0]);
+            if Owner::from(&info.stamp) != self.owner {
+                return Err(Error::AccessDenied);
+            }
+            let request =
+                sumi_proto::app::permissions::Request::decode(&b[..info.bytes as usize], 1)
+                    .map_err(|_| Error::Invalid)?;
+            return Ok(Some((request, reply)));
+        }
         let p = Packet::decode(&b[..info.bytes as usize], 0).map_err(|_| Error::Invalid)?;
         broker
             .receive(self.instance, &info.stamp, p, clock_get())
-            .map_err(|_| Error::AccessDenied)
+            .map_err(|_| Error::AccessDenied)?;
+        Ok(None)
     }
     #[cfg(feature = "desktop-tests")]
     pub fn frames(&self) -> Result<u64, Error> {

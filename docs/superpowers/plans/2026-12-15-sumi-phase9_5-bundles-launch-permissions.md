@@ -203,8 +203,18 @@ The 1280×800 desktop and control boots, 90 protocol tests, 24 broker tests,
 ten dispatcher tests, scoped Clippy and both Sumi builds passed.
 The user-facing command belongs with the rest of the app tool in E.
 
-4. [ ] Allow optional operations on a current, single-use gesture and
+4. [x] Allow optional operations on a current, single-use gesture and
    refuse stale or undeclared requests. Verify with a mapped app.
+
+**C4 checkpoint.** A mapped Map.app uses the public asynchronous
+`Connection::request_access` API. A physical key produced a one-use
+gesture. An undeclared overlay request failed without a prompt, geometry
+was approved once and a replay failed. Titles remained unavailable.
+The compositor accepts confirmation only for the matching private lease
+and the exact consumed request. Ordinary scope packets can still only
+narrow. The 1280×800 desktop including reboot and the control boot passed,
+with 91 wire tests, 24 broker tests, ten dispatcher tests, scoped Clippy
+and Sumi desktop and production builds.
 
 ## D. Files and execution isolation
 

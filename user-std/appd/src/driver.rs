@@ -4,6 +4,7 @@
 //! one instance for the entire generation, including after process death.
 mod access;
 mod inspect;
+mod optional;
 use super::guest::*;
 use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
 use std::collections::BTreeMap;
@@ -231,15 +232,29 @@ impl Driver {
     fn run(&mut self) -> Result<(), Error> {
         loop {
             self.step()?;
+            if self
+                .access
+                .optional
+                .as_ref()
+                .is_some_and(|p| p.deadline <= clock_get())
+            {
+                self.cancel_optional();
+            }
             let key = match port_wait(
                 raw(&self.port),
-                self.broker.deadline().unwrap_or(WAIT_FOREVER),
+                self.broker.deadline().unwrap_or(WAIT_FOREVER).min(
+                    self.access
+                        .optional
+                        .as_ref()
+                        .map_or(WAIT_FOREVER, |p| p.deadline),
+                ),
             ) {
                 Ok(p) => p.key,
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
             if key & access::KEY != 0 {
+                self.optional_ready(key);
                 self.reviewed(key);
                 continue;
             }
@@ -267,6 +282,8 @@ impl Driver {
             let result = child.read_reply(&mut self.broker);
             if key & 1 == 1 || result.is_err() || child.watch(raw(&self.port), false).is_err() {
                 self.retire(i)
+            } else if let Ok(Some((q, reply))) = result {
+                self.optional(i, q, reply)
             }
         }
     }

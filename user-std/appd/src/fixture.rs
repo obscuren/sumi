@@ -327,11 +327,37 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
         issuer_test(log, view, raw(&root), parent, "Snow.app", false)?;
     }
     let _ = debug_write(log, "approved overlay twice across session restart");
+    let map = format!("{path}/Map.app");
+    fs::create_dir(&map).map_err(err)?;
+    fs::create_dir(format!("{map}/bin")).map_err(err)?;
+    let executable = format!("{map}/bin/map");
+    let spec = format!("{map}/app.toml");
+    let optional = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+        .replace("Notes", "Map")
+        .replace("notes", "map")
+        .replace("hotkey =", "geometry =")
+        .replace(
+            "Create a note from another application",
+            "Show outlines of visible windows.",
+        );
+    fs::write(&spec, optional).map_err(err)?;
+    fs::write(&executable, fs::read(&exe).map_err(err)?).map_err(err)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).map_err(err)?;
+    issuer_test(log, view, raw(&root), parent, "Map.app", false)?;
+    let _ = debug_write(log, "optional geometry accepted and gesture replay refused");
     drop(root);
-    for f in [exe, manifest, frozen, file] {
+    for f in [exe, manifest, frozen, file, executable, spec] {
         fs::remove_file(f).map_err(err)?;
     }
-    for d in [format!("{dir}/bin"), dir, format!("{snow}/bin"), snow, path] {
+    for d in [
+        format!("{dir}/bin"),
+        dir,
+        format!("{snow}/bin"),
+        snow,
+        format!("{map}/bin"),
+        map,
+        path,
+    ] {
         fs::remove_dir(d).map_err(err)?;
     }
     Ok(())

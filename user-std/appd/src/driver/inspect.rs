@@ -73,6 +73,7 @@ impl Driver {
                 .filter_map(|(bit, s)| (bit & mask != 0).then_some(s))
                 .collect();
                 // Cancel in-flight reviews before modifying any policy.
+                self.cancel_optional();
                 if let Some(p) = self.access.pending.take() {
                     self.broker.reject(p.ticket.instance, Outcome::Cancelled);
                 }

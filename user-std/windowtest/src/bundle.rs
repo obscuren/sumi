@@ -18,6 +18,36 @@ impl Delegate<()> for Log {
 fn check(ok: bool) -> Result<(), Error> {
     if ok { Ok(()) } else { Err(Error::Invalid) }
 }
+fn optional(w: &mut sumi_window::Window, c: &Connection, until: u64) -> Result<(), Error> {
+    use sumi_proto::{
+        app::{consent as bits, control::ResultCode},
+        window::desktop::*,
+    };
+    check(w.observe(LIST, GEOMETRY, 0, 0) == Err(sumi_proto::UNAVAILABLE))?;
+    let mut f = w.frame().ok_or(Error::Invalid)?;
+    f.pixels().fill(0xff425876);
+    f.commit().map_err(|_| Error::Invalid)?;
+    let gesture = loop {
+        if let sumi_window::Event::Gesture(g) = w.wait().map_err(|_| Error::Invalid)? {
+            break g;
+        }
+    };
+    let ask = |rights| -> Result<ResultCode, Error> {
+        let r = c.request_access(gesture.clone(), rights)?;
+        sumi_rt::wait_one(
+            r.handle(),
+            sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+            until,
+        )?;
+        r.finish()
+    };
+    check(ask(bits::OVERLAY)? == ResultCode::Denied)?;
+    check(ask(bits::GEOMETRY)? == ResultCode::Handled)?;
+    check(ask(bits::GEOMETRY)? == ResultCode::Denied)?;
+    w.observe(LIST, GEOMETRY, 0, 0)
+        .map_err(|_| Error::Invalid)?;
+    check(w.observe(LIST, GEOMETRY | TITLES, 0, 0) == Err(sumi_proto::UNAVAILABLE))
+}
 pub fn run() -> Result<(), Error> {
     use std::os::sumi::startup;
     let mut names = startup::names();
@@ -78,6 +108,9 @@ pub fn run() -> Result<(), Error> {
         _ => return Err(Error::Invalid),
     };
     c.register(&d, first.bit() | Intent::Reopen.bit())?;
+    if std::env::args().next().as_deref() == Some("bin/map") {
+        optional(window.as_mut().ok_or(Error::Invalid)?, &c, until)?;
+    }
     for expected in [first, Intent::Reopen] {
         if start.reason == Intent::Launch {
             c.dispatch(until, |work| {

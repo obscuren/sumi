@@ -144,6 +144,51 @@ impl<'a> Record<'a> {
         out.check()
     }
 }
+
+/// The application transfers one fresh reply channel. The broker binds
+/// the request to its sender and consumes the gesture at the window server.
+pub const REQUEST: u32 = 0x1509;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub rights: u16,
+    pub epoch: u64,
+    pub serial: u64,
+}
+impl Request {
+    pub const SIZE: usize = 36;
+    pub fn valid(self) -> bool {
+        self.rights != 0 && self.rights & !ALL == 0 && self.epoch != 0 && self.serial != 0
+    }
+    pub fn encode(self, b: &mut [u8]) -> Result<usize, Status> {
+        if !self.valid() {
+            return Err(BAD_MESSAGE);
+        }
+        let mut w = Writer::new(b);
+        w.header(&Header::new(REQUEST))?;
+        w.u16(VERSION)?;
+        w.u16(self.rights)?;
+        w.u64(self.epoch)?;
+        w.u64(self.serial)?;
+        Ok(w.len())
+    }
+    pub fn decode(b: &[u8], handles: usize) -> Result<Self, Status> {
+        let mut r = Reader::new(b);
+        if handles != 1 || r.header()? != Header::new(REQUEST) || r.u16()? != VERSION {
+            return Err(BAD_MESSAGE);
+        }
+        let q = Self {
+            rights: r.u16()?,
+            epoch: r.u64()?,
+            serial: r.u64()?,
+        };
+        r.end()?;
+        if !q.valid() {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(q)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,7 +22,12 @@ fn grant(mask: u16) -> windowd::observe::Grants {
 }
 impl Dispatch<'_> {
     fn scope(&mut self, conn: u64, h: Header, b: &[u8], info: &MsgInfo) -> Result<(), Status> {
-        if h.txid == 0 || h.status != OK || h.flags != 0 || b.len() != 54 || info.handles != 0 {
+        if h.txid == 0
+            || h.status != OK
+            || h.flags != 0
+            || b.len() != if h.ordinal == SCOPE { 54 } else { PROOF_SIZE }
+            || info.handles != 0
+        {
             return Err(BAD_MESSAGE);
         }
         if self.hub.brokers.get(&conn) != Some(&info.stamp) {
@@ -41,6 +46,23 @@ impl Dispatch<'_> {
             .ok_or(NOT_FOUND)?;
         let slot = &mut self.hub.slots[i];
         let c = slot.client.as_mut().ok_or(NOT_FOUND)?;
+        if h.ordinal != SCOPE {
+            let old = slot.scope.ok_or(NOT_FOUND)?;
+            let (_, q) = parse_proof(b)?;
+            if h.ordinal == PROVE {
+                c.consume_permission(self.desk, q)?;
+                slot.proof = Some((q, sumi_rt::deadline_after(125_000_000_000)));
+            } else {
+                let (issued, until) = slot.proof.take().ok_or(NOT_FOUND)?;
+                if q != issued || sumi_rt::clock_get() >= until {
+                    return Err(sumi_proto::UNAVAILABLE);
+                }
+                c.observer.grants = grant(old | q.rights);
+                slot.scope = Some(old | q.rights);
+            }
+            return Ok(());
+        }
+        slot.proof = None;
         match slot.scope {
             None if c.awaiting_hello() => c.observer.grants = grant(mask),
             Some(old) if old & mask == mask => {
@@ -70,7 +92,7 @@ impl Handler for Dispatch<'_> {
         handles: &[Handle],
     ) -> Option<Reply> {
         if let Ok(h) = Header::decode(b)
-            && h.ordinal == SCOPE
+            && matches!(h.ordinal, SCOPE | PROVE | CONFIRM)
         {
             for h in handles {
                 let _ = handle_close(*h);

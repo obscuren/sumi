@@ -22,6 +22,8 @@ pub(super) struct Access {
     pub(super) dir: PathBuf,
     pub(super) live: BTreeMap<Instance, (Subject, u16)>,
     pub pending: Option<Pending>,
+    pub(super) entries: BTreeMap<Instance, Entry>,
+    pub(super) optional: Option<super::optional::Optional>,
 }
 impl Access {
     pub fn start(user: u32, generation: u64, nonce: [u8; 32]) -> Result<(Self, Registry), Error> {
@@ -46,6 +48,8 @@ impl Access {
                 policy: Policy::new(user, generation, ledger),
                 dir,
                 pending: None,
+                entries: BTreeMap::new(),
+                optional: None,
                 live: BTreeMap::new(),
             },
             registry,
@@ -59,6 +63,14 @@ impl Access {
         {
             self.pending = None
         }
+        if self
+            .optional
+            .as_ref()
+            .is_some_and(|p| p.check.instance == i)
+        {
+            self.optional = None;
+        }
+        self.entries.remove(&i);
         self.live.remove(&i);
         self.policy.retire(i)
     }
@@ -114,7 +126,9 @@ impl Driver {
         };
         match self.access.policy.check(check.clone(), clock_get()) {
             Response::Allowed(rights) => self.launch(ticket, entry, program, mask(&rights)?),
-            Response::Review(id) if self.access.pending.is_none() => {
+            Response::Review(id)
+                if self.access.pending.is_none() && self.access.optional.is_none() =>
+            {
                 let (_, missing) = self.access.policy.pending(id).ok_or(Error::Invalid)?;
                 let explanation = entry
                     .manifest
@@ -244,6 +258,7 @@ impl Driver {
             ticket.instance,
             (subject, if window.is_some() { bits } else { 0 }),
         );
+        self.access.entries.insert(ticket.instance, entry);
         self.children.insert(ticket.instance, child);
         Ok(())
     }

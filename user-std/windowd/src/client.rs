@@ -317,6 +317,24 @@ impl Client {
     /// Intersect with broker policy. Old messages already delivered cannot
     /// be recalled. No future observation, registration or frame can exercise
     /// a removed grant. Observation survives loss of a drawing role.
+    pub fn consume_permission(
+        &mut self,
+        desk: &Desk,
+        q: sumi_proto::app::permissions::Request,
+    ) -> Result<(), Status> {
+        let s = self.live.as_mut().ok_or(sumi_proto::UNAVAILABLE)?;
+        if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
+            return Err(sumi_proto::UNAVAILABLE);
+        }
+        s.keyboard.consume(
+            &Activate {
+                epoch: q.epoch,
+                serial: q.serial,
+                target: s.state.id,
+            },
+            clock_get(),
+        )
+    }
     pub fn restrict(
         &mut self,
         desk: &mut Desk,
