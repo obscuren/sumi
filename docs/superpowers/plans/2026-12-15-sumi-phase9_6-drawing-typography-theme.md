@@ -22,14 +22,19 @@ No dependency on the separate Kura branch is needed for drawing.
 
 ## A. Safe rasterisation
 
-1. [ ] Add host-tested `user-std/sumi-gfx` to members and default members.
+1. [x] Add host-tested `user-std/sumi-gfx` to members and default members.
    Start with invalid lengths and strides, extreme signed coordinates,
    nested clipping, zero area, guard pixels and a reference compositor.
-2. [ ] Implement checked views over slices, scaled fills, outlines, bevels,
+2. [x] Implement checked views over slices, scaled fills, outlines, bevels,
    clipped lines, source-over, masks and bounded image sampling. Check an
    ordinary frame and an alpha frame. Exercise fractional alpha and padded
    images. Ensure huge invisible work is bounded by the destination.
-3. [ ] Run host tests, scoped Clippy and the Sumi cross-build. Commit A.
+3. [x] Run host tests, scoped Clippy and the Sumi cross-build. Commit A.
+
+Seven host tests passed, including 500 deterministic clipped-versus-full
+comparisons on odd physical sizes at 1× and 2× and every source alpha on
+both formats. Strict crate Clippy and the Sumi release build passed. These
+are slice-level checks. Real frame and screenshot evidence belongs to D.
 
 ## B. Typography
 

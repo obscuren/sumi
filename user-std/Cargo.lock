@@ -731,6 +731,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-gfx"
+version = "0.1.0"
+dependencies = [
+ "sumi-blit",
+ "sumi-style",
+]
+
+[[package]]
 name = "sumi-glyphs"
 version = "0.1.0"
 dependencies = [
