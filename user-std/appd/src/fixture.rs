@@ -439,6 +439,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     editor::exercise(log, view, parent).map_err(|why| format!("editor {why}"))?;
     editor::components(view, parent).map_err(|why| format!("component {why}"))?;
     let _ = debug_write(log, "component queues and three lease lifetimes verified");
+    editor::bar(log, view, parent).map_err(|why| format!("bar {why}"))?;
     actions::exercise(log, view, raw(&root), parent, &path, &exe)?;
     fs::remove_file(icon).map_err(err)?;
     fs::remove_dir(resources).map_err(err)?;

@@ -138,6 +138,13 @@ are expected. The per-user settings source still requires the 9.9
 session. Scale two in the gallery exercises drawing within the same
 display, without a second physical display.
 
+### Rasterisation update in 9.8 B2a
+
+The graphical text engine now borrows tables with ttf-parser and uses
+ab_glyph_rasterizer only on a coverage cache miss. This avoids preparing
+two entire faces for a small panel. The separate boot font path is
+unchanged. See 9.8 B2a for guest measurements.
+
 ## Failure and rollback
 
 Reject invalid surfaces before touching memory. Enforce all budgets before

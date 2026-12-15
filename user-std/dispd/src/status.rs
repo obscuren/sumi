@@ -211,27 +211,14 @@ pub fn clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let t = unix_seconds.saturating_add(i64::from(zone.local(unix_seconds).offset_seconds));
-    let days = t.div_euclid(86_400);
-    let secs = t.rem_euclid(86_400);
-    // 1970-01-01 was a Thursday.
-    let weekday = (days.rem_euclid(7) + 4) % 7;
-    // Days to the civil date (Howard Hinnant's `civil_from_days`), from 0000-03-01 in eras of
-    // 400 years; the year itself is not shown, so it is never formed (no overflow).
-    let z = days + 719_468;
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let t = zone.calendar(unix_seconds);
     format!(
         "{} {} {} {:02}:{:02}",
-        DAYS[weekday as usize],
-        day,
-        MONTHS[(month - 1) as usize],
-        secs / 3600,
-        secs % 3600 / 60
+        DAYS[usize::from(t.weekday)],
+        t.day,
+        MONTHS[usize::from(t.month) - 1],
+        t.hour,
+        t.minute
     )
 }
 

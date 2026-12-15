@@ -6,7 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-fontdue = "0.9"
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+ab_glyph_rasterizer = "0.1.10"
 unicode-segmentation = "1.13"
 sumi-blit = { path = "../../crates/sumi-blit" }
 sumi-style = { path = "../../crates/sumi-style" }

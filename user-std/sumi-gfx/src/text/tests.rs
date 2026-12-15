@@ -1,4 +1,27 @@
 use super::*;
+#[test]
+fn three_borrowed_faces_use_bounded_metadata_and_no_prebuilt_outlines() {
+    for face in [Face::Ui, Face::Title, Face::Mono] {
+        let font = face.font().unwrap();
+        assert!(std::mem::size_of_val(font) < 4096);
+        for ch in ['A', 'Q', 'é', 'j', 'g', 'ß', 'œ', 'Â', 'à', '_', '…'] {
+            let index = font.lookup_glyph_index(ch);
+            for size in [8, 13, 22, 40, 80] {
+                let m = font.metrics_indexed(index, size as f32);
+                if m.width == 0 || m.height == 0 {
+                    continue;
+                }
+                let mask = font.coverage(index, size, m.width, m.height).unwrap();
+                assert_eq!(mask.len(), m.width * m.height);
+                assert!(mask.iter().any(|b| *b != 0), "{face:?} {ch} {size}");
+            }
+        }
+        assert!(
+            font.coverage(font.lookup_glyph_index('W'), 13, usize::MAX, 8)
+                .is_err()
+        );
+    }
+}
 use crate::{Canvas, Color, Format};
 #[test]
 fn proportional_and_fixed_advances_are_distinct() {

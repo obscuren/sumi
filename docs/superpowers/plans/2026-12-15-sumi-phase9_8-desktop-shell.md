@@ -138,6 +138,24 @@ test panels mapped, observed a list excluding itself, switched away
 and back using the public interface and waited for presentation before
 destroying its surface. No process or keyboard access was granted.
 
+### B2a evidence
+
+The bar uses a shared layout for drawing and hit testing, live workspace
+and title observations, and a civil clock from a brokered sample. Both
+guest sizes passed with the original memory ceilings. Restarting the
+bar around a running Colour Study preserved its window and input. The
+replacement switched desktops, minimised and restored the window, and
+observed its polite close. The isolated guest launches the bar as a
+separate job from the gallery binary to share embedded assets on disk.
+The standalone bar builds from the same library.
+
+The first run ran out of memory. A diagnostic allocation showed 1556
+pages for the bar at 1280 × 800. Switching to on-demand glyph outlines
+reduced this to 414 pages and used 451 at 1920 × 1200. The diagnostic
+allocation was removed. Focused tests passed (471 root, 358 desktop,
+91 default window server), as did strict desktop Clippy and both Sumi
+builds. Popup menus and menu-driven actions follow in B2b.
+
 ## C. Attention and automation
 
 1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,

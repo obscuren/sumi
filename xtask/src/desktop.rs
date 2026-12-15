@@ -129,6 +129,9 @@ pub(super) fn check(
     let login = format!("screendump {} -f png", dir.join("console.png").display());
     let log = format!("screendump {} -f png", dir.join("log.png").display());
     let editor = format!("screendump {} -f png", dir.join("editor.png").display());
+    let bar_path = dir.join("bar.ppm");
+    let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
+    let bar_ppm = format!("screendump {}", bar_path.display());
     let trusted = dir.join("consent.ppm");
     let trusted_shot = format!("screendump {}", trusted.display());
     let review = format!("screendump {} -f png", dir.join("consent.png").display());
@@ -879,6 +882,68 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
+                text: "bar ready on empty desktop",
+            },
+            Monitor("sendkey f5"),
+            Expect {
+                tag: "appd",
+                text: "bar replaced with application intact",
+            },
+            Monitor(&bar_png),
+            Monitor(&bar_ppm),
+            Monitor("sendkey a"),
+            Expect {
+                tag: "windowtest",
+                text: "presented 2",
+            },
+        ]);
+        // Physical input, including a clamped move to the bottom-left.
+        for _ in 0..12 {
+            steps.push(Monitor("mouse_move -110 110"));
+        }
+        steps.extend([
+            Pause(160),
+            Monitor("mouse_move 115 -14"),
+            Pause(120),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar switched to second desktop",
+            },
+            Monitor("mouse_move -24 0"),
+            Pause(110),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar restored first desktop",
+            },
+            Monitor("mouse_move 105 0"),
+            Pause(110),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar minimized active window",
+            },
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "appd",
+                text: "bar reactivated window",
+            },
+            Monitor("sendkey f4"),
+            Expect {
+                tag: "appd",
+                text: "bar jobs retired",
+            },
+            Expect {
+                tag: "appd",
                 text: "Fude app commands and background discovery passed",
             },
             Expect {
@@ -1084,6 +1149,7 @@ pub(super) fn check(
         } else {
             (1280, 800)
         };
+        check_bar(&fs::read(bar_path).map_err(|e| e.to_string())?, dimensions)?;
         check_trusted_row(&fs::read(trusted).map_err(|e| e.to_string())?, dimensions)?;
         layers::check(&layer_paths, dimensions)?;
         policy::check(&policy_paths, dimensions)?;
@@ -1297,6 +1363,28 @@ fn check_desk(
         }
         if *p != want {
             return Err(format!("pixel {x},{y} {p:?}, expected {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_bar(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    let (w, h, p) = qemu::ppm(bytes)?;
+    if (w, h) != (expected.0 as usize, expected.1 as usize) || w < 640 || h < 30 {
+        return Err("unexpected bar size".into());
+    }
+    let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
+    for (x, y, want) in [
+        (0, 29, [201, 200, 195]),
+        (26, 21, [184, 67, 46]),
+        (81, 7, [38, 38, 36]),
+        (187, 5, [189, 188, 183]),
+    ] {
+        if at(x, y) != want {
+            return Err(format!(
+                "bar pixel {x},{y} {:?} expected {want:?}",
+                at(x, y)
+            ));
         }
     }
     Ok(())

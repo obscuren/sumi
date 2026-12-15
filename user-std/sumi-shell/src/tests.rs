@@ -1,0 +1,188 @@
+use super::*;
+use sumi_proto::window::desktop::*;
+#[test]
+fn hostile_titles_are_one_bounded_label_and_long_names_do_not_cover_the_clock() {
+    let mut b = model(3);
+    let mut items = b.items.clone();
+    items[0].title = Some("line\n\u{202e}two\t".into());
+    items[2].title = Some("long é".repeat(18));
+    b.windows(Windows {
+        generation: 1,
+        reason: UPDATE,
+        revision: 2,
+        items,
+    })
+    .unwrap();
+    assert_eq!(b.items[0].title.as_deref(), Some("linetwo"));
+    let mut pixels = vec![0; 640 * 30];
+    b.paint(
+        &b.layout(640),
+        &mut pixels,
+        &mut Default::default(),
+        &Default::default(),
+        "user · 11:00",
+    )
+    .unwrap();
+}
+
+fn model(n: u64) -> Bar {
+    let mut bar = Bar::new(1);
+    bar.workspace(Workspace {
+        generation: 1,
+        desktop: 2,
+        count: 4,
+        active: 3,
+    })
+    .unwrap();
+    let items = (1..=n)
+        .rev()
+        .map(|id| Item {
+            id,
+            desktop: if id == 2 { 1 } else { 2 },
+            state: 0,
+            title: Some(format!("Document {id}")),
+            x: 0,
+            y: 0,
+            w: 240,
+            h: 120,
+            visible: true,
+            app: None,
+            process: None,
+        })
+        .collect();
+    bar.windows(Windows {
+        generation: 1,
+        revision: 1,
+        reason: SNAPSHOT,
+        items,
+    })
+    .unwrap();
+    bar
+}
+#[test]
+fn shared_bounds_keep_creation_order_and_fixed_buttons() {
+    let bar = model(6);
+    let bounds = bar.layout(1280);
+    assert_eq!(
+        bounds
+            .parts
+            .iter()
+            .filter_map(|p| if let Target::Window(n) = p.target {
+                Some(n)
+            } else {
+                None
+            })
+            .collect::<Vec<_>>(),
+        [1, 3, 4, 5, 6]
+    );
+    for part in &bounds.parts {
+        let r = part.rect;
+        assert_eq!(bounds.hit(r.x, r.y), Some(part.target));
+        assert_eq!(
+            bounds.hit(r.x + r.w as i32 - 1, r.y + r.h as i32 - 1),
+            Some(part.target)
+        );
+        assert_ne!(bounds.hit(r.x - 1, r.y), Some(part.target));
+    }
+    assert_eq!(bounds.hit(-1, 4), None);
+    assert_eq!(bounds.hit(4, 30), None);
+    assert_eq!(bounds.clock, model(0).layout(1280).clock);
+}
+#[test]
+fn press_and_release_must_identify_the_same_live_window() {
+    let mut b = model(4);
+    let t = Target::Window(3);
+    b.press(Some(t), 1);
+    assert!(b.release(Some(Target::Window(1)), 1).is_none());
+    b.press(Some(t), 1);
+    let Some(Action::Manage(q)) = b.release(Some(t), 1) else {
+        panic!()
+    };
+    assert_eq!((q.operation, q.target, q.value), (SET_STATE, 3, MINIMIZED));
+    b.press(Some(t), 1);
+    b.windows(Windows {
+        generation: 1,
+        revision: 2,
+        reason: UPDATE,
+        items: vec![],
+    })
+    .unwrap();
+    assert!(b.release(Some(t), 1).is_none());
+    assert!(
+        b.windows(Windows {
+            generation: 1,
+            revision: 1,
+            reason: SNAPSHOT,
+            items: vec![]
+        })
+        .is_err()
+    );
+    assert!(
+        b.workspace(Workspace {
+            generation: 2,
+            desktop: 1,
+            count: 4,
+            active: 0
+        })
+        .is_err()
+    );
+}
+#[test]
+fn overflow_scrolls_without_changing_tray_or_clock_and_recovers() {
+    let mut b = model(8);
+    let old = b.layout(640);
+    b.press(Some(Target::Next), 1);
+    assert_eq!(b.release(Some(Target::Next), 1), Some(Action::Redraw));
+    let new = b.layout(640);
+    assert_ne!(old.parts, new.parts);
+    assert_eq!(old.clock, new.clock);
+    assert_eq!(old.tray, new.tray);
+    for width in [168, 216, 320, 500, 640, 1280, 1920] {
+        let l = b.layout(width);
+        let mut past = 0;
+        for p in &l.parts {
+            assert!(p.rect.x >= past && p.rect.w > 0);
+            past = p.rect.x + p.rect.w as i32;
+        }
+        assert!(
+            past <= l.tray.x
+                && l.tray.x + l.tray.w as i32 <= l.clock.x
+                && l.clock.x + l.clock.w as i32 <= width as i32
+        );
+    }
+    b.windows(Windows {
+        generation: 1,
+        revision: 2,
+        reason: RESYNC,
+        items: vec![],
+    })
+    .unwrap();
+    assert!(
+        b.layout(640)
+            .parts
+            .iter()
+            .all(|p| !matches!(p.target, Target::Window(_)))
+    );
+}
+#[test]
+fn clock_and_paint_use_real_time_and_only_the_given_strip() {
+    let mut pixels = vec![0x123456; 1280 * 30 + 1];
+    let b = model(5);
+    assert_eq!(
+        clock("guest", 0, &sumi_tz::Rule::UTC),
+        "guest · Thu 1 Jan · 00:00"
+    );
+    b.paint(
+        &b.layout(1280),
+        &mut pixels[..1280 * 30],
+        &mut sumi_gfx::text::Text::default(),
+        &Default::default(),
+        "guest · Thu 1 Jan · 00:00",
+    )
+    .unwrap();
+    assert_eq!(pixels[1280 * 30], 0x123456);
+    assert_eq!(
+        pixels[1280],
+        sumi_gfx::Color::rgb(sumi_gfx::appearance::Theme::SYSTEM.light).premultiplied()
+    );
+}

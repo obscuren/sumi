@@ -574,6 +574,31 @@ impl Handler for Display {
                 if owner != info.stamp || !handles.is_empty() {
                     return Some(Reply::status(&header, BAD_MESSAGE));
                 }
+                // The session issuer can seed a clock without delegating a
+                // device or granting the component this private endpoint.
+                if header.ordinal == sumi_proto::rtc::GET_TIME {
+                    if header.status != OK
+                        || header.flags != 0
+                        || sumi_proto::rtc::GetTime::decode(msg).is_err()
+                    {
+                        return Some(Reply::status(&header, BAD_MESSAGE));
+                    }
+                    let mut b = [0; 32];
+                    let sample = sumi_proto::rtc::Time {
+                        unix_seconds: self.now_s(),
+                        nanos: 0,
+                    };
+                    let Ok(n) = sample.encode(&mut b) else {
+                        return Some(Reply::status(&header, BAD_MESSAGE));
+                    };
+                    if set_txid(&mut b, header.txid).is_err() {
+                        return Some(Reply::status(&header, BAD_MESSAGE));
+                    }
+                    return Some(Reply {
+                        bytes: b[..n].to_vec(),
+                        handles: Vec::new(),
+                    });
+                }
                 self.ask_consent(conn, header, msg)
                     .err()
                     .map(|s| Reply::status(&header, s))

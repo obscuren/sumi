@@ -2,7 +2,8 @@
 //! Keep UTF-8 offsets and never truncate inside a grapheme. The current
 //! fonts cover simple runs. This is not a complex-script shaping engine.
 use super::{Canvas, Color, Rect};
-use fontdue::{Font, FontSettings};
+mod font;
+use font::Font;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::OnceLock,
@@ -40,14 +41,7 @@ impl Face {
                     Self::Title => include_bytes!("../../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
                     Self::Mono => include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf"),
                 };
-                Font::from_bytes(
-                    bytes,
-                    FontSettings {
-                        load_substitutions: false,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|_| Error::Font)
+                Font::parse(bytes)
             })
             .as_ref()
             .map_err(|e| *e)
@@ -162,12 +156,11 @@ fn layout_run(
     let px = size * scale;
     let size = f32::from(px);
     let primary = face.font()?;
-    let metrics = primary.horizontal_line_metrics(size).ok_or(Error::Font)?;
-    let baseline = metrics.ascent.round() as u32;
+    let (baseline, height) = primary.line(size);
     let mut line = Line {
         scale,
         baseline,
-        height: metrics.new_line_size.ceil() as u32,
+        height,
         ink: None,
         missing: 0,
         glyphs: Vec::new(),
@@ -262,7 +255,7 @@ impl Text {
                 let old = self.order.pop_front().ok_or(Error::Mask)?;
                 self.bytes -= self.masks.remove(&old).ok_or(Error::Mask)?.len();
             }
-            let (_, mask) = k.face.font()?.rasterize_indexed(k.index, k.px.into());
+            let mask = k.face.font()?.coverage(k.index, k.px, g.w, g.h)?;
             if mask.len() != n {
                 return Err(Error::Mask);
             }

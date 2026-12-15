@@ -12,6 +12,36 @@ use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write,
     deadline_after, ns, wait_async,
 };
+#[cfg(feature = "desktop-tests")]
+pub fn clock_sample(view: Handle) -> Result<i64, Error> {
+    use sumi_proto::{
+        kind,
+        rtc::{GetTime, Time},
+    };
+    let until = deadline_after(2_000_000_000);
+    let (h, k) = ns::open(view, PATH, 0, until).map_err(|_| Error::AccessDenied)?;
+    let _end = own(h);
+    if k != kind::SERVICE {
+        return Err(Error::Invalid);
+    }
+    let mut request = [0; 16];
+    GetTime.encode(&mut request).map_err(|_| Error::Invalid)?;
+    let mut reply = [0; 32];
+    let info = sumi_rt::call(h, &mut request, &[], &mut reply, &mut [], until)?;
+    let b = &reply[..info.bytes as usize];
+    let header = Header::decode(b).map_err(|_| Error::Invalid)?;
+    if info.stamp.pid == 0
+        || header.ordinal != sumi_proto::rtc::GET_TIME
+        || header.status != sumi_proto::OK
+        || header.flags != 0
+    {
+        return Err(Error::Invalid);
+    }
+    let stamp = Time::decode(b).map_err(|_| Error::Invalid)?;
+    Ok(stamp
+        .unix_seconds
+        .saturating_sub((sumi_rt::clock_get() / 1_000_000_000) as i64))
+}
 pub struct Prompt {
     end: OwnedHandle,
     token: Token,

@@ -1,0 +1,181 @@
+use super::*;
+use sumi_gfx::{
+    Canvas, Color, Format,
+    appearance::Theme,
+    text::{Error, Face, Text, layout_primary},
+};
+// Coverage from the 16 px ensō in the desktop design, without its seal.
+const ENSO: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 85, 85, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 85, 170, 255, 255, 255, 255, 255, 170, 0, 0, 0, 0, 0, 0, 0, 85, 255, 255, 255, 255,
+    170, 170, 255, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 255, 170, 0, 0, 0, 0, 170, 255, 170, 0, 0,
+    0, 0, 170, 255, 255, 85, 0, 0, 0, 0, 0, 0, 170, 255, 85, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0,
+    0, 0, 0, 255, 170, 0, 0, 0, 255, 255, 170, 0, 0, 0, 0, 0, 0, 0, 0, 170, 170, 0, 0, 0, 255, 255,
+    170, 0, 0, 0, 0, 0, 0, 0, 0, 170, 170, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 170, 85,
+    0, 0, 0, 170, 255, 255, 85, 0, 0, 0, 0, 0, 0, 85, 255, 0, 0, 0, 0, 0, 170, 170, 0, 0, 0, 0, 0,
+    0, 0, 170, 85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 170, 85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+struct Brush<'a, 'p> {
+    canvas: Canvas<'p>,
+    text: &'a mut Text,
+    theme: &'a Theme,
+}
+impl Brush<'_, '_> {
+    fn field(&mut self, rect: Rect, down: bool, pressed: bool) {
+        let t = self.theme;
+        let (light, shadow) = (Color::rgb(t.light), Color::rgb(t.shadow));
+        self.canvas
+            .fill(rect, Color::rgb(if pressed { t.pressed } else { t.face }));
+        if down {
+            self.canvas.bevel(rect, shadow, light)
+        } else {
+            self.canvas.bevel(rect, light, shadow)
+        }
+    }
+    fn label(
+        &mut self,
+        r: Rect,
+        s: &str,
+        bold: bool,
+        center: bool,
+        invert: bool,
+    ) -> Result<(), Error> {
+        let face = if bold { Face::Title } else { Face::Ui };
+        let shape = |s| layout_primary(s, face, self.theme.ui_size, 1);
+        let mut line = shape(s)?;
+        if line.width() > r.w {
+            let available = r.w.saturating_sub(shape("…")?.width());
+            line = shape(&format!("{}…", &s[..line.prefix(available)]))?;
+        }
+        let x = r.x
+            + if center {
+                r.w.saturating_sub(line.width()) as i32 / 2
+            } else {
+                0
+            };
+        let y = r.y + (r.h as i32 - line.height() as i32) / 2;
+        self.canvas.with_clip(r, |c| {
+            self.text.draw(
+                c,
+                (x, y),
+                &line,
+                Color::rgb(if invert {
+                    self.theme.paper
+                } else {
+                    self.theme.ink
+                }),
+            )
+        })
+    }
+}
+impl Bar {
+    pub fn paint(
+        &self,
+        l: &Layout,
+        pixels: &mut [u32],
+        text: &mut Text,
+        theme: &Theme,
+        clock: &str,
+    ) -> Result<(), Error> {
+        let mut canvas = Canvas::new(pixels, l.width, HEIGHT, l.width as usize, 1, Format::Opaque)
+            .map_err(|_| Error::Mask)?;
+        let rgb = Color::rgb;
+        canvas.clear(rgb(theme.face));
+        canvas.fill(Rect::new(0, 1, l.width, 1), rgb(theme.light));
+        let mut b = Brush {
+            canvas,
+            text,
+            theme,
+        };
+        b.field(l.desks, true, false);
+        for part in &l.parts {
+            let r = part.rect;
+            let down = self.pressed.is_some_and(|(t, _)| t == part.target);
+            match part.target {
+                Target::Start => {
+                    b.field(r, down, down);
+                    b.canvas
+                        .mask((r.x + 8, 7), 16, 16, 16, &ENSO, rgb(theme.ink))
+                        .map_err(|_| Error::Mask)?;
+                    b.canvas
+                        .fill(Rect::new(r.x + 22, 21, 2, 2), rgb(theme.seal));
+                    b.label(
+                        Rect::new(r.x + 30, r.y, 36, r.h),
+                        "Sumi",
+                        true,
+                        false,
+                        false,
+                    )?;
+                }
+                Target::Desktop(n) => {
+                    let current = self.workspace.desktop == n;
+                    if current || down {
+                        b.canvas
+                            .fill(r, rgb(if current { theme.ink } else { theme.pressed }));
+                    }
+                    b.label(r, &n.to_string(), false, true, current)?;
+                    if self.items.iter().any(|w| w.desktop == n) {
+                        let w = 9.min(r.w);
+                        b.canvas.fill(
+                            Rect::new(r.x + ((r.w - w) / 2) as i32, 22, w, 1),
+                            rgb(if current { theme.paper } else { theme.ink }),
+                        );
+                    }
+                }
+                Target::Window(id) => {
+                    let active = self.workspace.active == id;
+                    b.field(r, active || down, active || down);
+                    let Some(w) = self.item(id) else {
+                        continue;
+                    };
+                    let title = w
+                        .title
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Untitled");
+                    b.label(
+                        Rect::new(r.x + 9, r.y, r.w.saturating_sub(18), r.h),
+                        title,
+                        active,
+                        false,
+                        false,
+                    )?;
+                }
+                Target::Previous | Target::Next => {
+                    let prev = part.target == Target::Previous;
+                    b.field(r, down, down);
+                    if if prev {
+                        l.offset > 0
+                    } else {
+                        l.offset < l.hidden
+                    } {
+                        b.label(r, if prev { "‹" } else { "›" }, false, true, false)?;
+                    }
+                }
+            }
+        }
+        if l.tray.w > 0 {
+            b.field(l.tray, true, false);
+        }
+        let r = l.clock;
+        if r.w > 0 {
+            b.field(r, true, false);
+            let label = if r.w < CLOCK {
+                clock.rsplit(" · ").next().unwrap_or(clock)
+            } else {
+                clock
+            };
+            b.label(
+                Rect::new(r.x + 6, r.y, r.w - 12, r.h),
+                label,
+                false,
+                true,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+}

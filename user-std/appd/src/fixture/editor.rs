@@ -57,13 +57,20 @@ impl Task {
         window: Option<OwnedHandle>,
         channel_name: &str,
     ) -> Check<Self> {
-        let program = if window.is_some() {
+        let graphical = window.is_some() || channel_name == "bar";
+        let program = if graphical {
             "/boot/bin/gallery"
         } else {
             "/boot/bin/windowprobe"
         };
         let limits = JobLimits {
-            frames: if window.is_some() { 2048 } else { 512 },
+            frames: if channel_name == "bar" {
+                1024
+            } else if graphical {
+                2048
+            } else {
+                512
+            },
             kernel_bytes: 3 << 20,
             processes: 1,
             threads: 2,
@@ -87,6 +94,16 @@ impl Task {
             .handle("ns", narrow)
             .handle(channel_name, own(right))
             .job(own(handle_duplicate(j, JOB_RIGHTS).map_err(err)?));
+        if channel_name == "bar" {
+            let epoch = crate::consent::clock_sample(view).map_err(err)?;
+            let zone =
+                sumi_config::console::load(std::fs::read(sumi_config::console::PATH).map_err(err))
+                    .0
+                    .timezone;
+            c.env("SUMI_BOOT_UTC", epoch.to_string())
+                .env("TZ", zone.to_string())
+                .env("USER", "root");
+        }
         if let Some(window) = window {
             c.handle("window", window);
         }
@@ -150,6 +167,81 @@ pub(super) fn components(view: Handle, parent: Handle) -> Check<()> {
     }
     Ok(())
 }
+// The fixture can observe completed frames, never render a client's
+// content. Require each report from the exact process just launched.
+pub(super) fn bar(log: Handle, view: Handle, parent: Handle) -> Check<()> {
+    use sumi_proto::window::admission::Component;
+    use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
+    let start = || -> Check<(Task, Lease)> {
+        let task = Task::launch(view, parent, None, "bar")?;
+        let lease = Lease::component(view, raw(&task.h), task.owner, Component::Panel, until())
+            .map_err(err)?;
+        Ok((task, lease))
+    };
+    let stop = |(mut t, lease): (Task, Lease)| -> Check<()> {
+        job_kill(raw(&t._guard.0)).map_err(err)?;
+        wait_one(Handle(t.child.process()), SIG_EXITED, until()).map_err(err)?;
+        let _ = t.child.wait().map_err(err)?;
+        lease.release(until()).map_err(err)?;
+        Ok(())
+    };
+    let expect = |t: &mut Task, expected: [u8; 4], msg: &str| -> Check<()> {
+        let h = raw(&t.h);
+        let deadline = deadline_after(125_000_000_000);
+        loop {
+            wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline).map_err(err)?;
+            let mut info = MsgInfo::default();
+            let mut data = [0; 4];
+            channel_read(h, &mut data, &mut [], &mut info).map_err(|why| {
+                let _ = wait_one(
+                    Handle(t.child.process()),
+                    SIG_EXITED,
+                    deadline_after(50_000_000),
+                );
+                format!(
+                    "receive pid={} {why:?} exit={:?}",
+                    t.owner.pid,
+                    t.child.try_wait()
+                )
+            })?;
+            require(info.bytes == 4 && Owner::from(&info.stamp) == t.owner)?;
+            let usage = sumi_rt::job_usage(raw(&t._guard.0)).map_err(err)?;
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "bar pid={} state={data:?} frames={}",
+                    t.owner.pid, usage.frames
+                ),
+            );
+            if data == expected {
+                let _ = debug_write(log, msg);
+                return Ok(());
+            }
+            if clock_get() >= deadline {
+                return Err("bar state timeout".into());
+            }
+        }
+    };
+    let mut first = start()?;
+    expect(&mut first.0, [1, 0, 0, 0], "bar ready on empty desktop")?;
+    expect(&mut first.0, [1, 1, 1, 0], "bar observed first application")?;
+    stop(first)?;
+    let mut next = start()?;
+    expect(
+        &mut next.0,
+        [1, 1, 1, 0],
+        "bar replaced with application intact",
+    )?;
+    expect(&mut next.0, [2, 0, 0, 0], "bar switched to second desktop")?;
+    expect(&mut next.0, [1, 1, 1, 0], "bar restored first desktop")?;
+    expect(&mut next.0, [1, 1, 0, 1], "bar minimized active window")?;
+    expect(&mut next.0, [1, 1, 1, 0], "bar reactivated window")?;
+    expect(&mut next.0, [1, 0, 0, 0], "bar observed polite close")?;
+    stop(next)?;
+    let _ = debug_write(log, "bar jobs retired");
+    Ok(())
+}
+
 fn invoke(reader: &mut Task, route: &mut Route, app: &Task, lease: &Lease) -> Check<()> {
     let active = || {
         lease

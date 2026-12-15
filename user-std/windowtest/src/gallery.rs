@@ -13,7 +13,19 @@ mod widgets;
 fn main() {}
 #[cfg(target_os = "sumi")]
 fn main() -> std::process::ExitCode {
-    let result = if std::os::sumi::startup::names()
+    let result = if std::os::sumi::startup::names().iter().any(|s| s == "bar") {
+        let Some(h) = sumi_rt::bootstrap().take("bar") else {
+            return std::process::ExitCode::FAILURE;
+        };
+        sumi_shell::guest::bar(h, |p| {
+            sumi_rt::channel_write(
+                h,
+                &[p.desktop, p.windows, p.active as u8, p.minimized as u8],
+                &[],
+            )
+            .map_err(sumi_proto::from_error)
+        })
+    } else if std::os::sumi::startup::names()
         .iter()
         .any(|s| s == "exchange")
     {
