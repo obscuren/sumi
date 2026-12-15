@@ -25,7 +25,7 @@ endpoint and revocation tests before advertising a grant.
 
 ## A. Controls and layout
 
-1. [ ] Add host-tested `user-std/sumi-ui`. Test pathological dimensions,
+1. [x] Add host-tested `user-std/sumi-ui`. Test pathological dimensions,
    missing IDs, depth, width competition, clipped hit testing, stale focus,
    modal traversal, stopped clicks and node retirement.
 2. [ ] Implement retained construction and bounded layout, damage, rows,
@@ -34,6 +34,13 @@ endpoint and revocation tests before advertising a grant.
 3. [ ] Test editing and password redaction, graphemes, preedit cancellation,
    disabled and inactive visual states. Render at both scales. Commit
    independently tested library parts after Clippy and the release build.
+
+A1 introduced the retained tree and layout. Seven tests passed with strict
+Clippy and the Sumi release build. There are at most 256 live nodes, 16
+levels and 65536 identities per root lifetime. A structural change clears
+pressed state and inhibits hit testing until layout. Hidden, disabled or
+retired targets lose focus. Layout clips rather than underflowing when
+minimums exceed the available area. Painting and editing remain in A2.
 
 ## B. Commands, documents and picker
 

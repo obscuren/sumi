@@ -864,6 +864,14 @@ name = "sumi-tz"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-ui"
+version = "0.1.0"
+dependencies = [
+ "sumi-gfx",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "sumi-virtio"
 version = "0.1.0"
 
