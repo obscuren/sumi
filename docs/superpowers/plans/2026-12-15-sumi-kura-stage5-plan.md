@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–J verified · K open · L qualification in progress**
+**15 December 2026 · A–J verified · K open · L verified except purge**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -879,7 +879,7 @@ Run independent L qualification with the command gated off.
   with A under five console sessions and the desktop. Record the numerical
   limits and evidence for the `READ` cache decision. Reject unbounded
   growth, event-loop starvation or reservation fallback on a healthy disk.
-- [ ] Run the complete regression and the ignored release tests below.
+- [x] Run the complete regression and the ignored release tests below.
   Repeat full boots for nondeterministic failures. Preserve seed, failing
   image, operation sequence and gate status. Re-run every fixed failure.
 - [x] Update filesystem invariants, operator help, the roadmap and open
@@ -1025,7 +1025,7 @@ release engine tests, 80 serving, 116 protocol, 238 xtask and the
 guest tools, parser and server host suites. Engine and serving library
 and test Clippy checks passed with warnings denied.
 
-**Long-run checkpoint.** The original long run exposed the seed 2
+**Long-run results.** The original long run exposed the seed 2
 failure above. The full fixed 512 MiB data model passed all five
 20,000-operation seeds, including every periodic check and reopen.
 
@@ -1041,7 +1041,27 @@ respectively. Both runs passed with 3,468 and 6,155 free blocks at the
 measured lows, zero reservation overruns and zero fallbacks. Repeat with
 `cargo test --locked --offline --release -p sumi-kurafs tests::snapshot::quota::full_pool_recovery -- --ignored --exact --nocapture`.
 
-The remaining damage, power-cut and churn tests are in progress.
+**Extended results on the fixed engine.** Seven tests passed in the
+6,890 s run. The only failure was the outdated service-release timing
+assertion described above. The corrected test passed separately in
+0.97 s. This is coverage of all eight tests across two invocations.
+The correction in `e600c46a` changed only a test and its evidence.
+Subsequent ordinary release engine, serving and xtask tests and test
+Clippy passed.
+
+- The 200,000-key tree reached height five. Both exhaustive cut tests
+  passed, including interrupted keep shortening.
+- All 50,000 damaged images went through read-only and writable
+  attempts without a panic. 46,426 and 46,424 respectively opened.
+  The slowest pair was image 24,908 at 463.21 ms, below the five-second
+  bound. Opening a damaged image alone does not establish a clean pool.
+- The 2,000 power-cut seeds completed 162,007 commits, 4,000 cuts,
+  9,823 reopens and 2,546 rewinds. The independent space test passed
+  five 10,000-call seeds both with and without retries.
+
+The remaining unchecked L item requires real purge in the mixed
+model. K and the Stage 5 release gate stay open. No admitted operation
+depends on later repair to protect live blocks.
 
 The [operator guide](../../kura.md) covers the visible commands and
 limitations. See the [Stage 6 handoff](2026-12-14-sumi-phase10-followups.md)
