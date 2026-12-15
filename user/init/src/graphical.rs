@@ -15,7 +15,7 @@ pub(super) struct Startup<H> {
     pub inner: H,
     mode: Option<Desktop>,
     waiting: Option<Handle>,
-    inner_requires_login: bool,
+    graphical_login: bool,
     login: Option<Handle>,
     group: Option<Children>,
     started: bool,
@@ -49,7 +49,7 @@ impl<H: Hooks> Startup<H> {
             inner,
             mode,
             waiting: None,
-            inner_requires_login: false,
+            graphical_login: false,
             login: None,
             group,
             started: false,
@@ -73,7 +73,7 @@ impl<H: Hooks> Startup<H> {
         if self.started && self.login.is_some() {
             return Ok(self.login);
         }
-        if self.started && self.mode.is_some() && self.inner_requires_login {
+        if self.started && self.mode.is_some() && self.graphical_login {
             return Err(());
         }
         Ok(None)
@@ -196,9 +196,11 @@ impl<H: Hooks> Hooks for Startup<H> {
             && node.name == "logind"
             && node.program.as_deref() == Some("/sys/services/logind")
             && node.args == ["graphical"]
-            && let Ok((a, b)) = channel_create()
         {
-            self.inner_requires_login = true;
+            self.graphical_login = true;
+            let Ok((a, b)) = channel_create() else {
+                return Ok(extra);
+            };
             if wait_async(a, SIG_READABLE | SIG_PEER_CLOSED, ctx.port, VIEW).is_ok() {
                 self.login = Some(a);
                 extra.push(("desktop-view", b));

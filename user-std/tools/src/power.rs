@@ -127,7 +127,7 @@ pub fn run(cmd: &Spec) -> ExitCode {
                 "Power-off"
             };
             let date = crate::system::date_line(now + i64::from(delay_s), &zone);
-            println!("{action} scheduled for {date}. Cancel with shutdown -c.");
+            println!("{action} scheduled for {date}. Cancel with sudo shutdown -c.");
         }
         ExitCode::SUCCESS
     }

@@ -114,7 +114,7 @@ mod program {
 
     use crate::blk::{BlkDisk, Channel, open_blk0};
     use crate::conn::{self, Kurafsd};
-    use crate::decide::{NoPool, TestArgs, test_args, no_pool, sync_status};
+    use crate::decide::{NoPool, TestArgs, no_pool, sync_status, test_args};
     use crate::open::OPENS_PER_APP;
     use crate::versions::VersionStore;
 
@@ -387,8 +387,15 @@ mod program {
         };
         server.set_log(log);
         let mut handler = conn::NoPool;
+        let own = sumi_rt::lifecycle::take();
+        if let Some(h) = own
+            && sumi_rt::lifecycle::watch(h, port, KEY_LIFECYCLE).is_err()
+        {
+            return ExitCode::from(3);
+        }
         loop {
             match port_wait(port, WAIT_FOREVER) {
+                Ok(packet) if stop_asked(own, port, &packet) => return ExitCode::SUCCESS,
                 Ok(packet) if server.owns(packet.key) => server.dispatch(&packet, &mut handler),
                 Ok(_) => {}
                 Err(e) => {

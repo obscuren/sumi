@@ -16,6 +16,7 @@ enum Phase {
     Idle,
     Preparing,
     Waiting,
+    Withdrawn,
     Aborting,
     Committing,
 }
@@ -63,9 +64,21 @@ impl Logout {
             Phase::Waiting if force => self.request(Kind::Force, Phase::Committing).map(Some),
             Phase::Waiting => self.request(Kind::Abort, Phase::Aborting).map(Some),
             // The final vote or a cancellation may have won the race.
-            Phase::Committing | Phase::Aborting | Phase::Idle => Ok(None),
+            Phase::Committing | Phase::Withdrawn | Phase::Aborting | Phase::Idle => Ok(None),
             _ => Err(Invalid),
         }
+    }
+    /// The caller lost interest while a participant was deciding. A late
+    /// first report must be answered with Abort even if it is unanimous.
+    pub fn expire(&mut self) -> Result<Option<Frame>, Invalid> {
+        if self.state == Phase::Preparing && self.attempt.is_none() {
+            self.state = Phase::Withdrawn;
+            return Ok(None);
+        }
+        if matches!(self.state, Phase::Preparing | Phase::Waiting) {
+            return self.request(Kind::Abort, Phase::Aborting).map(Some);
+        }
+        Ok(None)
     }
     pub fn committing(&self) -> bool {
         self.state == Phase::Committing
@@ -92,6 +105,9 @@ impl Logout {
             self.attempt = Some(at)
         }
         match m.kind {
+            Kind::Progress if self.state == Phase::Withdrawn && self.attempt.is_some() => {
+                self.request(Kind::Abort, Phase::Aborting).map(Update::Send)
+            }
             Kind::Progress
                 if matches!(self.state, Phase::Preparing | Phase::Waiting)
                     && self.attempt.is_some() =>
@@ -128,6 +144,36 @@ mod tests {
                 number: 1,
             }),
         )
+    }
+    #[test]
+    fn expired_power_request_never_commits_a_late_vote() {
+        for late in [true, false] {
+            let mut l = Logout::default();
+            l.prepare(true).unwrap();
+            let abort = if late {
+                assert_eq!(l.expire(), Ok(None));
+                let Ok(Update::Send(f)) = l.receive(&progress()) else {
+                    panic!()
+                };
+                f
+            } else {
+                let mut p = progress();
+                p.pending = 1;
+                p.blockers = vec![2];
+                assert_eq!(l.receive(&p), Ok(Update::Await));
+                assert!(l.waiting());
+                l.expire().unwrap().unwrap()
+            };
+            assert_eq!(abort.kind, Kind::Abort);
+            assert_eq!(
+                l.receive(&Frame::request(
+                    abort.serial,
+                    Kind::Cancelled,
+                    abort.attempt
+                )),
+                Ok(Update::Resume)
+            );
+        }
     }
     #[test]
     fn shutdown_can_be_cancelled_before_commit() {

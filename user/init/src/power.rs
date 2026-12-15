@@ -13,6 +13,7 @@ pub(super) struct Power {
     pub connections: BTreeSet<u64>,
     schedule: Schedule,
     notice: Option<Due>,
+    final_message: String,
 }
 
 pub(super) fn wire(action: Action) -> u8 {
@@ -37,6 +38,7 @@ impl Power {
             connections: BTreeSet::new(),
             schedule: Schedule::new(),
             notice: None,
+            final_message: String::new(),
         }
     }
 
@@ -85,6 +87,9 @@ impl Power {
                         s.uid
                     ),
                 );
+                if let Due::Notice { message, .. } = &notice {
+                    self.final_message = message.clone();
+                }
                 self.notice = Some(notice);
             }
             Answer::Cancelled { action, notice } => {
@@ -200,7 +205,7 @@ impl Power {
                 screen::NOTICE_GOING_DOWN,
                 action,
                 clock_get(),
-                String::new(),
+                self.final_message.clone(),
             ),
         };
         let mut buf = [0; 512];

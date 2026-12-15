@@ -282,6 +282,34 @@ impl Bar {
         })
     }
 }
+pub fn power_clock(
+    reboot: bool,
+    deadline: u64,
+    now: u64,
+    wall: i64,
+    zone: &sumi_tz::Rule,
+) -> String {
+    let left = deadline.saturating_sub(now).div_ceil(1_000_000_000);
+    let t = zone.calendar(wall.saturating_add(left as i64));
+    let action = if reboot { "Restart" } else { "Power off" };
+    let countdown = if left >= 3600 {
+        format!("{}:{:02} h", left / 3600, left / 60 % 60)
+    } else {
+        format!("{}:{:02}", left / 60, left % 60)
+    };
+    format!("{action} {:02}:{:02} · {countdown}", t.hour, t.minute)
+}
+#[test]
+fn desktop_power_clock_handles_an_expired_deadline_and_midnight() {
+    assert_eq!(
+        power_clock(false, 0, 9, 0, &sumi_tz::Rule::UTC),
+        "Power off 00:00 · 0:00"
+    );
+    assert_eq!(
+        power_clock(true, 65_000_000_000, 0, 86340, &sumi_tz::Rule::UTC),
+        "Restart 00:00 · 1:05"
+    );
+}
 pub fn clock(user: &str, secs: i64, zone: &sumi_tz::Rule) -> String {
     let t = zone.calendar(secs);
     let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][usize::from(t.weekday)];

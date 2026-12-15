@@ -87,11 +87,26 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     let mut dirty = true;
     let mut armed = false;
     let mut minute = None;
+    let mut countdown = None;
+    const NOTICE_KEY: u64 = u64::MAX;
+    let watch = |port| {
+        sumi_rt::wait_async(
+            startup,
+            sumi_rt::SIG_READABLE | sumi_rt::SIG_PEER_CLOSED,
+            port,
+            NOTICE_KEY,
+        )
+        .map_err(from_error)
+    };
+
     let mut popup: Option<Popup> = None;
     let mut key = 1u64;
     let mut have_workspace = false;
     let port = port_create().map_err(from_error)?;
     w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
+    if bar.terminal {
+        watch(port)?;
+    }
     loop {
         while let Some(e) = w.poll()? {
             match e {
@@ -230,8 +245,13 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
             }
         }
         let now = time.now();
-        if minute != Some(now.div_euclid(60)) {
-            minute = Some(now.div_euclid(60));
+        let tick = if countdown.is_some() {
+            now
+        } else {
+            now.div_euclid(60)
+        };
+        if minute != Some(tick) {
+            minute = Some(tick);
             dirty = true;
         }
         if dirty
@@ -247,7 +267,12 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 f.pixels(),
                 &mut text,
                 &style.theme,
-                &clock(&time.user, now, &time.zone),
+                &match countdown {
+                    Some((restart, deadline)) => {
+                        power_clock(restart, deadline, clock_get(), now, &time.zone)
+                    }
+                    None => clock(&time.user, now, &time.zone),
+                },
             )
             .map_err(|_| BAD_MESSAGE)?;
             let data = Presented {
@@ -268,8 +293,25 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
             w.arm(port, 1)?;
             armed = true;
         }
-        let deadline = deadline_after((60 - now.rem_euclid(60)) as u64 * SECOND);
+        let deadline = deadline_after(if countdown.is_some() {
+            SECOND
+        } else {
+            (60 - now.rem_euclid(60)) as u64 * SECOND
+        });
         match port_wait(port, deadline) {
+            Ok(p) if p.key == NOTICE_KEY => {
+                let mut bytes = [0; 64];
+                let mut info = sumi_rt::MsgInfo::default();
+                sumi_rt::channel_read(startup, &mut bytes, &mut [], &mut info)
+                    .map_err(from_error)?;
+                let note = sumi_proto::screen::Notice::decode(&bytes[..info.bytes as usize])?;
+                countdown = (note.kind == sumi_proto::screen::NOTICE_SCHEDULED).then_some((
+                    note.action == sumi_proto::power::ACTION_REBOOT,
+                    note.deadline_ns,
+                ));
+                dirty = true;
+                watch(port)?;
+            }
             Ok(p) if p.key == 1 => armed = false,
             Ok(p) if (2..=key).contains(&p.key) => {
                 if let Some(active) = &mut popup

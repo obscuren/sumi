@@ -51,6 +51,9 @@ impl Display {
                 let Ok(m) = Message::decode(&b[..info.bytes as usize], 0) else {
                     return self.login_gone();
                 };
+                if m.kind == Kind::Accepted && self.countdown.is_some() {
+                    self.send_countdown();
+                }
                 if self.state.login_reply(m).is_err() {
                     return self.login_gone();
                 }
@@ -60,6 +63,34 @@ impl Display {
         }
         if wait_async(link.end, SIG_READABLE | SIG_PEER_CLOSED, self.port, KEY).is_err() {
             self.login_gone();
+        }
+    }
+    /// Relay only the action and deadline, never the administrator's text.
+    /// The panel owns its clock even while the trusted console row is hidden.
+    pub(super) fn send_countdown(&self) {
+        use sumi_proto::{power::*, screen::*};
+        let Some(link) = &self.login else { return };
+        let mut b = [0; 64];
+        let n = match self.countdown {
+            Some(c) => Notice {
+                kind: NOTICE_SCHEDULED,
+                action: if c.reboot {
+                    ACTION_REBOOT
+                } else {
+                    ACTION_POWER_OFF
+                },
+                deadline_ns: c.deadline,
+                message: "",
+            },
+            None => Notice {
+                kind: NOTICE_CANCELLED,
+                action: ACTION_POWER_OFF,
+                deadline_ns: 0,
+                message: "",
+            },
+        };
+        if let Ok(len) = n.encode(&mut b) {
+            let _ = channel_write(link.end, &b[..len], &[]);
         }
     }
     pub(super) fn send_login(&mut self) {

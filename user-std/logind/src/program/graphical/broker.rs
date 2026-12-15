@@ -42,11 +42,19 @@ impl Broker {
         }
         Ok(())
     }
+    pub(super) fn expire(&mut self) {
+        if let Ok(Some(q)) = self.end.expire() {
+            let _ = self.issue(&q);
+        }
+    }
     pub(super) fn committing(&self) -> bool {
         self.end.committing()
     }
     pub(super) fn waiting(&mut self) -> bool {
         self.end.waiting()
+    }
+    pub(super) fn countdown(&self, msg: &[u8]) {
+        let _ = channel_write(self.raw(), msg, &[]);
     }
     fn raw(&self) -> Handle {
         Handle(self.channel.as_raw_handle())
@@ -155,6 +163,7 @@ impl Logind {
                     return;
                 }
                 self.desk.shutdown = Some(reply);
+                self.desk.power_until = deadline_after(120 * SECOND);
                 self.desk.stage = Stage::Ending;
                 self.desk.until = deadline_after(2 * SECOND);
                 self.notify_desktop(Kind::Shutdown);
@@ -249,9 +258,12 @@ impl Logind {
             Update::Send(commit) => {
                 b.issue(&commit)?;
                 self.desk.until = deadline_after(3 * SECOND);
-                self.say(format_args!("desktop session {number} ready to commit"));
+                if b.committing() {
+                    self.say(format_args!("desktop session {number} ready to commit"));
+                }
             }
             Update::Resume => {
+                self.desk.power_until = WAIT_FOREVER;
                 self.desk.shutdown = None;
                 self.desk.stage = Stage::Open;
                 self.desk.until = WAIT_FOREVER;

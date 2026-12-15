@@ -327,6 +327,7 @@ pub(super) struct Desktop {
     pub(super) record: Record,
     panel: Option<Panel>,
     power: Option<OwnedHandle>,
+    countdown: Vec<u8>,
     pub(super) panel_tickets: Vec<u64>,
     pub(super) clients: clients::Clients,
     parts: Vec<Part>,
@@ -381,6 +382,7 @@ pub(crate) fn serve(
         record,
         panel: None,
         power: None,
+        countdown: Vec::new(),
         panel_tickets: Vec::new(),
         clients: clients::Clients::new(d.generation, d.owner.uid)?,
         parts: Vec::new(),
@@ -480,7 +482,11 @@ impl Driver {
                     route: Route::new(owner, Role::Panel).map_err(|_| Error::Invalid)?,
                 };
                 panel.arm(raw(&self.port))?;
-                self.desktop.as_mut().ok_or(Error::Invalid)?.panel = Some(panel);
+                let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+                if !desktop.countdown.is_empty() {
+                    let _ = channel_write(raw(&panel.channel), &desktop.countdown, &[]);
+                }
+                desktop.panel = Some(panel);
                 None
             }
             Component::Tray => {
@@ -538,6 +544,24 @@ impl Driver {
     pub(super) fn login_request(&mut self) -> Result<(), Error> {
         let mut b = [0; CAP];
         let (sender, n, h) = read(self.issuer, &mut b)?;
+        if let Ok(note) = sumi_proto::screen::Notice::decode(&b[..n]) {
+            let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
+            if desktop.controller.is_some_and(|s| s != sender)
+                || h.is_some()
+                || !note.message.is_empty()
+            {
+                return Err(Error::AccessDenied);
+            }
+            desktop.controller = Some(sender);
+            desktop.countdown.clear();
+            if note.kind == sumi_proto::screen::NOTICE_SCHEDULED {
+                desktop.countdown.extend_from_slice(&b[..n]);
+            }
+            if let Some(panel) = &desktop.panel {
+                let _ = channel_write(raw(&panel.channel), &b[..n], &[]);
+            }
+            return self.watch_issuer();
+        }
         if b[..n].starts_with(PREFIX) {
             let link = Link::decode(&b[..n], h.is_some()).ok_or(Error::Invalid)?;
             let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;

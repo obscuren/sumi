@@ -710,6 +710,7 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
             }
             d.say(format_args!("notice: {}, to {count} screens", a.summary));
             d.countdown = a.countdown;
+            d.send_countdown();
             d.redraw_at = if d.countdown.is_some() {
                 deadline_after(SECOND)
             } else {

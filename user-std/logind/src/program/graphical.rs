@@ -51,6 +51,7 @@ pub(super) struct Desktop {
     graphical: bool,
     shutdown: Option<std::os::sumi::handle::OwnedHandle>,
     committed: bool,
+    power_until: u64,
     halted: bool,
     draining: Option<Session>,
     views: Option<Handle>,
@@ -71,6 +72,7 @@ impl Desktop {
             graphical: views.is_some(),
             shutdown: None,
             committed: false,
+            power_until: WAIT_FOREVER,
             halted: false,
             draining: None,
             views,
@@ -159,6 +161,7 @@ impl Logind {
         logind::budget::console_pool(cap, self.desk.graphical)
     }
     fn drop_desktop(&mut self) {
+        self.desk.power_until = WAIT_FOREVER;
         if !self.desk.committed {
             self.desk.shutdown = None;
         }
@@ -223,6 +226,14 @@ impl Logind {
                 self.notify_desktop(Kind::Ended);
             }
         }
+        if self.desk.power_until <= now {
+            self.desk.power_until = WAIT_FOREVER;
+            self.desk.shutdown = None;
+            if let Some(b) = self.desk.session.as_mut().and_then(|s| s.broker.as_mut()) {
+                b.expire();
+            }
+            self.say(format_args!("desktop shutdown vote expired"));
+        }
         if self.desk.retry <= now {
             self.desk.retry = deadline_after(SECOND);
             if let Ok(h) = self.marks.connection(self.view, self.port)
@@ -261,7 +272,10 @@ impl Logind {
                 _ => {}
             }
         }
-        self.desk.retry.min(self.desk.until)
+        self.desk
+            .retry
+            .min(self.desk.until)
+            .min(self.desk.power_until)
     }
     pub(super) fn desktop_packet(&mut self) {
         let Some(h) = self.desk.channel else { return };
@@ -270,11 +284,18 @@ impl Logind {
         match channel_read(h, &mut b, &mut [], &mut info) {
             Err(Error::ShouldWait) => return,
             Ok(()) if info.handles == 0 => {
-                let Ok(m) = Message::decode(&b[..info.bytes as usize], 0) else {
-                    return self.disconnected();
-                };
-                if self.desktop_command(m).is_err() {
-                    return self.disconnected();
+                let msg = &b[..info.bytes as usize];
+                if sumi_proto::screen::Notice::decode(msg).is_ok_and(|n| n.message.is_empty()) {
+                    if let Some(b) = self.desk.session.as_ref().and_then(|s| s.broker.as_ref()) {
+                        b.countdown(msg);
+                    }
+                } else {
+                    let Ok(m) = Message::decode(msg, 0) else {
+                        return self.disconnected();
+                    };
+                    if self.desktop_command(m).is_err() {
+                        return self.disconnected();
+                    }
                 }
             }
             _ => return self.disconnected(),
