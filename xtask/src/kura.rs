@@ -792,6 +792,17 @@ pub fn lock_run_disk(root: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+// Only the boot owner, under lock, can complete an interrupted purge.
+// Opening a pool, inspecting a disk and refreshing sys stay read-only on a fence.
+fn finish_maintenance(path: &Path) -> bool {
+    let Ok(mut disk) = FileDisk::open(path, true) else { return false };
+    let Ok(Some((start, len))) = gpt::find(&mut disk, &KURA_POOL_TYPE) else {
+        return false;
+    };
+    let Ok(mut part) = Partition::new(disk, start, len) else { return false };
+    matches!(sumi_kurafs::purge::resume(&mut part), Ok(true))
+}
+
 /// Makes sure `run/disk.img` under `root` is a Kura disk of this version: kept if it is one;
 /// renamed to `run/disk.img.old` only for [`PoolError::NotKura`] (e.g. a pre-Kura `SUMI`
 /// disk), and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
@@ -810,6 +821,10 @@ pub fn keep_run_disk(
     if path.exists() {
         match open_pool(&path, Mode::ReadOnly) {
             Ok(_) => {}
+            Err(PoolError::Other(_)) if finish_maintenance(&path) => {
+                open_pool(&path, Mode::ReadOnly).map_err(|e| e.to_string())?;
+                message = Some(format!("xtask: completed interrupted Kura purge on {RUN_DISK}"));
+            }
             Err(PoolError::Other(why)) => {
                 return Err(format!(
                     "{RUN_DISK} did not open ({why}); left as it is: check it with `cargo \

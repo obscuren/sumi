@@ -30,6 +30,73 @@ fn the_same_extent_can_disappear_from_only_the_middle_cut() {
     assert!(r.live_data.contains(&addr));
 }
 
+#[test]
+fn actual_rewrite_reopen_retire_transfer_and_drop_across_the_gap() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    p.write(v, f, 0, &[0x5c; BLOCK], S).unwrap();
+    p.rename(v, ROOT_OBJ, b"a", ROOT_OBJ, b"kept", S).unwrap();
+    p.commit(S).unwrap();
+    let first = save(&mut p, v, 10);
+    p.rename(v, ROOT_OBJ, b"kept", ROOT_OBJ, b"a", S).unwrap();
+    let middle = save(&mut p, v, 11);
+    p.rename(v, ROOT_OBJ, b"a", ROOT_OBJ, b"kept", S).unwrap();
+    let last = save(&mut p, v, 12);
+    let token = HoldToken {
+        principal: 501,
+        token: [52; 16],
+    };
+    let pinned = p.open_snapshot(middle).unwrap();
+    assert_eq!(p.review_purge("v1", "a"), Err(Error::Busy));
+    drop(pinned);
+    p.set_snapshot_hold(middle, token, true, S).unwrap();
+    assert_eq!(p.review_purge("v1", "a"), Err(Error::Busy));
+    p.set_snapshot_hold(middle, token, false, S).unwrap();
+    let ptr = p.file_extents(v, f).unwrap()[0].1;
+    let mut disk = p.into_disk();
+    let r = inspect(&mut disk, "v1", "a").unwrap();
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let mut op = [37; 16];
+    op[..8].copy_from_slice(&p.last_commit().to_le_bytes());
+    p.purge_authorized(crate::purge::Authorized {
+        volume: "v1",
+        path: "a",
+        review: &r,
+        actor: 501,
+        op,
+        now: S,
+        request_hash: [39; 32],
+    })
+    .unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    clean(&mut p, "purge membership");
+    let changed = p.snapshots(v).unwrap()[1].id;
+    assert_ne!(middle, changed);
+    assert_eq!(p.purge_trace(changed), Some((1, 501, S, op)));
+    assert_eq!(p.purge_trace(middle), None);
+    assert_eq!(
+        p.set_snapshot_hold(changed, token, true, S),
+        Err(Error::Exists)
+    );
+    let rd = p.open_snapshot(changed).unwrap();
+    assert_eq!(p.snapshot_lookup(&rd, ROOT_OBJ, b"a").unwrap(), None);
+    drop(rd);
+    p.unlink(v, ROOT_OBJ, b"kept", S).unwrap();
+    p.commit(S).unwrap();
+    assert_eq!(p.retention(last, ptr).unwrap().unique_to, None);
+    p.remove_snapshot(last, 501, [192; 16], S).unwrap();
+    deletion::drain(&mut p, 64);
+    let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+    assert_eq!(p.retention(first, ptr).unwrap().unique_to, Some(first));
+    assert_eq!(p.retention(changed, ptr), Err(Error::NotFound));
+    assert!(p.volume_usage(v, p.last_commit()).unwrap().unique[&first.number] >= BLOCK as u64);
+    for (id, tag) in [(first, 193), (changed, 194)] {
+        p.remove_snapshot(id, 501, [tag; 16], S).unwrap();
+        deletion::drain(&mut p, 64);
+        clean(&mut p, "purge membership");
+    }
+    assert!(p.history.catalogue.spans.is_empty());
+}
 const PATH: &str = "a";
 
 #[test]

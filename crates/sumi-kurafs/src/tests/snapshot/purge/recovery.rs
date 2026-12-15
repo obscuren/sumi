@@ -269,6 +269,116 @@ impl Manifest {
 }
 
 #[test]
+fn durable_manifest_restart_of_saved_data_and_inline_replacement() {
+    use crate::purge::{Authorized, resume};
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    p.write(v, f, 0, &[0x76; BLOCK], S).unwrap();
+    let keep = p
+        .create(v, ROOT_OBJ, b"sibling", ObjKind::File, ROOT, S)
+        .unwrap();
+    p.write(v, keep, 0, b"survivor", S).unwrap();
+    let original = save(&mut p, v, 22);
+    let ptr = p.file_extents(v, f).unwrap()[0].1;
+    let at = copies(&p, &ptr);
+    p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+    let f = p.create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, f, 0, b"inline-private", S).unwrap();
+    p.commit(S).unwrap();
+    let prior = p.last_commit();
+    let r = p.review_purge("v1", "a").unwrap();
+    let mut op = [37; 16];
+    op[..8].copy_from_slice(&prior.to_le_bytes());
+    let mut replay = SimDisk::from_image(p.disk_mut().image().to_vec());
+    let before = verify_with_history(&mut replay);
+    p.disk_mut().start_trace();
+    let after = p
+        .purge_authorized(Authorized {
+            volume: "v1",
+            path: "a",
+            review: &r,
+            actor: 501,
+            op,
+            now: S,
+            request_hash: [39; 32],
+        })
+        .unwrap();
+    assert_eq!(p.notice(501), None);
+    let mut disk = p.into_disk();
+    let trace = disk.take_trace();
+    let mut rng = Rng::new(0x51df);
+    let mut interrupted = 0;
+    let mut checked_manifest = false;
+    for (i, s) in trace.iter().enumerate() {
+        replay.replay(s);
+        let mut cut = replay.power_cut(&mut rng);
+        if Pool::open(&mut cut, Mode::ReadOnly).is_err() {
+            interrupted += 1;
+            if !checked_manifest {
+                let mut damaged = SimDisk::from_image(cut.image().to_vec());
+                let guards = fence_blocks(damaged.size() / PAGE);
+                let mut checked = false;
+                for g in guards {
+                    let marker = block(&mut damaged, g).unwrap();
+                    let at = crate::format::rd64(&marker, TRAILER + 8);
+                    if at == 0 {
+                        continue;
+                    }
+                    damaged.corrupt(at * PAGE + 7, &[1]);
+                    checked = true;
+                    break;
+                }
+                assert!(checked);
+                let writes = damaged.writes();
+                assert!(resume(&mut damaged).is_err());
+                assert_eq!(damaged.writes(), writes);
+                assert!(Pool::open(&mut damaged, Mode::ReadWrite).is_err());
+                checked_manifest = true;
+            }
+            cut.arm_cut_after((i % 8) as u64);
+            let _ = resume(&mut cut);
+            cut = cut.power_cut(&mut rng);
+        }
+        resume(&mut cut).unwrap_or_else(|e| panic!("step {i} {e:?}"));
+        let mut p = Pool::open(&mut cut, Mode::ReadWrite).unwrap();
+        clean(&mut p, "resumed");
+        let mut b = [0; 8];
+        p.read(v, keep, 0, &mut b).unwrap();
+        assert_eq!(&b, b"survivor");
+        let id = p.snapshots(v).unwrap()[0].id;
+        let reader = p.open_snapshot(id).unwrap();
+        if p.last_commit() == prior {
+            assert_eq!(id, original);
+            assert_eq!(p.lookup(v, ROOT_OBJ, b"a").unwrap(), Some(f));
+        } else {
+            assert_eq!(p.last_commit(), after);
+            assert_ne!(id, original);
+            assert_eq!(p.snapshot_lookup(&reader, ROOT_OBJ, b"a").unwrap(), None);
+            assert_eq!(p.lookup(v, ROOT_OBJ, b"a").unwrap(), None);
+            assert!(p.outcome(op, 501 | (1 << 32), &[39; 32]).unwrap().is_some());
+            drop(p);
+            for &b in &at {
+                assert!(before.contains(&b));
+                assert_eq!(block(&mut cut, b).unwrap(), [0; BLOCK]);
+            }
+        }
+    }
+    assert!(interrupted > 1);
+    let used = verify_with_history(&mut disk);
+    assert!(at.iter().all(|b| !used.contains(b)));
+    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let id = p.create(v, ROOT_OBJ, b"a", ObjKind::File, ROOT, S).unwrap();
+    p.write(v, id, 0, &[0xbd; BLOCK], S).unwrap();
+    p.commit(S).unwrap();
+    let mut d = p.into_disk();
+    assert!(!resume(&mut d).unwrap());
+    let mut p = Pool::open(d, Mode::ReadWrite).unwrap();
+    let mut b = [0; BLOCK];
+    p.read(v, id, 0, &mut b).unwrap();
+    assert_eq!(b, [0xbd; BLOCK]);
+}
+
+#[test]
 fn crash_reentry_and_exclusive_write_trace() {
     let (m, mut d) = Manifest::fixture();
     let mut replay = SimDisk::from_image(d.image().to_vec());

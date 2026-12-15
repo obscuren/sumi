@@ -1,4 +1,25 @@
-# Kura Stage 5 B–J · Disk layout and ownership
+# Kura Stage 5 B–K · Disk layout and ownership
+
+## K extensions
+
+Read-only compatibility bit 64 covers these pool rows. All integers
+are little endian. Unfamiliar layouts fail closed.
+
+* Type 31, key (birth, address), stores a volume number (8), full
+  block pointer (96) and one or more inclusive (first, last) u64 pairs.
+  An open tail ends at u64::MAX. Retirement independently bounds it.
+  The checker matches full pointer identity and exact reachability.
+  A special tagged retention entry represents a rewritten node born in
+  the same publication that put it in history. Ordinary entries still
+  require birth strictly before retirement.
+* Type 34, key (volume, snapshot number), stores current GUID (16),
+  actor (4), UTC nanoseconds (8), operation ID (16), relative path digest
+  (32), and rewrite count (4). Update on rewrite and remove with the
+  last snapshot row. Only the latest rewrite is detailed.
+* [Guard and manifest layout](2026-12-15-sumi-kura-purge-recovery.md)
+  covers activation, slot replacement and final clearance.
+
+## Earlier layout
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)

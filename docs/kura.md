@@ -78,9 +78,34 @@ was pending, inspect the current state before trying again.
 
 Review each cleanup result. An earlier path may succeed even if a later
 path fails. A path that is too large to preview safely is refused. Owner
-notices can appear again if a delivery acknowledgement is lost. No
-command here guarantees erasure. **Purge is disabled** pending the
-[separate recovery proof](superpowers/specs/2026-12-15-sumi-kura-purge-recovery.md).
+notices can appear again if a delivery acknowledgement is lost. Cleanup preserves saved history.
+
+## Permanently removing a path
+
+`kura purge --list DIR` lists readable names in that directory's saved
+versions. `kura purge PATH` considers **every incarnation of the name**
+and its descendants on the same home or data volume, even when deleted.
+It permanently removes them from live and saved trees. Affected points
+keep their labels and times but receive new GUIDs. `kura snap --list`
+and `--info` report their rewrite count and most recent actor, UTC
+nanoseconds and operation ID.
+
+**All users lose their entire pre-purge crash rewind window.** The
+one-use administrator decision names this loss, the path, owners, save
+count, commit range and shared block count. Answering No is the default.
+`-f` skips only the local question. A warning too long to display in
+full is refused. Close history readers first. Holds, protected points,
+unresolved work, inconsistent replicas, insufficient space, quota or a
+stale decision can prevent the operation. Current bounds include a
+512 MiB partition and 32,768 inspected keys across recoverable views.
+
+Kura overwrites and verifies identified exclusive physical blocks.
+Other names sharing storage keep their data. This cannot erase private
+copies, earlier unidentifiable free space, logs, backups or sectors a
+device remapped. After interrupted publication, restart normally to let
+the boot owner finish the recorded operation. If validation fails, keep
+the image intact. Never clear a maintenance record by hand. See the
+[recovery protocol](superpowers/specs/2026-12-15-sumi-kura-purge-recovery.md).
 
 ## Removing a user
 

@@ -1274,7 +1274,12 @@ fn kura_prepare(
         &[],
         &mut b,
         &mut [],
-        deadline_after(CALL_NS),
+        // The purge inventory verifies every kept root before approval.
+        deadline_after(if request.op == sumi_proto::kura::Op::Purge {
+            HOMES_NS
+        } else {
+            CALL_NS
+        }),
     )
     .map_err(|_| UNAVAILABLE)?;
     let bytes = b.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;

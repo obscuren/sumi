@@ -25,7 +25,13 @@ pub const CLONE_RO: u64 = 8;
 pub const POLICY_RO: u64 = 16;
 pub const TIME_RO: u64 = 32;
 pub const TY_STAGE: u8 = 25;
-pub const HISTORY_BITS: u64 = HISTORY_RO | SNAPSHOT_RO | WORK_RO | CLONE_RO | POLICY_RO | TIME_RO;
+pub const HISTORY_BITS: u64 = HISTORY_RO
+    | SNAPSHOT_RO
+    | WORK_RO
+    | CLONE_RO
+    | POLICY_RO
+    | TIME_RO
+    | crate::snapshot::spans::PURGE_RO;
 pub const TY_REMOVAL: u8 = 23;
 pub const TY_RANGE: u8 = 24;
 pub const TY_SET: u8 = 21;
@@ -141,7 +147,7 @@ impl Snapshot {
         }
         let holds = rd32(v, 4);
         let drain = match v[1] {
-            0 if super::all_zero(&v[272..320]) && extent(&root) && root.birth <= cut => {
+            0 if super::all_zero(&v[272..320]) && extent(&root) => {
                 node_ptr_ok(&root, None)?;
                 None
             }
@@ -159,7 +165,7 @@ impl Snapshot {
                     None
                 } else {
                     let k = Key::decode(v[288..305].try_into().map_err(|_| BAD)?);
-                    if k.ty != TY_RETAINED || k.obj == 0 || k.obj > cut || k.off == 0 {
+                    if k.ty != TY_RETAINED || k.obj == 0 || k.off == 0 {
                         return Err(BAD);
                     }
                     Some(k)
@@ -234,7 +240,12 @@ pub struct Retained {
 }
 impl Retained {
     pub fn decode(key: Key, value: &[u8]) -> Result<Self, DamageKind> {
-        let v: &[u8; 120] = value.try_into().map_err(|_| BAD)?;
+        let (v, tag) = value.split_first_chunk::<120>().ok_or(BAD)?;
+        let rewritten = match tag {
+            [] => false,
+            [1] => true,
+            _ => return Err(BAD),
+        };
         let ptr = crate::space::decode_ptr(&v[24..])?;
         let retired = rd64(v, 16);
         let owner = v[..16].try_into().map_err(|_| BAD)?;
@@ -242,7 +253,9 @@ impl Retained {
             || key.obj != ptr.birth
             || key.off != ptr.addr
             || !extent(&ptr)
-            || retired <= ptr.birth
+            || retired < ptr.birth
+            || rewritten != (retired == ptr.birth)
+            || rewritten && ptr.kind == KIND_DATA
             || owner == [0; 16]
         {
             return Err(BAD);
@@ -252,6 +265,19 @@ impl Retained {
             retired,
             ptr,
         })
+    }
+    // Only the purge writer can create metadata born at the generation
+    // of its own retirement. Keep the ordinary codec strictly increasing.
+    pub(crate) fn for_list(self, key: Key) -> Result<Vec<u8>, DamageKind> {
+        if self.retired != self.ptr.birth {
+            return Ok(self.encode(key)?.to_vec());
+        }
+        let mut v = self.owner.to_vec();
+        v.extend_from_slice(&self.retired.to_le_bytes());
+        v.extend_from_slice(&crate::space::encode_ptr(&self.ptr));
+        v.push(1);
+        Self::decode(key, &v)?;
+        Ok(v)
     }
     pub fn encode(self, key: Key) -> Result<[u8; 120], DamageKind> {
         let mut v = [0; 120];

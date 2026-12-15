@@ -48,12 +48,11 @@ The private control service publishes bounded events and owner notices.
 rescan after a service restart. Both the Kura boot and the model exercise
 client death during a staged copy.
 
-- Keep destructive purge unavailable. Resolve the saved-membership,
-  quarantine, durable authority and replay issues in the
-  [K review](../specs/2026-12-15-sumi-kura-purge-recovery.md). Retain
-  Stage 5's open status until destructive recovery has passed end to end.
-- Review the [Stage 5 M design](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
-  before implementing `kura restore PATH`. Complete its [acceptance plan](2026-12-15-sumi-kura-stage5-m-restore-plan.md)
+- Preserve the exact cut memberships, quarantine, approval and replay
+  checks in the [K review](../specs/2026-12-15-sumi-kura-purge-recovery.md).
+  Neither repair nor rescue may circumvent an active maintenance fence.
+- Follow the [Stage 5 M design](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
+  for `kura restore PATH`. Complete its [acceptance plan](2026-12-15-sumi-kura-stage5-m-restore-plan.md)
   and the subsequent thorough KuraFS review before Stage 6. Keep the
   long fault and pressure suites opt-in.
 - File `READ` has no general page cache. Executable versions keep their

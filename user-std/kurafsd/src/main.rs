@@ -188,8 +188,20 @@ mod program {
             }
             Err(e) => return Err((NoPool::Gpt(e), format!("partition table: {e:?}"))),
         };
-        let part = Partition::new(disk, start, len)
+        let mut part = Partition::new(disk, start, len)
             .map_err(|e| (NoPool::Partition, format!("Kura partition: {e:?}")))?;
+        // A malformed maintenance sector must keep the original open error
+        // and its address. Never continue a failed recovery via a normal open.
+        if let Err(e) = sumi_kurafs::purge::resume(&mut part) {
+            let why = Pool::open(&mut part, Mode::ReadOnly).err();
+            if let Some(why) = why {
+                return Err((NoPool::Open(why), format!("pool: {why:?}")));
+            }
+            return Err((
+                NoPool::Disk,
+                format!("pool: maintenance recovery refused: {e:?}"),
+            ));
+        }
         Pool::open(part, Mode::ReadWrite).map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
     }
 

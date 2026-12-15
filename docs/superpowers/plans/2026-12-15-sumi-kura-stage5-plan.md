@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–J verified · K open · L verified except purge · M.1 in review**
+**15 December 2026 · A–K verified · L mixed run next · M.1 approved**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -792,19 +792,19 @@ A fault that makes the state unknowable must block destructive progress.
 | Wipe complete, stale work roots possible | Remove replay paths before reuse | Returning addresses to ordinary allocation |
 | Completion durable, reply lost | Query completion by operation ID | Reapplying purge to a replacement at that name |
 
-- [ ] Implement preview, authority, survivor walk and staged rewrite first.
+- [x] Implement preview, authority, survivor walk and staged rewrite first.
   Compare candidate targets to independent physical address sets. Include
   deleted-only paths, kept-only bytes, different historical owners, hidden
   siblings, inline data in shared leaves, duplicate metadata, clones,
   non-contiguous holders, pending ranges, held points and new GUIDs. Test
   that owning the file and passing `-f` cannot authorise discarding other
   users' rewind history. Verify unaffected data remains unchanged.
-- [ ] Exercise the transition table with a write-recording simulated disk.
+- [x] Exercise the transition table with a write-recording simulated disk.
   Reject any write outside the permitted work or exclusive ranges. Cut on
   every fence copy, flush, readback and progress update. Inject permanent
   refusal, blind slots and a second failure during restart. Try guest mount,
   host refresh, check and every rewind position at each stage.
-- [ ] Inspect raw targeted sectors for zeroes **before reuse** and compare
+- [x] Inspect raw targeted sectors for zeroes **before reuse** and compare
   survivors byte-for-byte. Then force reuse, reboot and test that no stale
   cursor can wipe the new owner. Confirm the trace and owner-visible result
   survive reply loss. Repeat on an isolated guest disk.
@@ -813,7 +813,7 @@ A fault that makes the state unknowable must block destructive progress.
 erasure and no success before the last required flush. Any unproven case
 keeps the command disabled and the milestone open.
 
-### K verification checkpoint · 15 December 2026
+### Historical K checkpoint · 15 December 2026
 
 **Open, destructive interface disabled.** Based on J (`3749a01a`).
 The [separate recovery review](../specs/2026-12-15-sumi-kura-purge-recovery.md)
@@ -861,6 +861,32 @@ new audit and nonce records, proof across interruption of the full
 operation and guest erasure tests. Do not mark K or Stage 5 complete.
 Run independent L qualification with the command gated off.
 
+### K completion · 16 December 2026
+
+The [recovery protocol](../specs/2026-12-15-sumi-kura-purge-recovery.md)
+supersedes the checkpoint above. The three-cut test now executes the
+real rewrite, reopens, retires the shared extent, transfers its charge,
+drains and deletes all points. Active readers and holds block admission.
+Released holds remain consumed after GUID replacement. Scope is limited
+to authorised home and data trees. Every operation requires a fresh
+administrator decision about the pool-wide rewind loss.
+
+The ten purge tests include a real inline and extent replacement,
+interruption after each recorded step with a second interrupted recovery,
+damaged manifest refusal without writes, raw zeroes before reuse, a new
+file at the old name and exhaustive slot-sector model checks. The serving
+test covers wrong caller, stale approval and idempotent reply loss.
+Release host suites passed 259 engine and 81 serving cases, with eight
+long cases opt-in. Protocol, policy, management CLI, privd and 238 xtask
+checks passed. Strict Clippy on engine and serving used `--no-deps`.
+
+A disposable two-boot `login-persist` run exercises the password box even
+with `-f`, visible history listing, live and saved deletion, raw image
+marker absence, persisted trace and full offline check. Early guest
+failures found an insufficient planning timeout, unrelated seed clone
+work and an oversized approval. The service now allows time for the
+full census, scopes job checks and refuses any warning it cannot display.
+
 ## L · Combined qualification and handoff
 
 - [ ] Extend random model runs with mixed create, write, rename, clone,
@@ -890,7 +916,7 @@ Run independent L qualification with the command gated off.
 
 ### L qualification record · 15 December 2026
 
-**Independent checks only.** This run starts at K checkpoint `5b37c1b7`.
+**Historical independent checks only.** This run starts at K checkpoint `5b37c1b7`.
 Purge remains unavailable. There is no successful end-to-end purge or
 mixed purge run. Keep its blockers above visible through Stage 6.
 
@@ -1120,12 +1146,11 @@ The owner moved `kura restore PATH` into Stage 5 after L's independent
 qualification. See the [formal design and terminal examples](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
 and [M.1–M.7 implementation and acceptance plan](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
 
-- [ ] Review M.1 before implementing recovery. The design is proposed.
+- [x] M.1 reviewed. Proceed after K and L under the 16 December instruction.
 - [ ] Complete history, browser, file and folder transactions, scripting,
   fault injection, real terminal tests and operator guidance in M.2–M.7.
 - [ ] Conduct the thorough KuraFS review after M and before Stage 6.
 
-**Stage 5 completion requires passing evidence for A–M.** K's purge
-proof and L's mixed purge run remain open independently of M. Scrub,
+**Stage 5 completion requires passing evidence for A–M.** L's mixed purge run follows the K proof. Scrub,
 repair, `kura status` and independent rescue boot require a separate
 Stage 6 design and plan.

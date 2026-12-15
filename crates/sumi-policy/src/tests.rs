@@ -71,6 +71,7 @@ fn parse_shipped_policy() {
             ("kura.quota", None, Some("admin"), true, 0),
             ("kura.volume", None, Some("admin"), true, 0),
             ("kura.clean", None, Some("admin"), true, 0),
+            ("kura.purge", None, Some("admin"), true, 0),
             ("accounts.groups", None, Some("admin"), true, 0),
             ("run-as-root", None, Some("admin"), true, 5 * MINUTE),
             // Phase 7.6 (spec §5.4): `ps -a`, remembered as `run-as-root` (ruling 76-C7).

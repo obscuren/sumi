@@ -88,6 +88,7 @@ pub enum Op {
     Remove,
     Clean,
     Trim,
+    Purge,
 }
 impl Op {
     pub fn action(self) -> &'static str {
@@ -96,6 +97,7 @@ impl Op {
             Self::Save | Self::Drop | Self::Points | Self::Info => "kura.snap",
             Self::Quota => "kura.quota",
             Self::Clean | Self::Trim => "kura.clean",
+            Self::Purge => "kura.purge",
             _ => "kura.volume",
         }
     }
@@ -120,10 +122,11 @@ impl Op {
             Self::Remove => "remove",
             Self::Clean => "clean",
             Self::Trim => "trim",
+            Self::Purge => "purge",
         }
     }
 }
-const OPS: [Op; 13] = [
+const OPS: [Op; 14] = [
     Op::Usage,
     Op::Volumes,
     Op::Points,
@@ -137,6 +140,7 @@ const OPS: [Op; 13] = [
     Op::Remove,
     Op::Clean,
     Op::Trim,
+    Op::Purge,
 ];
 
 /// Exclusive UTC midnight. Reject dates which cannot fit the disk clock.
@@ -254,9 +258,9 @@ impl Request {
     pub fn validate(&self) -> Result<(), Status> {
         use Op::*;
         let vol = &self.volume;
-        if (self.op == Clean && (!clean_path(vol) || self.value != 0))
+        if (matches!(self.op, Clean | Purge) && (!clean_path(vol) || self.value != 0))
             || (self.op == Trim && (cutoff(self.value).is_err() || !vol.starts_with("home/")))
-            || (self.op != Clean
+            || (!matches!(self.op, Clean | Purge)
                 && !vol.is_empty()
                 && (vol.len() > 64 || !vol.split('/').all(component)))
             || (!self.label.is_empty() && (self.op != Save || !component(&self.label)))
@@ -461,6 +465,7 @@ pub enum Row {
         holds: u32,
         unique: u64,
         removed: bool,
+        trace: String,
     },
     Applied {
         id: Id,
@@ -529,6 +534,7 @@ impl<'a> Body<'a> for Page {
                 holds,
                 unique,
                 removed,
+                trace,
             } => {
                 w.u8(2)?;
                 w.str8(name, 128)?;
@@ -538,7 +544,8 @@ impl<'a> Body<'a> for Page {
                 w.u64(*cut)?;
                 w.u32(*holds)?;
                 w.u64(*unique)?;
-                w.bool(*removed)
+                w.bool(*removed)?;
+                w.str8(trace, 160)
             }
             Row::Applied { id, commit } => {
                 w.u8(3)?;
@@ -599,6 +606,7 @@ impl<'a> Body<'a> for Page {
                 holds: r.u32()?,
                 unique: r.u64()?,
                 removed: r.bool()?,
+                trace: r.str8(160)?.into(),
             },
             3 => Row::Applied {
                 id: id(r)?,

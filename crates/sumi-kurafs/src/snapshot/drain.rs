@@ -309,7 +309,7 @@ impl<D: Disk> Pool<D> {
         let mut unique_to = None;
         let v = point.volume.0;
         for (&row, s) in self.history.catalogue.rows.range((v, 0)..=(v, u64::MAX)) {
-            if !(ptr.birth..entry.retired).contains(&s.cut) {
+            if !self.history.catalogue.holds(v, ptr, s.cut, entry.retired) {
                 continue;
             }
             if s.drain.is_none() {
@@ -508,6 +508,7 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
     fn drop_snapshot(&mut self, row: Row) -> Result<(), Error> {
+        self.remove_trace(row)?;
         self.pool_tree
             .remove(&mut self.cache, &mut self.store, &key(row))?
             .ok_or(Error::Invalid)?;
@@ -659,27 +660,29 @@ impl<D: Disk> Pool<D> {
         let bad = damaged(source.addr, DamageKind::Tree);
         let last = batch.items.last().ok_or(bad)?.0;
         let mut s = self.history.catalogue.rows.get(&row).ok_or(bad)?.clone();
-        let older = self
-            .history
-            .catalogue
-            .rows
-            .range((row.0, 0)..row)
-            .rfind(|(_, s)| s.drain.is_none())
-            .map(|(&r, s)| (r, s.clone()));
+
         for (k, v) in batch.items {
             let e = Retained::decode(k, &v).map_err(|_| bad)?;
             if d.cursor.is_some_and(|cursor| k <= cursor)
                 || e.owner != s.guid
-                || e.ptr.birth > s.cut
+                || !self.history.catalogue.holds(row.0, e.ptr, s.cut, e.retired)
                 || e.retired <= s.cut
                 || e.retired >= n
             {
                 return Err(bad);
             }
+            let older = self
+                .history
+                .catalogue
+                .rows
+                .range((row.0, 0)..row)
+                .rfind(|(_, x)| {
+                    x.drain.is_none()
+                        && self.history.catalogue.holds(row.0, e.ptr, x.cut, e.retired)
+                })
+                .map(|(&r, x)| (r, x.clone()));
             match &older {
-                Some((r, prior)) if prior.cut >= e.ptr.birth => {
-                    self.retain_on(*r, prior, e.ptr, e.retired)?
-                }
+                Some((r, prior)) => self.retain_on(*r, prior, e.ptr, e.retired)?,
                 _ => self.retire(e.ptr, n, false)?,
             }
         }

@@ -93,6 +93,35 @@ impl<D: Disk> Pool<D> {
     pub fn busy_volume(&self, v: VolId) -> bool {
         self.changing_membership(v) || self.has_history(v)
     }
+    pub(crate) fn bind_result(
+        &mut self,
+        op: Guid,
+        principal: u64,
+        args: &[u8],
+        id: Guid,
+    ) -> Result<(), Error> {
+        let key = binding_key(TY_RESULT, op);
+        if key.obj != self.last
+            || key.off == 0
+            || key.obj == 0
+            || id == [0; 16]
+            || self.history.records.results.contains_key(&op)
+            || self.history.submitting.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        self.history.submitting = Some((
+            op,
+            Receipt {
+                hash: digest_request(principal, args),
+                result: Outcome {
+                    id,
+                    commit: self.next_commit()?,
+                },
+            },
+        ));
+        Ok(())
+    }
     pub fn apply_management(
         &mut self,
         op: Guid,

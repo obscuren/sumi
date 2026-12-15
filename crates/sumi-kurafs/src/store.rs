@@ -96,6 +96,12 @@ impl<D: Disk> Store<D> {
         &mut self.alloc
     }
 
+    pub(crate) fn detach(self) -> (Alloc, Vec<Event>, bool) {
+        (self.alloc, self.events, self.read_only)
+    }
+    pub(crate) fn attach(&mut self, state: (Alloc, Vec<Event>, bool)) {
+        (self.alloc, self.events, self.read_only) = state;
+    }
     #[cfg(test)]
     pub(crate) fn disk(&self) -> &D {
         &self.disk

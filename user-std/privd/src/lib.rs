@@ -122,12 +122,11 @@ impl Wanted {
     /// `BAD_MESSAGE` for a target that action cannot have.
     pub fn from_request(action: &str, target: &str) -> Result<Wanted, Status> {
         match action {
-            "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" | "kura.clean" => {
-                Ok(Self::Kura {
-                    request: sumi_proto::kura::Request::from_target(action, target)?,
-                    pid: 0,
-                })
-            }
+            "kura.snap" | "kura.volume" | "kura.quota" | "kura.usage" | "kura.clean"
+            | "kura.purge" => Ok(Self::Kura {
+                request: sumi_proto::kura::Request::from_target(action, target)?,
+                pid: 0,
+            }),
             sumi_proto::privilege::SYSTEM_POWER => match target {
                 "shutdown" => Ok(Wanted::Power { restart: false }),
                 "reboot" => Ok(Wanted::Power { restart: true }),

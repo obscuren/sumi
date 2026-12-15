@@ -4610,6 +4610,16 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
     qemu::Step::Expect { tag: "checker", text: "-sample-" },
     qemu::Step::Type("cp .versions/*-sample-*/note restored; cat restored > /tmp/kr.out\n"),
     qemu::Step::Expect { tag: "checker", text: "kr.out: original" },
+    qemu::Step::Type("echo k-purge-only-92''ab > expired; kura snap erased > /tmp/ke.out 2>&1\n"),
+    qemu::Step::Expect { tag: "checker", text: "ke.out: committed" },
+    qemu::Step::Type("kura purge --list . > /tmp/kpl.out 2>&1\n"),
+    qemu::Step::Expect { tag: "checker", text: "kpl.out: \"expired\"" },
+    qemu::Step::Type("kura purge -f expired > /tmp/kp.out 2>&1\n"),
+    qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect { tag: "checker", text: "kp.out: committed" },
+    qemu::Step::Type("test ! -e expired && test ! -e .versions/*-erased-*/expired && echo purged > /tmp/kpe.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "kpe.out: purged" },
     qemu::Step::Type("mkdir old; echo expired > old/temp; kura clean old absent > /tmp/kc.out 2>&1\n"),
     qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
     qemu::Step::Type("sumi-test-password\n"),
@@ -4705,6 +4715,10 @@ const LOGIN_PERSIST_WAIT_MS: u64 = 6000;
 /// the first boot made is there. Run after [`FUDE_LOGIN`] with its two lines on the accounts
 /// and the homes changed ([`login_persist_boot_script`]).
 const LOGIN_PERSIST_2: &[qemu::Step] = &[
+    qemu::Step::Type("kura snap --list > /tmp/ktr.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "purges 1 last uid" },
+    qemu::Step::Type("test ! -e ~/expired && test ! -e ~/.versions/*-erased-*/expired && echo retained > /tmp/kpe2.out\n"),
+    qemu::Step::Expect { tag: "checker", text: "kpe2.out: retained" },
     qemu::Step::Type("cat ~/restored > /tmp/kr2.out\n"),
     qemu::Step::Expect { tag: "checker", text: "kr2.out: original" },
     qemu::Step::Type("kura usage > /tmp/ku.out\n"),
@@ -4792,6 +4806,25 @@ fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), S
             FUDE_BOOT_TIMEOUT,
         )
         .map_err(|e| format!("{which}: {e}"))?;
+        // The shell types a split literal. Only the test file should ever
+        // contain this contiguous marker, including inline metadata copies.
+        use std::io::Read;
+        let mut disk = std::fs::File::open(place.root.join(&place.files.disk))
+            .map_err(|e| e.to_string())?;
+        let needle = b"k-purge-only-92ab";
+        let mut buf = vec![0; 1024 * 1024];
+        let mut keep = 0;
+        loop {
+            let n = disk.read(&mut buf[keep..]).map_err(|e| e.to_string())?;
+            if n == 0 { break; }
+            let bytes = &buf[..keep + n];
+            if bytes.iter().enumerate().any(|(i, b)| *b == needle[0] && bytes[i..].starts_with(needle)) {
+                return Err(format!("{which}: purged data still on disk"));
+            }
+            keep = bytes.len().min(needle.len() - 1);
+            let start = bytes.len() - keep;
+            buf.copy_within(start..start + keep, 0);
+        }
     }
     let disk = place.root.join(&place.files.disk);
     match kura::check_image(&disk) {

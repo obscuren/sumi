@@ -250,7 +250,8 @@ pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO
     | WORK_RO
     | CLONE_RO
     | crate::format::history::POLICY_RO
-    | crate::format::history::TIME_RO;
+    | crate::format::history::TIME_RO
+    | crate::snapshot::spans::PURGE_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -339,7 +340,7 @@ pub struct Pool<D: Disk> {
     pend_synced: usize,
     /// Chunks whose bitmap the commit being written writes (or deletes).
     dirty_chunks: BTreeSet<u64>,
-    failed: bool,
+    pub(crate) failed: bool,
     /// The last keep shortening did not reach the disk: the next commit tries again (R26).
     shorten_due: bool,
     /// The bitmaps were rebuilt since the last commit (check.rs), with the metadata blocks
@@ -438,7 +439,7 @@ fn walk_strict<D: Disk>(
 
 /// A missing or unreadable label can be recovered from its twin. Two
 /// checksum-valid labels must agree before the pool can be opened.
-fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
+pub(crate) fn read_label<D: Disk>(disk: &mut D) -> Result<Label, OpenError> {
     let blocks = disk.size() / BLOCK as u64;
     if blocks == 0 {
         return Err(OpenError::NotKura);
@@ -784,6 +785,16 @@ impl<D: Disk> Pool<D> {
                             {
                                 records.load_time(*k, v, slot.commit).map_err(w)?
                             }
+                            crate::snapshot::spans::TY_TRACE
+                                if slot.ro_compat & crate::snapshot::spans::PURGE_RO != 0 =>
+                            {
+                                history.add_trace(*k, v).map_err(w)?
+                            }
+                            crate::snapshot::spans::TY_SPAN
+                                if slot.ro_compat & crate::snapshot::spans::PURGE_RO != 0 =>
+                            {
+                                history.add_span(*k, v, slot.commit).map_err(w)?
+                            }
                             crate::snapshot::TY_RESULT
                                 if slot.ro_compat & crate::format::history::POLICY_RO != 0 =>
                             {
@@ -1121,6 +1132,86 @@ impl<D: Disk> Pool<D> {
     }
 
     /// Whether the pool may change: `Failed` when it failed, `ReadOnly` when read-only.
+    // Destruction is complete. Reopen through the same checked path as
+    // boot, moving the freshly reconstructed state onto the original disk.
+    pub(crate) fn reload(&mut self, expected: u64) -> Result<(), Error> {
+        self.failed = true;
+        let fresh =
+            Pool::open(self.store.disk_mut(), Mode::ReadWrite).map_err(|_| Error::Failed)?;
+        if fresh.last != expected {
+            return Err(Error::Failed);
+        }
+        let Pool {
+            store,
+            policy,
+            cache,
+            chunk_tree,
+            pool_tree,
+            vols,
+            history,
+            label,
+            mode,
+            ring,
+            last,
+            last_slot,
+            time,
+            clock,
+            next,
+            compat,
+            ro_compat,
+            devices,
+            chunk_items,
+            pend_items,
+            freed_lists,
+            pend_new,
+            pend_synced,
+            dirty_chunks,
+            failed,
+            shorten_due,
+            space_rebuilt,
+            freed_pages,
+            unread_bitmaps,
+            events,
+            #[cfg(test)]
+            fallbacks,
+        } = fresh;
+        let state = store.detach();
+        self.store.attach(state);
+        self.policy = policy;
+        self.cache = cache;
+        self.chunk_tree = chunk_tree;
+        self.pool_tree = pool_tree;
+        self.vols = vols;
+        self.history = history;
+        self.label = label;
+        self.mode = mode;
+        self.ring = ring;
+        self.last = last;
+        self.last_slot = last_slot;
+        self.time = time;
+        self.clock = clock;
+        self.next = next;
+        self.compat = compat;
+        self.ro_compat = ro_compat;
+        self.devices = devices;
+        self.chunk_items = chunk_items;
+        self.pend_items = pend_items;
+        self.freed_lists = freed_lists;
+        self.pend_new = pend_new;
+        self.pend_synced = pend_synced;
+        self.dirty_chunks = dirty_chunks;
+        self.failed = failed;
+        self.shorten_due = shorten_due;
+        self.space_rebuilt = space_rebuilt;
+        self.freed_pages = freed_pages;
+        self.unread_bitmaps = unread_bitmaps;
+        self.events = events;
+        #[cfg(test)]
+        {
+            self.fallbacks = fallbacks;
+        }
+        Ok(())
+    }
     pub(crate) fn writable(&self) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Failed);
@@ -1481,6 +1572,7 @@ impl<D: Disk> Pool<D> {
     /// the metadata phase wrote: the volume phase allocates with the log off, so that is a bug
     /// (`Invalid`).
     pub(crate) fn retire(&mut self, p: BlockPtr, n: u64, wipe: bool) -> Result<(), Error> {
+        self.forget_span(p)?;
         if self.store.space().is_logged(p.addr, p.blocks) {
             if wipe {
                 return Err(Error::Invalid);

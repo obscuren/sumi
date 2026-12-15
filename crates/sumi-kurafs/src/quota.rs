@@ -79,10 +79,9 @@ pub struct Capacity {
 }
 
 /// Purge can leave gaps in the saved membership of a pointer. Ranges
-/// are inclusive cut numbers, canonical and disjoint. Until the separate
-/// purge format is authorised ordinary on-disk lists only carry one range.
+/// are inclusive cut numbers, canonical and disjoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Membership(Vec<(u64, u64)>);
+pub struct Membership(pub(crate) Vec<(u64, u64)>);
 impl Membership {
     pub fn new(ranges: &[(u64, u64)]) -> Result<Self, Error> {
         if ranges.is_empty()
@@ -175,6 +174,9 @@ pub(crate) struct Trial<'a> {
     writes: BTreeMap<u64, Vec<u8>>,
 }
 impl<'a> Trial<'a> {
+    pub(crate) fn into_writes(self) -> BTreeMap<u64, Vec<u8>> {
+        self.writes
+    }
     pub(crate) fn new(disk: &'a mut dyn Disk) -> Self {
         Self {
             disk,
@@ -327,6 +329,8 @@ impl<D: Disk> Pool<D> {
         u.live = u.live.checked_sub(duplicates).ok_or(Error::Invalid)?;
         let mut cuts = Cuts::default();
         let mut sums = BTreeMap::<(u64, u64), u64>::new();
+        let mut exceptional = Vec::new();
+        let catalogue = &self.history.catalogue;
         for (&(_, number), s) in self
             .history
             .catalogue
@@ -358,8 +362,12 @@ impl<D: Disk> Pool<D> {
                     if let Node::Leaf { items, .. } = node.ok_or(bad)? {
                         for (k, b) in items {
                             let e = Retained::decode(*k, b).map_err(|_| bad)?;
-                            if e.owner != s.guid || e.retired <= e.ptr.birth {
+                            if e.owner != s.guid || !catalogue.holds(v.0, e.ptr, s.cut, e.retired) {
                                 return Err(bad);
+                            }
+                            if let Some(span) = catalogue.spans.get(&e.ptr.addr) {
+                                exceptional.push((&span.cuts, e.retired, bytes(e.ptr)));
+                                continue;
                             }
                             let sum = sums.entry((e.ptr.birth, e.retired - 1)).or_default();
                             *sum = sum.checked_add(bytes(e.ptr)).ok_or(bad)?;
@@ -368,6 +376,15 @@ impl<D: Disk> Pool<D> {
                     Ok(())
                 },
             )?;
+        }
+        for (span, retired, n) in exceptional {
+            let intervals: Vec<_> = span
+                .0
+                .iter()
+                .filter(|(lo, _)| *lo < retired)
+                .map(|&(lo, hi)| (lo, hi.min(retired - 1)))
+                .collect();
+            cuts.account(&intervals, n, &mut u);
         }
         for (interval, n) in sums {
             cuts.account(&[interval], n, &mut u);

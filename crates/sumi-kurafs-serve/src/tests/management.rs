@@ -31,6 +31,41 @@ fn change(fs: &Fs<SimDisk>, op: Op, vol: &str) -> Request {
     q
 }
 #[test]
+fn purge_is_privileged_stale_safe_and_replayable() {
+    let World { mut fs, .. } = world();
+    let d = fs.volume_root("home/test").unwrap();
+    put(&mut fs, d, "old", &test(), b"secret").unwrap();
+    fs.commit(NOW).unwrap();
+    let save = change(&fs, Op::Save, "");
+    fs.personal(1000, &save, NOW).unwrap();
+    let q = change(&fs, Op::Purge, "/home/test/old");
+    assert!(fs.personal(1000, &q, NOW).is_err());
+    let a = fs.prepare(grant(&q), NOW, 0).unwrap();
+    assert!(a.preview().0.contains("ALL users"));
+    put(&mut fs, d, "side", &test(), b"outside").unwrap();
+    assert_eq!(fs.consume(a, &stamp(), &q, NOW, 1), Err(BUSY));
+    fs.commit(NOW).unwrap();
+    let q = change(&fs, Op::Purge, "/home/test/old");
+    let a = fs.prepare(grant(&q), NOW, 2).unwrap();
+    let mut thief = stamp();
+    thief.pid += 1;
+    assert!(fs.consume(a, &thief, &q, NOW, 3).is_err());
+    let a = fs.prepare(grant(&q), NOW, 4).unwrap();
+    let answer = fs.consume(a, &stamp(), &q, NOW, 5).unwrap();
+    let mut fs = reopen(fs);
+    assert!(fs.lookup(d, "old", &test()).is_err());
+    assert!(fs.lookup(d, "side", &test()).is_ok());
+    assert_eq!(
+        fs.pool().notice(1000).unwrap().reason,
+        sumi_kurafs::Reason::Purge
+    );
+    put(&mut fs, d, "old", &test(), b"new").unwrap();
+    fs.commit(NOW).unwrap();
+    let a = fs.prepare(grant(&q), NOW, 6).unwrap();
+    assert_eq!(fs.consume(a, &stamp(), &q, NOW, 7).unwrap(), answer);
+    assert!(fs.lookup(d, "old", &test()).is_ok());
+}
+#[test]
 fn approved_live_clean_is_exact_even_after_a_lost_reply() {
     let World { mut fs, .. } = world();
     let d = fs.volume_root("home/test").unwrap();

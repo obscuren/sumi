@@ -1233,6 +1233,8 @@ impl<D: Disk> Pool<D> {
 /// are walked separately, so a list cannot certify its own reachability.
 #[derive(Default, Clone)]
 pub(crate) struct Catalogue {
+    pub(crate) traces: BTreeMap<(u64, u64), crate::snapshot::spans::Trace>,
+    pub(crate) spans: BTreeMap<u64, crate::snapshot::spans::Exception>,
     pub(crate) rows: BTreeMap<(u64, u64), crate::format::history::Snapshot>,
 }
 
@@ -1257,6 +1259,13 @@ impl Catalogue {
         let bad = DamageKind::Decode;
         let mut guids = BTreeSet::new();
         let mut sets = BTreeMap::new();
+        if self
+            .traces
+            .iter()
+            .any(|(row, t)| self.rows.get(row).is_none_or(|s| s.guid != t.guid))
+        {
+            return Err(bad);
+        }
         // validate_work checks the shared admission of same-volume removals.
         let mut operations = BTreeSet::new();
         let mut reserved = 0u64;
@@ -1268,6 +1277,11 @@ impl Catalogue {
                 || s.volume != v.uuid
                 || number >= v.room.next_snapshot
                 || !(v.created..=commit).contains(&s.cut)
+                || s.root.birth > commit
+                || s.drain.is_none() && !self.holds(id, s.root, s.cut, u64::MAX)
+                || s.drain
+                    .and_then(|d| d.cursor)
+                    .is_some_and(|k| k.obj > commit)
                 || s.list.birth > commit
                 || !guids.insert(s.guid)
                 || previous.insert(id, s.cut).is_some_and(|c| c >= s.cut)

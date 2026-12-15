@@ -24,6 +24,8 @@ fn size(s: &str) -> Option<u64> {
 enum Command {
     Manage(Request),
     Paths(Vec<String>),
+    Purge(String, bool),
+    PurgeList(String),
     Versions(String),
 }
 fn managed(s: &str) -> String {
@@ -37,6 +39,25 @@ fn parse(a: &Parsed) -> Option<Command> {
     let [cmd, tail @ ..] = a.operands.as_slice() else {
         return None;
     };
+    if cmd == "purge" {
+        let [path] = tail else { return None };
+        if path.is_empty()
+            || path.split('/').any(|s| s == ".." || s == ".versions")
+            || ["info", "remove", "warn", "before", "snapshots"]
+                .iter()
+                .any(|k| a.has(k))
+        {
+            return None;
+        }
+        return match (a.has("list"), a.has("force")) {
+            (true, false) => Some(Command::PurgeList(path.clone())),
+            (false, f) => Some(Command::Purge(path.clone(), f)),
+            _ => None,
+        };
+    }
+    if a.has("force") {
+        return None;
+    }
     let flags = ["list", "info", "remove"]
         .iter()
         .filter(|s| a.has(s))
@@ -157,6 +178,8 @@ fn main() -> ExitCode {
         match cmd {
             Command::Manage(q) => drop(q),
             Command::Paths(paths) => drop(paths),
+            Command::Purge(path, force) => drop((path, force)),
+            Command::PurgeList(path) => drop(path),
             Command::Versions(path) => drop(path),
         }
         eprintln!("kura: requires a running Sumi system");
@@ -167,7 +190,7 @@ fn main() -> ExitCode {
 mod guest {
     use super::*;
     use sumi_proto::{
-        BAD_MESSAGE, OK, Status, UNAVAILABLE, dir, from_error,
+        BAD_MESSAGE, BUSY, OK, Status, UNAVAILABLE, dir, from_error,
         header::Header,
         kura::{MAX, Page, Row, VersionPage, Versions},
     };
@@ -217,6 +240,7 @@ mod guest {
                 holds,
                 unique,
                 removed,
+                trace,
             } => {
                 let ty = match kind {
                     1 => "manual",
@@ -229,6 +253,9 @@ mod guest {
                     "{number} {name} {ty} {:032x} cut {cut} holds {holds} unique {unique}{state}",
                     u128::from_be_bytes(guid)
                 );
+                if !trace.is_empty() {
+                    println!("  {trace}");
+                }
             }
             Row::Applied { id, commit } => {
                 println!("committed {commit} {:032x}", u128::from_be_bytes(id))
@@ -248,9 +275,25 @@ mod guest {
             ),
         }
     }
-    fn exchange(h: Handle, msg: &mut [u8], versions: bool) -> Result<Page, Status> {
+    fn exchange(
+        h: Handle,
+        msg: &mut [u8],
+        versions: bool,
+        maintenance: bool,
+    ) -> Result<Page, Status> {
         let mut b = [0; MAX];
-        let reply = call(h, msg, &[], &mut b, &mut [], deadline_after(10_000_000_000));
+        let reply = call(
+            h,
+            msg,
+            &[],
+            &mut b,
+            &mut [],
+            deadline_after(if maintenance {
+                120_000_000_000
+            } else {
+                10_000_000_000
+            }),
+        );
         let _ = handle_close(h);
         let info = reply.map_err(|_| UNAVAILABLE)?;
         let bytes = b.get(..info.bytes as usize).ok_or(BAD_MESSAGE)?;
@@ -276,7 +319,7 @@ mod guest {
         let mut b = [0; MAX];
         let n = q.encode(&mut b)?;
         let (h, _) = ns::open(view, "/home", dir::DIRECTORY, deadline_after(5_000_000_000))?;
-        exchange(h, &mut b[..n], false)
+        exchange(h, &mut b[..n], false, q.op == Op::Purge)
     }
     fn manage(view: Handle, q: &Request) -> Result<Page, Status> {
         let ordinary = unprivileged(view, q);
@@ -287,9 +330,13 @@ mod guest {
                 view,
                 q.op.action(),
                 &q.target(),
-                deadline_after(120_000_000_000),
+                deadline_after(if q.op == Op::Purge {
+                    180_000_000_000
+                } else {
+                    120_000_000_000
+                }),
             )?;
-            return exchange(h, &mut b[..n], false);
+            return exchange(h, &mut b[..n], false, q.op == Op::Purge);
         }
         ordinary
     }
@@ -299,8 +346,62 @@ mod guest {
         let _ = handle_close(view);
         result
     }
+    fn purge_names(path: &str) -> Result<(), Status> {
+        let history = std::path::Path::new(path).join(".versions");
+        let mut names = std::collections::BTreeSet::new();
+        for point in std::fs::read_dir(history).map_err(|_| UNAVAILABLE)? {
+            let dir = point.map_err(|_| UNAVAILABLE)?.path();
+            for entry in std::fs::read_dir(dir).map_err(|_| UNAVAILABLE)? {
+                let item = entry.map_err(|_| UNAVAILABLE)?;
+                // Check the saved entry as this caller, even if its parent is public.
+                if std::fs::File::open(item.path()).is_ok()
+                    || std::fs::read_dir(item.path()).is_ok()
+                {
+                    names.insert(item.file_name());
+                    if names.len() > 4096 {
+                        return Err(BUSY);
+                    }
+                }
+            }
+        }
+        for name in names {
+            println!("{name:?}")
+        }
+        Ok(())
+    }
     fn run_on(view: Handle, cmd: Command) -> Result<(), Status> {
         match cmd {
+            Command::PurgeList(path) => return purge_names(&path),
+            Command::Purge(path, force) => {
+                use std::io::IsTerminal;
+                let absolute = std::path::absolute(path).map_err(|_| BAD_MESSAGE)?;
+                let mut q = Request::new(Op::Purge);
+                q.volume = absolute
+                    .to_str()
+                    .ok_or(BAD_MESSAGE)?
+                    .trim_end_matches('/')
+                    .into();
+                if !sumi_proto::kura::clean_path(&q.volume) {
+                    return Err(BAD_MESSAGE);
+                }
+                if !force {
+                    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                        return Err(BAD_MESSAGE);
+                    }
+                    eprint!(
+                        "Permanently remove {:?} from live and saved trees and discard the whole pool's recovery window? [y/N] ",
+                        q.volume
+                    );
+                    let mut line = String::new();
+                    std::io::stdin()
+                        .read_line(&mut line)
+                        .map_err(|_| UNAVAILABLE)?;
+                    if !matches!(line.trim(), "y" | "Y" | "yes") {
+                        return Err(from_error(sumi_rt::Error::AccessDenied));
+                    }
+                }
+                return run_on(view, Command::Manage(q));
+            }
             Command::Paths(paths) => {
                 let mut failed = None;
                 for path in paths {
@@ -379,7 +480,7 @@ mod guest {
                     let n = v.encode(&mut b)?;
                     let (h, _) =
                         ns::open(view, dir, dir::DIRECTORY, deadline_after(5_000_000_000))?;
-                    let p = exchange(h, &mut b[..n], true)?;
+                    let p = exchange(h, &mut b[..n], true, false)?;
                     show(p.row);
                     if p.next == 0 {
                         break;
@@ -405,6 +506,37 @@ mod tests {
         }
     }
     #[test]
+    fn purge_requires_one_explicit_path() {
+        let parse_line = |s: &str| {
+            KURA.parse(s.split_whitespace().map(str::to_string))
+                .ok()
+                .and_then(|a| parse(&a))
+        };
+        assert!(matches!(
+            parse_line("purge old"),
+            Some(Command::Purge(_, false))
+        ));
+        assert!(matches!(
+            parse_line("purge -f old"),
+            Some(Command::Purge(_, true))
+        ));
+        assert!(matches!(
+            parse_line("purge --list ."),
+            Some(Command::PurgeList(_))
+        ));
+        for args in [
+            "purge",
+            "purge -f --list x",
+            "purge a b",
+            "purge ../s",
+            "purge --info 1 old",
+            "clean -f old",
+            "snap -f x",
+        ] {
+            assert!(parse_line(args).is_none(), "{args}");
+        }
+    }
+    #[test]
     fn commands() {
         assert_eq!(
             q("clean --snapshots home/test --before 2024-02-29")
@@ -418,9 +550,6 @@ mod tests {
         assert_eq!(q("quota test 5MiB --warn 2M").unwrap().warning, 2 << 20);
         assert_eq!(q("volume limit docs 2K").unwrap().volume, "data/docs");
         for bad in [
-            "purge a",
-            "purge -f a",
-            "purge --list a",
             "snap --remove 0",
             "snap --info 1 --list",
             "quota test 1M --warn 2M",

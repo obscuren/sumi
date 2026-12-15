@@ -757,6 +757,20 @@ impl Walk {
                         self.pool_item(what);
                     }
                 }
+                crate::snapshot::spans::TY_TRACE
+                    if r.history & crate::snapshot::spans::PURGE_RO != 0 =>
+                {
+                    if let Err(what) = catalogue.add_trace(k, &v) {
+                        self.pool_item(what);
+                    }
+                }
+                crate::snapshot::spans::TY_SPAN
+                    if r.history & crate::snapshot::spans::PURGE_RO != 0 =>
+                {
+                    if let Err(what) = catalogue.add_span(k, &v, r.commit) {
+                        self.pool_item(what);
+                    }
+                }
                 crate::snapshot::TY_RESULT
                     if r.history & crate::format::history::POLICY_RO != 0 =>
                 {

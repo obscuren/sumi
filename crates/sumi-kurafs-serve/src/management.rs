@@ -7,7 +7,7 @@ use alloc::{
     format,
     string::{String, ToString},
 };
-use sumi_kurafs::CleanPlan;
+use sumi_kurafs::{CleanPlan, purge};
 use sumi_kurafs::{Disk, Edit, Owner, ROOT_OBJ, SnapshotKind, VolumeInfo, VolumeKind};
 use sumi_proto::{
     BAD_MESSAGE, BUSY, EXISTS, IO, NOT_EMPTY, NOT_FOUND, Status, from_error,
@@ -26,6 +26,7 @@ fn managed(name: &str) -> bool {
 pub struct Approval {
     grant: Prepare,
     clean: Option<CleanPlan>,
+    purge: Option<(VolumeInfo, String, purge::Review)>,
     revision: u64,
     uuid: Option<[u8; 16]>,
     retry: bool,
@@ -34,6 +35,17 @@ pub struct Approval {
 impl Approval {
     pub fn preview(&self) -> sumi_proto::kura::Preview {
         let q = &self.grant.request;
+        if let Some((_, _, r)) = &self.purge {
+            return sumi_proto::kura::Preview(format!(
+                "purge '{}' tree uid {:?} live + {} saves. Lose ALL users' rewind {}-{}. Wipe exclusive blocks. {} shared stay.",
+                q.volume,
+                r.owners,
+                r.points.len(),
+                r.oldest,
+                r.newest,
+                r.shared_blocks
+            ));
+        }
         let Some(p) = &self.clean else {
             return sumi_proto::kura::Preview(if self.retry {
                 String::from("read prior Kura result")
@@ -127,7 +139,7 @@ impl<D: Disk> Fs<D> {
             if v.kind == VolumeKind::Service {
                 continue;
             }
-            if q.op == Op::Clean {
+            if matches!(q.op, Op::Clean | Op::Purge) {
                 if q.volume
                     .strip_prefix('/')
                     .and_then(|s| s.strip_prefix(&v.name))
@@ -189,10 +201,17 @@ impl<D: Disk> Fs<D> {
             self.commit(now)?;
         }
         let revision = self.pool.last_commit();
+        let args = q.target();
+        let fingerprint = purge::binding(args.as_bytes());
+        let binding = if q.op == Op::Purge {
+            fingerprint.as_slice()
+        } else {
+            args.as_bytes()
+        };
         let retry = q.op.changes()
             && self
                 .pool
-                .outcome(q.id(), u64::from(p.uid) | (1 << 32), q.target().as_bytes())
+                .outcome(q.id(), u64::from(p.uid) | (1 << 32), binding)
                 .map_err(status)?
                 .is_some();
         let uuid = if retry {
@@ -204,14 +223,35 @@ impl<D: Disk> Fs<D> {
             return Err(BUSY);
         }
         let clean = if retry { None } else { self.selection(q)? };
-        Ok(Approval {
+        let purge = if !retry && q.op == Op::Purge {
+            let v = self.target(p.uid, q, true)?.ok_or(NOT_FOUND)?;
+            if v.kind != VolumeKind::File || !(v.name.starts_with("home/") || managed(&v.name)) {
+                return Err(denied());
+            }
+            let rel = q
+                .volume
+                .strip_prefix('/')
+                .and_then(|x| x.strip_prefix(&v.name))
+                .and_then(|x| x.strip_prefix('/'))
+                .ok_or(BAD_MESSAGE)?;
+            let r = self.pool.review_purge(&v.name, rel).map_err(status)?;
+            Some((v, rel.into(), r))
+        } else {
+            None
+        };
+        let approval = Approval {
+            purge,
             clean,
             grant: p,
             retry,
             revision,
             uuid,
             expires: clock.checked_add(TTL).ok_or(BUSY)?,
-        })
+        };
+        if approval.preview().0.len() > 672 {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(approval)
     }
 
     pub fn consume(
@@ -234,6 +274,28 @@ impl<D: Disk> Fs<D> {
             || !approval.retry && self.target(s.uid, q, true)?.map(|v| v.uuid) != approval.uuid
         {
             return Err(BUSY);
+        }
+        if let Some((v, path, review)) = approval.purge {
+            let commit = self
+                .pool
+                .purge_authorized(purge::Authorized {
+                    volume: &v.name,
+                    path: &path,
+                    review: &review,
+                    op: q.id(),
+                    actor: s.uid,
+                    now,
+                    request_hash: purge::binding(q.target().as_bytes()),
+                })
+                .map_err(status)?;
+            self.watch_detach(v.id);
+            self.changed = 0;
+            self.first_change = self.pool.has_background_work().then_some(now);
+            return Ok(Page {
+                revision: commit,
+                next: 0,
+                row: Row::Applied { id: v.uuid, commit },
+            });
         }
         if let Some(plan) = approval.clean {
             if self.selection(q)?.as_ref() != Some(&plan) {
@@ -273,10 +335,16 @@ impl<D: Disk> Fs<D> {
         q.validate()?;
         let principal = u64::from(uid) | (u64::from(admin) << 32);
         let args = q.target();
+        let fingerprint = purge::binding(args.as_bytes());
+        let binding = if q.op == Op::Purge {
+            fingerprint.as_slice()
+        } else {
+            args.as_bytes()
+        };
         if q.op.changes()
             && let Some(old) = self
                 .pool
-                .outcome(q.id(), principal, args.as_bytes())
+                .outcome(q.id(), principal, binding)
                 .map_err(status)?
         {
             return Ok(Page {
@@ -466,6 +534,16 @@ impl<D: Disk> Fs<D> {
                     holds: s.holds,
                     unique: u.unique.get(&s.id.number).copied().unwrap_or(0),
                     removed: s.removing,
+                    trace: self
+                        .pool
+                        .purge_trace(s.id)
+                        .map(|(count, actor, utc, op)| {
+                            format!(
+                                "purges {count} last uid {actor} utc-ns {utc} op {:032x}",
+                                u128::from_be_bytes(op)
+                            )
+                        })
+                        .unwrap_or_default(),
                 }
             }
             _ => return Err(BAD_MESSAGE),

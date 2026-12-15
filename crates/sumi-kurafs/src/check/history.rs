@@ -14,6 +14,11 @@ pub(super) struct Holders {
     // At most one entry per distinct extent. Per-snapshot membership would
     // require memory proportional to the product of extents and snapshots.
     observed: BTreeMap<(u64, u64), Span>,
+    // Check inclusion while walking, then compare cardinality against
+    // the active cuts. No bitset per snapshot and no trust in list owners.
+    exceptions: BTreeMap<u64, crate::snapshot::spans::Exception>,
+    cut: u64,
+    invalid: bool,
 }
 struct Span {
     ptr: BlockPtr,
@@ -25,6 +30,11 @@ struct Span {
 
 impl Holders {
     pub(super) fn record(&mut self, volume: u64, view: u64, ptr: BlockPtr) {
+        if view != 0
+            && let Some(e) = self.exceptions.get(&ptr.addr)
+        {
+            self.invalid |= e.volume != volume || e.ptr != ptr || !e.cuts.contains(self.cut)
+        }
         let s = self.observed.entry((volume, ptr.addr)).or_insert(Span {
             ptr,
             live: false,
@@ -52,6 +62,7 @@ impl Walk {
         holders: &mut Holders,
     ) -> Result<(), Error> {
         let mut cuts: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+        holders.exceptions = catalogue.spans.clone();
         // Walk every saved tree before considering any list. View numbers
         // are local to the volume, ordered by strictly increasing cut.
         for (&(id, number), s) in &catalogue.rows {
@@ -59,6 +70,7 @@ impl Walk {
                 continue;
             }
             self.view = number;
+            holders.cut = s.cut;
             cuts.entry(id).or_default().push((s.cut, number));
             let saved = Named::Live {
                 id,
@@ -90,7 +102,7 @@ impl Walk {
                 };
                 let ptr = entry.ptr;
                 if entry.owner != s.guid
-                    || ptr.birth > s.cut
+                    || !catalogue.holds(id, ptr, s.cut, entry.retired)
                     || entry.retired <= s.cut
                     || entry.retired > self.commit
                     || s.drain.and_then(|d| d.cursor).is_some_and(|c| k <= c)
@@ -100,6 +112,21 @@ impl Walk {
                 {
                     self.pool_item(DamageKind::Tree);
                 }
+            }
+        }
+        if holders.invalid {
+            self.pool_item(DamageKind::Tree);
+        }
+        for (&addr, e) in &catalogue.spans {
+            if !holders
+                .observed
+                .get(&(e.volume, addr))
+                .is_some_and(|s| s.ptr == e.ptr && (!s.live || e.cuts.contains(u64::MAX)))
+                && !claims
+                    .get(&(e.volume, addr))
+                    .is_some_and(|(_, r, draining)| *draining && r.ptr == e.ptr)
+            {
+                self.pool_item(DamageKind::Tree);
             }
         }
         for (&(id, addr), span) in &holders.observed {
@@ -121,6 +148,24 @@ impl Walk {
                     continue;
                 }
             };
+            if let Some(e) = catalogue.spans.get(&addr) {
+                let actual = active
+                    .iter()
+                    .take(end)
+                    .filter(|(cut, _)| e.cuts.contains(*cut))
+                    .count();
+                if e.ptr != span.ptr
+                    || e.volume != id
+                    || actual != span.count
+                    || span.count > 0
+                        && active
+                            .get(end.saturating_sub(1))
+                            .is_none_or(|(_, num)| *num < span.last)
+                {
+                    self.pool_item(DamageKind::Tree);
+                }
+                continue;
+            }
             // Only distinct visits are valid (meet rejects duplicate
             // pointers). No version before birth or after retirement may
             // contain this block, even if an intermediate version is absent.
@@ -138,7 +183,7 @@ impl Walk {
             if !draining
                 || cuts.get(&id).is_some_and(|rows| {
                     rows.iter()
-                        .any(|(cut, _)| (ptr.birth..e.retired).contains(cut))
+                        .any(|(cut, _)| catalogue.holds(id, ptr, *cut, e.retired))
                 })
             {
                 self.pool_item(DamageKind::Tree);

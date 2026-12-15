@@ -1,9 +1,46 @@
 # Kura Stage 5 K · Purge recovery review
 
-Design under test, based on `3749a01a`. Keep `purge` unavailable until
-the end-to-end gates in [K](../plans/2026-12-15-sumi-kura-stage5-plan.md)
-pass. This is a separate protocol from normal cleanup. All disk offsets
-below are relative to the Kura partition. No migration from older pools.
+**16 December 2026 · implemented bounds and restart procedure**
+
+The earlier design below records the rationale and experiment. The
+implementation in `purge/{rebuild,barrier}.rs` makes these choices.
+
+* Admit only a canonical partition up to 512 MiB, matching labels and
+  identical twins for every slot. Check the entire history. Limit the
+  path walk to this incarnation of the target volume. Unrelated clone
+  staging predating it cannot hold its data. Pending addresses enter the
+  selection only through a still-reachable pointer. Refuse uncertain
+  mappings. An unclassified free address is never authority to wipe.
+* Rewrite on a private overlay. Compare the rebuilt key sets, reconstruct
+  retention and exact cut memberships, then check available scratch,
+  generation, volume limit and all old and new allocations. The approved
+  operation, notices and rewrite traces are in the candidate itself.
+  Path trace uses a digest to avoid retaining an erased name in plaintext.
+* Store two identical contiguous manifests in free space. Each has one
+  header, one final slot, 74 prior slots and sorted 64-bit physical
+  addresses for at most 65,536 wipe targets. Bind the pool, actor, nonce,
+  arguments and generation. Flush and compare both copies before the first
+  maintenance sector. Never take wipe offsets from the command.
+* Each guard changes in one sector and includes both locations, page
+  count, digest and generation. Ordinary opens stop on either guard.
+  A lone guard with the old ring can complete activation. A lone guard
+  with the final ring must verify zeroes before clearing. Both guards
+  permit forward replay across mixed slots only if each sector matches
+  that exact prior or final position. Missing, malformed or mismatched
+  evidence stops recovery. A private reopen proves the candidate's
+  receipt, data, checksums and allocation exclusion again on restart.
+* Publish both new slots, flush, retire every other slot, flush and
+  reread the entire ring. Wipe and verify the whole bounded set. There
+  is no persistent per-batch cursor. A retry can repeat the entire wipe
+  while reuse is fenced. Clear and verify one guard at a time. No path
+  consults stale manifest pages after both guards clear.
+* `kurafsd` and the locked persistent boot owner can resume. Normal
+  open, rewind, image refresh and the offline checker cannot. Failures
+  from activation onward invalidate the in-memory writer until reopen.
+
+### Original design and test hypotheses
+
+Based on `3749a01a`. All offsets are partition-relative.
 
 ## Promise and authority
 

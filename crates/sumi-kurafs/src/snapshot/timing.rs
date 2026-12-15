@@ -365,7 +365,7 @@ impl<D: Disk> Pool<D> {
             .and_then(|b| core::str::from_utf8(b).ok())
             .unwrap_or_default()
     }
-    pub(super) fn queue_clean(&mut self, notices: Vec<(Audit, Vec<u8>)>) -> Result<(), Error> {
+    pub(crate) fn queue_clean(&mut self, notices: Vec<(Audit, Vec<u8>)>) -> Result<(), Error> {
         let mut p = self.begin_event();
         p.batch = notices;
         self.queue_event(p)

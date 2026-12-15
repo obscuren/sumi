@@ -16,6 +16,7 @@ use alloc::{
 };
 
 mod clean;
+pub(crate) mod spans;
 pub use clean::{CleanEntry, CleanPlan};
 mod drain;
 mod journal;
@@ -107,6 +108,12 @@ pub(crate) struct History {
     pins: BTreeMap<Row, Arc<()>>,
     lists: BTreeMap<Row, Tree>,
     creating: Vec<(Row, Snapshot)>,
+}
+
+impl History {
+    pub(crate) fn pinned(&self) -> bool {
+        self.pins.values().any(|v| Arc::strong_count(v) > 1)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -614,7 +621,7 @@ impl<D: Disk> Pool<D> {
         self.commit(now_ns).map(|_| ())
     }
 
-    fn put_snapshot(&mut self, r: Row, s: Snapshot) -> Result<(), Error> {
+    pub(crate) fn put_snapshot(&mut self, r: Row, s: Snapshot) -> Result<(), Error> {
         let k = key(r);
         let bytes = s.encode(k).map_err(|_| Error::Invalid)?;
         self.pool_tree
@@ -760,14 +767,29 @@ impl<D: Disk> Pool<D> {
         if !self.store.space().releasable(kind, p.addr, p.blocks) {
             return Err(crate::pool::damaged(p.addr, DamageKind::Tree));
         }
-        if p.birth > s.cut {
-            return self.retire(p, n, false);
-        }
-        let s = s.clone();
+        let (row, s) = if self.history.catalogue.spans.contains_key(&p.addr) {
+            let Some((&r, cut)) =
+                self.history
+                    .catalogue
+                    .rows
+                    .range((vol.0, 0)..=row)
+                    .rfind(|(_, x)| {
+                        x.drain.is_none() && self.history.catalogue.holds(vol.0, p, x.cut, retired)
+                    })
+            else {
+                return self.retire(p, n, false);
+            };
+            (r, cut.clone())
+        } else {
+            if p.birth > s.cut {
+                return self.retire(p, n, false);
+            }
+            (row, s.clone())
+        };
         self.retain_on(row, &s, p, retired)
     }
 
-    fn retain_on(
+    pub(crate) fn retain_on(
         &mut self,
         row: Row,
         s: &Snapshot,
@@ -784,7 +806,7 @@ impl<D: Disk> Pool<D> {
             retired,
             ptr: p,
         }
-        .encode(k)
+        .for_list(k)
         .map_err(|_| Error::Invalid)?;
         let list = self.history.lists.entry(row).or_insert_with(|| {
             if s.list.is_null() {

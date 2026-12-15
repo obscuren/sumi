@@ -59,14 +59,11 @@ The greeter, physical power button and rescue path remain separate work.
    integration line. The development default is independent of release
    approval.
 2. Complete [Stage 5](2026-12-15-sumi-kura-stage5-plan.md).
-   A–J have verification records. The [operator guide](../../kura.md)
-   covers the available commands. K remains open. Keep purge unavailable
-   until saved-root membership, durable recovery and authorisation pass
-   the [purge review](../specs/2026-12-15-sumi-kura-purge-recovery.md).
-   L passed its independent gates. Review [M.1](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
-   before implementing [interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
-   Conduct the thorough KuraFS review after M and before Stage 6. Keep
-   K and the mixed purge test open until individually verified. Fresh
+   A–K have verification records. The [operator guide](../../kura.md)
+   describes [bounded purge](../specs/2026-12-15-sumi-kura-purge-recovery.md).
+   Complete L's mixed run before proceeding through
+   [interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
+   Conduct the thorough KuraFS review after M and before Stage 6. Fresh
    development pools are acceptable until KuraFS v2.
 3. Complete **Kura Stage 6** — integrity checks, repair from a second
    copy, scrub, `kura status` and rescue boot. Verify degraded storage

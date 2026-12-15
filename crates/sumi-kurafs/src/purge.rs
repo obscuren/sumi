@@ -1,6 +1,6 @@
-//! Offline purge planning. A Review is never an authority to write.
-//! The caller owns an unmounted, exclusively held partition. A read-only
-//! adapter enforces that property even on errors inside a normal opener.
+//! Offline and exclusive-writer purge planning. A Review is never an
+//! authority to write. A read-only adapter protects the original pool
+//! throughout inspection. Publication has its own recovery protocol.
 use crate::{
     BLOCK, Disk, DiskError, Error, Guid, MIN_POOL_BYTES, Mode, ObjKind, Pool, ROOT_OBJ, VolId,
     VolumeKind,
@@ -22,6 +22,12 @@ use alloc::{
     vec::Vec,
 };
 
+mod barrier;
+mod rebuild;
+pub use barrier::{Authorized, resume};
+pub fn binding(request: &[u8]) -> [u8; 32] {
+    *blake3::hash(request).as_bytes()
+}
 const MAX_KEYS: usize = 32768;
 const MAX_BYTES: usize = 16 << 20;
 const MAX_BLOCKS: usize = 65536;
@@ -130,7 +136,7 @@ fn membership(cuts: BTreeSet<u64>) -> Result<crate::quota::Membership, Error> {
 
 /// Read-only result for the trusted offline verifier. No names or file
 /// bytes are exported. There is deliberately no wipe method.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
     pub pool: Guid,
     pub volume: Guid,
@@ -471,6 +477,7 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
     }
     let id = p.volume(volume)?.ok_or(Error::NotFound)?;
     let uuid = p.vol(id)?.uuid;
+    let created = p.vol(id)?.created;
     let oldest = *kept.first().ok_or(Error::Invalid)?;
     drop(p);
     let mut out = Review {
@@ -500,10 +507,19 @@ pub fn inspect(disk: &mut impl Disk, volume: &str, path: &str) -> Result<Review,
     h.update(&(path.len() as u64).to_le_bytes());
     h.update(path.as_bytes());
     for c in kept {
+        // The global census and integrity walk still cover the whole ring.
+        // Clone work in system seed roots before this volume incarnation
+        // existed cannot reference it (sharing never crosses volumes).
+        if c < created {
+            continue;
+        }
         let mut p = Pool::open_at(&mut disk, c, Mode::ReadOnly).map_err(|_| Error::Invalid)?;
-        if p.vols.has_dead()
-            || p.history.records.stage.is_some()
-            || !p.history.records.ranges.is_empty()
+        if p.history
+            .records
+            .stage
+            .as_ref()
+            .is_some_and(|s| s.vol == id)
+            || p.history.records.ranges.keys().any(|row| row.0 == id.0)
         {
             return Err(Error::Busy);
         }
