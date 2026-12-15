@@ -1,5 +1,6 @@
 //! Disposable desktop boots. Interactive login uses a separate local account seed.
 use super::*;
+pub(super) mod doom;
 mod evidence;
 mod extensions;
 mod faults;

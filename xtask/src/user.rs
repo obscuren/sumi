@@ -1348,7 +1348,7 @@ const PROGRAMS: &[Program] = &[
 /// Whether the build of `ramdisk` gets Doom (`/sys/bin/doom`, built from the fetched source,
 /// and the owner's WAD under `/sys/share/doom/`, in the system image; plan 7.5 Task 3, phase
 /// 7.7 Task 4) when Doom is configured:
-/// the Doom boot's always, the normal one only when built `local`ly (`cargo xtask build`,
+/// the Doom boot always, the console and graphical images only when built `local`ly (`cargo xtask build`,
 /// `run`, `screenshot`; ruling 75-L11), never a test image of another boot, whose room it
 /// would take (invariant T6: an image with Doom in it is a local build only). Doom is not in
 /// [`PROGRAMS`] (nothing of it is in the repository but `doom-sumi`) and not in
@@ -1356,13 +1356,12 @@ const PROGRAMS: &[Program] = &[
 pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
     match ramdisk {
         Ramdisk::Doom => true,
-        Ramdisk::Normal => local,
+        Ramdisk::Normal | Ramdisk::Graphical => local,
         Ramdisk::Services
         | Ramdisk::Consoles
         | Ramdisk::Login
         | Ramdisk::Desktop
         | Ramdisk::Terminal
-        | Ramdisk::Graphical
         | Ramdisk::DesktopControl
         | Ramdisk::Kura => false,
     }
@@ -2207,7 +2206,7 @@ mod tests {
                 .iter()
                 .filter_map(|p| p.in_image(ramdisk))
                 .collect();
-            let sources = crate::image::config_files(ramdisk)
+            let sources = crate::image::config_files(ramdisk, false)
                 .into_iter()
                 .filter(|(path, _)| *path == "etc/services.conf" || *path == "etc/drivers.conf")
                 .map(|(_, src)| src)
@@ -2337,16 +2336,22 @@ mod tests {
     }
 
     /// Plan 7.5 Task 3 (ruling 75-L11, invariant T6): Doom goes into the Doom boot's image and
-    /// the normal image of a local build, and nowhere else; the Doom boot's image holds every
+    /// local console and graphical builds, and nowhere else. the Doom boot's image holds every
     /// program the login boot's does (its script logs in as the login boot's does).
     #[test]
     fn doom_only_in_local_images() {
         assert!(doom_in(Ramdisk::Doom, false) && doom_in(Ramdisk::Doom, true));
-        assert!(doom_in(Ramdisk::Normal, true) && !doom_in(Ramdisk::Normal, false));
+        for local in [Ramdisk::Normal, Ramdisk::Graphical] {
+            assert!(doom_in(local, true));
+            assert!(!doom_in(local, false));
+        }
         for other in [
             Ramdisk::Services,
             Ramdisk::Consoles,
             Ramdisk::Login,
+            Ramdisk::Desktop,
+            Ramdisk::DesktopControl,
+            Ramdisk::Terminal,
             Ramdisk::Kura,
         ] {
             assert!(!doom_in(other, true) && !doom_in(other, false), "{other:?}");

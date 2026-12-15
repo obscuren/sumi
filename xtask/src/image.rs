@@ -411,8 +411,9 @@ const CONSOLES_CONFIG_FILES: &[(&str, &str)] = &[
 ];
 
 /// The desktop control image. The live image adds the windowd service.
+const DESKTOP_SERVICES: (&str, &str) = ("etc/services.conf", "user/testconf/desktop.conf");
 const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
-    ("etc/services.conf", "user/testconf/desktop.conf"),
+    DESKTOP_SERVICES,
     ("etc/console.conf", "user/testconf/console.conf"),
     ("etc/policy.conf", "user/testconf/policy.conf"),
 ];
@@ -477,9 +478,12 @@ const LOGIN_CONFIG_FILES: &[(&str, &str)] = &[
 const KURA_CONFIG_FILES: &[(&str, &str)] = &[("etc/services.conf", "user/testconf/kura.conf")];
 
 /// The configuration files of `ramdisk`.
-pub(crate) fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
+pub(crate) fn config_files(ramdisk: Ramdisk, local: bool) -> Vec<(&'static str, &'static str)> {
     let swaps = match ramdisk {
         Ramdisk::Normal => &[][..],
+        // Local sessions use the shipped policy and console (no crash key,
+        // frame logging or test timezone). Only the service graph differs.
+        Ramdisk::Graphical if local => &[DESKTOP_SERVICES],
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
         Ramdisk::Login | Ramdisk::Doom => LOGIN_CONFIG_FILES,
@@ -566,6 +570,7 @@ fn ramdisk(
     root: &Path,
     programs: &[(&str, PathBuf)],
     which: Ramdisk,
+    local: bool,
     made: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
     crate::pie::every_image_program_is_pie(programs)?;
@@ -582,7 +587,7 @@ fn ramdisk(
         ));
     }
     files.extend(
-        config_files(which)
+        config_files(which, local)
             .into_iter()
             .map(|(path, src)| (path, root.join(src))),
     );
@@ -729,7 +734,7 @@ pub fn seed_of(initrd: &[u8]) -> Result<crate::kura::Seed, String> {
 /// `conf/accounts.local` is there), without building it: for `cargo xtask kura-image`.
 pub fn normal_seed(root: &Path) -> Result<crate::kura::Seed, String> {
     let made = made_files(root, crate::accounts::source(Ramdisk::Normal, true))?;
-    seed_of(&ramdisk(root, &[], Ramdisk::Normal, &made)?)
+    seed_of(&ramdisk(root, &[], Ramdisk::Normal, false, &made)?)
 }
 
 /// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs,
@@ -755,20 +760,21 @@ pub fn compile_graphical(root: &Path, headless: bool) -> Result<Image, String> {
         false,
         which,
         crate::accounts::source(which, !headless),
-        None,
+        local_doom(root, which, !headless)?.as_ref(),
     )
 }
 
 /// The Doom boot's image (plan 7.5 Task 3): the normal kernel and [`Ramdisk::Doom`], with
 /// Doom built ([`crate::doom::build`]) and `doom`'s WAD. A local build only (invariant T6).
-pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<Image, String> {
-    compile_with(
+pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<(Image, Image), String> {
+    let build = |which| compile_with(
         root,
         false,
-        Ramdisk::Doom,
-        crate::accounts::source(Ramdisk::Doom, false),
+        which,
+        crate::accounts::source(which, false),
         Some(doom),
-    )
+    );
+    Ok((build(Ramdisk::Doom)?, build(Ramdisk::Graphical)?))
 }
 
 /// [`compile`] with the accounts of `accounts`, and with Doom and its WAD in the ramdisk if
@@ -834,7 +840,8 @@ fn compile_with(
         ));
     }
     made_sys.extend(system_config_files(root, which)?);
-    let initrd = ramdisk(root, &programs, which, &made)?;
+    let interactive = accounts == crate::accounts::Source::GraphicalOwner;
+    let initrd = ramdisk(root, &programs, which, interactive, &made)?;
     if which == Ramdisk::Graphical {
         let first = sumi_initrd::Archive::new(&initrd)
             .find("etc/services.conf")
@@ -994,6 +1001,17 @@ pub fn assemble(
     Ok(())
 }
 
+fn local_doom(root: &Path, which: Ramdisk, local: bool) -> Result<Option<crate::doom::Doom>, String> {
+    if !crate::user::doom_in(which, local) {
+        return Ok(None);
+    }
+    let doom = crate::doom::configured(root, crate::doom::conf_var()?.as_deref())?;
+    if doom.is_none() {
+        println!("{}", crate::doom::SKIPPED);
+    }
+    Ok(doom)
+}
+
 /// Builds the kernel (`ktest` or not) and its ramdisk ([`compile`]) and assembles them on the
 /// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`. For `cargo xtask build`,
 /// `run` and `screenshot`: the normal image holds the owner's accounts
@@ -1001,15 +1019,7 @@ pub fn assemble(
 /// configured (ruling 75-L11: a local image, so Doom can be played; invariant T6). The image,
 /// for the seed of a new disk ([`Image::seed`]).
 pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<Image, String> {
-    let doom = if crate::user::doom_in(which, true) {
-        let doom = crate::doom::configured(root, crate::doom::conf_var()?.as_deref())?;
-        if doom.is_none() {
-            println!("{}", crate::doom::SKIPPED);
-        }
-        doom
-    } else {
-        None
-    };
+    let doom = local_doom(root, which, true)?;
     let image = compile_with(
         root,
         ktest,
@@ -1024,6 +1034,19 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_desktop_uses_the_shipped_policy_and_console() {
+        let local = config_files(Ramdisk::Graphical, true);
+        let tests = config_files(Ramdisk::Graphical, false);
+        for (file, src) in CONFIG_FILES {
+            if *file != "etc/services.conf" {
+                assert!(local.contains(&(*file, *src)));
+            }
+        }
+        assert!(tests.contains(&("etc/console.conf", "user/testconf/console.conf")));
+        assert!(local.contains(&("etc/services.conf", "user/testconf/desktop.conf")));
+    }
 
     #[test]
     fn graphical_caps_preserve_five_console_slots_and_the_frame_margin() {
@@ -1076,7 +1099,7 @@ mod tests {
     fn the_ramdisk_holds_the_accounts_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
-        let bytes = ramdisk(&root, &[], Ramdisk::Normal, &made).unwrap();
+        let bytes = ramdisk(&root, &[], Ramdisk::Normal, false, &made).unwrap();
         let archive = sumi_initrd::Archive::new(&bytes);
         let paths: Vec<String> = archive
             .entries()
@@ -1104,7 +1127,7 @@ mod tests {
     fn the_seed_is_the_images_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
-        let bytes = ramdisk(&root, &[], Ramdisk::Login, &made).unwrap();
+        let bytes = ramdisk(&root, &[], Ramdisk::Login, false, &made).unwrap();
         let seed = seed_of(&bytes).unwrap();
         let made = |path: &str| made.iter().find(|(p, _)| p == path).unwrap().1.clone();
         assert!(seed.accounts.passwd.as_bytes() == made("etc/passwd"));
@@ -1188,7 +1211,7 @@ mod tests {
         let mut made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
         for size in [0, 1, 1000, 4096, 5000] {
             made.push((format!("etc/size{size}"), vec![0x5a; size]));
-            let bytes = ramdisk(&root, &[], Ramdisk::Normal, &made).unwrap();
+            let bytes = ramdisk(&root, &[], Ramdisk::Normal, false, &made).unwrap();
             assert_eq!(
                 bytes.len() % 4096,
                 0,
@@ -1816,9 +1839,9 @@ mod tests {
 
     #[test]
     fn each_ramdisk_has_its_config_files() {
-        assert_eq!(config_files(Ramdisk::Normal), CONFIG_FILES.to_vec());
+        assert_eq!(config_files(Ramdisk::Normal, false), CONFIG_FILES.to_vec());
         assert_eq!(
-            config_files(Ramdisk::Services),
+            config_files(Ramdisk::Services, false),
             vec![
                 ("etc/services.conf", "user/testconf/services.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
@@ -1828,7 +1851,7 @@ mod tests {
         );
         // The consoles boot shares `drivers.conf` (ruling H27).
         assert_eq!(
-            config_files(Ramdisk::Consoles),
+            config_files(Ramdisk::Consoles, false),
             vec![
                 ("etc/services.conf", "user/testconf/consoles.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
@@ -1839,7 +1862,7 @@ mod tests {
         // The login boot (plan 7d, ruling K8): its own services, the consoles' settings, and a
         // policy that remembers nothing (ruling K24).
         assert_eq!(
-            config_files(Ramdisk::Login),
+            config_files(Ramdisk::Login, false),
             vec![
                 ("etc/services.conf", "user/testconf/login.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
@@ -1848,10 +1871,10 @@ mod tests {
             ]
         );
         // The Doom boot's are the login boot's (ruling 75-L11).
-        assert_eq!(config_files(Ramdisk::Doom), config_files(Ramdisk::Login));
+        assert_eq!(config_files(Ramdisk::Doom, false), config_files(Ramdisk::Login, false));
         // The Kura boot's: its own services, the shipped drivers (phase 10 stage 2, Task C1).
         assert_eq!(
-            config_files(Ramdisk::Kura),
+            config_files(Ramdisk::Kura, false),
             vec![
                 ("etc/services.conf", "user/testconf/kura.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
@@ -1869,7 +1892,7 @@ mod tests {
             Ramdisk::Doom,
             Ramdisk::Kura,
         ] {
-            for (_, src) in config_files(which) {
+            for (_, src) in config_files(which, false) {
                 assert!(root.join(src).is_file(), "{src}");
             }
         }

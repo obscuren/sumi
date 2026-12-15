@@ -15,6 +15,8 @@ pub struct Program {
 pub enum Message {
     Scan(u64),
     Terminal(u64, Option<String>),
+    /// Launch the session's fixed terminal shortcut. No command data on the wire.
+    Shortcut(u64),
     Open(u64, u64),
     List(u64, Vec<Program>),
 }
@@ -41,7 +43,11 @@ pub fn valid_draft(line: &str) -> bool {
 impl Message {
     pub fn serial(&self) -> u64 {
         match self {
-            Self::Terminal(n, _) | Self::Scan(n) | Self::Open(n, _) | Self::List(n, _) => *n,
+            Self::Terminal(n, _)
+            | Self::Shortcut(n)
+            | Self::Scan(n)
+            | Self::Open(n, _)
+            | Self::List(n, _) => *n,
         }
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -52,6 +58,7 @@ impl Message {
         b.extend(self.serial().to_le_bytes());
         match self {
             Self::Scan(_) => b.push(1),
+            Self::Shortcut(_) => b.push(6),
             Self::Terminal(_, None) => b.push(4),
             Self::Terminal(_, Some(line)) if valid_draft(line) => {
                 b.push(5);
@@ -105,6 +112,7 @@ impl Message {
         let serial = number(&mut b)?;
         let result = match read(&mut b)? {
             [1] => Self::Scan(serial),
+            [6] => Self::Shortcut(serial),
             [4] => Self::Terminal(serial, None),
             [5] => Self::Terminal(serial, Some(string(&mut b)?)),
             [2] => Self::Open(serial, number(&mut b)?),
@@ -155,6 +163,7 @@ mod tests {
         for frame in [
             Message::Scan(1),
             Message::Terminal(2, None),
+            Message::Shortcut(6),
             Message::Terminal(3, Some("echo hi > output".into())),
             Message::Open(2, 1),
             Message::List(3, vec![item()]),

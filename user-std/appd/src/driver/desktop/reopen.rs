@@ -24,7 +24,13 @@ impl Driver {
         let mut next = Snapshot::new(self.owner.uid, enabled());
         if next.reopen {
             let until = deadline_after(500_000_000);
-            for (index, i) in d.clients.terminals().take(SLOTS as usize).enumerate() {
+            for (index, i) in d
+                .clients
+                .terminals()
+                .filter(|i| d.shells.contains_key(i))
+                .take(SLOTS as usize)
+                .enumerate()
+            {
                 let Some(child) = self.children.get(&i) else {
                     continue;
                 };
@@ -54,7 +60,7 @@ impl Driver {
             let Ok(Some(saved)) = snapshot.claim_terminal(&self.access.dir, &record, role) else {
                 continue;
             };
-            if let Ok(ticket) = self.terminal(None, Some(saved)) {
+            if let Ok(ticket) = self.terminal(TerminalStart::Restore(saved)) {
                 pending.push((ticket, saved));
             }
         }

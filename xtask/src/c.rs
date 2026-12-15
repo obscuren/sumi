@@ -123,7 +123,19 @@ pub fn build_rust_lib(
     package: &str,
     link: Link,
 ) -> Result<PathBuf, String> {
-    run(&mut rust_lib_command(root, toolchain, package, link))?;
+    build_rust_lib_with_env(root, toolchain, package, link, &[])
+}
+
+/// Give Cargo target-specific build inputs without changing the environment
+/// of other programs built for the same image.
+pub fn build_rust_lib_with_env(
+    root: &Path,
+    toolchain: &Toolchain,
+    package: &str,
+    link: Link,
+    env: &[(&str, &str)],
+) -> Result<PathBuf, String> {
+    run(rust_lib_command(root, toolchain, package, link).envs(env.iter().copied()))?;
     Ok(root
         .join(match link {
             Link::Static => OUT,

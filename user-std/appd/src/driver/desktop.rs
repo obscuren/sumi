@@ -65,19 +65,24 @@ fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
     }
     Ok((entry, record))
 }
+/// Restoring a placement can never execute a command or replay a shortcut.
+enum TerminalStart<'a> {
+    Shell(Option<&'a str>),
+    Restore(appd::checkpoint::Entry),
+    Doom,
+}
+
 impl Driver {
     pub(super) fn open_terminal(&mut self, line: Option<&str>) -> Result<Ticket, Code> {
-        self.terminal(line, None)
+        self.terminal(TerminalStart::Shell(line))
     }
-    fn terminal(
-        &mut self,
-        line: Option<&str>,
-        saved: Option<appd::checkpoint::Entry>,
-    ) -> Result<Ticket, Code> {
+    fn terminal(&mut self, start: TerminalStart<'_>) -> Result<Ticket, Code> {
+        let (line, saved, shortcut) = match start {
+            TerminalStart::Shell(line) => (line, None, None),
+            TerminalStart::Restore(entry) => (None, Some(entry), None),
+            TerminalStart::Doom => (None, None, Some("/bin/doom")),
+        };
         let placement = saved.map(|s| s.placement);
-        if placement.is_some() && line.is_some() {
-            return Err(Code::Denied);
-        }
         let state = if let Some(s) = saved {
             let (writer, reader) = pair().map_err(|_| Code::Failed)?;
             let raw_state = sumi_exchange::restore::State {
@@ -143,7 +148,8 @@ impl Driver {
             let (local, exchange) = pair()?;
             let (control, commands) = pair()?;
             let role = Terminal {
-                commands: Some(commands),
+                shortcut,
+                commands: shortcut.is_none().then_some(commands),
                 placement,
                 direct: Some(peer),
                 draft,
@@ -166,8 +172,10 @@ impl Driver {
             child.watch(port, true)?;
             d.clients
                 .attach(&self.broker, &child, self.view, port, issuer, local)?;
-            let shell = commands::Shell::new(control, child.owner, port, ticket.instance)?;
-            d.shells.insert(ticket.instance, shell);
+            if shortcut.is_none() {
+                let shell = commands::Shell::new(control, child.owner, port, ticket.instance)?;
+                d.shells.insert(ticket.instance, shell);
+            }
             self.children.insert(ticket.instance, child);
             Ok(())
         };
@@ -195,9 +203,12 @@ impl Driver {
             )
             .map_err(|_| Error::Invalid)?;
         panel.arm(raw(&self.port))?;
-        if matches!(action, Ok(Selection::Terminal(None)))
-            && let Ok(t) = self.open_terminal(None)
-        {
+        let start = match action {
+            Ok(Selection::Terminal(None)) => TerminalStart::Shell(None),
+            Ok(Selection::Shortcut) if d.doom => TerminalStart::Doom,
+            _ => return Ok(()),
+        };
+        if let Ok(t) = self.terminal(start) {
             self.desktop.as_mut().unwrap().panel_tickets.push(t.id);
         }
         Ok(())
@@ -255,6 +266,7 @@ struct Part {
     _peer: Option<OwnedHandle>,
 }
 pub(super) struct Desktop {
+    doom: bool,
     appearance: String,
     shells: BTreeMap<Instance, commands::Shell>,
     console: Option<(u64, Listener)>,
@@ -304,7 +316,10 @@ pub(crate) fn serve(
     let (entry, record) = system(&mut d).inspect_err(|_| {
         let _ = send(login, Login::signal(Kind::Refused, 10));
     })?;
+    // Only the immutable system program can enable this menu action. A user
+    // bundle, a PATH entry and a label supplied by the panel never select code.
     d.desktop = Some(Desktop {
+        doom: std::path::Path::new("/sys/bin/doom").is_file(),
         appearance: appd::settings::appearance(std::path::Path::new(&env("HOME")?)),
         shells: BTreeMap::new(),
         console: None,
@@ -378,6 +393,9 @@ impl Driver {
             cmd.env("SUMI_TERMINAL", "1");
         }
         if c == Component::Panel {
+            if self.desktop.as_ref().is_some_and(|d| d.doom) {
+                cmd.env("SUMI_SHORTCUT", "Doom");
+            }
             cmd.env("USER", env("USER")?).env("TZ", env("TZ")?).env(
                 "SUMI_BOOT_UTC",
                 crate::consent::clock_sample(self.view)?.to_string(),

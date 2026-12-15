@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask <build|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -72,6 +72,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// The image selects the services. The kernel option only selects early display.
+fn run_profile(console: bool, mut cmdline: String) -> (image::Ramdisk, String) {
+    if console {
+        return (image::Ramdisk::Normal, cmdline);
+    }
+    if !cmdline.split_ascii_whitespace().any(|s| s.starts_with("sumi.boot=")) {
+        if !cmdline.is_empty() {
+            cmdline.push(' ');
+        }
+        cmdline.push_str("sumi.boot=graphical");
+    }
+    (image::Ramdisk::Graphical, cmdline)
+}
+
 fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().ok_or(USAGE)?;
@@ -111,6 +125,7 @@ fn run() -> Result<ExitCode, String> {
     let mut faults = false;
     let mut terminal = false;
     let mut graphical = false;
+    let mut console = false;
     let mut headless = false;
     let mut timeout = None;
     let mut boots_only = false;
@@ -122,6 +137,7 @@ fn run() -> Result<ExitCode, String> {
             "--jobs" => jobs_flag = Some(args.next().ok_or("--jobs needs a value")?),
             "--headless" => headless = true,
             "--control" if cmd == "desktop" => control = true,
+            "--console" if cmd == "run" => console = true,
             "--login" if cmd == "desktop" => graphical = true,
             "--terminal" if cmd == "desktop" => terminal = true,
             "--faults" if cmd == "desktop" => faults = true,
@@ -158,12 +174,12 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            let image = image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
-            // The kept disk, in the main checkout: locked until QEMU exits; a new one is
-            // seeded with the image's accounts (decision C6).
-            let main = kura::main_checkout(&root)?;
-            let _disk_lock = kura::lock_run_disk(&main)?;
-            let (disk, message) = kura::keep_run_disk(&main, kura::now_ns(), image.seed())?;
+            let (which, cmdline) = run_profile(console, cmdline);
+            let image = image::build(&root, &cmdline, false, which)?;
+            // A rebuild rewrites sealed sys. Keep that operation local to this checkout
+            // and hold the disk lock from before the sync until QEMU exits.
+            let _disk_lock = kura::lock_run_disk(&root)?;
+            let (disk, message) = kura::keep_run_disk(&root, kura::now_ns(), image.seed())?;
             if let Some(message) = message {
                 eprintln!("{message}");
             }
@@ -871,9 +887,18 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
     let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
+    let mut steps = NORMAL_NOPOOL_BOOT.to_vec();
+    if cmdline == "sumi.boot=graphical" {
+        // The splash must yield to the log before the quiet interval.
+        let pause = steps.iter().position(|s| matches!(s, qemu::Step::Pause(_))).unwrap();
+        steps.insert(pause, qemu::Step::Await {
+            tag: "dispd",
+            text: "no system, leaving boot log visible",
+        });
+    }
     qemu::run_until(
         cmd,
-        NORMAL_NOPOOL_BOOT,
+        &steps,
         &normal_nopool_fail_on(),
         false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
@@ -7327,12 +7352,18 @@ fn doom_boot_check(
     Ok(format!("title screen {summary}, {}", dump.display()))
 }
 
-/// The Doom boot's image, if Doom is configured; else `None`, said ([`doom::SKIPPED`]).
-fn doom_image(root: &Path) -> Result<Option<(doom::Doom, image::Image)>, String> {
+struct DoomImages {
+    game: doom::Doom,
+    console: image::Image,
+    graphical: image::Image,
+}
+
+/// Both Doom images use test accounts. With no local game return `None`, said ([`doom::SKIPPED`]).
+fn doom_image(root: &Path) -> Result<Option<DoomImages>, String> {
     match doom::configured(root, doom::conf_var()?.as_deref())? {
         Some(doom) => {
-            let image = image::compile_doom(root, &doom)?;
-            Ok(Some((doom, image)))
+            let (console, graphical) = image::compile_doom(root, &doom)?;
+            Ok(Some(DoomImages { game: doom, console, graphical }))
         }
         None => {
             println!("{}", doom::SKIPPED);
@@ -7357,14 +7388,26 @@ fn doom_boot<'a>(
     })
 }
 
-/// `cargo xtask doom-boot`: the Doom boot alone, echoed as it runs; `doom skipped` if Doom is
+fn desktop_doom_boot<'a>(root: &'a Path, live: bool, image: &'a image::Image) -> BootTask<'a> {
+    boot(root, live, "desktop-doom".into(), image, move |_, place, o| {
+        image::assemble(place.root, image, "sumi.boot=graphical", None, &place.files)?;
+        let summary = desktop::doom::check(place)?;
+        o.pass(format!("xtask: desktop-doom boot passed ({summary})"));
+        Ok(())
+    })
+}
+
+/// `cargo xtask doom-boot` checks both the desktop and console. Reports `doom skipped` if Doom is
 /// not configured.
 fn doom_boot_alone(root: &Path) -> Result<ExitCode, String> {
-    let Some((doom, image)) = doom_image(root)? else {
+    let Some(images) = doom_image(root)? else {
         return Ok(ExitCode::SUCCESS);
     };
     let started = Instant::now();
-    let ok = run_boots(1, vec![doom_boot(root, true, &doom, &image)]);
+    let ok = run_boots(1, vec![
+        desktop_doom_boot(root, true, &images.graphical),
+        doom_boot(root, true, &images.game, &images.console),
+    ]);
     print_took(started, started, 1);
     Ok(if ok {
         ExitCode::SUCCESS
@@ -7576,7 +7619,7 @@ struct ServiceImages {
     graphical: image::Image,
     control: image::Image,
     kura: image::Image,
-    doom: Option<(doom::Doom, image::Image)>,
+    doom: Option<DoomImages>,
 }
 
 impl ServiceImages {
@@ -7775,8 +7818,9 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         }
         Ok(())
     }));
-    if let Some((doom, image)) = doom {
-        boots.push(doom_boot(root, live, doom, image));
+    if let Some(images) = doom {
+        boots.push(doom_boot(root, live, &images.game, &images.console));
+        boots.push(desktop_doom_boot(root, live, &images.graphical));
     }
     boots
 }
@@ -8510,6 +8554,16 @@ fn panicked_as_expected(output: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_defaults_to_graphical_and_respects_the_requested_boot_display() {
+        use image::Ramdisk::{Graphical, Normal};
+        assert_eq!(run_profile(false, String::new()), (Graphical, "sumi.boot=graphical".into()));
+        assert_eq!(run_profile(false, "x=y".into()), (Graphical, "x=y sumi.boot=graphical".into()));
+        let log = "x=y sumi.boot=log";
+        assert_eq!(run_profile(false, log.into()), (Graphical, log.into()));
+        assert_eq!(run_profile(true, "x=y".into()), (Normal, "x=y".into()));
+    }
 
     /// Phase 7.6 Task 9: the Doom boot checks a root-frames floor on the job line, before the
     /// namespace is up, as the login boot does (invariant V5).

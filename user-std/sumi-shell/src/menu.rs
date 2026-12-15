@@ -24,6 +24,9 @@ impl Menu {
             Target::Start => {
                 if bar.terminal {
                     rows.push(("New Terminal    Super+Enter".into(), Action::Terminal));
+                    if let Some(label) = &bar.shortcut {
+                        rows.push((label.clone(), Action::Shortcut));
+                    }
                 }
                 for n in 1..=bar.workspace.count {
                     rows.push((

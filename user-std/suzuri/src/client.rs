@@ -52,6 +52,9 @@ fn take(name: &str) -> Result<OwnedHandle, Error> {
 struct Shell {
     job: OwnedHandle,
     child: Child,
+    // A standalone client only owns the foreground job connection. Keep the
+    // session peer here so dropping unused C startup handles cannot hang it up.
+    _session: Option<OwnedHandle>,
 }
 impl Drop for Shell {
     fn drop(&mut self) {
@@ -59,12 +62,12 @@ impl Drop for Shell {
     }
 }
 impl Shell {
-    fn launch(tty: &mut Tty) -> Result<Self, Error> {
+    fn launch(tty: &mut Tty, program: Option<&str>) -> Result<Self, Error> {
         let job = take("shell-job")?;
         let dup = || handle_duplicate(raw(&job), sumi_abi::JOB_RIGHTS).map(own);
         let (n, ends) = tty.shell().map_err(bad)?;
         let [session, input, output, error, command] = ends.map(own);
-        let mut cmd = Command::new("/bin/fude");
+        let mut cmd = Command::new(program.unwrap_or("/bin/fude"));
         let home = std::env::var("HOME").map_err(bad)?;
         cmd.current_dir(home)
             .env("SUMI_TTY_JOB", n.to_string())
@@ -78,24 +81,33 @@ impl Shell {
             .stderr(Stdio::null())
             .terminal(0b111)
             .session(None)
-            .handle("tty", session)
             .handle("tty:job", command)
             .handle("fd:0", input)
             .handle("fd:1", output)
             .handle("fd:2", error)
-            .handle("job", dup()?)
             .job(dup()?);
-        if let Some(issuer) = startup::take("direct-issuer") {
-            cmd.handle("direct-issuer", issuer);
-        }
-        if let Some(commands) = startup::take("app-issuer") {
-            cmd.handle("app-issuer", commands);
-        }
-        if let Some(line) = startup::take("editor-draft") {
-            cmd.handle("editor-draft", line);
-        }
+        let session = if program.is_none() {
+            cmd.handle("tty", session);
+            cmd.handle("job", dup()?);
+            if let Some(issuer) = startup::take("direct-issuer") {
+                cmd.handle("direct-issuer", issuer);
+            }
+            if let Some(commands) = startup::take("app-issuer") {
+                cmd.handle("app-issuer", commands);
+            }
+            if let Some(line) = startup::take("editor-draft") {
+                cmd.handle("editor-draft", line);
+            }
+            None
+        } else {
+            Some(session)
+        };
         let child = cmd.spawn().map_err(bad)?;
-        let shell = Self { job, child };
+        let shell = Self {
+            job,
+            child,
+            _session: session,
+        };
         wait_async(Handle(shell.child.process()), SIG_EXITED, tty.port, CHILD)?;
         Ok(shell)
     }
@@ -283,13 +295,15 @@ pub fn run() -> Result<(), Error> {
     let (mut connection, mut start) =
         Connection::start(take("application")?, 0, deadline_after(WAIT))?;
     let mut clip = Clipboard::new(start.generation)?;
-    let mut win = Window::connect_ordered(
-        Handle(take("window")?.into_raw_handle()),
-        "Suzuri",
-        720,
-        440,
-    )
-    .map_err(bad)?;
+    let program = std::env::var("SUMI_TERMINAL_PROGRAM").ok();
+    let title = match program.as_deref() {
+        None => "Suzuri",
+        Some("/bin/doom") => "Doom",
+        Some(_) => return Err(Error::Invalid),
+    };
+    let mut win =
+        Window::connect_ordered(Handle(take("window")?.into_raw_handle()), title, 720, 440)
+            .map_err(bad)?;
     start.window = win.identity().1;
     let mut app = Dispatcher::<()>::new(start);
     while let Some(e) = app.poll() {
@@ -300,7 +314,13 @@ pub fn run() -> Result<(), Error> {
     let (mut pane, term) = Pane::new(720, 440).map_err(bad)?;
     let mut tty = Tty::new(port, term, pane.cell_size(), None, false);
     let mut loans = loan::Host::new(&mut tty)?;
-    let _shell = Shell::launch(&mut tty)?;
+    // A foreground pixel borrower must wait until the window actually has
+    // focus. An ordinary shell can start in a background or restored window.
+    let mut child = if program.is_none() {
+        Some(Shell::launch(&mut tty, None)?)
+    } else {
+        None
+    };
     let mut serial = None;
     let mut focus = None;
     let mut ready = false;
@@ -416,6 +436,9 @@ pub fn run() -> Result<(), Error> {
             )?;
             arm(connection.handle(), port, APP)?;
             ready = true
+        }
+        if child.is_none() && ready && focus.is_some() && !app.prepared() {
+            child = Some(Shell::launch(&mut tty, program.as_deref())?);
         }
         if ready && focus.is_some() && !text_input {
             match win.set_text_input(true) {

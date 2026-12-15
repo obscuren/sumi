@@ -336,7 +336,15 @@ pub const LINK: crate::c::Link = crate::c::Link::Static;
 pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
     let toolchain = crate::std_toolchain::ensure(root)?;
     let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
-    let rust_lib = crate::c::build_rust_lib(root, &toolchain, PACKAGE, LINK)?;
+    // The pinned port searches only the working directory. Bake in the
+    // guest path so plain "doom" works from any home, including in Suzuri.
+    let rust_lib = crate::c::build_rust_lib_with_env(
+        root,
+        &toolchain,
+        PACKAGE,
+        LINK,
+        &[("SUMI_IMAGE_IWAD", &doom.iwad_arg())],
+    )?;
     let dir = doom.source.join("doomgeneric");
     let sources: Vec<PathBuf> = SOURCES.iter().map(|s| dir.join(format!("{s}.c"))).collect();
     // Static, as it was (phase 7.7 Task 6: Doom stays so).

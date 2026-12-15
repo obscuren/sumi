@@ -21,7 +21,7 @@ use sumi_kurafs::{
 pub const KURA_DISK_BYTES: u64 = 128 << 20;
 /// The image for people, relative to the workspace root.
 pub const KURA_IMAGE: &str = "target/sumi/kura.img";
-/// The disk `cargo xtask run` keeps, relative to the main checkout.
+/// The disk `cargo xtask run` keeps, relative to the current checkout.
 pub const RUN_DISK: &str = "run/disk.img";
 /// Its size, sparse.
 pub const RUN_DISK_BYTES: u64 = 256 << 20;
@@ -691,44 +691,15 @@ fn write_seed<D: Disk>(pool: &mut Pool<D>, seed: &Seed, now_ns: u64) -> Result<(
     Ok(())
 }
 
-/// The main checkout, given the workspace `root` and the output of
-/// `git rev-parse --git-common-dir` there: the parent of the common `.git` directory (a
-/// relative answer, `.git`, is the checkout `root` itself).
-pub fn main_checkout_of(root: &Path, common_dir: &str) -> PathBuf {
-    let common = root.join(common_dir.trim());
-    common
-        .parent()
-        .map_or_else(|| root.to_path_buf(), Path::to_path_buf)
+/// The run disk's path under the current checkout `root`.
+pub fn run_disk_path(root: &Path) -> PathBuf {
+    root.join(RUN_DISK)
 }
 
-/// The main checkout of the workspace at `root` (a worktree's runs share its disk).
-pub fn main_checkout(root: &Path) -> Result<PathBuf, String> {
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git rev-parse --git-common-dir: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(main_checkout_of(
-        root,
-        &String::from_utf8_lossy(&out.stdout),
-    ))
-}
-
-/// The run disk's path under the main checkout `main`.
-pub fn run_disk_path(main: &Path) -> PathBuf {
-    main.join(RUN_DISK)
-}
-
-/// Takes `run/disk.img.lock` under `main` exclusively, as `lock_esp` takes the ESP's lock; held
+/// Takes `run/disk.img.lock` under `root` exclusively, as `lock_esp` takes the ESP's lock; held
 /// until the file is dropped.
-pub fn lock_run_disk(main: &Path) -> Result<File, String> {
-    let path = PathBuf::from(format!("{}.lock", run_disk_path(main).display()));
+pub fn lock_run_disk(root: &Path) -> Result<File, String> {
+    let path = PathBuf::from(format!("{}.lock", run_disk_path(root).display()));
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
@@ -753,7 +724,7 @@ pub fn lock_run_disk(main: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Makes sure `run/disk.img` under `main` is a Kura disk of this version: kept if it is one;
+/// Makes sure `run/disk.img` under `root` is a Kura disk of this version: kept if it is one;
 /// renamed to `run/disk.img.old` if it is none ([`PoolError::NotKura`]: a `SUMI` disk, a disk
 /// of an older format), and a new [`RUN_DISK_BYTES`] disk made, seeded with `seed` (the image
 /// `run` boots: decision C6). It is the owner's only persistent data, so nothing is lost
@@ -762,11 +733,11 @@ pub fn lock_run_disk(main: &Path) -> Result<File, String> {
 /// says what to move. The path, and the message to print if the disk was replaced. Call with
 /// [`lock_run_disk`] held.
 pub fn keep_run_disk(
-    main: &Path,
+    root: &Path,
     now_ns: u64,
     seed: &Seed,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let path = run_disk_path(main);
+    let path = run_disk_path(root);
     let mut message = None;
     if path.exists() {
         match open_pool(&path, Mode::ReadOnly) {
@@ -1531,22 +1502,10 @@ mod tests {
     }
 
     #[test]
-    fn main_checkout_from_a_worktree() {
+    fn worktrees_never_sync_sys_into_another_checkout() {
         let root = Path::new("/x/os/.worktrees/w");
-        assert_eq!(
-            main_checkout_of(root, "/x/os/.git\n"),
-            PathBuf::from("/x/os")
-        );
-        assert_eq!(
-            run_disk_path(&main_checkout_of(root, "/x/os/.git\n")),
-            PathBuf::from("/x/os/run/disk.img")
-        );
-        let main = Path::new("/x/os");
-        assert_eq!(main_checkout_of(main, ".git\n"), PathBuf::from("/x/os"));
-        assert_eq!(
-            run_disk_path(&main_checkout_of(main, ".git\n")),
-            PathBuf::from("/x/os/run/disk.img")
-        );
+        assert_eq!(run_disk_path(root), root.join("run/disk.img"));
+        assert_ne!(run_disk_path(root), run_disk_path(Path::new("/x/os")));
     }
 
     #[test]

@@ -76,6 +76,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
         app.default_action(&e);
     }
     let mut bar = Bar::new(generation);
+    bar.shortcut = std::env::var("SUMI_SHORTCUT").ok();
     bar.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
     let mut launch_serial = 0u64;
     let mut text = Text::default();
@@ -209,11 +210,15 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 popup.take().unwrap().dismiss();
                 match action {
                     Action::Manage(q) => manage(&mut w, &q)?,
-                    Action::Terminal if bar.terminal => {
+                    Action::Terminal | Action::Shortcut if bar.terminal => {
+                        use sumi_exchange::program::Message;
                         launch_serial = launch_serial.checked_add(1).ok_or(BAD_MESSAGE)?;
-                        let msg = sumi_exchange::program::Message::Terminal(launch_serial, None)
-                            .encode()
-                            .map_err(|_| BAD_MESSAGE)?;
+                        let request = if action == Action::Shortcut {
+                            Message::Shortcut(launch_serial)
+                        } else {
+                            Message::Terminal(launch_serial, None)
+                        };
+                        let msg = request.encode().map_err(|_| BAD_MESSAGE)?;
                         sumi_rt::channel_write(startup, &msg, &[]).map_err(from_error)?;
                     }
                     _ => (),

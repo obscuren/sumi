@@ -30,6 +30,14 @@ fn command_entry_is_explicit_and_never_uses_an_application_label() {
         Some(Action::Terminal)
     );
     b.terminal = true;
+    let second = |b: &Bar| {
+        let mut menu = Menu::open(b, Target::Start).unwrap();
+        menu.step(1);
+        menu.choose(b)
+    };
+    assert_ne!(second(&b), Some(Action::Shortcut));
+    b.shortcut = Some("Doom".into());
+    assert_eq!(second(&b), Some(Action::Shortcut));
     assert_eq!(
         Menu::open(&b, Target::Start).unwrap().choose(&b),
         Some(Action::Terminal)

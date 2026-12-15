@@ -37,7 +37,9 @@ impl Route {
         let request = Message::decode(packet)?;
         if request.serial() <= self.last
             || matches!(request, Message::List(..))
-            || (self.role == Role::Panel && !matches!(request, Message::Terminal(_, None)))
+            || (self.role == Role::Panel
+                && !matches!(request, Message::Terminal(_, None) | Message::Shortcut(_)))
+            || (self.role != Role::Panel && matches!(request, Message::Shortcut(_)))
         {
             return Err(Error::Invalid);
         }
@@ -99,6 +101,7 @@ pub enum Selection {
     Scan,
     Ordinary(crate::programs::Choice),
     Terminal(Option<String>),
+    Shortcut,
 }
 impl<T> crate::Session<T> {
     pub fn receive_program(
@@ -154,6 +157,9 @@ impl<T> crate::Session<T> {
                     return Err(Code::Denied);
                 }
                 Ok(Selection::Ordinary(choice.clone()))
+            }
+            Message::Shortcut(_) if system.is_some() && route.role == Role::Panel => {
+                Ok(Selection::Shortcut)
             }
             Message::Terminal(_, draft)
                 if system.is_some() && (draft.is_none() || route.role == Role::Launcher) =>
@@ -240,6 +246,10 @@ mod tests {
         let b = Message::Terminal(1, None).encode().unwrap();
         assert!(panel.receive(Owner { pid: 4, ..owner }, &b).is_err());
         assert!(panel.receive(owner, &b).is_ok());
+        assert!(panel.receive(owner, &b).is_err());
+        let b = Message::Shortcut(4).encode().unwrap();
+        assert!(launcher.receive(owner, &b).is_err());
+        assert_eq!(panel.receive(owner, &b), Ok(Message::Shortcut(4)));
         assert!(panel.receive(owner, &b).is_err());
     }
     #[test]
