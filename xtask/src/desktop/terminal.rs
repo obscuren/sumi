@@ -444,8 +444,8 @@ pub(crate) fn check(
 fn check_pixels(path: &Path, x: usize, y: usize, w: usize, h: usize) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let (width, height, p) = qemu::ppm(&bytes)?;
-    let stride = width as usize;
-    if stride < x + w || (height as usize) < y + h {
+    let stride = width;
+    if stride < x + w || height < y + h {
         return Err("short borrow capture".into());
     }
     let scale = (w / 320).min(h / 200);

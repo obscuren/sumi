@@ -290,7 +290,10 @@ pub(super) fn check(place: &Place, timeout: u64, large: bool) -> Result<(), Stri
                 let b = 3 * ((y + row) * w + x);
                 px[b..b + 144 * 3] == p[a..a + 144 * 3]
                     && px[b + 160 * 3..b + 320 * 3]
-                        .chunks_exact(3)
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .copied()
                         .all(|p| p == [50, 51, 50])
             })
         };

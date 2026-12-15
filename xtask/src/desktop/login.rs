@@ -481,7 +481,11 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
     if (nw, nh) != (w, h)
         || (0..h - 30).any(|y| {
             let i = 3 * y * w;
-            np[i..i + w * 3].chunks_exact(3).any(|rgb| rgb != &p[..3])
+            np[i..i + w * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .any(|rgb| rgb != &p[..3])
         })
     {
         return Err("previous user pixels on new desktop".into());
@@ -494,7 +498,9 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
         || (135..154).any(|y| {
             let i = 3 * (y * w + 108);
             ep[i..i + 64 * 3]
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .any(|rgb| rgb != &ep[bg..bg + 3])
         })
     {

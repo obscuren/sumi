@@ -31,19 +31,44 @@ storage, job budgets and force-quit behaviour need independent review.
 
 ## A. Audit and fault checks
 
-1. [ ] Add host checks in xtask for exact desktop image membership,
+1. [x] Add host checks in xtask for exact desktop image membership,
    privileged paths and roles, including the console-only configurations.
    Exercise a forbidden diagnostic, extra grant or misplaced role and
    fail the check. Review the existing memory and service restart bounds.
-2. [ ] Inject a failed partial write into appd's shared publisher. Verify
+2. [x] Inject a failed partial write into appd's shared publisher. Verify
    the actual policy and restore readers ignore incomplete state. A
    retry must replace the old record exactly. Exercise rename failure
    and existing Kura no-space tests. Review bytes left on disk.
-3. [ ] Review each authority crossing from logind to appd and from
+3. [x] Review each authority crossing from logind to appd and from
    appd to a child, including lock, loss of a controller, action and
    activation replies, role replacement, stale keys and raw paths.
    Fix violations before measuring. Run focused host, Clippy and
    Sumi release builds for every changed package.
+
+### A evidence
+
+The image builder now parses and checks the final graphical service
+configuration before packing it. Tests reject a global issuer, the
+other boot profiles, grants, test nodes, parent-prefix access, wrong
+startup and unexpected arguments. The ordinary and control images
+have no desktop startup role. Existing inventory tests check the
+binary lists. The app creation and admission paths use separate
+handles, process stamps and port ranges. The user command endpoint
+cannot send the login, tray or launcher attachment protocol.
+
+The reviewed child event keys occupy values below 2^61. Shell keys
+start there, console keys at 3×2^60 and exchange keys at 2^62. Link
+replacement never reuses a port range. Fude children get only a
+single-use admission, with a second owner check at redemption.
+
+StorageFull after 0, 1, half or all bytes of a staged write left the
+old policy and checkpoint readable. A failed rename preserved the
+destination. The publisher now releases the staging file on failure.
+Both stores accepted a subsequent write. Kura pool no-space and
+power-cut tests ran separately. Real full-volume logout is unverified.
+The 211 runner tests, focused user and storage tests, Clippy and both
+Sumi configurations passed. Runner Clippy excludes the existing Doom
+constant assertion. No desktop lint was suppressed.
 
 ## B. Sustained authenticated use and recovery
 

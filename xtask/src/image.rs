@@ -8,6 +8,8 @@ use std::process::Command;
 
 use sumi_initrd::Writer;
 
+mod desktop;
+
 use crate::qemu::Files;
 
 const LIMINE_TAG: &str = "v11.2.1-binary";
@@ -536,6 +538,9 @@ fn ramdisk(
                 which,
             )
             .into_bytes();
+        }
+        if which == Ramdisk::Graphical && path == "etc/services.conf" {
+            desktop::check(std::str::from_utf8(&data).map_err(|e| e.to_string())?)?;
         }
         if path == "etc/console.conf" {
             data = resolve_console_conf(&data, || image_zone(root))

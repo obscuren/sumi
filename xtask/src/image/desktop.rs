@@ -1,0 +1,128 @@
+//! Audit the generated service configuration, after composing the two
+//! inputs. The desktop broker is a logind child, never a global service.
+use sumi_config::{Desktop, Grant, Restart};
+
+fn names(base: &str, path: &str) -> bool {
+    base == "/" || path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
+}
+pub(super) fn check(text: &str) -> Result<(), String> {
+    let config = sumi_config::parse(text).map_err(|e| format!("desktop configuration: {e:?}"))?;
+    config
+        .check("/")
+        .map_err(|e| format!("desktop service check: {e:?}"))?;
+    let node = |name: &str| {
+        config
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    let display = node("dispd")?;
+    let login = node("logind")?;
+    let window = node("windowd")?;
+    for n in [display, login, window] {
+        if n.parent.as_deref() != Some("init")
+            || n.program.as_deref() != Some(&format!("/boot/bin/{}", n.name))
+            || n.restart != Restart::Always
+            || n.bind.is_some()
+        {
+            return Err(format!("invalid desktop service {}", n.name));
+        }
+    }
+    if display.args != ["graphical"]
+        || display.grants != [Grant::Framebuffer]
+        || login.args != ["graphical"]
+        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
+        || !window.args.is_empty()
+        || !window.grants.is_empty()
+        || window.desktop != Some(Desktop::Boot)
+        || window.ns != ["/admin/display/desktop"]
+        || window.publish != [("broker".into(), "/admin/window/admission".into())]
+    {
+        return Err("unexpected graphical profile or grant".into());
+    }
+    // A parent prefix exposes the protected path too. The consent and
+    // admission endpoints are supplied only in init's private derived view.
+    let paths = [
+        ("dispd", "marks", "/admin/display/marks", "logind"),
+        ("dispd", "prompt", "/admin/display/prompt", "privd"),
+        ("dispd", "desktop", "/admin/display/desktop", "windowd"),
+        ("dispd", "consent", "/admin/display/consent", ""),
+        ("windowd", "broker", "/admin/window/admission", ""),
+    ];
+    for (owner, key, path, reader) in paths {
+        let mut writers = config
+            .nodes
+            .iter()
+            .flat_map(|n| n.publish.iter().map(move |p| (&n.name, p)))
+            .filter(|(_, (_, p))| names(p, path));
+        if !matches!(writers.next(),Some((n,(k,p))) if n==owner && k==key && p==path)
+            || writers.next().is_some()
+        {
+            return Err(format!("unexpected publisher for {path}"));
+        }
+        for n in &config.nodes {
+            if n.ns.iter().any(|base| names(base, path)) != (n.name == reader) {
+                return Err(format!("unexpected access to {path} for {}", n.name));
+            }
+        }
+    }
+    for n in &config.nodes {
+        if n.program.as_deref() == Some("/boot/bin/appd")
+            || n.name == "appd"
+            || n.publish.iter().any(|(_, p)| names("/test", p))
+            || n.ns.iter().any(|p| names("/test", p))
+        {
+            return Err(format!("test or global issuer in {}", n.name));
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::super::{Ramdisk, desktop_services};
+    use super::*;
+    const BASE: &str = include_str!("../../../user/testconf/desktop.conf");
+    #[test]
+    fn only_authenticated_configuration_can_supply_the_private_desktop() {
+        check(&desktop_services(BASE, Ramdisk::Graphical)).unwrap();
+        for disk in [Ramdisk::DesktopControl, Ramdisk::Terminal, Ramdisk::Desktop] {
+            assert!(check(&desktop_services(BASE, disk)).is_err());
+        }
+    }
+    #[test]
+    fn reject_ambient_grants_diagnostic_nodes_and_ancestor_paths() {
+        let text = desktop_services(BASE, Ramdisk::Graphical);
+        for (old, new) in [
+            ("grants = framebuffer", "grants = framebuffer job"),
+            (
+                "ns = /boot /svc/display",
+                "ns = /boot /svc/display /admin/display",
+            ),
+            (
+                "ns = /boot /svc/display",
+                "ns = /boot /svc/display /admin/window/admission",
+            ),
+            (
+                "publish = /svc/display",
+                "publish = test:/test/control /svc/display",
+            ),
+            ("desktop = boot", "desktop = first-f6"),
+            ("args = graphical", "args = graphical debug"),
+        ] {
+            let changed = text.replacen(old, new, 1);
+            assert_ne!(changed, text);
+            assert!(check(&changed).is_err(), "{new}");
+        }
+        assert!(!names("/admin/window", "/admin/window2"));
+    }
+    #[test]
+    fn console_profiles_have_no_active_desktop_issuer() {
+        for text in [BASE, include_str!("../../../user/conf/services.conf")] {
+            let c = sumi_config::parse(text).unwrap();
+            assert!(c.nodes.iter().all(|n| n.desktop.is_none()
+                && !matches!(n.name.as_str(), "windowd" | "appd")
+                && !n.args.iter().any(|s| s == "graphical")));
+        }
+    }
+}

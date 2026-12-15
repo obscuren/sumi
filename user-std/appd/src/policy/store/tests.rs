@@ -71,6 +71,57 @@ fn duplicate_installations_cannot_share_a_recovered_grant() {
 }
 #[cfg(unix)]
 #[test]
+fn partial_write_exhaustion_preserves_both_stores_and_releases_staging_space() {
+    use crate::checkpoint::Snapshot;
+    let dir = std::env::temp_dir().join(format!(
+        "appd-full-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let (registry, ledger) = example();
+    save(&dir, &registry, &ledger).unwrap();
+    Snapshot::new(9, true).save(&dir).unwrap();
+    for (name, tmp) in [(NAME, "policy.new"), ("reopen", "reopen.new")] {
+        let path = dir.join(name);
+        let original = fs::read(&path).unwrap();
+        for n in [0, 1, original.len() / 2, original.len()] {
+            let e = publish_with(&dir, name, tmp, |f| {
+                f.write_all(&original[..n])?;
+                Err(ErrorKind::StorageFull.into())
+            })
+            .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::StorageFull);
+            assert!(!dir.join(tmp).exists());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(load(&dir, 9).unwrap().unwrap().1, ledger);
+            assert!(Snapshot::load(&dir, 9).unwrap().unwrap().reopen);
+        }
+    }
+    save(&dir, &registry, &Ledger::default()).unwrap();
+    Snapshot::new(9, false).save(&dir).unwrap();
+    assert!(load(&dir, 9).unwrap().unwrap().1.choices.is_empty());
+    assert!(!Snapshot::load(&dir, 9).unwrap().unwrap().reopen);
+    fs::remove_dir_all(dir).unwrap();
+}
+#[cfg(unix)]
+#[test]
+fn failed_rename_preserves_destination_and_removes_only_staging_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "appd-rename-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join(NAME)).unwrap();
+    let (registry, ledger) = example();
+    assert!(save(&dir, &registry, &ledger).is_err());
+    assert!(dir.join(NAME).is_dir());
+    assert!(!dir.join("policy.new").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+#[cfg(unix)]
+#[test]
 fn atomic_private_replacement_never_recovers_staging_bytes() {
     use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!(

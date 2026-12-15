@@ -179,6 +179,14 @@ pub fn save(dir: &Path, registry: &Registry, ledger: &Ledger) -> io::Result<()> 
     publish(dir, NAME, "policy.new", &bytes)
 }
 pub(crate) fn publish(dir: &Path, name: &str, temporary: &str, bytes: &[u8]) -> io::Result<()> {
+    publish_with(dir, name, temporary, |file| file.write_all(bytes))
+}
+fn publish_with(
+    dir: &Path,
+    name: &str,
+    temporary: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let tmp = dir.join(temporary);
     let file = dir.join(name);
     let mut f = OpenOptions::new()
@@ -187,9 +195,16 @@ pub(crate) fn publish(dir: &Path, name: &str, temporary: &str, bytes: &[u8]) -> 
         .truncate(true)
         .mode(0o600)
         .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, &file)?;
+    if let Err(e) = write(&mut f)
+        .and_then(|_| f.sync_all())
+        .and_then(|_| fs::rename(&tmp, &file))
+    {
+        // A partial staging file can itself prevent the next write on
+        // a full volume. Never unlink the durable name on failure.
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     // Kura sync commits the whole pool, including the rename. Use the
     // directory on a Unix host to persist the directory entry itself.
     #[cfg(target_os = "sumi")]
