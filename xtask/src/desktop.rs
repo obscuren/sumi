@@ -300,7 +300,7 @@ pub(super) fn check(
             Monitor("sendkey f7"),
             Expect {
                 tag: "windowd",
-                text: "completed frames=1",
+                text: "completed frames=1 intervening wakes=",
             },
             Monitor("sendkey f9"),
             Expect {

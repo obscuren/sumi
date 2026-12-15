@@ -1,6 +1,7 @@
 //! Standalone login boot using production binaries and disposable accounts.
 use super::*;
 mod reopen;
+mod soak;
 
 pub(crate) fn launch(
     root: &Path,
@@ -413,7 +414,59 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
         Monitor("sendkey meta_l-esc"),
         Pause(230),
         Monitor("sendkey c"),
-        Pause(400),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(430),
+        // Build a faulty application in the disposable user's home. It
+        // maps normally, then wedges inside the first close request.
+        Type("echo '#include <sumi/window.h>' > stuck.c\n"),
+        Pause(200),
+        Type(concat!(
+            "echo 'int main(){SumiApplication*a=sumi_application_create();SumiEvent e;",
+            "while(sumi_application_next(a,&e,1)==SUMI_EVENT){",
+            "if(e.kind==SUMI_DID_FINISH)sumi_window_show(sumi_window_create(a,\"Stuck\",380,180));",
+            "if(e.kind==SUMI_SHOULD_CLOSE)for(;;){}",
+            "sumi_application_finish(a,&e,0);}return 0;}' >> stuck.c\n",
+        )),
+        Pause(300),
+        Type("tcc -o stuck stuck.c && ./stuck\n"),
+        Expect {
+            tag: "windowd",
+            text: "size=380x180 serial=1",
+        },
+        Pause(310),
+        Forbid {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(230),
+        Monitor("sendkey c"),
+        Pause(900),
+        Allow {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Monitor("sendkey meta_l-esc"),
+        Pause(230),
+        Monitor("sendkey x"),
+        Expect {
+            tag: "windowd",
+            text: "surface dismissed",
+        },
+        Pause(420),
+        // Dismissal releases the surface. The shell still owns the
+        // foreground process, so interrupt it via the terminal.
+        Monitor("sendkey ctrl-c"),
+        Pause(620),
+        Type("ps -a\n"),
+        Expect {
+            tag: "privd",
+            text: "processes.list  for guest: refused (policy)",
+        },
+        Pause(320),
         Monitor("sendkey ctrl-alt-q"),
         Expect {
             tag: "dispd",

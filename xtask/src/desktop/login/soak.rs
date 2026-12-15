@@ -1,0 +1,109 @@
+//! Run after the unlinked console check. The same account, display and
+//! four shell components stay live across every cycle.
+use super::*;
+const CYCLES: usize = 6;
+pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
+    let snap = if large {
+        "size=952x1138 serial=2"
+    } else {
+        "size=632x738 serial=2"
+    };
+    let frame = |text| Expect {
+        tag: "windowd",
+        text,
+    };
+    let mut steps = Vec::new();
+    for text in ["size=720x440", "size=952x", "size=632x"] {
+        steps.push(Allow {
+            tag: "windowd",
+            text,
+        });
+    }
+    let start = [
+        Monitor("sendkey meta_l-ret"),
+        frame("size=720x440 serial=1"),
+        Pause(460),
+    ];
+    let close = [Type("exit\n"), frame("retired launch"), Pause(450)];
+    for _ in 0..CYCLES {
+        steps.extend(start);
+        steps.extend([
+            Monitor("sendkey meta_l-shift-2"),
+            Pause(220),
+            Monitor("sendkey meta_l-2"),
+            Pause(260),
+            Monitor("sendkey meta_l-left"),
+            frame(snap),
+            Pause(230),
+            Monitor("sendkey meta_l-down"),
+            frame("size=720x440 serial=3"),
+            Pause(250),
+            Monitor("sendkey meta_l-shift-1"),
+            Pause(220),
+            Monitor("sendkey meta_l-1"),
+            Pause(300),
+        ]);
+        steps.extend(close);
+    }
+    // A third normal family must not evict either of the first two.
+    steps.extend(start);
+    steps.extend([
+        Monitor("sendkey meta_l-ret"),
+        frame("client frame 1 pid"),
+        Pause(700),
+        Forbid {
+            tag: "windowd",
+            text: "client frame 1 pid",
+        },
+        Forbid {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Monitor("sendkey meta_l-ret"),
+        Pause(850),
+        Allow {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Allow {
+            tag: "windowd",
+            text: "client frame 1 pid",
+        },
+    ]);
+    steps.extend(close);
+    steps.extend([
+        Type("ps -a\n"),
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(200),
+        Monitor("sendkey esc"),
+        frame("desk presented"),
+        Pause(380),
+    ]);
+    steps.extend(close);
+    // Cold idle is 1721/1740 pages. Leave room for retained glyphs and
+    // broker collections, well below a surviving terminal's footprint.
+    steps.extend([
+        Monitor("sendkey ctrl-alt-l"),
+        ExpectAtMost {
+            tag: "logind",
+            text: "desktop session 2 at lock uses ",
+            max: 2048,
+            warn: Some(1920),
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Secret(qemu::Protected("sumi-test-password\n")),
+        Expect {
+            tag: "logind",
+            text: "desktop session 2 verified",
+        },
+        frame("desk presented"),
+        Pause(340),
+    ]);
+    steps
+}

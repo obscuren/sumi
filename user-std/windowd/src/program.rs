@@ -109,7 +109,10 @@ fn run(
         let until = if ready { WAIT_FOREVER } else { deadline };
         let until = until.min(hub.deadline()).min(desk.chooser_deadline());
         let invalid = |_| Error::Invalid;
-        match port_wait(port, until) {
+        let wake = port_wait(port, until);
+        #[cfg(feature = "desktop-tests")]
+        diagnostics.wake();
+        match wake {
             Err(Error::TimedOut) if ready => {}
             Err(e) => return Err(e),
             Ok(p) if server.owns(p.key) => server.dispatch(

@@ -72,19 +72,44 @@ constant assertion. No desktop lint was suppressed.
 
 ## B. Sustained authenticated use and recovery
 
-1. [ ] Extend the second login boot in `xtask/src/desktop/login`.
+1. [x] Extend the second login boot in `xtask/src/desktop/login`.
    Use the original signing-in and restoration sequence. Leave an
    authenticated user with no reopened terminals. Start and retire
    repeated genuine jobs with Super+Enter, move and resize via public
    shortcuts, and switch between workspaces. Check the exact message
    sequence, sizes, job use and final drain. Run both resolutions.
-2. [ ] Verify refusal at the visible client limit. Keep a working
+2. [x] Verify refusal at the visible client limit. Keep a working
    terminal after the other exits. Recheck F12, lock, input reset,
    service death and seat recovery on the appropriate images. Keep
    the existing walk, reboot, failure, terminal and control cases.
-3. [ ] Run control and measurement boots from matched snapshots,
+3. [x] Run control and measurement boots from matched snapshots,
    inspect images and compare with the 9.2 and 9.3 tables. Investigate
    regressions using stage times. Record idle and pressure evidence.
+
+### B evidence
+
+The authenticated guest compiles Hello in Suzuri, closes it, then
+compiles a second C client in its own home which stops dispatching on
+ShouldClose. The runner forbids retirement after ordinary close, uses
+Super+Esc then X, interrupts the foreground job and tests that the
+surviving shell can still submit a request to privd. No additional
+binary or test privilege is supplied by the image.
+
+After remount the linked console launches Hello. A 64×64 patch matches
+the empty desktop after sending Hello to desktop two and matches the
+original window after following it. This precedes revocation and lock.
+Six new terminal jobs then move to desktop two, snap to half, restore,
+return and exit in sequence. A pair of terminals survives a third
+launch request. After closing one, the survivor can still request an
+administrator prompt. The lock sample stays below 2,048 pages. Both
+output sizes pass and all final desktop jobs drain.
+
+The measurements and controls are in the [release review](../../desktop-release.md).
+The idle diagnostic samples returns from the server wait, excluding
+the measuring key. The first run of the combined suite identified
+a cached Suzuri missing the new issuer even though its copied source
+was current. The focused boots used a rebuilt binary. Stage C verifies
+the full suite with the affected packages rebuilt.
 
 ## C. Regression and handoff
 

@@ -94,6 +94,7 @@ mod tests {
     fn reject_ambient_grants_diagnostic_nodes_and_ancestor_paths() {
         let text = desktop_services(BASE, Ramdisk::Graphical);
         for (old, new) in [
+            ("program = /boot/bin/consoled", "program = /boot/bin/appd"),
             ("grants = framebuffer", "grants = framebuffer job"),
             (
                 "ns = /boot /svc/display",

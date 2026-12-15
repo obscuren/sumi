@@ -164,10 +164,15 @@ pub(super) fn fault(batch: &SeatInput, h: Handle, log: Handle) -> Result<(), Err
 pub(super) struct Diagnostics {
     pub stream: bench::Stream,
     completed: u64,
+    wakes: u64,
+    since: u64,
     motion: Option<u64>,
     measured: bool,
 }
 impl Diagnostics {
+    pub fn wake(&mut self) {
+        self.wakes = self.wakes.saturating_add(1);
+    }
     pub fn reset(&mut self, desk: &mut Desk) {
         self.motion = None;
         self.stream.cancel(desk);
@@ -184,7 +189,16 @@ impl Diagnostics {
             return true;
         }
         if press(batch, 0x40) {
-            let _ = debug_format(log, format_args!("completed frames={}", self.completed));
+            // Exclude the packet that delivered the measuring keystroke.
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "completed frames={} intervening wakes={} interval_us={}",
+                    self.completed,
+                    self.wakes.saturating_sub(1),
+                    sumi_rt::clock_get().saturating_sub(self.since) / 1000
+                ),
+            );
         }
         let motion = batch
             .input
@@ -211,6 +225,8 @@ impl Diagnostics {
 
     pub fn complete(&mut self, log: Handle, end: u64, desk: &mut Desk) {
         self.completed += 1;
+        self.wakes = 0;
+        self.since = sumi_rt::clock_get();
         if let Some((g, id, x, y, buttons)) = desk.presented_window() {
             let r = g.outer();
             let _ = debug_format(
