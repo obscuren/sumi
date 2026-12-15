@@ -1,6 +1,6 @@
 # Phase 9 — Desktop master implementation plan
 
-**15 December 2026 · 9.7 in progress · 9.6 verified · 9.5 integration pending**
+**15 December 2026 · 9.8 design · 9.7 regression running · session integration pending**
 
 **Finish line.** On the 512 MiB QEMU machine, boot to a graphical login, open
 Suzuri, build a small C program with TCC, run it directly, move its window to
@@ -242,7 +242,7 @@ The initial fonts still use replacements for uncovered scripts.
 1. [x] Build retained layout, focus traversal, invalidation and custom canvases.
    Start with labels, buttons, text and password fields, lists, menus, scrolling
    and dialogs. Add controls as required by the shell, login and picker.
-2. [ ] Connect shortcuts, menus, toolbar actions and the optional palette to
+2. [x] Connect shortcuts, menus, toolbar actions and the optional palette to
    the same command state. Require explicit export for external actions.
    Route through the first responder, key and main windows, then the app.
    Test unsupported versus disabled commands and revalidate at execution.
@@ -260,7 +260,14 @@ The initial fonts still use replacements for uncovered scripts.
 A permitted accessibility client can invoke Save without raw input injection.
 No protected value appears in the tree or primary selection.
 
+The editor and gallery run in the test image. A separate reader has
+exercised scoped semantic Save. The text clipboard path is verified
+within the editor. Primary selection, cross-application offers and drag
+and drop still require live session integration before release.
+
 ### 9.8 — Desktop shell and replaceable components
+
+[Design](../specs/2026-12-15-sumi-phase9_8-desktop-shell-design.md) · [Implementation plan](2026-12-15-sumi-phase9_8-desktop-shell.md)
 
 1. [ ] Give F6 the full output, cover ordinary panels in fullscreen and preserve trusted interruption.
    Build the bottom bar, Sumi menu, workspace and window lists, tray and

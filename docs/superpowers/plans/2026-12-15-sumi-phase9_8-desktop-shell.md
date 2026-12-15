@@ -1,0 +1,107 @@
+# Phase 9.8 — Desktop shell implementation plan
+
+[Design](../specs/2026-12-15-sumi-phase9_8-desktop-shell-design.md) ·
+[Master plan](2026-12-14-sumi-phase9-desktop-master.md)
+
+## Review
+
+Reviewed at 7987b4cb, based on main at 7d689898. Kura stage 4 has its own branch and an unmerged image
+migration. Continue on the isolated 512 MiB image. Keep the system and
+home origin checks in the broker. Use explicit rescan and the existing
+static pinning path until watch recovery and sealed code are available.
+Leave the normal console image independent.
+
+Current findings from the service boundaries and tests follow.
+
+- `dispd/src/program/desktop.rs` attaches a seat with the text area height.
+  Geometry, copy size, bounds, cursor limits, damage, restoration and
+  protected review have to change together. Keep the console row for
+  ordinary console sessions. Check the last pixel row and stride padding.
+- `windowd::budget` admits two worst-case root families. Each has a
+  separate launch lease. Charging each shell role as another fullscreen
+  family would exceed that budget. Classify surfaces before Hello and
+  before allocating buffers. Bound areas, children, event backlogs, kernel
+  queues and the number of simultaneous small clients. Verify rejection
+  of an attempt to grow a small surface into an uncharged fullscreen one.
+- `sumi_proto::window::desktop` already defines observation, snapshot,
+  resync, pick, manage, hotkey, role and shortcut. The server implements
+  several roles as passive. A live panel needs pointer routing without
+  stealing document focus. A silent tray host needs a registry and
+  placement contract. A shortcut fixed in the server must yield to a
+  live authorised shell component while retaining its fallback.
+- `appd` holds the admission lease. It can narrow three existing grants.
+  Extend the signed-in issuer's role profiles explicitly. An application
+  requesting ordinary geometry access must never inherit shell operations.
+  Confirm the actual stamp on every service channel. The 9.7 semantic
+  route and local commands do not grant raw injection or screen capture.
+- The bar, tray, switcher and launcher are independent Rust std programs.
+  Reuse common client code and assets. Measure the effect of every extra
+  ELF on the boot memory floor. Use shared code in one executable with
+  distinct jobs where it materially reduces duplication. Keep a test
+  program's temporary capabilities out of the shipped launch path.
+
+## A. Output and recovery
+
+1. [ ] Add failing geometry and ownership tests. Give the F6 attachment
+   full height, including the last row, at both resolutions. Keep the row
+   on F1–F5 and F12. Check failed attachment, stride, hidden submissions,
+   stale completion, switching mid-copy and recovery.
+2. [ ] Preserve the trusted row and exclusive input over protected content.
+   Redraw the desktop on resume. Update the seat and geometry acceptance
+   cases and capture the entire fullscreen output. Run the control, fault,
+   ordinary and large guests. Commit the verified change.
+3. [ ] Budget the small surface class. Bind grants to leases, reject
+   ungranted roles and excess size, bound the copy pool and keep the
+   minimum console allowance. Test stale leases and release under stress.
+
+## B. Public shell clients
+
+1. [ ] Test panel and tray placement, hit testing, invalidation of the old
+   work area, fullscreen occlusion, modal and key focus. Test the public
+   subscription and management interface with a second implementation.
+2. [ ] Draw the bottom bar using theme metrics. Use a single measured
+   layout for painting and hit testing. Exercise window switching, menus,
+   polite close, full labels, overflow, desktops, clock and empty states.
+   Verify changes from a different client. Commit the bar.
+3. [ ] Bind the launcher and switcher shortcuts through public requests.
+   Test activation, repeats, lost modifier release, Escape, cancellation
+   on seat loss, component death and duplicate bindings. Implement the
+   recent-first switcher and keyboard-only launcher. Check stable IDs
+   across rescans, ambiguous matches and unavailable programs. Verify
+   a brokered launch and Reopen. Commit each component.
+4. [ ] Add tray registry publication, replacement, host rediscovery,
+   tooltip and owner activation. Check a background utility with no
+   windows and another with a last-window decision. Expose a way to
+   stop background apps that survives loss of the bar.
+
+## C. Attention and automation
+
+1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,
+   progress, expiry and dismissal. Test identity collisions across apps
+   and sessions, stale action clicks, rollback on queue exhaustion,
+   protected suppression and logout cleanup. Connect actions to live I2
+   declarations. Commit the service and client checks.
+2. [ ] Add a protected indication and an independently handled stop
+   operation first. Test denial and revocation without a shell. Only
+   then allow scoped capture or automation. Reject protected surfaces,
+   stale grants and synthetic privilege escalation. Verify removal
+   before acknowledgement.
+
+## D. Integration
+
+1. [ ] Start the ordinary clients in distinct jobs on the isolated image.
+   Replace each while an application keeps presenting. Verify focus,
+   tray state, work area, input and shortcuts with the old job gone.
+   Capture mockups 06–10 equivalents at 1280×800 and 1920×1200.
+2. [ ] Compare captures and memory samples. Recheck all consoles,
+   foreground borrowers, protected review and keyboard recovery. Run
+   host tests, Clippy, release builds and the full four-job regression.
+   Update invariant and master ledgers. Identify any blocked integration
+   work explicitly before moving to 9.9.
+
+## Failure and rollback
+
+Revoke roles and stop new grants first. Retire shell jobs, restore
+fallback shortcuts and recalculate work areas. If loss of a service
+cannot be made safe, release F6 to a known console. Never fall back to
+granting a client the display, broad namespace or issuer authority.
