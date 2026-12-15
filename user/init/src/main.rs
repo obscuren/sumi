@@ -65,16 +65,18 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, PROCESS_LIST_RIGHTS, Packet, SIG_EXITED,
-    SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, channel_create, clock_get,
-    debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_info,
-    job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm, vmo_create,
-    vmo_freeze, vmo_read, vmo_write, wait_async,
+    WAIT_FOREVER, bootstrap, channel_create, clock_get, debug_format, debug_write, file,
+    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, port_create,
+    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_freeze, vmo_read, vmo_write,
+    wait_async,
 };
 use sumi_supervise::{AfterPacket, after_packet};
 
 #[cfg(feature = "desktop-tests")]
 mod desktop;
 mod graphical;
+mod power;
+use sumi_rt::{SIG_PEER_CLOSED, SIG_READABLE};
 const PAGE: u64 = 4096;
 /// The largest ramdisk `init` maps (1 GiB).
 const INITRD_MAX: usize = 1 << 30;
@@ -152,6 +154,7 @@ fn mapped_size(vmo: Handle, len: u64) -> Result<u64, Error> {
 
 /// The `/boot` server's handler: the tree, and what each connection is a connection to.
 struct Boot<'a> {
+    power: power::Power,
     tree: &'a Tree<'static>,
     /// Each accepted connection's node, and whether it is a node connection (`NODE`).
     conns: BTreeMap<u64, (NodeId, bool)>,
@@ -162,6 +165,9 @@ struct Boot<'a> {
 
 impl Handler for Boot<'_> {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        if let Some(result) = self.power.open(open) {
+            return result;
+        }
         let from = match open.from {
             None => Tree::root(),
             // Every accepted connection is in `conns`; an unknown one is not served (it must
@@ -178,7 +184,11 @@ impl Handler for Boot<'_> {
         Ok(self.tree.kind(node))
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(&mut self, conn: u64, msg: &[u8], info: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+        if self.power.connections.contains(&conn) {
+            close(handles);
+            return self.power.request(info,msg);
+        }
         let Some(&(node, node_conn)) = self.conns.get(&conn) else {
             close(handles);
             return None;
@@ -199,6 +209,7 @@ impl Handler for Boot<'_> {
     }
 
     fn closed(&mut self, conn: u64) {
+        self.power.connections.remove(&conn);
         self.conns.remove(&conn);
     }
 }
@@ -412,12 +423,15 @@ fn config<'t>(tree: &Tree<'t>, log: Handle) -> Option<(sumi_config::Config, &'t 
     }
 }
 
-/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until `h` is readable or its peer
-/// closed, or until `deadline_ns` (`TimedOut`), serving `/boot` meanwhile: the child a start
-/// waits for (`kurafsd`, answering a storage step) may be reading `/boot` as it starts, and
-/// without this both would wait until the deadline. Every other packet is held, in order, for
-/// the loop, which takes them before it waits again. A packet of an earlier wait that timed out
-/// may end this one early; its caller looks at `h` again. The deadline holds under steady
+/// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until one of `signals` is asserted
+/// on `h` (a reply's channel end readable or its peer closed; a child's process exited, for
+/// `Children::stop_all`, shutdown Task 5), or until `deadline_ns` (`TimedOut`), serving `/boot`
+/// meanwhile: the child a start waits for (`kurafsd`, answering a storage step) may be reading
+/// `/boot` as it starts, as a child asked to stop may as it stops, and without this both would
+/// wait until the deadline. Every other packet is held, in order, for the loop, which takes
+/// them before it waits again (a stopped child's exit packet among them: `Children::packet`
+/// finds no instance for it). A packet of an earlier wait that timed out may end this one
+/// early; its caller looks at `h` again. The deadline holds under steady
 /// `/boot` traffic (`port_wait` answers a queued packet even past it): once the clock is at or
 /// past it, the packet in hand is served or held and the wait ends `TimedOut`
 /// ([`after_packet`]).
@@ -426,9 +440,10 @@ fn serve_until(
     serving: &RefCell<(Server, Boot<'_>)>,
     held: &RefCell<VecDeque<Packet>>,
     h: Handle,
+    signals: u32,
     deadline_ns: u64,
 ) -> Result<(), Error> {
-    wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, WAIT_KEY)?;
+    wait_async(h, signals, port, WAIT_KEY)?;
     loop {
         let packet = port_wait(port, deadline_ns)?;
         let next = after_packet(packet.key == WAIT_KEY, clock_get(), deadline_ns);
@@ -531,7 +546,9 @@ fn main() -> i64 {
         return 3;
     };
     server.set_log(log);
+    let authority = boot.take("power_authority");
     let handler = Boot {
+        power: power::Power::new(log),
         tree: &tree,
         conns: BTreeMap::new(),
         code: code_authority,
@@ -560,6 +577,14 @@ fn main() -> i64 {
         }
     };
 
+    {
+        let (server, handler) = &mut *serving.borrow_mut();
+        if let Err(status) = handler.power.bind(server, admin_client) {
+            let _ = debug_format(log, format_args!("cannot bind power node: {status}"));
+            return 5;
+        }
+    }
+
     let first = config(&tree, log);
     let mut nodes = first
         .as_ref()
@@ -571,7 +596,9 @@ fn main() -> i64 {
     let mut hooks = graphical::Startup::new(inner, &mut nodes, log, graphical.is_some());
     let elf = |path: &str| program(&tree, path, code_authority);
     let private = |node: &str| private(&archive, node);
-    let wait = |h: Handle, deadline_ns: u64| serve_until(port, &serving, &held, h, deadline_ns);
+    let wait = |h: Handle, signals: u32, deadline_ns: u64| {
+        serve_until(port, &serving, &held, h, signals, deadline_ns)
+    };
     let ctx = Ctx {
         log,
         job: system,
@@ -616,10 +643,20 @@ fn main() -> i64 {
                 hooks.inner.sample(log, s);
             }
         }
+        let (stop, deadline) = serving.borrow_mut().1.power.poll(admin_client);
+        if let Some(action) = stop {
+            let reason = power::wire(action);
+            hooks.stop(&ctx, reason);
+            if let Some(group) = &mut second {
+                group.stop_all(&ctx, reason);
+            }
+            children.stop_all(&ctx, reason);
+            power::finish(log, authority, action, port);
+        }
         usage.look(log);
         // What a start's wait held first, in order.
         let next = held.borrow_mut().pop_front();
-        let packet: Packet = match next.map_or_else(|| port_wait(port, usage.next), Ok) {
+        let packet: Packet = match next.map_or_else(|| port_wait(port, usage.next.min(deadline)), Ok) {
             Ok(p) => p,
             // Time to look at the root job's usage again (at the loop's top).
             Err(Error::TimedOut) => continue,

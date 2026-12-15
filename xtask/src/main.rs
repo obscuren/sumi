@@ -925,6 +925,13 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
 /// at a step `supervisor` pays for itself, which `start_steps` runs before the child's job is
 /// made: without its leaf's frames reserve, or without its kernel-bytes reserve, that is where
 /// it fails (`program:`), and it still escalates.
+///
+/// The polite stop (shutdown spec §6.4, Task 5): `stoptest` stops its children 2 s after it
+/// started them (its test argument `stop_after_ms`), last started first: `stopper-b` answers
+/// its `STOP` and exits with 0, `deaf` ignores it and is killed at its 1 s, `stopper-a`
+/// answers; then `stoptest` exits with 0 and `init` does not restart it. `stopgone`'s
+/// `gone-early` ended on its own before the stop: the stop names only `still-up`, and a line of
+/// the stop naming `gone-early` fails the boot ([`SERVICES_BOOT_FAIL_ON`]).
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -979,6 +986,23 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "init",
         text: "hogs crashed (exited with 3)",
     },
+    qemu::Step::InOrder(&[
+        ("stopper-b", "stopper b: stop 1"),
+        ("stoptest", "stopped stopper-b (exited with 0) in"),
+        ("stoptest", "deaf did not stop within 1 s; killed"),
+        ("stopper-a", "stopper a: stop 1"),
+        ("stoptest", "stopped stopper-a (exited with 0) in"),
+        ("init", "stoptest ended (exited with 0); not restarted"),
+    ]),
+    qemu::Step::InOrder(&[
+        (
+            "stopgone",
+            "gone-early ended (exited with 0); not restarted",
+        ),
+        ("still-up", "stopper up: stop 1"),
+        ("stopgone", "stopped still-up (exited with 0) in"),
+        ("init", "stopgone ended (exited with 0); not restarted"),
+    ]),
     I8042_BOUND,
     RTC_BOUND,
     BLK_BOUND,
@@ -1119,6 +1143,15 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("hogs", "cannot start hogcrash: debug_log"),
     ("hogs", "cannot start hogcrash: derive"),
     ("hogs", "cannot start hogcrash: program"),
+    // The polite stop: no line of `stopgone`'s stop names `gone-early`, which ended before it
+    // (the two lines `Children::stop_all` logs for a child, and the child's own); `deaf`
+    // never answers, and the stopping supervisors exit with 0 only.
+    ("stopgone", "stopped gone-early"),
+    ("stopgone", "gone-early did not stop"),
+    ("gone-early", "stopper gone: stop"),
+    ("deaf", "stopper deaf: stop"),
+    ("init", "stoptest crashed"),
+    ("init", "stopgone crashed"),
 ];
 
 /// Seconds the services boot may take.
@@ -1807,7 +1840,9 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// The login image is the largest of the boots that check this floor, and the shipped
 /// configuration's own boot (normal) has more frames than it (94 672 against 93 997 at
 /// phase 7.7's close; 93 565 against 92 820 at phase 7.8 Task 11, when the static set went
-/// into the image and both numbers went from 93 000 to 92 000). It is not the largest image a test boots: the Doom boot's is the
+/// into the image and both numbers went from 93 000 to 92 000; 92 687 against 91 918 at the
+/// shutdown phase's Task 2, whose larger kernel file took the login boot under 92 000, and
+/// both went to 91 000). It is not the largest image a test boots: the Doom boot's is the
 /// login image with Doom and the owner's WAD added, its root job has fewer frames than this
 /// number (91 668 at phase 7.8's close, 332 under 92 000; 92 846 at phase 7.7's close), and
 /// that boot checks no floor. The owner's local build with Doom is the shipped image with

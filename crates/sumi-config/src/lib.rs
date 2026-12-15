@@ -68,6 +68,22 @@ pub const STORAGE_NODE: &str = "/admin/kurafs-storage";
 /// Where a service's own volume appears in its view: this and its node name
 /// (`/var/private/NAME`), added by `init` with Derive's `add` (decision C1).
 pub const STORAGE_VIEW_PREFIX: &str = "/var/private/";
+/// Where `init` binds the power node (shutdown spec §5.4): `shutdown` schedules and cancels a
+/// power-off or reboot there. No node publishes at, inside or above it, and no view keeps it
+/// but [`POWER_NODE_HOLDER`]'s ([`Config::check`]); `/admin` and `/` are kept by nobody.
+pub const POWER_NODE: &str = "/admin/power";
+/// The one node whose view may keep [`POWER_NODE`]: `privd` hands it on to the programs it
+/// starts as root (`session_view::ROOT_EXTRA`).
+pub const POWER_NODE_HOLDER: &str = "privd";
+/// Where `dispd` serves the notices `init` sends it (shutdown spec §6.3). Only `init`'s view
+/// reaches it: [`Config::check`] refuses any other node's view that keeps it, a path inside
+/// it, or one above it.
+pub const NOTICE_NODE: &str = "/admin/display/notice";
+/// How long a service gets to stop when `init` asks it to, in seconds, when no `stop_wait`
+/// says otherwise (shutdown spec §6.4.1).
+pub const DEFAULT_STOP_WAIT_S: u32 = 2;
+/// The most a `stop_wait` may be, in seconds.
+pub const STOP_WAIT_MAX_S: u32 = 120;
 /// The node name the storage node is published under (`publish = storage:/admin/kurafs-storage`).
 const STORAGE_NODE_NAME: &str = "storage";
 /// A node with `storage` keeps no path at or inside this one: its add would lie inside a kept
@@ -337,6 +353,7 @@ pub struct KeyLines {
     pub limits: u32,
     pub keep_reserve: u32,
     pub storage: u32,
+    pub stop_wait: u32,
     pub raw_disk: u32,
 }
 
@@ -360,8 +377,9 @@ pub struct Node {
     /// The ELF to start, a path below `/boot`, or in the second stage below `/sys` ([`two_stage`])
     /// (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
-    /// A service's `args`: the arguments its supervisor passes after the program's own name
-    /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
+    /// A service's or a supervisor's `args`: the arguments its supervisor passes after the
+    /// program's own name (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no
+    /// quoting). A supervisor's go to `supervisor` (its test argument `stop_after_ms`).
     pub args: Vec<String>,
     pub desktop: Option<Desktop>,
     pub restart: Restart,
@@ -394,6 +412,12 @@ pub struct Node {
     /// boot's tests), and never on [`DISK_HOLDER`] itself. A child's view is derived from its
     /// supervisor's, so a supervisor above such a node needs it too.
     pub raw_disk: bool,
+    /// How long its supervisor waits for it to stop when asked, in seconds (`stop_wait`,
+    /// 1..=[`STOP_WAIT_MAX_S`]): [`DEFAULT_STOP_WAIT_S`] for a service or a driver; for a
+    /// supervisor that does not say, one more than the sum of its children's, worked out by
+    /// [`parse`] (children first, so a nested supervisor counts its own), and a written one
+    /// below that is refused by [`Config::check`].
+    pub stop_wait_s: u32,
     /// A driver's `match`.
     pub matches: Option<Match>,
     pub key_lines: KeyLines,
@@ -469,11 +493,12 @@ enum Key {
     Desktop,
     KeepReserve,
     Storage,
+    StopWait,
     RawDisk,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 18] = [
+    const ALL: [(&'static str, Key); 19] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -492,6 +517,7 @@ impl Key {
         ("keep_reserve", Key::KeepReserve),
         ("storage", Key::Storage),
         ("raw_disk", Key::RawDisk),
+        ("stop_wait", Key::StopWait),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -499,15 +525,16 @@ impl Key {
     }
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
-    /// `program` and no `args`; only drivers `match`; drivers get an empty namespace, no grants
-    /// and no `args`; only services take `keep_reserve` and `storage`. A driver takes `parent`
-    /// in the grammar only so that `check_drivers` can name the line.
+    /// `program` (its `args` go to `supervisor`: the test argument `stop_after_ms`); only
+    /// drivers `match`; drivers get an empty namespace, no grants and no `args`; only services
+    /// take `keep_reserve` and `storage`. A driver takes `parent` in the grammar only so that
+    /// `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
-            (Key::Desktop | Key::Args | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
+            (Key::Desktop | Key::KeepReserve | Key::Storage, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
-            (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
+            (Key::Args | Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
         }
     }
@@ -795,6 +822,15 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             };
             lines.keep_reserve = line;
         }
+        Key::StopWait => {
+            node.stop_wait_s = number(value)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=STOP_WAIT_MAX_S).contains(n))
+                .ok_or_else(|| {
+                    format!("bad stop_wait \"{value}\" (1 to {STOP_WAIT_MAX_S} seconds)")
+                })?;
+            lines.stop_wait = line;
+        }
         Key::Storage => {
             node.storage = match value {
                 "own" => Some(Storage::Own),
@@ -848,6 +884,7 @@ fn section(inner: &str, line: u32) -> Result<Node, ConfigError> {
         window_s: DEFAULT_WINDOW_S,
         backoff_min_ms: DEFAULT_BACKOFF_MIN_MS,
         backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
+        stop_wait_s: DEFAULT_STOP_WAIT_S,
         ..Node::default()
     })
 }
@@ -938,6 +975,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     if let Some(last) = nodes.last() {
         finish(last)?;
     }
+    work_out_stop_waits(&mut nodes);
     Ok(Config { nodes })
 }
 
@@ -960,6 +998,27 @@ pub fn two_stage(first: &str, second: &str) -> Result<(Config, Config), ConfigEr
     };
     both.check_stages("/", first.nodes.len())?;
     Ok((first, second))
+}
+
+/// Fills in the `stop_wait` of each supervisor that does not write one: one more than the sum
+/// of its children's. A child comes after its parent in a checked file, so going backwards
+/// finishes the children first and a nested supervisor counts its own worked-out value.
+fn work_out_stop_waits(nodes: &mut [Node]) {
+    for at in (0..nodes.len()).rev() {
+        if nodes[at].kind != Kind::Supervisor || nodes[at].key_lines.stop_wait != 0 {
+            continue;
+        }
+        let name = nodes[at].name.clone();
+        nodes[at].stop_wait_s = children_stop_wait(nodes, &name);
+    }
+}
+
+/// One more than the sum of the `stop_wait`s of the nodes whose parent is `name`.
+fn children_stop_wait(nodes: &[Node], name: &str) -> u32 {
+    nodes
+        .iter()
+        .filter(|n| n.parent.as_deref() == Some(name))
+        .fold(1u32, |sum, n| sum.saturating_add(n.stop_wait_s))
 }
 
 /// Where a node's parent stands, for [`Config::check`].
@@ -996,6 +1055,12 @@ impl Config {
     /// - no view keeps [`RAW_DISK`], a path below it, `/dev` whole or `/`, but
     ///   [`DISK_HOLDER`]'s, which keeps [`RAW_DISK`] exactly, and a `raw_disk = yes` node's;
     ///   `raw_disk` only in a configuration without [`DISK_HOLDER`], and never on it (R85).
+    /// - no node publishes at, inside or above [`POWER_NODE`] (`init` binds it), and no view
+    ///   keeps it, a path inside it or one above it (`/admin`, `/`) but [`POWER_NODE_HOLDER`]'s,
+    ///   which may keep it and what lies inside it, and none keeps [`NOTICE_NODE`] or a path
+    ///   inside or above it (only `init`'s view reaches it);
+    /// - each `stop_wait` is 1..=[`STOP_WAIT_MAX_S`], and a supervisor's is at least one more
+    ///   than the sum of its children's.
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
         self.check_stages(root_scope, self.nodes.len())
     }
@@ -1123,13 +1188,18 @@ impl Config {
                 }
             }
             check_publish_overlap(node, earlier)?;
+            check_power_publish(node)?;
+        }
+        // Validate parentage across stages before summing child deadlines.
+        for node in &self.nodes {
+            check_stop_wait(node, &self.nodes)?;
         }
         Ok(())
     }
 
     /// drivers.conf's rules (§13.1): only kind `driver`, names unique, no `parent`, a `match`
     /// and a `program` (below `/boot`), no reserve above its cap (as in [`Config::check`]), and
-    /// every `publish` path below `/dev`.
+    /// every `publish` path below `/dev`, and each `stop_wait` in range.
     pub fn check_drivers(&self) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             if node.kind != Kind::Driver {
@@ -1159,6 +1229,7 @@ impl Config {
                 }
             }
             check_publish_overlap(node, &self.nodes[..at])?;
+            check_stop_wait(node, &self.nodes)?;
         }
         Ok(())
     }
@@ -1277,6 +1348,48 @@ fn check_publish_overlap(node: &Node, earlier: &[Node]) -> Result<(), ConfigErro
     Ok(())
 }
 
+/// No node publishes at, inside or above [`POWER_NODE`]: it is `init`'s alone.
+fn check_power_publish(node: &Node) -> Result<(), ConfigError> {
+    for (_, path) in &node.publish {
+        if inside(path, POWER_NODE) || inside(POWER_NODE, path) {
+            return error(
+                node.at(node.key_lines.publish),
+                format!("publish path \"{path}\" overlaps {POWER_NODE}, which {ROOT} binds"),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A node's `stop_wait` is in range, and a supervisor's covers its children's: at least one
+/// more than the sum of theirs (spec §6.4.1). The children's are already worked out or
+/// checked, as a child comes after its parent.
+fn check_stop_wait(node: &Node, all: &[Node]) -> Result<(), ConfigError> {
+    let line = node.at(node.key_lines.stop_wait);
+    if !(1..=STOP_WAIT_MAX_S).contains(&node.stop_wait_s) {
+        return error(
+            line,
+            format!(
+                "stop_wait {} is outside 1 to {STOP_WAIT_MAX_S} seconds",
+                node.stop_wait_s
+            ),
+        );
+    }
+    if node.kind == Kind::Supervisor {
+        let least = children_stop_wait(all, &node.name);
+        if node.stop_wait_s < least {
+            return error(
+                line,
+                format!(
+                    "stop_wait {} is below {least}: its children's stop_waits and 1 more",
+                    node.stop_wait_s
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A node's `storage` (decision C2): only below `init`, with an earlier node that publishes
 /// the node `storage` at [`STORAGE_NODE`], and with no keep at or inside `/var`.
 fn check_storage(node: &Node, parent: &Parent<'_>, earlier: &[Node]) -> Result<(), ConfigError> {
@@ -1375,6 +1488,25 @@ fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), Con
             return error(
                 line,
                 format!("ns path \"{k}\" holds {STORAGE_NODE}, which only {ROOT}'s view keeps"),
+            );
+        }
+        // Only `init`'s view reaches the notice node (shutdown spec §8).
+        if inside(NOTICE_NODE, k) || inside(k, NOTICE_NODE) {
+            return error(
+                line,
+                format!("ns path \"{k}\" overlaps {NOTICE_NODE}, which only {ROOT}'s view keeps"),
+            );
+        }
+        // The power node: `privd`'s view alone keeps it (or a path inside it); no view keeps
+        // `/admin` or `/`, which would hold it.
+        let holds_power = inside(POWER_NODE, k);
+        let in_power = inside(k, POWER_NODE);
+        if (holds_power && k != &POWER_NODE) || (in_power && node.name != POWER_NODE_HOLDER) {
+            return error(
+                line,
+                format!(
+                    "ns path \"{k}\" holds {POWER_NODE}, which only {POWER_NODE_HOLDER}'s view keeps"
+                ),
             );
         }
         if below(k, BOOT) {

@@ -84,6 +84,8 @@ fn node(kind: Kind, name: &str, line: u32) -> Node {
 fn bare(node: &Node) -> Node {
     Node {
         key_lines: KeyLines::default(),
+        // The grammar tests below do not say it (the `stop_wait` tests do).
+        stop_wait_s: 0,
         ..node.clone()
     }
 }
@@ -511,8 +513,11 @@ fn args_parse() {
     // None given: no arguments.
     let config = parse("[service a]\nparent = init\n").expect("it parses");
     assert!(config.nodes[0].args.is_empty());
-    // A supervisor takes none (it runs `supervisor`), a driver neither.
-    fails(parse("[supervisor s]\nargs = x\n"), 2, "args");
+    // A supervisor takes them too (`supervisor` reads its test argument `stop_after_ms`,
+    // shutdown Task 5); a driver none.
+    let config =
+        parse("[supervisor s]\nparent = init\nargs = stop_after_ms 2000\n").expect("it parses");
+    assert_eq!(config.nodes[0].args, strings(&["stop_after_ms", "2000"]));
     fails(parse("[driver d]\nargs = x\n"), 2, "args");
     fails(
         parse("[service a]\nargs = x\nargs = y\n"),
@@ -1426,7 +1431,12 @@ fn shipped_configs_load() {
     assert_eq!(echo.parent.as_deref(), Some("tests"));
     assert_eq!(echo.publish, [(String::new(), "/svc/echo".to_string())]);
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
-    assert_eq!(top, ["devd", "crashy", "tests", "flaky", "hogs"]);
+    assert_eq!(
+        top,
+        [
+            "devd", "crashy", "tests", "flaky", "hogs", "stoptest", "stopgone"
+        ]
+    );
     for name in &top[1..] {
         let node = test.nodes.iter().find(|n| n.name == *name).unwrap();
         assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
@@ -1468,6 +1478,26 @@ fn shipped_configs_load() {
     assert_eq!(names, ["hog", "hogcrash"]);
     assert_eq!(hogs[0].limits.frames, Some(Amount::Percent(100)));
     assert_eq!(hogs[0].limits.kernel_bytes, Some(Amount::Percent(100)));
+    // The polite stop (shutdown Task 5): `stoptest` stops itself after 2 s; it started
+    // `stopper-a`, `deaf` and `stopper-b` in that order, so it stops them the other way round.
+    // Its `stop_wait` is worked out: 2 + 1 + 2, + 1. `stopgone`'s first child has ended on its
+    // own before the stop. Neither supervisor comes back.
+    for (name, children, stop_wait) in [
+        ("stoptest", &["stopper-a", "deaf", "stopper-b"][..], 6),
+        ("stopgone", &["gone-early", "still-up"][..], 5),
+    ] {
+        let node = test.nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(node.args, ["stop_after_ms", "2000"], "{name}");
+        assert_eq!(node.restart, Restart::Never, "{name}");
+        assert_eq!(node.stop_wait_s, stop_wait, "{name}");
+        let names: Vec<&str> = test.children_of(name).map(|n| n.name.as_str()).collect();
+        assert_eq!(names, children, "{name}");
+    }
+    let deaf = test.nodes.iter().find(|n| n.name == "deaf").unwrap();
+    assert_eq!(deaf.stop_wait_s, 1);
+    let gone = test.nodes.iter().find(|n| n.name == "gone-early").unwrap();
+    assert_eq!(gone.restart, Restart::Never);
+    assert_eq!(gone.args, ["gone", "exit_after_ms", "500"]);
     // `selftest`'s `default_cap_and_frames_cap` reads the default share: no frames cap.
     let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
     assert_eq!(selftest.limits.frames, None);
@@ -1704,7 +1734,8 @@ fn kurafsd_is_configured() {
 /// phase 7.8; 94672 normal, 95454 services, 95621 consoles, 93997 login at phase 7.7's
 /// close; 93518 login with the compiler and the headers, phase 7.8 Task 10; 93565 normal,
 /// 95401 services, 95569 consoles, 92820 login with the static set, `libc.a` and Sumi's static
-/// start file, phase 7.8 Task 11), rounded down. Since phase 7.8 Task 1 the image costs its size once (the
+/// start file, phase 7.8 Task 11; 92687 normal, 91918 login at the shutdown phase's Task 2,
+/// whose kernel file grew by 784 KB, 199 frames, mostly debug information), rounded down. Since phase 7.8 Task 1 the image costs its size once (the
 /// modules are used in place), so N still falls as files move into it: each task that grows the
 /// image reads the login boot's line again (pre-flight amendment A4), and the login boot
 /// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal:
@@ -2271,7 +2302,8 @@ fn privd_is_configured() {
                 "/admin/accounts",
                 "/admin/homes",
                 "/admin/sessions",
-                PROMPT
+                PROMPT,
+                POWER_NODE
             ]
         );
         assert_eq!(p.publish, [(String::new(), "/svc/privilege".to_string())]);
@@ -3777,6 +3809,260 @@ fn shipped_two_stages_check() {
                 }
                 name => assert_eq!(program, Some(format!("/boot/bin/{name}").as_str())),
             }
+        }
+    }
+}
+
+/// `stop_wait` (shutdown spec §6.4.1): absent it is [`DEFAULT_STOP_WAIT_S`]; written it is 1
+/// to 120 seconds, and anything else is refused at its line.
+#[test]
+fn stop_wait_parsed() {
+    let svc = |keys: &str| format!("[service a]\nparent = init\nprogram = /boot/bin/a\n{keys}\n");
+    assert_eq!(DEFAULT_STOP_WAIT_S, 2);
+    assert_eq!(load(&svc("")).unwrap().nodes[0].stop_wait_s, 2);
+    let config = load(&svc("stop_wait = 20")).unwrap();
+    assert_eq!(config.nodes[0].stop_wait_s, 20);
+    assert_eq!(config.nodes[0].key_lines.stop_wait, 4);
+    assert_eq!(load(&svc("stop_wait = 1")).unwrap().nodes[0].stop_wait_s, 1);
+    assert_eq!(
+        load(&svc("stop_wait = 120")).unwrap().nodes[0].stop_wait_s,
+        120
+    );
+    for bad in ["0", "121", "x", "-3", "2s", "99999999999"] {
+        fails(
+            load(&svc(&format!("stop_wait = {bad}"))),
+            4,
+            "bad stop_wait",
+        );
+    }
+    fails(
+        load(&svc("stop_wait = 2\nstop_wait = 3")),
+        5,
+        "duplicate key",
+    );
+    // A driver takes it too, from drivers.conf.
+    let drivers = "[driver d]\nmatch = isa:rtc\nprogram = /boot/bin/rtc\nstop_wait = 3\n";
+    assert_eq!(load_drivers(drivers).unwrap().nodes[0].stop_wait_s, 3);
+    fails(
+        load_drivers(&drivers.replace("= 3", "= 0")),
+        4,
+        "bad stop_wait",
+    );
+    let plain = "[driver d]\nmatch = isa:rtc\nprogram = /boot/bin/rtc\n";
+    assert_eq!(load_drivers(plain).unwrap().nodes[0].stop_wait_s, 2);
+}
+
+/// `n` services of the supervisor `s`, named `c0`...
+fn children(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("[service c{i}]\nparent = s\nprogram = /boot/bin/a\n\n"))
+        .collect()
+}
+
+/// A supervisor that writes no `stop_wait` gets one more than the sum of its children's,
+/// children first: a nested supervisor counts its own worked-out value.
+#[test]
+fn supervisor_stop_wait_worked_out() {
+    let config = load(&under_supervisor("", &children(5))).unwrap();
+    assert_eq!(config.nodes[0].stop_wait_s, 11);
+    // A child that writes one counts as written.
+    let text = under_supervisor(
+        "",
+        &children(5).replace("/a\n\n[service c4", "/a\nstop_wait = 5\n\n[service c4"),
+    );
+    assert_eq!(load(&text).unwrap().nodes[0].stop_wait_s, 14);
+    // `t` is `s`'s child, with two children of its own (5) and a service of 4: 5 + 4 + 1.
+    let text = "[supervisor s]\nparent = init\n\n\
+        [supervisor t]\nparent = s\n\n\
+        [service a]\nparent = t\nprogram = /boot/bin/a\n\n\
+        [service b]\nparent = t\nprogram = /boot/bin/a\n\n\
+        [service c]\nparent = s\nprogram = /boot/bin/a\nstop_wait = 4\n";
+    let config = load(text).unwrap();
+    assert_eq!(config.nodes[1].stop_wait_s, 5);
+    assert_eq!(config.nodes[0].stop_wait_s, 10);
+    // No children: 1.
+    assert_eq!(
+        load("[supervisor e]\nparent = init\n").unwrap().nodes[0].stop_wait_s,
+        1
+    );
+}
+
+/// A written supervisor `stop_wait` must cover its children's: 11 for five of 2, so 10 is
+/// refused at its line and 12 accepted; and one over 120 is refused.
+#[test]
+fn supervisor_stop_wait_covers_children() {
+    fails(
+        load(&under_supervisor("stop_wait = 10", &children(5))),
+        3,
+        "stop_wait 10 is below 11",
+    );
+    for ok in [11, 12] {
+        let text = under_supervisor(&format!("stop_wait = {ok}"), &children(5));
+        assert_eq!(load(&text).unwrap().nodes[0].stop_wait_s, ok);
+    }
+    // Worked out above the most a wait may be.
+    let big = (0..7)
+        .map(|i| format!("[service c{i}]\nparent = s\nprogram = /boot/bin/a\nstop_wait = 20\n\n"))
+        .collect::<String>();
+    fails(load(&under_supervisor("", &big)), 1, "outside 1 to 120");
+    // A nested supervisor's written value is checked against its children's too.
+    let text = "[supervisor s]\nparent = init\n\n\
+        [supervisor t]\nparent = s\nstop_wait = 2\n\n\
+        [service a]\nparent = t\nprogram = /boot/bin/a\n";
+    fails(load(text), 6, "below 3");
+}
+
+/// `devd`'s children are in drivers.conf, which `Config::check` cannot see: its written
+/// `stop_wait` covers its drivers' (the sum and 1) in every configuration that runs the
+/// shipped drivers.conf, and the other shipped waits are as the spec says.
+#[test]
+fn devd_covers_its_drivers() {
+    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
+    let need: u32 = drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1;
+    assert_eq!(need, 7);
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let wait = |n: &str| {
+            config
+                .nodes
+                .iter()
+                .find(|x| x.name == n)
+                .unwrap()
+                .stop_wait_s
+        };
+        assert!(wait("devd") >= need, "{name}");
+        assert_eq!(wait("devd"), 7, "{name}");
+        assert_eq!(wait("kurafsd"), 20, "{name}");
+    }
+    let normal = shipped_normal();
+    let consoles = normal.nodes.iter().find(|n| n.name == "consoles").unwrap();
+    assert_eq!(consoles.stop_wait_s, 11);
+}
+
+/// A configuration with `privd`-like and other nodes, for the power node's rules.
+fn with_ns(name: &str, ns: &str) -> String {
+    format!("[service {name}]\nparent = init\nprogram = /boot/bin/a\nns = {ns}\n")
+}
+
+/// `/admin/power` is `init`'s: no node publishes at, inside or above it; only `privd` keeps it,
+/// and no node keeps `/admin` or `/`, which would hold it.
+#[test]
+fn power_node_rules() {
+    assert_eq!(POWER_NODE, "/admin/power");
+    assert_eq!(POWER_NODE_HOLDER, "privd");
+    for publish in [
+        "/admin/power",
+        "/admin/power/x",
+        "p:/admin/power",
+        "p:/admin/power/x/y",
+        "/admin",
+    ] {
+        let text =
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = {publish}\n");
+        fails(load(&text), 4, "overlaps /admin/power");
+    }
+    assert!(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = p:/admin/powers\n")
+            .is_ok()
+    );
+    // `privd` keeps it, and what lies inside it.
+    assert!(load(&with_ns("privd", "/boot /admin/power")).is_ok());
+    assert!(load(&with_ns("privd", "/admin/power/x")).is_ok());
+    // No other node does.
+    fails(
+        load(&with_ns("logind", "/boot /admin/power")),
+        4,
+        "only privd's view keeps",
+    );
+    fails(
+        load(&with_ns("logind", "/admin/power/x")),
+        4,
+        "/admin/power",
+    );
+    // `/admin` and `/` hold it, for any node (as for the storage node).
+    for name in ["privd", "logind"] {
+        for ns in ["/admin", "/"] {
+            // (`/admin` and `/` also hold the storage node, which is refused first.)
+            fails(load(&with_ns(name, ns)), 4, "which only");
+        }
+    }
+    // A supervisor below `init` that lists none is fine; one that keeps `/` is not.
+    fails(
+        load("[supervisor s]\nparent = init\nns = /\n"),
+        3,
+        "which only",
+    );
+}
+
+/// `/admin/display/notice` is reached from `init`'s view alone: no `ns` keep at, inside or
+/// above it, for any node, `privd` included.
+#[test]
+fn notice_node_kept_by_none() {
+    assert_eq!(NOTICE_NODE, "/admin/display/notice");
+    for name in ["privd", "dispd", "logind"] {
+        for ns in [
+            "/admin/display/notice",
+            "/admin/display/notice/x",
+            "/admin/display",
+            "/admin",
+            "/",
+        ] {
+            let result = load(&with_ns(name, ns));
+            assert!(result.is_err(), "{name} {ns}");
+        }
+    }
+    fails(
+        load(&with_ns("dispd", "/admin/display/notice")),
+        4,
+        "overlaps /admin/display/notice",
+    );
+    // The paths beside it stay as they were.
+    assert!(load(&with_ns("privd", "/admin/display/prompt")).is_ok());
+    assert!(load(&with_ns("logind", "/admin/display/marks")).is_ok());
+}
+
+/// A session's view does not keep the power node; the root programs' view adds it.
+#[test]
+fn session_keep_lacks_power() {
+    for k in session_view::KEEP {
+        assert!(!inside(k, POWER_NODE) && !inside(POWER_NODE, k), "{k}");
+    }
+    assert_eq!(session_view::ROOT_EXTRA, [POWER_NODE]);
+}
+
+/// Shutdown Task 8 (pre-flight PF1, Task 4's m19): in both configurations that start `privd`,
+/// its view keeps the power node (bound by `init` before any child starts, so it is there when
+/// `privd`'s view is made), and the configuration still passes its checks (the keep is
+/// `POWER_NODE_HOLDER`'s alone).
+#[test]
+fn privd_keeps_the_power_node() {
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+    ] {
+        let config = whole(text);
+        let privd = config.nodes.iter().find(|n| n.name == "privd").unwrap();
+        assert!(privd.ns.iter().any(|p| p == POWER_NODE), "{:?}", privd.ns);
+        for node in config.nodes.iter().filter(|n| n.name != POWER_NODE_HOLDER) {
+            assert!(
+                !node.ns.iter().any(|p| inside(POWER_NODE, p)),
+                "{}: {:?}",
+                node.name,
+                node.ns
+            );
         }
     }
 }

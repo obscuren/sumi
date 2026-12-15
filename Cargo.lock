@@ -265,6 +265,7 @@ dependencies = [
  "sumi-config",
  "sumi-initrd",
  "sumi-ns",
+ "sumi-power",
  "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
@@ -545,6 +546,14 @@ name = "sumi-policy"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-power"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
+
+[[package]]
 name = "sumi-proto"
 version = "0.1.0"
 dependencies = [
@@ -620,6 +629,7 @@ name = "supervisor"
 version = "0.1.0"
 dependencies = [
  "sumi-config",
+ "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
 ]

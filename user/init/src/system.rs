@@ -151,7 +151,7 @@ fn pause(ctx: &Ctx, until: u64) {
         if set {
             // A timer is never readable: the wait ends at `until` (or early, on a packet of an
             // earlier wait; the caller tries again).
-            let _ = wait(timer, until);
+            let _ = wait(timer, sumi_rt::SIG_SIGNALED, until);
         }
         let _ = handle_close(timer);
         if set {

@@ -18,6 +18,7 @@ use sumi_initrd::Archive;
 use crate::boot;
 use crate::object::authority::{
     self, CODE_AUTHORITY_RIGHTS, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS,
+    POWER_AUTHORITY_RIGHTS,
 };
 use crate::object::framebuffer;
 use crate::object::job::{Job, LiveJob};
@@ -394,7 +395,8 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
 /// `code_authority`), `initrd` (the ramdisk's memory object `initrd`, with
 /// [`INITRD_RIGHTS`]; no handle here has `EXECUTE` since the system image retired, phase 10
 /// stage 4), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
-/// passes it only to direct children granted `log_source`), `framebuffer` (with
+/// passes it only to direct children granted `log_source`), `power_authority` (with
+/// POWER_AUTHORITY_RIGHTS, held only by init), `framebuffer` (with
 /// `FRAMEBUFFER_RIGHTS`, only if the kernel kept a framebuffer: init passes it only to direct
 /// children granted `framebuffer`, the display manager), then `debug_authority` only if SIP is
 /// off (see [`authority`]).
@@ -417,9 +419,13 @@ pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>
         ),
         (Object::Memory(initrd), INITRD_RIGHTS),
         (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
+        (
+            Object::PowerAuthority(authority::power_authority()),
+            POWER_AUTHORITY_RIGHTS,
+        ),
     ];
     let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0\
-        code_authority\0initrd\0log_source\0"
+        code_authority\0initrd\0log_source\0power_authority\0"
         .to_vec();
     if let Some(fb) = framebuffer::framebuffer() {
         handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
@@ -443,7 +449,8 @@ pub mod test_hooks {
     use alloc::vec::Vec;
 
     use sumi_abi::{
-        CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, VMO_FROZEN_RIGHTS, rights,
+        CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, POWER_AUTHORITY_RIGHTS,
+        VMO_FROZEN_RIGHTS, rights,
     };
 
     use crate::object::job::Job;
@@ -524,6 +531,15 @@ pub mod test_hooks {
         (
             Object::CodeAuthority(authority::code_authority()),
             CODE_AUTHORITY_RIGHTS,
+        )
+    }
+
+    /// The power authority, with the rights init gets ([`POWER_AUTHORITY_RIGHTS`]), for a
+    /// test's handle table.
+    pub fn power_authority() -> (Object, u32) {
+        (
+            Object::PowerAuthority(authority::power_authority()),
+            POWER_AUTHORITY_RIGHTS,
         )
     }
 

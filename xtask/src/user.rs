@@ -1063,6 +1063,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/alwayscrash", In::Services)),
     },
+    // The polite stop (shutdown Task 5): the services boot's `stoptest` and `stopgone`.
+    Program {
+        package: "testprogs",
+        bin: "stopper",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/stopper", In::Services)),
+    },
     Program {
         package: "testprogs",
         bin: "hog",

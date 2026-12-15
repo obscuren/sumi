@@ -66,6 +66,12 @@ impl<H: Hooks> Startup<H> {
         }
     }
 
+    pub fn stop(&mut self, ctx: &Ctx, reason: u8) {
+        if let Some(mut group) = self.group.take() {
+            group.stop_all(ctx, reason);
+        }
+    }
+
     pub fn packet(&mut self, ctx: &Ctx, p: &Packet) -> bool {
         if p.key == VIEW {
             let Some(h) = self.login else { return true };

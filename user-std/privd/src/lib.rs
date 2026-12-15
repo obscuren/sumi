@@ -49,7 +49,7 @@ use sumi_proto::privilege::{
 };
 use sumi_proto::screen::Ticket;
 use sumi_proto::sessions::SessionReply;
-use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error};
+use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error};
 
 #[cfg(test)]
 mod tests;
@@ -953,7 +953,28 @@ pub fn startup_parts(bytes: &[u8]) -> Option<StartupParts> {
 /// connection closes or it is done.
 #[derive(Debug)]
 pub struct Pending<T> {
-    by_app: BTreeMap<u64, (u64, Option<T>)>,
+    by_app: BTreeMap<u64, Held<T>>,
+}
+
+/// One waiting request: its connection, its header (for the reply) and its token (taken once
+/// its connection closes).
+#[derive(Debug)]
+struct Held<T> {
+    conn: u64,
+    header: Header,
+    token: Option<T>,
+}
+
+/// A request held when `privd` was told to stop (shutdown spec §6.5): the answer to write on
+/// its connection, and its token, to cancel its worker (which takes any admin box down).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Stopped<T> {
+    pub conn: u64,
+    /// The request's header: the reply carries its `txid`.
+    pub header: Header,
+    /// Always `UNAVAILABLE`.
+    pub status: Status,
+    pub token: T,
 }
 
 impl<T> Default for Pending<T> {
@@ -967,11 +988,22 @@ impl<T> Default for Pending<T> {
 impl<T> Pending<T> {
     /// Admits a request of `app` on connection `conn`: `BUSY` (and the token back) if one of
     /// that app's is still waiting.
-    pub fn admit(&mut self, app: u64, conn: u64, token: T) -> Result<(), (T, Status)> {
+    pub fn admit(
+        &mut self,
+        app: u64,
+        conn: u64,
+        header: Header,
+        token: T,
+    ) -> Result<(), (T, Status)> {
         if self.by_app.contains_key(&app) {
             return Err((token, BUSY));
         }
-        self.by_app.insert(app, (conn, Some(token)));
+        let held = Held {
+            conn,
+            header,
+            token: Some(token),
+        };
+        self.by_app.insert(app, held);
         Ok(())
     }
 
@@ -981,15 +1013,33 @@ impl<T> Pending<T> {
     pub fn closed(&mut self, conn: u64) -> Vec<T> {
         self.by_app
             .values_mut()
-            .filter(|(c, _)| *c == conn)
-            .filter_map(|(_, token)| token.take())
+            .filter(|h| h.conn == conn)
+            .filter_map(|h| h.token.take())
+            .collect()
+    }
+
+    /// `privd` was told to stop (shutdown spec §6.5): every request it holds is answered
+    /// `UNAVAILABLE`, without waiting for what its worker waits for (the admin box's user,
+    /// `dispd`); the tokens come back to cancel the workers. A request whose requester left
+    /// has nobody to answer and is not listed. Nothing is held afterwards.
+    pub fn stop(&mut self) -> Vec<Stopped<T>> {
+        std::mem::take(&mut self.by_app)
+            .into_values()
+            .filter_map(|h| {
+                Some(Stopped {
+                    conn: h.conn,
+                    header: h.header,
+                    status: UNAVAILABLE,
+                    token: h.token?,
+                })
+            })
             .collect()
     }
 
     /// `app`'s request is decided: its place is free, and its token, unless its connection
     /// closed first, comes back.
     pub fn done(&mut self, app: u64) -> Option<T> {
-        self.by_app.remove(&app).and_then(|(_, token)| token)
+        self.by_app.remove(&app).and_then(|h| h.token)
     }
 
     /// How many are waiting.

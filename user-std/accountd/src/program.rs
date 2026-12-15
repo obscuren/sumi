@@ -36,6 +36,8 @@ const KEY_TIMER: u64 = 1;
 const KEY_DONE: u64 = 2;
 /// The storage's port key: its start handle closed (`kurafsd` is gone; ruling R75).
 const KEY_STORAGE: u64 = 3;
+/// Its lifecycle channel (shutdown spec §6.5).
+const KEY_LIFECYCLE: u64 = 4;
 /// The worker's stack: Argon2's memory is on the heap, its own frames are small.
 const WORKER_STACK: usize = 256 << 10;
 /// The nodes `init` publishes (`verify:/admin/accounts/verify`, `admin:/admin/accounts/admin`).
@@ -709,6 +711,17 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, port: Handle, mut memory: Mem
 }
 
 /// One packet: the server's, the timer's, or the worker's (whose results the loop takes).
+/// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5; else it
+/// is watched again).
+fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+    match own {
+        Some(own) if packet.key == KEY_LIFECYCLE => {
+            sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
     match packet.key {
         KEY_TIMER => {
@@ -716,6 +729,8 @@ fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
             a.armed = None;
         }
         KEY_STORAGE => a.storage_gone(),
+        // A `STOP` was dealt with by the loop; anything else on it is dropped there too.
+        KEY_LIFECYCLE => {}
         key if server.owns(key) => server.dispatch(packet, a),
         _ => {}
     }
@@ -833,6 +848,14 @@ pub fn main() -> ExitCode {
         let _ = debug_write(log, "no port or timer");
         return ExitCode::from(3);
     };
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): it exits 0 at once; every change was
+    // saved before it was answered.
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
     // Its storage's server gone (ruling R75): the packet ends it.
     if let Some(storage) = storage
         && let Err(e) = wait_async(storage, SIG_PEER_CLOSED, port, KEY_STORAGE)
@@ -899,9 +922,13 @@ pub fn main() -> ExitCode {
                 return ExitCode::from(4);
             }
         };
+        if stop_asked(own, port, &packet) {
+            return ExitCode::SUCCESS;
+        }
         handle(&mut a, &mut server, &packet);
         for _ in 0..DRAIN {
             match port_wait(port, 0) {
+                Ok(p) if stop_asked(own, port, &p) => return ExitCode::SUCCESS,
                 Ok(p) => handle(&mut a, &mut server, &p),
                 Err(_) => break,
             }

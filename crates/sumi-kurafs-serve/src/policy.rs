@@ -8,7 +8,10 @@
 //!   *Why a batch bound:* every changing call reserves `RESERVE_PER_OP` metadata blocks until
 //!   the next commit, which runs out after about 190 calls on 64 MiB (item 55).
 //! - **`SYNC`** ([`Fs::sync`]) commits if anything changed since the last commit, and answers
-//!   at once otherwise.
+//!   at once otherwise. **The last commit** ([`Fs::close`], on `STOP`) does the same and
+//!   answers the commit number the pool is closed at.
+//! - **The interval** is [`COMMIT_INTERVAL_NS`] unless [`Fs::set_commit_interval`] sets
+//!   another (`kurafsd`'s test argument `commit_interval_s`).
 //! - **`NO_SPACE`** ([`Fs::with_room`], items 55 and 58): every changing call goes through it.
 //!   Refused for room, the call may fit after a commit, which gives back what the calls since
 //!   the last one reserved (and shortens the keep under pending pressure): it commits once and
@@ -53,11 +56,12 @@ impl<D: Disk> Fs<D> {
             || self.next_commit_at().is_some_and(|at| now >= at)
     }
 
-    /// When the oldest change since the last commit is [`COMMIT_INTERVAL_NS`] old: where
-    /// `kurafsd` arms its timer. `None` with no change counted.
+    /// When the oldest change since the last commit is [`COMMIT_INTERVAL_NS`] old (or the
+    /// interval [`Fs::set_commit_interval`] set): where `kurafsd` arms its timer. `None` with
+    /// no change counted.
     pub fn next_commit_at(&self) -> Option<u64> {
         self.first_change
-            .map(|t| t.saturating_add(COMMIT_INTERVAL_NS))
+            .map(|t| t.saturating_add(self.interval_ns))
     }
 
     /// Commits the pool, recording `now`: the new commit's number. A failed commit fails the
@@ -77,6 +81,24 @@ impl<D: Disk> Fs<D> {
             self.commit(now)?;
         }
         Ok(())
+    }
+
+    /// Commits after `ns` instead of [`COMMIT_INTERVAL_NS`] (`kurafsd`'s test argument
+    /// `commit_interval_s`, shutdown Task 7); the batch and dirty bounds stay.
+    pub fn set_commit_interval(&mut self, ns: u64) {
+        self.interval_ns = ns;
+    }
+
+    /// The last commit, when the service stops (shutdown spec §6.5): commits if anything
+    /// changed since the last commit, as [`Fs::sync`], and answers the pool's commit number
+    /// then (the one it had if nothing changed: nothing is written). `IO` if the pool has
+    /// failed (before, or in this commit): what was written may be lost.
+    pub fn close(&mut self, now: u64) -> Result<u64, Status> {
+        if self.pool.is_failed() {
+            return Err(IO);
+        }
+        self.sync(now)?;
+        Ok(self.pool.last_commit())
     }
 
     /// Calls `f`, a changing call, by items 55 and 58 (module header): answered `NO_SPACE`, it

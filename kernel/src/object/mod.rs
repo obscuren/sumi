@@ -59,6 +59,9 @@ pub enum Object {
     /// The code authority; `CODE` lets the holder freeze a memory object into code
     /// (`vmo_freeze`).
     CodeAuthority(&'static authority::CodeAuthority),
+    /// The power authority; `POWER` lets the holder power the machine off or restart it
+    /// (`system_power`).
+    PowerAuthority(&'static authority::PowerAuthority),
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
     /// with `INSPECT`.
     DebugAuthority(&'static authority::DebugAuthority),

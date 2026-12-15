@@ -14,6 +14,7 @@ bench = false
 desktop-tests = []
 
 [dependencies]
+sumi-power = { path = "../../crates/sumi-power" }
 sumi-bootfs = { path = "../../crates/sumi-bootfs" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-initrd = { path = "../../crates/sumi-initrd" }

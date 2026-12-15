@@ -70,8 +70,8 @@ pub struct Session {
     pub number: u32,
     pub name: String,
     pub uid: u32,
-    /// The session's job (`APP_JOB_RIGHTS`), killed at the end.
-    job: Handle,
+    /// The session's job (`APP_JOB_RIGHTS`), killed at the end (and on a `STOP`).
+    pub job: Handle,
     /// The console slot it was made in (an index of `Logind::slots`), freed at the end.
     slot: Option<usize>,
     /// The shell's leaf job and the account, until the shell starts.

@@ -66,6 +66,8 @@ const KEY_DISPLAY: u64 = 7;
 const KEY_LOG: u64 = 8;
 /// The answer to a `Reticket` (ruling K20).
 pub const KEY_RETICKET: u64 = 9;
+/// Its lifecycle channel (shutdown spec §6.5): below the jobs' keys.
+const KEY_LIFECYCLE: u64 = 10;
 
 pub fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
@@ -583,6 +585,7 @@ impl Console {
             KEY_LOGIN => self.login_timer_fired(),
             KEY_LOGIN_REPLY => self.login_reply(),
             KEY_RETICKET => self.reticket_reply(),
+            KEY_LIFECYCLE => {}
             KEY_SESSION => {
                 let was = self.tty.connected();
                 self.tty.session_requests(0);
@@ -650,6 +653,16 @@ fn console_number() -> Option<u8> {
         .filter(|n| sumi_proto::term::valid_console(*n))
 }
 
+/// Whether `packet` is the lifecycle channel's and carries a `STOP` (else it is watched again).
+fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+    match own {
+        Some(own) if packet.key == KEY_LIFECYCLE => {
+            sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+        }
+        _ => false,
+    }
+}
+
 fn run() -> u8 {
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
@@ -675,6 +688,14 @@ fn run() -> u8 {
         let _ = debug_write(log, "no port or timer");
         return 2;
     };
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5; the log screen too): it exits 0 at once.
+    // A console started without one (by hand) is never stopped politely.
+    let own = sumi_rt::lifecycle::take();
+    if let Some(own) = own
+        && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+    {
+        let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+    }
 
     // The log screen holds the system log's source, and serves `/svc/log` on `outgoing`.
     let logmode = if n == sumi_proto::screen::LOG_SCREEN {
@@ -769,9 +790,13 @@ fn run() -> u8 {
                 return 4;
             }
         };
+        if stop_asked(own, port, &packet) {
+            return 0;
+        }
         c.handle(&packet);
         for _ in 0..DRAIN {
             match port_wait(port, 0) {
+                Ok(p) if stop_asked(own, port, &p) => return 0,
                 Ok(p) => c.handle(&p),
                 Err(_) => break,
             }

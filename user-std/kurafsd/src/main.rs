@@ -63,16 +63,29 @@
 //!    a disk error or `Gone` in any call: library rule) is logged; the replies already made are
 //!    sent, and it exits with 5. `restart = always` reopens the pool at its last commit;
 //!    clients' connections die with the process (`PEER_CLOSED`).
+//! 6. **`STOP`** (shutdown spec §6.5, on its `lifecycle`, watched under `KEY_LIFECYCLE`): it
+//!    reads no packet after it (the requests still queued on connections are never read; their
+//!    clients see `PEER_CLOSED`). Every request read before it was applied whole and answered
+//!    when it was read, so each write a client saw answered is in the pool's changes. Then the
+//!    last commit (`Fs::close`: only if anything changed, and like every commit it ends with
+//!    the disk's `FLUSH`); the `SYNC`s of that drain are answered with its result; then
+//!    `pool closed clean at commit {n}` (the pool's commit after it, the one it had if nothing
+//!    changed) and exit 0, or `closing the pool failed: {error}` and exit 5 (no retry: the pool
+//!    opens at its last good commit next time). A pool in RAM is not committed: `pool in RAM
+//!    dropped`, exit 0.
 //!
-//! **The test argument** `exit_after_commit N` (ruling R62; the `kura` boot only): it exits
-//! with 0 right after its own N-th commit (`stopping after commit {n} (test)`), armed only when
-//! the start made no home and the marker file `var/state/kurafsd/test-exit` is absent; it
-//! makes that marker in the change set of that N-th commit, so a restarted instance never
-//! stops again.
+//! **The test arguments** (`decide::test_args`, each at most once, in any order):
+//! - `exit_after_commit N` (ruling R62; the `kura` boot only): it exits with 0 right after its
+//!   own N-th commit (`stopping after commit {n} (test)`), armed only when the start made no
+//!   home and the marker file `var/state/kurafsd/test-exit` is absent; it makes that marker in
+//!   the change set of that N-th commit, so a restarted instance never stops again.
+//! - `commit_interval_s N` (shutdown Task 7; the shutdown boots): changes are committed N
+//!   seconds old instead of `COMMIT_INTERVAL_NS`'s 5 (`Fs::set_commit_interval`), so only the
+//!   last commit on `STOP` writes what the boot wrote.
 //!
-//! Exit codes: 0 the test argument's stop; 1 a bootstrap handle is missing; 2 a bad argument;
-//! 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not open (not the
-//! no-pool state, which stays up).
+//! Exit codes: 0 the test argument's stop, or a `STOP`; 1 a bootstrap handle is missing; 2 a
+//! bad argument; 3 no port, timer or server; 4 the port failed; 5 the pool failed or did not
+//! open, or the last commit failed.
 
 mod blk;
 #[cfg(target_os = "sumi")]
@@ -101,7 +114,7 @@ mod program {
 
     use crate::blk::{BlkDisk, Channel, open_blk0};
     use crate::conn::{self, Kurafsd};
-    use crate::decide::{NoPool, no_pool, sync_status};
+    use crate::decide::{NoPool, TestArgs, test_args, no_pool, sync_status};
     use crate::open::OPENS_PER_APP;
     use crate::versions::VersionStore;
 
@@ -121,6 +134,7 @@ mod program {
     const DRAIN: usize = 64;
     /// The timer's port key (below the server's keys).
     const KEY_TIMER: u64 = 1;
+    const KEY_LIFECYCLE: u64 = 2;
     /// The owner of what `kurafsd` makes itself (the test argument's marker's directories).
     const SYSTEM_OWNER: Owner = Owner {
         uid: 0,
@@ -156,19 +170,6 @@ mod program {
             }
         }
         let _ = SystemTime::now();
-    }
-
-    /// The test argument, `exit_after_commit N` (N at least 1), if given; any other
-    /// argument is refused with why.
-    fn exit_after(args: &[String]) -> Result<Option<u64>, String> {
-        match args {
-            [] => Ok(None),
-            [key, n] if key == "exit_after_commit" => match n.parse::<u64>() {
-                Ok(n) if n > 0 => Ok(Some(n)),
-                _ => Err(format!("exit_after_commit {n}: not a count")),
-            },
-            _ => Err(format!("unknown arguments {args:?}")),
-        }
     }
 
     /// The pool on `/dev/blk0`'s Kura partition, read-write; else why not, with words for
@@ -321,6 +322,41 @@ mod program {
         }
     }
 
+    /// Whether `packet` is the lifecycle channel's and carries a `STOP` (shutdown spec §6.5;
+    /// else it is watched again).
+    fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
+        match own {
+            Some(own) if packet.key == KEY_LIFECYCLE => {
+                sumi_rt::lifecycle::on_packet(own, port, KEY_LIFECYCLE).is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// After a `STOP` (module docs, 6): the last commit, unless the pool is in RAM; the
+    /// drain's `SYNC`s answered with it; the line; the exit code.
+    fn close(k: &mut Kurafsd, server: &mut Server) -> ExitCode {
+        let closed = k.fs.close(now());
+        let answer = sync_status(closed.map(|_| ()), k.fs.pool().is_failed());
+        for (conn, header) in std::mem::take(&mut k.syncs) {
+            let reply = Reply::status(&header, answer);
+            server.send_reply(conn, reply, k);
+        }
+        match closed {
+            Ok(n) => {
+                let _ = debug_format(k.log, format_args!("pool closed clean at commit {n}"));
+                ExitCode::SUCCESS
+            }
+            Err(s) => {
+                let _ = debug_format(
+                    k.log,
+                    format_args!("closing the pool failed: {}", StatusName(s)),
+                );
+                ExitCode::from(5)
+            }
+        }
+    }
+
     /// One packet: the server's, or the timer's.
     fn handle(k: &mut Kurafsd, server: &mut Server, cadence: &mut Cadence, packet: &Packet) {
         match packet.key {
@@ -333,6 +369,7 @@ mod program {
                 // Storage ends its request opened, served before any other packet.
                 k.adopt_storage(server);
             }
+            // The lifecycle channel's without a `STOP` (`stop_asked` watched it again).
             _ => {}
         }
     }
@@ -373,8 +410,11 @@ mod program {
         };
         let code = boot.take("code_authority");
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let exit_after = match exit_after(&args) {
-            Ok(n) => n,
+        let TestArgs {
+            exit_after_commit: exit_after,
+            commit_interval_ns,
+        } = match test_args(&args) {
+            Ok(a) => a,
             Err(why) => {
                 let _ = debug_format(log, format_args!("{why}; not starting"));
                 return ExitCode::from(2);
@@ -406,6 +446,9 @@ mod program {
         };
         let uuid = pool.uuid();
         let mut fs = Fs::new(pool, uuid);
+        if let Some(ns) = commit_interval_ns {
+            fs.set_commit_interval(ns);
+        }
         let skel = skel_files();
         let passwd = pool_file(&mut fs, "etc", &["passwd"])
             .or_else(|| std::fs::read(BOOT_PASSWD).ok())
@@ -454,6 +497,12 @@ mod program {
                 None
             }
         });
+        let own = sumi_rt::lifecycle::take();
+        if let Some(own) = own
+            && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
+        {
+            let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
+        }
         let mut k = Kurafsd {
             log,
             fs,
@@ -482,12 +531,23 @@ mod program {
                     return ExitCode::from(4);
                 }
             };
-            handle(&mut k, &mut server, &mut cadence, &packet);
-            for _ in 0..DRAIN {
-                match port_wait(port, 0) {
-                    Ok(p) => handle(&mut k, &mut server, &mut cadence, &p),
-                    Err(_) => break,
+            // A `STOP` ends the drain: nothing after it is read (module docs, 6).
+            let mut stopping = stop_asked(own, port, &packet);
+            if !stopping {
+                handle(&mut k, &mut server, &mut cadence, &packet);
+                for _ in 0..DRAIN {
+                    match port_wait(port, 0) {
+                        Ok(p) if stop_asked(own, port, &p) => {
+                            stopping = true;
+                            break;
+                        }
+                        Ok(p) => handle(&mut k, &mut server, &mut cadence, &p),
+                        Err(_) => break,
+                    }
                 }
+            }
+            if stopping {
+                return close(&mut k, &mut server);
             }
             // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
             // only if anything changed), shared by every `SYNC` drained.

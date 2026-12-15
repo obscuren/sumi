@@ -146,6 +146,9 @@ pub struct Fs<D: Disk> {
     /// not re-kinded or renamed while the server runs): the cache behind [`Fs::sealed`] and
     /// [`Fs::version_of`].
     kinds: BTreeMap<u64, (VolumeKind, bool)>,
+    /// The commit policy's interval (policy.rs): [`COMMIT_INTERVAL_NS`](crate::COMMIT_INTERVAL_NS)
+    /// unless [`Fs::set_commit_interval`] set another.
+    pub(crate) interval_ns: u64,
 }
 
 impl<D: Disk> Fs<D> {
@@ -156,6 +159,7 @@ impl<D: Disk> Fs<D> {
             pool_uuid,
             changed: 0,
             first_change: None,
+            interval_ns: crate::COMMIT_INTERVAL_NS,
             kinds: BTreeMap::new(),
         }
     }

@@ -39,7 +39,8 @@ use sumi_proto::{BAD_MESSAGE, IO, NOT_FOUND, Status, UNAVAILABLE, UNSUPPORTED, k
 use sumi_rt::driver::{IoPorts, holds_no_namespace, take_device};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
-    Error, Handle, MsgInfo, bootstrap, debug_format, debug_write, handle_close, port_create,
+    Error, Handle, MsgInfo, bootstrap, debug_format, debug_write, handle_close, lifecycle,
+    port_create,
 };
 
 /// The node `devd` binds at `/dev/rtc0` (`publish = rtc:/dev/rtc0`).
@@ -179,6 +180,7 @@ fn main() -> i64 {
         let _ = debug_write(log, "not one I/O port object");
         return 1;
     };
+    let own = lifecycle::take();
     let Ok(port) = port_create() else {
         return 2;
     };
@@ -190,7 +192,12 @@ fn main() -> i64 {
         ports,
         conns: BTreeMap::new(),
     };
-    let error = server.run(&mut rtc);
-    let _ = debug_format(log, format_args!("port failed: {error:?}"));
-    3
+    // A `STOP` on its `lifecycle` (shutdown spec §6.5): nothing to save; it exits at once.
+    match server.run_until_stop(&mut rtc, own) {
+        Ok(_) => 0,
+        Err(error) => {
+            let _ = debug_format(log, format_args!("port failed: {error:?}"));
+            3
+        }
+    }
 }
