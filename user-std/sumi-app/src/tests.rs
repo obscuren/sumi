@@ -36,6 +36,47 @@ fn drain(d: &mut Dispatcher<u32>, l: &mut Log, delegate: bool) {
         }
     }
 }
+#[test]
+fn appearance_changes_are_session_scoped_and_precede_redraw() {
+    let mut traces = Vec::new();
+    for mode in [true, false] {
+        let mut d = Dispatcher::new(L);
+        let mut log = Log::default();
+        drain(&mut d, &mut log, mode);
+        log.0.clear();
+        assert!(
+            d.changed(
+                Launch {
+                    generation: 11,
+                    ..L
+                },
+                Change::Theme(4)
+            )
+            .is_err()
+        );
+        d.changed(L, Change::Theme(4)).unwrap();
+        assert!(d.changed(L, Change::Theme(3)).is_err());
+        d.changed(L, Change::Locale(1)).unwrap();
+        d.changed(L, Change::Displays(2)).unwrap();
+        d.redraw();
+        drain(&mut d, &mut log, mode);
+        assert_eq!(
+            log.0,
+            [
+                Event::Changed(Change::Theme(4)),
+                Event::Changed(Change::Locale(1)),
+                Event::Changed(Change::Displays(2)),
+                Event::Redraw
+            ]
+        );
+        traces.push(log.0);
+        d.changed(L, Change::Theme(5)).unwrap();
+        d.lost();
+        assert_eq!(d.poll(), Some(Event::DesktopLost));
+        assert!(d.poll().is_none());
+    }
+    assert_eq!(traces[0], traces[1]);
+}
 fn trace(mode: bool) -> Vec<Event<u32>> {
     let mut d = Dispatcher::new(L);
     let mut log = Log::default();

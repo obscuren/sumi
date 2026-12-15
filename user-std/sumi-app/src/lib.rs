@@ -2,6 +2,7 @@
 //! Application lifecycle. An adapter supplies platform
 //! events. Both delivery styles borrow this same main-thread dispatcher.
 use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
+pub mod notifications;
 pub use sumi_proto::window::{Activity, OBSCURED, OFF_DESK, VISIBLE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,14 @@ pub struct Token {
     kind: Request,
 }
 #[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Theme(u64),
+    Locale(u64),
+    Displays(u64),
+}
+#[derive(Debug, PartialEq, Eq)]
 pub enum Event<E> {
+    Changed(Change),
     WillFinishLaunching(Launch),
     DidFinishLaunching(Launch),
     Ready,
@@ -95,6 +103,15 @@ pub trait Delegate<E> {
     fn did_change_fullscreen(&mut self, window: u64, enabled: bool) {
         self.notify(Event::FullscreenChanged(window, enabled))
     }
+    fn theme_changed(&mut self, revision: u64) {
+        self.notify(Event::Changed(Change::Theme(revision)))
+    }
+    fn locale_changed(&mut self, revision: u64) {
+        self.notify(Event::Changed(Change::Locale(revision)))
+    }
+    fn displays_changed(&mut self, revision: u64) {
+        self.notify(Event::Changed(Change::Displays(revision)))
+    }
     fn redraw(&mut self) {
         self.notify(Event::Redraw)
     }
@@ -138,6 +155,7 @@ pub struct Dispatcher<E> {
     pending: Option<Token>,
     seq: u64,
     opened: bool,
+    revisions: [u64; 3],
     fullscreen: bool,
     key: Option<u64>,
     activity: Option<Activity>,
@@ -159,6 +177,7 @@ impl<E> Dispatcher<E> {
             pending: None,
             seq: 0,
             opened: false,
+            revisions: [0; 3],
             fullscreen: false,
             key: None,
             activity: None,
@@ -302,6 +321,25 @@ impl<E> Dispatcher<E> {
             self.queue.push_back(next);
         }
     }
+    /// Call after installing the immutable snapshot on the UI thread.
+    /// Drop stale revisions. Refuse on pressure so the adapter can retry.
+    pub fn changed(&mut self, target: Launch, change: Change) -> Result<(), Change> {
+        let (index, revision) = match change {
+            Change::Theme(n) => (0, n),
+            Change::Locale(n) => (1, n),
+            Change::Displays(n) => (2, n),
+        };
+        if self.target != target
+            || self.phase != Phase::Ready
+            || revision <= self.revisions[index]
+            || self.queue.len() >= 64
+        {
+            return Err(change);
+        }
+        self.revisions[index] = revision;
+        self.queue.push_back(Event::Changed(change));
+        Ok(())
+    }
     pub fn redraw(&mut self) {
         if self.phase == Phase::Ready && !matches!(self.queue.back(), Some(Event::Redraw)) {
             self.queue.push_back(Event::Redraw);
@@ -362,7 +400,7 @@ impl<E> Dispatcher<E> {
         self.queue.retain(|e| {
             !matches!(
                 e,
-                Event::Source(_) | Event::Redraw | Event::DidResize { .. }
+                Event::Source(_) | Event::Changed(_) | Event::Redraw | Event::DidResize { .. }
             )
         });
         match token.kind {
@@ -463,6 +501,9 @@ impl<E> Dispatcher<E> {
             Event::WillResignActive => d.will_resign_active(),
             Event::DidResignKey(id) => d.did_resign_key(id),
             Event::DidResignActive => d.did_resign_active(),
+            Event::Changed(Change::Theme(n)) => d.theme_changed(n),
+            Event::Changed(Change::Locale(n)) => d.locale_changed(n),
+            Event::Changed(Change::Displays(n)) => d.displays_changed(n),
             Event::Redraw => d.redraw(),
             Event::FullscreenChanged(id, full) => d.did_change_fullscreen(id, full),
             Event::WillClose => d.will_close(),
