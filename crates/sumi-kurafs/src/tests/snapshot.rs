@@ -12,6 +12,7 @@ use crate::{
 };
 use std::{format, vec, vec::Vec};
 
+mod deletion;
 type P = Pool<SimDisk>;
 const PAGE: u64 = BLOCK as u64;
 const WINDOW: usize = BIG as usize * BLOCK;
@@ -671,6 +672,14 @@ fn list_splits_shared_subtrees_and_sparse_rewrites() {
     let b = save(&mut p, v, 13);
     p.unlink(v, ROOT_OBJ, b"a", 3 * S).unwrap();
     p.commit(3 * S).unwrap();
+    assert!(p.has_background_work());
+    for _ in 0..120 {
+        if !p.has_background_work() {
+            break;
+        }
+        p.commit(3 * S).unwrap();
+    }
+    assert!(!p.has_background_work());
     for point in [a, b] {
         assert!(p.history.catalogue.rows[&(v.0, point.number)].list.level > 0);
     }

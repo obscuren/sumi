@@ -65,7 +65,7 @@ impl Walk {
                 name: format!("#{id}@{number}"),
                 root: s.root,
             };
-            self.volume(store, &saved, self.root == 0, Some(holders))?;
+            self.volume(store, &saved, self.root == 0, Some(holders), None)?;
         }
         self.view = 0;
         let mut claims = BTreeMap::new();
@@ -77,6 +77,9 @@ impl Walk {
             self.list = Some((id, number));
             self.tree(store, DEAD_TREE, &s.list, Exp::ROOT, None, 0, &mut out)?;
             self.list = None;
+            if s.drain.is_some() && out.leaves.iter().all(Vec::is_empty) {
+                self.pool_item(DamageKind::Tree);
+            }
             for h in &out.hurt {
                 self.pool_item(h.what);
             }

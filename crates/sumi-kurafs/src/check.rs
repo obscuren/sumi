@@ -168,7 +168,9 @@ use crate::btree::{decode_node, node_ptr_ok};
 use crate::chunks::{ChunkKind, ChunkMap};
 use crate::data::decode_extent;
 use crate::dir::decode_entry;
-use crate::format::history::{DEAD_TREE, HISTORY_BITS, SNAPSHOT_RO, Shared, TY_HOLD, TY_SET};
+use crate::format::history::{
+    DEAD_TREE, HISTORY_BITS, SNAPSHOT_RO, Shared, TY_HOLD, TY_RANGE, TY_REMOVAL, TY_SET, WORK_RO,
+};
 use crate::format::{
     BlockPtr, CHUNK_TREE, KIND_BITMAP, Key, MAX_HEIGHT, Node, POOL_TREE, PTR_BLOCKS_MAX, TY_CHUNK,
     TY_CLONE, TY_DEAD_VOLUME, TY_DEVICE, TY_DIR_ENTRY, TY_EXTENT, TY_INODE, TY_PENDING,
@@ -711,12 +713,19 @@ impl Walk {
                         table.push((k, v, r.pool.addr));
                     }
                 }
+                TY_RANGE | TY_REMOVAL if r.history & WORK_RO != 0 => {
+                    if let Err(what) = records.add_work(k, &v) {
+                        self.pool_item(what);
+                    }
+                }
                 TY_SET | TY_HOLD if r.history & SNAPSHOT_RO != 0 => {
                     if let Err(what) = records.add(k, &v) {
                         self.pool_item(what);
                     }
                 }
-                TY_SNAPSHOT if r.history != 0 => {
+                TY_SNAPSHOT
+                    if r.history & (crate::format::history::HISTORY_RO | SNAPSHOT_RO) != 0 =>
+                {
                     if let Err(what) = catalogue.add(k, &v) {
                         self.pool_item(what);
                     }
@@ -732,6 +741,11 @@ impl Walk {
         if r.history != 0 {
             match Volumes::load(&table) {
                 Ok(vs) => {
+                    if r.history & (SNAPSHOT_RO | WORK_RO) != 0
+                        && let Err(what) = records.validate_work(&catalogue, &vs, r.commit)
+                    {
+                        self.pool_item(what);
+                    }
                     if r.history & SNAPSHOT_RO != 0
                         && let Err(what) = records.validate(&catalogue, &vs)
                     {
@@ -749,7 +763,21 @@ impl Walk {
         }
         for n in &vols {
             let tracked = matches!(n, Named::Live{id,..} if eligible.contains(id));
-            self.volume(store, n, newest, tracked.then_some(&mut holders))?;
+            self.volume(store, n, newest, tracked.then_some(&mut holders), None)?;
+        }
+        for (&(id, _), &r) in &records.ranges {
+            let range = Named::Live {
+                id,
+                name: format!("#{id} detached"),
+                root: r.root,
+            };
+            self.volume(
+                store,
+                &range,
+                false,
+                eligible.contains(&id).then_some(&mut holders),
+                Some(r),
+            )?;
         }
         self.history(store, &catalogue, &mut holders)?;
         if self.uncertain {
@@ -766,6 +794,7 @@ impl Walk {
         n: &Named,
         newest: bool,
         mut holders: Option<&mut history::Holders>,
+        work: Option<crate::snapshot::RangeWork>,
     ) -> Result<(), Error> {
         let start = Key {
             obj: 0,
@@ -793,7 +822,13 @@ impl Walk {
         let mut bad = Vec::new();
         let mut claims = BTreeMap::new();
         let mut last_end = None;
+        if work.is_some() && out.leaves.iter().all(Vec::is_empty) {
+            self.pool_item(DamageKind::Tree);
+        }
         for (k, v) in out.leaves.into_iter().flatten() {
+            if work.is_some_and(|r| !r.accepts(k)) {
+                self.pool_item(DamageKind::Tree);
+            }
             match k.ty {
                 TY_DIR_ENTRY => match decode_entry(&v) {
                     Some((o, _, name)) => entries.push((k.obj, name.to_vec(), o.0)),
@@ -809,6 +844,9 @@ impl Walk {
                 },
                 TY_EXTENT => match decode_extent(k.off, &v) {
                     Ok(p) => {
+                        if work.is_some_and(|r| p.birth >= r.retired) {
+                            self.pool_item(DamageKind::Tree);
+                        }
                         if last_end.is_some_and(|(o, end)| k.obj == o && k.off < end) {
                             bad.push((k.obj, DamageKind::Tree));
                         }
@@ -1158,7 +1196,7 @@ impl<D: Disk> Pool<D> {
     /// Changes since the last commit: dirty trees or pages, or reservations above the
     /// commit's own (and the rebuilt bitmaps', and the bitmap pages reserved after the last
     /// release: R32).
-    fn uncommitted(&self) -> bool {
+    pub(crate) fn uncommitted(&self) -> bool {
         let r = self.store.space().reserved();
         let own = COMMIT_RESERVE
             .saturating_add(self.space_rebuilt.unwrap_or(0))

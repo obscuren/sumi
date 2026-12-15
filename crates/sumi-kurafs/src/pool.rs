@@ -49,8 +49,8 @@
 //! - While a commit writes its own metadata (bitmaps, chunk tree, pool tree: the *metadata
 //!   phase*) the allocator logs what it allocates. A bitmap page records the chunk's bits
 //!   **without** those logged blocks: allocation as it stood before the metadata phase.
-//! - Volume and retention trees allocate with logging off. Their blocks
-//!   are in the bitmaps. A writable mount with snapshots also verifies
+//! - Volume, detached and retention trees allocate with logging off. Their blocks
+//!   are in the bitmaps. A writable mount with history or resumable work verifies
 //!   ownership before rewind, pending release or reuse.
 //! - Open loads the bitmaps, then marks allocated every block the newest root's chunk tree and
 //!   pool tree reach and the bitmap pages themselves (a walk of the two small trees), then
@@ -160,10 +160,12 @@
 //! full: the answer is `NoSpace` (ENOSPC) to the program. On the churn test of a nearly full
 //! pool, 207 of 216 refused calls went through on that retry (tests/space.rs).
 //!
-//! **Limits.** On a completely full pool, a file whose extents need more metadata than the
-//! margin holds (more than about margin × 100 extents) cannot be freed in one commit; background
-//! freeing of large files (an orphan list, like the dead-volume walk) is a follow-up for stage 5
-//! together with snapshot removal (spec §5.2 item 11). A cut inside an extent keeps the page
+//! Range splits cap the tail contribution to E at 33. A detached tree
+//! owns the excess until subsequent commits advance its cursor. Each
+//! commit admits a single history or range batch against the available
+//! freeing margin before modifying the source. See snapshot/drain.rs.
+//!
+//! **Limits.** A cut inside an extent keeps the page
 //! holding the new end (a BIG extent: its whole window, data.rs), so it needs data blocks: where
 //! the data room is gone it is `NoSpace`, while an unlink, a rename over a name, a cut to a
 //! window's edge and a cut to nothing (an inline file's too) need metadata only. Dirty data is held
@@ -216,7 +218,7 @@ use crate::btree::{NodeCache, NodeRef, Tree};
 use crate::chunks::{CHUNK_MAX, CHUNK_MIN, Chunk, ChunkKind, ChunkMap, DATA_START, DATA_TAIL};
 use crate::data::Dirt;
 use crate::format::history::{
-    HISTORY_BITS, SNAPSHOT_RO, TY_HOLD, TY_SET, clear_fence, fence_blocks,
+    SNAPSHOT_RO, TY_HOLD, TY_RANGE, TY_REMOVAL, TY_SET, WORK_RO, clear_fence, fence_blocks,
 };
 use crate::format::{
     BlockPtr, BootstrapChunk, CHUNK_SYSTEM, CHUNK_TREE, DeviceEntry, FORMAT_VERSION, KIND_BITMAP,
@@ -241,9 +243,9 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-/// Only C's active sets are writable. B's clone and deletion fixtures
-/// remain fenced until the associated writers are implemented.
-pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO;
+/// Active sets and resumable work are writable. B's inspection-only
+/// fixtures remain fenced, including the experimental clone counts.
+pub(crate) const KNOWN_RO_COMPAT: u64 = SNAPSHOT_RO | WORK_RO;
 /// The `incompat` bits this build knows (none in v1). Unknown ones: no open.
 pub(crate) const KNOWN_INCOMPAT: u64 = 0;
 
@@ -645,7 +647,7 @@ impl<D: Disk> Pool<D> {
             events: Vec::new(),
         };
         let unreadable = pool.load(&slot).map_err(open_err)?;
-        if mode == Mode::ReadWrite && slot.ro_compat & SNAPSHOT_RO != 0 {
+        if mode == Mode::ReadWrite && slot.ro_compat & KNOWN_RO_COMPAT != 0 {
             pool.validate_history_before_write(&unreadable)
                 .map_err(open_err)?;
         }
@@ -761,10 +763,17 @@ impl<D: Disk> Pool<D> {
                             }
                             TY_PENDING => lists.push((k.obj, k.off, decode_pending(v).map_err(w)?)),
                             TY_VOLUME | TY_DEAD_VOLUME => volumes.push((*k, v.clone(), ptr.addr)),
+                            TY_RANGE | TY_REMOVAL if slot.ro_compat & WORK_RO != 0 => {
+                                records.add_work(*k, v).map_err(w)?
+                            }
                             TY_SET | TY_HOLD if slot.ro_compat & SNAPSHOT_RO != 0 => {
                                 records.add(*k, v).map_err(w)?
                             }
-                            TY_SNAPSHOT if slot.ro_compat & HISTORY_BITS != 0 => {
+                            TY_SNAPSHOT
+                                if slot.ro_compat
+                                    & (SNAPSHOT_RO | crate::format::history::HISTORY_RO)
+                                    != 0 =>
+                            {
                                 history.add(*k, v).map_err(w)?
                             }
                             TY_VOLUME_NAME => {}
@@ -787,6 +796,11 @@ impl<D: Disk> Pool<D> {
             .validate(&self.vols, self.last, self.label.pool_blocks)
             .map_err(|_| bad(root))?;
 
+        if slot.ro_compat & KNOWN_RO_COMPAT != 0 {
+            records
+                .validate_work(&history, &self.vols, self.last)
+                .map_err(|_| bad(root))?;
+        }
         if slot.ro_compat & SNAPSHOT_RO != 0 {
             records
                 .validate(&history, &self.vols)
@@ -1149,6 +1163,7 @@ impl<D: Disk> Pool<D> {
     /// The commit protocol for the trees of commit `n` at `time`: an error only before its slot
     /// is durable. Returns the number that became durable.
     fn commit_as(&mut self, n: u64, time: u64) -> Result<u64, Error> {
+        self.step_work(n)?;
         let wrote = match self.write_trees(n) {
             Err(Error::NoSpace) => {
                 #[cfg(test)]
@@ -1378,6 +1393,7 @@ impl<D: Disk> Pool<D> {
         // attempt (and the dead volumes' walk is not run twice).
         self.store.space_mut().set_logging(false);
         self.write_volumes(n)?;
+        self.write_ranges(n)?;
         self.finish_history(n)?;
         if !self.metadata_due() {
             return Ok(false);

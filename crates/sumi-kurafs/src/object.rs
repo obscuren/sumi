@@ -209,6 +209,7 @@ impl<D: Disk> Pool<D> {
     /// releases (data.rs; its dirty pages are forgotten).
     pub(crate) fn remove_object(&mut self, vol: VolId, obj: ObjId) -> Result<(), Error> {
         self.vol_mut(vol)?.data.remove(&obj.0);
+        self.release_tail(vol, obj, 0)?;
         let from = Key {
             obj: obj.0,
             ty: 0,

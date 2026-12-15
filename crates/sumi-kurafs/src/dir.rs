@@ -423,7 +423,7 @@ impl<D: Disk> Pool<D> {
                 .ok_or_else(|| bad_obj(vol, dir))?;
             0
         } else {
-            self.count_extents(vol, found.obj, 0)?
+            self.retirement_need(vol, found.obj, 0)?
         };
         parent.mtime = now_ns;
         parent.ctime = now_ns;
@@ -495,7 +495,7 @@ impl<D: Disk> Pool<D> {
                     }
                     (true, true) => reserve.1 = Purpose::Freeing,
                     (false, false) => {
-                        let extents = self.count_extents(vol, d.obj, 0)?;
+                        let extents = self.retirement_need(vol, d.obj, 0)?;
                         reserve = (Need::call(0, extents), Purpose::Freeing, extents);
                     }
                 }

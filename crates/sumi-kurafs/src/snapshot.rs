@@ -15,6 +15,11 @@ use alloc::{
     vec::Vec,
 };
 
+mod drain;
+#[cfg(test)]
+pub(crate) use drain::MAX_STEP_META;
+pub(crate) use drain::RangeWork;
+pub use drain::{Removal, Retention};
 type Row = (u64, u64);
 const MAX_HOLDS: usize = 4096;
 
@@ -86,6 +91,9 @@ pub struct HoldToken {
 pub(crate) struct History {
     pub(crate) catalogue: Catalogue,
     pub(crate) records: Records,
+    writing: BTreeMap<Row, (drain::RangeWork, Tree)>,
+    #[cfg(test)]
+    pub(crate) batch: Option<usize>,
     pins: BTreeMap<Row, Arc<()>>,
     lists: BTreeMap<Row, Tree>,
     creating: Vec<(Row, Snapshot)>,
@@ -94,6 +102,8 @@ pub(crate) struct History {
 #[derive(Default)]
 pub(crate) struct Records {
     sets: BTreeMap<Guid, (u64, [u8; 32])>,
+    removals: BTreeMap<Guid, drain::Receipt>,
+    pub(crate) ranges: BTreeMap<Row, drain::RangeWork>,
     holds: BTreeMap<Guid, Hold>,
 }
 
@@ -206,7 +216,6 @@ impl Records {
         for (&(v, _), s) in &c.rows {
             if volumes.contains(&s.set)
                 || volumes.contains(&s.guid)
-                || s.drain.is_some()
                 || self.sets.contains_key(&s.guid)
                 || (!s.label.is_empty() && !labels.insert((v, s.label.as_slice())))
             {
@@ -215,7 +224,21 @@ impl Records {
             groups.entry(s.set).or_default().push((v, s));
             counts.insert(s.guid, 0u32);
         }
-        if groups.len() != self.sets.len() {
+        let gone: BTreeSet<_> = self.removals.values().map(|t| t.point.guid).collect();
+        let mut removed: BTreeMap<Guid, BTreeSet<u64>> = BTreeMap::new();
+        for (op, t) in &self.removals {
+            if volumes.contains(&t.point.guid) || volumes.contains(op) || volumes.contains(&t.set) {
+                return Err(bad);
+            }
+            if !c.rows.contains_key(&t.point.row())
+                && !removed.entry(t.set).or_default().insert(t.point.volume.0)
+            {
+                return Err(bad);
+            }
+        }
+        if groups.len() + removed.keys().filter(|s| !groups.contains_key(*s)).count()
+            != self.sets.len()
+        {
             return Err(bad);
         }
         for (set, rows) in groups {
@@ -238,11 +261,15 @@ impl Records {
                 utc_ns: s.utc_ns,
                 bucket: s.bucket,
             };
-            if digest(&req, rows.iter().map(|(v, _)| *v)) != want {
+            let mut ids = removed.remove(&set).unwrap_or_default();
+            if rows.iter().any(|(v, _)| !ids.insert(*v)) || digest(&req, ids.into_iter()) != want {
                 return Err(bad);
             }
         }
         for hold in self.holds.values() {
+            if !hold.active && gone.contains(&hold.snapshot) {
+                continue;
+            }
             let count = counts.get_mut(&hold.snapshot).ok_or(bad)?;
             if hold.active {
                 *count = count.checked_add(1).ok_or(bad)?;
@@ -339,19 +366,46 @@ impl<D: Disk> Pool<D> {
             if *binding != (req.principal, hash) {
                 return Err(Error::Exists);
             }
-            let mut rows = cat.rows.iter().filter(|(_, s)| s.set == req.set);
-            let cut = rows.clone().next().ok_or(Error::Invalid)?.1.cut;
-            let members = rows.by_ref().map(|(&r, s)| id(r, s)).collect();
+            // A retry reports the original set, even if a member is now
+            // gone. The returned identities grant no read access.
+            let active = cat
+                .rows
+                .iter()
+                .filter(|(_, s)| s.set == req.set && s.drain.is_none())
+                .map(|(&r, s)| (id(r, s), s.cut));
+            let erased = self
+                .history
+                .records
+                .removals
+                .values()
+                .filter(|r| r.set == req.set)
+                .map(|r| (r.point, r.cut));
+            let mut rows: Vec<_> = active.chain(erased).collect();
+            rows.sort_unstable_by_key(|r| r.0.volume.0);
+            let cut = rows.first().ok_or(Error::Invalid)?.1;
+            if rows
+                .iter()
+                .map(|r| r.0.volume.0)
+                .ne(volumes.iter().copied())
+                || rows.iter().any(|r| r.1 != cut)
+            {
+                return Err(Error::Invalid);
+            }
             return Ok(SavedSet {
                 cut,
                 publication: None,
-                members,
+                members: rows.into_iter().map(|r| r.0).collect(),
             });
         }
         if self.ring.blind() || !self.store.space().held().is_empty() {
             return Err(Error::Disk(crate::DiskError::Io));
         }
-        if cat.rows.len() + volumes.len() > MAX_SNAPSHOTS {
+        if volumes.iter().any(|&v| self.changing_membership(VolId(v))) {
+            return Err(Error::Busy);
+        }
+        if cat.rows.len() + volumes.len() > MAX_SNAPSHOTS
+            || self.history.records.sets.len() >= MAX_SNAPSHOTS
+        {
             return Err(Error::NoSpace);
         }
         let cut = self.next_commit()?;
@@ -361,6 +415,10 @@ impl<D: Disk> Pool<D> {
             return Err(Error::Invalid);
         }
         used.insert([0; 16]);
+        used.extend(self.history.records.sets.keys().copied());
+        for (&op, t) in &self.history.records.removals {
+            used.extend([op, t.point.guid]);
+        }
         for s in cat.rows.values() {
             used.extend([s.guid, s.set]);
         }
@@ -455,6 +513,24 @@ impl<D: Disk> Pool<D> {
         now_ns: u64,
     ) -> Result<(), Error> {
         self.writable()?;
+        if !active
+            && self
+                .history
+                .records
+                .holds
+                .get(&token.token)
+                .is_some_and(|h| {
+                    !h.active && h.principal == token.principal && h.snapshot == point.guid
+                })
+            && self
+                .history
+                .records
+                .removals
+                .values()
+                .any(|t| t.point == point)
+        {
+            return Ok(());
+        }
         let mut row = self.saved(point)?.clone();
         if token.token == [0; 16] {
             return Err(Error::Invalid);
@@ -518,7 +594,7 @@ impl<D: Disk> Pool<D> {
         Ok(())
     }
 
-    /// The list is insert-only. Existing keys may be scattered across
+    /// During foreground writes, lists only grow. Existing keys may be scattered across
     /// leaves, so reserve for distinct old paths as well as growth. A
     /// 141-byte record splits a full leaf into halves of at least 14.
     /// The allocator charges both physical stripes for each metadata block.
@@ -534,7 +610,7 @@ impl<D: Disk> Pool<D> {
             .catalogue
             .rows
             .range((vol.0, 0)..=(vol.0, u64::MAX))
-            .next_back()
+            .rfind(|(_, s)| s.drain.is_none())
         {
             // Include dropped volume leaves on truncate/unlink. A short
             // list cannot require more paths than its current fan-out.
@@ -583,18 +659,29 @@ impl<D: Disk> Pool<D> {
         n: u64,
         wipe: bool,
     ) -> Result<(), Error> {
+        self.retire_at(vol, p, n, wipe, n)
+    }
+
+    fn retire_at(
+        &mut self,
+        vol: VolId,
+        p: BlockPtr,
+        n: u64,
+        wipe: bool,
+        retired: u64,
+    ) -> Result<(), Error> {
         let Some((&row, s)) = self
             .history
             .catalogue
             .rows
             .range((vol.0, 0)..=(vol.0, u64::MAX))
-            .next_back()
+            .rfind(|(_, s)| s.drain.is_none())
         else {
             return self.retire(p, n, wipe);
         };
         if wipe
-            || s.cut >= n
-            || s.drain.is_some()
+            || s.cut >= retired
+            || retired > n
             || p.birth == 0
             || p.birth >= n
             || self.store.space().is_logged(p.addr, p.blocks)
@@ -612,6 +699,17 @@ impl<D: Disk> Pool<D> {
         if p.birth > s.cut {
             return self.retire(p, n, false);
         }
+        let s = s.clone();
+        self.retain_on(row, &s, p, retired)
+    }
+
+    fn retain_on(
+        &mut self,
+        row: Row,
+        s: &Snapshot,
+        p: BlockPtr,
+        retired: u64,
+    ) -> Result<(), Error> {
         let k = Key {
             obj: p.birth,
             ty: crate::format::TY_RETAINED,
@@ -619,7 +717,7 @@ impl<D: Disk> Pool<D> {
         };
         let bytes = Retained {
             owner: s.guid,
-            retired: n,
+            retired,
             ptr: p,
         }
         .encode(k)

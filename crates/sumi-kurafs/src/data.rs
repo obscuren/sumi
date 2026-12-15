@@ -60,7 +60,9 @@
 //! # Freed data
 //!
 //! Extents leave the tree when overwritten, cut off by `set_size`, or with their file
-//! (`remove_object`: an unlink, a rename over it). Each is kept on its volume until the commit,
+//! (`remove_object`, including rename over a target). A tail of more than
+//! 32 extents becomes a separate tree in the same commit, with its own
+//! bounded retirement cursor. Smaller releases stay on the volume until the commit,
 //! whose data phase assigns it to the latest covering cut or releases it
 //! to pending (with the wipe flag for service storage). Every such extent
 //! is still in the root the volume last
@@ -197,6 +199,7 @@ fn inline_key(obj: ObjId) -> Key {
     }
 }
 
+const DIRECT: usize = 32;
 fn extent_key(obj: ObjId, off: u64) -> Key {
     Key {
         obj: obj.0,
@@ -517,7 +520,7 @@ impl<D: Disk> Pool<D> {
             self.stage_end(&mut st, size)?;
             // What it lets go of: the extents from the new end on, and the one holding the end.
             let held = st.gone.iter().filter(|(_, p)| p.is_some()).count() as u64;
-            let past = self.count_extents(vol, obj, size)?;
+            let past = self.retirement_need(vol, obj, size)?;
             let need = self.need(&st, Some(size), past.saturating_add(held));
             self.reserve_volume(vol, need, past.saturating_add(held), Purpose::Freeing)?;
             Some(size)
@@ -541,25 +544,42 @@ impl<D: Disk> Pool<D> {
         self.settled(r)
     }
 
-    /// How many extents file `obj` has from file offset `from` on: what a call that removes
-    /// them lets go of in the commit (module header "Space" of pool.rs).
-    pub(crate) fn count_extents(
+    /// Probe one leaf's worth, independent of file length. Oversized
+    /// operations split two paths instead of reserving a pending list
+    /// proportional to the whole file.
+    pub(crate) fn retirement_need(
         &mut self,
         vol: VolId,
         obj: ObjId,
         from: u64,
     ) -> Result<u64, Error> {
-        let end = extents_end(obj);
-        let mut at = extent_key(obj, from);
-        let mut count = 0u64;
-        loop {
-            let items = self.frange(vol, obj, &at, &end, 64)?;
-            count = count.saturating_add(items.len() as u64);
-            match items.last().and_then(|(k, _)| k.off.checked_add(1)) {
-                Some(next) if items.len() == 64 => at = extent_key(obj, next),
-                _ => return Ok(count),
-            }
+        let count = self
+            .frange(
+                vol,
+                obj,
+                &extent_key(obj, from),
+                &extents_end(obj),
+                DIRECT + 1,
+            )?
+            .len();
+        if count > DIRECT {
+            self.admit_range()?;
         }
+        Ok(count as u64)
+    }
+
+    pub(crate) fn release_tail(&mut self, vol: VolId, obj: ObjId, from: u64) -> Result<(), Error> {
+        let start = extent_key(obj, from);
+        let end = extents_end(obj);
+        let items = self.frange(vol, obj, &start, &end, DIRECT + 1)?;
+        if items.len() > DIRECT {
+            return self.detach_range(vol, start, end);
+        }
+        for (k, v) in items {
+            self.vdel(vol, &k)?;
+            self.drop_item(vol, &k, &v)?;
+        }
+        Ok(())
     }
 
     /// What a call reserves (pool.rs "Space") that leaves `st` staged, cuts the file at `cut`
@@ -716,18 +736,7 @@ impl<D: Disk> Pool<D> {
             }
         }
         if let Some(size) = cut {
-            loop {
-                let items = self.frange(vol, obj, &extent_key(obj, size), &extents_end(obj), 64)?;
-                if items.is_empty() {
-                    break;
-                }
-                for (k, v) in items {
-                    self.vdel(vol, &k)?;
-                    if let Ok(p) = decode_extent(k.off, &v) {
-                        self.let_go(vol, p)?;
-                    }
-                }
-            }
+            self.release_tail(vol, obj, size)?;
         }
         let v = self.vol_mut(vol)?;
         let dirt = v.data.entry(obj.0).or_default();

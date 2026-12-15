@@ -162,10 +162,11 @@ impl<D: Disk> Fs<D> {
     ) -> Self {
         Fs {
             random_id,
+            // The first timer after recovery may already be overdue.
+            first_change: pool.has_background_work().then_some(0),
             pool,
             pool_uuid,
             changed: 0,
-            first_change: None,
             interval_ns: crate::COMMIT_INTERVAL_NS,
             kinds: BTreeMap::new(),
         }

@@ -57,8 +57,8 @@ impl<D: Disk> Fs<D> {
     }
 
     /// When the oldest change since the last commit is [`COMMIT_INTERVAL_NS`] old (or the
-    /// interval [`Fs::set_commit_interval`] set): where `kurafsd` arms its timer. `None` with
-    /// no change counted.
+    /// interval [`Fs::set_commit_interval`] set). The same timer advances a pending
+    /// background job after a restart or idle interval. It stops when both are clear.
     pub fn next_commit_at(&self) -> Option<u64> {
         self.first_change
             .map(|t| t.saturating_add(self.interval_ns))
@@ -70,7 +70,7 @@ impl<D: Disk> Fs<D> {
     pub fn commit(&mut self, now: u64) -> Result<u64, Status> {
         let n = self.pool.commit(now).map_err(commit_status)?;
         self.changed = 0;
-        self.first_change = None;
+        self.first_change = self.pool.has_background_work().then_some(now);
         Ok(n)
     }
 

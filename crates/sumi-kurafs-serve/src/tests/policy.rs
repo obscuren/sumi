@@ -42,6 +42,36 @@ fn exhaust<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who) -> u32 {
 }
 
 #[test]
+fn idle_recovery_drains_detached_file_and_stops_its_timer() {
+    let (mut fs, tmp) = small_world();
+    let file = put(&mut fs, tmp, "gone", &test(), b"").unwrap();
+    for i in 0..50 {
+        fs.write(file, i * 8192, &[1; 4096], NOW).unwrap();
+        if i % 10 == 9 {
+            fs.commit(NOW).unwrap();
+        }
+    }
+    fs.with_room(NOW, |fs| fs.unlink(tmp, "gone", &test(), NOW))
+        .unwrap();
+    fs.commit(NOW).unwrap();
+    assert_eq!(fs.read(file, 0, 1), Err(sumi_proto::NOT_FOUND));
+    assert_eq!(fs.next_commit_at(), Some(NOW + COMMIT_INTERVAL_NS));
+    let pool = Pool::open(fs.into_pool().into_disk(), Mode::ReadWrite).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
+    let mut steps = 0;
+    while let Some(at) = fs.next_commit_at() {
+        assert_eq!(fs.changed_calls(), 0);
+        assert!(fs.commit_due(at));
+        fs.commit(at).unwrap();
+        steps += 1;
+        assert!(steps <= 50);
+    }
+    assert!(steps >= 7);
+    assert!(!fs.pool().has_background_work());
+    assert!(fs.into_pool().check().unwrap().is_clean());
+}
+
+#[test]
 fn commit_after_five_seconds() {
     let World { mut fs, tmp, .. } = world();
     let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();

@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–C verified · D–L pending**
+**15 December 2026 · A–D verified · E–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -296,15 +296,15 @@ cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -p sumi-kurafs-
 
 ## D · Deletion, recovery and pressure primitives
 
-- [ ] Implement durable work ownership, bounded cursor steps and restart.
+- [x] Implement durable work ownership, bounded cursor steps and restart.
   Transfer each entry to the previous eligible holder or current pending
   queue. Charge the job until settlement. Make membership change conflicts
   explicit. Check the publication order of source removal and destination.
-- [ ] Exercise every deletion ordering of three cuts, including the example
+- [x] Exercise every deletion ordering of three cuts, including the example
   in design section 4, births on both sides of each cut, an empty list,
   held and pinned points, ordinary writes during drain and another power
   cut on the first recovery batch. Force one-entry batches.
-- [ ] Extend dead-volume drain and large-file unlink and truncate. Test
+- [x] Extend dead-volume drain and large-file unlink and truncate. Test
   deep and sparse files, partial BIG tails, truncate then regrow, old
   handles, refusal to drop a retained volume and an unreadable work page.
   Verify both normal release and shortening with an older timed twin.
@@ -313,6 +313,116 @@ cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -p sumi-kurafs-
 pending and reusable. Check the three-cut permutations against independent
 reachability, including the first reused address. No double-free, permanent
 leak on a healthy disk or time-only release. Review before exposing history.
+
+### D verification and review · 15 December 2026
+
+Built on `c94299a7` in `codex/kura-desktop-integration`. See the
+[work records and credit calculation](../specs/2026-12-15-sumi-kura-stage5-layout.md#resumable-work).
+The engine accepts authorised removals. Guest management and `kura`
+remain disabled until G. This is the ownership review point before E.
+
+#### Trace of a 4 KiB extent
+
+The simulation used a fresh 32 MiB pool. One file accumulated four
+pages at generations 10, 13, 16 and 19. Manual cut 12 saw page one,
+automatic cut 15 saw pages one and two, and automatic cut 18 saw
+the first three. D models the last live reference disappearing at 20.
+E repeats this with the original name removed at 19 and a live clone
+keeping the first page until 20.
+
+| Generation | State of logical and physical block 768, born at 10 | Charged to history | Reusable |
+|---|---|---|---|
+| 10 | Live | 0 | No |
+| 12, 15, 18 | Live and saved | 0 | No |
+| 20 | Final unlink, list 18 owns the entry, three saved roots | 4 KiB | No |
+| 21–22 | Remove 15, still readable at 12 and 18 | 4 KiB | No |
+| 23–24 | Remove 12, reserve its charge until settlement, then unique to 18 | 0 after settlement | No |
+| 29 | Remove 18 from lookup, unprocessed list still owns 768 | 0 | No |
+| 30 | Transfer to ordinary pending with release generation 30 | 0 | No |
+| 93 | Oldest kept generation reaches 30, allocator clears the bit | 0 | Yes |
+| 94 | New file receives logical and physical block 768 | 0 | Allocated again |
+
+Every run forced one-entry batches. The reference model used complete
+file bytes in each surviving cut to predict holders independently of the
+list walker. Each batch also ran the checker. A page born at 16 could
+only go to 18. The page born at 19 went straight to pending at 20.
+Advancing the test clock to 500 seconds could not override a
+recent root. At release the test checked the physical bit, all kept
+generations, first reuse and a clean reopened pool.
+
+| Order by cut | Pending from | First free | First reuse |
+|---|---:|---:|---:|
+| 15, 12, 18 | 30 | 93 | 94 |
+| 12, 15, 18 | 26 | 89 | 90 |
+| 15, 18, 12 | 30 | 93 | 94 |
+| 12, 18, 15 | 29 | 92 | 93 |
+| 18, 15, 12 | 32 | 95 | 96 |
+| 18, 12, 15 | 29 | 92 | 93 |
+
+#### Failure and capacity checks
+
+- Added 12 engine tests and one serving test. Across the tombstone
+  and three transfer commits, 1,078 recoveries covered every traced
+  boundary and all 256 sector masks on the first recent slot write of
+  each transaction. Each subsequent batch started on a recovered pool.
+  Another 40 recoveries covered a large unlink and its first recovery
+  commit. Checked pool UUID, unrelated seeded data, saved contents,
+  the acknowledgement window and convergence after a second open.
+- Refused the data flush and slot flush separately and both copies of a
+  recent position. Verified that a skipped slot preserves the transfer
+  generation. Held one older timed twin at 11. Both normal release and
+  explicit pressure shortening to four roots kept it out after restart.
+  Corrupt ownership and unreadable work pages prevented writable recovery.
+- On the minimum pool, 680 sparse entries beyond 16 GiB detached in
+  31 disk writes. A cut inside a BIG extent preserved the prefix and
+  returned zeroes after regrowth. The saved version survived a rewrite,
+  restart and bitmap rebuild. A service range retained its wipe
+  requirement through volume removal. The idle service timer resumed
+  work after reopen and stopped after the last batch.
+- Filled a separate minimum pool until normal creation failed. The
+  range and first deletion took 200 one-entry steps before removing
+  the final cut. Reopening at the boundaries and finishing the work
+  left a clean allocation check. The maximum one-entry request was
+  205 metadata credits within a 230-credit freeing margin.
+- The initial regressions exposed missing detached roots in the separate
+  kept-root enumerator and a volume removal conflict. The independent
+  walk now visits those roots. Committed ranges finish before their
+  dead volume advances. Uncommitted splits disappear with the dirty
+  tree, which leaves the prior durable root responsible for the bytes.
+  Dead-volume recovery uses the persisted cursor because the removal
+  generation exists only in memory.
+
+#### Verification runs
+
+524 default tests passed (218 engine, 60 serving, 236 xtask, 10
+`kurafsd` host). All 25 snapshot tests passed in release. The separate
+256-seed release workload covered 20,737 commits, 512 cuts, 1,292
+reopens, 299 rewinds and 45 shortened keeps. Clippy passed for both
+libraries and their tests with warnings denied.
+
+The targeted `kura_boot_check` in a disposable copy built the Sumi guest
+and passed four QEMU boots, including saved-home checks, service restart,
+unchanged-image reboot and refusal of a damaged fence. The harness
+selected this case only. The D fault matrix ran on `SimDisk`. The
+full boot matrix and remaining ignored long tests belong to L.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd
+cargo test --locked --offline --release -p sumi-kurafs tests::snapshot -- --nocapture
+KURAFS_SEED=51969 KURAFS_ITERS=256 cargo test --locked --offline --release -p sumi-kurafs tests::soak::random_ops_with_power_cuts_long -- --ignored --exact --nocapture
+cargo clippy --locked --offline --no-deps -p sumi-kurafs -- -D warnings
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs -- -D warnings
+cargo clippy --locked --offline --tests --no-deps -p sumi-kurafs-serve -- -D warnings
+cargo clippy --locked --offline --no-deps -p sumi-kurafs-serve -- -D warnings
+```
+
+**Review boundaries.** The trace covers a single final live reference.
+E owns shared references. The trusted per-entry charge and reservation
+are inputs to F's indexed totals and quotas. Replay records have hard
+limits and remain until G supplies expiry. A blocked job keeps its
+allocation. No command, guest management request or automatic deletion
+policy was enabled.
 
 ## E · Shared live data
 

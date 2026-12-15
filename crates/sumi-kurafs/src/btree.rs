@@ -74,6 +74,7 @@
 //! is freed and written again is never served stale. A node leaves the cache when it is copied
 //! into the slab. [`Tree::walk`] reads past the cache, from the disk.
 
+mod range;
 use crate::allocator::Purpose;
 use crate::chunks::ChunkKind;
 use crate::format::{

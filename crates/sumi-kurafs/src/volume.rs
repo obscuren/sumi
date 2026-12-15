@@ -40,6 +40,9 @@
 //!
 //! `remove_volume` drops the volume's name and its `TY_VOLUME` item and records it as
 //! `TY_DEAD_VOLUME` with the root it last committed (a volume never committed leaves nothing).
+//! A previously published detached range still needs the volume's kind.
+//! Finish those ranges before advancing the dead root. A split made during
+//! the removal transaction itself is discarded with the dirty live tree.
 //! From the commit after that one, each commit's volume phase walks one dead tree (the lowest
 //! id that may be walked) with btree.rs's `drain`, post-order from the persisted cursor,
 //! releasing at most [`VOLUME_FREE_PER_COMMIT`] blocks (a service volume's with the wipe flag),
@@ -482,6 +485,24 @@ pub(crate) fn named_tree(k: &Key, v: &[u8]) -> Result<Option<Named>, DamageKind>
 }
 
 impl Volumes {
+    pub(crate) fn range_kind(&self, id: u64, retired: u64) -> Option<VolumeKind> {
+        self.live
+            .get(&id)
+            .filter(|v| v.created <= retired)
+            .map(|v| v.kind)
+            .or_else(|| {
+                self.dead
+                    .get(&id)
+                    // removed_in is a same-transaction guard and is zero on disk.
+                    .filter(|d| {
+                        (d.removed_in == 0 || d.removed_in > retired) && d.cursor == CURSOR_START
+                    })
+                    .map(|d| d.kind)
+            })
+    }
+    pub(crate) fn has_dead(&self) -> bool {
+        !self.dead.is_empty()
+    }
     pub(crate) fn validate_cursors<D: Disk>(
         &self,
         store: &mut crate::store::Store<D>,
@@ -557,6 +578,7 @@ impl<D: Disk> Pool<D> {
         }
         if self.ro_compat & crate::format::history::SNAPSHOT_RO != 0
             && (uuid == [0; 16]
+                || self.history.records.reserved_id(uuid)
                 || self.vols.live.values().any(|v| v.uuid == uuid)
                 || self
                     .history
@@ -687,6 +709,9 @@ impl<D: Disk> Pool<D> {
         removed_in: u64,
     ) -> Result<(), Error> {
         let v = self.vols.live.remove(&id).ok_or(Error::Invalid)?;
+        // Its last durable root still owns uncommitted range splits.
+        // Previously committed ranges remain separate until fully drained.
+        self.discard_splits(id);
         v.tree.discard(&mut self.cache);
         if let Some(c) = cookie {
             self.pool_tree
@@ -840,7 +865,16 @@ impl<D: Disk> Pool<D> {
             return Ok(());
         }
         self.vols.walked = Some(n);
-        let Some((&id, d)) = self.vols.dead.iter().find(|(_, d)| d.removed_in < n) else {
+        let Some((&id, d)) = self.vols.dead.iter().find(|(id, d)| {
+            d.removed_in < n
+                && self
+                    .history
+                    .records
+                    .ranges
+                    .range((**id, 0)..=(**id, u64::MAX))
+                    .next()
+                    .is_none()
+        }) else {
             return Ok(());
         };
         let d = d.clone();
@@ -1027,6 +1061,17 @@ impl<D: Disk> Pool<D> {
             out.extend(self.vol_blocks(VolId(id))?);
             out.extend(self.vol_data(VolId(id))?);
         }
+        for (&(id, _), work) in &self.history.records.ranges {
+            Tree::open(tree_id(id)?, work.root).walk(
+                &mut self.cache,
+                &mut self.store,
+                &mut |ptr, node| {
+                    out.push(*ptr);
+                    out.extend(leaf_extents(node.ok_or(Error::Invalid)?));
+                    Ok(())
+                },
+            )?;
+        }
         let dead: Vec<u64> = self.vols.dead.keys().copied().collect();
         for id in dead {
             out.extend(self.dead_held(VolId(id))?);
@@ -1108,6 +1153,10 @@ impl Vol {
         Ok(self.room.next_snapshot)
     }
 
+    pub(crate) fn set_newest(&mut self, n: u64) {
+        self.room.newest_snapshot = n;
+        self.dirty = true;
+    }
     pub(crate) fn advance_snapshot(&mut self, n: u64) -> Result<(), Error> {
         if self.snapshot_number()? != n {
             return Err(Error::Invalid);

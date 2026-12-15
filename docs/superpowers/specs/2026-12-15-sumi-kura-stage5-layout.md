@@ -1,4 +1,4 @@
-# Kura Stage 5 B–C · Disk layout and ownership
+# Kura Stage 5 B–D · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -89,8 +89,8 @@ The digest input in order is ASCII `Kura set v1`, set GUID, principal,
 three single bytes for kind, time validity and label length, UTC nanoseconds
 (zero if absent), bucket, label bytes and sorted volume IDs. Each numeric
 field other than the three single bytes is a little-endian `u64`.
-The checker reconstructs each set from the saved rows and verifies that
-digest. A matching retry returns the saved identities without committing
+For sets with remaining rows, the checker reconstructs the original
+membership from saved rows and removal receipts and verifies that digest. A matching retry returns the saved identities without committing
 again. A first publication reports its actual slot number separately from
 the cut. A replay reports no new publication.
 
@@ -98,18 +98,17 @@ At most 4,096 hold records are admitted including released tokens.
 A token binds one principal to one snapshot. Repeating the same transition
 is harmless. Release leaves an inactive record so an old acquisition cannot
 resurrect the hold. Active tokens must reconcile exactly with each header's
-count. In C these records persist for the lifetime of the catalogue.
-Deletion and expiry require a rule for retiring replay evidence before the
-management service can expose these operations.
+count. D also recognises released tokens for deleted snapshots. G must bound
+the retry window before enabling management requests.
 
-**Retirement audit.** Data leaves the live tree through `Vol::let_go`,
-including overwrite, truncate, unlink and replacement by rename. Dirty
+**Retirement audit.** Small changes leave the live tree through
+`Vol::let_go`. Large tail removals use the range records below. Dirty
 pages discarded before publication never acquire a saved identity.
 `write_volumes` sends replaced nodes to the same decision as file data.
 Both supply the volume ID and the tree generation. Before installing new
 rows, the latest prior active cut in that volume receives each replaced
 pointer born no later than its cut. Later births use ordinary pending.
-The insertion-only list reserves for distinct old paths, splits and
+The foreground insertion path reserves for distinct old paths, splits and
 growth in addition to the volume change. The allocator charges both
 metadata stripes. List nodes are written before bitmap capture.
 Replaced list nodes, global trees and bitmap pages use ordinary ring
@@ -125,11 +124,107 @@ Saved readers use a mount-local shared pin, GUID and immutable root.
 They share the live read implementations but have no dirty-page overlay.
 An old handle fails against a reopened pool, including a rewind.
 
-A writable mount with active history walks retained metadata and checks
+A writable mount with history or work features walks retained metadata and checks
 ownership against readable allocation maps before dropping newer roots or
 making pending space reusable. Missing bitmap pages use the reconstruction
 path. An incomplete ownership proof stops this mount. This deliberately
 adds mount work for pools with history. Measure that cost at L.
+
+## Resumable work
+
+D adds `WORK_RO` (bit 2, value 4). A range can exist on a pool without
+snapshots. A removal also requires the set binding under `SNAPSHOT_RO`.
+Writers verify all retained ownership before releasing any pending space.
+A read failure or ambiguous allocation prevents a writable mount. As in
+C, the trusted engine expects the caller to verify authority.
+
+| Pool key | Value |
+|---|---|
+| `(op low, 23, op high)` | Removal receipt, 80 bytes. Principal at 0, volume ID at 8, local snapshot number at 16, snapshot GUID at 24, set GUID at 40, cut at 56, start generation at 64 and completion generation at 72. Zero completion means work remains. |
+| `(volume, 24, slot)` | Detached range, 120 bytes. Object ID at 0, minimum remaining file offset at 8, frozen retirement generation at 16 and root pointer at 24. Slot is private to the current pool revision and ranges from 1 through 4,096. |
+
+Each type has a pool-wide maximum of 4,096 records. Receipt operation
+keys use the same split as set GUIDs. A pending receipt must match one
+draining row by operation, volume, number, GUID, set and cut. Completed
+receipts outlive the row. They supply the original member IDs for set
+validation and retries. The engine returns the original ordered identities
+on a matching creation retry, even after removal. Those IDs cannot open
+a removed root. An identical removal retry returns the durable phase
+without a new commit. Reusing the ID with a different target or principal
+fails. Set, hold and removal evidence stays bounded until G implements
+expiry. Exhaustion refuses admission before mutation.
+
+### Ownership transitions
+
+1. **Admission.** Hold tokens, open pins and protected kind block removal.
+   A volume with a deletion or detached range cannot change membership.
+   Close earlier dirty changes before reading the final list. Commit the
+   receipt with the updated active head and a tombstone with no saved
+   root. An empty list completes immediately. New lookups exclude the
+   tombstone. Foreground retirements use only active cuts.
+2. **Transfer.** Select the oldest durable job and consume at most eight
+   entries from a single leftmost leaf. Prune empty ancestors and publish
+   a replacement root for any remainder. The snapshot cursor is the last
+   transferred key. For a block born no later than the previous active
+   cut, change the owner and preserve the original retirement generation.
+   Otherwise queue it pending at this transfer's tree generation. List
+   metadata always follows ordinary pending. Never follow a deleted root.
+3. **Publication.** Stage exactly one step before any retry of the tree
+   writer. Write live, detached and retention trees with logging off,
+   capture bitmap changes, then write global metadata and pending records.
+   Flush before the slot and after the slot write. Only that publication
+   selects the source change, destination, cursor, credits and receipt
+   together. A skipped slot keeps the tree generation. A failed commit
+   requires reopening. A successful final step removes the work root.
+4. **Accounting.** `Pool::retention` checks the full pointer on its list
+   in a committed generation. Count all stripes once. Use active cuts
+   between birth inclusive and retirement exclusive to find the unique
+   holder and charge manual or protected history. A draining manual cut
+   reserves any charge otherwise lost until settlement. This applies to
+   younger automatic lists without moving their entries. F adds the
+   indexed sums, quotas and admission across writers.
+
+### File ranges and pressure
+
+Probe at most 33 tail entries for unlink, replacement or shrink. Up to
+32 retire directly. For a larger range, split along two boundary paths
+with the same volume tree ID and move whole interior subtrees by
+reference. Keep the partial end page or BIG window on the live side
+with its tail zeroed. Publish the detached tree with the new namespace
+or EOF. On a committed range the minimum offset advances past the last
+removed key. Remaining entries must be extents of the recorded object
+born before the frozen retirement generation. New writes may use the
+same offsets. No later cut can acquire the removed bytes.
+
+A volume with a retained snapshot or tombstone cannot enter the dead
+walk. For an otherwise removable volume, discard uncommitted splits
+with the dirty tree. Its last durable root still owns those extents.
+Drain previously committed ranges first, preserving the volume kind and
+service wipe flag. Only then advance the old dead-volume cursor. The
+existing service timer schedules work after recovery and while idle.
+
+The engine reserves one step at a time. Let `H = 8` be maximum height,
+`h` source height and `d` destination height. Allow three pool paths
+of `2H + 1` blocks each for publication and `h` source nodes. A list
+transfer inserts at most one key per selected entry. A detached range
+can also retire up to `h` old volume nodes into the destination.
+Reserve `2d` per possible insert plus two growth blocks when there is
+a destination. The normal commit and dirty bitmap credits are separate.
+The allocator accounts for both copies of each metadata block.
+
+- A deletion records a one-entry allowance of `8 + 51 + 16 + 2 = 77`
+  metadata credits, or 154 physical blocks. The sum of recorded job
+  allowances cannot exceed pool capacity.
+- A one-entry range step needs at most `8 + 51 + 16 × 9 + 2 = 205`
+  metadata credits. The minimum 32 MiB pool has a freeing margin of
+  230 metadata credits. Reopening reloads the same roots and cursor
+  and needs no staging copy of the range.
+- If the full batch does not fit, halve it through 4, 2 and 1. Only
+  the final refusal raises ordinary pressure. `Event::WorkDeferred`
+  records the volume and request size. The source remains owned and the
+  service retries. K4 still controls when pending becomes reusable.
+  Physical faults can prevent progress. The combined reserve review
+  across ordinary writers and quotas remains part of F.
 
 ## Roots and phases
 
@@ -146,13 +241,13 @@ adds mount work for pools with history. Measure that cost at L.
    in `[birth, retirement)`, or through the newest cut if still live.
    The newest saved holder owns the list entry for a retired extent.
 3. **Deletion.** A draining row has zero holds, a nonempty list root and
-   positive reserved space. At most one job per volume. Walk its list
+   positive reserved space. At most one snapshot deletion per volume. Walk its list
    tree and protect each remaining allocation. Ignore the deleted root.
    Never descend through a retired node into children already processed.
    Remaining keys must follow the cursor. An entry awaiting transfer can
    also be held by an older active cut. Once transferred, the destination
-   list protects it. A final release goes through pending at the new
-   publication commit. A completed deletion leaves no job.
+   list protects it. A final release goes through pending at the transfer
+   generation. A completed deletion leaves no job.
 4. **Clone.** Read counts from the same volume view as the file references.
    Only distinct files can share exactly the same data pointer. Recompute
    counts anew for each saved view. An earlier ring reference may overlap

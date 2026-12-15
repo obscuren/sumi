@@ -66,7 +66,8 @@ pub use format::history::{Guid, Kind as SnapshotKind};
 pub use object::Stat;
 pub use pool::{FormatOptions, Pool, RootInfo, Usage};
 pub use snapshot::{
-    HoldToken, SavedSet, SnapshotId, SnapshotInfo, SnapshotReader, SnapshotRequest,
+    HoldToken, Removal, Retention, SavedSet, SnapshotId, SnapshotInfo, SnapshotReader,
+    SnapshotRequest,
 };
 pub use volume::VolumeInfo;
 
@@ -156,6 +157,8 @@ pub enum Error {
     NotDir,
     IsDir,
     NotEmpty,
+    /// A hold, reader or unfinished ownership transfer conflicts with this operation.
+    Busy,
     InvalidName,
     Invalid,
     NoSpace,
@@ -217,6 +220,8 @@ pub enum Event {
     /// succeeding. If the block was the volume's it leaks, and the check reports it (R27, R33).
     /// `addr` is its first logical block.
     DeadSkipped { addr: u64 },
+    /// A background transfer could not obtain one step's metadata credits.
+    WorkDeferred { volume: VolId, metadata: u64 },
     /// A file's data extent `addr` (its first logical block) was let go but not released: the
     /// allocator does not hold it as allocated, not pending, in a DATA chunk. It leaks, and the
     /// check reports it; the commit goes on (R26).
