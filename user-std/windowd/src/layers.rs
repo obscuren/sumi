@@ -49,10 +49,12 @@ impl Stack {
             .sort_by_key(|slot| match slot.map(|l| l.image.geometry.role) {
                 Some(BACKGROUND) => 0,
                 Some(PANEL) if full => 1,
-                Some(PANEL) => 3,
-                Some(OVERLAY) => 4,
-                Some(_) => 2,
-                None => 5,
+                Some(TRAY) if full => 2,
+                Some(PANEL) => 4,
+                Some(TRAY) => 5,
+                Some(OVERLAY) => 6,
+                Some(_) => 3,
+                None => 7,
             });
     }
     pub fn set(&mut self, layer: Layer) -> Result<bool, Status> {

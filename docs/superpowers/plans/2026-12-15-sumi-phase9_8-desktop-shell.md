@@ -102,7 +102,7 @@ must supply trusted profiles independently of bundle manifests.
 
 ## B. Public shell clients
 
-1. [ ] Test panel and tray placement, hit testing, invalidation of the old
+1. [x] Test panel and tray placement, hit testing, invalidation of the old
    work area, fullscreen occlusion, modal and key focus. Test the public
    subscription and management interface with a second implementation.
 2. [ ] Draw the bottom bar using theme metrics. Use a single measured
@@ -119,6 +119,24 @@ must supply trusted profiles independently of bundle manifests.
    tooltip and owner activation. Check a background utility with no
    windows and another with a last-window decision. Expose a way to
    stop background apps that survives loss of the bar.
+
+### B1 evidence
+
+The panel and tray get local pointer events on an empty desktop and
+while an application keeps keyboard focus. A captured button has a
+matching release even outside the strip. A leave at release ends the
+hover. A seat reset cancels the grab. Tray placement is relative to
+the right edge. Fullscreen covers both independently of mapping order.
+The new negotiated Workspace event follows a list subscription only
+when the observer has unrestricted desktop switching authority. It
+carries the current desktop, count and active family root, with zero
+for no active application.
+
+Desktop, default and protocol tests, Clippy, both guest builds, the
+fault guest and the 1280 × 800 guest passed. Each of three replacement
+test panels mapped, observed a list excluding itself, switched away
+and back using the public interface and waited for presentation before
+destroying its surface. No process or keyboard access was granted.
 
 ## C. Attention and automation
 

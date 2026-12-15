@@ -155,6 +155,9 @@ impl Desk {
     }
     fn detach_role(&mut self, id: u64) {
         self.pointer.peers.remove(&id);
+        if self.pointer.capture.is_some_and(|(target, _)| target == id) {
+            self.pointer.capture = None;
+        }
         if self.pointer.hover == Some(id) {
             self.pointer.hover = None;
         }
@@ -227,7 +230,10 @@ impl Desk {
         if c.x < margin
             || c.y < if bare { 0 } else { 28 }
             || !(160..=max_w).contains(&c.w)
-            || !((if g.role == sumi_proto::window::desktop::PANEL {
+            || !((if matches!(
+                g.role,
+                sumi_proto::window::desktop::PANEL | sumi_proto::window::desktop::TRAY
+            ) {
                 16
             } else {
                 100
@@ -388,7 +394,9 @@ impl Desk {
                 }
                 _ => {}
             }
-            if self.pointer.motion(scene, e, &self.grab, &mut routes) {
+            if self.pointer.panel(scene, e, &self.grab, &mut routes)
+                || self.pointer.motion(scene, e, &self.grab, &mut routes)
+            {
                 continue;
             }
             let Some(top) = scene.layers.top() else {

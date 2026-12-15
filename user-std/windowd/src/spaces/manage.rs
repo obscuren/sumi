@@ -162,9 +162,16 @@ impl Desk {
                 c.w = l.width;
                 c.h = q.y;
             }
-            // Tray items belong to the separate host, never to a free-standing
-            // overlay with an independent input path.
-            TRAY => return Err(sumi_proto::UNSUPPORTED),
+            // The host may anchor its own strip to the left of the clock.
+            // Tray items cannot claim a floating input region.
+            TRAY if q.y == 0
+                && (16..=96).contains(&c.h)
+                && c.w <= l.width
+                && q.x <= l.width - c.w =>
+            {
+                c.x = l.width - c.w - q.x;
+                c.y = l.height - c.h;
+            }
             _ => return Err(BAD_MESSAGE),
         }
         if c.x > l.width.saturating_sub(c.w) || c.y > l.height.saturating_sub(c.h) {

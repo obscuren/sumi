@@ -1,6 +1,50 @@
 use crate::observe::*;
 use crate::tests::interaction::mapped;
 use sumi_proto::window::desktop::*;
+#[test]
+fn subscriptions_disclose_active_root_only_with_unrestricted_switch_authority() {
+    let (mut d, l) = super::interaction::map_with_policy(true);
+    let mut o = observer();
+    o.query(&d, 1, &sub()).unwrap();
+    assert_eq!(o.workspace(&d, 1, true), None);
+    o.grants.operations = 1 << SWITCH;
+    o.grants.target = Some(9);
+    assert_eq!(o.workspace(&d, 1, true), None);
+    o.grants.target = None;
+    assert_eq!(o.workspace(&d, 1, false), None);
+    let w = o.workspace(&d, 1, true).unwrap();
+    assert_eq!((w.active, w.desktop, w.count), (9, 1, 4));
+    assert_eq!(o.workspace(&d, 1, true), None);
+    d.manage(
+        &l,
+        o.grants,
+        1,
+        &Manage {
+            generation: 1,
+            operation: SWITCH,
+            value: 2,
+            target: 0,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        },
+    )
+    .unwrap();
+    let w = o.workspace(&d, 1, true).unwrap();
+    assert_eq!((w.active, w.desktop, w.count), (0, 2, 4));
+    o.query(
+        &d,
+        1,
+        &Observe {
+            query: UNSUBSCRIBE,
+            ..sub()
+        },
+    )
+    .unwrap();
+    d.set_desktops(3).unwrap();
+    assert_eq!(o.workspace(&d, 1, true), None);
+}
 fn observer() -> Observer {
     let mut o = Observer::default();
     o.grants.fields = GEOMETRY;

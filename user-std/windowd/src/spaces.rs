@@ -74,11 +74,13 @@ impl Spaces {
     }
     pub fn mapped(&mut self, layer: Layer, scene: &mut Scene) -> Result<bool, Status> {
         let id = layer.image.surface;
-        if layer.image.geometry.role == sumi_proto::window::desktop::PANEL
-            && self
-                .history
-                .iter()
-                .any(|w| w.id != id && w.normal.role == sumi_proto::window::desktop::PANEL)
+        if matches!(
+            layer.image.geometry.role,
+            sumi_proto::window::desktop::PANEL | sumi_proto::window::desktop::TRAY
+        ) && self
+            .history
+            .iter()
+            .any(|w| w.id != id && w.normal.role == layer.image.geometry.role)
         {
             return Err(sumi_proto::BUSY);
         }
@@ -433,6 +435,9 @@ impl Spaces {
     }
 }
 impl Desk {
+    pub fn desktop_count(&self) -> u8 {
+        self.spaces.count
+    }
     pub fn desktop(&self) -> u8 {
         self.spaces.current
     }
@@ -459,7 +464,11 @@ impl Desk {
         if self.suspended || !self.current.as_ref().is_some_and(|s| s.enabled) {
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if !matches!(self.grab, Grab::None) || self.menu_open() || self.controls.picking() {
+        if self.pointer.capture.is_some()
+            || !matches!(self.grab, Grab::None)
+            || self.menu_open()
+            || self.controls.picking()
+        {
             return Err(sumi_proto::BUSY);
         }
         if !(168..=sumi_proto::window::MAX_WIDTH).contains(&l.width)

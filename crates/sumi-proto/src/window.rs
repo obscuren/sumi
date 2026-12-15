@@ -225,7 +225,8 @@ pub const FEATURES: u64 = FEATURE_ALPHA
     | FEATURE_ACTIVITY
     | FEATURE_FULLSCREEN
     | FEATURE_INPUT
-    | desktop::FEATURE_DESKTOP;
+    | desktop::FEATURE_DESKTOP
+    | desktop::FEATURE_WORKSPACE;
 pub const FEATURE_FULLSCREEN: u64 = 32;
 message!(RequestFullscreen,0x1212,false,0,{enabled:bool},_v=>true);
 

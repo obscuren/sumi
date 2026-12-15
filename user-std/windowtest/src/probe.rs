@@ -18,7 +18,50 @@ fn component() -> Result<(), sumi_proto::Status> {
     {
         return Err(sumi_proto::BAD_MESSAGE);
     }
-    w.observe(LIST, GEOMETRY | TITLES, 0, 0)?;
+    use sumi_proto::BAD_MESSAGE;
+    use sumi_window::Event;
+    w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
+    let mut origin = None;
+    let mut returned = false;
+    let mut presented = false;
+    let mut listed = false;
+    let switch = |w: &mut sumi_window::Window, desktop| {
+        w.manage(&Manage {
+            generation: w.identity().0,
+            operation: SWITCH,
+            target: 0,
+            value: desktop,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        })
+    };
+    while !(returned && presented && listed) {
+        match w.wait()? {
+            Event::Configure(c) if c.height == 36 && c.width >= 1280 => {
+                if !w.prepare(c.serial)? {
+                    return Err(BAD_MESSAGE);
+                }
+                let mut frame = w.frame().ok_or(BAD_MESSAGE)?;
+                frame.pixels().fill(0xffc9c8c3);
+                frame.commit()?;
+            }
+            Event::FrameDone(_) => presented = true,
+            Event::Windows(v) if v.items.is_empty() && v.reason == SNAPSHOT => listed = true,
+            Event::Workspace(v) if v.active == 0 && v.count == 4 => match origin {
+                None => {
+                    origin = Some(v.desktop);
+                    switch(&mut w, v.desktop % v.count + 1)?;
+                }
+                Some(old) if v.desktop != old => switch(&mut w, old)?,
+                _ => returned = true,
+            },
+            Event::Activity(_) | Event::Released(_) | Event::Redraw => (),
+            Event::Focus(f) if !f.focused => (),
+            _ => return Err(BAD_MESSAGE),
+        }
+    }
     w.destroy()
 }
 

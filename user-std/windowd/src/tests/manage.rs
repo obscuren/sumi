@@ -77,6 +77,93 @@ fn add(d: &mut Desk, l: &AttachedDesktop, geometry: Geometry, id: u64) {
     .unwrap();
     d.reflow(l);
 }
+
+#[test]
+fn tray_and_panel_receive_clicks_without_changing_the_key_window() {
+    use crate::{budget, interaction::Action};
+    use sumi_proto::{input::KEY, window::admission::Component};
+    let (mut d, l, g) = setup();
+    let screen = (l.width, l.height);
+    let tray = budget::initial(Component::Tray, screen, (160, 30)).unwrap();
+    add(&mut d, &l, tray, 22);
+    add(
+        &mut d,
+        &l,
+        budget::initial(Component::Panel, screen, (160, 30)).unwrap(),
+        21,
+    );
+    d.pointer.peers.extend([21, 22]);
+    // The host can map first. It must remain above the bar after replacement.
+    for (x, id) in [(tray.content.x + 10, 22), (10, 21)] {
+        let scene = d.scene.as_mut().unwrap();
+        scene.x = x;
+        scene.y = l.height - 6;
+        let events = d.input(
+            &l,
+            &batch(
+                1,
+                &[
+                    (BUTTON, 1, 1),
+                    (REL, 1, -50),
+                    (BUTTON, 1, 0),
+                    (KEY, 4, 1),
+                    (KEY, 4, 0),
+                ],
+            ),
+        );
+        let mut received = Vec::new();
+        for (target, r) in events {
+            for a in r.actions {
+                match a {
+                    Action::Input(v) => {
+                        for input in v {
+                            if input.kind == KEY {
+                                assert_eq!(target, 9);
+                            } else {
+                                assert_eq!(target, id);
+                            }
+                            if input.kind == BUTTON {
+                                received.push((input.value, input.position.unwrap().1));
+                            }
+                        }
+                    }
+                    _ => panic!("unexpected {a:?}"),
+                }
+            }
+        }
+        assert_eq!(received, [(1, 24), (0, -26)]);
+        assert_eq!(d.pointer.hover, None);
+        assert!(d.focused(9));
+    }
+    d.manage(&l, g, 7, &operation(SET_STATE, FULLSCREEN))
+        .unwrap();
+    d.reflow(&l);
+    assert!(!d.visible(21) && !d.visible(22));
+    d.scene.as_mut().unwrap().y = l.height - 1;
+    let events = d.input(&l, &batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    assert!(events.iter().all(|(id, _)| *id == 9));
+}
+#[test]
+fn bar_alone_accepts_input_and_drops_capture_across_seat_loss() {
+    use crate::interaction::Action;
+    let (mut d, l, g) = setup();
+    let panel = role(&d, &l, g, PANEL, 0, 30).unwrap();
+    add(&mut d, &l, panel, 21);
+    d.remove_surface(9);
+    d.scene.as_mut().unwrap().y = l.height - 1;
+    let events = d.input(&l, &batch(1, &[(BUTTON, 1, 1)]));
+    assert!(
+        events
+            .iter()
+            .any(|(id, r)| *id == 21 && matches!(r.actions.as_slice(), [Action::Input(_)]))
+    );
+    assert_eq!(d.front(), None);
+    d.state(state(2, false)).unwrap();
+    d.state(state(3, true)).unwrap();
+    let events = d.input(&l, &batch(3, &[(BUTTON, 1, 0)]));
+    assert!(events.iter().all(|(_, r)| r.actions.is_empty()));
+}
+
 #[test]
 fn tiler_is_bound_to_operation_session_and_target() {
     let (mut d, l, mut g) = setup();

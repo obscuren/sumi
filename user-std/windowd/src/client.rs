@@ -941,6 +941,14 @@ impl Client {
                 s.event(|b| v.encode(b))?;
             }
             if seat.enabled
+                && self.features & desktop::FEATURE_WORKSPACE != 0
+                && let Some(v) = self
+                    .observer
+                    .workspace(desk, generation, s.output.can_input())
+            {
+                s.event(|b| v.encode(b))?;
+            }
+            if seat.enabled
                 && s.retry_pages.is_some_and(|p| s.pool.available(p))
                 && s.output.can_input()
                 && s.state.pending.is_none()

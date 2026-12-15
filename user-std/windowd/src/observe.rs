@@ -51,8 +51,43 @@ pub struct Observer {
     revision: u64,
     watch: Option<(u8, Vec<Item>)>,
     resync: bool,
+    last_workspace: Option<Workspace>,
 }
 impl Observer {
+    /// A window list alone does not authorise focus tracking. Workspace
+    /// snapshots require the unrestricted desktop switch right, and end
+    /// with the subscription. A stalled reader receives the latest state.
+    pub fn workspace(&mut self, desk: &Desk, generation: u64, ready: bool) -> Option<Workspace> {
+        if self.watch.is_none()
+            || self.grants.target.is_some()
+            || !self.grants.operation(SWITCH, 0)
+            || self.grants.fields & GEOMETRY == 0
+        {
+            self.last_workspace = None;
+            return None;
+        }
+        if !ready || desk.suspended {
+            return None;
+        }
+        let active = desk
+            .scene
+            .as_ref()
+            .filter(|s| s.focused)
+            .and_then(|s| s.layers.top())
+            .filter(|l| l.image.geometry.role == 0)
+            .map_or(0, |l| l.image.geometry.owner(l.image.surface));
+        let next = Workspace {
+            generation,
+            desktop: desk.desktop(),
+            count: desk.desktop_count(),
+            active,
+        };
+        if self.last_workspace.as_ref() == Some(&next) {
+            return None;
+        }
+        self.last_workspace = Some(next.clone());
+        Some(next)
+    }
     pub fn revoke(&mut self, remaining: Grants) {
         let target = self.grants.target;
         self.grants.restrict(remaining);
@@ -91,6 +126,7 @@ impl Observer {
         self.check(generation, q)?;
         match q.query {
             UNSUBSCRIBE => {
+                self.last_workspace = None;
                 self.watch = None;
                 self.resync = false;
                 Ok(None)
@@ -102,6 +138,7 @@ impl Observer {
                     items.retain(|i| Some(i.id) == hit);
                 }
                 if q.query == SUBSCRIBE {
+                    self.last_workspace = None;
                     self.watch = Some((q.fields, items.clone()));
                     self.resync = false;
                 }

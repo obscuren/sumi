@@ -19,6 +19,7 @@ impl Desk {
             || self.controls.pick.is_some()
             || self.controls.answers.contains_key(&owner)
             || !matches!(self.grab, Grab::None)
+            || self.pointer.capture.is_some()
             || self.pointer.mode != 0
         {
             return Err(BUSY);

@@ -47,6 +47,7 @@ pub enum Event {
     Pointer(PointerMode),
     Gesture(Gesture),
     Windows(desktop::Windows),
+    Workspace(desktop::Workspace),
     Shortcut(desktop::Shortcut),
     Configure(Configure),
     Redraw,
@@ -135,6 +136,7 @@ impl Window {
                 | FEATURE_FULLSCREEN
                 | FEATURE_INPUT
                 | desktop::FEATURE_DESKTOP
+                | desktop::FEATURE_WORKSPACE
                 | if alpha { FEATURE_ALPHA } else { 0 },
         }
         .encode(&mut req)?;
@@ -305,6 +307,16 @@ impl Window {
                         return Err(BAD_MESSAGE);
                     }
                     Event::Windows(v)
+                }
+                desktop::Workspace::OP
+                    if self.desktop_supported()
+                        && self.welcome.features & desktop::FEATURE_WORKSPACE != 0 =>
+                {
+                    let v = desktop::Workspace::decode(msg)?;
+                    if v.generation != self.generation {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::Workspace(v)
                 }
                 desktop::Shortcut::OP if self.desktop_supported() => {
                     let v = desktop::Shortcut::decode(msg)?;

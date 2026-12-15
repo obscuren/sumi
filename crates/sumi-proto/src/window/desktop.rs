@@ -2,6 +2,11 @@
 //! by the session broker. Fields and target IDs describe requests only.
 use super::*;
 pub const FEATURE_DESKTOP: u64 = 128;
+/// Coalesced current desktop and active application root. Requires
+/// SUBSCRIBE plus global desktop switching authority.
+pub const FEATURE_WORKSPACE: u64 = 256;
+message!(Workspace,0x121f,true,0,{generation:u64,desktop:u8,count:u8,active:u64},v=>
+    v.generation!=0 && (1..=16).contains(&v.count) && (1..=v.count).contains(&v.desktop));
 pub const GEOMETRY: u8 = 1;
 pub const TITLES: u8 = 2;
 pub const IDENTITY: u8 = 4;
@@ -177,6 +182,35 @@ mod tests {
             title: None,
             app: None,
             process: None,
+        }
+    }
+    #[test]
+    fn reject_invalid_desktop_and_stale_workspace_headers() {
+        let mut b = [0; 64];
+        let good = Workspace {
+            generation: 1,
+            desktop: 3,
+            count: 4,
+            active: 9,
+        };
+        let n = good.encode(&mut b).unwrap();
+        assert_eq!(Workspace::decode(&b[..n]), Ok(good.clone()));
+        for invalid in [
+            Workspace {
+                generation: 0,
+                ..good.clone()
+            },
+            Workspace {
+                desktop: 0,
+                ..good.clone()
+            },
+            Workspace {
+                desktop: 5,
+                ..good.clone()
+            },
+            Workspace { count: 17, ..good },
+        ] {
+            assert!(invalid.encode(&mut b).is_err());
         }
     }
     #[test]
