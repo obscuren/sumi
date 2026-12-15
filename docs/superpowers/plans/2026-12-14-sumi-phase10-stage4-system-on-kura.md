@@ -592,7 +592,7 @@ Task 13 is the docs task.
 **Files:**
 - Modify: `docs/invariants.md`, `docs/hierarchy.md`, `docs/superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md` (§23), `docs/superpowers/plans/2026-12-14-sumi-phase10-followups.md`, this plan ("Rulings made during the build", "Minors left")
 
-- [ ] **Step 1: Update `docs/invariants.md`.** Each entry stays self-contained, with *Where* and *Checked by* naming functions and tests.
+- [x] **Step 1: Update `docs/invariants.md`.** Each entry stays self-contained, with *Where* and *Checked by* naming functions and tests.
   - **New K5:** "In a normal boot nothing changes `sys`. `kurafsd` refuses every change in a sealed volume (`Fs::sealed`), only xtask on the Mac writes it (`kura::sync_sys`, QEMU stopped), and the update node is phase 10b." Checked by the Task 2 tests.
   - **New K10:** "Only `kurafsd`'s view keeps `/dev/blk0`. `sumi-config` refuses `/`, `/dev` or the raw disk in any other view of a configuration that has `kurafsd`, and `raw_disk = yes` only where there is none." Checked by the Task 1 tests.
   - **New K11:** frozen versions. One per `(volume, object, data_gen)`; charged to `kurafsd`'s two quotas, with the bound and the two lives; the fallback to the asker's copy; `GET_SLICE` on `sys` only.
@@ -603,11 +603,11 @@ Task 13 is the docs task.
     - V5: Task 9's numbers.
     - M15 and P11: `kurafsd` freezes versions.
   - Update the "As of" line.
-- [ ] **Step 2: Update `docs/hierarchy.md`.** Check the rows the tasks added (`/dev/blk0`, `/usr/*`, `/applications`, `/sys/services`, the search order, `PATH`); `/boot`'s contents are now the early set.
-- [ ] **Step 3: Spec §23.**
+- [x] **Step 2: Update `docs/hierarchy.md`.** Check the rows the tasks added (`/dev/blk0`, `/usr/*`, `/applications`, `/sys/services`, the search order, `PATH`); `/boot`'s contents are now the early set.
+- [x] **Step 3: Spec §23.**
   - Amend entry 4 (the inode's `data_gen` at bytes 57..65), 19 (the RAM fallback retired, R96), 26 (`kurafsd` now freezes versions too) and 32 (R81 settled: R83–R85).
   - Add new entries for R87, R88, R89, R93 and R94.
-- [ ] **Step 4: Follow-ups.**
+- [x] **Step 4: Follow-ups.**
   - Close the Stage 4 items Task 1 assigned.
   - Add a `## Stage 4: built` list and carry what is left to Stage 5 or 6:
     - the rescue set;
@@ -615,8 +615,8 @@ Task 13 is the docs task.
     - the READ page cache (R90);
     - `SameAs` as links or `CLONE` (R92);
     - the accounts seed and hashes still in the ESP.
-- [ ] **Step 5: Stage close.** After the final review's fix wave, run `cargo xtask test` three times on the final tree and record the three results here.
-- [ ] **Step 6: Commit.** `docs: phase 10 stage 4 — the system on Kura (invariants, hierarchy, spec §23, follow-ups)`.
+- [x] **Step 5: Stage close.** After the final review's fix wave, run `cargo xtask test` three times on the final tree and record the three results here.
+- [x] **Step 6: Commit.** `docs: phase 10 stage 4 — the system on Kura (invariants, hierarchy, spec §23, follow-ups)`.
 
 ---
 
@@ -644,8 +644,75 @@ Task 13 is the docs task.
 
 ## Rulings made during the build
 
-(none yet)
+### Integration record · 15 December 2026
+
+The task checklists above describe the original build sequence. This
+record gives the actual results on `codex/kura-desktop-integration`.
+The Phase 9 base is `00e16e0f`. Further work and review stay on the
+integration line, separate from `main`.
+
+| Work | Evidence |
+|---|---|
+| Tasks 1–10 | Imported the 15 commits through `38d6bdbe` in `11bd3c5b`. Both service stages are validated together for console and graphical boots. |
+| Task 11 | `a6807b6e` includes the 16-file staged and unstaged handoff. The first combined full run passed in 697.7 s with four jobs and no configured game. Subsequent runs check the additional graphical missing-pool case. |
+| Task 12 | `839d93e0` adds `fude-usr`. Its first library lookup failed before the change. The full suite then passed in 1,022.7 s with three jobs, including console Doom. |
+| Local startup (`b788d0a7`) | `cargo xtask run` starts graphical login. A separate disk completed graphical → console → graphical startup, then `kura-check` reported zero leaked or multiply used blocks. |
+| Task 13 | See the final runs below, the [ledger](../../invariants.md), [hierarchy](../../hierarchy.md), [design §23](../specs/2026-12-11-sumi-phase10-kurafs-design.md) and [follow-ups](2026-12-14-sumi-phase10-followups.md). |
+
+- **B5, version budget** (`7458a769`). Count executable files and shared
+  libraries for the build check. Data such as a WAD can use ordinary reads
+  when the version budget refuses a slice. Test pools are 128 MiB. The
+  persistent disk is 256 MiB.
+- **B6, progress while waiting** (`9c799752`). Use `Ctx::wait` for opening
+  and reading stage two and for fetching service programs. This lets
+  `init` serve `/boot` during a storage restart. A failed read of an open
+  configuration is a configuration error.
+- **R93–R95, desktop.** The graphical boot module also carries `windowd`,
+  `appd`, the shell and the pinned Suzuri bundle. The second stage starts
+  login from `/sys/services`. A mounted `/applications` does not yet grant
+  installation authority. Both session types retain narrow device views.
+- **R96–R97, missing pool.** The actual diagnostic is
+  `no system on Kura (IO)`. Stay on the log, cancel the graphical splash
+  and suppress pending desktop startup. Screen 1 takes over only on a
+  healthy console boot without an earlier selection. An unreadable
+  existing pool still follows the separate exit-5 recovery path.
+- **R98, search.** The copied test executable requires `sudo chmod +x`.
+  Bare `sudo cgreet2` searches only `/bin`, reports the missing file and
+  returns `UNAVAILABLE`. An explicit `sudo /usr/bin/cgreet2` is refused
+  with `BAD_MESSAGE`. Both return status 3. The `fude-sudo` s8 and s9
+  cases retain the marked versus unmarked loader check.
+- **Development disk.** The owner requested graphical startup and Doom
+  on the review branch. Keep `run/disk.img` per checkout so a build here
+  cannot sync `sys` onto another checkout's disk. Both local profiles
+  share this worktree's disk. Test accounts and temporary disks remain
+  separate. The [desktop guide](../../desktop.md) covers the menu and WAD.
+
+### Final verification
+
+Three consecutive `cargo xtask test --jobs 4` runs passed on the code
+at `b788d0a7`. The builds used an isolated directory and disposable
+guest disks. All 4,972 tracked files outside `docs/` matched the worktree
+byte for byte. The only configured local game inputs were the pinned
+engine checkout and the owner's WAD. Test sessions used fixture accounts.
+
+| Run | Host tests passed | Main kernel suite passed | Boot checks | Total |
+|---|---:|---:|---:|---:|
+| 1 | 2,125 | 453 | 578.1 s | 735.6 s |
+| 2 | 2,125 | 453 | 574.7 s | 669.8 s |
+| 3 | 2,125 | 453 | 579.0 s | 683.4 s |
+
+Each run included both missing-pool paths, `fude-usr`, `fude-sudo`,
+persistent login, Kura remount, both desktop resolutions and fault
+recovery. Console Doom produced a 240-colour title screen. Desktop
+Doom reached frame 70 from the menu, showed 184 colours in the sampled
+title region, quit, allowed a fresh terminal and left an empty session
+job on logout. The standard command excludes seven long Kura tests.
 
 ## Minors left
 
-(none yet)
+- The Stage 4 [follow-ups](2026-12-14-sumi-phase10-followups.md) track
+  the rescue set, `kura`, data caching, duplicate files, recovery and
+  account seeds on the ESP. The R88 limit for live generations remains.
+- Desktop installation, recovery under storage failure and product
+  release checks remain in the [release review](../../desktop-release.md).
+  The graphical default on this branch is a development decision.

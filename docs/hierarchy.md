@@ -11,22 +11,26 @@ owner's request ("we need to begin standardising those rules"), during the Kura 
 4. Namespaces are per process (OS design §5.3): a path below says where it appears in a session's
    view; some appear only in particular views, which the table says.
 
-Markers: [decided] the owner's decision; [proposal] the designer's, open to correction. "Phase 10"
-means the Kura Filesystem (spec `superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md`); until
-it is built, the paths that need Kura do not exist yet; `/home`, `/etc` and `/var` are `kurafsd`'s
-since phase 10 stage 3 (in RAM on a disk without a Kura pool), and `/usr` and `/applications` since
-stage 4; `/sys` and `/bin` too since stage 4, Task 7 (before it, the system image's `sysfsd`).
+The tables distinguish owner decisions from proposals. In the older
+[Kura design](superpowers/specs/2026-12-11-sumi-phase10-kurafs-design.md),
+“Phase 10” means KuraFS. Stage 3 moved `/home`, `/etc` and `/var` to
+`kurafsd`. Stage 4 added `/usr`, `/applications`, `/sys` and `/bin`
+and removed the RAM fallback. Only `kurafsd` receives the raw system disk.
+Without a pool, the log stays visible and login services stay stopped.
+The development runner keeps the persistent disk in this checkout's
+`run/disk.img` and synchronizes the sealed system before boot.
 
 ## The system and software
 
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
-| `/boot` | the boot module's files: the programs that start the system (the early set: `init`, `nsd`, `supervisor`, `devd` and its drivers, `dispd`, `consoled`, `kurafsd`), the first stage of the service configuration (`/boot/etc/services.conf`), and the rescue system | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided]; the early set since stage 4, Task 9 (R94) |
-| `/boot/applications/Suzuri.app` | immutable system terminal on the graphical acceptance image | read-only | boot module | phase 9.9 |
+| `/boot` | the boot module's files: the programs that start the system (the early set: `init`, `nsd`, `supervisor`, `devd` and its drivers, `dispd`, `consoled`, `kurafsd`), the first stage of the service configuration (`/boot/etc/services.conf`), and on graphical boots the deferred `windowd` and `appd` binaries and desktop clients. The rescue system is planned for Stage 6 | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided]; the early set since stage 4, Task 9 (R94) |
+| `/boot/applications/Suzuri.app` | immutable system terminal in the graphical broker's private view, pinned here pending installation support | read-only | boot module | phase 9.9 |
 | `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
 | `/sys/services` | the service programs of the second stage (`accountd`, `ramfsd`, `logind`, `privd`), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |
 | `/sys/etc/services.conf` | the second stage of the service configuration: the services `init` starts once `kurafsd` serves `/sys` (programs below `/boot` or `/sys`), checked with the first stage, `/boot/etc/services.conf`, as one | (as `/sys`; xtask today) | (as `/sys`) | phase 10 §8.3; stage 4, Task 8 (R93) |
+| `/sys/share/doom` | locally configured game data for `/bin/doom` | (as `/sys`) | (as `/sys`) | T6 |
 | `/sys/fonts`, `/sys/themes`, `/sys/files/actions` | fonts, themes, Files' system-wide actions | (as `/sys`) | (as `/sys`) | desktop design §5, §8.13, §9.9 |
 | `/bin` | a view of `/sys/bin` | (as `/sys`) | `kurafsd` (the volume `sys`'s directory `bin`: one file under both names) | 7.7 [decided]; served from Kura since stage 4, Task 7 |
 | `/usr` | shared files added after install, as on Unix (`0755`, root's) | root, through `sudo` | `kurafsd` (Kura volume `usr`), in every session's view | phase 10 [decided]; served since stage 4, Task 5 |

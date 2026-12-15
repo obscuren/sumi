@@ -6,17 +6,18 @@
 
 ## Release decision
 
-**Hold normal graphical startup.** The authenticated image is a usable
-development target on a disposable disk. Its boot bundle, account seed
-and system volume differ from an installed system. Keep the console
-profile as the default. Do not copy test accounts or test grants into
-the normal configuration.
+**Graphical startup is the development default on `codex/kura-desktop-integration`.**
+The owner enabled it for this branch after the Phase 9 review.
+`cargo xtask run` now uses persistent Kura storage and local accounts.
+`--console` selects the text profile. The [desktop guide](desktop.md)
+covers the disposable test images and the locally configured Doom build.
+Release approval remains pending. Keep test accounts and grants isolated.
 
 ### Remaining release work
 
 | Owner | Current boundary | Required evidence before enabling it |
 |---|---|---|
-| Kura stage 4 and desktop integration | The base at 7d689898 includes Kura stage 3. Only the immutable system Suzuri bundle runs at login. | Integrate the system migration. Check R81 device isolation, versioned system and application views, dynamic loader dependencies, ownership, snapshot and slice confinement on every backend. Race replacement against launch and verify grant invalidation after restart. |
+| Kura stage 4 and desktop integration | Stage 4 serves sealed `/sys` and mounts `/applications`. The broker pins the immutable Suzuri bundle. | Check R81 device isolation, versioned system and application views, dynamic loader dependencies, ownership, snapshot and slice confinement on every backend. Race replacement against launch and verify grant invalidation after restart. |
 | Desktop broker and storage | Broad home and traditional profiles are withheld. A broker leaf exists per UID. Tests inject failures before publication. | Confirm restrictions under the migrated namespace. Exhaust a disposable guest volume during logout, interrupt publication around rename and remount. A failed read must never authorise access. Recheck storage loss with live apps. |
 | Kura stage 5 and launcher | No live installed-directory watch. | Exercise additions, removal, overflow, restart and bounded full rescan. Revalidate each launch against the current installation. |
 | Kura stage 6, init and login | Console fallback is exercised on test images. Installed rescue and authenticated service recovery remain open. | With the integrated storage layout, exercise unavailable and degraded pools, device loss, interrupted recovery and a failed desktop. Recover to an independent working console. Repeat with all five consoles and the desktop occupied. |
@@ -24,11 +25,11 @@ the normal configuration.
 | Toolkit and exchange | Text transfer works between terminals. The accessible reader, editor and document transfer are isolated. | Exercise multiple independent installed apps, protected fields, dead providers and unsuccessful moves, including non-text data. Verify all session offers and document authority expire on user change. |
 | Desktop release review | The current machine uses one emulated output and admits two normal window families. | Repeat the matrix and performance checks on the combined source. Check cumulative use over longer sessions, graphics loss and reconnect, and compare the user-visible shell against the approved designs before signing off. |
 
-At review the separate Kura tip 38d6bdbe and the desktop branch touched
-19 of the same files relative to 7d689898. Recompute that list on the
-merge candidate. In particular check the image builder, service views,
-session budgets and directory operations together. This checkout does
-not establish compatibility with the other branch.
+The integration branch combines the Phase 9 baseline at `00e16e0f` with
+Kura through `38d6bdbe` and the remaining Stage 4 tasks. See the
+[Stage 4 record](superpowers/plans/2026-12-14-sumi-phase10-stage4-system-on-kura.md)
+for combined checks. Measurements and walkthroughs below from the original
+9.10 review describe the earlier acceptance images.
 
 ### Checks for the Kura integration
 

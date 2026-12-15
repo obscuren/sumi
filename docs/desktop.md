@@ -1,20 +1,23 @@
 # Running the Sumi desktop
 
-This checkout contains a graphical acceptance image. The normal boot
-still starts the text consoles. Each graphical launch seeds a fresh
-Kura disk. The graphical desktop does not use the persistent disk of
-`cargo xtask run`. Files and account changes made in this guest will
-be lost on the next launch.
-
 ## Start a session
 
-From the repository root, with the project toolchain and QEMU installed,
-run `cargo xtask desktop --login`. Add `--large` for 1920×1200. The
-default is 1280×800. Interactive login uses the accounts, groups and
-passwords in this worktree's Git-ignored `conf/accounts.local`. Provide
-at least one account in the [normal account format](../xtask/src/accounts.rs).
-A missing, invalid or empty file stops the launch. Restart the VM with
-the same command after changing the file.
+From this checkout, run `cargo xtask run` with the project toolchain and
+QEMU installed. The default opens graphical login. Use `cargo xtask run
+--console` for text login on the same persistent disk, `run/disk.img` in
+this worktree. A different checkout has its own disk. The first run here
+does not import data from another worktree.
+
+Provide at least one account in the [normal account format](../xtask/src/accounts.rs)
+in this worktree's Git-ignored `conf/accounts.local`. Graphical startup
+checks this file even with `run --headless`. A new disk takes its initial
+accounts from the seed. Editing the host file does not reset accounts or
+passwords already stored on Kura. Use the guest's account tools for changes.
+
+For a fresh, disposable disk with your local accounts, use
+`cargo xtask desktop --login`. This rereads the seed on each launch.
+Add `--large` for 1920×1200 instead of 1280×800. The scripted
+`desktop --login --headless` profile uses test accounts.
 
 The graphical login and the five console logins share the same account
 service. Enter your username, press Enter, type the password and press
@@ -57,7 +60,8 @@ cannot make that decision for you.
 Suzuri is an ordinary Rust application in a **Sumi App Bundle**.
 The broker opens `/boot/applications/Suzuri.app` in its private view.
 Fude in a terminal cannot browse `/boot`. Use the `app` commands below.
-The planned system-wide [bundle directory](hierarchy.md) is `/applications`.
+The system-wide [bundle directory](hierarchy.md) `/applications` is mounted.
+The broker still pins the boot copy of Suzuri until installation support lands.
 See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
 [the event loop](../user-std/suzuri/src/client.rs) and
 [the delegate client](../user-std/windowtest/src/application.rs).
@@ -91,6 +95,25 @@ A game can request fullscreen using
 The compositor decides whether to grant it. Draw for the confirmed
 configuration and respect the user's fullscreen override.
 
+## Play Doom
+
+When configured, **Sumi → Doom** opens a dedicated Suzuri window after
+login. The broker starts the game in the foreground with the terminal's
+pixel surface. Quit with Esc, Up, Enter, Y. The game is excluded from
+session restore. You can also type `doom` in a terminal or text console.
+
+On a new checkout run `cargo xtask fetch-doom` for the pinned engine and
+put a line such as `wad = /path/to/doom1.wad` in `conf/doom.local`, pointing
+to your own WAD. Restart the guest with `cargo xtask run` to update the
+sealed system. Interactive `desktop --login` includes the same game.
+The engine checkout, WAD and local configuration stay outside Git.
+When either input is absent, xtask reports the skip and the menu omits Doom.
+
+The guest runs `/bin/doom` with the configured file under `/sys/share/doom`
+by default. Explicit arguments such as `doom -iwad /path/to/game.wad`
+are passed through. With Doom configured, `cargo xtask test` also runs
+both Doom boots. Use `SUMI_DOOM_CONF=none` to omit them.
+
 ## Preferences
 
 The optional home file `~/.sumi-desktop` accepts these independent
@@ -122,6 +145,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |
 | `cargo xtask desktop --faults --headless` | Supervision, stalled services, loss of display and console recovery |
 | `cargo xtask desktop --control --headless` | Console-only comparison |
+| `cargo xtask doom-boot` | Configured game on the desktop and console with test accounts |
 | `cargo xtask test --jobs 4` | Full project regression |
 
 The default desktop command without `--login` exercises the isolated

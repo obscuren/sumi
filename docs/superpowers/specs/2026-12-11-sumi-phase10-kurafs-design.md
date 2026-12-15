@@ -350,17 +350,16 @@ F1 gives uid 0 no exception, so `sudo rm /home/bob/big.iso` is refused, as today
 
 ### 7.1 One service [proposal]
 `kurafsd` holds `/dev/blk0` (and later more disks) and serves every volume. It **replaces `ramfsd`
-for `/home`**; `ramfsd` keeps `/tmp`. It publishes `/sys`, `/bin` (the view of `/sys/bin` that
-`sysfsd` publishes today), `/usr`, `/applications`, `/etc`, `/var`, `/home`, `/disks`, and admin
+for `/home`**; `ramfsd` keeps `/tmp`. It publishes `/sys`, `/bin` (the same directory as
+`/sys/bin`), `/usr`, `/applications`, `/etc`, `/var`, `/home`, `/disks`, and admin
 nodes `admin:/admin/kurafs` (in `privd`'s view only, as `/admin/homes` is) and
 `update:/admin/kurafs-update` (in the update service's view only; not below `/admin/kurafs`, since
 `nsd` refuses a bind below a mount). `/home` is one `kurafsd` mount that serves every home volume
 inside it; `/disks` is a directory of `nsd`'s, and each mounted pool is bound at `/disks/NAME`.
-[builder check] `sysfsd` remains only in the rescue system, if at all
-[builder]. It is supervised like `ramfsd` and holds the **code authority** (M15), which moves from
-`ramfsd`'s grant to `kurafsd`'s; `ramfsd` keeps it only if `/tmp` still needs snapshots for TCC
-output there (it does: P11's `/tmp` case), so both are configured holders. [proposal; `sumi-config`
-must allow exactly these two]
+Stage 4 retired `sysfsd` (R95). Both `kurafsd` and `ramfsd` hold the
+**code authority** (M15). Each needs to freeze executable snapshots,
+including TCC output in `/tmp` (P11). Limit the configured holders to
+these two services in `sumi-config`.
 
 ### 7.2 The protocol [proposal]
 The same directory and file protocol as `ramfsd` (§3), so `std::fs`, musl, Fude and the tools work
@@ -377,9 +376,10 @@ execute bit for `GET_SNAPSHOT`, no root exception. Additions:
 - **Integrity of a file** (`INTEGRITY`): when its blocks were last verified (read or scrub) and
   whether any failed, for Files' Integrity tab and `kura status PATH`.
 - **Versions of a file** (`VERSIONS`): the list `.versions` shows, for Files' Versions tab.
-- **`GET_SLICE`** on a file of `sys` answers with that version's frozen object, as `sysfsd` does
-  for the image today: `std` starts the run-time linker through `GetSlice` only (B15). On other
-  volumes it stays `UNSUPPORTED`; `GET_SNAPSHOT` serves them. [builder check]
+- **`GET_SLICE`** on a file of `sys` answers with a duplicate of that version's frozen
+  object when the version budget allows. `std` starts the run-time linker
+  through `GetSlice` only (B15). On other volumes it stays `UNSUPPORTED`.
+  `GET_SNAPSHOT` serves them (R88, R89).
 - **An open file is a connection that can be handed to another program**, as every connection can.
   This is all a future file picker needs (§11); Kura promises it and adds nothing for it.
 
@@ -466,10 +466,11 @@ Everything else comes from `/sys`. [builder check: `rtc`, supervisor, rescue log
   [proposal; see the handover note]
 - **In development:** `cargo xtask run` writes the new `/sys` version into the disk image on the
   Mac with `sumi-kurafs` (QEMU stopped), keeping every other volume, so the homes survive a rebuild.
-  Test boots start from a fresh image. The persistent image is the owner's data, so it does not live
-  in `target/` (one per worktree, gone with `cargo clean`): one image in the main checkout,
-  `dev/os/run/disk.img` (git-ignored), shared by every worktree, with a lock file so two QEMUs never
-  open it at once. While the format is still changing in phase 10, xtask may reformat it, after
+  Test boots start from a fresh image. Each worktree keeps its own
+  Git-ignored `run/disk.img` outside `target/`, so `cargo clean` preserves it.
+  The graphical default and `run --console` share that disk and its lock.
+  Independent checkouts cannot overwrite one another's system by rebuilding.
+  While the format is changing, xtask may replace an incompatible disk after
   renaming the old image `disk.img.old` and saying so; from the phase's close the format is
   versioned by its feature flags and old pools must keep opening. [builder check] The ESP stays xtask's. The update service's ESP step needs
   a FAT writer and the ESP on a disk Sumi drives: [builder: either QEMU moves to one virtio disk
@@ -477,7 +478,7 @@ Everything else comes from `/sys`. [builder check: `rtc`, supervisor, rescue log
   with real hardware and v1's update service updates `sys` only when the kernel is unchanged].
 - **The library search order** is `/sys/lib`, then `/usr/local/lib`, then `/usr/lib`, so a file in
   `/usr` cannot replace a system library a program was built against. `PATH` gains
-  `/usr/local/bin` and `/usr/bin` after `/bin`. [proposal]
+  `/usr/local/bin` and `/usr/bin` after `/bin`. [Stage 4, R98]
 - **A program started through `sudo` loads libraries only from `/sys/lib`** (A8 kept as it is): any
   admin can write `/usr`, so code a root program runs never comes from there. In `sumi-posix` this
   is the same mark A8 already uses (no `LD_*`, code only from the sealed system).
@@ -803,11 +804,10 @@ here. [designer, unless marked]
    commit item, so no file is ever `0644` for a moment; `sumi-posix`'s `open` sends one request and
    `SetMode` stays `chmod`'s. Touches `sumi-proto`, `nsd`'s forward, `sumi-posix` and the `std`
    overlay (one overlay task). Stage 3.
-6. **Stat ids that survive a restart** (follow-ups, 78-B5): `sysfsd` draws its service id at each
-   start, so `(st_dev, st_ino)` pairs break across a restart. On Kura the pair is stable: the
-   service id is derived from the pool's uuid and the volume id, the file id is the object id; it
-   survives `kurafsd` restarts and reboots. Since `/sys` moves to Kura, musl's linker stops meeting
-   the problem.
+6. **Stat ids that survive a restart** (follow-ups, 78-B5). The service ID
+   combines the pool UUID and volume ID. The file ID is the object ID.
+   The pair survives service restarts and reboots for unchanged objects,
+   including those on `sys` since Stage 4 (P8).
 7. **Open files per session** (follow-ups, 7d final review M7): a session holds at most 64 files
    and directories open in `/tmp` and `/home` together (`CONNECTIONS_PER_APP`). Git and the
    desktop will want more. `kurafsd` keeps the per-app allowance rule but sizes it from a
@@ -884,7 +884,7 @@ macOS Time Machine (exclusions, holds while a backup runs).
 - **Where backups run:** a backup service with its own storage (`/var/private/backupd`), its
   targets' credentials in the keyring, its schedule beside the snapshot schedule.
 
-## 23. Changed by the stage 1 build
+## 23. Changes through Stage 4
 
 What building stage 1 (the engine library, `crates/sumi-kurafs`) changed or settled in this spec.
 Each entry names its ruling; the rulings are in the stage 1 plan,
@@ -931,9 +931,10 @@ build". Where an entry and an earlier section differ, the entry holds.
      root `BlockPtr` as last committed, `104..121` the freeing walk's cursor `Key`.
    - `TY_DIR_ENTRY` (volume tree, obj = the directory, off = cookie, 10 + L bytes): object id `u64`,
      kind, L (1..=255), the name.
-   - `TY_INODE` (volume tree, obj = object id, off 0, 85 bytes): kind, nlink, uid, gid, mode (`u32`
-     each, mode `0o7777`), size, mtime, ctime, btime (`u64` each, ns), key id `u32` (0), flags `u32`
-     (bit 0 `NO_BACKUP`, §22), 28 reserved bytes; no access time.
+   - `TY_INODE` (volume tree, obj = object id, off 0, 85 bytes): kind (`u8`), nlink, uid, gid,
+     mode (`u32` each, mode `0o7777`), size, mtime, ctime, btime (`u64` each, ns),
+     key id `u32` (0), flags `u32` (bit 0 `NO_BACKUP`, §22), `data_gen` at bytes
+     `57..65` (`u64`, R87), then 20 reserved bytes. There is no access time.
    - `TY_INLINE` (volume tree, obj = the file, off 0): the file's bytes, at most 1 024, only in a
      file with no extent.
    - `TY_EXTENT` (volume tree, obj = the file, off = the extent's first byte, a multiple of 4 KiB,
@@ -1051,21 +1052,14 @@ docs/superpowers/plans/2026-12-13-sumi-phase10-stage3-kurafsd.md, holds their ru
 R60 in "Rulings this plan makes", R61 and later in "Rulings made during the build"). Where an entry
 and an earlier section differ, the entry holds.
 
-19. **The no-pool fallback is a RAM Kura pool, not `ramfsd`'s `/home` (stage 3, R49, R64, R73).**
-    The owner's answer was that a disk without a Kura pool keeps `ramfsd` serving `/home`. It is
-    built as a 64 MiB pool formatted in memory by `kurafsd` (`RAM_POOL_BYTES`; a `MemDisk` whose
-    pages fill on touch), with stage 2's system volumes and the homes made from `/boot/etc/passwd`.
-    `/home`, `/etc` and `/var` work as on a disk and are lost at every start; `kurafsd` logs
-    `no pool on blk0 ({why}); serving a pool in RAM, lost at every start`. The intent is the
-    owner's (the system boots, `/home` works, a line says it is lost); the departure is that
-    `ramfsd` serves `/tmp` only, always. Why: publication is static (`publish =` binds before the
-    child runs, and `sumi-config` refuses overlapping publish paths), and a view keeps only paths
-    that exist when it is derived, so `ramfsd` keeping `/home` would need a second publication
-    behind a switch and an `/etc` that is sometimes missing. The fallback is taken only when no
-    Kura disk is there: `open_blk0` answering `NOT_FOUND`, a blank disk (`NoGpt`), no Kura
-    partition, a partition that is not Kura (`NotKura`), or a pool format this build does not
-    read. `BUSY`, any other open status and a damaged GPT take the error path (log, exit code 5,
-    restart): a present disk is never hidden behind an empty RAM `/home`.
+19. **No system without a pool (Stage 4, R96–R97).** R96 retires R64's RAM
+    pool. An absent device reported to `kurafsd`, blank disk, missing partition
+    or unrecognised format leaves the published nodes bound. Operations below
+    them return `IO`. `init` reports the error and skips the second stage.
+    A damaged GPT or failure reading an existing pool still stops the service
+    with exit 5 for supervised restart (R73). The log starts in front until a
+    user switch, the desktop takes focus or console 1 attaches. A missing
+    required device binding can also fail the supervisor's keep check first.
 20. **Service storage reaches its service by Derive's `add` and `Server::adopt_node` (stage 3,
     R56; §10.1 point 3).** §10.1's "mounted" is an `add` of the derived view at
     `/var/private/NAME`, not a bind: a child cannot bind in its own view, and a bind through a
@@ -1122,11 +1116,10 @@ and an earlier section differ, the entry holds.
 25. **Stable stat ids (stage 3).** `file_id` is the object id; `service_id` is the pool uuid's
     first 8 bytes (little-endian) XOR (volume id << 32), with volume id 0 for `/home` itself, so
     ids are stable across restarts and distinct per volume.
-26. **Two holders of the code authority (stage 3, R59; §7.1).** `sumi-config` allows the grant
-    `code_authority` for exactly `ramfsd` and `kurafsd` (`CODE_AUTHORITY_HOLDERS`). `kurafsd`
-    answers `GET_SNAPSHOT` by copy into a new memory object frozen with `vmo_freeze`, only
-    for a process with the file's execute bit, as `ramfsd` does; `GET_VMO` and `GET_SLICE` are
-    `UNSUPPORTED`. Stage 4's frozen versions replace the copy.
+26. **Code authority (R59, R88–R89).** Only `ramfsd` and `kurafsd` may
+    receive the grant from `init`. Both require execute permission for a
+    `GET_SNAPSHOT`. `kurafsd` freezes and shares versions as described below.
+    `GET_VMO` remains unsupported there.
 27. **`/admin/homes` keeps its path (stage 3, R58).** The homes node is published at
     `/admin/homes` with the homes protocol unchanged, so `privd`'s view and code stay as they
     are and only the server behind the path changes. `/admin/kurafs` waits for the `kura` tool.
@@ -1161,14 +1154,34 @@ and an earlier section differ, the entry holds.
     `var/state/kurafsd/test-exit` (made by `kurafsd` in the change set just before that commit)
     is absent, so a restarted instance never exits again. `kura.conf` uses
     `exit_after_commit 1`, since boot 2's first commit is its only sync.
-32. **`kurafsd` does not hold `/dev/blk0` alone yet (stage 3's final review, R81; §7.1).**
-    §7.1's "`kurafsd` holds `/dev/blk0`" is not exclusive: `sumi-blk` opens a client for any open
-    on its node, writable with `dir::WRITE`, and every view that keeps `/dev` whole can open one.
-    In `user/conf/services.conf` those are `dispd`, `ramfsd`, `logind`, `privd`, `devdemo` (which
-    reads `blk0` at every normal boot) and the apps supervisor's subtree: each can read the raw
-    pool, `service/accountd`'s hashes included, and write under `kurafsd`. The session and `sudo`
-    views keep only `/dev/rtc0`, so no user path reaches it. Whether `kurafsd` takes `blk0`
-    exclusively, or the `/dev` keeps narrow (and `devdemo` stops reading `blk0`), is the owner's
-    decision, to settle before stage 4 serves `/sys` from the same disk (the phase's follow-ups,
-    docs/superpowers/plans/2026-12-14-sumi-phase10-followups.md). Until then K9 and A1 hold for
-    paths only.
+32. **Raw disk isolation (R81 resolved by R83–R85).** Only `kurafsd` keeps
+    `/dev/blk0` in a configured system that runs it. Other services receive
+    named devices. The supervisor checks parent listings for up to five seconds
+    before deriving each view. Bind scopes leave open authority unchanged.
+    `raw_disk = yes` is reserved for configurations without `kurafsd`.
+33. **File generations (R87).** A nonempty write or actual size change advances
+    `data_gen`. Metadata changes leave it alone. Old inodes decode with zero.
+    The frozen version key is `(volume, object, data_gen)`.
+34. **Shared charges (R88).** `kurafsd` reserves separate quotas for system
+    code (8,192 frames, 1,536 entries, no eviction) and other versions (2,048
+    frames, 256 entries, least recently used first). A mapped reference
+    survives eviction or restart. The frame bound allows two service lives.
+35. **Serving code (R89).** Only `sys` offers `GET_SLICE` on readable files.
+    The result duplicates a frozen version with reduced rights. Executable
+    snapshots can fall back to a frozen copy charged to the caller. A slice
+    has no caller quota and can fail if its budget is exhausted.
+36. **Two-stage services (R93).** `init` serves `/boot` while waiting for
+    `/sys/etc/services.conf`. It checks both configurations together, then
+    supervises the second set separately. The graphical group remains gated
+    by the display service and cannot start without the second stage.
+37. **One boot module (R94–R95).** The early set includes drivers, namespace,
+    supervision, display, console and `kurafsd`. `accountd`, `ramfsd`, `logind`
+    and `privd` start from sealed `/sys/services`. The desktop image also
+    carries the trusted shell, window and application services and Suzuri.
+    The host syncs `sys` on the locked disk with QEMU stopped. It preserves
+    other volumes. `/bin` names `/sys/bin`. Two independently materialised
+    names in `sys` have distinct IDs even if the build supplied the same bytes.
+38. **Installed programs (R98).** See [the hierarchy](../../hierarchy.md)
+    for command and library search. A direct `sudo` request still resolves
+    a bare name under `/bin` only. The marked loader keeps its independent
+    system connection.

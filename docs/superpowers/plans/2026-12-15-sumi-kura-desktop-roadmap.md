@@ -1,12 +1,13 @@
 # Sumi roadmap — Kura handoff, desktop completion and applications
 
-**Discussion record · 15 December 2026 · Implementation paused pending the owner's go**
+**Discussion record and integration update · 15 December 2026**
 
-The owner wants the working desktop to match the supplied designs and support
-ordinary third-party applications. The next proposed task is to review the
-unfinished Kura Stage 4 work in place. The owner will say when to begin.
-The integration sequence and milestone breakdown below are proposals.
-The existing release checks still govern changes to the default boot.
+The working desktop should match the supplied designs and support ordinary
+third-party applications. The owner authorized Stage 4 integration and
+graphical startup with Doom on a dedicated branch for review.
+`codex/phase9-1-graphical-api` at `00e16e0f` is the published Phase 9 base.
+Continue integrated work on `codex/kura-desktop-integration` in the same
+worktree. Keep this line separate from `main`.
 
 **Numbering.** In the current roadmap, KuraFS is Phase 8, the desktop is
 Phase 9 and desktop applications are Phase 10. The older Kura design,
@@ -16,10 +17,8 @@ separate from the application milestones below.
 
 ## 1. Where to resume Kura
 
-Claude's work paused when the available credits ran out. Codex can continue
-from the existing checkout. Preserve the staged and unstaged work, design
-rulings, coding conventions and tests. The following is a snapshot of the
-shared repository at handoff.
+Claude paused during Task 11. The table records the two branches and
+working files **at handoff**, before integration.
 
 | Checkout | Branch and revision | State |
 |---|---|---|
@@ -27,44 +26,30 @@ shared repository at handoff.
 | `/Users/jeffrey/dev/os/.worktrees/phase10-stage4` | `phase10-stage4` · `38d6bdbe` | 15 commits ahead of main. Task 10 committed. Task 11 appears to be in progress across 16 changed files, including the staged deletion of `user-std/kurafsd/src/mem.rs`. |
 | `/Users/jeffrey/.codex/worktrees/phase9-1/os` | `codex/phase9-1-graphical-api` · `17467495` | Desktop through 9.10 plus the local login change. Normal boot remains console-first. |
 
-Start with the [Kura design, especially §19](../specs/2026-12-11-sumi-phase10-kurafs-design.md)
-and [follow-ups](2026-12-14-sumi-phase10-followups.md). The detailed Stage 4
-plan lives on the Kura branch. From either checkout, read its committed copy
-with the command below. Also check the working copy for newer notes.
+### Stage 4 integration record
 
-```sh
-git show phase10-stage4:docs/superpowers/plans/2026-12-14-sumi-phase10-stage4-system-on-kura.md
-```
+Read the [Kura design, especially §19 and §23](../specs/2026-12-11-sumi-phase10-kurafs-design.md),
+[Stage 4 build record](2026-12-14-sumi-phase10-stage4-system-on-kura.md#rulings-made-during-the-build)
+and [follow-ups](2026-12-14-sumi-phase10-followups.md).
 
-### Stage 4 closeout
-
-1. **Review the work in progress.** Recheck the branch, status, staged diff
-   and unstaged diff. Account for the removed RAM fallback. Read the changes
-   to `kurafsd`, `dispd`, `accountd`, `init`, the service configurations and
-   the QEMU runner together. The handoff establishes no passing result for
-   this unfinished patch.
-2. **Finish Task 11, boot without a Kura pool.** A blank or absent pool
-   should leave a clear message on the log screen. Storage requests must
-   return promptly, the second stage must stay stopped and no login should
-   start. Preserve the distinct error path for a damaged or unreadable pool.
-   Verify the display handoff to console 1 on a healthy boot and respect an
-   earlier user screen switch. Run the focused host tests, the no-pool and
-   normal boots, then the full suite. Commit the verified milestone.
-3. **Finish Task 12, library and command search.** Verify ordinary library
-   search in `/sys/lib`, `/usr/local/lib`, `/usr/lib` order and
-   `PATH=/bin:/usr/local/bin:/usr/bin`. Retain the privileged loader
-   restriction to `/sys/lib`. Add the planned `fude-usr` boot, verify
-   precedence and privileged refusal, run the suite and commit.
-4. **Finish Task 13, evidence and documentation.** Reconcile the invariant
-   ledger, hierarchy, Kura design §23, build rulings and follow-ups. The
-   Stage 4 plan calls for three full `cargo xtask test` runs on the final
-   reviewed tree. Record each result and remaining issue before closeout.
+1. `11bd3c5b` combines the committed work through Task 10 with desktop
+   startup. The early graph supplies storage, display and devices. The
+   second stage loads from sealed Kura before starting login services.
+2. `a6807b6e` incorporates the complete staged and unstaged handoff,
+   including the deletion of the RAM fallback. It preserves the log
+   screen without a pool and respects an earlier display switch.
+3. `839d93e0` adds command and library search under `/usr`. Privileged
+   starts retain their restricted command and loader paths.
+4. The integration branch boots graphical login by default. A local
+   Doom installation adds a Sumi menu action. The Stage 4 build record
+   tracks the combined checks and remaining review items.
 
 ### Proposed order after Stage 4
 
-1. Integrate verified Stage 4 into `main` after review. Reconcile the
-   desktop branch with that base early, so both sides use the same boot
-   layout and application directories. Keep normal graphical startup off.
+1. Review the combined branch, including accounts, both boot modes,
+   the service graph and the disk migration. Keep review fixes on the
+   integration line. The development default is independent of release
+   approval.
 2. Complete **Kura Stage 5** — snapshots, `.versions`, scheduling, the
    `kura` tool, limits and reserves, cleaning and purging, directory
    watches and events. Test dropped events and recovery by rescan.
@@ -80,7 +65,7 @@ before coding. Verify and commit each milestone separately. Kura Stage 7,
 including the update service, second pools, adopt, send and serial rescue,
 remains a later project.
 
-### Integration risks to revisit on the actual merge candidate
+### Integration review checklist
 
 At handoff, 20 paths changed on both committed branches relative to main.
 Including the unfinished Kura work brings the overlap to 24 paths.
@@ -112,14 +97,17 @@ remain the governing contracts.
   direct graphical executables and application-requested fullscreen.
   `windowd` is the window server. `dispd` owns protected interaction.
   `appd` brokers applications for the authenticated session.
-- Interactive `cargo xtask desktop --login` uses that checkout's
-  Git-ignored `conf/accounts.local`. Scripted graphical boots use the
-  test accounts on separate disks. Each interactive launch still creates
-  a fresh disk. Signing in with a local account does not make files persist.
+- `cargo xtask run` uses local accounts and persistent storage for the
+  desktop and `--console`. The interactive `desktop --login` command
+  builds a disposable disk from the same local seed. Scripted desktop
+  checks use test accounts on separate disks.
+- With the local engine and WAD configured, **Sumi → Doom** opens a
+  dedicated Suzuri game window. The game uses terminal pixel borrowing.
 - Suzuri is the only verified system bundle in the authenticated image.
   The broker sees `/boot/applications/Suzuri.app`. Fude cannot browse that
-  path. Use `app list --running` and `app run Suzuri` today. The intended
-  visible roots are `/applications` and `~/applications`.
+  path. Use `app list --running` and `app run Suzuri` today. The system directory
+  `/applications` is mounted. Discovery there and in `~/applications`
+  is still pending.
 - The current limit is two ordinary top-level window families alongside
   four shell roles. The test editor, reader, gallery and extensions
   demonstrate individual APIs. They are separate from the installed apps
@@ -127,7 +115,7 @@ remain the governing contracts.
 - The 9.10 regression passed all eight desktop boot checks on `681cd5b4`.
   The subsequent account change passed 213 runner tests, an interactive
   VM check with a temporary local account and the scripted login boot.
-  Neither result covers a combined Kura and desktop build.
+  Those results predate the combined runs in the Stage 4 record.
 
 ## 3. Proposed Phase 9.11 — finish the desktop
 
@@ -144,9 +132,9 @@ quit cleanly without a per-application change to the OS.
 | D · Permissions and programmability | Bring grouped approval, quiet denials, scoped revocation, background controls, shortcuts, inspection, window management, capture, automation and accessibility into authenticated sessions. Verify trusted stop controls and protected input against concurrent clients. |
 | E · Cross-application work | Exercise rich clipboard offers, drag and drop, file associations, Open With, Open and Save dialogs, document handoff and failed moves. Cover cancellation, dead providers and authority expiry on account change. |
 | F · Shell and visual completion | Finish window frames, icons, menus, launcher, switcher, bar, tray, notification actions, keyboard layout, session controls, shutdown and restart. Use the visual checklist below. |
-| G · Persistent sessions | Share the installed system and persistent homes with the console. Preserve applications, preferences, permissions, placement and opt-in restoration across reboots. Never replay previous shell commands. Depends on Stage 4. |
+| G · Persistent sessions | Build on the shared persistent disk and common home directories. Preserve applications, preferences, permissions, placement and opt-in restoration across reboots. Never replay previous shell commands. Depends on Stage 4. |
 | H · Live discovery | Connect Stage 5 watches. Test add, update, removal, event overflow, restart, bounded rescan and launch-time revalidation. |
-| I · Recovery and normal boot | Exercise Stage 6 rescue, full disk during logout, interrupted publication, device loss, broker and compositor failures, console recovery and all desktop startup modes. Enable normal graphical startup only after the combined release review passes. |
+| I · Recovery and normal boot | Exercise Stage 6 rescue, full disk during logout, interrupted publication, device loss, broker and compositor failures, console recovery and all desktop startup modes. Require combined review before signing off graphical startup for release. |
 | J · Release qualification | Repeat G1–G12 and L1–L11 from the API and lifecycle contracts on the integrated branch. Recheck input latency, memory, long sessions, logout drain, account changes, visual results and the full regression. Record outstanding failures explicitly. |
 
 ### Details that belong to the desktop
