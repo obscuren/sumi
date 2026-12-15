@@ -293,6 +293,8 @@ apps available.
 
 ### 9.9 — Graphical session and basic Suzuri
 
+[Design](../specs/2026-12-15-sumi-phase9_9-graphical-session-design.md) · [Implementation plan](2026-12-15-sumi-phase9_9-graphical-session.md)
+
 1. [ ] Integrate graphical boot, F6 startup modes, greeter, lock, login,
    administrative prompts and logout with `dispd`, `logind`, `accountd` and
    `privd`. Verify recovery with the desktop off, started on demand and started

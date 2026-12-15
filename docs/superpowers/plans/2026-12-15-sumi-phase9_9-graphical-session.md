@@ -1,0 +1,127 @@
+# Phase 9.9 — Graphical session and Suzuri implementation plan
+
+[Design](../specs/2026-12-15-sumi-phase9_9-graphical-session-design.md) ·
+[Master plan](2026-12-14-sumi-phase9-desktop-master.md)
+
+## Review and sequencing
+
+Reviewed against d9b07b97 and the approved 9.1 and 9.1a contracts.
+`main` is 7d689898. Kura stage 4 has an unmerged image migration at
+38d6bdbe. Recheck before enabling any new persistent or installed
+launch path. Keep separate commits and full guest acceptance runs.
+Exercise independent pieces on the isolated image as integration
+dependencies become available. Record exactly which paths were run.
+
+- The five existing `logind` slots reserve console startup memory.
+  A sixth login must not divide or consume those reserves. Start with
+  the session state machine, including the case where a graphical job
+  cannot be admitted. Measure both kernel and frame pressure. The
+  isolated root has only a few frames beyond the measured image floor.
+  Reprice the service budget before growing the image.
+- `Session::lock` currently cancels queued work. The driver also has
+  pending replies, approval requests, tray entries, notices and actions.
+  Keep a separate prepare gate. Aborting logout must leave queued work,
+  authority and windows usable. A local quit vote currently proceeds
+  immediately to teardown. A session prepare vote cannot use that path.
+- `dispd` already owns the trusted indication and input reset. The
+  existing console dialogue, account checks, session probes and
+  administrative ticket validation remain authoritative. F6 cannot
+  simply become another ordinary console attachment.
+- The terminal job protocol in `consoled/src/session.rs` currently
+  operates on a console with a screen ticket and a display endpoint.
+  Extract the shared operations or provide a backend for window
+  presentation. Keep screen attach, login, marks and real display
+  borrowing outside Suzuri. Use the same job and input rules.
+- `sumi-window` has one surface reader and explicit frame leases.
+  TCC, musl and the Sumi Rust build already have test boots. Check
+  actual calling conventions and library visibility before choosing
+  the C bridge build. Test the short table across a real C boundary.
+
+## A. Session transactions
+
+1. [ ] In `user-std/appd/src` add host tests for two participants,
+   pending saves, cancellation after one ready vote, a departing
+   participant, a duplicate answer, a stale attempt and a missing
+   process. Bind the attempt to the current session, stamp and
+   instance. Gate launches during prepare. Test wait, explicit force,
+   commit once, lock and loss of the coordinator.
+2. [ ] In `user-std/sumi-app/src` implement separate prepare, abort and
+   commit delivery for delegates and explicit loops. Keep outstanding
+   votes correlated. Verify cancellation clears pending work, readiness
+   survives only while data is frozen, and commit skips a second vote.
+   Include windowless participants and a last-window background choice.
+3. [ ] Add bounded, versioned, per-user checkpoint records with corruption,
+   wrong-user, duplicate, stale installation, missing authority and
+   crash-loop tests. Keep terminal commands and raw handles unrepresentable.
+   Integrate the atomic save with private broker storage and test a reboot.
+4. [ ] Connect the coordinator through private issuer and instance channels
+   in `crates/sumi-proto/src/app` and `appd/src/driver`. Verify two
+   independently running clients, one deferred save, abort and a new
+   attempt. Exercise force with a blocked client on the isolated image.
+
+## B. Basic Suzuri
+
+1. [ ] Build a regular `user-std/suzuri` client. Test grid sizing, damage,
+   selection, scrollback bounds and terminal rendering with `sumi-term`
+   and the shared console jobs. Cover raw mode, cooked input, committed
+   text, Ctrl+C and resize without double delivery.
+2. [ ] Run one real Fude job in each of two windows. Keep foreground
+   and background input separate. Test paste, close, child exit, and
+   return of all stream and job resources. Measure both resolutions.
+3. [ ] Add bounded pixel loans. Exercise a drawing client, resize,
+   centre and scale, malformed dimensions, lost borrower and escape
+   from a hung job. Verify a second window keeps rendering.
+4. [ ] Route Super+Enter and the Sumi menu to the verified terminal.
+   Distinguish application search and deliberate typed commands.
+   Check the terminal's file view and the startup handles of children.
+
+## C. Direct execution and C
+
+1. [ ] Issue a fresh admission per graphical child through the existing
+   authenticated broker. Check two siblings, stale channels, executable
+   replacement and propagation through the actual Fude spawn path.
+   Test authorised console targeting and locked-session refusal.
+2. [ ] Add the minimal C interface, headers and Hello source. Test
+   version, short table, missing callbacks, commit, event polling,
+   shutdown, disconnect and duplicate release. Build with TCC and
+   execute in Suzuri. Compare Rust delegate and explicit traces.
+3. [ ] Run program discovery and deliberate launches through the
+   session broker. Ensure a direct program cannot impersonate an installed
+   bundle, inherit the issuer or request a protected screen.
+
+## D. Login and protected presentation
+
+1. [ ] Model the startup modes and transitions in `sumi-config`,
+   `dispd` and the supervisor. Retain console fallback and honest
+   boot progress. Test Esc, failed registration, timeout, restart,
+   first F6 and desktop off. Compare mockups 01–05 and 13.
+2. [ ] Extend the trusted display and `logind` protocol for the greeter,
+   password verification, retry, lock, unlock, account recheck and
+   logout. Use a disposable account. Verify hidden keys, no clipboard
+   or observation, no secret logging, stale token rejection, device
+   loss and seat switches. Verify administrative prompts and recovery.
+3. [ ] Start the broker and shell for the authenticated job. Check
+   all startup grants, per-user settings, background review, transient
+   actions, command permissions, protected target selection and teardown.
+   Verify user isolation and job drain across two logins and a reboot.
+4. [ ] Connect the remaining exchange paths from 9.7. Exercise live
+   cross-application offers, primary selection, drag cancellation,
+   source and target death, protected UI and revocation. Test installed
+   and dynamic code, directory watches, overflow, the two broad views
+   and recovery only against their verified storage prerequisites.
+
+## E. Integration and rollback
+
+1. [ ] Validate five console starts under graphical load and F12 recovery.
+   Repeat the complete login, Suzuri, compiler and logout workflow.
+   Run host checks, Clippy, release builds and `cargo xtask test --jobs 4`.
+   Inspect captures, grants, reservations and failure logs.
+2. [ ] Check the actual integration branch before enabling normal startup.
+   Require Kura sealed views, executable snapshots, raw-device isolation
+   and rescue checks. Keep fixtures and temporary grants off that image.
+   Update invariants, the master ledger and outstanding release checks.
+
+On failure disable new graphical admission and end the affected job.
+Revoke approvals and display leases before returning to a known console.
+Keep valid private state and previous checkpoints. Preserve the existing
+console-only boot and all original tests.
