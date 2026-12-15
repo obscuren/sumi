@@ -204,6 +204,18 @@ Drain previously committed ranges first, preserving the volume kind and
 service wipe flag. Only then advance the old dead-volume cursor. The
 existing service timer schedules work after recovery and while idle.
 
+**L amendment for private ranges.** One range, one cursor and one
+publication still delimit the step. On an attached volume without a
+saved point or tombstone, and with no possible clone accounting
+(service data or `CLONE_RO` clear), the worker may consume up to 192
+entries across at most eight leftmost leaves. Every fully consumed
+leaf and its empty ancestors are pruned. Only the final left path can
+remain dirty, so the existing source height allowance covers all writes.
+There are no destination inserts. Each physical retirement still uses
+the durable range's original retirement generation and wipe requirement.
+The eight-entry, one-leaf rule remains for all other work and the smaller
+reservation retries retain their original bounds.
+
 The engine reserves one step at a time. Let `H = 8` be maximum height,
 `h` source height and `d` destination height. Allow three pool paths
 of `2H + 1` blocks each for publication and `h` source nodes. A list

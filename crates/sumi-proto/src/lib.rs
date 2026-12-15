@@ -93,6 +93,8 @@ pub const NOT_EMPTY: Status = -110;
 pub const CANCELLED: Status = -111;
 /// The two paths are on different volumes (a rename or a link cannot cross them).
 pub const CROSS_DEVICE: Status = -112;
+/// Account removal would discard saved home history, including a point still draining.
+pub const HAS_HISTORY: Status = -113;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {

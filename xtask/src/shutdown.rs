@@ -207,18 +207,29 @@ fn check(place: &Place, image: &image::Image, cancel: bool) -> Result<(), String
     Ok(())
 }
 
-pub(super) fn desktop_run(root: &Path) -> Result<ExitCode, String> {
-    let image = image::compile(root, false, image::Ramdisk::Graphical)?;
+pub(super) fn desktop_run(root: &Path, pressure: bool) -> Result<ExitCode, String> {
+    let (name, image) = if pressure {
+        ("desktop-pressure", image::pressure_image(root)?)
+    } else {
+        (
+            "desktop-power",
+            image::compile(root, false, image::Ramdisk::Graphical)?,
+        )
+    };
     let place = Place {
         root,
-        files: boot_files(root, "desktop-power", &image)?,
+        files: boot_files(root, name, &image)?,
         console: Console::live(),
     };
-    desktop(&place, &image)?;
-    eprintln!("xtask: desktop-power boot passed");
+    desktop_check(&place, &image, pressure)?;
+    eprintln!("xtask: {name} boot passed");
     Ok(ExitCode::SUCCESS)
 }
 pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String> {
+    desktop_check(place, image, false)
+}
+
+fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<(), String> {
     image::assemble(place.root, image, "sumi.boot=graphical", None, &place.files)?;
     let dir = place.root.join(place.files.esp.parent().unwrap());
     let monitor = dir.join(MONITOR_SOCKET);
@@ -319,6 +330,70 @@ pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String>
     ]);
     let scheduled = format!("screendump {} -f png", dir.join("scheduled.png").display());
     script.extend([
+        // Keep the published executable and recovered bytes in the same home
+        // through a warm reset. Compare their results after real shutdown.
+        Type("echo original > k5-note && kura snap qual && echo changed > k5-note\n"),
+        Pause(600),
+        Forbid {
+            tag: "privd",
+            text: "kura.usage usage home/guest",
+        },
+    ]);
+    if pressure {
+        // Wait on a real grant request after all four ordinary Fude
+        // commands succeed. Keep the standard boot's deadlines intact.
+        script.extend([
+            Type("kuraqual --desktop-pressure && cp .versions/*-qual-*/k5-note k5-restored && tcc -o k5-hello /sys/share/examples/hello.c && kura quota guest 64KiB --warn 32KiB\n"),
+            Within(150),
+        ]);
+    } else {
+        script.extend([
+            Type("cp .versions/*-qual-*/k5-note k5-restored\n"),
+            Pause(500),
+            Type("tcc -o k5-hello /sys/share/examples/hello.c\n"),
+            Pause(1400),
+            Type("kura quota guest 64KiB --warn 32KiB\n"),
+            Within(12),
+        ]);
+    }
+    script.extend([
+        Expect {
+            tag: "dispd",
+            text: "prompt on 6",
+        },
+        Pause(300),
+        pass,
+        Expect {
+            tag: "privd",
+            text: "kura.quota quota home/guest 65536 bytes warning 32768 for shelltest: granted",
+        },
+        Pause(720),
+        Monitor("sendkey ctrl-alt-f3"),
+        Expect {
+            tag: "dispd",
+            text: "front 3 matches its buffer",
+        },
+        Pause(360),
+        Type("guest\n"),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "guest logged in on 3",
+        },
+        Pause(700),
+        Type("echo ready > probe; cp /bin/fude large || echo limited > probe\n"),
+        Pause(1200),
+        Type("exit\n"),
+        Expect {
+            tag: "logind",
+            text: "session 2 ended",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Expect {
+            tag: "windowd",
+            text: "desk presented",
+        },
+        Pause(500),
         Type("sudo shutdown +5\n"),
         Within(10),
         Expect {
@@ -396,6 +471,20 @@ pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String>
             text: "desktop session 1 verified",
         },
         Pause(900),
+        Monitor("sendkey meta_l-ret"),
+        Within(10),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(640),
+        Type("./k5-hello\n"),
+        Within(12),
+        Expect {
+            tag: "windowd",
+            text: "size=400x200 serial=1",
+        },
+        Pause(450),
     ]);
     select(&mut script, 8);
     script.extend([
@@ -455,8 +544,67 @@ pub(super) fn desktop(place: &Place, image: &image::Image) -> Result<(), String>
             ("init", "notice not shown"),
         ],
         false,
-        Duration::from_secs(200),
+        Duration::from_secs(if pressure { 390 } else { 240 }),
         Some(&monitor),
         &place.console,
-    )
+    )?;
+    check_desktop_pool(&place.root.join(&place.files.disk), pressure)
+}
+
+fn check_desktop_pool(path: &Path, pressure: bool) -> Result<(), String> {
+    use sumi_kurafs::{Mode, ROOT_OBJ};
+    let mut p = kura::open_pool(path, Mode::ReadOnly)?;
+    let report = p.check().map_err(|e| format!("desktop check: {e:?}"))?;
+    if !report.is_clean() {
+        return Err(format!("desktop pool after shutdown: {report:?}"));
+    }
+    let mut files = vec![
+        ("home/shelltest", "k5-note", "changed\n"),
+        ("home/shelltest", "k5-restored", "original\n"),
+        ("home/guest", "probe", "limited\n"),
+    ];
+    if pressure {
+        files.push((
+            "home/shelltest",
+            "k5-pressure",
+            "rescan matched, space exhausted and recovered\n",
+        ));
+        let v = p
+            .volume("home/shelltest")
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("missing pressure home")?;
+        if p.limits(v).map_err(|e| format!("{e:?}"))?.limit != 0
+            || p.lookup(v, ROOT_OBJ, b"k5-scratch")
+                .map_err(|e| format!("{e:?}"))?
+                .is_some()
+        {
+            return Err("pressure test needs an uncapped home and a removed scratch tree".into());
+        }
+    }
+    for (home, name, want) in files {
+        let v = p
+            .volume(home)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| format!("missing {home}"))?;
+        let f = p
+            .lookup(v, ROOT_OBJ, name.as_bytes())
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| format!("missing {home}/{name}"))?;
+        let mut got = vec![0; want.len() + 1];
+        let n = p.read(v, f, 0, &mut got).map_err(|e| format!("{e:?}"))?;
+        if got.get(..n) != Some(want.as_bytes()) {
+            return Err(format!("{home}/{name} differs after shutdown: {got:?}"));
+        }
+        if home == "home/guest" {
+            let rev = p.last_commit();
+            let usage = p.volume_usage(v, rev).map_err(|e| format!("{e:?}"))?;
+            if usage.limits.limit != 64 << 10
+                || usage.limits.warning != 32 << 10
+                || usage.over_limit()
+            {
+                return Err(format!("guest accounting after shutdown: {usage:?}"));
+            }
+        }
+    }
+    Ok(())
 }

@@ -474,7 +474,7 @@ pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
         let keys: Vec<(VolId, ObjId)> = m.keys().copied().collect();
         let (v, o) = keys[rng.below(keys.len() as u64) as usize];
         let size = m[&(v, o)].len() as u64;
-        let what = format!("op {op}");
+        let what = format!("seed {seed} op {op}");
         match rng.below(100) {
             0..=54 => {
                 let len = match rng.below(10) {
@@ -576,6 +576,7 @@ fn data_matches_a_model() {
 #[ignore = "5 seeds of 20 000 operations; run in release"]
 fn data_matches_a_model_long() {
     for seed in 2..7 {
+        std::println!("data model seed {seed}");
         model_run(20_000, seed, 8 * MIB);
     }
 }

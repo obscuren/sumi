@@ -120,6 +120,11 @@ impl<D: Disk> Fs<D> {
         }
         match self.check_removal(name, uid, recursive, skel) {
             Ok(v) => {
+                // Preserve BUSY for session and other transient conflicts.
+                // Only report history after verifying the name, uid and contents.
+                if self.pool.has_history(v) {
+                    return Err(sumi_proto::HAS_HISTORY);
+                }
                 self.pool
                     .prepare_home(v, uid, now)
                     .map_err(|e| if e == Error::Busy { BUSY } else { status(e) })?;

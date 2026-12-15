@@ -11,7 +11,8 @@
 //! - [`RemoveHome`] `{ name, uid, recursive }` checks and removes in one step: `NOT_FOUND` if
 //!   there is no such directory, `ACCESS_DENIED` if its owner is another uid, and without
 //!   `recursive` `NOT_EMPTY` unless it holds only the skeleton's directories and files, each
-//!   byte-equal to the skeleton (I5), with nothing changed.
+//!   byte-equal to the skeleton (I5), with nothing changed. Persistent account removal also
+//!   returns `HAS_HISTORY` while a saved point or its removal is outstanding, even recursively.
 //!
 //! Both are answered by a bare status header. A name is one path component of at most
 //! [`NAME_MAX`] bytes (an account's name: no `/`), else [`BAD_MESSAGE`].

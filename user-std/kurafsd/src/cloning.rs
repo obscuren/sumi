@@ -162,7 +162,7 @@ impl Copies {
         if src.access != Access::Normal || !src.read || src.who != c.who {
             return Err(DENIED);
         }
-        // Stage F installs quota admission here before enabling the public wire.
+        // Pool::advance_clone enforces the destination quota on each batch.
         if fs.advance_clone(&mut job.copy, now, |_| Ok(()))? {
             return Ok(());
         }

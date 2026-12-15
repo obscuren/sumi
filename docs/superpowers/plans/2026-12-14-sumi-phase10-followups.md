@@ -37,32 +37,50 @@ Written at the close of stage 3 (`kurafsd`: homes, settings and accounts on a Ku
   The persistent disk is 256 MiB. On a separate test disk, graphical,
   console and graphical boots followed by `kura-check` passed (R61).
 
-## Stage 5: snapshots, limits, the `kura` tool and events
+## Stage 5 progress and release gates
 
-- Exclude service volumes from snapshots. Charge retained home data to
-  users and enforce limits and the system reserve. Replace the `make_home`
-  ownership scan over every File volume with an owner index (R55).
-- Provide the `kura` tool in the boot module. Track `VERSIONS`, links and
-  `CLONE`, including shared backing for `SameAs` names (R92).
-- Evaluate a bounded `READ` page cache under §6.3 after measurements (R90).
-  Frozen executable versions currently have their own budget.
+See the [Stage 5 plan and results](2026-12-15-sumi-kura-stage5-plan.md)
+and [operator guide](../../kura.md). Snapshots exclude service volumes.
+Home accounting, owner checks, limits, system reserve, `storage = own SIZE`,
+staged `CLONE`, versions, `kura` and resumable range release are implemented.
+The private control service publishes bounded events and owner notices.
+`/admin/homes` is separate. A watch consumer must reacquire authority and
+rescan after a service restart. Both the Kura boot and the model exercise
+client death during a staged copy.
+
+- Keep destructive purge unavailable. Resolve the saved-membership,
+  quarantine, durable authority and replay issues in the
+  [K review](../specs/2026-12-15-sumi-kura-purge-recovery.md). Retain
+  Stage 5's open status until destructive recovery has passed end to end.
+- File `READ` has no general page cache. Executable versions keep their
+  existing independent ceiling. Reuse checked tree nodes only within
+  one metadata validation walk. Measure application reads before allocating
+  another cache. Link protocol work belongs to the POSIX phase.
 
 ## Stage 6: integrity and recovery
 
-- Implement `INTEGRITY`, scrub, repair and an independently bootable rescue
-  set. Retire the copy of the account seed and hashes in the ESP when the
-  recovery and installation path can provision storage directly.
-
-## Additional Stage 5 items
-
-- **`kurafsd`'s event record** (spec §21 item 10, `/var/state/kurafsd/events`) is not built; pool events are logged only. It belongs with the `kura` tool, with `/admin/kurafs` (the homes node keeps `/admin/homes`, R58).
-- **`storage = own SIZE`** (§10.1's limit) is not built; `storage = own` takes no operand.
-- Background freeing of a file whose extents need more metadata than the margin holds (K7's limit).
+- Implement `INTEGRITY`, scrub, repair, `kura status` and an independently
+  bootable rescue set. Retire the copy of the account seed and hashes in
+  the ESP when the recovery and installation path can provision storage directly.
+- Start at [`Walk` and `Pool::check`](../../../crates/sumi-kurafs/src/check.rs),
+  its [history checks](../../../crates/sumi-kurafs/src/check/history.rs) and
+  the independent [physical oracle](../../../crates/sumi-kurafs/src/tests/pool.rs).
+  Preserve both maintenance checks before selection. Check both copies
+  and old maps. Keep an unreadable root or inconsistent owner list from
+  authorising a repair, a wipe or a free. Retain the protected-set damage
+  fixtures, blind-slot cases and the lost-acknowledgement negative control.
+- Preserve the [event and notice schema](../specs/2026-12-15-sumi-kura-stage5-layout.md#retention-and-event-records).
+  The diagnostic ring is bounded and delivery is private. A missing health
+  record is insufficient evidence of integrity. Keep the `kura` boot
+  command usable without a separate installed application.
+- Respect the [maintenance state table](../specs/2026-12-15-sumi-kura-purge-recovery.md#interlock-and-sequence)
+  even in an independent rescue boot. A single clear copy cannot reopen a
+  pool with an unreadable or active twin. Preserve the stopped source.
 
 ## Restart behaviour (R75)
 
 - **A running service's storage dies with `kurafsd`** (T11-m2). After a `kurafsd` restart, a service's `/var/private/NAME` add and its `storage` handle stay dead until that service restarts. `accountd` exits on `PEER_CLOSED` and `restart = always` brings it back (R75); `init` does not track `kurafsd`'s restarts. The next service with storage needs the same rule, or `init` should re-derive the add. `accountd`'s `max_restarts` can run out if `kurafsd` crash-loops.
-- A restart of `kurafsd` fails every open file of every client (`PEER_CLOSED`); programs that hold files across a restart do not retry. Nothing tests more than the `kurafstest` `restart_seen` step.
+- A restart of `kurafsd` fails every open file of every client (`PEER_CLOSED`); programs that hold files across a restart do not retry. `kurafstest` also checks stale directory and watch handles, followed by a fresh scan.
 - The worst-case `init` stall per failed start is about 5 x `STORAGE_WAIT_NS` against a hung `kurafsd` (T11-m1).
 
 ## Paths no boot runs

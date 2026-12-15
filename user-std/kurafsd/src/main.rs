@@ -48,8 +48,8 @@
 //!    other volume's), never to the asker; when that budget has no room it is `ramfsd`'s copy
 //!    on the asker's quota (R59), so a start never fails for lack of it. `GET_SLICE` answers
 //!    the shared version of a file of `sys` the asker may read, and `UNSUPPORTED` off `sys` or
-//!    without budget room. Both need the code authority. Nothing is charged to the file's
-//!    owner: Kura has no per-user quota yet. `GET_VMO` is `UNSUPPORTED`.
+//!    without budget room. Both need the code authority. These memory charges
+//!    are independent of Kura's persistent home limits. `GET_VMO` is `UNSUPPORTED`.
 //!    Each client app may hold `OPENS_PER_APP` (256) connections, `ramfsd`'s 64 four times
 //!    over: one costs at most `CONN_COST_MAX` bytes of heap, measured on the host (`open.rs`,
 //!    item 7); the 257th open is refused with the allowance's `NoMemory`.
@@ -77,7 +77,7 @@
 //!
 //! **The test arguments** (`decide::test_args`, each at most once, in any order):
 //! - `exit_after_commit N` (ruling R62; the `kura` boot only): it exits with 0 right after its
-//!   own N-th commit (`stopping after commit {n} (test)`), armed only when the start made no
+//!   N-th client sync commit (`stopping after commit {n} (test)`), armed only when the start made no
 //!   home and the marker file `var/state/kurafsd/test-exit` is absent; it makes that marker in
 //!   the change set of that N-th commit, so a restarted instance never stops again.
 //! - `commit_interval_s N` (shutdown Task 7; the shutdown boots): changes are committed N
@@ -271,7 +271,8 @@ mod program {
         armed: Option<u64>,
         next_history: u64,
         watched: bool,
-        /// The test argument's count, if armed, and the commits made by this instance.
+        /// Only syncs that commit changes count for the test. A recovery commit can
+        /// happen before init even opens storage for the test client.
         exit_after: Option<u64>,
         commits: u64,
     }
@@ -308,16 +309,16 @@ mod program {
 
         /// One commit (with the marker first, if it is the test argument's): `Some(n)` if
         /// that was the commit the test argument stops after.
-        fn commit(&mut self, k: &mut Kurafsd) -> Result<Option<u64>, Status> {
+        fn commit(&mut self, k: &mut Kurafsd, client_sync: bool) -> Result<Option<u64>, Status> {
             let t = now();
-            let stops = self.exit_after == Some(self.commits + 1);
+            let stops = client_sync && self.exit_after == Some(self.commits + 1);
             if stops && let Err(why) = make_marker(&mut k.fs, t) {
                 let _ = debug_format(k.log, format_args!("test marker: {why}"));
             }
             let n = k.fs.pool().last_commit() + 1;
             match k.fs.commit(t) {
                 Ok(n) => {
-                    self.commits += 1;
+                    self.commits += u64::from(client_sync);
                     Ok(stops.then_some(n))
                 }
                 Err(s) => {
@@ -534,6 +535,7 @@ mod program {
             code,
             versions,
             waiting: BTreeMap::new(),
+            home_created: false,
             syncs: Vec::new(),
             stages: BTreeMap::new(),
             copies: Default::default(),
@@ -586,7 +588,9 @@ mod program {
             if !k.fs.pool().is_failed()
                 && (k.fs.commit_due(now()) || (!syncs.is_empty() && changed))
             {
-                result = cadence.commit(&mut k).map(|s| stop = s);
+                result = cadence
+                    .commit(&mut k, !syncs.is_empty() && changed)
+                    .map(|s| stop = s);
             }
             // A pool that failed (before the commit or in it) may have lost what was written.
             let answer = sync_status(result, k.fs.pool().is_failed());
@@ -599,7 +603,11 @@ mod program {
                 return ExitCode::from(5);
             }
             let mono = clock_get();
-            if stop.is_none() && mono >= cadence.next_history {
+            // Re-evaluate the ordinary UTC policy on provisioning, even if the
+            // initial scan has finished. Dirty state still defers the cut.
+            if stop.is_none()
+                && (std::mem::take(&mut k.home_created) || mono >= cadence.next_history)
+            {
                 let t = now();
                 let more = k.fs.history_tick(&mut history, t, mono).unwrap_or(false);
                 // Yield between decisions. Slow down on refusal and idle.

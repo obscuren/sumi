@@ -704,7 +704,8 @@ impl<D: Disk> Pool<D> {
         Ok(need)
     }
 
-    pub(crate) fn has_history(&self, vol: VolId) -> bool {
+    /// A saved root still protects this volume, including any draining tombstone.
+    pub fn has_history(&self, vol: VolId) -> bool {
         self.history
             .catalogue
             .rows

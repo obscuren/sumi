@@ -14,6 +14,9 @@ checks this file even with `run --headless`. A new disk takes its initial
 accounts from the seed. Editing the host file does not reset accounts or
 passwords already stored on Kura. Use the guest's account tools for changes.
 
+See the [KuraFS operator guide](kura.md) for `kura --help`, space usage,
+saved versions, quotas and cleanup in Fude.
+
 **Kura Stage 5 B requires a new development disk.** The layout changed
 to `0x0001_0005`. An earlier disk will return `Unsupported`. Use the
 matching older build to access its contents. There is no migration tool.

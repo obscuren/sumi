@@ -272,12 +272,17 @@ mod guest {
             Page::decode(bytes)
         }
     }
-    fn manage(view: Handle, q: &Request) -> Result<Page, Status> {
+    fn unprivileged(view: Handle, q: &Request) -> Result<Page, Status> {
         let mut b = [0; MAX];
         let n = q.encode(&mut b)?;
         let (h, _) = ns::open(view, "/home", dir::DIRECTORY, deadline_after(5_000_000_000))?;
-        let ordinary = exchange(h, &mut b[..n], false);
+        exchange(h, &mut b[..n], false)
+    }
+    fn manage(view: Handle, q: &Request) -> Result<Page, Status> {
+        let ordinary = unprivileged(view, q);
         if matches!(ordinary,Err(s) if s==from_error(sumi_rt::Error::AccessDenied)) {
+            let mut b = [0; MAX];
+            let n = q.encode(&mut b)?;
             let h = privilege::request(
                 view,
                 q.op.action(),
@@ -348,7 +353,9 @@ mod guest {
                 if q.op == Op::Quota || matches!(q.op, Op::Limit | Op::Reserve) {
                     let mut info = Request::new(Op::Usage);
                     info.volume = q.volume;
-                    if let Ok(p) = manage(view, &info) {
+                    // A summary is optional. Do not request a second
+                    // privilege to inspect another owner's private usage.
+                    if let Ok(p) = unprivileged(view, &info) {
                         show(p.row);
                     }
                 }

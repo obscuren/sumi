@@ -58,11 +58,13 @@ The greeter, physical power button and rescue path remain separate work.
    the service graph and the disk migration. Keep review fixes on the
    integration line. The development default is independent of release
    approval.
-2. Review the [Kura Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md)
-   and [milestones A–L](2026-12-15-sumi-kura-stage5-plan.md). Establish crash
-   recovery and safe block reuse first. Then complete history, clones,
-   limits, scheduling, watches, administration and purge. Fresh development
-   pools are acceptable until KuraFS v2.
+2. Complete [Stage 5](2026-12-15-sumi-kura-stage5-plan.md).
+   A–J have verification records. The [operator guide](../../kura.md)
+   covers the available commands. K remains open. Keep purge unavailable
+   until saved-root membership, durable recovery and authorisation pass
+   the [purge review](../specs/2026-12-15-sumi-kura-purge-recovery.md).
+   L exercises the independent gates. Complete the filesystem review
+   before release. Fresh development pools are acceptable until KuraFS v2.
 3. Complete **Kura Stage 6** — integrity checks, repair from a second
    copy, scrub, `kura status` and rescue boot. Verify degraded storage
    and recovery to a working console independently of the desktop.
@@ -149,6 +151,11 @@ quit cleanly without a per-application change to the OS.
 | H · Live discovery | Connect Stage 5 watches. Test add, update, removal, event overflow, restart, bounded rescan and launch-time revalidation. |
 | I · Recovery and normal boot | Exercise Stage 6 rescue, full disk during logout, interrupted publication, device loss, broker and compositor failures, console recovery and all desktop startup modes. Require combined review before signing off graphical startup for release. |
 | J · Release qualification | Repeat G1–G12 and L1–L11 from the API and lifecycle contracts on the integrated branch. Recheck input latency, memory, long sessions, logout drain, account changes, visual results and the full regression. Record outstanding failures explicitly. |
+
+A graphical login test on 15 December emitted 1,010 `windowd` client-frame
+lines out of 1,076 `windowd` lines. They occupied 99,142 bytes after
+stripping terminal escapes. That sample measures log volume. Measure
+frame latency separately with diagnostics off and on during cleanup.
 
 ### Details that belong to the desktop
 

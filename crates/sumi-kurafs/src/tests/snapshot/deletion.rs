@@ -651,6 +651,63 @@ fn verify_guard(p: &mut P, v: VolId) {
 }
 
 #[test]
+fn private_range_reclaims_multiple_leaves_with_a_bounded_crash_safe_prefix() {
+    for kind in [VolumeKind::File, VolumeKind::Service] {
+        let mut p = fresh();
+        let (v, f) = add(&mut p, 1, kind);
+        add_guard(&mut p, v);
+        sparse(&mut p, v, f, 0, 401);
+        let old = p.file_extents(v, f).unwrap();
+        assert_eq!(old.len(), 401);
+        p.set_size(v, f, 0, S).unwrap();
+        let before = p.commit(S).unwrap();
+        assert!(p.has_background_work());
+        let mut replay = SimDisk::from_image(p.disk_mut().image().to_vec());
+        let mut window = Window::new(before);
+        p.disk_mut().start_trace();
+        let after = p.commit(S).unwrap();
+        p.disk_mut().acknowledge(after);
+        let steps = p.disk_mut().take_trace();
+        assert_eq!((p.overruns(), p.fallbacks()), (0, 0));
+        let released = old
+            .iter()
+            .take_while(|(_, ptr)| pending(&p, *ptr) == Some(after))
+            .count();
+        assert!((33..=192).contains(&released), "{kind:?}: {released}");
+        for i in 0..=steps.len() {
+            let disk = replay.power_cut(&mut Rng::new(0x5c10 + i as u64));
+            let mut q = Pool::open(disk, Mode::ReadWrite).unwrap();
+            window.check(q.last_commit()).unwrap();
+            let count = if q.last_commit() == before {
+                0
+            } else {
+                released
+            };
+            for (j, &(_, ptr)) in old.iter().enumerate() {
+                assert_eq!(pending(&q, ptr), (j < count).then_some(after));
+            }
+            assert_eq!(q.stat(v, f).unwrap().size, 0);
+            verify_guard(&mut q, v);
+            clean(&mut q, "private prefix recovery");
+            drain(&mut q, 12);
+            assert_eq!((q.overruns(), q.fallbacks()), (0, 0));
+            let mut q = reopen(q);
+            assert!(old.iter().all(|(_, ptr)| pending(&q, *ptr).is_some()));
+            verify_guard(&mut q, v);
+            clean(&mut q, "private prefix settled");
+            if let Some(step) = steps.get(i) {
+                window.observe(step);
+                replay.replay(step);
+            }
+        }
+        std::println!(
+            "{kind:?}: {released} extents, {} crash boundaries",
+            steps.len() + 1
+        );
+    }
+}
+
+#[test]
 fn detached_unlink_replay_including_first_recovery_commit() {
     let mut p = fresh();
     let (v, f) = add(&mut p, 1, VolumeKind::File);

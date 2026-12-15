@@ -840,6 +840,31 @@ pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<(Image, Ima
     Ok((build(Ramdisk::Doom)?, build(Ramdisk::Graphical)?))
 }
 
+/// Add the test client only to a separate disposable graphical image.
+/// Neither the ordinary desktop nor the general login image carries it.
+pub(super) fn pressure_image(root: &Path) -> Result<Image, String> {
+    let mut image = compile(root, false, Ramdisk::Graphical)?;
+    let test = crate::user::build(root, false, Ramdisk::Kura)?;
+    let (_, elf) = test
+        .ramdisk
+        .into_iter()
+        .find(|(path, _)| *path == "bin/kurafstest")
+        .ok_or("missing Kura guest test client")?;
+    let path = "bin/kuraqual";
+    crate::pie::check_image(&[(path, elf.clone())])?;
+    let sys = image.sys.as_mut().ok_or("missing desktop system volume")?;
+    if sys.iter().any(|f| f.path == path) {
+        return Err("duplicate Kura test client".into());
+    }
+    sys.push(SysFile {
+        path: path.into(),
+        mode: 0o755,
+        data: fs::read(&elf).map_err(|e| format!("Kura test client: {e}"))?,
+    });
+    check_version_budget(sys)?;
+    Ok(image)
+}
+
 /// [`compile`] with the accounts of `accounts`, and with Doom and its WAD in the ramdisk if
 /// `doom` is given.
 fn compile_with(

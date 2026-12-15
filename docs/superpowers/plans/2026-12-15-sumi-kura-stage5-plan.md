@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–J verified · K open · L pending**
+**15 December 2026 · A–J verified · K open · L qualification in progress**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -866,14 +866,14 @@ Run independent L qualification with the command gated off.
   snapshot, hold, trim, limits, home removal, purge and restart. Include
   data corruption as well as valid but inconsistent indexes. Repeat the
   original deep-tree, random image, power-cut and space-pressure suites.
-- [ ] Run a disposable two-user guest through console, graphical login,
+- [x] Run a disposable two-user guest through console, graphical login,
   Fude, copy-back, quota, pressure, watch overflow, logout and shutdown.
   Kill QEMU during a large staged copy and restart without reseeding.
   Verify an atomically published destination is complete or absent.
   Ordinary streamed writes have only the documented fsync guarantee.
   Run the existing home-built executable after reboot. Check every used
   image offline after QEMU stops.
-- [ ] On the 512 MiB machine measure mount and reboot times, heap high-water
+- [x] On the 512 MiB machine measure mount and reboot times, heap high-water
   mark, maximum batch duration, write amplification, history list latency,
   clone savings, commit latency during frees and reserve headroom. Compare
   with A under five console sessions and the desktop. Record the numerical
@@ -882,10 +882,158 @@ Run independent L qualification with the command gated off.
 - [ ] Run the complete regression and the ignored release tests below.
   Repeat full boots for nondeterministic failures. Preserve seed, failing
   image, operation sequence and gate status. Re-run every fixed failure.
-- [ ] Update filesystem invariants, operator help, the roadmap and open
+- [x] Update filesystem invariants, operator help, the roadmap and open
   follow-ups. Hand Stage 6 the reference walker, protected damage cases,
   purge state table, event schema and boot-module command. Carry no silent
   dependency on future repair to protect live blocks today.
+
+### L qualification record · 15 December 2026
+
+**Independent checks only.** This run starts at K checkpoint `5b37c1b7`.
+Purge remains unavailable. There is no successful end-to-end purge or
+mixed purge run. Keep its blockers above visible through Stage 6.
+
+#### What the tests exercise
+
+- `tests::snapshot::qualification` compares four 96-operation runs
+  (`0x5c01` through `0x5c04`) with independent names, identities, bytes,
+  historical views and physical accounting after each step. Each seed
+  covers all ten operation categories. Reopen, drain and resolve the
+  home against the account decision. Preserve an unrelated sentinel.
+  Protection against malformed metadata and data corruption also runs
+  in the separate validation, damage and fault-injection suites.
+- In the Kura guest, provoke watch overflow and require a converged
+  rescan. Write 40 sparse 4 KiB regions at 128 KiB intervals. Require
+  `MORE` from the real clone protocol, then kill the VM before the next
+  batch, leaving both connections open. Restart the same pool without
+  reseeding. Check the original bytes and holes, the absent destination
+  and revoked handles. On the host, require actual abandoned work and
+  finish it on a separate fork before testing saved-home recovery.
+  The R62 fixture counts only changed client syncs. Counting idle work
+  could stop the server at reboot before the test client connected.
+- `cargo xtask desktop-power` takes a snapshot from Fude, restores a
+  file through `.versions` and sets another user's home limit to 64 KiB
+  with a 32 KiB warning. Require one grant, no second private-usage
+  prompt. On console 3 a guest copy must fail and a small write must
+  succeed. Check the restored contents, the guest marker and actual
+  quota offline. Require logout, reboot, a second graphical login,
+  execution of the home-built program and clean power-off. The additional
+  `cargo xtask desktop-pressure` run installs the guest test client on
+  a dedicated automated image only. As `shelltest` in Fude it checks
+  an actual overflow against independent file IDs, writes at least
+  32 MiB to an uncapped home, requires `StorageFull` and removes only
+  the new scratch files. A new small file must sync successfully.
+  Only then run copy-back, compile, quota and both power transitions
+  on the same disk. Require the proof file, absent scratch directory,
+  zero shelltest limit and the ordinary checks after shutdown.
+  The separate 128 and 256 MiB release tests also exercise fragmentation.
+
+#### Regressions found during qualification
+
+- An account test failed after logout. The stopped image contained
+  `home/bob` automatic point 1 at cut 22. Even `userdel -r` must preserve
+  it. Report `HAS_HISTORY` separately from an active session and direct
+  the operator to the snapshot list. Provisioning now wakes the same
+  calendar policy after publication. The account guest starts early in
+  a valid UTC bucket, requires the refusal, approves the exact cleanup,
+  then verifies removal. The skeleton-only user needs explicit cleanup
+  too. The test clock affects only this disposable boot.
+- Seed 2 on 512 MiB refused a 28,132-byte write at offset 3,145,728
+  on object 149 at operation 15,617. A commit and retry deferred the
+  next hard refusal to 16,340. Detached private ranges were arriving
+  faster than eight entries per commit could be retired. The diagnostic
+  run reported 423,235,584 B live including queued private ranges near
+  the first refusal. The fix prunes complete leftmost leaves until the
+  first of eight leaves, 192 entries or the end of one range. A retained
+  view, possible clone edits or a dead volume keep the smaller bound.
+  No larger disk, relaxed reservation or retry in the data model.
+  The short idle case now takes one timer turn. A new 1,200-entry case
+  requires at least seven. The file and service interruption tests
+  each retired exactly 134 of 401 extents in one step and checked 20
+  crash boundaries, including the pending generation, surviving
+  sibling, restart and convergence with zero reservation overruns
+  and zero fallback allocations.
+
+#### Measurements
+
+- A's 128 × 4 KiB overwrite case still wrote 9,879,552 B for
+  524,288 B (18.84× including metadata and slots). First reuse was
+  commit 66. The 128 MiB five-home release model shared 655,360 B
+  of physical data before metadata costs. The largest advance moved
+  16 extents. Maximum measured advance was 78.458 µs. Listing eight
+  points on each of five homes twenty times took 10.208 µs total.
+  The slowest of 40 freeing commits was 93.625 µs. At revision 96
+  available space was 124,219,392 B with a 2,646,016 B system reserve
+  and a 7,921,664 B physical metadata margin. These are host SimDisk
+  samples. They exclude IPC and disk latency.
+- Reopened **the same stopped desktop-power pool** (revision 29,
+  30 roots) from separate in-memory copies. Counted device reads
+  including GPT discovery. Repeated verification of shared metadata
+  cost 32,282,624 B in 7,882 calls. A 128-node window still read
+  30,914,560 B, 192 nodes read 5,617,664 B and 256 read 4,495,360 B
+  in 1,098 calls (86% less than uncached). Keep a FIFO capped at
+  256 verified nodes (1 MiB payload) **only for one metadata walk**.
+  Each root still validates ownership, mapping and key bounds and
+  visits its children. The full data checker still reads disk copies.
+  The regression test shares a leaf across 12 cuts, then damages both
+  copies to check that no cached proof survives remount. There is no
+  evidence here for a general file `READ` cache.
+
+| Guest open in 512 MiB QEMU | Read at open | Open time | Heap peak at open |
+|---|---:|---:|---:|
+| Small Kura, initial | 657,408 B | 39.125 ms | 27,504 B |
+| Small Kura, reboot | 1,488,896 B | 86.257 ms | 136,240 B |
+| Graphical login, initial | 3,205,120 B | 227.779 ms | 1,408,176 B |
+| Graphical login, reboot | 4,560,896 B | 373.708 ms | 1,827,264 B |
+
+Used A's temporary counting allocator, device byte counter and guest
+clock around `open_disk_pool` in a disposable build. Each row is a
+sample of pool open, excluding firmware and login. The small timing
+run omits L's new staged-copy interruption to compare with A's smaller
+workload. It includes today's history and watch activity. Initial open
+read 8,192 B more than A. The reboot read 835,584 B more and took
+47.347 ms longer. The maximum measured allocated heap through a
+commit was 432,880 B compared with A's 427,408 B. The desktop run
+included five simultaneous text logins in addition to the desktop.
+Peak heap through a commit was 1,827,264 B. The slowest of 36 sampled
+desktop service commits was 15.807 ms. No instrumentation in the
+shipping binaries. These timings describe the measured workloads only.
+
+#### Regression and handoff
+
+The first parallel run missed the HD switcher deadline and exposed
+the account history refusal. Another run missed the first key after
+Escape in Kibi and ran a stale benchmark client in the Kura boot.
+Verified the latter by inspecting the compiled ELF for the missing
+private-batch assertion. Preserved the failed disks before rerunning.
+The isolated HD walkthrough passed at the original 150 s deadline,
+Kibi saved `abC` and the account guest exercised both removals. A
+fresh build passed `cargo xtask test --jobs 4` in 1,071.4 s, including
+the guest interruption. No weakened assertions or extended deadlines
+in the existing boots. Of 72 stopped images, 68 were clean, the two
+intentional no-pool boots returned `NoGpt` and the two maintenance
+fixtures failed at blocks 75 and 32431. Optional Doom ran separately
+from the local source and WAD with `cargo xtask doom-boot`. Console,
+desktop menu and Fude passed. Both stopped images were clean.
+
+The repeat after adding the dedicated pressure fixture passed in
+756.4 s with 2,292 host tests and 8 extended tests excluded, 457 tests
+in the main kernel boot and the individual test boots. The pressure
+run passed again. Checking all 73 resulting images gave 69 clean pools
+and the same four expected rejections. Targeted runs include 257
+release engine tests, 80 serving, 116 protocol, 238 xtask and the
+guest tools, parser and server host suites. Engine and serving library
+and test Clippy checks passed with warnings denied.
+
+**Long-run checkpoint.** The original long run exposed the seed 2
+failure above. A shortened diagnostic replay with the fixed reclamation
+completed all five seeds. The complete release rerun with the original
+model checks is in progress. Leave this gate open until it finishes.
+
+The [operator guide](../../kura.md) covers the visible commands and
+limitations. See the [Stage 6 handoff](2026-12-14-sumi-phase10-followups.md)
+for the reference walker, failure cases, event ledger, independent boot
+and recovery constraints. Stage 6 must preserve all existing fences.
 
 ### Existing commands to extend
 
@@ -897,6 +1045,7 @@ when local configuration is present. Use the runner's automated accounts.
 cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
 cargo test --locked --offline --release -p sumi-kurafs -- --ignored --test-threads=1
 cargo xtask test --jobs 4
+cargo xtask desktop-pressure
 cargo xtask kura-check "$DISPOSABLE_IMAGE"
 ```
 

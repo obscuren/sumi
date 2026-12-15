@@ -43,9 +43,16 @@ fn exhaust<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who) -> u32 {
 
 #[test]
 fn idle_recovery_drains_detached_file_and_stops_its_timer() {
+    // The short private range now fits one commit. A longer range still
+    // needs at least seven timer turns at the 192-entry ceiling.
+    assert_eq!(idle_recovery(50), 1);
+    assert!(idle_recovery(1200) >= 7);
+}
+
+fn idle_recovery(entries: u64) -> usize {
     let (mut fs, tmp) = small_world();
     let file = put(&mut fs, tmp, "gone", &test(), b"").unwrap();
-    for i in 0..50 {
+    for i in 0..entries {
         fs.write(file, i * 8192, &[1; 4096], NOW).unwrap();
         if i % 10 == 9 {
             fs.commit(NOW).unwrap();
@@ -66,9 +73,9 @@ fn idle_recovery_drains_detached_file_and_stops_its_timer() {
         steps += 1;
         assert!(steps <= 50);
     }
-    assert!(steps >= 7);
     assert!(!fs.pool().has_background_work());
     assert!(fs.into_pool().check().unwrap().is_clean());
+    steps
 }
 
 #[test]

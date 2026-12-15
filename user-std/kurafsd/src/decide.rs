@@ -58,8 +58,8 @@ const SECOND_NS: u64 = 1_000_000_000;
 /// The test arguments, each given at most once, in any order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TestArgs {
-    /// `exit_after_commit N` (ruling R62; the `kura` boot): exit 0 right after its own N-th
-    /// commit (N at least 1).
+    /// `exit_after_commit N` (ruling R62; the `kura` boot): exit 0 right after its N-th
+    /// client sync commit (N at least 1). Exclude background recovery.
     pub exit_after_commit: Option<u64>,
     /// `commit_interval_s N` (shutdown Task 7; the shutdown boots): commit changes N seconds
     /// old instead of 5 (N at least 1), here in nanoseconds.

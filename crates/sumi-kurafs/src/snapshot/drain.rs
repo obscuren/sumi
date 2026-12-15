@@ -6,9 +6,12 @@ use crate::{
     pool::damaged,
 };
 
-/// Maximum number of entries moved in one transaction. Prefix selection
-/// also caps the time spent searching, even on a sparse file.
+/// Maximum number of transfers touching a dead list or a clone count.
 const BATCH: usize = 8;
+/// A private range needs no secondary tree edits. Bound both the
+/// number of left spines read and the number of extents retired.
+const PRIVATE_LEAVES: usize = 8;
+const PRIVATE_ENTRIES: usize = 192;
 const MAX_RANGES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,37 +709,53 @@ impl<D: Disk> Pool<D> {
     ) -> Result<(), Error> {
         let vol = VolId(row.0);
         let mut tree = Tree::open(crate::volume::tree_id(row.0)?, source);
-        let batch = tree.pop_first(&mut self.cache, &mut self.store, limit)?;
         let bad = damaged(source.addr, DamageKind::Tree);
-        let last = batch.items.last().ok_or(bad)?.0;
         let mut work = *self.history.records.ranges.get(&row).ok_or(bad)?;
         let wipe = self
             .vols
             .range_kind(vol.0, work.retired)
             .ok_or(Error::Invalid)?
             == VolumeKind::Service;
-        for (k, v) in batch.items {
-            let p = crate::data::decode_extent(k.off, &v).map_err(|_| bad)?;
-            if !work.accepts(k) || p.birth >= work.retired {
-                return Err(bad);
+        // A complete leaf is pruned with its empty ancestors. Only the
+        // final left path can require new nodes, within reserve_transfer's
+        // original height allowance. Never multiply inserts into history
+        // or edits of clone counts. Keep dead-volume ordering unchanged.
+        let private = limit == BATCH
+            && self.vols.live.contains_key(&row.0)
+            && (wipe || self.ro_compat & CLONE_RO == 0)
+            && !self.has_history(vol);
+        let mut left = if private { PRIVATE_ENTRIES } else { limit };
+        let mut paths = if private { PRIVATE_LEAVES } else { 1 };
+        loop {
+            let batch = tree.pop_first(&mut self.cache, &mut self.store, left)?;
+            let last = batch.items.last().ok_or(bad)?.0;
+            left -= batch.items.len();
+            paths -= 1;
+            for (k, v) in batch.items {
+                let p = crate::data::decode_extent(k.off, &v).map_err(|_| bad)?;
+                if !work.accepts(k) || p.birth >= work.retired {
+                    return Err(bad);
+                }
+                if wipe || !self.drop_reference(vol, p)? {
+                    self.retire_at(vol, p, n, wipe, work.retired)?;
+                }
             }
-            if wipe || !self.drop_reference(vol, p)? {
-                self.retire_at(vol, p, n, wipe, work.retired)?;
+            if batch.done {
+                for p in tree.finish_empty(&mut self.cache)? {
+                    self.retire_at(vol, p, n, wipe, work.retired)?;
+                }
+                self.history.records.ranges.remove(&row);
+                self.pool_tree
+                    .remove(&mut self.cache, &mut self.store, &range_key(row))?
+                    .ok_or(bad)?;
+                return Ok(());
             }
-        }
-        if batch.done {
-            for p in tree.finish_empty(&mut self.cache)? {
-                self.retire_at(vol, p, n, wipe, work.retired)?;
-            }
-            self.history.records.ranges.remove(&row);
-            self.pool_tree
-                .remove(&mut self.cache, &mut self.store, &range_key(row))?
-                .ok_or(bad)?;
-        } else {
             work.from = last.off.checked_add(1).ok_or(bad)?;
-            self.history.writing.insert(row, (work, tree));
+            if left == 0 || paths == 0 {
+                self.history.writing.insert(row, (work, tree));
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn admit_range(&self) -> Result<(), Error> {

@@ -141,7 +141,11 @@ fn saved_home_cannot_be_prepared() {
         )
         .unwrap()
         .members[0];
-    assert_eq!(fs.prepare_removal("test", 1000, true, &[], NOW), Err(BUSY));
+    assert_eq!(
+        fs.prepare_removal("test", 1000, true, &[], NOW),
+        Err(sumi_proto::HAS_HISTORY)
+    );
+    assert!(fs.pool().pending_homes().unwrap().is_empty());
     assert_eq!(read_all(&mut fs, data), b"keep these exact bytes");
     assert_eq!(id.volume, vol);
 }

@@ -375,6 +375,9 @@ struct Walk {
     /// Read this root's file data.
     data: bool,
     seen: BTreeMap<u64, Seen>,
+    /// At most 1 MiB of verified node payloads for a single metadata walk.
+    /// No file contents, I/O failures or cross-walk entries.
+    verified_nodes: VecDeque<(BlockPtr, Vec<u8>)>,
     /// The recomputed set, per chunk (bit layout of alloc.rs).
     bits: BTreeMap<u64, Vec<u8>>,
     /// Recomputed blocks in no chunk of the map.
@@ -413,6 +416,7 @@ impl Walk {
             commit: 0,
             data: false,
             seen: BTreeMap::new(),
+            verified_nodes: VecDeque::new(),
             bits: BTreeMap::new(),
             outside: BTreeSet::new(),
             doubly: 0,
@@ -517,7 +521,7 @@ impl Walk {
         Meet::Again
     }
 
-    /// Reads every copy of the block `ptr` names; `first`: count it and list its repair.
+    /// Reads every copy of the block `ptr` names. Count distinct blocks once.
     fn block<D: Disk>(
         &mut self,
         store: &mut Store<D>,
@@ -527,9 +531,11 @@ impl Walk {
         let c = store.read_all(ptr)?;
         if first {
             self.verified = self.verified.saturating_add(u64::from(ptr.blocks));
-            if c.repaired {
-                self.repaired.insert(ptr.addr);
-            }
+        }
+        // An evicted node can encounter a newly failed twin on a later
+        // read. Remember that repair too, including for the final flush.
+        if c.repaired {
+            self.repaired.insert(ptr.addr);
         }
         Ok(c.bytes)
     }
@@ -546,10 +552,32 @@ impl Walk {
         if let Err(what) = node_ptr_ok(ptr, exp.level) {
             return Ok(Err(what));
         }
-        Ok(match self.block(store, ptr, first)? {
-            Ok(bytes) => decode_node(&bytes, ptr, tree, exp.lo, exp.hi),
-            Err(what) => Err(what),
-        })
+        // Re-decoding is intentional. A shared node in a second root
+        // has new key bounds and contributes its own references. meet()
+        // has already checked owner, physical mapping and birth for it.
+        if !self.read_data
+            && !first
+            && let Some((_, bytes)) = self.verified_nodes.iter().find(|(p, _)| p == ptr)
+        {
+            return Ok(decode_node(bytes, ptr, tree, exp.lo, exp.hi));
+        }
+        let bytes = match self.block(store, ptr, first)? {
+            Ok(bytes) => bytes,
+            Err(what) => return Ok(Err(what)),
+        };
+        let node = decode_node(&bytes, ptr, tree, exp.lo, exp.hi);
+        if !self.read_data
+            && node.is_ok()
+            && !self.repaired.contains(&ptr.addr)
+            && bytes.len() == crate::BLOCK
+        {
+            const MAX_VERIFIED_NODES: usize = 256;
+            if self.verified_nodes.len() >= MAX_VERIFIED_NODES {
+                self.verified_nodes.pop_front();
+            }
+            self.verified_nodes.push_back((*ptr, bytes));
+        }
+        Ok(node)
     }
 
     /// Walks the subtree of `ptr` in tree `tree`, from `cursor` on for a dead tree.

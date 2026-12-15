@@ -230,6 +230,7 @@ impl fmt::Display for StatusName {
             sumi_proto::BAD_MESSAGE => "BAD_MESSAGE",
             sumi_proto::BUSY => "BUSY",
             sumi_proto::CANCELLED => "CANCELLED",
+            sumi_proto::HAS_HISTORY => "HAS_HISTORY",
             code => {
                 return match Error::from_code(i64::from(code)) {
                     Some(e) => write!(f, "{e:?}"),

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|test|shutdown-boot|desktop-power> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh]   (the Kura disk target/sumi/kura.img: made, or kept if it is one)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -239,7 +239,7 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "test" if boots_only => boots(&root, jobs),
-        "desktop-power" => shutdown::desktop_run(&root),
+        "desktop-power" | "desktop-pressure" => shutdown::desktop_run(&root, cmd == "desktop-pressure"),
         "shutdown-boot" => shutdown::run(&root),
         "test" => test(&root, jobs),
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
@@ -1229,6 +1229,10 @@ const KURA_BOOT_1: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "kurafstest",
+        text: "private clone batch committed",
+    },
+    qemu::Step::Expect {
+        tag: "kurafstest",
         text: "uncommitted change made",
     },
 ];
@@ -1396,6 +1400,20 @@ fn kura_snapshot_check(
     let path = place.root.join(&files.disk);
     fs::copy(place.root.join(&source.disk), &path).map_err(|e| e.to_string())?;
     let mut pool = kura::open_pool(&path, Mode::ReadWrite)?;
+    // Only the fork used to create a saved view drains work here. The
+    // main second boot still receives exactly the crash image.
+    if !pool.has_background_work() {
+        return Err("interrupted clone left no private work".into());
+    }
+    for _ in 0..64 {
+        if !pool.has_background_work() {
+            break;
+        }
+        pool.commit(kura::now_ns()).map_err(|e| format!("reclaim clone: {e:?}"))?;
+    }
+    if pool.has_background_work() {
+        return Err("interrupted clone did not drain".into());
+    }
     let vol = pool
         .volume(KURAFSTEST_VOLUME)
         .map_err(|e| format!("{e:?}"))?
@@ -1596,6 +1614,10 @@ fn kura_disk_differences(path: &Path) -> Vec<String> {
             String::from_utf8_lossy(&got)
         )),
         Err(e) => differences.push(e),
+    }
+    match pool.lookup(vol, ROOT_OBJ, b"interrupted") {
+        Ok(None) => {}
+        other => differences.push(format!("private clone exposed after restart: {other:?}")),
     }
     match pool.lookup(vol, ROOT_OBJ, b"uncommitted") {
         Ok(None) => {}
@@ -2976,6 +2998,11 @@ fn monitored_login_boot(
         .expect("a boot's ESP is in its directory");
     let monitor = place.root.join(dir).join(MONITOR_SOCKET);
     let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    if dir.ends_with("login-accounts") {
+        // Exercise real automatic cuts in one UTC bucket. Crossing an hour
+        // between explicit trim and removal would legitimately protect a new cut.
+        cmd.args(["-rtc", "base=2026-12-15T12:05:00"]);
+    }
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
@@ -4794,8 +4821,10 @@ fn login_persist_boot_check(place: &Place, image: &image::Image) -> Result<(), S
 /// - **`u5`**: `userdel bob` while he is logged in: the box and the password come first, then
 ///   `userdel: bob is logged in` (pre-flight A6). He logs out.
 /// - **`u6`**: `userdel bob` leaves a home that holds files (Fude's history is there:
-///   pre-flight A5, ruling 76-A5); `userdel -r bob` removes it and the user.
-/// - **`u9`**: `dan` never logged in: `usermod -G '' dan`, and a plain `userdel dan` works.
+///   pre-flight A5, ruling 76-A5). Even `-r` must preserve automatic history. Approve
+///   its cleanup separately and verify recursive removal of the live files.
+/// - **`u9`**: `dan` never logged in. After automatic history cleanup a plain
+///   `userdel dan` works on the skeleton.
 /// - **`u10`** (Review Focus 4): `useradd admin` is refused by the tool (a group has the
 ///   name), status 1, with no box and no `privd` line. **`u11`**: `userdel root` likewise (a
 ///   system account, pre-flight A6).
@@ -5023,7 +5052,36 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
         tag: "checker",
         text: "u6e.out: userdel: /home/bob holds files; nothing removed (userdel -r removes them)",
     },
-    qemu::Step::Type("userdel -r bob > /tmp/u6.out\n"),
+    qemu::Step::Type("userdel -r bob 2> /tmp/kept.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "remove user bob and his files: HAS_HISTORY",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "kept.out: userdel: /home/bob has saved history",
+    },
+    qemu::Step::Type("kura clean --snapshots home/bob > /tmp/trim-bob.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "kura.clean approved cleanup for shelltest: granted",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "trim-bob.out: committed",
+    },
+    // Wait a commit interval in guest time for the protected tombstone.
+    qemu::Step::Type("sleep 6 && userdel -r bob > /tmp/u6.out\n"),
     qemu::Step::Expect {
         tag: "dispd",
         text: "prompt on 2",
@@ -5080,7 +5138,22 @@ const LOGIN_ACCOUNTS: &[qemu::Step] = &[
         tag: "checker",
         text: "u9b.out: usermod: groups of dan set to none",
     },
-    qemu::Step::Type("userdel dan > /tmp/u9.out\n"),
+    // Even a never-opened home is protected once provisioned.
+    qemu::Step::Type("sleep 6 && kura clean --snapshots home/dan > /tmp/trim-dan.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "kura.clean approved cleanup for shelltest: granted",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "trim-dan.out: committed",
+    },
+    qemu::Step::Type("sleep 6 && userdel dan > /tmp/u9.out\n"),
     qemu::Step::Expect {
         tag: "dispd",
         text: "prompt on 2",

@@ -33,7 +33,7 @@ fn blocks(p: &mut P, v: VolId, root: BlockPtr) -> BTreeSet<u64> {
     }
     out
 }
-fn oracle(p: &mut P, v: VolId) {
+pub(super) fn oracle(p: &mut P, v: VolId) {
     let u = p.volume_usage(v, p.last_commit()).unwrap();
     let live = blocks(p, v, p.vol(v).unwrap().disk_root.unwrap());
     let saved: Vec<_> = p

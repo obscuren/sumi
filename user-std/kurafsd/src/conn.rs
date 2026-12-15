@@ -40,6 +40,8 @@ pub struct Kurafsd {
     pub fs: Fs<PoolDisk>,
     /// The skeleton a new home gets, read once at start: what `REMOVE_HOME` compares with.
     pub skel: Vec<SkelEntry>,
+    /// A newly provisioned home needs its first scheduling pass after publication.
+    pub home_created: bool,
     pub conns: BTreeMap<u64, Conn>,
     /// The code authority (snapshots); none: `GET_SNAPSHOT` and `GET_SLICE` are `UNSUPPORTED`.
     pub code: Option<Handle>,
@@ -229,7 +231,10 @@ impl Kurafsd {
                 let made =
                     fs.with_room(t, |fs| fs.make_home(m.name, m.uid, m.gid, skel, m.again, t));
                 match made {
-                    Ok(()) => self.say(format_args!("made /home/{} for uid {}", m.name, m.uid)),
+                    Ok(()) => {
+                        self.home_created = true;
+                        self.say(format_args!("made /home/{} for uid {}", m.name, m.uid));
+                    }
                     Err(s) => self.say(format_args!(
                         "/home/{} for uid {}: {}",
                         m.name,
