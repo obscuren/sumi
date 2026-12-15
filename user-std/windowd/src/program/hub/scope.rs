@@ -1,6 +1,7 @@
 //! Scope changes share the compositor's dispatch turn. The acknowledgement
 //! is emitted only after the client and the live desk enforce the reduction.
 use super::*;
+mod placement;
 use sumi_proto::app::consent as rights;
 use sumi_proto::window::desktop;
 pub(crate) struct Dispatch<'a> {
@@ -99,6 +100,18 @@ impl Handler for Dispatch<'_> {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
+        use sumi_proto::window::placement::{READ, RESTORE};
+        if let Ok(h) = Header::decode(b)
+            && matches!(h.ordinal, READ | RESTORE)
+        {
+            for &end in handles {
+                let _ = handle_close(end);
+            }
+            return (h.txid != 0).then(|| {
+                self.placement(conn, h, b, info)
+                    .unwrap_or_else(|e| Reply::status(&h, e))
+            });
+        }
         if let Ok(h) = Header::decode(b)
             && matches!(h.ordinal, SCOPE | PROVE | CONFIRM | EXCHANGE)
         {

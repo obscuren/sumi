@@ -3,6 +3,7 @@
 pub mod ending;
 pub mod notice;
 pub mod program;
+pub mod restore;
 pub mod semantics;
 pub mod transfer;
 pub mod tray;

@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub primary: bool,
+    pub reopen: bool,
 }
 impl Settings {
     pub fn parse(b: &[u8]) -> Option<Self> {
@@ -10,24 +11,26 @@ impl Settings {
             return None;
         }
         let mut primary = None;
+        let mut reopen = None;
         for l in std::str::from_utf8(b).ok()?.lines().map(str::trim) {
             if l.is_empty() || l.starts_with('#') {
                 continue;
             }
             let (k, v) = l.split_once('=')?;
+            let value = match v.trim() {
+                "on" => true,
+                "off" => false,
+                _ => return None,
+            };
             match k.trim() {
-                "primary" if primary.is_none() => {
-                    primary = Some(match v.trim() {
-                        "on" => true,
-                        "off" => false,
-                        _ => return None,
-                    })
-                }
+                "reopen" if reopen.is_none() => reopen = Some(value),
+                "primary" if primary.is_none() => primary = Some(value),
                 _ => return None,
             }
         }
         Some(Self {
             primary: primary.unwrap_or_default(),
+            reopen: reopen.unwrap_or_default(),
         })
     }
     pub fn read(home: &std::path::Path) -> Self {
@@ -43,6 +46,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reopening_is_explicit_and_independent() {
+        assert_eq!(
+            Settings::parse(b"reopen=on\nprimary=off"),
+            Some(Settings {
+                primary: false,
+                reopen: true
+            })
+        );
+        assert_eq!(Settings::parse(b"reopen=off\nreopen=on"), None);
+        assert!(!Settings::parse(b"primary=on").unwrap().reopen);
+    }
     #[test]
     fn primary_sharing_requires_one_explicit_setting() {
         assert!(!Settings::parse(b"").unwrap().primary);

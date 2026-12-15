@@ -48,6 +48,9 @@ pub(in crate::driver) struct Clients {
     pending: Option<Pending>,
 }
 impl Clients {
+    pub(super) fn terminals(&self) -> impl Iterator<Item = Instance> + '_ {
+        self.clients.keys().copied()
+    }
     pub(super) fn new(session: u64, user: u32) -> Result<Self, Error> {
         Ok(Self {
             clients: Default::default(),

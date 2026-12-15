@@ -15,6 +15,7 @@ use sumi_rt::{
 };
 
 mod clients;
+mod reopen;
 use appd::terminal::{Role, Route, Selection};
 use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
 const PANEL: u64 = ending::KEY - 10;
@@ -62,6 +63,35 @@ fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
 }
 impl Driver {
     pub(super) fn open_terminal(&mut self, line: Option<&str>) -> Result<Ticket, Code> {
+        self.terminal(line, None)
+    }
+    fn terminal(
+        &mut self,
+        line: Option<&str>,
+        saved: Option<appd::checkpoint::Entry>,
+    ) -> Result<Ticket, Code> {
+        let placement = saved.map(|s| s.placement);
+        if placement.is_some() && line.is_some() {
+            return Err(Code::Denied);
+        }
+        let state = if let Some(s) = saved {
+            let (writer, reader) = pair().map_err(|_| Code::Failed)?;
+            let raw_state = sumi_exchange::restore::State {
+                role: s.role,
+                placement: s.placement,
+            }
+            .encode()
+            .ok_or(Code::Failed)?;
+            channel_write(raw(&writer), &raw_state, &[]).map_err(|_| Code::Failed)?;
+            Some(reader)
+        } else {
+            None
+        };
+        let intent = if placement.is_some() {
+            Intent::Restore
+        } else {
+            Intent::Launch
+        };
         let d = self.desktop.as_mut().ok_or(Code::Denied)?;
         let home = env("HOME").map_err(|_| Code::Denied)?;
         let settings = appd::settings::Settings::read(std::path::Path::new(&home));
@@ -84,7 +114,7 @@ impl Driver {
         };
         let ticket = self
             .broker
-            .submit(profile, None, Intent::Launch, clock_get(), until, None)
+            .submit(profile, None, intent, clock_get(), until, state)
             .map_err(|_| Code::Busy)?;
         let launch = || -> Result<(), Error> {
             let ns = own(ns::derive(
@@ -106,6 +136,7 @@ impl Driver {
             let (issuer, peer) = pair()?;
             let (local, exchange) = pair()?;
             let role = Terminal {
+                placement,
                 direct: Some(peer),
                 draft,
                 exchange,
@@ -201,6 +232,7 @@ struct Part {
     _peer: Option<OwnedHandle>,
 }
 pub(super) struct Desktop {
+    attempts: Option<reopen::Attempts>,
     pub(super) entry: Entry,
     pub(super) record: Record,
     panel: Option<Panel>,
@@ -247,6 +279,7 @@ pub(crate) fn serve(
         let _ = send(login, Login::signal(Kind::Refused, 10));
     })?;
     d.desktop = Some(Desktop {
+        attempts: None,
         entry,
         record,
         panel: None,
@@ -266,6 +299,7 @@ pub(crate) fn serve(
     }
     d.watch_issuer()?;
     send(login, Login::signal(Kind::Ready, 0))?;
+    d.restore_terminals();
     d.run()
 }
 impl Driver {

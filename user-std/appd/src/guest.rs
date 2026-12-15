@@ -52,6 +52,7 @@ pub struct ChildJob {
 /// Only a verified system terminal receives a private shell subtree.
 /// The program name and the manifest alone never select this profile.
 pub struct Terminal {
+    pub placement: Option<appd::checkpoint::Placement>,
     pub draft: Option<OwnedHandle>,
     pub direct: Option<OwnedHandle>,
     pub exchange: OwnedHandle,
@@ -79,6 +80,12 @@ impl ChildJob {
             broker,
             None,
         )
+    }
+    pub fn placement(&self, until: u64) -> Result<appd::checkpoint::Placement, Error> {
+        self._lease
+            .as_ref()
+            .ok_or(Error::AccessDenied)?
+            .placement(until)
     }
     pub fn launch_id(&self) -> Option<u64> {
         self._lease.as_ref().map(|l| l.identity().1)
@@ -144,6 +151,7 @@ impl ChildJob {
         if let Some(w) = window {
             cmd.handle("window", w);
         }
+        let placement = terminal.as_ref().and_then(|t| t.placement);
         if let Some(t) = terminal {
             if let Some(issuer) = t.direct {
                 cmd.handle("direct-issuer", issuer);
@@ -193,6 +201,9 @@ impl ChildJob {
         if let Some(l) = &mut lease {
             l.bind(owner, until)?;
             l.scope(window_view.ok_or(Error::Invalid)?.1, until)?;
+            if let Some(p) = placement {
+                l.restore(p, until)?
+            }
         }
         let this = Self {
             _lease: lease,

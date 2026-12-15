@@ -26,6 +26,15 @@ fn snap() -> Snapshot {
     s
 }
 #[test]
+fn a_terminal_cannot_implicitly_claim_a_document() {
+    let mut s = snap();
+    assert!(
+        s.claim_terminal(std::path::Path::new("/missing"), &rec(), 4)
+            .unwrap()
+            .is_none()
+    );
+}
+#[test]
 fn no_replay_for_changed_code_manifest_identity_or_missing_authority() {
     for field in 0..3 {
         let mut current = rec();

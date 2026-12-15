@@ -212,6 +212,7 @@ message!(SeatShown, 0x844, true, 0, {
 }, v => v.submission != 0 && v.presented == (v.time_ns != 0));
 
 pub mod admission;
+pub mod placement;
 pub mod desktop;
 pub mod direct;
 pub mod fixture;

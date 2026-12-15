@@ -328,6 +328,7 @@ impl Driver {
             self.access.retire(expired);
             self.children.remove(&expired);
         }
+        self.settle_restores();
         self.tray.settle(&mut self.broker);
         if let Some(d) = &mut self.desktop {
             d.panel_tickets.retain(|id| self.broker.take(*id).is_none());

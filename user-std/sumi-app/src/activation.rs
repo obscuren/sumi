@@ -191,6 +191,27 @@ impl Connection {
             transfer,
         }))
     }
+    /// Read the versioned placement of this outstanding restore exactly once.
+    pub fn restore_state(
+        &self,
+        work: &mut Delivery,
+        until: u64,
+    ) -> Result<sumi_exchange::restore::State, Error> {
+        use sumi_exchange::restore::{LEN, State};
+        if work.intent != Intent::Restore || self.pending != Some(work.request) {
+            return Err(Error::Invalid);
+        }
+        let reader = work.transfer.take().ok_or(Error::Invalid)?;
+        let h = Handle(reader.as_raw_handle());
+        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, until)?;
+        let mut b = [0; LEN];
+        let mut info = MsgInfo::default();
+        channel_read(h, &mut b, &mut [], &mut info)?;
+        if info.stamp != self.broker || info.handles != 0 {
+            return Err(Error::AccessDenied);
+        }
+        State::decode(&b[..info.bytes as usize]).ok_or(Error::Invalid)
+    }
     pub fn complete(&mut self, request: u64, result: Reply) -> Result<(), Error> {
         if self.pending != Some(request) || self.action_result.is_some() && result == Reply::Handled
         {

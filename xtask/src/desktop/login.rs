@@ -1,5 +1,6 @@
 //! Standalone login boot using production binaries and disposable accounts.
 use super::*;
+mod reopen;
 
 pub(crate) fn launch(
     root: &Path,
@@ -80,6 +81,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
     let dropped = ppm("dropped");
     let drag = shot("drag");
     let admin = shot("admin");
+    let resumed = shot("resumed");
     let empty = format!("screendump {}", dir.join("empty.ppm").display());
     let hello = shot("hello");
     let clean = format!("screendump {}", dir.join("clean.ppm").display());
@@ -150,6 +152,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
         Pause(250),
         Monitor(&terminal),
         Type("echo primary=on > .sumi-desktop\n"),
+        Type("echo reopen=on >> .sumi-desktop\n"),
         Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),
@@ -272,7 +275,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             tag: "windowd",
             text: "size=720x440 serial=1",
         },
-        Pause(480),
+        Pause(720),
         Monitor("sendkey ctrl-alt-l"),
         Expect {
             tag: "dispd",
@@ -284,10 +287,21 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             tag: "logind",
             text: "desktop session 1 verified",
         },
-        Pause(250),
+        Expect {
+            tag: "windowd",
+            text: "desk presented",
+        },
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(300),
     ]);
     steps.extend([
-        Type("ps -a\n"),
+        Type("ps -a"),
+        Pause(240),
+        Monitor(&resumed),
+        Monitor("sendkey ret"),
         Expect {
             tag: "dispd",
             text: "prompt on 6",
@@ -425,6 +439,7 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             ("init", "cannot start consoles"),
             ("init", "cannot start privd"),
             ("init", "cannot supply desktop view"),
+            ("init", "desktop state unavailable"),
             ("logind", "cannot start desktop broker"),
             ("logind", "desktop component"),
             ("logind", "desktop broker disconnected"),
@@ -530,5 +545,5 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str, large: bool) -> 
             }
         }
     }
-    Ok(())
+    reopen::check(place, timeout, large)
 }

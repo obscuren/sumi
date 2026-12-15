@@ -546,6 +546,25 @@ The protocol rejects mismatched operations and sizes. The graphical HD
 boot opened the two distinct user stores, ran both sessions and drained
 them. No installed-code or dynamic loading path is enabled by this.
 
+### D5b evidence
+
+On committed logout with `reopen=on` in `~/.sumi-desktop`, the broker
+records up to two authenticated Suzuri roles and their placements.
+The store never contains terminal output, shell input or a child command.
+On restart it rechecks the current setting, identity, code and registry,
+charges the restore attempt durably, and binds placement before Hello.
+The restore activation carries a one-use reader for that role. A successful
+reply from the mapped application settles the attempt.
+
+Both graphical sizes rebooted on the original Kura disk. The test compares
+the fresh Fude prompt pixels of both restored windows with the originals
+and checks that their command lines are empty. Turning off reopen and
+logging in again starts neither. The four-job regression passed in 725.5 s.
+The independent HD run exposed early typing after unlock. Both sizes passed
+again after requiring a desktop presentation and terminal redraw first.
+The resize fault fixture now locates the mapped sibling across independent
+application connections. Both resize boots and the fault boot passed.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

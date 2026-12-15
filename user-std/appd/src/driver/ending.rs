@@ -121,6 +121,9 @@ impl Driver {
             return Ok(false);
         };
         let end = decision != Decision::Abort;
+        if decision == Decision::Commit {
+            self.save_terminals()
+        }
         if end {
             self.cancel_optional();
             self.access.pending = None;

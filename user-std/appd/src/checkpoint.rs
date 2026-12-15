@@ -6,7 +6,9 @@ use std::{
     path::Path,
 };
 use sumi_bundle::{code::Digest, installation::Record};
-use sumi_proto::window::{FULLSCREEN, MAX_HEIGHT, MAX_WIDTH, NORMAL, SNAP_RIGHT};
+#[cfg(test)]
+use sumi_proto::window::NORMAL;
+pub use sumi_proto::window::placement::Placement;
 #[cfg(test)]
 mod tests;
 
@@ -27,30 +29,6 @@ fn get<const N: usize>(b: &mut &[u8]) -> io::Result<[u8; N]> {
         .ok_or_else(bad)?
         .try_into()
         .map_err(|_| bad())
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Placement {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub output: u64,
-    pub desktop: u8,
-    pub mode: u8,
-    pub prior: u8,
-    pub minimized: bool,
-}
-impl Placement {
-    fn valid(self) -> bool {
-        (1..=16).contains(&self.desktop)
-            && self.output != 0
-            && (NORMAL..=FULLSCREEN).contains(&self.mode)
-            && (NORMAL..=SNAP_RIGHT).contains(&self.prior)
-            && (1..=MAX_WIDTH).contains(&self.width)
-            && (1..=MAX_HEIGHT).contains(&self.height)
-            && self.x.checked_add_unsigned(self.width).is_some()
-            && self.y.checked_add_unsigned(self.height).is_some()
-    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Entry {
@@ -137,6 +115,22 @@ impl Snapshot {
                 && e.failures < LIMIT
                 && e.document.is_none_or(|id| !opened.contains(&id))
         })
+    }
+    /// A terminal has no document or command payload. A document entry
+    /// must never be treated as an empty launch by the session adapter.
+    pub fn claim_terminal(
+        &mut self,
+        dir: &Path,
+        app: &Record,
+        role: u64,
+    ) -> io::Result<Option<Entry>> {
+        if self
+            .candidate(app, role, true, &[])
+            .is_none_or(|e| e.document.is_some())
+        {
+            return Ok(None);
+        }
+        self.claim(dir, app, role, true, &[])
     }
     /// Persist the attempt before handing it to the launcher. Even a
     /// process that crashes immediately consumes its retry allowance.

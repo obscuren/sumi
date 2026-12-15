@@ -436,6 +436,13 @@ impl Client {
         }
         Ok(())
     }
+    pub fn restore_before_hello(&mut self, saved: crate::restore::Saved) -> Result<(), Status> {
+        if self.hello || self.live.is_some() || self.saved.is_some() {
+            return Err(sumi_proto::BUSY);
+        }
+        self.saved = Some(saved);
+        Ok(())
+    }
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)
     }

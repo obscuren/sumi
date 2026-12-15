@@ -301,6 +301,7 @@ pub fn run() -> Result<(), Error> {
     let mut serial = None;
     let mut focus = None;
     let mut ready = false;
+    let mut text_input = false;
     let mut visible = false;
     let mut arm_window = true;
     let mut blink = true;
@@ -328,7 +329,9 @@ pub fn run() -> Result<(), Error> {
                     pane.invalidate();
                 }
                 Event::Activity(a) => {
-                    app.activity(&a);
+                    // Mapped windows on another desktop can be restored
+                    // without receiving keyboard focus or a display fence.
+                    visible |= app.activity(&a);
                 }
                 Event::Focus(f) => {
                     if !win.tracks_activity() {
@@ -394,24 +397,28 @@ pub fn run() -> Result<(), Error> {
                         app.opened();
                         visible = true
                     }
-                    if !ready && focus.is_some() {
-                        match win.set_text_input(true) {
-                            Ok(()) => {
-                                connection.register(
-                                    &app,
-                                    Intent::Launch.bit() | Intent::New.bit() | Intent::Quit.bit(),
-                                )?;
-                                arm(connection.handle(), port, APP)?;
-                                ready = true
-                            }
-                            Err(UNAVAILABLE) if win.connected() => (),
-                            Err(e) => return Err(bad(e)),
-                        }
-                    }
                 }
                 Event::Redraw | Event::Discarded(_) => pane.invalidate(),
                 Event::Close => app.close(),
                 _ => (),
+            }
+        }
+        if visible && !ready {
+            connection.register(
+                &app,
+                Intent::Launch.bit()
+                    | Intent::Restore.bit()
+                    | Intent::New.bit()
+                    | Intent::Quit.bit(),
+            )?;
+            arm(connection.handle(), port, APP)?;
+            ready = true
+        }
+        if ready && focus.is_some() && !text_input {
+            match win.set_text_input(true) {
+                Ok(()) => text_input = true,
+                Err(UNAVAILABLE) if win.connected() => (),
+                Err(e) => return Err(bad(e)),
             }
         }
         if receive {
@@ -500,7 +507,12 @@ pub fn run() -> Result<(), Error> {
             }
             APP => {
                 match connection.incoming(deadline_after(WAIT))? {
-                    Incoming::Work(w) => {
+                    Incoming::Work(mut w) => {
+                        if w.intent == Intent::Restore {
+                            // Placement is applied by the window server. A
+                            // restored terminal always uses a fresh shell.
+                            let _state = connection.restore_state(&mut w, deadline_after(WAIT))?;
+                        }
                         if w.intent == Intent::Quit {
                             app.quit()
                         }

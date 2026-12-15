@@ -180,7 +180,9 @@ impl<T> Session<T> {
                 return Err(Refusal::Stale);
             }
             Some(i)
-        } else if profile.multiple && matches!(intent, Intent::Launch | Intent::Direct) {
+        } else if profile.multiple
+            && matches!(intent, Intent::Launch | Intent::Restore | Intent::Direct)
+        {
             None
         } else {
             let mut choices = self

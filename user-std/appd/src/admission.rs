@@ -147,6 +147,37 @@ impl Lease {
             endpoint.ok_or(Error::Invalid)?,
         ))
     }
+    pub fn placement(&self, until: u64) -> Result<crate::checkpoint::Placement, Error> {
+        use sumi_proto::window::placement::{Placement, READ, SIZE};
+        let mut req = self.binding.encode(Header::new(READ));
+        let mut bytes = [0; 16 + SIZE];
+        let info = call(
+            raw(&self.connection),
+            &mut req,
+            &[],
+            &mut bytes,
+            &mut [],
+            until,
+        )?;
+        let h = Header::decode(&bytes[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
+        if info.stamp != self.server
+            || h.ordinal != READ
+            || h.flags != 0
+            || h.status != OK
+            || info.handles != 0
+            || info.bytes as usize != bytes.len()
+        {
+            return Err(Error::AccessDenied);
+        }
+        Placement::decode(&bytes[16..]).map_err(|_| Error::Invalid)
+    }
+    pub fn restore(&self, p: crate::checkpoint::Placement, until: u64) -> Result<(), Error> {
+        use sumi_proto::window::placement::{RESTORE, SIZE};
+        let mut bytes = [0; 52 + SIZE];
+        bytes[..52].copy_from_slice(&self.binding.encode(Header::new(RESTORE)));
+        bytes[52..].copy_from_slice(&p.encode().map_err(|_| Error::Invalid)?);
+        self.update(&mut bytes, RESTORE, until)
+    }
     pub fn scope(&self, rights: u16, until: u64) -> Result<(), Error> {
         let mut req = scope(self.binding, rights).map_err(|_| Error::Invalid)?;
         self.update(&mut req, SCOPE, until)
