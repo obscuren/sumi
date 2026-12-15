@@ -69,13 +69,21 @@ impl Observer {
         if !ready || desk.suspended {
             return None;
         }
-        let active = desk
-            .scene
-            .as_ref()
-            .filter(|s| s.focused)
-            .and_then(|s| s.layers.top())
-            .filter(|l| l.image.geometry.role == 0)
-            .map_or(0, |l| l.image.geometry.owner(l.image.surface));
+        let active =
+            desk.scene
+                .as_ref()
+                .filter(|s| s.focused)
+                .and_then(|s| {
+                    let top = s.layers.top()?.image;
+                    let id = top.geometry.owner(top.surface);
+                    let roots = s.layers.iter().rev().filter(|l| {
+                        l.image.geometry.role == 0 && l.image.geometry.relative.is_none()
+                    });
+                    // A panel popup temporarily holds the keys. Its shell
+                    // owner must never appear in an application subscription.
+                    roots.reduce(|a, b| if b.image.surface == id { b } else { a })
+                })
+                .map_or(0, |l| l.image.surface);
         let next = Workspace {
             generation,
             desktop: desk.desktop(),

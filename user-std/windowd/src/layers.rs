@@ -4,7 +4,7 @@ use crate::state::Image;
 use std::collections::BTreeMap;
 use sumi_proto::{NO_SPACE, Status, screen::Rect};
 
-pub(crate) const CAPACITY: usize = 8;
+pub(crate) const CAPACITY: usize = 9;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Layer {
     pub image: Image,

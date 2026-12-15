@@ -130,6 +130,11 @@ pub(super) fn check(
     let log = format!("screendump {} -f png", dir.join("log.png").display());
     let editor = format!("screendump {} -f png", dir.join("editor.png").display());
     let bar_path = dir.join("bar.ppm");
+    let sumi_png = format!("screendump {} -f png", dir.join("sumi-menu.png").display());
+    let context_png = format!(
+        "screendump {} -f png",
+        dir.join("window-actions.png").display()
+    );
     let bar_png = format!("screendump {} -f png", dir.join("bar.png").display());
     let bar_ppm = format!("screendump {}", bar_path.display());
     let trusted = dir.join("consent.ppm");
@@ -912,7 +917,24 @@ pub(super) fn check(
                 tag: "appd",
                 text: "bar switched to second desktop",
             },
-            Monitor("mouse_move -24 0"),
+            Monitor("mouse_move -90 0"),
+            Pause(110),
+            Monitor("mouse_button 1"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "windowd",
+                text: "size=240x142 serial=1",
+            },
+            Pause(160),
+            Monitor(&sumi_png),
+            Monitor("sendkey esc"),
+            Expect {
+                tag: "windowd",
+                text: "surface dismissed",
+            },
+            Pause(120),
+            Monitor("mouse_move 66 0"),
             Pause(110),
             Monitor("mouse_button 1"),
             Pause(100),
@@ -937,7 +959,18 @@ pub(super) fn check(
                 tag: "appd",
                 text: "bar reactivated window",
             },
-            Monitor("sendkey f4"),
+            Monitor("mouse_button 2"),
+            Pause(100),
+            Monitor("mouse_button 0"),
+            Expect {
+                tag: "windowd",
+                text: "size=240x164 serial=1",
+            },
+            Pause(160),
+            Monitor("sendkey up"),
+            Pause(150),
+            Monitor(&context_png),
+            Monitor("sendkey ret"),
             Expect {
                 tag: "appd",
                 text: "bar jobs retired",

@@ -62,6 +62,7 @@ pub struct Window {
     generation: u64,
     id: u64,
     _session: Option<Owned>,
+    component: bool,
     surface: Owned,
     sender: Stamp,
     tx: u32,
@@ -112,7 +113,9 @@ impl Window {
         }
         let endpoint = end.0;
         std::mem::forget(end);
-        Self::connect(endpoint, title, w, h)
+        let mut win = Self::connect(endpoint, title, w, h)?;
+        win.component = true;
+        Ok(win)
     }
     /// Takes ownership of a reserved endpoint, including on failure.
     pub fn connect(endpoint: Handle, title: &str, w: u32, h: u32) -> Result<Self> {
@@ -183,6 +186,7 @@ impl Window {
             welcome,
             id: created.surface,
             _session: Some(session),
+            component: false,
             surface,
             sender: info.stamp,
             tx: 0,
@@ -210,19 +214,43 @@ impl Window {
         let mut bytes = [0; 512];
         let mut handles = [Handle(0)];
         let n = req.encode(&mut bytes)?;
-        let info = call(
-            endpoint,
-            &mut bytes[..n],
-            &[],
-            &mut buf,
-            &mut handles,
-            deadline_after(TIMEOUT),
-        )
-        .map_err(from_error)?;
+        let info = if self.component {
+            // The component supplies both ends and pays for all queued
+            // data. This session endpoint has exactly one caller.
+            let (a, b) = sumi_rt::channel_create().map_err(from_error)?;
+            let pair = (Owned(a), Owned(b));
+            self.tx = self.tx.checked_add(1).ok_or(BAD_MESSAGE)?;
+            set_txid(&mut bytes, self.tx)?;
+            channel_write(endpoint, &bytes[..n], &[a, b]).map_err(from_error)?;
+            std::mem::forget(pair);
+            wait_one(
+                endpoint,
+                SIG_READABLE | SIG_PEER_CLOSED,
+                deadline_after(TIMEOUT),
+            )
+            .map_err(from_error)?;
+            let mut info = MsgInfo::default();
+            channel_read(endpoint, &mut buf, &mut handles, &mut info).map_err(from_error)?;
+            info
+        } else {
+            call(
+                endpoint,
+                &mut bytes[..n],
+                &[],
+                &mut buf,
+                &mut handles,
+                deadline_after(TIMEOUT),
+            )
+            .map_err(from_error)?
+        };
         let handle = (info.handles == 1).then(|| Owned(handles[0]));
         let msg = &buf[..info.bytes as usize];
         let h = Header::decode(msg)?;
-        if info.stamp != self.sender || h.ordinal != ChildCreated::OP || h.flags != 0 {
+        if self.component && h.txid != self.tx
+            || info.stamp != self.sender
+            || h.ordinal != ChildCreated::OP
+            || h.flags != 0
+        {
             return Err(BAD_MESSAGE);
         }
         if h.status != OK {
@@ -235,6 +263,7 @@ impl Window {
             welcome: self.welcome.clone(),
             id: created.surface,
             _session: None,
+            component: false,
             surface,
             sender: info.stamp,
             tx: 0,

@@ -25,6 +25,50 @@ fn hostile_titles_are_one_bounded_label_and_long_names_do_not_cover_the_clock() 
     .unwrap();
 }
 
+#[test]
+fn minimize_is_reversed_by_activation_and_not_a_resize_of_a_parked_window() {
+    let mut bar = model(3);
+    bar.items.iter_mut().find(|i| i.id == 3).unwrap().state = MINIMIZED;
+    let m = Menu::open(&bar, Target::Window(3)).unwrap();
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, ACTIVATE, 0)));
+    assert!(
+        m.rows
+            .iter()
+            .all(|(_, q)| !matches!(q, Action::Manage(op) if op.operation==SET_STATE))
+    );
+}
+
+#[test]
+fn menus_only_act_on_live_windows_and_matching_clicks() {
+    let mut bar = model(3);
+    let mut m = Menu::open(&bar, Target::Window(3)).unwrap();
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, SET_STATE, MINIMIZED)));
+    assert!(m.click(&bar, 40, 33, true).is_none());
+    assert!(m.click(&bar, 40, 55, false).is_none());
+    m.step(-1);
+    assert_eq!(m.choose(&bar), Some(bar.manage(3, CLOSE, 0)));
+    bar.items.retain(|i| i.id != 3);
+    assert_eq!(m.choose(&bar), None);
+    assert!(Menu::open(&bar, Target::Window(3)).is_none());
+}
+#[test]
+fn start_menu_supports_empty_desktops_and_bounded_scrolling() {
+    for n in [0, 8] {
+        let bar = model(n);
+        let mut m = Menu::open(&bar, Target::Start).unwrap();
+        assert_eq!(m.choose(&bar), Some(bar.manage(0, SWITCH, 1)));
+        assert!(m.height() * Menu::WIDTH <= 64 * 1024);
+        m.step(-1);
+        assert!(m.selected >= m.offset && m.selected < m.offset + Menu::ROWS);
+        if n > 0 {
+            assert_eq!(m.choose(&bar), Some(bar.manage(8, ACTIVATE, 0)));
+        }
+        let mut pixels = vec![0; (m.height() * Menu::WIDTH) as usize];
+        m.paint(&mut pixels, &mut Default::default(), &Default::default())
+            .unwrap();
+        assert!(pixels.iter().any(|&p| p != pixels[0]));
+    }
+}
 fn model(n: u64) -> Bar {
     let mut bar = Bar::new(1);
     bar.workspace(Workspace {
@@ -39,7 +83,7 @@ fn model(n: u64) -> Bar {
         .map(|id| Item {
             id,
             desktop: if id == 2 { 1 } else { 2 },
-            state: 0,
+            state: sumi_proto::window::NORMAL,
             title: Some(format!("Document {id}")),
             x: 0,
             y: 0,

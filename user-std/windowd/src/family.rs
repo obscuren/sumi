@@ -3,6 +3,7 @@
 use crate::state::Geometry;
 use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, window::*};
 pub const ROOT_LIMIT: u64 = 1 << 43;
+pub const PANEL_POPUP_PAGES: u64 = 64;
 const CHILD: u64 = 1 << 60;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Relative {
@@ -28,6 +29,16 @@ pub fn attach(
     }
     let mut check = [0; 256];
     req.encode(&mut check)?;
+    let panel = g.role == desktop::PANEL;
+    if g.role != 0
+        && (!panel
+            || req.role != POPUP
+            || req.y != 0
+            || req.height > g.content.y
+            || u64::from(req.width) * u64::from(req.height) > PANEL_POPUP_PAGES * 1024)
+    {
+        return Err(NO_SPACE);
+    }
     let mut aux = Geometry::new(screen, req.width, req.height)?;
     if (aux.content.w, aux.content.h) != (req.width, req.height) {
         return Err(NO_SPACE);
@@ -50,6 +61,9 @@ pub fn attach(
         .y
         .saturating_add(req.y)
         .clamp(y, screen.1 - r.h - x);
+    if panel {
+        r.y = g.content.y - r.h;
+    }
     Ok((CHILD | (root << 16) | u64::from(seq), aux))
 }
 impl Geometry {

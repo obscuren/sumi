@@ -2,6 +2,52 @@ use crate::observe::*;
 use crate::tests::interaction::mapped;
 use sumi_proto::window::desktop::*;
 #[test]
+fn panel_menu_takes_keys_but_never_becomes_an_observed_application() {
+    use sumi_proto::window::{CreateChild, POPUP, admission::Component};
+    let (mut d, l) = super::interaction::map_with_policy(true);
+    let mut o = observer();
+    o.grants.operations = 1 << SWITCH;
+    o.query(&d, 1, &sub()).unwrap();
+    let out = (l.width, l.height);
+    let g = crate::budget::initial(Component::Panel, out, (160, 30)).unwrap();
+    let (id, child) = crate::family::attach(
+        10,
+        g,
+        1,
+        &CreateChild {
+            parent: 10,
+            role: POPUP,
+            modal: false,
+            x: 4,
+            y: 0,
+            width: 240,
+            height: 160,
+            title: "Sumi".into(),
+        },
+        out,
+    )
+    .unwrap();
+    for (surface, geometry) in [(10, g), (id, child)] {
+        let r = geometry.content;
+        d.publish(
+            &l,
+            crate::state::Image {
+                surface,
+                geometry,
+                commit: 1,
+            },
+            "shell",
+            vec![0; (r.w * r.h) as usize],
+        )
+        .unwrap();
+    }
+    assert!(d.focused(id));
+    assert_eq!(o.workspace(&d, 1, true).unwrap().active, 9);
+    d.remove_surface(10);
+    assert!(d.focused(9));
+    assert!(!d.store.contains_key(&id));
+}
+#[test]
 fn subscriptions_disclose_active_root_only_with_unrestricted_switch_authority() {
     let (mut d, l) = super::interaction::map_with_policy(true);
     let mut o = observer();

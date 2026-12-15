@@ -2,7 +2,9 @@
 //! sufficient for drawing, observing and making window management requests.
 #[cfg(target_os = "sumi")]
 pub mod guest;
+mod menu;
 mod paint;
+pub use menu::Menu;
 #[cfg(test)]
 mod tests;
 

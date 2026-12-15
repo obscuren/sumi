@@ -4,6 +4,27 @@ use crate::{
     state::{Geometry, Image},
 };
 use sumi_proto::window::*;
+#[test]
+fn only_the_panel_may_anchor_a_bounded_popup_above_its_own_edge() {
+    use crate::budget;
+    use sumi_proto::window::admission::Component;
+    let out = (1280, 800);
+    let g = budget::initial(Component::Panel, out, (160, 30)).unwrap();
+    let mut c = child(POPUP);
+    c.x = 4;
+    c.y = 0;
+    let (_, menu) = attach(9, g, 1, &c, out).unwrap();
+    assert_eq!((menu.content.x, menu.content.y + menu.content.h), (4, 770));
+    c.role = DIALOG;
+    assert!(attach(9, g, 1, &c, out).is_err());
+    c.role = POPUP;
+    c.width = 480;
+    c.height = 300;
+    assert!(attach(9, g, 1, &c, out).is_err());
+    let tray = budget::initial(Component::Tray, out, (160, 30)).unwrap();
+    assert!(attach(9, tray, 1, &child(POPUP), out).is_err());
+}
+
 fn child(role: u8) -> CreateChild {
     CreateChild {
         parent: 9,

@@ -71,6 +71,56 @@ impl Brush<'_, '_> {
         })
     }
 }
+
+impl Menu {
+    pub fn paint(&self, pixels: &mut [u32], text: &mut Text, theme: &Theme) -> Result<(), Error> {
+        let w = Self::WIDTH;
+        let h = self.height();
+        let canvas =
+            Canvas::new(pixels, w, h, w as usize, 1, Format::Opaque).map_err(|_| Error::Mask)?;
+        let mut b = Brush {
+            canvas,
+            text,
+            theme,
+        };
+        b.field(Rect::new(0, 0, w, h), false, false);
+        let rgb = Color::rgb;
+        b.canvas
+            .mask((10, 6), 16, 16, 16, &ENSO, rgb(theme.ink))
+            .map_err(|_| Error::Mask)?;
+        b.canvas.fill(Rect::new(24, 20, 2, 2), rgb(theme.seal));
+        b.label(
+            Rect::new(34, 3, w - 61, 22),
+            &self.heading,
+            true,
+            false,
+            false,
+        )?;
+        b.canvas
+            .fill(Rect::new(5, 25, w - 10, 1), rgb(theme.shadow));
+        b.canvas.fill(Rect::new(5, 26, w - 10, 1), rgb(theme.light));
+        for (i, (s, _)) in self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(Self::ROWS)
+        {
+            let y = 28 + 22 * (i - self.offset) as i32;
+            let highlight = i == self.selected;
+            if highlight {
+                b.canvas.fill(Rect::new(4, y, w - 8, 22), rgb(theme.ink));
+            }
+            b.label(Rect::new(13, y, w - 30, 22), s, false, false, highlight)?;
+        }
+        if self.rows.len() > Self::ROWS {
+            let y = 28 + ((h - 54) as usize * self.offset / (self.rows.len() - Self::ROWS)) as i32;
+            b.canvas
+                .fill(Rect::new(w as i32 - 7, y, 3, 22), rgb(theme.seal));
+        }
+        Ok(())
+    }
+}
 impl Bar {
     pub fn paint(
         &self,

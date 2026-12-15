@@ -156,6 +156,24 @@ allocation was removed. Focused tests passed (471 root, 358 desktop,
 91 default window server), as did strict desktop Clippy and both Sumi
 builds. Popup menus and menu-driven actions follow in B2b.
 
+### B2b evidence
+
+An actual panel release authorises one popup for two seconds. A popup
+uses a client-owned pair, a separate surface and a maximum of 64 pages
+of retained pixels. Reassigning 32 pages each from the launcher and
+switcher keeps the shell total at 384. Its key focus leaves the active
+application identity intact. Escape, an outside press, seat loss or
+parent loss retires the popup. Menu actions refer to live stable IDs.
+Restore activates a minimised window. It does not resize a parked one.
+
+Both guest sizes passed, including a Sumi menu on an empty workspace,
+Escape dismissal, window context menu and keyboard polite close. The
+large run also contains the correction for restoring a minimised window.
+Captures are sumi-menu.png and window-actions.png. Host counts were
+471 root, 363 desktop and 93 default server checks. Clippy and release
+builds passed. Long titles are clipped at a grapheme boundary. Full
+title disclosure and program destinations still need follow-up.
+
 ## C. Attention and automation
 
 1. [ ] Implement scoped notices, quiet mode, bounded history, replacement,

@@ -262,7 +262,7 @@ impl Desk {
                 scene.menu = None;
                 scene.focused = true;
             }
-            if empty && g.takes_keys() {
+            if empty && g.takes_keys() && g.relative.is_none() {
                 let r = image.geometry.outer();
                 scene.x = r.x + r.w / 2;
                 scene.y = r.y + 12;

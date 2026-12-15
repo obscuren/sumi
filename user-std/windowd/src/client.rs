@@ -252,6 +252,8 @@ impl Live {
 pub struct Client {
     component: Option<Component>,
     supplied: Option<(Owned, Owned)>,
+    panel_click_until: u64,
+    panel_child: bool,
     pool: crate::budget::Copies,
     pub observer: crate::observe::Observer,
     pub binding: Binding,
@@ -317,6 +319,8 @@ impl Client {
         let client = Self {
             component: None,
             supplied: None,
+            panel_click_until: 0,
+            panel_child: false,
             pool,
             id: binding.launch,
             child: None,
@@ -441,8 +445,10 @@ impl Client {
         WAIT_FOREVER
     }
     fn install(&mut self, g: Geometry, title: String, seat: &SeatState) -> Result<Owned, Status> {
-        let (end, peer) = if let Some(profile) = self.component {
+        if let Some(profile) = self.component {
             crate::budget::check(profile, g)?;
+        }
+        let (end, peer) = if self.panel_child || self.component.is_some() {
             let (a, b) = self.supplied.take().ok_or(BAD_MESSAGE)?;
             wait_async(a.0, SIG_READABLE | SIG_PEER_CLOSED, self.port, self.key + 1)
                 .map_err(from_error)?;
@@ -498,6 +504,7 @@ impl Client {
         msg: &[u8],
         l: &AttachedDesktop,
         seat: &SeatState,
+        supplied: Option<(Owned, Owned)>,
     ) -> Result<(Vec<u8>, Option<Owned>), Status> {
         let mut endpoint = None;
         let mut bytes = match h.ordinal {
@@ -509,7 +516,10 @@ impl Client {
                     {
                         return Err(UNSUPPORTED);
                     }
-                    welcome.features &= !(FEATURE_FULLSCREEN | FEATURE_FAMILY | FEATURE_SHAPE);
+                    welcome.features &= !(FEATURE_FULLSCREEN | FEATURE_SHAPE);
+                    if self.component != Some(Component::Panel) {
+                        welcome.features &= !FEATURE_FAMILY;
+                    }
                 }
                 self.hello = true;
                 self.features = welcome.features;
@@ -517,10 +527,20 @@ impl Client {
             }
             CreateChild::OP if self.hello && self.features & FEATURE_FAMILY != 0 => {
                 let req = CreateChild::decode(msg)?;
+                let panel = self.component == Some(Component::Panel);
+                if panel
+                    && (supplied.is_none()
+                        || req.role != POPUP
+                        || clock_get() >= self.panel_click_until)
+                {
+                    return Err(sumi_proto::UNAVAILABLE);
+                }
                 let parent = self
                     .live
                     .as_ref()
-                    .filter(|s| s.mapped && !s.closing && !s.covered && s.focused && seat.enabled)
+                    .filter(|s| {
+                        s.mapped && !s.closing && !s.covered && (s.focused || panel) && seat.enabled
+                    })
                     .ok_or(sumi_proto::UNAVAILABLE)?;
                 if self.child.is_some() {
                     return Err(BUSY);
@@ -536,6 +556,8 @@ impl Client {
                 let mut child = Box::new(Client {
                     component: None,
                     supplied: None,
+                    panel_click_until: 0,
+                    panel_child: false,
                     pool: self.pool.clone(),
                     binding: self.binding,
                     id,
@@ -554,6 +576,11 @@ impl Client {
                     features: self.features & (FEATURE_ALPHA | FEATURE_INPUT),
                     live: None,
                 });
+                if panel {
+                    child.supplied = supplied;
+                    child.panel_child = true;
+                    self.panel_click_until = 0;
+                }
                 endpoint = Some(child.install(g, req.title, seat)?);
                 self.sequence = seq;
                 self.child = Some(child);
@@ -642,7 +669,13 @@ impl Client {
             }
         } else if session {
             let result = if given.is_empty() {
-                self.bootstrap(h, msg, l, seat)
+                self.bootstrap(h, msg, l, seat, None)
+            } else if given.len() == 2
+                && h.ordinal == CreateChild::OP
+                && self.component == Some(Component::Panel)
+            {
+                let partner = given.pop().unwrap();
+                self.bootstrap(h, msg, l, seat, Some((given.pop().unwrap(), partner)))
             } else {
                 Err(BAD_MESSAGE)
             };
@@ -886,6 +919,18 @@ impl Client {
                         s.lost = true;
                         continue;
                     }
+                    if self.component == Some(Component::Panel)
+                        && events.iter().any(|e| {
+                            e.kind == BUTTON
+                                && e.value == 0
+                                && e.position.is_some_and(|(x, y)| {
+                                    (x as u32) < s.state.geometry.content.w
+                                        && (y as u32) < s.state.geometry.content.h
+                                })
+                        })
+                    {
+                        self.panel_click_until = deadline_after(2_000_000_000);
+                    }
                     let epoch = s.input_epoch;
                     let (edits, gesture) = if self.features & FEATURE_INPUT != 0 && s.focused {
                         (
@@ -910,6 +955,10 @@ impl Client {
         Ok(())
     }
     pub fn state(&mut self, state: &SeatState) -> Result<(), Error> {
+        self.panel_click_until = 0;
+        if self.panel_child {
+            return Err(Error::PeerClosed);
+        }
         if let Some(s) = &mut self.live {
             s.discard(HIDDEN)?;
             s.focus(state.enabled && s.focused)?;

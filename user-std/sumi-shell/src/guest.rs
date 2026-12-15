@@ -1,6 +1,14 @@
 //! A passive surface with its own dispatcher. Input and redraws share
 //! one port. A permission change, display loss or peer death ends the job.
 use super::*;
+mod popup;
+use popup::Popup;
+fn manage(w: &mut Window, q: &Manage) -> Result<()> {
+    match w.manage(q) {
+        Ok(()) | Err(sumi_proto::UNAVAILABLE | sumi_proto::BUSY) => Ok(()),
+        Err(s) => Err(s),
+    }
+}
 use sumi_gfx::{appearance::Appearance, text::Text};
 use sumi_proto::{
     from_error,
@@ -60,6 +68,8 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     let mut dirty = true;
     let mut armed = false;
     let mut minute = None;
+    let mut popup: Option<Popup> = None;
+    let mut key = 1u64;
     let mut have_workspace = false;
     let port = port_create().map_err(from_error)?;
     w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
@@ -110,12 +120,29 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                         if e.value == 1 {
                             bar.press(hit, e.code);
                         }
-                        if e.value == 0
-                            && let Some(Action::Manage(q)) = bar.release(hit, e.code)
-                        {
-                            match w.manage(&q) {
-                                Ok(()) | Err(sumi_proto::UNAVAILABLE | sumi_proto::BUSY) => (),
-                                Err(s) => return Err(s),
+                        if e.value == 0 {
+                            match bar.release(hit, e.code) {
+                                Some(Action::Manage(q)) => manage(&mut w, &q)?,
+                                Some(Action::Menu(t)) if popup.is_none() => {
+                                    let Some(m) = Menu::open(&bar, t) else {
+                                        continue;
+                                    };
+                                    let Some(p) = displayed.parts.iter().find(|p| p.target == t)
+                                    else {
+                                        continue;
+                                    };
+                                    key = key.checked_add(1).ok_or(BAD_MESSAGE)?;
+                                    match Popup::open(&mut w, m, p.rect.x as u32, key) {
+                                        Ok(win) => popup = Some(win),
+                                        Err(
+                                            sumi_proto::UNAVAILABLE
+                                            | sumi_proto::BUSY
+                                            | sumi_proto::NO_SPACE,
+                                        ) => (),
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                                _ => (),
                             }
                         }
                         dirty = true;
@@ -150,6 +177,23 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 return Ok(());
             }
             app.default_action(&e)
+        }
+        if let Some(p) = &mut popup {
+            let action = match p.pump(&bar, &mut text, &style.theme, port) {
+                Ok(result) => result,
+                Err(s) if s == from_error(Error::PeerClosed) || s == sumi_proto::UNAVAILABLE => {
+                    Some(Action::Redraw)
+                }
+                Err(s) => return Err(s),
+            };
+            if let Some(action) = action {
+                popup.take().unwrap().dismiss();
+                if let Action::Manage(q) = action {
+                    manage(&mut w, &q)?;
+                }
+                dirty = true;
+                continue;
+            }
         }
         let now = time.now();
         if minute != Some(now.div_euclid(60)) {
@@ -193,6 +237,13 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
         let deadline = deadline_after((60 - now.rem_euclid(60)) as u64 * SECOND);
         match port_wait(port, deadline) {
             Ok(p) if p.key == 1 => armed = false,
+            Ok(p) if (2..=key).contains(&p.key) => {
+                if let Some(active) = &mut popup
+                    && active.key == p.key
+                {
+                    active.armed = false;
+                }
+            }
             Err(Error::TimedOut) => (),
             Err(e) => return Err(from_error(e)),
             _ => return Err(BAD_MESSAGE),

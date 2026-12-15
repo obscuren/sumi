@@ -23,8 +23,8 @@ pub fn pages(c: Component) -> u64 {
     match c {
         Component::Panel => 80,
         Component::Tray => 16,
-        Component::Launcher => 192,
-        Component::Switcher => 96,
+        Component::Launcher => 160,
+        Component::Switcher => 64,
     }
 }
 pub fn grants(c: Component) -> Grants {
@@ -54,7 +54,7 @@ pub fn grants(c: Component) -> Grants {
     g
 }
 /// Even before the first map the small root can never be a normal
-/// window. It cannot have a title plane, children or a fullscreen mode.
+/// window. It cannot have a title plane or a fullscreen mode. A panel popup is charged separately.
 pub fn check(c: Component, g: Geometry) -> Result<(), Status> {
     let r = g.content;
     if !grants(c).role(g.role)
@@ -85,7 +85,8 @@ pub fn initial(c: Component, output: (u32, u32), size: (u32, u32)) -> Result<Geo
     g.role = match c {
         Component::Panel if (16..=96).contains(&ch) && ch <= h.saturating_sub(132) => PANEL,
         Component::Panel => return Err(NO_SPACE),
-        Component::Tray => TRAY,
+        Component::Tray if cw >= 160 && (16..=96).contains(&ch) => TRAY,
+        Component::Tray => return Err(NO_SPACE),
         _ => OVERLAY,
     };
     g.content = sumi_proto::screen::Rect {
@@ -176,10 +177,10 @@ mod tests {
         }
         assert_eq!(live.len(), SLOTS);
         assert_eq!(
-            Component::ALL.into_iter().map(pages).sum::<u64>(),
+            Component::ALL.into_iter().map(pages).sum::<u64>() + crate::family::PANEL_POPUP_PAGES,
             SHELL_PAGES
         );
-        assert_eq!(SLOTS + CLIENTS, crate::layers::CAPACITY);
+        assert_eq!(SLOTS + CLIENTS + 1, crate::layers::CAPACITY);
         live.remove(2);
         assert_eq!(
             limits.component(live.iter().copied(), Component::Panel),
