@@ -296,6 +296,11 @@ mod program {
             let Some(deadline) = commit
                 .into_iter()
                 .chain(k.copies.deadline())
+                .chain(k.conns.values().filter_map(|c| {
+                    c.recovery
+                        .as_ref()
+                        .map(|s| s.touched.saturating_add(300_000_000_000))
+                }))
                 .chain(Some(self.next_history))
                 .min()
             else {
@@ -590,7 +595,16 @@ mod program {
             if stopping {
                 return close(&mut k, &mut server);
             }
-            k.copies.expire(clock_get());
+            let now_mono = clock_get();
+            k.copies.expire(now_mono);
+            for c in k.conns.values_mut() {
+                if c.recovery
+                    .as_ref()
+                    .is_some_and(|s| now_mono.saturating_sub(s.touched) >= 300_000_000_000)
+                {
+                    c.recovery = None;
+                }
+            }
             // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
             // only if anything changed), shared by every `SYNC` drained.
             let syncs = std::mem::take(&mut k.syncs);

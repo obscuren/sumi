@@ -8,7 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-pub use history::{FileVersion, point_name};
+pub use history::{FileVersion, HistoryPin, point_name};
 use sumi_proto::dir::watch as w;
 
 use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId, VolumeKind};

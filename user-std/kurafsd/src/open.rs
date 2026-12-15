@@ -69,6 +69,9 @@ pub struct Conn {
     /// Descended from the storage capability provisioned for accountd.
     pub permit: Option<Box<sumi_kurafs_serve::Approval>>,
     pub account: bool,
+    /// Only the namespace opener can start personal recovery.
+    pub opener: Option<(u64, u64)>,
+    pub recovery: Option<sumi_kurafs_serve::HistoryPin>,
     pub _pin: Option<sumi_kurafs::SnapshotReader>,
     pub access: dir::Access,
     pub who: Who,
@@ -86,6 +89,8 @@ impl Conn {
         Conn {
             at,
             permit: None,
+            opener: None,
+            recovery: None,
             account: false,
             _pin: None,
             access: dir::Access::Normal,
@@ -270,6 +275,8 @@ pub fn open<D: Disk>(
         Conn {
             at: At::Tree(opened.node),
             permit: None,
+            opener: open.on_behalf_of.map(|s| (s.pid, s.app)),
+            recovery: None,
             _pin: fs.pin(opened.node)?,
             account,
             access,
@@ -425,6 +432,8 @@ mod tests {
         let conn = |at, kind| Conn {
             at: At::Tree(at),
             permit: None,
+            opener: None,
+            recovery: None,
             account: false,
             _pin: None,
             access: Default::default(),
@@ -629,6 +638,9 @@ mod tests {
         )
         .unwrap();
         open_on(&mut fs, &mut c, Some(2), 3, "note", 0, None).unwrap();
+        assert_eq!(c[&2].opener, Some((st.pid, st.app)));
+        assert!(c[&2].recovery.is_none());
+        assert_eq!(c[&3].opener, None);
         c.remove(&2);
         assert!(
             fs.pool_mut()

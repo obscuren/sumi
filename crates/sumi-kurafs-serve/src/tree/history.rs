@@ -43,6 +43,8 @@ pub struct FileVersion {
     pub identity: [u8; 16],
 }
 
+mod recovery;
+pub use recovery::HistoryPin;
 enum State<T> {
     Missing,
     Hidden,
@@ -77,7 +79,12 @@ impl<D: Disk> Fs<D> {
     /// Inodes have no parent pointer. Recover the current relative path
     /// with a bounded stack of directory cookies. A renamed open directory
     /// therefore never reuses authority at its old path.
-    pub(super) fn entry_path(&mut self, v: VolId, dir: ObjId, who: &Who) -> Result<Vec<Vec<u8>>, Status> {
+    pub(super) fn entry_path(
+        &mut self,
+        v: VolId,
+        dir: ObjId,
+        who: &Who,
+    ) -> Result<Vec<Vec<u8>>, Status> {
         if self.volume_kind(v)?.0 == VolumeKind::Service {
             return Err(NOT_FOUND);
         }

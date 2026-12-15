@@ -617,6 +617,7 @@ impl Handler for Kurafsd {
                     header.ordinal,
                     kura::MANAGE
                         | kura::VERSIONS
+                        | kura::recovery::BROWSE
                         | kura::NOTICE
                         | dir::watch::WATCH
                         | dir::publish::PUBLISH
@@ -742,11 +743,46 @@ impl Handler for Kurafsd {
                 result.unwrap_or_else(|s| Some(Reply::status(&header, s)))
             }
             (Ok(()), At::Tree(node))
-                if matches!(header.ordinal, kura::MANAGE | kura::VERSIONS | kura::NOTICE) =>
+                if matches!(
+                    header.ordinal,
+                    kura::MANAGE | kura::VERSIONS | kura::recovery::BROWSE | kura::NOTICE
+                ) =>
             {
                 let r = (|| {
                     if !handles.is_empty() || header.txid == 0 || info.stamp.pid == 0 {
                         return Err(BAD_MESSAGE);
+                    }
+                    if header.ordinal == kura::recovery::BROWSE {
+                        use kura::recovery::{Browse, SELECT, WIRE};
+                        if c.access != dir::Access::Normal
+                            || c.kind != kind::DIR
+                            || Who::from_stamp(&info.stamp) != c.who
+                            || c.opener != Some((info.stamp.pid, info.stamp.app))
+                        {
+                            return Err(denied());
+                        }
+                        let q = Browse::decode(msg)?;
+                        let pid = info.stamp.pid;
+                        if c.recovery.as_ref().is_some_and(|s| s.pid != pid) {
+                            return Err(denied());
+                        }
+                        if q.action == SELECT {
+                            let mut total = 0;
+                            let mut own = 0;
+                            for s in self.conns.values().filter_map(|c| c.recovery.as_ref()) {
+                                total += 1;
+                                own += usize::from(s.who.uid == c.who.uid);
+                            }
+                            if total >= 64 || own >= 8 {
+                                return Err(sumi_proto::BUSY);
+                            }
+                        }
+                        let response = self.fs.browse(node, &c.who, &q, &mut c.recovery)?;
+                        if let Some(s) = c.recovery.as_mut() {
+                            s.pid = pid;
+                            s.touched = sumi_rt::clock_get();
+                        }
+                        return Ok(reply_with(&header, WIRE, |b| response.encode(b)));
                     }
                     if header.ordinal == kura::VERSIONS {
                         let q = kura::Versions::decode(msg)?;

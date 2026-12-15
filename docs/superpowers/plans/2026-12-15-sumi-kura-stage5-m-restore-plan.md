@@ -50,21 +50,21 @@ All guest demonstrations are automated. No manual testing by the owner.
 
 ## M.2 · History and tree comparison
 
-- [ ] Introduce `user-std/sumi-recovery` in the workspace and host
+- [x] Introduce `user-std/sumi-recovery` in the workspace and host
   default members. Define typed paths, visible states, selection lifetime,
   pages, cancellation and errors. Test with an in-memory transport before
   wiring the scoped Sumi connection. No terminal or Files dependency.
-- [ ] Extend `crates/sumi-proto/src/kura.rs` and codec tests with a
+- [x] Extend `crates/sumi-proto/src/kura.rs` and codec tests with a
   versioned recovery query for `VERSIONS`. Preserve the old query. Supply
   exact snapshot time, authorised labels, stable identity, kind, visible
   grouping and continuation. Reject malformed, oversized and forged calls
   in `user-std/kurafsd/src/conn.rs`.
-- [ ] Reuse `crates/sumi-kurafs-serve/src/tree/history.rs` and saved
+- [x] Reuse `crates/sumi-kurafs-serve/src/tree/history.rs` and saved
   opens in `user-std/kurafsd/src/open.rs`. Resolve the surviving anchor,
   validate the suffix from the saved root and bind a reader in the same
   turn. Exercise scoped views, token expiry, pin limits, peer loss and
   drop versus trim. Check the existing copy-back and versions regressions.
-- [ ] Implement a cancellable iterative two-sided walk with a bounded
+- [x] Implement a cancellable iterative two-sided walk with a bounded
   stack, resumable pages and exact-name lookups. Keep saves selectable
   when a parent stat did not change. Check child permissions before
   producing comparisons. Instrument reads for a large sparse tree.
@@ -72,6 +72,26 @@ All guest demonstrations are automated. No manual testing by the owner.
 **Exit** — show a deleted grandchild and a deep-only change through the
 library without eager file reads. An inaccessible save and an invented
 ID have the same externally visible unavailable result.
+
+**16 December 2026 · verification**
+
+Added `sumi-recovery` and a separate versioned `BROWSE` query on
+the directory connection. The server selects a saved view and pins
+the exact GUID in one turn. One pin per connection, eight per UID,
+64 per daemon and five minutes of inactivity bound the session. A
+new request rechecks the opener, current anchor path and historical
+permissions. A close drops the reader. A read carries at most 16 KiB.
+
+A failing client and server test preceded implementation. The release
+candidate passed 83 serving, 117 protocol, 13 daemon and two library
+tests. These cover inaccessible ancestors including UID 0, missing
+parents, gaps, stale cursors, direct IDs, active and dropped pins,
+malformed requests, files with the same parent metadata and a deep
+change with zero initial payload reads. Runtime selection, expiry and
+peer death are also part of M.7. The first target build caught an
+ordinal collision with directory watches. Browse now uses 0x1125
+with a regression assertion. Strict host Clippy passed for serving
+and the library.
 
 ## M.3 · Interactive browser, previews and diffs
 

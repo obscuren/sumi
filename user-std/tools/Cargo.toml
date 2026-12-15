@@ -238,6 +238,7 @@ test = false
 bench = false
 
 [dependencies]
+sumi-recovery = { path = "../sumi-recovery" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-args = { path = "../sumi-args" }
 # `bootlog`: the log's records (`LogRecord`) and the log screen's own row (plan 7e ruling L18).

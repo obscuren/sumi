@@ -32,6 +32,107 @@ fn home(fs: &mut Fs<SimDisk>) -> Node {
 }
 
 #[test]
+fn recovery_with_deleted_ancestors_gaps_and_pins() {
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    fs.mkdir(h, "d", 0o700, &test(), NOW).unwrap();
+    let d = fs.lookup(h, "d", &test()).unwrap();
+    fs.mkdir(d, "sub", 0o700, &test(), NOW).unwrap();
+    let sub = fs.lookup(d, "sub", &test()).unwrap();
+    let f = put(&mut fs, sub, "leaf", &test(), b"one").unwrap();
+    let (a, _) = point(&mut fs, 21);
+    point(&mut fs, 22);
+    fs.rename(sub, "leaf", "away", &test(), NOW).unwrap();
+    point(&mut fs, 23);
+    fs.rename(sub, "away", "leaf", &test(), NOW).unwrap();
+    let (latest, _) = point(&mut fs, 24);
+    fs.write(f, 0, b"two", NOW).unwrap();
+    point(&mut fs, 25);
+    fs.unlink(sub, "leaf", &test(), NOW).unwrap();
+    fs.unlink(d, "sub", &test(), NOW).unwrap();
+    fs.unlink(h, "d", &test(), NOW).unwrap();
+    fs.commit(NOW).unwrap();
+    let mut q = Browse::history("d/sub/leaf");
+    let mut pin = None;
+    let mut rows = std::vec::Vec::new();
+    loop {
+        let r = fs.browse(h, &test(), &q, &mut pin).unwrap();
+        assert!(r.live.is_none());
+        rows.push(r.saved.unwrap());
+        if r.next == 0 {
+            break;
+        }
+        q.cursor = r.next;
+    }
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].id, latest.guid);
+    assert_eq!(rows[1].item, rows[2].item);
+    assert!(rows[2].gap);
+    assert!(!rows[3].gap);
+    assert_eq!(rows[3].label, "minute");
+    q.cursor = 0;
+    q.action = SELECT;
+    q.id = a.guid;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    assert_eq!(
+        fs.pool_mut().remove_snapshot(a, 501, [17; 16], NOW),
+        Err(sumi_kurafs::Error::Busy)
+    );
+    q.action = READ;
+    assert_eq!(fs.browse(h, &test(), &q, &mut pin).unwrap().data, b"one");
+    q.id = [255; 16];
+    assert_eq!(
+        fs.browse(h, &test(), &q, &mut pin).unwrap_err(),
+        sumi_proto::NOT_FOUND
+    );
+    drop(pin);
+    fs.pool_mut()
+        .remove_snapshot(a, 501, [17; 16], NOW)
+        .unwrap();
+}
+
+#[test]
+fn historical_search_and_stale_continuation() {
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    fs.mkdir(h, "d", 0o700, &test(), NOW).unwrap();
+    let d = fs.lookup(h, "d", &test()).unwrap();
+    put(&mut fs, d, "f", &test(), b"one").unwrap();
+    let (a, _) = point(&mut fs, 21);
+    fs.set_mode(h, "d", 0o600, &test(), NOW).unwrap();
+    let (hidden, _) = point(&mut fs, 22);
+    fs.set_mode(h, "d", 0o700, &test(), NOW).unwrap();
+    point(&mut fs, 23);
+    let mut pin = None;
+    let mut q = Browse::history("d/f");
+    let r = fs.browse(h, &test(), &q, &mut pin).unwrap();
+    assert!(r.live.is_some());
+    assert_ne!(r.next, 0);
+    q.cursor = r.next;
+    let other = fs.browse(h, &test(), &q, &mut pin).unwrap();
+    assert_eq!(other.next, 0);
+    let member = other.saved.unwrap();
+    assert_eq!(member.id, a.guid);
+    assert!(!member.gap);
+    point(&mut fs, 24);
+    assert_eq!(fs.browse(h, &test(), &q, &mut pin).unwrap_err(), BUSY);
+    q.cursor = 0;
+    q.action = SELECT;
+    for id in [hidden.guid, [9; 16]] {
+        q.id = id;
+        assert_eq!(
+            fs.browse(h, &test(), &q, &mut pin).unwrap_err(),
+            sumi_proto::NOT_FOUND
+        );
+    }
+    q.id = a.guid;
+    assert!(fs.browse(h, &root(), &q, &mut pin).is_err());
+    assert!(pin.is_none());
+}
+
+#[test]
 fn deleted_file_rename_gaps_identity_and_permissions() {
     let mut fs = world().fs;
     let h = home(&mut fs);
