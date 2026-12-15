@@ -114,6 +114,25 @@ and the library.
 **Exit** — both terminal paths show the selected saved bytes, saved-to-live
 diff and mode-specific folder preview. Repeated navigation stays bounded.
 
+**16 December 2026 · verification**
+
+The read-only `kura restore PATH` frontend uses the Sumi standard
+library job terminal (GetModes, SetModes, resize events, timed input)
+and an alternate-screen guard. Its host tests use the same terminal
+grid as the desktop. Four library and four command tests passed,
+including control and bidi escaping, binary offsets, split keys, small
+screens, confirmation defaults, multi-hunk ranges and final newlines.
+The client and server passed strict Clippy.
+
+A disposable instrumented login image ran the command from Fude on
+console 2. A test-only probe checked the frame contained the original
+saved bytes, then D showed the changed line with a plus sign. Q exited
+zero and the next shell command printed `shell-ok`. Guest elapsed 15.4 s.
+An earlier probe tried the restricted system log. The passing run used
+the guest checker instead. No production frame logging was added. The
+desktop session, forced termination and write confirmations are exercised
+as part of integrated M.7 qualification.
+
 ## M.4 · Files, publication and undo
 
 - [ ] Write an independent before/after model in `crates/sumi-kurafs/src/tests`.

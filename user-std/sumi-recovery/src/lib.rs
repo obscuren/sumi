@@ -5,6 +5,7 @@ pub use sumi_proto::{
     Status,
     kura::recovery::{Browse, CHUNK, Found, Item, Member},
 };
+pub mod text;
 pub type Id = [u8; 16];
 pub type Result<T> = std::result::Result<T, Status>;
 pub fn parse_id(s: &str) -> Result<Id> {

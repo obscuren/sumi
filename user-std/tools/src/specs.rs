@@ -574,6 +574,7 @@ pub const KURA: sumi_args::Spec = sumi_args::Spec {
         ("volume limit NAME SIZE", "Set or clear a data volume limit."),
         ("volume reserve NAME SIZE", "Reserve space for a data volume."),
         ("volume remove NAME", "Remove an empty data volume."),
+        ("restore PATH", "Browse saved files and folders, preview and compare."),
         ("purge --list DIR", "List readable saved names in a directory."),
         ("purge [-f] PATH", "Erase exclusive Kura copies. Discard pool rewind history."),
         ("clean PATH...", "Approve each file or tree. Keep snapshots."),

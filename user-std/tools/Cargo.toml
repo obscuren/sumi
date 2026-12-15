@@ -237,7 +237,11 @@ path = "src/bin/reboot.rs"
 test = false
 bench = false
 
+[dev-dependencies]
+sumi-term = { path = "../sumi-term" }
+
 [dependencies]
+unicode-width = "0.2.3"
 sumi-recovery = { path = "../sumi-recovery" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-args = { path = "../sumi-args" }

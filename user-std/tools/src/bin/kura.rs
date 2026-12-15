@@ -1,9 +1,13 @@
 //! Ordinary client. No block device, ambient administrator, or raw UID.
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 use std::process::ExitCode;
 use sumi_args::Parsed;
 use sumi_proto::kura::{Op, Request};
 use tools::specs::KURA;
 
+#[cfg(any(test, target_os = "sumi"))]
+#[path = "kura/browser.rs"]
+mod browser;
 fn size(s: &str) -> Option<u64> {
     let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -27,6 +31,7 @@ enum Command {
     Purge(String, bool),
     PurgeList(String),
     Versions(String),
+    Restore(String),
 }
 fn managed(s: &str) -> String {
     if s.starts_with("data/") {
@@ -39,6 +44,25 @@ fn parse(a: &Parsed) -> Option<Command> {
     let [cmd, tail @ ..] = a.operands.as_slice() else {
         return None;
     };
+    if cmd == "restore" {
+        let [path] = tail else { return None };
+        if path.is_empty()
+            || [
+                "info",
+                "remove",
+                "warn",
+                "before",
+                "snapshots",
+                "force",
+                "list",
+            ]
+            .iter()
+            .any(|k| a.has(k))
+        {
+            return None;
+        }
+        return Some(Command::Restore(path.clone()));
+    }
     if cmd == "purge" {
         let [path] = tail else { return None };
         if path.is_empty()
@@ -180,7 +204,7 @@ fn main() -> ExitCode {
             Command::Paths(paths) => drop(paths),
             Command::Purge(path, force) => drop((path, force)),
             Command::PurgeList(path) => drop(path),
-            Command::Versions(path) => drop(path),
+            Command::Versions(path) | Command::Restore(path) => drop(path),
         }
         eprintln!("kura: requires a running Sumi system");
         ExitCode::FAILURE
@@ -461,6 +485,7 @@ mod guest {
                     }
                 }
             }
+            Command::Restore(path) => browser::run(path)?,
             Command::Versions(path) => {
                 let absolute = std::path::absolute(path).map_err(|_| BAD_MESSAGE)?;
                 let dir = absolute

@@ -1030,7 +1030,9 @@ dependencies = [
  "sumi-proto",
  "sumi-recovery",
  "sumi-rt",
+ "sumi-term",
  "sumi-tz",
+ "unicode-width",
 ]
 
 [[package]]
