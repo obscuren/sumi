@@ -6,6 +6,7 @@ use std::{
     rc::Rc,
 };
 use sumi_gfx::{Rect, appearance::Snapshot};
+pub mod command;
 mod edit;
 mod layout;
 mod paint;

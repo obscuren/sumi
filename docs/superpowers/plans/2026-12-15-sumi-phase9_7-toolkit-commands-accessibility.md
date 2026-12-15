@@ -49,7 +49,7 @@ and a changed appearance. Repaint the entire lease by default.
 
 ## B. Commands, documents and picker
 
-1. [ ] Test responder order and auxiliary windows, modal and bound commands,
+1. [x] Test responder order and auxiliary windows, modal and bound commands,
    cycles, disabled and unsupported states, context menus and deferral.
    Implement validation, shortcut lookup and execution. Check I2 stays
    opt-in. Commit the public API.
@@ -60,6 +60,13 @@ and a changed appearance. Repaint the entire lease by default.
    filesystem. Check page changes, stable selection, conflicts and restart.
    Keep the destination outside the application namespace. Commit only
    verified transfer sizes and operations.
+
+B1 exposes standard and namespaced commands in `sumi_ui::command`.
+Validate from a focus, contextual or bound origin. Consume a selection
+once, cancelling if the route or handler changed. The 17 toolkit tests
+include four command cases. Strict Clippy and the release build passed.
+Commands register no external actions. That still requires appd's
+manifest and live I2 registration.
 
 ## C. Access and exchange
 
