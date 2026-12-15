@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–H verified · I–L pending**
+**15 December 2026 · A–I verified · J–L pending**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -696,19 +696,35 @@ combined two-user and shutdown qualification remains in L.
 
 ## I · Directory watches
 
-- [ ] Add `WATCH` to the directory protocol, `kurafsd` and the ordinary
+- [x] Add `WATCH` to the directory protocol, `kurafsd` and the ordinary
   client API. Specify bounded message sizes, sequence wrap, overflow
   acknowledgement, revocation and cleanup on either peer's death.
-- [ ] Test registration during mutation, enumeration across pages, same-
+- [x] Test registration during mutation, enumeration across pages, same-
   and cross-directory rename, replacement, chmod, permission loss, a
   stalled receiver, final overflow with no subsequent write and reconnect
   after `kurafsd` restarts. Include per-user and total memory exhaustion.
-- [ ] Run a guest consumer against an application directory. Install,
+- [x] Run a guest consumer against an application directory. Install,
   rename and remove disposable bundles. Compare its converged names and
   identities with a fresh listing. Leave shell integration to 9.11 H.
 
 **Exit** — the client converges after quiescence without polling. A denied
 or slow watcher cannot obtain private names or prevent commits.
+
+### I verification · 15 December 2026
+
+Based on H (`0823a46e`). Locked offline runs passed 77 serving tests,
+116 protocol tests and 13 host kurafsd tests. Both filesystem libraries
+passed Clippy. Covered mutation between scan pages and before ACK,
+replacement, both kinds of rename, chmod, removal, ancestor revocation,
+overflow with no further writes, wrap, per-UID and total refusal, dropped
+handles and restart. Protocol tests include every prefix of a maximum
+rename. The disposable Kura boot used the ordinary `sumi_rt::watch`
+client in a home Applications directory. It waited for a concurrent
+creator, renamed a bundle, stalled through 36 changes, received overflow,
+compared a rescan with independent directory and stat calls, then removed
+the bundle. Both service restarts rejected the old stream and verified
+the rebuilt listing. Two boots and the offline checks passed. Shell
+catalogue integration remains with 9.11 H.
 
 ## J · Approved cleaning
 

@@ -237,10 +237,18 @@ impl<D: Disk> Fs<D> {
                     }
                 }
             };
+            let removed = if let Edit::Remove(v) = &edit {
+                Some(*v)
+            } else {
+                None
+            };
             let result = self
                 .pool
                 .apply_management(q.id(), principal, args.as_bytes(), edit, now)
                 .map_err(status)?;
+            if let Some(v) = removed {
+                self.watch_detach(v);
+            }
             self.changed = 0;
             self.first_change = self.pool.has_background_work().then_some(now);
             return Ok(Page {

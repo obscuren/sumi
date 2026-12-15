@@ -47,6 +47,7 @@ pub mod file;
 pub mod heap;
 pub mod lifecycle;
 pub mod log;
+pub mod watch;
 pub mod kura;
 pub mod ns;
 pub mod privilege;

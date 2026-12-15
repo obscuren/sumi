@@ -9,6 +9,7 @@
 //! allows a leading `/`, other nodes do not).
 
 pub mod cloning;
+pub mod watch;
 mod confine;
 pub mod publish;
 use alloc::vec::Vec;

@@ -11,6 +11,7 @@ mod history;
 mod policy;
 mod tree;
 mod versions;
+mod watch;
 
 use std::vec::Vec;
 

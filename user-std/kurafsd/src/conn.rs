@@ -47,6 +47,7 @@ pub struct Kurafsd {
     /// start): every snapshot is the asker's copy and `GET_SLICE` is `UNSUPPORTED`.
     pub versions: Option<VersionStore>,
     /// The `SYNC`s waiting for the commit after the drain, and their headers.
+    pub waiting: BTreeMap<u64, (Header, dir::watch::Request)>,
     pub syncs: Vec<(u64, Header)>,
     pub copies: crate::cloning::Copies,
     pub stages: BTreeMap<u64, (u64, dir::publish::Assembly)>,
@@ -95,6 +96,34 @@ fn denied() -> Status {
 }
 
 impl Kurafsd {
+    /// One waiter per stream. send_reply closes stalled connections.
+    pub fn wake_watches(&mut self, server: &mut Server) {
+        let ready = self
+            .waiting
+            .keys()
+            .copied()
+            .filter(|&key| self.fs.watch_ready(key))
+            .collect::<Vec<_>>();
+        for key in ready {
+            let Some((header, q)) = self.waiting.remove(&key) else {
+                continue;
+            };
+            let Some(c) = self.conns.get(&key) else {
+                continue;
+            };
+            let At::Tree(node) = c.at else { continue };
+            let reply = match self.fs.watch(key, node, &c.who, q) {
+                Ok(Some(e)) => reply_with(&header, dir::watch::MAX, |b| e.encode(b)),
+                Ok(None) => {
+                    self.waiting.insert(key, (header, q));
+                    continue;
+                }
+                Err(s) => Reply::status(&header, s),
+            };
+            server.send_reply(key, reply, self);
+        }
+    }
+
     fn say(&self, args: std::fmt::Arguments) {
         let _ = debug_format(self.log, args);
     }
@@ -584,6 +613,7 @@ impl Handler for Kurafsd {
                     kura::MANAGE
                         | kura::VERSIONS
                         | kura::NOTICE
+                        | dir::watch::WATCH
                         | dir::publish::PUBLISH
                         | dir::publish::STAGE
                         | dir::cloning::CLONE
@@ -678,6 +708,32 @@ impl Handler for Kurafsd {
                     }
                 })();
                 Some(r.unwrap_or_else(|s| Reply::status(&header, s)))
+            }
+            (Ok(()), At::Tree(node)) if header.ordinal == dir::watch::WATCH => {
+                let result = (|| {
+                    if !handles.is_empty()
+                        || header.txid == 0
+                        || info.stamp.pid == 0
+                        || c.kind != kind::DIR
+                        || c.access != dir::Access::Normal
+                        || c.account
+                        || Who::from_stamp(&info.stamp) != c.who
+                    {
+                        return Err(denied());
+                    }
+                    if self.waiting.contains_key(&conn) {
+                        return Err(sumi_proto::BUSY);
+                    }
+                    let q = dir::watch::Request::decode(msg)?;
+                    match self.fs.watch(conn, node, &c.who, q)? {
+                        Some(e) => Ok(Some(reply_with(&header, dir::watch::MAX, |b| e.encode(b)))),
+                        None => {
+                            self.waiting.insert(conn, (header, q));
+                            Ok(None)
+                        }
+                    }
+                })();
+                result.unwrap_or_else(|s| Some(Reply::status(&header, s)))
             }
             (Ok(()), At::Tree(node))
                 if matches!(header.ordinal, kura::MANAGE | kura::VERSIONS | kura::NOTICE) =>
@@ -821,6 +877,8 @@ impl Handler for Kurafsd {
     fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
         self.copies.closed(conn);
+        self.waiting.remove(&conn);
+        self.fs.unwatch(conn);
         self.stages.remove(&conn);
         // A sync whose connection went needs no answer.
         self.syncs.retain(|&(c, _)| c != conn);

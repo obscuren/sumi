@@ -249,7 +249,9 @@ impl<D: Disk> Fs<D> {
         _now: u64,
     ) -> Result<(), Status> {
         let v = self.check_removal(name, uid, recursive, skel)?;
-        self.pool.remove_volume(v).map_err(status)
+        self.pool.remove_volume(v).map_err(status)?;
+        self.watch_detach(v);
+        Ok(())
     }
 
     fn check_removal(

@@ -119,10 +119,13 @@ impl<D: Disk> Fs<D> {
             return Err(BAD_MESSAGE);
         }
         match self.check_removal(name, uid, recursive, skel) {
-            Ok(v) => self
-                .pool
-                .prepare_home(v, uid, now)
-                .map_err(|e| if e == Error::Busy { BUSY } else { status(e) }),
+            Ok(v) => {
+                self.pool
+                    .prepare_home(v, uid, now)
+                    .map_err(|e| if e == Error::Busy { BUSY } else { status(e) })?;
+                self.watch_detach(v);
+                Ok(())
+            }
             Err(NOT_FOUND) => Ok(()),
             Err(s) => Err(s),
         }

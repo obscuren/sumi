@@ -143,8 +143,96 @@ fn storage_read_back(log: Handle, storage: Handle) -> Result<(), String> {
     }
 }
 
+/// Exercise a real deferred reply, then stop reading during a burst.
+fn observe_apps(log: Handle) -> Result<(), String> {
+    use sumi_proto::dir::watch as w;
+    use sumi_rt::watch::Watch;
+    let apps = path("Applications");
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+    let view = ns::root().ok_or("no root")?;
+    let until = deadline_after(30_000_000_000);
+    let mut stream =
+        Watch::open(view, &apps, until).map_err(|s| format!("watch open {}", StatusName(s)))?;
+    let initial = stream
+        .scan(until)
+        .map_err(|s| format!("initial scan {}", StatusName(s)))?;
+    let name = format!("{apps}/One.app");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        fs::create_dir(name)
+    });
+    let first = stream
+        .wait(until)
+        .map_err(|s| format!("watch wait {}", StatusName(s)))?;
+    writer
+        .join()
+        .map_err(|_| "writer died")?
+        .map_err(|e| e.to_string())?;
+    if first.name != "One.app" || first.op != w::CREATE {
+        return Err("missing bundle creation".into());
+    }
+    fs::rename(format!("{apps}/One.app"), format!("{apps}/Two.app")).map_err(|e| e.to_string())?;
+    let moved = stream
+        .wait(until)
+        .map_err(|s| format!("watch move {}", StatusName(s)))?;
+    if moved.op != w::RENAME
+        || moved.object != first.object
+        || moved.to != "Two.app"
+        || moved.name != first.name
+    {
+        return Err("wrong bundle rename".into());
+    }
+    for i in 0..18 {
+        let name = format!("{apps}/Transient{i}.app");
+        fs::create_dir(&name)
+            .and_then(|_| fs::remove_dir(&name))
+            .map_err(|e| e.to_string())?;
+    }
+    let marker = stream
+        .wait(until)
+        .map_err(|s| format!("overflow {}", StatusName(s)))?;
+    if marker.op != w::OVERFLOW {
+        return Err("missing final overflow".into());
+    }
+    let fresh = stream
+        .scan(until)
+        .map_err(|s| format!("rescan {}", StatusName(s)))?;
+    let mut independent = std::collections::BTreeMap::new();
+    for row in fs::read_dir(&apps).map_err(|e| e.to_string())? {
+        let item = row.map_err(|e| e.to_string())?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        let (h, _) = ns::open(
+            view,
+            &format!("{apps}/{name}"),
+            sumi_proto::dir::DIRECTORY,
+            until,
+        )
+        .map_err(|_| "directory open")?;
+        let id = file::stat_full(h, until)
+            .map_err(|_| "directory identity")?
+            .file_id;
+        let _ = handle_close(h);
+        independent.insert(name, id);
+    }
+    if fresh != independent || fresh.get("Two.app") != Some(&first.object) {
+        return Err("watch diverged".into());
+    }
+    fs::remove_dir(format!("{apps}/Two.app")).map_err(|e| e.to_string())?;
+    let removed = stream.wait(until).map_err(|_| "watch removal")?;
+    if removed.op != w::REMOVE
+        || removed.object != first.object
+        || stream.scan(until) != Ok(initial)
+    {
+        return Err("wrong removal".into());
+    }
+    let _ = handle_close(view);
+    let _ = debug_write(log, "watch converged after overflow");
+    Ok(())
+}
+
 /// The first boot (module docs); returns only on a failure.
 fn first_boot(log: Handle) -> Result<(), String> {
+    observe_apps(log)?;
     let data: Vec<u8> = (0..DATA_LEN).map(pattern).collect();
     write_synced("data", &data)?;
     write_synced("note", NOTE_1.as_bytes())?;
@@ -187,7 +275,8 @@ fn read_back() -> Result<(), String> {
 fn stage_save(storage: Handle) -> Result<Vec<u8>, String> {
     use sumi_proto::dir::publish::{Prior, Publish};
     let until = deadline_after(STORAGE_REQUEST_NS);
-    let (conn, _) = ns::open(storage, STORAGE_FILE, 0, until).map_err(|s| format!("stage open {s}"))?;
+    let (conn, _) =
+        ns::open(storage, STORAGE_FILE, 0, until).map_err(|s| format!("stage open {s}"))?;
     let stat = file::stat_full(conn, until);
     let _ = handle_close(conn);
     let stat = stat.map_err(|s| format!("stage stat {s}"))?;
@@ -225,6 +314,9 @@ fn stale_save(storage: Handle, request: &mut [u8]) -> Result<(), String> {
 
 /// The second boot's restart (module docs).
 fn restart(log: Handle) -> Result<(), String> {
+    let view = ns::root().ok_or("no root for restart watch")?;
+    let mut watch_before = sumi_rt::watch::Watch::open(view, HOME, deadline_after(2_000_000_000))
+        .map_err(|_| "register before restart")?;
     let mut held = OpenOptions::new()
         .read(true)
         .append(true)
@@ -258,7 +350,24 @@ fn restart(log: Handle) -> Result<(), String> {
     let start = Instant::now();
     loop {
         match fs::read(path("note")) {
-            Ok(note) if note == want.as_bytes() => return Ok(()),
+            Ok(note) if note == want.as_bytes() => {
+                if watch_before.scan(deadline_after(2_000_000_000)).is_ok() {
+                    return Err("stale watch survived restart".into());
+                }
+                drop(watch_before);
+                let mut fresh =
+                    sumi_rt::watch::Watch::open(view, HOME, deadline_after(2_000_000_000))
+                        .map_err(|_| "register after restart")?;
+                let list = fresh
+                    .scan(deadline_after(2_000_000_000))
+                    .map_err(|_| "rescan after restart")?;
+                let _ = handle_close(view);
+                if !list.contains_key("note") {
+                    return Err("note missing after rescan".into());
+                }
+                let _ = debug_write(log, "watch reopened after restart");
+                return Ok(());
+            }
             Ok(note) => return Err(format!("note is {:?}", String::from_utf8_lossy(&note))),
             Err(e) if start.elapsed() >= REOPEN_WAIT => {
                 return Err(format!("reopen note after the restart: {e}"));

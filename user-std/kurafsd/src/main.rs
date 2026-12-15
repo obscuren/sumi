@@ -375,6 +375,7 @@ mod program {
                 server.dispatch(packet, k);
                 // Storage ends its request opened, served before any other packet.
                 k.adopt_storage(server);
+                k.wake_watches(server);
             }
             // The lifecycle channel's without a `STOP` (`stop_asked` watched it again).
             _ => {}
@@ -532,6 +533,7 @@ mod program {
             conns: BTreeMap::new(),
             code,
             versions,
+            waiting: BTreeMap::new(),
             syncs: Vec::new(),
             stages: BTreeMap::new(),
             copies: Default::default(),

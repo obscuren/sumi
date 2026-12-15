@@ -3,11 +3,13 @@
 //! order, so a refusal answers the same status on both.
 
 mod history;
+mod watches;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 pub use history::{FileVersion, point_name};
+use sumi_proto::dir::watch as w;
 
 use sumi_kurafs::{Disk, Error, ObjId, ObjKind, Owner, Pool, ROOT_OBJ, VolId, VolumeKind};
 use sumi_proto::dir::{self, CREATE, DIRECTORY, EXCLUSIVE, TRUNCATE, WRITE};
@@ -65,6 +67,7 @@ pub struct Opened {
 /// A single, non-transferable copy in the live tree. The directory
 /// connection grants lookup, not blanket write access.
 pub struct LiveCopy {
+    name: String,
     session: sumi_kurafs::CloneSession,
     source: Node,
     dir: Node,
@@ -123,6 +126,7 @@ impl<D: Disk> Fs<D> {
             .begin_clone(vol, file, parent, to.name.as_bytes(), owner, now)
             .map_err(status)?;
         Ok(LiveCopy {
+            name: to.name.into(),
             session,
             source: src.node,
             dir,
@@ -145,6 +149,9 @@ impl<D: Disk> Fs<D> {
             .map_err(status)?;
         self.changed = 0;
         self.first_change = self.pool.has_background_work().then_some(now);
+        if let Some(obj) = published {
+            self.watch_name(copy.dir, w::CREATE, obj, &copy.name, "");
+        }
         Ok(published.is_some())
     }
 }
@@ -237,6 +244,7 @@ fn in_volume(node: Node, refused: Status) -> Result<(VolId, ObjId), Status> {
 
 /// The tree over a pool (crate docs).
 pub struct Fs<D: Disk> {
+    watches: watches::Watches,
     pub(crate) pool: Pool<D>,
     pub(crate) pool_uuid: [u8; 16],
     pub(crate) random_id: fn() -> Result<[u8; 16], Status>,
@@ -263,6 +271,7 @@ impl<D: Disk> Fs<D> {
     ) -> Self {
         Fs {
             random_id,
+            watches: Default::default(),
             // The first timer after recovery may already be overdue.
             first_change: pool.has_background_work().then_some(0),
             pool,
@@ -442,6 +451,7 @@ impl<D: Disk> Fs<D> {
             .pool
             .create(vol, obj, name.as_bytes(), kind, owner, now)
             .map_err(status)?;
+        self.watch_name(dir, w::CREATE, made, name, "");
         Ok(Node::In { vol, obj: made })
     }
 
@@ -577,7 +587,12 @@ impl<D: Disk> Fs<D> {
         self.may_change(who, parent, entry)?;
         self.pool
             .unlink(vol, obj, name.as_bytes(), now)
-            .map_err(status)
+            .map_err(status)?;
+        if let Node::In { obj: id, .. } = entry {
+            self.watch_name(parent, w::REMOVE, id, name, "");
+            self.watch_removed(entry);
+        }
+        Ok(())
     }
 
     /// Renames `from` to `to`, both below `dir`, for `who`: what is at `to` is replaced (a
@@ -626,10 +641,32 @@ impl<D: Disk> Fs<D> {
         if let Some(old) = old {
             self.may_change(who, dst_dir, old)?;
         }
-        let (src_name, dst_name) = (src_name.as_bytes(), dst_name.as_bytes());
+        let (_, id) = in_volume(entry, denied())?;
+        let directory = self.attr(entry)?.is_dir();
         self.pool
-            .rename(vol, from_obj, src_name, to_obj, dst_name, now)
-            .map_err(status)
+            .rename(
+                vol,
+                from_obj,
+                src_name.as_bytes(),
+                to_obj,
+                dst_name.as_bytes(),
+                now,
+            )
+            .map_err(status)?;
+        if let Some(target @ Node::In { obj, .. }) = old {
+            self.watch_name(dst_dir, w::REMOVE, obj, dst_name, "");
+            self.watch_removed(target);
+        }
+        if src_dir == dst_dir {
+            self.watch_name(src_dir, w::RENAME, id, src_name, dst_name);
+        } else {
+            self.watch_name(src_dir, w::REMOVE, id, src_name, "");
+            self.watch_name(dst_dir, w::CREATE, id, dst_name, "");
+            if directory {
+                self.watch_check(vol);
+            }
+        }
+        Ok(())
     }
 
     /// Compare and publish during one server turn. The staging name is
@@ -698,7 +735,10 @@ impl<D: Disk> Fs<D> {
         }
         self.pool
             .set_mode(vol, obj, u32::from(mode & KEPT_MODE), now)
-            .map_err(status)
+            .map_err(status)?;
+        self.watch_change(vol, obj);
+        self.watch_check(vol);
+        Ok(())
     }
 
     /// Sets the time of the last change of `node` (`SET_TIMES`) by Linux's rule, as
@@ -725,7 +765,9 @@ impl<D: Disk> Fs<D> {
         }
         self.pool
             .set_mtime(vol, obj, when.unwrap_or(now), now)
-            .map_err(status)
+            .map_err(status)?;
+        self.watch_change(vol, obj);
+        Ok(())
     }
 
     /// Whether `who` may have a snapshot of the file `node` made (phase 7.8, ruling 78-D4):
@@ -867,14 +909,20 @@ impl<D: Disk> Fs<D> {
     pub fn write(&mut self, node: Node, off: u64, data: &[u8], now: u64) -> Result<usize, Status> {
         let (vol, obj) = in_volume(node, invalid())?;
         self.not_sealed(vol)?;
-        self.pool.write(vol, obj, off, data, now).map_err(status)
+        let n = self.pool.write(vol, obj, off, data, now).map_err(status)?;
+        if n > 0 {
+            self.watch_change(vol, obj);
+        }
+        Ok(n)
     }
 
     /// Makes the file `node` `size` bytes long.
     pub fn set_size(&mut self, node: Node, size: u64, now: u64) -> Result<(), Status> {
         let (vol, obj) = in_volume(node, invalid())?;
         self.not_sealed(vol)?;
-        self.pool.set_size(vol, obj, size, now).map_err(status)
+        self.pool.set_size(vol, obj, size, now).map_err(status)?;
+        self.watch_change(vol, obj);
+        Ok(())
     }
 
     /// A page of the directory `node`'s entries from `cursor` (0: the first), as many as fit

@@ -1,4 +1,4 @@
-# Kura Stage 5 B–H · Disk layout and ownership
+# Kura Stage 5 B–I · Disk layout and ownership
 
 **15 December 2026** · [Design](2026-12-15-sumi-kura-stage5-design.md) ·
 [Verification plan](../plans/2026-12-15-sumi-kura-stage5-plan.md)
@@ -399,6 +399,23 @@ acknowledges after flushing its message. A lost acknowledgement permits
 repeat delivery. Diagnostics about existing pool health and keep shortening
 are observed at the next service tick, so a failed pool can lack its last
 diagnostic. Automatic edits and their required notices publish together.
+
+## Directory streams
+
+`dir::watch::WATCH` uses a live directory channel. Register it before
+enumeration. SCAN pages carry a sequence, object number and name. ACK
+accepts only a completed, current scan. Restart a stale scan on BUSY.
+WAIT blocks until a visibility change or invalidation. The server holds
+at most one deferred request per connection. No durability is implied.
+A replacement removes the prior object before describing the new name.
+The channel fixes the volume. Reopen after disconnect or sequence wrap.
+
+Allow eight watches per UID, 64 overall, 512 indexed names per watch,
+32 queued events and at most 574 bytes per frame. Registration or rescan
+over the name limit returns NO_SPACE. Overflow discards queued names
+and stays readable until successful rescan and ACK. Permission loss and
+detachment discard queued names and invalidate the stream. Persist no
+registration or sequence on disk.
 
 ## Roots and phases
 
