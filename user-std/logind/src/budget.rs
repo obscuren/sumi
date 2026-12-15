@@ -107,3 +107,45 @@ pub fn slot_limits(in_force: &JobLimits) -> JobLimits {
         ..session_limits(in_force)
     }
 }
+
+/// Keep the desktop's cap separate from the five console slots.
+/// It has no reservation and may never eat a console's startup reserve.
+pub const GRAPHICAL: JobLimits = JobLimits {
+    frames: 6984,
+    kernel_bytes: 28 << 20,
+    processes: 32,
+    threads: 64,
+    max_priority: SESSION_PRIORITY,
+    ..JobLimits::UNLIMITED
+};
+pub fn console_pool(mut cap: JobLimits, graphical: bool) -> JobLimits {
+    if graphical {
+        cap.frames = cap.frames.saturating_sub(GRAPHICAL.frames);
+        cap.kernel_bytes = cap.kernel_bytes.saturating_sub(GRAPHICAL.kernel_bytes);
+    }
+    cap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn desktop_and_all_five_slots_fit_without_spending_each_others_caps() {
+        let cap = JobLimits {
+            frames: 72520,
+            kernel_bytes: 52 << 20,
+            ..JobLimits::UNLIMITED
+        };
+        let pool = console_pool(cap, true);
+        assert_eq!((pool.frames, pool.kernel_bytes), (65536, 24 << 20));
+        let s = slot_limits(&pool);
+        assert!(OWN_FRAMES + CONSOLES * s.frames + GRAPHICAL.frames <= cap.frames);
+        assert!(
+            OWN_KERNEL_BYTES + CONSOLES * s.kernel_bytes + GRAPHICAL.kernel_bytes
+                <= cap.kernel_bytes
+        );
+        assert_eq!(console_pool(cap, false).frames, cap.frames);
+        assert_eq!(s.reserve_frames, START_FRAMES);
+        assert_eq!(s.reserve_kernel_bytes, START_KERNEL_BYTES);
+    }
+}

@@ -164,7 +164,7 @@ impl Logind {
                 return;
             }
         };
-        let limits = slot_limits(&in_force);
+        let limits = slot_limits(&self.console_pool(in_force));
         for _ in 0..CONSOLES {
             match job_create(self.job, &limits, 0) {
                 Ok(slot) => self.slots.push((slot, false)),
@@ -181,7 +181,7 @@ impl Logind {
     /// the shell's leaf job in it.
     fn session_jobs(&mut self) -> Result<(Handle, Option<usize>, Handle), String> {
         let in_force = job_info(self.job).map_err(|e| format!("job_info: {e:?}"))?;
-        let limits = session_limits(&in_force);
+        let limits = session_limits(&self.console_pool(in_force));
         let slot = self.slots.iter().position(|&(_, busy)| !busy);
         let parent = slot.map_or(self.job, |i| self.slots[i].0);
         let session =

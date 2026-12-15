@@ -427,6 +427,24 @@ exception. Host tests cover forced and cancelled decisions, including
 input before paint, late replies and reused attempts. The guest force
 and deferred save paths still use the isolated lifecycle clients.
 
+### D3d evidence
+
+The graphical profile accounts separately for the 6,984-page, 28 MiB
+desktop subtree under logind. The aggregate cap changes only in this
+profile. The original five slots, startup reservations, console caps and
+16,384-frame root margin are unchanged. The owner polls job usage before
+allowing a new login. No process, thread, frame or kernel byte may remain.
+
+The two graphical sizes each started all five console shells as the same
+UID while two windows were open. Both logged out and drained the subtree,
+started a different user, required a clean background and empty paste,
+compiled the C example from source in that user's home, mapped its window
+as a direct client and closed it. Both sessions reached zero usage. The
+first screen comparison included the old pointer. Checking the entire old
+window against the desktop background avoids that false positive. Both
+sizes now participate in the complete regression. The fault boot and
+208 xtask tests passed, including a check on the assembled caps.
+
 ## E. Integration and rollback
 
 1. [ ] Validate five console starts under graphical load and F12 recovery.

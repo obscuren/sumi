@@ -366,7 +366,13 @@ pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
         Ramdisk::Graphical => {
             let base = base
                 .replace("[service dispd]", "[service dispd]\nargs = graphical")
-                .replace("[service logind]", "[service logind]\nargs = graphical");
+                .replace("[service logind]", "[service logind]\nargs = graphical")
+                // Increase the aggregate cap by exactly the unreserved
+                // desktop allocation. Keep all five slot reserves intact.
+                .replace(
+                    "kernel_bytes:24M frames:65536",
+                    "kernel_bytes:52M frames:72520",
+                );
             format!(
                 "{base}\n{}",
                 include_str!("../../user/testconf/desktop-login.conf")
@@ -725,6 +731,12 @@ fn compile_with(
     let made = made_files(root, accounts)?;
     let mut made_sys = made_sys_files(root)?;
     made_sys.extend(crate::user::test_sources(root, which)?);
+    if which == Ramdisk::Graphical {
+        made_sys.push((
+            "share/examples/hello.c".into(),
+            include_bytes!("../../user/c/window/hello.c").to_vec(),
+        ));
+    }
     let initrd = ramdisk(root, &programs, which, &made)?;
     Ok(Image {
         kernel,
@@ -876,6 +888,32 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphical_caps_preserve_five_console_slots_and_the_frame_margin() {
+        use sumi_config::Amount;
+        let base = include_str!("../../user/testconf/desktop.conf");
+        let text = desktop_services(base, Ramdisk::Graphical);
+        let config = sumi_config::parse(&text).unwrap();
+        let node = |name: &str| config.nodes.iter().find(|n| n.name == name).unwrap();
+        let frames = |name: &str| match node(name).limits.frames {
+            Some(Amount::Exact(n)) => n,
+            _ => panic!("expected a fixed cap for {name}"),
+        };
+        let login = &node("logind").limits;
+        let desktop = frames("logind") - 65536;
+        assert_eq!(desktop, 6984);
+        assert_eq!(login.kernel_bytes, Some(Amount::Exact(52 << 20)));
+        assert_eq!(login.reserve_frames, Some(Amount::Exact(12648)));
+        assert_eq!(login.reserve_kernel_bytes, Some(Amount::Exact(7 << 20)));
+        let total = desktop
+            + frames("devd")
+            + frames("dispd")
+            + frames("windowd")
+            + frames("logscreen")
+            + (1..=5).map(|i| frames(&format!("console{i}"))).sum::<u64>();
+        assert!(total + 16384 <= 91008);
+    }
 
     /// The accounts files go into the ramdisk with their directories; the hash file under
     /// `private/accountd/`, which `/boot` never serves (invariant A1).

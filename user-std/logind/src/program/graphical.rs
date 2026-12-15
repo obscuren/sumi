@@ -46,6 +46,8 @@ enum Stage {
     Ending,
 }
 pub(super) struct Desktop {
+    graphical: bool,
+    draining: Option<Session>,
     views: Option<Handle>,
     channel: Option<Handle>,
     serial: u64,
@@ -61,6 +63,8 @@ impl Desktop {
         let on = views
             .is_some_and(|h| wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_VIEW).is_ok());
         Self {
+            graphical: views.is_some(),
+            draining: None,
             views,
             channel: None,
             serial: 0,
@@ -95,15 +99,24 @@ impl Desktop {
         self.send(Message::signal(Kind::Ready, 0))
     }
     pub(super) fn uid(&self) -> Option<u32> {
-        self.session.as_ref().map(|s| s.account.uid)
+        self.session
+            .as_ref()
+            .or(self.draining.as_ref())
+            .map(|s| s.account.uid)
     }
 }
 impl Logind {
+    pub(crate) fn console_pool(&self, cap: JobLimits) -> JobLimits {
+        logind::budget::console_pool(cap, self.desk.graphical)
+    }
     fn drop_desktop(&mut self) {
-        if let Some(s) = self.desk.session.take() {
-            let n = s.number;
-            drop(s);
-            self.say(format_args!("desktop session {n} ended"));
+        if let Some(mut s) = self.desk.session.take() {
+            s.broker = None;
+            if let Some(h) = s.probe.take() {
+                close(&[h]);
+            }
+            let _ = job_kill(s.job);
+            self.desk.draining = Some(s);
         }
         self.desk.until = WAIT_FOREVER;
         self.desk.stage = Stage::Idle;
@@ -129,7 +142,9 @@ impl Logind {
     }
     pub(super) fn terminate_desktop(&mut self) {
         self.drop_desktop();
-        self.notify_desktop(Kind::Ended);
+        if self.desk.draining.is_none() {
+            self.notify_desktop(Kind::Ended);
+        }
     }
     fn refused_desktop(&mut self) {
         self.desk.stage = Stage::Delay;
@@ -138,6 +153,20 @@ impl Logind {
     }
     pub(super) fn desktop_deadline(&mut self) -> u64 {
         let now = clock_get();
+        // Keep the five console channels live while waiting for the
+        // last kernel reference to disappear. Never overlap user jobs.
+        if let Some(s) = &self.desk.draining {
+            if !matches!(sumi_rt::job_usage(s.job),Ok(u) if u.frames==0&&u.kernel_bytes==0&&u.threads==0&&u.processes==0)
+            {
+                return now.saturating_add(20 * MS);
+            }
+            let n = s.number;
+            self.desk.draining = None;
+            self.say(format_args!("desktop session {n} ended, job empty"));
+            if self.desk.channel.is_some() {
+                self.notify_desktop(Kind::Ended);
+            }
+        }
         if self.desk.retry <= now {
             self.desk.retry = deadline_after(SECOND);
             if let Ok(h) = self.marks.connection(self.view, self.port)
@@ -200,6 +229,9 @@ impl Logind {
         }
     }
     fn desktop_command(&mut self, m: Message<'_>) -> Result<(), ()> {
+        if self.desk.draining.is_some() {
+            return Ok(());
+        }
         if matches!(m.kind, Kind::Abort | Kind::Force) {
             if m.serial == self.desk.serial && self.desk.stage == Stage::Ending {
                 let b = self
@@ -324,14 +356,7 @@ impl Logind {
         let Some(number) = self.sessions.checked_add(1) else {
             return self.refused_desktop();
         };
-        let limits = JobLimits {
-            frames: 6984,
-            kernel_bytes: 28 << 20,
-            processes: 32,
-            threads: 64,
-            max_priority: 16,
-            ..JobLimits::UNLIMITED
-        };
+        let limits = logind::budget::GRAPHICAL;
         let Ok(job) = job_create(self.job, &limits, JOB_NEW_APP) else {
             return self.refused_desktop();
         };

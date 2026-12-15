@@ -70,6 +70,14 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let second = shot("second");
     let pixels = dir.join("session.ppm");
     let capture = format!("screendump {}", pixels.display());
+    let other = shot("other");
+    let empty = format!("screendump {}", dir.join("empty.ppm").display());
+    let hello = shot("hello");
+    let clean = format!("screendump {}", dir.join("clean.ppm").display());
+    let keys: Vec<_> = (1..=5).map(|i| format!("sendkey ctrl-alt-f{i}")).collect();
+    let starts: Vec<_> = (1..=5)
+        .map(|i| format!("shelltest logged in on {i} (session {})", i + 1))
+        .collect();
     let mut steps = vec![
         ExpectAtLeast {
             tag: "job",
@@ -195,6 +203,23 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
             text: "desktop session 1 verified",
         },
         Pause(250),
+    ]);
+    for (key, started) in keys.iter().zip(&starts) {
+        steps.extend([
+            Monitor(key),
+            Pause(300),
+            Type("shelltest\n"),
+            pass,
+            Expect {
+                tag: "logind",
+                text: started,
+            },
+            Pause(200),
+        ]);
+    }
+    steps.extend([
+        Monitor("sendkey ctrl-alt-f6"),
+        Pause(460),
         Monitor("sendkey ctrl-alt-q"),
         Expect {
             tag: "dispd",
@@ -211,7 +236,57 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
         },
         Expect {
             tag: "logind",
-            text: "desktop session 1 ended",
+            text: "desktop session 1 ended, job empty",
+        },
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Type("guest\n"),
+        pass,
+        Expect {
+            tag: "logind",
+            text: "desktop session 7 verified",
+        },
+        Pause(460),
+        Monitor(&clean),
+        Monitor("sendkey meta_l-ret"),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(390),
+        Type("echo "),
+        Monitor("sendkey meta_l-v"),
+        Pause(300),
+        Monitor("sendkey ret"),
+        Pause(350),
+        Monitor(&other),
+        Monitor(&empty),
+        Type("tcc -o hello /sys/share/examples/hello.c && ./hello\n"),
+        Expect {
+            tag: "windowd",
+            text: "size=400x200 serial=1",
+        },
+        Pause(300),
+        Monitor(&hello),
+        Monitor("sendkey meta_l-esc"),
+        Pause(230),
+        Monitor("sendkey c"),
+        Pause(400),
+        Monitor("sendkey ctrl-alt-q"),
+        Expect {
+            tag: "dispd",
+            text: "protected form Confirm",
+        },
+        Monitor("sendkey ret"),
+        Expect {
+            tag: "logind",
+            text: "desktop session 7 logout committed",
+        },
+        Expect {
+            tag: "logind",
+            text: "desktop session 7 ended, job empty",
         },
         Expect {
             tag: "dispd",
@@ -259,6 +334,32 @@ pub(crate) fn check(place: &Place, timeout: u64, cmdline: &str) -> Result<(), St
     let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
     if at(26, 21) != [184, 67, 46] || at(81, 7) != [38, 38, 36] {
         return Err("no live desktop panel".into());
+    }
+    let next = std::fs::read(dir.join("clean.ppm")).map_err(|e| e.to_string())?;
+    let (nw, nh, np) = qemu::ppm(&next)?;
+    if (nw, nh) != (w, h)
+        || (80..550).any(|y| {
+            let i = 3 * (y * w + 96);
+            // The first capture has a pointer at screen centre. The
+            // panel test parked it below the old window before logout.
+            np[i..i + 728 * 3].chunks_exact(3).any(|rgb| rgb != &p[..3])
+        })
+    {
+        return Err("previous user pixels on new desktop".into());
+    }
+    let bytes = std::fs::read(dir.join("empty.ppm")).map_err(|e| e.to_string())?;
+    let (ew, eh, ep) = qemu::ppm(&bytes)?;
+    let bg = 3 * (135 * w + 108);
+    if (ew, eh) != (w, h)
+        || ep[bg..bg + 3] != [50, 51, 50]
+        || (135..154).any(|y| {
+            let i = 3 * (y * w + 108);
+            ep[i..i + 64 * 3]
+                .chunks_exact(3)
+                .any(|rgb| rgb != &ep[bg..bg + 3])
+        })
+    {
+        return Err("unexpected paste output after logout".into());
     }
     // The second Fude prompt renders the pasted word after "echo ".
     // Check all eight cells, away from the mouse cursor, and reject blank cells.

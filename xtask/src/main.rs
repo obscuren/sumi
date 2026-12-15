@@ -7397,6 +7397,7 @@ struct ServiceImages {
     login: image::Image,
     desktop: image::Image,
     terminal: image::Image,
+    graphical: image::Image,
     control: image::Image,
     kura: image::Image,
     doom: Option<(doom::Doom, image::Image)>,
@@ -7411,6 +7412,7 @@ impl ServiceImages {
             consoles: image::compile(root, false, image::Ramdisk::Consoles)?,
             login: image::compile(root, false, image::Ramdisk::Login)?,
             terminal: image::compile(root, false, image::Ramdisk::Terminal)?,
+            graphical: image::compile(root, false, image::Ramdisk::Graphical)?,
             desktop: image::compile(root, false, image::Ramdisk::Desktop)?,
             control: image::compile(root, false, image::Ramdisk::DesktopControl)?,
             kura: image::compile(root, false, image::Ramdisk::Kura)?,
@@ -7433,6 +7435,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         login,
         desktop,
         terminal,
+        graphical,
         control,
         kura,
         doom,
@@ -7515,6 +7518,15 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         boots.push(boot(root, live, name.into(), img, move |_, place, o| {
             let timeout = if absent { 120 } else { desktop::WALKTHROUGH_TIMEOUT };
             desktop::check(place, img, large, absent, timeout)?;
+            o.pass(format!("xtask: {name} boot passed"));
+            Ok(())
+        }));
+    }
+    for (name, large) in [("graphical", false), ("graphical-hd", true)] {
+        boots.push(boot(root, live, name.into(), graphical, move |_, place, o| {
+            let cmdline = "sumi.boot=graphical";
+            image::assemble(place.root, graphical, cmdline, large.then_some(MEASURE_RESOLUTION), &place.files)?;
+            desktop::login::check(place, 120, cmdline)?;
             o.pass(format!("xtask: {name} boot passed"));
             Ok(())
         }));
