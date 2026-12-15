@@ -247,6 +247,143 @@ pub fn clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
     )
 }
 
+#[derive(Clone, Copy)]
+pub struct Countdown {
+    pub reboot: bool,
+    pub deadline: u64,
+}
+impl Countdown {
+    fn remaining(self, now: u64) -> u64 {
+        self.deadline.saturating_sub(now).div_ceil(1_000_000_000)
+    }
+    pub fn add(self, row: &mut Row, now: u64, wall: i64, zone: &sumi_tz::Rule) {
+        // Leave consent, credential and automation indicators in control of their space.
+        if row.right.is_empty() {
+            return;
+        }
+        let left = self.remaining(now);
+        let t = zone.calendar(wall.saturating_add(left as i64));
+        let when = if left >= 3600 {
+            format!("{}:{:02} h", left / 3600, left / 60 % 60)
+        } else {
+            format!("{}:{:02}", left / 60, left % 60)
+        };
+        let action = if self.reboot { "↻ reboot" } else { "⏻ off" };
+        row.right.insert(
+            0,
+            Span::plain(
+                format!("{action} {:02}:{:02} · {when}   ", t.hour, t.minute),
+                if left <= 60 { STATUS_WARN } else { INK },
+            ),
+        );
+    }
+}
+pub struct Announcement {
+    pub countdown: Option<Countdown>,
+    pub going_down: bool,
+    pub text: String,
+    pub summary: String,
+}
+pub fn announce(
+    n: sumi_proto::screen::Notice<'_>,
+    now: u64,
+    wall: i64,
+    zone: &sumi_tz::Rule,
+) -> Announcement {
+    use sumi_proto::screen::*;
+    let reboot = n.action == sumi_proto::power::ACTION_REBOOT;
+    let c = Countdown {
+        reboot,
+        deadline: n.deadline_ns,
+    };
+    let left = c.remaining(now);
+    let end = wall.saturating_add(left as i64);
+    let t = zone.calendar(end);
+    let at = format!("{:02}:{:02}", t.hour, t.minute);
+    let action = if reboot { "reboot" } else { "power off" };
+    let (kind, body) = match n.kind {
+        NOTICE_CANCELLED => (
+            "cancelled",
+            format!(
+                "The system {} has been cancelled.",
+                if reboot { "reboot" } else { "power-off" }
+            ),
+        ),
+        NOTICE_GOING_DOWN => (
+            "going down",
+            format!(
+                "The system is {} now.",
+                if reboot { "rebooting" } else { "powering off" }
+            ),
+        ),
+        _ => {
+            let (count, unit) = if left < 60 {
+                (left, "second")
+            } else {
+                (left.div_ceil(60), "minute")
+            };
+            (
+                if n.kind == NOTICE_REMINDER {
+                    "reminder"
+                } else {
+                    "scheduled"
+                },
+                format!(
+                    "The system will {action} at {at} {} (in {count} {unit}{}).",
+                    zone.local(end).abbreviation,
+                    if count == 1 { "" } else { "s" }
+                ),
+            )
+        }
+    };
+    let mut text = format!(
+        "Broadcast message ({} {}): {body}",
+        clock(wall, zone),
+        zone.local(wall).abbreviation
+    );
+    // Never feed terminal controls from an administrator's supplied message.
+    let message: String = n.message.chars().filter(|ch| !ch.is_control()).collect();
+    if !message.is_empty() {
+        text.push(' ');
+        text.push_str(&message)
+    }
+    Announcement {
+        countdown: matches!(n.kind, NOTICE_SCHEDULED | NOTICE_REMINDER).then_some(c),
+        going_down: n.kind == NOTICE_GOING_DOWN,
+        text,
+        summary: format!("{kind} {action} at {at}"),
+    }
+}
+#[test]
+fn shutdown_messages_and_countdown() {
+    use sumi_proto::{power::*, screen::*};
+    let zone = sumi_tz::Rule::parse("CET-1").unwrap();
+    let mut n = Notice {
+        kind: NOTICE_SCHEDULED,
+        action: ACTION_POWER_OFF,
+        deadline_ns: 300_000_000_000,
+        message: "Save\x1b now",
+    };
+    let a = announce(n, 0, 46800, &zone);
+    assert_eq!(
+        a.text,
+        "Broadcast message (Thu 1 Jan 14:00 CET): The system will power off at 14:05 CET (in 5 minutes). Save now"
+    );
+    let mut row = Row {
+        right: vec![Span::plain("clock", INK)],
+        ..Default::default()
+    };
+    a.countdown
+        .unwrap()
+        .add(&mut row, 240_000_000_000, 47040, &zone);
+    assert_eq!(row.right_text(), "⏻ off 14:05 · 1:00   clock");
+    assert_eq!(row.right[0].fg, STATUS_WARN);
+    n.kind = NOTICE_CANCELLED;
+    assert!(announce(n, 0, 0, &zone).countdown.is_none());
+    n.action = ACTION_REBOOT;
+    n.kind = NOTICE_GOING_DOWN;
+    assert!(announce(n, 0, 0, &zone).text.contains("rebooting now."));
+}
 #[cfg(test)]
 mod tests {
     use super::*;

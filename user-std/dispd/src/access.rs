@@ -9,6 +9,8 @@ pub enum Access {
     Screen,
     /// The `marks` node: only an open of `""` on it.
     MarksNode,
+    NoticeNode,
+    Notice,
     /// `/admin/display/marks`.
     Marks,
     /// The `prompt` node: only an open of `""` on it.
@@ -32,6 +34,7 @@ impl Access {
         match (parent, path, flags) {
             (None, "", f) if f & dir::NODE == 0 => Ok(Self::Screen),
             (None, node, dir::NODE) if opener.is_none() => match node {
+                "notice" => Ok(Self::NoticeNode),
                 "marks" => Ok(Self::MarksNode),
                 "prompt" => Ok(Self::PromptNode),
                 "consent" => Ok(Self::ConsentNode),
@@ -48,6 +51,7 @@ impl Access {
                 .copied()
                 .map(Self::Desktop)
                 .ok_or(NOT_FOUND),
+            (Some(Self::NoticeNode), "", 0) if opener.is_some() => Ok(Self::Notice),
             (Some(Self::MarksNode), "", _) => Ok(Self::Marks),
             (Some(Self::PromptNode), "", _) => Ok(Self::Prompt),
             (
@@ -65,6 +69,21 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_forwarded_leaf_on_the_private_notice_mount() {
+        let sender = Stamp {
+            pid: 7,
+            ..Default::default()
+        };
+        let node = Access::open(None, "notice", dir::NODE, None).unwrap();
+        assert_eq!(
+            Access::open(Some(node), "", 0, Some(&sender)),
+            Ok(Access::Notice)
+        );
+        assert!(Access::open(None, "notice", dir::NODE, Some(&sender)).is_err());
+        assert!(Access::open(Some(Access::Screen), "notice", 0, Some(&sender)).is_err());
+        assert!(Access::open(Some(node), "", 0, None).is_err());
+    }
     #[test]
     fn only_the_protected_issuer_node_forwards_consent() {
         let owner = Stamp {

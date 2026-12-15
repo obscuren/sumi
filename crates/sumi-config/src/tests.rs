@@ -1286,7 +1286,8 @@ fn shipped_configs_load() {
                 (String::new(), "/svc/display".to_string()),
                 ("marks".to_string(), "/admin/display/marks".to_string()),
                 // The admin box (plan 7d Task 5).
-                ("prompt".to_string(), "/admin/display/prompt".to_string())
+                ("prompt".to_string(), "/admin/display/prompt".to_string()),
+                ("notice".to_string(), NOTICE_NODE.to_string()),
             ]
         );
         assert_eq!(dispd.limits.max_priority, Some(24));

@@ -366,6 +366,15 @@ impl Console {
             return;
         };
         match header.ordinal {
+            sumi_proto::screen::BROADCAST => {
+                if let Ok(b) = sumi_proto::screen::Broadcast::decode(msg) {
+                    self.tty
+                        .term
+                        .feed(format!("\r\n\r\n{}\r\n\r\n", b.text).as_bytes());
+                    self.tty
+                        .say(format_args!("console {}: broadcast shown", self.n));
+                }
+            }
             SHOWN => self.screen.shown(),
             FRONT => {
                 self.screen.front();

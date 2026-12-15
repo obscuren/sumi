@@ -198,6 +198,9 @@ struct Display {
     settings: Settings,
     cache: GlyphCache,
     access: BTreeMap<u64, Access>,
+    countdown: Option<status::Countdown>,
+    redraw_at: u64,
+    announcements: Vec<status::Announcement>,
     pixels: BTreeMap<u8, Pixels>,
     devices: [Device; 2],
     /// The wall clock: Unix seconds at the monotonic time `mono_ns`.
@@ -272,7 +275,10 @@ impl Display {
             return;
         }
         let clock = status::clock(self.now_s(), &self.settings.timezone);
-        let row = status::row(&self.state, &self.settings.hostname, &clock);
+        let mut row = status::row(&self.state, &self.settings.hostname, &clock);
+        if let Some(c) = self.countdown {
+            c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+        }
         let stride = self.info.stride as usize;
         status::draw(
             &row,
@@ -628,11 +634,29 @@ impl Handler for Display {
                     .err()
                     .map(|s| Reply::status(&header, s))
             }
+            Some(Access::Notice) => {
+                if header.txid == 0
+                    && header.flags == 0
+                    && header.status == OK
+                    && handles.is_empty()
+                {
+                    if let Ok(n) = sumi_proto::screen::Notice::decode(msg) {
+                        self.announcements.push(status::announce(
+                            n,
+                            clock_get(),
+                            self.now_s(),
+                            &self.settings.timezone,
+                        ));
+                    }
+                }
+                None
+            }
             Some(Access::Screen) => self.screen_request(conn, &header, msg),
             Some(Access::Marks) => Some(self.marks_request(&header, msg)),
             Some(Access::Prompt) => self.prompt_request(conn, &header, msg),
             Some(
                 Access::MarksNode
+                | Access::NoticeNode
                 | Access::ConsentNode
                 | Access::PromptNode
                 | Access::DesktopNode
@@ -672,6 +696,30 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
     if server.owns(packet.key) {
         server.dispatch(packet, d);
         d.finish_registration();
+        for a in std::mem::take(&mut d.announcements) {
+            let mut buf = [0; 600];
+            let mut count = 0;
+            if let Ok(n) = (sumi_proto::screen::Broadcast { text: &a.text }).encode(&mut buf) {
+                for &conn in d.access.keys() {
+                    if matches!(d.state.screen_of(conn), Some(1..=5))
+                        && server.send_event(conn, &buf[..n]).is_ok()
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            d.say(format_args!("notice: {}, to {count} screens", a.summary));
+            d.countdown = a.countdown;
+            d.redraw_at = if d.countdown.is_some() {
+                deadline_after(SECOND)
+            } else {
+                WAIT_FOREVER
+            };
+            if a.going_down {
+                d.state.going_down(clock_get());
+            }
+            d.row();
+        }
         return;
     }
     match packet.key {
@@ -857,6 +905,9 @@ fn run() -> u8 {
         settings,
         cache: GlyphCache::new(status::FONT, FONT_MONO_PX, format),
         access: BTreeMap::new(),
+        countdown: None,
+        redraw_at: WAIT_FOREVER,
+        announcements: Vec::new(),
         pixels: BTreeMap::new(),
         devices: [
             Device {
@@ -993,7 +1044,11 @@ fn run() -> u8 {
         let until = d.review.as_ref().map_or(WAIT_FOREVER, |p| p.until);
         let until = until.min(d.state.login_deadline().unwrap_or(WAIT_FOREVER));
         let until = until.min(d.state.start_deadline().unwrap_or(WAIT_FOREVER));
-        match port_wait(port, d.seat_deadline().min(until)) {
+        if clock_get() >= d.redraw_at {
+            d.row();
+            d.redraw_at = deadline_after(SECOND);
+        }
+        match port_wait(port, d.seat_deadline().min(until).min(d.redraw_at)) {
             Ok(p) if stop_asked(own, port, &p) => return 0,
             Ok(p) => handle(&mut d, &mut server, &p),
             Err(Error::TimedOut) => (),

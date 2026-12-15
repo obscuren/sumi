@@ -728,6 +728,9 @@ impl State {
     }
 
     /// Shows screen `n` (see the module docs).
+    pub fn going_down(&mut self, now: u64) {
+        self.switch(LOG_SCREEN, now);
+    }
     fn switch(&mut self, n: u8, time_ns: u64) {
         if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
