@@ -444,11 +444,18 @@ impl Handler for Kurafsd {
             }
         };
         // Taken out while it is served, so the tree can be changed; put back after.
-        let Some(c) = self.conns.remove(&conn) else {
+        let Some(mut c) = self.conns.remove(&conn) else {
             close(handles);
             return None;
         };
         let tree = matches!(c.at, At::Tree(_));
+        if tree {
+            if let Some(code) = c.access.intercept(header, msg, handles.len()) {
+                close(handles);
+                self.conns.insert(conn, c);
+                return Some(Reply::status(&header, code));
+            }
+        }
         // Only a file's `GetSnapshot` carries a handle (its quota), and a storage connection's
         // requests theirs (`OPEN_STORAGE`'s end); any other request's are closed unread.
         let snapshot = tree && c.kind == kind::FILE && header.ordinal == file::GET_SNAPSHOT;

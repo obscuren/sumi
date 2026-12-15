@@ -218,7 +218,7 @@ and Sumi desktop and production builds.
 
 ## D. Files and execution isolation
 
-1. [ ] Verify stage 4 dependencies against the actual integration tree.
+1. [x] Verify stage 4 dependencies against the actual integration tree.
    Check `/applications`, user roots, service storage, sealed libraries,
    delayed loads and the device allowlist. Reject new code between approval
    and use. No new service may inherit all of `/dev`.
@@ -230,6 +230,30 @@ and Sumi desktop and production builds.
    Cover cancellation, destination changes, denied overwrite, partial write,
    restart and selection replacement. Test the F6 launch with a real
    document selected by the user. Commit the file and isolation evidence.
+
+**D1 review at 1ef06b8f.** Main remains at 7d689898. Kura stage 4 on
+the separate branch at 38d6bdbe contains the startup wait and device
+allowlist, sealed system tree and versioned file objects. The current
+stage 3 service publishes home, etc and var. The private Kura volume
+works across a cold boot. This tree cannot yet promise sealed delayed
+library lookup or a system applications root. Withhold dynamic SABs,
+normal-image activation and broad views until the integrated tests pass.
+The isolated broker has no device paths. Existing stage 3 supervisors
+still need the stage 4 startup wait before device paths can be narrowed.
+
+A writable directory would also enable a new executable snapshot.
+The new connection restriction covers a fresh connection and all
+subsequent opens below it, including empty paths. Both Kura and RAM
+services refuse code extraction. Read-only connections additionally deny
+mutation and write opens before any side effect. Only transfer a freshly
+restricted connection after acknowledgement. Recheck these guards on
+stage 4's GetSlice dispatch when reconciling the two branches.
+
+The 1280×800 guest and cold reboot checked both storage services. Host
+checks passed 94 protocol, 239 namespace, filesystem and configuration,
+seven kurafsd and eight bundle tests. Clippy covered the protocol and
+host test targets. The RAM server binary requires the x86-64 Sumi build.
+Both cross-builds and the control boot passed.
 
 ## E. Typed actions and acceptance
 

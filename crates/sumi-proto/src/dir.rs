@@ -8,7 +8,9 @@
 //! Paths travel as given; the server checks them with [`path`](mod@crate::path) (a view root
 //! allows a leading `/`, other nodes do not).
 
+mod confine;
 use alloc::vec::Vec;
+pub use confine::{Access, CONFINE};
 
 use sumi_abi::{MAX_GROUPS, Stamp};
 

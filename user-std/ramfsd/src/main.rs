@@ -97,6 +97,7 @@ fn close(handles: &[Handle]) {
 
 /// What a connection reaches, and as whom.
 struct Conn {
+    access: dir::Access,
     ino: Ino,
     who: Who,
     /// A node connection (`tmp`): only opens.
@@ -396,14 +397,14 @@ impl Handler for Ramfsd {
     }
 
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        let (ino, who, node) = match open.from {
+        let (ino, who, node, access) = match open.from {
             // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
             None => {
                 let supervisor = open.flags == NODE && open.on_behalf_of.is_none();
                 if !supervisor || open.path != "tmp" {
                     return Err(NOT_FOUND);
                 }
-                (self.tmp, Who::nobody(), true)
+                (self.tmp, Who::nobody(), true, dir::Access::Normal)
             }
             // `NODE` never gets here (`Admission` refuses it on an accepted connection).
             Some(from) => {
@@ -413,7 +414,7 @@ impl Handler for Ramfsd {
                 }
                 // The trusted stamp on a node connection; else the held connection's own.
                 let who = Who::for_open(&base.who, base.node, open.on_behalf_of);
-                (base.ino, who, false)
+                (base.ino, who, false, base.access.child(open.flags)?)
             }
         };
         // The connection's entry (here and in the server) comes from a block given back.
@@ -425,6 +426,7 @@ impl Handler for Ramfsd {
                     ino,
                     who,
                     node: true,
+                    access,
                     kind: kind::DIR,
                     read: false,
                     write: false,
@@ -445,6 +447,7 @@ impl Handler for Ramfsd {
                 ino: opened.ino,
                 who,
                 node: false,
+                access,
                 kind: opened.kind,
                 read: opened.read,
                 write: opened.write,
@@ -462,10 +465,17 @@ impl Handler for Ramfsd {
             }
         };
         // Taken out while it is served, so the tree can be changed; put back after.
-        let Some(c) = self.conns.remove(&conn) else {
+        let Some(mut c) = self.conns.remove(&conn) else {
             close(handles);
             return None;
         };
+        if !c.node {
+            if let Some(code) = c.access.intercept(header, msg, handles.len()) {
+                close(handles);
+                self.conns.insert(conn, c);
+                return Some(Reply::status(&header, code));
+            }
+        }
         // Only a file's `GetSnapshot` carries a handle (its quota), which `snapshot` takes; any
         // other request's are closed unread (a `GetVmo`'s quota: unsupported).
         let snapshot = !c.node && c.kind == kind::FILE && header.ordinal == file::GET_SNAPSHOT;

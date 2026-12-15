@@ -56,6 +56,7 @@ pub enum At {
 /// What a connection reaches, and as whom.
 pub struct Conn {
     pub at: At,
+    pub access: dir::Access,
     pub who: Who,
     /// `kind::DIR`, `kind::FILE` or `kind::SERVICE`.
     pub kind: u32,
@@ -70,6 +71,7 @@ impl Conn {
     fn bare(at: At, kind: u32) -> Conn {
         Conn {
             at,
+            access: dir::Access::Normal,
             who: Who::nobody(),
             kind,
             read: false,
@@ -116,7 +118,7 @@ pub fn open<D: Disk>(
     open: &OpenArgs<'_>,
     now: impl FnOnce() -> u64,
 ) -> Result<u32, Status> {
-    let (from, who) = match open.from {
+    let (from, who, access) = match open.from {
         // Only the supervisor's `NODE` opens come on `outgoing`, on their own behalf.
         None => {
             if open.flags != NODE || open.on_behalf_of.is_some() {
@@ -157,8 +159,16 @@ pub fn open<D: Disk>(
                 }
                 At::Homes | At::Storage => return Err(NOT_FOUND),
                 _ if base.kind != kind::DIR => return Err(NOT_DIR),
-                At::TreeNode(node) => (node, Who::for_open(&base.who, true, open.on_behalf_of)),
-                At::Tree(node) => (node, Who::for_open(&base.who, false, open.on_behalf_of)),
+                At::TreeNode(node) => (
+                    node,
+                    Who::for_open(&base.who, true, open.on_behalf_of),
+                    base.access.child(open.flags)?,
+                ),
+                At::Tree(node) => (
+                    node,
+                    Who::for_open(&base.who, false, open.on_behalf_of),
+                    base.access.child(open.flags)?,
+                ),
             }
         }
     };
@@ -176,6 +186,7 @@ pub fn open<D: Disk>(
         open.conn,
         Conn {
             at: At::Tree(opened.node),
+            access,
             who,
             kind: opened.kind,
             read: opened.read,
@@ -331,6 +342,32 @@ mod tests {
             on_behalf_of,
         };
         open(fs, conns, &args, || NOW)
+    }
+
+    #[test]
+    fn delegated_root_cannot_be_reopened_with_more_rights() {
+        let mut fs = fs();
+        let mut conns = BTreeMap::new();
+        open_on(&mut fs, &mut conns, None, 1, "home", NODE, None).unwrap();
+        open_on(
+            &mut fs,
+            &mut conns,
+            Some(1),
+            2,
+            "root",
+            0,
+            Some(&stamp(CLIENT, 0, 0)),
+        )
+        .unwrap();
+        conns.get_mut(&2).unwrap().access = dir::Access::ReadOnly;
+        open_on(&mut fs, &mut conns, Some(2), 3, "", 0, None).unwrap();
+        assert_eq!(conns[&3].access, dir::Access::ReadOnly);
+        for flags in [WRITE, CREATE, WRITE | dir::TRUNCATE] {
+            assert!(open_on(&mut fs, &mut conns, Some(3), 4, "note", flags, None).is_err());
+        }
+        open_on(&mut fs, &mut conns, Some(3), 4, "note", 0, None).unwrap();
+        assert_eq!(conns[&4].access, dir::Access::ReadOnly);
+        assert_eq!(conns[&1].access, dir::Access::Normal);
     }
 
     /// Task 11: the node `storage` (a `NODE` open on `outgoing`) takes only opens of `""`

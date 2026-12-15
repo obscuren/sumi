@@ -199,6 +199,46 @@ fn restored(root: Handle) -> Result<bool, String> {
     require(policy.check(q, clock_get()) == Response::Denied)?;
     Ok(true)
 }
+fn confined(log: Handle, view: Handle, base: &str) -> Result<(), String> {
+    use crate::files::confine;
+    use sumi_proto::{dir, from_error};
+    use sumi_rt::{Error, file};
+    let denied = from_error(Error::AccessDenied);
+    let until = deadline_after(STARTUP);
+    let path = format!("{base}/authority-{}", clock_get());
+    fs::create_dir(&path).map_err(err)?;
+    let file = format!("{path}/payload");
+    fs::write(&file, b"plain data").map_err(err)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    let folder = own(ns::open(view, &path, dir::DIRECTORY, until).map_err(err)?.0);
+    confine(raw(&folder), dir::Access::Data, until).map_err(err)?;
+    let f = own(ns::open(raw(&folder), "payload", dir::WRITE, until)
+        .map_err(err)?
+        .0);
+    require(file::get_snapshot(raw(&f), quota_create(1).map_err(err)?, until) == Err(denied))?;
+    drop(f);
+    confine(raw(&folder), dir::Access::ReadOnly, until).map_err(err)?;
+    require(confine(raw(&folder), dir::Access::Data, until).is_err())?;
+    let copy = own(ns::open(raw(&folder), "", dir::DIRECTORY, until)
+        .map_err(err)?
+        .0);
+    require(
+        matches!(ns::open(raw(&copy),"payload",dir::WRITE|dir::TRUNCATE,until),Err(e) if e==denied),
+    )?;
+    require(ns::open(raw(&copy), "../policy", 0, until).is_err())?;
+    let f = own(ns::open(raw(&copy), "payload", 0, until).map_err(err)?.0);
+    require(file::read_all(raw(&f), 128, until).map_err(err)? == b"plain data")?;
+    require(file::get_snapshot(raw(&f), quota_create(1).map_err(err)?, until) == Err(denied))?;
+    drop((f, copy, folder));
+    fs::remove_file(file).map_err(err)?;
+    fs::remove_dir(path).map_err(err)?;
+    let _ = debug_write(
+        log,
+        "delegated data cannot become code or reopen for writing",
+    );
+    Ok(())
+}
+
 pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Result<(), String> {
     let tmp = own(ns::open_wait(view, "/tmp", 0, deadline_after(STARTUP))
         .map_err(err)?
@@ -209,6 +249,9 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     let path = format!("/tmp/appd-{generation}");
     fs::create_dir(&path).map_err(err)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    confined(log, view, &path).map_err(|why| format!("scratch restriction {why}"))?;
+    confined(log, view, appd::policy::store::DIRECTORY)
+        .map_err(|why| format!("state restriction {why}"))?;
     let dir = format!("{path}/Notes.app");
     fs::create_dir(&dir).map_err(err)?;
     fs::create_dir(format!("{dir}/bin")).map_err(err)?;

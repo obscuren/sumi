@@ -4,6 +4,8 @@ mod consent;
 #[cfg(target_os = "sumi")]
 mod driver;
 #[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
+mod files;
+#[cfg(all(target_os = "sumi", feature = "desktop-tests"))]
 mod fixture;
 #[cfg(target_os = "sumi")]
 mod guest;
