@@ -15,6 +15,7 @@ mod musl;
 mod pie;
 mod qemu;
 mod runner;
+pub mod sdk;
 mod shutdown;
 mod std_toolchain;
 mod tcc;
@@ -68,7 +69,7 @@ fn lock_dir(dir: PathBuf) -> Result<File, String> {
     Ok(file)
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(msg) => {

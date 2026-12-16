@@ -329,6 +329,20 @@ impl Fnv {
 /// release, without debuginfo, into `target/user-std` (position-independent, linked by
 /// `user-std.ld`); the caller adds what to build.
 fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
+    build_command(
+        root,
+        toolchain,
+        Path::new("user-std/Cargo.toml"),
+        &toolchain.guest.cargo_dir("target/user-std"),
+    )
+}
+
+pub(crate) fn build_command(
+    root: &Path,
+    toolchain: &Toolchain,
+    manifest: &Path,
+    output: &Path,
+) -> Command {
     let script = root.join(OVERLAY).join("user-std.ld");
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
@@ -344,9 +358,10 @@ fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
             "{OVERLAY}/{}-unknown-sumi.json",
             toolchain.guest.name()
         ))
-        .args(["--manifest-path", "user-std/Cargo.toml"])
+        .arg("--manifest-path")
+        .arg(manifest)
         .arg("--target-dir")
-        .arg(toolchain.guest.cargo_dir("target/user-std"))
+        .arg(output)
         .env("RUSTC", toolchain.rustc())
         // Position-independent programs (the target's `pie`) pack the relative relocations
         // their start applies (`DT_RELR`), as `sumi-rt`'s do (phase 7.5b Task 3).

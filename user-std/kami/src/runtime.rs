@@ -116,18 +116,199 @@ impl Scene {
         }
     }
 }
+#[cfg(any(test, target_os = "sumi"))]
+fn activate(app: &mut sumi::lifecycle::Dispatcher<()>, intent: sumi::Intent) -> sumi::Reply {
+    use sumi::{Intent, Reply};
+    match intent {
+        Intent::Launch | Intent::Reopen => Reply::Handled,
+        Intent::Quit => {
+            app.quit();
+            Reply::Handled
+        }
+        _ => Reply::Unsupported,
+    }
+}
+
+#[test]
+fn activation_keeps_one_window_until_quit() {
+    use sumi::{
+        Instance, Intent, Reply,
+        lifecycle::{Dispatcher, Event, Launch},
+    };
+    let mut app = Dispatcher::new(Launch {
+        reason: Intent::Launch,
+        instance: Some(Instance {
+            session: 1,
+            serial: 2,
+        }),
+        window: 3,
+        generation: 1,
+    });
+    while let Some(event) = app.poll() {
+        app.default_action(&event);
+    }
+    app.opened();
+    assert_eq!(activate(&mut app, Intent::Launch), Reply::Handled);
+    assert_eq!(activate(&mut app, Intent::Reopen), Reply::Handled);
+    assert_eq!(activate(&mut app, Intent::Documents), Reply::Unsupported);
+    assert!(matches!(app.poll(), Some(Event::DidOpen(3))));
+    assert!(app.poll().is_none());
+    assert_eq!(activate(&mut app, Intent::Quit), Reply::Handled);
+    let mut closed = false;
+    while let Some(event) = app.poll() {
+        app.default_action(&event);
+        if matches!(event, Event::WillClose) {
+            assert!(!closed);
+            closed = true;
+            app.destroyed();
+        }
+    }
+    assert!(closed && app.ended());
+}
+
+#[cfg(target_os = "sumi")]
+mod guest {
+    use super::*;
+    use std::os::sumi::{
+        handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
+        startup,
+    };
+    use sumi::{
+        Intent,
+        lifecycle::{
+            Dispatcher, Launch,
+            activation::{Connection, Incoming},
+        },
+    };
+    use sumi_rt::{
+        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, deadline_after, port_create,
+        port_wait, wait_async,
+    };
+    use sumi_window::{Event as Wire, Window};
+
+    const WINDOW: u64 = 1;
+    const APPLICATION: u64 = 2;
+    const TIMEOUT: u64 = 10_000_000_000;
+
+    impl From<sumi_rt::Error> for Error {
+        fn from(error: sumi_rt::Error) -> Self {
+            Self::Platform(sumi_proto::from_error(error))
+        }
+    }
+
+    pub(super) struct Broker {
+        connection: Connection,
+        port: OwnedHandle,
+        window_armed: bool,
+    }
+
+    impl Broker {
+        fn port(&self) -> Handle {
+            Handle(self.port.as_raw_handle())
+        }
+
+        pub(super) fn register(&mut self, app: &Dispatcher<()>) -> Result<()> {
+            self.connection.register(
+                app,
+                Intent::Launch.bit() | Intent::Reopen.bit() | Intent::Quit.bit(),
+            )?;
+            self.arm()
+        }
+
+        fn arm(&self) -> Result<()> {
+            wait_async(
+                self.connection.handle(),
+                SIG_READABLE | SIG_PEER_CLOSED,
+                self.port(),
+                APPLICATION,
+            )?;
+            Ok(())
+        }
+
+        pub(super) fn wait(
+            &mut self,
+            w: &mut Window,
+            app: &mut Dispatcher<()>,
+        ) -> Result<Option<Wire>> {
+            self.connection.flush_votes(app)?;
+            // Synchronous frame operations may have queued surface events.
+            if let Some(event) = w.poll()? {
+                return Ok(Some(event));
+            }
+            if !self.window_armed {
+                w.arm(self.port(), WINDOW)?;
+                self.window_armed = true;
+            }
+            match port_wait(self.port(), WAIT_FOREVER)?.key {
+                WINDOW => self.window_armed = false,
+                APPLICATION => {
+                    match self.connection.incoming(deadline_after(TIMEOUT))? {
+                        Incoming::Work(work) => {
+                            let answer = activate(app, work.intent);
+                            self.connection.complete(work.request, answer)?;
+                        }
+                        Incoming::Termination(message) => {
+                            if !app.session_message(message) {
+                                return Err(Error::Platform(sumi_proto::BAD_MESSAGE));
+                            }
+                        }
+                    }
+                    self.arm()?;
+                }
+                _ => return Err(Error::Platform(sumi_proto::BAD_MESSAGE)),
+            }
+            Ok(None)
+        }
+    }
+
+    pub(super) fn start(title: &str) -> Result<(Option<Broker>, Option<Window>, Launch)> {
+        Ok(
+            match (startup::take("application"), startup::take("window")) {
+                (Some(endpoint), Some(surface)) => {
+                    let (connection, mut launch) =
+                        Connection::start(endpoint, 0, deadline_after(TIMEOUT))?;
+                    let window =
+                        Window::connect(Handle(surface.into_raw_handle()), title, 400, 200)?;
+                    let (generation, id) = window.identity();
+                    // The broker session remains in launch.instance. Windowd
+                    // assigns its own generation for surface activity.
+                    launch.generation = generation;
+                    launch.window = id;
+                    // SAFETY: port_create returns a fresh owned port.
+                    let port = unsafe { OwnedHandle::from_raw_handle(port_create()?.0) };
+                    (
+                        Some(Broker {
+                            connection,
+                            port,
+                            window_armed: false,
+                        }),
+                        Some(window),
+                        launch,
+                    )
+                }
+                (None, None) => (
+                    None,
+                    None,
+                    Launch {
+                        reason: Intent::Direct,
+                        instance: None,
+                        window: 0,
+                        generation: 0,
+                    },
+                ),
+                _ => return Err(Error::NoWindow),
+            },
+        )
+    }
+}
+
 #[cfg(target_os = "sumi")]
 fn run(title: &str, mut scene: Scene) -> Result<()> {
-    use sumi::lifecycle::{Dispatcher, Event, Launch};
+    use sumi::lifecycle::{Dispatcher, Event};
     use sumi_proto::window::{BUTTON, COMMIT_TEXT, Configure, KEY, MOTION, PREEDIT, VISIBLE};
     use sumi_window::{Event as Wire, Window};
-    let mut app = Dispatcher::<()>::new(Launch {
-        reason: sumi::Intent::Direct,
-        instance: None,
-        window: 0,
-        generation: 0,
-    });
-    let mut win: Option<Window> = None;
+    let (mut broker, mut win, launch) = guest::start(title)?;
+    let mut app = Dispatcher::<()>::new(launch);
     let mut config: Option<Configure> = None;
     let mut redraw = false;
     let mut active = false;
@@ -136,7 +317,7 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
         while let Some(event) = app.poll() {
             app.default_action(&event);
             match event {
-                Event::DidFinishLaunching(_) => {
+                Event::DidFinishLaunching(_) if broker.is_none() => {
                     let w = Window::direct(title, 400, 200)?;
                     let (generation, id) = w.identity();
                     if !app.attach_direct(generation, id) {
@@ -190,9 +371,23 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
                 redraw = false;
             }
         }
-        match w.wait() {
+        let event = if let Some(broker) = &mut broker {
+            match broker.wait(w, &mut app) {
+                Ok(None) => continue,
+                Ok(Some(event)) => Ok(event),
+                Err(error) => Err(error),
+            }
+        } else {
+            w.wait().map_err(Error::from)
+        };
+        match event {
             Ok(Wire::Configure(c)) => {
                 app.configured(&c);
+                if config.is_none()
+                    && let Some(broker) = &mut broker
+                {
+                    broker.register(&app)?;
+                }
                 config = Some(c);
                 redraw = true
             }
@@ -212,7 +407,7 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
                     scene.cancel()
                 }
             }
-            Ok(Wire::Input(batch)) => {
+            Ok(Wire::Input(batch)) if !app.prepared() => {
                 for e in batch.events {
                     match (e.kind, e.position) {
                         (KEY, _) if e.value > 0 => scene.key(e.code, e.mods, e.value != 1),
@@ -224,7 +419,7 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
                     }
                 }
             }
-            Ok(Wire::Text(t)) if scene.popup.is_none() => {
+            Ok(Wire::Text(t)) if !app.prepared() && scene.popup.is_none() => {
                 for e in t.edits {
                     let _ = scene.edit(match e.kind {
                         COMMIT_TEXT => Edit::Insert(&e.text),

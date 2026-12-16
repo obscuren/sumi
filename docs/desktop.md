@@ -97,6 +97,51 @@ A locked or busy desktop can decline shutdown. Unlock it and try again.
 Once the service stop begins, the log screen shows progress. Let Sumi
 close Kura and power off. Closing the QEMU window yourself cuts power.
 
+## Build a Rust application from the host
+
+Start in the Sumi checkout with the same prerequisites as
+`cargo xtask desktop --terminal --headless`. Build the Cargo plugin and
+put its directory on your shell's search path. The generated crate uses
+local paths to this checkout's Sumi and Kami libraries. Keep the checkout
+in place while working on the app.
+
+```sh
+cargo build -p xtask --bin cargo-sumi
+export PATH="$PWD/target/debug:$PATH"
+cd "$(mktemp -d)"
+cargo sumi new Sketch
+cd Sketch
+cargo sumi run
+cargo sumi bundle --release
+```
+
+Edit `src/main.rs` to change the [Kami window](../user-std/kami/examples/hello.rs).
+Choose a unique reverse-domain ID in `app.toml` before distributing the
+bundle. Keep the executable at `bin/<Cargo package name>`. Project names
+start with an ASCII letter, end with a letter or digit and may contain
+hyphens or underscores. The limit is 63 characters.
+
+Both commands build an optimized static PIE for the native guest by default.
+Pass `--arch aarch64` or `--arch x86_64` to either. As with other Cargo
+builds, use trusted projects and dependencies. Build scripts execute on
+the host. Only the resulting application runs in the disposable guest.
+
+`cargo sumi run` boots a fresh test desktop, submits the app through appd
+and waits for the application window to close. Use `cargo sumi run --headless`
+to request the normal window close automatically. Personal accounts and
+Kura disks are outside this run. The temporary guest data disappears
+after the run. The project and build cache remain on the host.
+
+`cargo sumi bundle --release` prints the path to the completed directory,
+for example `target/aarch64-unknown-sumi/release/Sketch.app`. It includes
+`app.toml`, the executable, the declared icon and files under `resources/`.
+The guest reads these assets under `/resources`. Keep sources, hidden
+files, links and Cargo metadata out of the resource tree. The packager
+allows 256 resource entries and 16 MiB of assets. The main executable
+must fit appd's 8 MiB launch limit. Rebuilding replaces the previous
+output for the same application only after validation. If you change
+the application ID, move the old output aside first.
+
 ## Try an application
 
 Suzuri is an ordinary Rust application in a **Sumi App Bundle**.

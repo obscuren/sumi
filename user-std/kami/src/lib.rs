@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! Declarative, UI-thread owned windows for Sumi.
 mod menu;
 mod runtime;

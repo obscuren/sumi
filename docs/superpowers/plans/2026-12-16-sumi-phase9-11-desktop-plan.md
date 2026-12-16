@@ -142,7 +142,7 @@ changes. Neither integration was built in this milestone.
   reconciliation, bindings, coalescing, focus, semantic roles, custom
   drawing, worker completion after close and idle rendering. Implement
   reusable menu presentation over `sumi-ui/src/command.rs`. Run M1–M3.
-- [ ] **A4 Host tooling.** Add the Cargo subcommand using existing target
+- [x] **A4 Host tooling.** Add the Cargo subcommand using existing target
   selection and bundle parsing. Exercise `cargo sumi new`, `run` and
   `bundle --release` in a temporary external crate. Check target ELF,
   layout, resources and dependencies. Keep source and build metadata
@@ -299,6 +299,41 @@ belongs to A5, owned popup capacity to C, external accessibility to D,
 and document editing and exchange to E. No GPU or KuraFS changes were
 integrated.
 
+### A4 · Host Cargo tooling, 16 December 2026
+
+The baseline on `aaff47f6` returned “no such command” for `cargo sumi`.
+Follow the [host walkthrough](../../desktop.md#build-a-rust-application-from-the-host)
+to build the plugin. The two binaries share xtask's architecture parsing,
+Rust overlay, linker settings and QEMU runner. The plugin clears Cargo's
+inherited toolchain selection so external projects use the checkout's
+pinned guest tools. Publication uses a validated snapshot of the manifest,
+static PIE and assets. The previous output survives validation failures.
+
+The disposable terminal image carries the external app in its boot
+archive. The SDK fixture stages a private user installation to support
+executable snapshots and read-only resources. A direct attempt to launch
+from the archive failed admission. The issuer now calls the normal
+driver's submit path with the discovered directory. Kami registers on
+first configure and replies to the broker over its activation connection.
+The session instance and the window generation have separate identities.
+The authenticated login and dynamic application cases remain in A5.
+
+- `cargo test -p xtask` passed 248 host tests including plugin discovery.
+  The external boot test is opt-in and ran separately.
+- `cargo test --manifest-path user-std/Cargo.toml -p kami -p sumi -p sumi-ui -p appd -p sumi-app -p sumi-bundle -p windowd --lib --tests`
+  passed 226 host tests.
+- `cargo test -p xtask --test cargo_sumi -- --ignored --nocapture`
+  created Sketch outside both workspaces. On aarch64 and x86_64 it
+  verified the ELF machine, layout and resource contents, rejected a bad
+  manifest without replacing the prior bundle, then launched and closed
+  the app in QEMU TCG with four CPUs, 512 MiB and a 1280×800 boot display.
+  Guest code read a nested resource and verified that writing failed.
+  The interactive display was not exercised.
+- Strict Clippy passed for the xtask library, binaries and CLI integration
+  test and for the Kami and appd host targets. An all-targets xtask run
+  also checks older unit tests and reports four existing `.err().expect()`
+  calls and a constant assertion. No GPU or KuraFS branch was merged.
+
 ## B · Install, remove and refresh
 
 - [ ] **B1 Catalogue.** Bind the authenticated catalogue to /applications
@@ -445,4 +480,5 @@ Record optional Doom configuration and accelerator availability. Use the
 | A1 | This change · AArch64 and x86_64 | 646 host tests and both headless terminal walkthroughs including verified runtime checks | Pass |
 | A2 | This change · AArch64 and x86_64 | 731 host tests, desktop and login on both guests, x86_64 terminal | Pass, optional Doom unavailable |
 | A3 | This change · AArch64 and x86_64 | 272 host tests including M1–M3, cross-built examples and both terminal walkthroughs | Pass |
-| A3–J | Pending | Add a row per check as work lands | Planned |
+| A4 | This change · AArch64 and x86_64 | 474 host tests and external Cargo walkthrough on both guests | Pass |
+| A5–J | Pending | Add a row per check as work lands | Planned |

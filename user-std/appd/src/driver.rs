@@ -6,6 +6,8 @@ mod access;
 mod actions;
 pub(super) mod desktop;
 mod ending;
+#[cfg(feature = "desktop-tests")]
+pub(super) mod sdk;
 use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
 mod launch;
@@ -37,6 +39,8 @@ use sumi_rt::{
 };
 const ISSUER: u64 = 1;
 struct Driver {
+    #[cfg(feature = "desktop-tests")]
+    sdk: Option<sdk::Run>,
     desktop: Option<desktop::Desktop>,
     ending: Option<ending::Control>,
     issuer: Handle,
@@ -115,6 +119,8 @@ impl Driver {
         let generation = u64::from_le_bytes(nonce[..8].try_into().unwrap()).max(1);
         let (access, registry) = access::Access::start(owner.uid, generation, nonce, desktop)?;
         let d = Driver {
+            #[cfg(feature = "desktop-tests")]
+            sdk: None,
             desktop: None,
             ending: control.map(ending::Control::new),
             issuer,
@@ -266,6 +272,10 @@ impl Driver {
     fn run(&mut self) -> Result<(), Error> {
         loop {
             self.step()?;
+            #[cfg(feature = "desktop-tests")]
+            if self.sdk_progress()? {
+                return Ok(());
+            }
             self.report_progress()?;
             if self
                 .access
@@ -374,6 +384,11 @@ impl Driver {
                 _ => lost = true,
             }
             if lost {
+                #[cfg(feature = "desktop-tests")]
+                if self.sdk.is_some() {
+                    let child = self.children.remove(&i).ok_or(Error::Invalid)?;
+                    child.finish(&mut self.broker, deadline_after(STARTUP))?;
+                }
                 self.retire(i)
             }
         }

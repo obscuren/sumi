@@ -758,6 +758,54 @@ fn only_the_shutdown_boot_delays_kura_commits() {
     );
 }
 impl Image {
+    /// Extend only the disposable terminal image. The application is never
+    /// part of the checkout's system volume or an interactive login image.
+    pub(crate) fn sdk_bundle(
+        &mut self,
+        name: &str,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut out = Writer::new();
+        let mut changed = false;
+        for entry in sumi_initrd::Archive::new(&self.initrd).entries() {
+            let entry = entry.map_err(|e| format!("{e:?}"))?;
+            let path = entry.path();
+            if path == "etc/services.conf" {
+                let config = std::str::from_utf8(entry.data).map_err(|e| e.to_string())?;
+                if config.matches("\nargs = terminal\n").count() != 1 {
+                    return Err("expected terminal test service".into());
+                }
+                let config = config.replace("\nargs = terminal\n", "\nargs = sdk\n");
+                changed = true;
+                out.add_file(path, config.as_bytes())
+            } else if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
+                out.add_dir(path)
+            } else {
+                out.add_file(path, entry.data)
+            }
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        if !changed {
+            return Err("missing SDK test services".into());
+        }
+        let mut dirs = BTreeSet::new();
+        for (file, bytes) in entries {
+            let path = format!("applications/{name}.app/{file}");
+            for (end, _) in path.match_indices('/') {
+                let dir = &path[..end];
+                if dirs.insert(dir.to_owned()) {
+                    out.add_dir(dir).map_err(|e| format!("{dir}: {e:?}"))?;
+                }
+            }
+            out.add_file(&path, &bytes)
+                .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        self.initrd = out.finish();
+        self.initrd
+            .resize(self.initrd.len().next_multiple_of(PAGE), 0);
+        Ok(())
+    }
+
     /// Reuse the compiled login system. Change just the first-stage service arguments.
     pub fn shutdown_test(&self) -> Result<Self, String> {
         let mut out = Writer::new();
