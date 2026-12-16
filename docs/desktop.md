@@ -192,8 +192,11 @@ bundle at that location. The admin shell manages files only. Use
 installations share a name, specify the origin for info, run and removal.
 The launcher shows the origin. Right-click a result or use Shift+F10
 to inspect it. Enter launches the selected result. F2 in the details
-view toggles a favourite for the current launcher connection. A retired
-installation key loses its favourite.
+view toggles a favourite for the current launcher connection. An
+unrelated installation can change the launch key without removing
+the favourite. The refreshed catalogue must still verify the same
+installation and code. A missing, unavailable or replaced application
+loses its favourite. Select the result again after a key change.
 
 Use `app permissions` to see remembered and live scopes. In the
 authenticated Suzuri shell, `app reset Sketch geometry` clears the decision

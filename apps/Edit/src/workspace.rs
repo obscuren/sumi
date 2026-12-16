@@ -80,6 +80,14 @@ impl Workspace {
             ..Self::start()
         }
     }
+    /// Kami reuses a closed window's slot. A pending close freezes every
+    /// model, so defer cleanup until that decision has been resolved.
+    pub fn reset_view(&mut self, view: ViewId) -> Result<()> {
+        for &doc in self.tabs.keys() {
+            self.docs.model_mut(doc)?.detach(view);
+        }
+        Ok(())
+    }
     pub fn active(&self) -> DocumentId {
         *self.tabs.active().unwrap()
     }

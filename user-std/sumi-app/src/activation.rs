@@ -359,7 +359,9 @@ impl Connection {
 
 /// A second top-level surface has an independent lease. Return this
 /// token after destroying the surface, even if its connection failed.
+/// Dropping it also signals abandonment if the explicit release cannot be sent.
 pub struct RootLease {
+    _liveness: OwnedHandle,
     instance: Instance,
     release: [u8; 21],
 }
@@ -375,7 +377,7 @@ impl Connection {
         if !self.registered {
             return Err(Error::Invalid);
         }
-        let request = Request::Create {
+        let request = Request::CreateTracked {
             epoch: gesture.epoch,
             serial: gesture.serial,
         }
@@ -400,7 +402,6 @@ impl Connection {
         let mut info = MsgInfo::default();
         let mut handles = [Handle(0)];
         channel_read(a, &mut release, &mut handles, &mut info)?;
-        drop(local);
         if info.handles != 1 {
             return Err(Error::Invalid);
         }
@@ -415,6 +416,7 @@ impl Connection {
         Ok((
             end,
             RootLease {
+                _liveness: local,
                 instance: self.instance,
                 release,
             },

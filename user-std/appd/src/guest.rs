@@ -48,7 +48,7 @@ pub enum Incoming {
 pub struct ChildJob {
     pub bookmark: Option<[u8; 32]>,
     _lease: Option<Lease>,
-    roots: Vec<Lease>,
+    roots: Vec<(Lease, Option<OwnedHandle>)>,
     reopen: std::cell::Cell<Option<u64>>,
     _job: Job,
     _runtime: Option<runtime::View>,
@@ -385,8 +385,19 @@ impl ChildJob {
             .ok_or(Error::AccessDenied)?
             .optional(op, q)
     }
+    pub fn reap_roots(&mut self) {
+        sumi_exchange::root::reap(&mut self.roots, |reply| {
+            wait_one(raw(reply), SIG_PEER_CLOSED, 0)
+                .ok()
+                .map(|seen| seen & SIG_PEER_CLOSED != 0)
+        });
+    }
     pub fn release_root(&mut self, id: (u64, u64)) {
-        if let Some(i) = self.roots.iter().position(|l| l.identity() == id) {
+        if let Some(i) = self
+            .roots
+            .iter()
+            .position(|(lease, _)| lease.identity() == id)
+        {
             self.roots.swap_remove(i);
         }
     }
@@ -395,6 +406,7 @@ impl ChildJob {
         view: Handle,
         proof: sumi_proto::window::admission::Evidence,
         reply: OwnedHandle,
+        tracked: bool,
     ) -> Result<(), Error> {
         if self.roots.len() >= 2 || self._lease.is_none() {
             return Err(Error::AccessDenied);
@@ -411,7 +423,7 @@ impl ChildJob {
             .map_err(|_| Error::Invalid)?;
         channel_write(raw(&reply), &token, &[raw(&end)])?;
         let _ = end.into_raw_handle();
-        self.roots.push(lease);
+        self.roots.push((lease, tracked.then_some(reply)));
         Ok(())
     }
     pub fn restrict(&self, mask: u16) -> Result<(), Error> {

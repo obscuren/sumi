@@ -139,8 +139,26 @@ impl Launcher {
         let old = self.current().map(|p| p.id);
         let explicit = self.explicit;
         let stale = self.stale;
-        self.pins
-            .retain(|id| rows.iter().any(|p| p.available && p.id == *id));
+        // Only a favourite can follow a rotated key. Never carry the
+        // selection, details target or launch eligibility across a rescan.
+        self.pins = self
+            .all
+            .iter()
+            .filter(|p| self.pinned(p.id))
+            .filter_map(|old| {
+                rows.iter()
+                    .find(|new| {
+                        new.available
+                            && (new.id == old.id
+                                || (old.favourite().is_some()
+                                    && old.favourite() == new.favourite()
+                                    && old.home == new.home
+                                    && old.directory == new.directory
+                                    && old.bundle == new.bundle))
+                    })
+                    .map(|p| p.id)
+            })
+            .collect();
         self.all = rows;
         self.filter();
         if let Some(id) = old {

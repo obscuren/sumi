@@ -145,6 +145,39 @@ has a pending wake. Other notification failures retain the invalidation
 until the broker takes it. Both architecture prerequisite checks passed.
 The optional Doom source and local WAD configuration are absent.
 
+### Follow-up to 2125db8b
+
+Both updated editor runs (`candidate-arm`, `ordered-x`) passed with
+ordered input, export and private document restore. Each ended with
+zero logged window resources and an empty session job. Both login
+reruns (`login-sync-{arm,x}`) passed the clipboard comparison. Desktop,
+application and fault runs passed in `{desktop,apps,faults}-more-{arm,x}`.
+
+Additional review tests in `reclaim-host.log` cover selection, caret and
+scroll reset on a recycled view slot, including delayed cleanup while
+a document close is frozen. Tracked root requests retain the reply pair
+for the lifetime of the lease. A broker wake can reclaim a dropped peer
+even if the explicit release was lost. Legacy clients still need explicit
+release. Tests simulate the peer states. A live lost-reply injection is
+still outstanding. Broker and shell tests now distinguish a favourite
+surviving an unrelated change from an old launch key, which stays invalid.
+Both favourite tests failed before the fix. The host suite passed 909
+tests and strict lint passed in `reclaim-lint.log`.
+
+### Storage pressure and warm restart
+
+Run `cargo xtask desktop-pressure --arch ARCH` with the pressure
+fixture's own memory profile. The x86 run (`pressure-x.log`) passed.
+On the second boot account storage opened at 4.774 s and the desktop
+registered at 4.878 s. The Arm run (`pressure-arm.log`) drained the
+desktop job, closed the pool cleanly at commit 188 and restarted through
+PSCI. The second boot failed at step 274 waiting for protected entry.
+The display service timed out at 10.867 s, account storage opened at
+20.223 s and init requested desktop startup at 20.514 s. The 10 s
+startup deadline in `dispd/src/state/startup.rs` precedes that request.
+Keep this recovery case open for GPU and KuraFS integration. The cause of
+the storage delay remains unknown.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C

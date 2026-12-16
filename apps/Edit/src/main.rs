@@ -372,12 +372,16 @@ impl Ui {
     fn extra(&self, slot: u64) -> Scene {
         use editor::ViewId;
         let id = ViewId(slot);
+        let reset = std::cell::Cell::new(self.model.borrow_mut().reset_view(id).is_ok());
         let ui = self.clone();
         let surface = Rc::new(RefCell::new(Surface::default()));
         Scene::new(move |env| {
             ui.epoch.get();
+            if !reset.get() {
+                reset.set(ui.model.borrow_mut().reset_view(id).is_ok());
+            }
             let w = ui.model.borrow();
-            if w.modal() || w.panel != Panel::None {
+            if !reset.get() || w.panel != Panel::None {
                 return Text::new("Finish the dialog in Sumi Edit").padding(12);
             }
             let doc = w.active();

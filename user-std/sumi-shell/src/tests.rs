@@ -488,6 +488,18 @@ fn favourites_follow_broker_keys_and_never_promote_a_reinstall() {
         problem: String::new(),
     };
     let mut l = Launcher::default();
+    let first = (7 << 32) | 1;
+    let rotated = (7 << 32) | 2;
+    l.refresh(vec![row(first)]);
+    l.point(14, 75, true);
+    l.toggle_pin();
+    assert!(l.pinned(first));
+    l.refresh(vec![row(rotated)]);
+    assert!(!l.pinned(first) && l.pinned(rotated));
+    assert!(l.details().is_none() && l.selection(10).is_none());
+    l.refresh(vec![row((8 << 32) | 3)]);
+    assert!(!l.pinned((8 << 32) | 3));
+    let mut l = Launcher::default();
     l.refresh(vec![row(1), row(2)]);
     l.point(14, 100, true);
     l.point(26, 230, false);

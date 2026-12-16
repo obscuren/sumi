@@ -675,3 +675,68 @@ fn export_never_clears_dirty_and_a_late_reply_cannot_dismiss_another_panel() {
     assert_eq!(ui.model.borrow().panel, Panel::Find);
     assert!(ui.model.borrow().buffer().dirty());
 }
+
+#[test]
+fn recycled_view_resets_every_tab_without_touching_live_views_or_edits() {
+    use editor::ViewId;
+    let (ui, _main) = launch();
+    let mut old = ui.extra(2);
+    let mut live = ui.extra(3);
+    old.update(600, 400, 1).unwrap();
+    live.update(600, 400, 1).unwrap();
+    let mut w = ui.model.borrow_mut();
+    w.input("first\nline");
+    w.command(&Command::New).unwrap();
+    w.input("second\nline");
+    let mut snapshots = Vec::new();
+    for doc in w.tabs.keys().to_vec() {
+        let b = w.docs.model_mut(doc).unwrap();
+        b.select(ViewId(2), 1, 4);
+        b.scroll(ViewId(2), 1, 7);
+        b.select(ViewId(3), 2, 5);
+        b.scroll(ViewId(3), 1, 3);
+        snapshots.push((
+            doc,
+            b.text().to_owned(),
+            b.revision(),
+            b.view(VIEW),
+            b.view(ViewId(3)),
+        ));
+    }
+    drop(w);
+    old.close();
+    let mut replacement = ui.extra(2);
+    replacement.update(600, 400, 1).unwrap();
+    let w = ui.model.borrow();
+    for (doc, text, revision, main, other) in snapshots {
+        let b = w.docs.model(doc).unwrap();
+        assert_eq!(b.view(ViewId(2)), editor::View::default());
+        assert_eq!(b.view(VIEW), main);
+        assert_eq!(b.view(ViewId(3)), other);
+        assert_eq!(b.text(), text);
+        assert_eq!(b.revision(), revision);
+        assert!(b.dirty() && b.can_undo());
+    }
+    drop(w);
+    replacement.commit_text("new ");
+    replacement.update(600, 400, 1).unwrap();
+    assert_eq!(ui.model.borrow().buffer().text(), "new second\nline");
+    assert_eq!(ui.model.borrow().buffer().view(ViewId(2)).caret, 4);
+}
+
+#[test]
+fn recycled_view_waits_for_frozen_documents_before_resetting() {
+    let (ui, _main) = launch();
+    let mut old = ui.extra(2);
+    old.update(600, 400, 1).unwrap();
+    old.commit_text("draft");
+    old.close();
+    ui.update(|w| w.command(&Command::Close));
+    let mut replacement = ui.extra(2);
+    replacement.update(600, 400, 1).unwrap();
+    assert!(replacement.id(900).is_none());
+    ui.update(|w| w.answer(Decision::Cancel));
+    replacement.update(600, 400, 1).unwrap();
+    replacement.commit_text("new ");
+    assert_eq!(ui.model.borrow().buffer().text(), "new draft");
+}

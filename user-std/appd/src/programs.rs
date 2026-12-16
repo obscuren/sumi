@@ -72,18 +72,24 @@ impl Choice {
 }
 #[derive(Default)]
 pub struct Book {
-    last: u64,
+    last: u32,
+    invalidated: bool,
     keys: Vec<(u64, Choice)>,
 }
 impl Book {
     pub fn select(&self, id: u64) -> Option<&Choice> {
+        if self.invalidated {
+            return None;
+        }
         self.keys
             .iter()
             .find(|(k, c)| *k == id && c.code.is_some())
             .map(|(_, c)| c)
     }
     pub fn invalidate(&mut self) {
-        self.keys.clear();
+        // Preserve the bounded previous rows solely to match verified
+        // favourites on the next scan. No old key may be selected.
+        self.invalidated = true;
     }
     pub fn refresh(&mut self, entries: Vec<(&Entry, Option<Digest>)>) -> Result<Vec<Program>> {
         let entries = entries
@@ -109,11 +115,17 @@ impl Book {
                 code,
                 installation,
             };
-            let id = if let Some((id, _)) = old.iter().find(|(_, key)| key == &choice) {
-                *id
+            let previous = old
+                .iter()
+                .find(|(_, key)| key == &choice)
+                .map(|(id, _)| *id);
+            let id = if let Some(id) = previous.filter(|_| !self.invalidated) {
+                id
             } else {
                 self.last = self.last.checked_add(1).ok_or(Error::TooLarge)?;
-                self.last
+                let favourite = (code.is_some() && installation.is_some())
+                    .then(|| previous.map_or(self.last, |id| (id >> 32) as u32));
+                Program::key(self.last, favourite)
             };
             let app = &e.manifest.application;
             let row = Program {
@@ -139,7 +151,7 @@ impl Book {
         for (at, problem) in rejected {
             self.last = self.last.checked_add(1).ok_or(Error::TooLarge)?;
             let row = Program {
-                id: self.last,
+                id: Program::key(self.last, None),
                 home: at.origin == Origin::Home,
                 title: at.directory.clone(),
                 directory: at.directory,
@@ -156,6 +168,7 @@ impl Book {
         let list = Message::List(1, rows);
         list.encode()?;
         self.keys = next;
+        self.invalidated = false;
         let Message::List(_, rows) = list else {
             unreachable!()
         };
@@ -295,5 +308,33 @@ mod tests {
         p.refresh(vec![]).unwrap();
         assert!(p.select(changed).is_none());
         assert_ne!(changed, refresh(&mut p, Some([3; 32])));
+    }
+    #[test]
+    fn unrelated_changes_preserve_only_the_favourite_not_the_launch_key() {
+        let mut book = Book::default();
+        let install = notes();
+        let mut other = notes();
+        other.location = Location::new(Origin::System, "Notes.app").unwrap();
+        let list = |b: &mut Book, generation, code, include_other| {
+            let mut rows = vec![(&install, Some([code; 32]), Some([generation; 32]))];
+            if include_other {
+                rows.push((&other, Some([code; 32]), Some([8; 32])));
+            }
+            b.publish(rows, vec![]).unwrap()[0].id
+        };
+        let before = list(&mut book, 1, 2, false);
+        book.invalidate();
+        book.invalidate();
+        assert!(book.select(before).is_none());
+        let next = list(&mut book, 1, 2, true);
+        assert!(book.select(before).is_none() && book.select(next).is_some());
+        assert_ne!(before, next);
+        assert_ne!(before >> 32, 0);
+        assert_eq!(before >> 32, next >> 32);
+        book.invalidate();
+        let replaced = list(&mut book, 3, 2, true);
+        assert_ne!(next >> 32, replaced >> 32);
+        book.invalidate();
+        assert_ne!(replaced >> 32, list(&mut book, 3, 4, true) >> 32);
     }
 }

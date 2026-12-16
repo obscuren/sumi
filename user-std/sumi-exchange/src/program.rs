@@ -53,6 +53,18 @@ pub fn valid_draft(line: &str) -> bool {
     !line.trim().is_empty() && line.len() <= 128 && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 impl Program {
+    /// SP02 retains the full 64-bit key for Open. Only the broker assigns
+    /// these connection-local numbers. The high word identifies a verified
+    /// installation for display preferences only. Zero means no continuity.
+    pub fn key(serial: u32, favourite: Option<u32>) -> u64 {
+        u64::from(favourite.unwrap_or_default()) << 32 | u64::from(serial)
+    }
+
+    pub fn favourite(&self) -> Option<u32> {
+        let tag = (self.id >> 32) as u32;
+        (self.available && tag != 0).then_some(tag)
+    }
+
     /// A bounded list ends in this diagnostic when additional rows were omitted.
     pub const OVERFLOW: &'static str = "Catalogue full. Remove unused bundles and refresh";
 

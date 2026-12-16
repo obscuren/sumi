@@ -334,6 +334,12 @@ impl Driver {
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
+            // A client may have timed out or failed to enqueue Release while
+            // we slept. Reclaim its slots before any new admission, including
+            // a primary root in another job competing for the global limit.
+            for child in self.children.values_mut() {
+                child.reap_roots();
+            }
             // Drain invalidation before a concurrently queued Open.
             if self.watches.take() {
                 self.invalidate_programs();
@@ -410,11 +416,14 @@ impl Driver {
                                 job.release_root((generation, launch));
                             }
                         }
-                        (Request::Create { epoch, serial }, Some(reply))
-                            if self.desktop.as_ref().is_some_and(|d| !d.locked)
-                                && self.broker.check_launch().is_ok()
-                                && self.access.entries.contains_key(&i)
-                                && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
+                        (
+                            Request::Create { epoch, serial }
+                            | Request::CreateTracked { epoch, serial },
+                            Some(reply),
+                        ) if self.desktop.as_ref().is_some_and(|d| !d.locked)
+                            && self.broker.check_launch().is_ok()
+                            && self.access.entries.contains_key(&i)
+                            && self.broker.running().any(|(k, _, ready)| k == i && ready) =>
                         {
                             if let Some(job) = self.children.get_mut(&i) {
                                 let _ = job.add_root(
@@ -425,6 +434,7 @@ impl Driver {
                                         serial,
                                     },
                                     reply,
+                                    matches!(q, Request::CreateTracked { .. }),
                                 );
                             }
                         }
