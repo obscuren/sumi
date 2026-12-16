@@ -613,8 +613,26 @@ fn a_bitmap_lie_is_found() {
         p.test_put(tkey(addr), b"lie").unwrap();
         p.commit(t).unwrap();
         t += 10 * S;
-        for round in 0..2 {
-            let r = p.check().unwrap();
+        // Keep the original session for the explicit rebuild below.
+        // On disk a leak permits a writer, a live block marked free does not.
+        if doubly != 0 {
+            let disk = p.disk_mut();
+            let writes = disk.writes();
+            assert!(matches!(
+                Pool::open(&mut *disk, Mode::ReadWrite),
+                Err(crate::OpenError::Damaged(_))
+            ));
+            assert_eq!(disk.writes(), writes);
+        } else {
+            p = reopen(p, Mode::ReadWrite);
+        }
+        for (round, r) in [
+            p.check().unwrap(),
+            reopen_ro_then(&mut p, |q| q.check().unwrap()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 (r.leaked, r.doubly_used),
                 (leaked, doubly),
@@ -623,8 +641,6 @@ fn a_bitmap_lie_is_found() {
             );
             assert!(r.damaged.is_empty() && !r.is_clean());
             assert_eq!(r.free_recorded + leaked, r.free_recomputed + doubly);
-            // The lie is on the disk, with valid checksums.
-            p = reopen(p, Mode::ReadWrite);
         }
         assert_eq!(
             reopen_ro_then(&mut p, |q| q.rebuild_space()),

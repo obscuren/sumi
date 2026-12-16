@@ -50,8 +50,8 @@
 //!   phase*) the allocator logs what it allocates. A bitmap page records the chunk's bits
 //!   **without** those logged blocks: allocation as it stood before the metadata phase.
 //! - Volume, detached and retention trees allocate with logging off. Their blocks
-//!   are in the bitmaps. A writable mount with history or resumable work verifies
-//!   ownership before rewind, pending release or reuse.
+//!   are in the bitmaps. Every writable mount checks ownership before
+//!   rewind, pending release or reuse.
 //! - Open loads the bitmaps, then marks allocated every block the newest root's chunk tree and
 //!   pool tree reach and the bitmap pages themselves (a walk of the two small trees), then
 //!   replays the pending lists. The logged blocks still in use are exactly blocks that walk
@@ -189,7 +189,10 @@
 //! it tries B at the disk's last block. Valid labels must agree and a shorter disk is
 //! `Damaged`. Both rings are read, and every counting copy contributes its format requirements
 //! before any write. `open` selects the highest commit. `open_at` takes a given kept root (a
-//! valid slot that does not count is `NoSuchRoot`); in `ReadWrite` it first deals with every
+//! valid slot that does not count is `NoSuchRoot`). In `ReadWrite` the selected root and all
+//! older kept roots are checked for conflicting allocations with disk repairs disabled.
+//! A stale timed copy that counts again after twin loss (R38) can now block writable open.
+//! Once ownership and policy checks pass, a rewind first deals with every
 //! copy that does not count but would once the newer slots are gone (left by a refused write):
 //! a recent one is zeroed, and a timed one is kept out by writing the opened root's slot over
 //! its twin, which is above that root (R40; the stale copy's sector refused once and is not
@@ -615,7 +618,9 @@ impl<D: Disk> Pool<D> {
             return Err(OpenError::Unsupported);
         }
         let mut store = Store::new(disk, map).map_err(|_| open_damaged(0))?;
-        store.set_read_only(mode == Mode::ReadOnly);
+        // Even a metadata read can repair a bad copy. Keep the disk read-only
+        // until the selected view has passed ownership and policy checks.
+        store.set_read_only(true);
         let kept = found.ring.kept();
         let time = kept.iter().map(|h| h.time_ns).max().unwrap_or(slot.time_ns);
         let mut pool = Pool {
@@ -663,11 +668,12 @@ impl<D: Disk> Pool<D> {
         if slot.ro_compat & CLONE_RO != 0 {
             pool.store.space_mut().shared_floor();
         }
-        if mode == Mode::ReadWrite && slot.ro_compat & KNOWN_RO_COMPAT != 0 {
-            pool.validate_history_before_write(&unreadable)
+        if mode == Mode::ReadWrite {
+            pool.validate_ownership_before_write(&found.slots, &unreadable)
                 .map_err(open_err)?;
         }
         pool.install_policy().map_err(open_err)?;
+        pool.store.set_read_only(mode == Mode::ReadOnly);
         if mode == Mode::ReadWrite && chosen < newest.commit {
             pool.drop_newer(chosen).map_err(open_err)?;
         }

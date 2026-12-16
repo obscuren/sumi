@@ -22,8 +22,6 @@ fn shared_metadata_is_verified_once_per_validation_and_never_across_opens() {
     let mut disk = p.into_disk();
     disk.start_trace();
     let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
-    p.disk_mut().take_read_offsets();
-    p.validate_history_before_write(&[]).unwrap();
     let reads = p.disk_mut().take_read_offsets();
     for &block in &at {
         assert_eq!(reads.iter().filter(|off| **off == block * PAGE).count(), 1);
@@ -412,5 +410,37 @@ fn mixed_history_restarts_and_home_removal() {
         p.read(control, marker, 0, &mut got).unwrap();
         assert_eq!(got, sentinel);
         clean(&mut p, "mixed final");
+    }
+}
+
+#[test]
+fn writable_open_cost() {
+    for points in [0, 12] {
+        let mut p = fresh();
+        let (v, f) = add(&mut p, 1, VolumeKind::File);
+        p.write(v, f, 0, &[7; BLOCK], S).unwrap();
+        p.commit(S).unwrap();
+        for i in 0..points {
+            save(&mut p, v, 10 + i);
+            p.write(v, f, 0, &[i; BLOCK], S).unwrap();
+            p.commit(S).unwrap();
+        }
+        let mut disk = p.into_disk();
+        let mut times = Vec::new();
+        let mut reads = 0;
+        for _ in 0..11 {
+            disk.start_trace();
+            let start = std::time::Instant::now();
+            let pool = Pool::open(&mut disk, Mode::ReadWrite).unwrap();
+            times.push(start.elapsed());
+            drop(pool);
+            let offsets = disk.take_read_offsets();
+            // The ring is read once per mount, even with multiple roots.
+            assert_eq!(offsets.iter().filter(|&&off| off == PAGE).count(), 1);
+            reads = offsets.len();
+            assert!(disk.take_trace().is_empty());
+        }
+        times.sort();
+        std::println!("points={points} reads={reads} median={:?}", times[5]);
     }
 }

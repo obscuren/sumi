@@ -245,6 +245,13 @@ writing to it. A clean result tests structural consistency. It cannot
 establish that an acknowledged edit survived if the entire disk is an
 older, internally consistent copy.
 
+A writable open checks block ownership across the selected commit and
+older retained commits, including those from before snapshots were enabled.
+It refuses conflicting owners or a reachable block marked free. Even an
+older commit that becomes visible again after one ring copy fails can
+prevent a writable mount. The read-only checker can still report these
+conflicts when it can load the pool.
+
 If a recognised partition refuses to open, preserve the original image
 and the exact error. Do not reinitialise it or clear a maintenance record
 by hand. Neither the host checker nor a rewind may bypass an uncertain
