@@ -1,4 +1,4 @@
-//! Admission is deliberately conservative on the disposable 512 MiB image.
+//! Only a provisioned login image can opt into the larger profile.
 //! Charge three kernel-created channels per client. Each peer can fill
 //! the direction into the creator, including transferred handle metadata.
 //! The reply direction is bounded by the 12-entry outbox and the protocol.
@@ -11,13 +11,16 @@ const AUX: u64 = (480u64 * 300 * 4).div_ceil(4096);
 // Service, embedded font data, lazily rasterised title glyphs and at most
 // four clipped title planes. The retained image and copy pool are separate.
 const SERVICE_PAGES: u64 = 1372;
+// Additional clipped title masks, up to 1920 x 24 bytes each.
+const EXTRA_TITLE_PAGES: u64 = (1920u64 * 24).div_ceil(4096);
 const SERVICE_KERNEL: u64 = 4 << 20;
-const CREATOR_PER_APP: u64 =
+const CREATOR_PER_ROOT: u64 =
     3 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (3 << 20);
-pub const CLIENTS: usize = 2;
+use crate::family::{ROOTS, TRANSIENTS};
 use crate::{observe::Grants, state::Geometry};
+use sumi_proto::window::admission::Binding;
 use sumi_proto::window::{admission::Component, desktop::*};
-pub const SLOTS: usize = CLIENTS + Component::ALL.len();
+
 pub const SHELL_PAGES: u64 = 384;
 pub fn pages(c: Component) -> u64 {
     match c {
@@ -104,33 +107,113 @@ pub fn initial(c: Component, output: (u32, u32), size: (u32, u32)) -> Result<Geo
     check(c, g)?;
     Ok(g)
 }
+#[derive(Clone, Copy)]
 pub struct Limits {
     seat: u64,
+    pub apps: usize,
+    pub roots: usize,
+    pub per_process: usize,
+    pub transients: usize,
     pub pages: u64,
     pub kernel: u64,
 }
 impl Limits {
-    /// Compute admission against the measured quota charge. A smaller
-    /// seat never increases the number of admitted families or copies.
-    pub fn for_seat(seat: u64) -> Result<Self, Status> {
-        if !(1..=SEAT).contains(&seat) {
+    pub fn desktop() -> Self {
+        Self {
+            seat: SEAT,
+            apps: 5,
+            roots: ROOTS,
+            per_process: 3,
+            transients: TRANSIENTS,
+            pages: 27000,
+            kernel: 94 << 20,
+        }
+    }
+    pub fn fixture() -> Self {
+        Self {
+            seat: SEAT,
+            apps: 2,
+            roots: 2,
+            per_process: 1,
+            transients: 2,
+            pages: 13570,
+            kernel: 34 << 20,
+        }
+    }
+    /// Account for the measured charge without spending a smaller
+    /// seat's spare pages on applications, titles or replacement credits.
+    pub fn with_seat(mut self, pages: u64) -> Result<Self, Status> {
+        if !(1..=SEAT).contains(&pages) {
             return Err(NO_SPACE);
         }
-        Ok(Self {
-            seat,
-            pages: seat
-                + SHELL_PAGES
-                + SERVICE_PAGES
-                + CLIENTS as u64 * (IMAGE + AUX)
-                + IMAGE
-                + 2 * AUX,
-            kernel: 34 << 20,
-        })
+        self.pages = self
+            .pages
+            .checked_sub(self.seat)
+            .and_then(|fixed| fixed.checked_add(pages))
+            .ok_or(NO_SPACE)?;
+        self.seat = pages;
+        Ok(self)
     }
-    #[cfg(test)]
-    fn desktop() -> Self {
-        Self::for_seat(SEAT).unwrap()
+    pub fn slots(&self) -> usize {
+        self.roots + Component::ALL.len()
     }
+
+    /// TAKE charges a root before a process exists. Only BIND can
+    /// determine whether this is another app or an additional root.
+    /// A direct child process can share its parent's app id but never
+    /// its PID or grant. Components never participate in this sharing.
+    pub fn bind(
+        &self,
+        live: impl Iterator<Item = (Binding, bool, bool)>,
+        target: Binding,
+        direct: bool,
+    ) -> Result<(), Status> {
+        let mut apps = std::collections::BTreeSet::new();
+        let mut siblings = 0;
+        let mut shared_with_child = false;
+        for (b, component, is_direct) in live {
+            if b.pid == 0 {
+                continue;
+            }
+            if b.pid == target.pid {
+                if component
+                    || direct
+                    || is_direct
+                    || b.app != target.app
+                    || b.uid != target.uid
+                    || b.generation != target.generation
+                    || self.per_process == 1
+                {
+                    return Err(sumi_proto::BUSY);
+                }
+                siblings += 1;
+            } else if b.app == target.app {
+                if component
+                    || b.uid != target.uid
+                    || b.generation != target.generation
+                    || (!direct && !is_direct)
+                {
+                    return Err(sumi_proto::BUSY);
+                }
+                shared_with_child |= is_direct;
+            }
+            if !component {
+                apps.insert(b.app);
+            }
+        }
+        // A direct child can coexist with additional roots of an
+        // already-bound owner. Its basic lease alone cannot establish
+        // that owner. Check after the scan since slots are swap-removed.
+        if !direct && shared_with_child && siblings == 0 {
+            return Err(sumi_proto::BUSY);
+        }
+        apps.insert(target.app);
+        if apps.len() > self.apps || siblings >= self.per_process {
+            return Err(NO_SPACE);
+        }
+        Ok(())
+    }
+
     pub fn component(
         &self,
         mut live: impl Iterator<Item = Option<Component>>,
@@ -141,16 +224,23 @@ impl Limits {
         if live.any(|p| p == Some(profile)) {
             return Err(NO_SPACE);
         }
-        self.admit(CLIENTS - 1)
+        self.admit(self.roots - 1)
     }
     pub fn admit(&self, live: usize) -> Result<(), Status> {
-        if live >= CLIENTS {
+        if live >= self.roots {
             return Err(NO_SPACE);
         }
         let total = live as u64 + 1;
-        if self.seat + SHELL_PAGES + SERVICE_PAGES + total * (IMAGE + AUX) + IMAGE + 2 * AUX
+        if self.seat
+            + SHELL_PAGES
+            + SERVICE_PAGES
+            + total.saturating_sub(2) * 2 * EXTRA_TITLE_PAGES
+            + total * IMAGE
+            + total.min(self.transients as u64) * AUX
+            + IMAGE
+            + 2 * AUX
             > self.pages
-            || SERVICE_KERNEL + total * CREATOR_PER_APP > self.kernel
+            || SERVICE_KERNEL + total * CREATOR_PER_ROOT > self.kernel
         {
             return Err(NO_SPACE);
         }
@@ -161,10 +251,26 @@ impl Limits {
 /// Per-client retained roots and children are charged at admission.
 /// Candidate buffers share the remaining credits across all endpoints.
 /// The last copy releases its credits even on abort, resize or peer death.
-#[derive(Clone, Default)]
-pub struct Copies(std::rc::Rc<std::cell::Cell<u64>>);
+#[derive(Clone)]
+pub struct Copies(std::rc::Rc<std::cell::Cell<u64>>, crate::family::Transients);
 pub struct Credit(Copies, u64);
+impl Credit {
+    pub fn pages(&self) -> u64 {
+        self.1
+    }
+}
 impl Copies {
+    pub fn new(limits: Limits) -> Self {
+        Self(
+            Default::default(),
+            crate::family::Transients::new(limits.transients),
+        )
+    }
+
+    pub fn transient(&self) -> Result<crate::family::Reservation, Status> {
+        self.1.take()
+    }
+
     pub fn available(&self, pages: u64) -> bool {
         pages <= IMAGE + 2 * AUX - self.0.get()
     }
@@ -186,20 +292,179 @@ impl Drop for Credit {
 mod tests {
     use super::*;
     #[test]
-    fn four_distinct_components_fit_with_two_maximum_families() {
+    fn provisioned_login_fits_six_roots_and_preserves_every_shell_slot() {
+        let p = Limits::desktop();
+        assert_eq!((p.apps, p.roots, p.per_process, p.transients), (5, 6, 3, 6));
+        assert_eq!(p.kernel, 94 << 20);
+        assert_eq!(p.kernel, SERVICE_KERNEL + 6 * CREATOR_PER_ROOT);
+        let mut live = vec![None; 6];
+        assert_eq!(p.admit(5), Ok(()));
+        assert_eq!(p.admit(6), Err(NO_SPACE));
+        for profile in Component::ALL {
+            assert_eq!(p.component(live.iter().copied(), profile), Ok(()));
+            live.push(Some(profile));
+        }
+        assert_eq!(live.len(), p.slots());
+        assert_eq!(crate::layers::CAPACITY, 17);
+        let short = Limits {
+            kernel: p.kernel - 1,
+            ..p
+        };
+        assert_eq!(short.admit(5), Err(NO_SPACE));
+        let exact = Limits { pages: 23230, ..p };
+        assert_eq!(exact.admit(5), Ok(()));
+        assert_eq!(
+            Limits {
+                pages: exact.pages - 1,
+                ..p
+            }
+            .admit(5),
+            Err(NO_SPACE)
+        );
+    }
+    #[test]
+    fn direct_child_does_not_block_independent_roots_of_its_bound_parent() {
         let limits = Limits::desktop();
+        let parent = Binding {
+            launch: 11,
+            pid: 7,
+            uid: 3,
+            app: 9,
+            generation: 1,
+        };
+        let child = Binding {
+            pid: 8,
+            launch: 12,
+            ..parent
+        };
+        let mut live = vec![(parent, false, false)];
+        assert_eq!(limits.bind(live.iter().copied(), child, true), Ok(()));
+        live.insert(0, (child, false, true)); // Slot order changes on release.
+        let bind = |rows: &[(Binding, bool, bool)], b| limits.bind(rows.iter().copied(), b, false);
+        for launch in [13, 14] {
+            let b = Binding { launch, ..parent };
+            assert_eq!(bind(&live, b), Ok(()));
+            live.push((b, false, false));
+        }
+        let next = Binding {
+            launch: 15,
+            ..parent
+        };
+        assert_eq!(bind(&live, next), Err(NO_SPACE));
+        live.swap_remove(1);
+        assert_eq!(bind(&live, next), Ok(()));
+        assert_eq!(
+            bind(&live, Binding { pid: 10, ..next }),
+            Err(sumi_proto::BUSY)
+        );
+        assert_eq!(
+            bind(
+                &live,
+                Binding {
+                    generation: 2,
+                    ..next
+                }
+            ),
+            Err(sumi_proto::BUSY)
+        );
+        assert_eq!(
+            bind(
+                &live,
+                Binding {
+                    pid: child.pid,
+                    ..next
+                }
+            ),
+            Err(sumi_proto::BUSY)
+        );
+        live.retain(|(b, _, _)| b.pid != parent.pid);
+        assert_eq!(bind(&live, next), Err(sumi_proto::BUSY));
+        live.clear();
+        assert_eq!(bind(&live, next), Ok(()));
+    }
+
+    #[test]
+    fn independent_app_root_and_transient_pressure_reclaims_credits() {
+        let p = Limits::desktop();
+        let binding = |app| Binding {
+            pid: app + 10,
+            app,
+            uid: 3,
+            generation: 1,
+            ..Default::default()
+        };
+        let mut live = vec![];
+        for id in 1..=p.apps as u64 {
+            let b = binding(id);
+            assert_eq!(p.bind(live.iter().copied(), b, false), Ok(()));
+            live.push((b, false, false));
+        }
+        assert_eq!(
+            p.bind(live.iter().copied(), binding(6), false),
+            Err(NO_SPACE)
+        );
+        live.pop(); // Leave room for two more roots of the first process.
+        for _ in 1..p.per_process {
+            assert_eq!(p.bind(live.iter().copied(), binding(1), false), Ok(()));
+            live.push((binding(1), false, false));
+        }
+        assert_eq!(
+            p.bind(live.iter().copied(), binding(1), false),
+            Err(NO_SPACE)
+        );
+        assert_eq!(
+            p.bind(live.iter().copied(), binding(2), true),
+            Err(sumi_proto::BUSY)
+        );
+        assert_eq!(
+            p.bind(
+                live.iter().copied(),
+                Binding {
+                    uid: 7,
+                    ..binding(2)
+                },
+                false
+            ),
+            Err(sumi_proto::BUSY)
+        );
+        live.remove(1);
+        assert!(p.bind(live.iter().copied(), binding(6), false).is_ok());
+        assert_eq!(p.admit(p.roots - 1), Ok(()));
+        assert_eq!(p.admit(p.roots), Err(NO_SPACE));
+        let pool = Copies::new(p);
+        let mut children: Vec<_> = (0..p.transients)
+            .map(|_| pool.transient().unwrap())
+            .collect();
+        assert!(matches!(pool.transient(), Err(NO_SPACE)));
+        assert!(
+            p.component(std::iter::repeat_n(None, p.roots), Component::Panel)
+                .is_ok()
+        );
+        children.pop();
+        assert!(pool.transient().is_ok());
+        drop(children);
+        let _reuse: Vec<_> = (0..p.transients)
+            .map(|_| pool.transient().unwrap())
+            .collect();
+    }
+    #[test]
+    fn four_distinct_components_fit_with_two_maximum_families() {
+        let limits = Limits::fixture();
         let mut live = vec![None, None];
         for c in Component::ALL {
             assert_eq!(limits.component(live.iter().copied(), c), Ok(()));
             live.push(Some(c));
             assert_eq!(limits.component(live.iter().copied(), c), Err(NO_SPACE));
         }
-        assert_eq!(live.len(), SLOTS);
+        assert_eq!(live.len(), limits.slots());
         assert_eq!(
             Component::ALL.into_iter().map(pages).sum::<u64>() + crate::family::PANEL_POPUP_PAGES,
             SHELL_PAGES
         );
-        assert_eq!(SLOTS + CLIENTS + 1, crate::layers::CAPACITY);
+        assert_eq!(
+            Limits::desktop().slots() + TRANSIENTS + 1,
+            crate::layers::CAPACITY
+        );
         live.remove(2);
         assert_eq!(
             limits.component(live.iter().copied(), Component::Panel),
@@ -245,13 +510,13 @@ mod tests {
     }
     #[test]
     fn charge_a_whole_resize_and_channel_capacity_before_bind() {
-        let p = Limits::desktop();
+        let p = Limits::fixture();
         assert_eq!(p.admit(0), Ok(()));
         assert_eq!(p.admit(1), Ok(()));
         assert_eq!(p.admit(2), Err(NO_SPACE));
         assert_eq!(p.admit(usize::MAX), Err(NO_SPACE));
         let short = Limits {
-            kernel: CREATOR_PER_APP * 2 + SERVICE_KERNEL - 1,
+            kernel: CREATOR_PER_ROOT * 2 + SERVICE_KERNEL - 1,
             ..p
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
@@ -264,18 +529,23 @@ mod tests {
     #[test]
     fn smaller_seat_preserves_both_families_and_replacement_credits() {
         for (used, needed) in [(2000, 11070), (2250, 11320), (4500, 13570)] {
-            let limits = Limits::for_seat(used).unwrap();
+            let limits = Limits::fixture().with_seat(used).unwrap();
+            let expanded = Limits::desktop().with_seat(used).unwrap();
+            assert_eq!(expanded.admit(5), Ok(()));
+            assert_eq!(expanded.admit(6), Err(NO_SPACE));
+            assert_eq!(expanded.pages, 27_000 - SEAT + used);
+            assert_eq!(expanded.with_seat(SEAT).unwrap().pages, 27_000);
             assert_eq!(limits.pages, needed);
             assert_eq!(limits.admit(1), Ok(()));
             assert_eq!(limits.admit(2), Err(NO_SPACE));
         }
         for invalid in [0, SEAT + 1, u64::MAX] {
-            assert!(Limits::for_seat(invalid).is_err());
+            assert!(Limits::fixture().with_seat(invalid).is_err());
         }
     }
     #[test]
     fn two_children_can_progress_while_a_full_root_is_copying() {
-        let pool = Copies::default();
+        let pool = Copies::new(Limits::fixture());
         let other = pool.clone();
         let root = pool.reserve(IMAGE).unwrap();
         let a = other.reserve(AUX).unwrap();
@@ -288,7 +558,7 @@ mod tests {
     }
     #[test]
     fn image_constraints_match_the_deployed_fixture() {
-        let p = Limits::desktop();
+        let p = Limits::fixture();
         let limit = format!(
             "kernel_bytes:{}M frames:{} processes:1",
             p.kernel >> 20,

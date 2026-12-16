@@ -1,10 +1,13 @@
 //! Shared session protocols for client and broker. Issuer bindings and
 //! decisions live on the session side of the channel.
+pub mod association;
 pub mod ending;
 pub mod link;
 pub mod notice;
+pub mod picker;
 pub mod program;
 pub mod restore;
+pub mod root;
 pub mod semantics;
 pub mod transfer;
 pub mod tray;

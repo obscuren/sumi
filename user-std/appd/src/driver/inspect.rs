@@ -72,11 +72,6 @@ impl Driver {
                 .into_iter()
                 .filter_map(|(bit, s)| (bit & mask != 0).then_some(s))
                 .collect();
-                // Cancel in-flight reviews before modifying any policy.
-                self.cancel_optional();
-                if let Some(p) = self.access.pending.take() {
-                    self.broker.reject(p.ticket.instance, Outcome::Cancelled);
-                }
                 let saved = self.access.policy.reset_scopes(who, &scopes, |ledger| {
                     store::save(&self.access.dir, &self.registry, ledger).is_ok()
                 });
@@ -91,6 +86,13 @@ impl Driver {
         }
     }
     pub(super) fn narrow(&mut self, filter: Option<(Subject, u16)>) {
+        // A reset (including replacement during a scan) invalidates every
+        // policy review. Release the matching protected display and settle
+        // both kinds of callers before acknowledging revocation.
+        self.cancel_optional();
+        if let Some(p) = self.access.pending.take() {
+            self.broker.reject(p.ticket.instance, Outcome::Cancelled);
+        }
         let mut failed = Vec::new();
         for (i, (subject, grant)) in &mut self.access.live {
             let remove = match filter {

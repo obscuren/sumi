@@ -4,7 +4,7 @@ use sumi_proto::{
     Stamp,
     app::control::Answer,
     screen::mods,
-    window::{COMMIT_TEXT, KEY, desktop::chooser::*},
+    window::{BUTTON, COMMIT_TEXT, KEY, desktop::chooser::*},
 };
 use sumi_rt::{
     MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, handle_close, wait_async,
@@ -23,6 +23,11 @@ impl Drop for Port {
         let _ = handle_close(self.0);
     }
 }
+enum Update {
+    Invalidated,
+    Listed,
+    Answer(Answer),
+}
 struct Link {
     h: Handle,
     sender: Option<Stamp>,
@@ -30,7 +35,10 @@ struct Link {
     outstanding: Option<bool>,
 }
 impl Link {
-    fn request(&mut self, port: Handle, q: Message) -> Result<()> {
+    fn arm(&self, port: Handle) -> Result<()> {
+        wait_async(self.h, SIG_READABLE | SIG_PEER_CLOSED, port, 2).map_err(from_error)
+    }
+    fn request(&mut self, q: Message) -> Result<()> {
         if self.outstanding.is_some() {
             return Err(sumi_proto::BUSY);
         }
@@ -41,9 +49,9 @@ impl Link {
         let bytes = q.encode().map_err(|_| BAD_MESSAGE)?;
         channel_write(self.h, &bytes, &[]).map_err(from_error)?;
         self.outstanding = Some(!matches!(q, Message::Scan(_)));
-        wait_async(self.h, SIG_READABLE | SIG_PEER_CLOSED, port, 2).map_err(from_error)
+        Ok(())
     }
-    fn receive(&mut self, model: &mut Launcher) -> Result<Option<Answer>> {
+    fn receive(&mut self, model: &mut Launcher) -> Result<Update> {
         let mut b = vec![0; MAX];
         let mut info = MsgInfo::default();
         channel_read(self.h, &mut b, &mut [], &mut info).map_err(from_error)?;
@@ -52,8 +60,13 @@ impl Link {
         }
         self.sender = Some(info.stamp);
         let b = &b[..info.bytes as usize];
+        // This independent notification never completes the pending Scan
+        // or Open, even if it races that request's reply.
+        if b == sumi_exchange::program::INVALIDATED {
+            return Ok(Update::Invalidated);
+        }
         let opening = self.outstanding.take().ok_or(BAD_MESSAGE)?;
-        if !opening && b.starts_with(b"SP01") {
+        if !opening && b.starts_with(b"SP02") {
             let Message::List(serial, rows) = Message::decode(b).map_err(|_| BAD_MESSAGE)? else {
                 return Err(BAD_MESSAGE);
             };
@@ -61,7 +74,7 @@ impl Link {
                 return Err(BAD_MESSAGE);
             }
             model.refresh(rows);
-            return Ok(None);
+            return Ok(Update::Listed);
         }
         let a = Answer::decode(b)?;
         if a.serial != self.serial {
@@ -70,7 +83,7 @@ impl Link {
         if !opening {
             model.refresh(vec![]);
         }
-        Ok(Some(a))
+        Ok(Update::Answer(a))
     }
 }
 pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<()>) -> Result<()> {
@@ -105,7 +118,8 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let mut pending = None;
     let mut ready = false;
     let mut scan = false;
-    link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
+    link.arm(port.0)?;
+    link.request(Message::Scan(link.serial.saturating_add(1)))?;
     loop {
         while let Some(e) = w.poll()? {
             match e {
@@ -142,7 +156,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                             && link.outstanding.is_none()
                             && let Some(req) = model.selection(link.serial.saturating_add(1))
                         {
-                            link.request(port.0, req)?;
+                            link.request(req)?;
                         }
                         showing = false;
                         ready = false;
@@ -156,21 +170,44 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                     // resolve this shortcut by an untrusted display name.
                     TERMINAL => {
                         if model.terminal && link.outstanding.is_none() {
-                            link.request(
-                                port.0,
-                                Message::Terminal(link.serial.saturating_add(1), None),
-                            )?;
+                            link.request(Message::Terminal(link.serial.saturating_add(1), None))?;
                         }
                     }
                     _ => return Err(BAD_MESSAGE),
                 },
                 Event::Input(input) if showing && focus == Some(input.epoch) => {
                     for k in input.events {
+                        if k.kind == BUTTON
+                            && k.value == 1
+                            && matches!(k.code, 1 | 2)
+                            && ready
+                            && !scan
+                            && !dirty
+                            && pending.is_none()
+                            && link.outstanding.is_none()
+                            && let Some((x, y)) = k.position
+                        {
+                            model.point(x, y, k.code == 2);
+                            dirty = true;
+                            continue;
+                        }
                         if k.kind != KEY || !matches!(k.value, 1 | 2) {
                             continue;
                         }
                         match k.code {
                             0x2b if k.value == 1 && k.mods == 0 => model.toggle_mode(),
+                            0x65 if k.value == 1 => model.toggle_details(),
+                            0x43 if k.value == 1 && k.mods == mods::SHIFT => model.toggle_details(),
+                            0x3b if k.value == 1
+                                && k.mods == 0
+                                && ready
+                                && !scan
+                                && !dirty
+                                && pending.is_none()
+                                && link.outstanding.is_none() =>
+                            {
+                                model.toggle_pin()
+                            }
                             0x51 => model.step(1),
                             0x52 => model.step(-1),
                             0x2a => model.backspace(),
@@ -194,7 +231,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                         return Err(BAD_MESSAGE);
                     }
                     app.opened();
-                    if showing && focus.is_some() {
+                    if showing && focus.is_some() && !dirty && !scan && link.outstanding.is_none() {
                         if !ready {
                             match w.set_text_input(true) {
                                 Ok(()) => ready = true,
@@ -230,7 +267,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             app.default_action(&e);
         }
         if showing && scan && link.outstanding.is_none() {
-            link.request(port.0, Message::Scan(link.serial.saturating_add(1)))?;
+            link.request(Message::Scan(link.serial.saturating_add(1)))?;
             scan = false;
         }
         if !showing {
@@ -275,10 +312,18 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
         {
             1 => armed = false,
             2 => {
-                if let Some(a) = link.receive(&mut model)? {
-                    report(LaunchEvent::Result(a))?;
-                }
+                let update = link.receive(&mut model)?;
+                link.arm(port.0)?;
                 dirty = true;
+                match update {
+                    Update::Invalidated => {
+                        ready = false;
+                        scan = true;
+                        continue;
+                    }
+                    Update::Answer(a) => report(LaunchEvent::Result(a))?,
+                    Update::Listed => (),
+                }
                 if !bound {
                     w.hotkey(SPACE, mods::SUPER, BEGIN)?;
                     bound = true;

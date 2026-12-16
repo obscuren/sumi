@@ -16,7 +16,7 @@ pub enum Edit<'a> {
     Delete,
     Backspace,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Field {
     text: String,
     anchor: usize,
@@ -165,6 +165,114 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.field.apply(e)?;
+        self.mark(self.nodes[&id].clip);
+        Ok(())
+    }
+}
+
+impl Tree {
+    /// Transfer only compatible state to a fresh validated tree. The owner
+    /// allocates monotonically increasing IDs across all revisions.
+    pub fn retain_controls(&mut self, old: &Self) {
+        for (&id, n) in &mut self.nodes {
+            if let Some(prev) = old.nodes.get(&id).filter(|p| p.kind == n.kind) {
+                n.scroll = prev.scroll;
+                n.chosen = prev.chosen.filter(|k| n.rows.iter().any(|r| r.0 == *k));
+                if n.field.text == prev.field.text {
+                    n.field = prev.field.clone();
+                }
+            }
+        }
+        self.modal = old
+            .modal
+            .filter(|id| self.nodes.get(id).is_some_and(|n| n.kind == Kind::Dialog));
+        self.focus = old
+            .focus
+            .filter(|id| self.active(*id) && self.nodes[id].focusable());
+    }
+    pub fn set_value(&mut self, id: Id, text: &str) -> Result<(), Error> {
+        let node = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
+        if !matches!(node.kind, Kind::Field | Kind::Secret) {
+            return Err(Error::Invalid);
+        }
+        if node.field.text != text {
+            let mut field = Field::default();
+            field.apply(Edit::Insert(text))?;
+            node.field = field;
+            self.mark(self.nodes[&id].clip);
+        }
+        Ok(())
+    }
+    pub fn row_at(&self, id: Id, y: i32) -> Option<Id> {
+        let n = self.nodes.get(&id)?;
+        let offset = u32::try_from(y.checked_sub(n.rect.y)?).ok()?;
+        n.rows
+            .get(n.first_row() + (offset / n.line_height) as usize)
+            .map(|p| p.0)
+    }
+    /// Return the logical x coordinate of the insertion point, using
+    /// the same scroll and glyph metrics as the field painter.
+    pub fn caret_x(&self, id: Id, s: &Snapshot) -> Option<i32> {
+        let n = self.nodes.get(&id)?;
+        let d = n.field.display(n.kind == Kind::Secret);
+        let gap = s.theme.spacing as i32;
+        let scale = self.snapshot?.2;
+        let w = sumi_gfx::text::layout(
+            &d.text[..d.caret],
+            sumi_gfx::text::Face::Ui,
+            s.theme.ui_size,
+            scale,
+        )
+        .ok()?
+        .width()
+        .div_ceil(scale as u32);
+        Some(n.rect.x + gap + w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32)
+    }
+    /// Secondary clicks inside a selection leave the range intact.
+    pub fn place_caret(
+        &mut self,
+        id: Id,
+        x: i32,
+        keep_selection: bool,
+        s: &Snapshot,
+    ) -> Result<(), Error> {
+        use sumi_gfx::text::{Face, layout};
+        self.focus(id)?;
+        let scale = self.snapshot.ok_or(Error::Invalid)?.2;
+        let n = self.nodes.get_mut(&id).unwrap();
+        if !matches!(n.kind, Kind::Field | Kind::Secret) {
+            return Err(Error::Invalid);
+        }
+        let f = &mut n.field;
+        f.composition.clear();
+        let secret = n.kind == Kind::Secret;
+        let d = f.display(secret);
+        let width = |end: usize| {
+            layout(&d.text[..end], Face::Ui, s.theme.ui_size, scale)
+                .map(|l| l.width().div_ceil(scale as u32) as i32)
+                .map_err(|_| Error::Text)
+        };
+        let gap = s.theme.spacing as i32;
+        let left = n.rect.x + gap
+            - (width(d.caret)? + 1 - n.rect.w.saturating_sub(2 * gap as u32) as i32).max(0);
+        let x = x.saturating_sub(left);
+        if keep_selection && x >= width(d.range.start)? && x < width(d.range.end)? {
+            return Ok(());
+        }
+        let mut stops: Vec<_> = f.text.grapheme_indices(true).map(|(i, _)| i).collect();
+        stops.push(f.text.len());
+        let at = |i: usize| width(if secret { i } else { stops[i] });
+        let (mut lo, mut hi) = (0, stops.len() - 1);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if x < (at(mid)? + at(mid + 1)?) / 2 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        f.caret = stops[lo];
+        f.anchor = f.caret;
         self.mark(self.nodes[&id].clip);
         Ok(())
     }

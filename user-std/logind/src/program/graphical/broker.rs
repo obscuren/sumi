@@ -185,7 +185,11 @@ impl Logind {
         let (c, t) = channel_create().map_err(|e| format!("control {e:?}"))?;
         let (control, endpoint) = (own(c), own(t));
         let account = &s.account;
-        let process = Command::new("/boot/bin/appd")
+        let mut command = Command::new("/boot/bin/appd");
+        if self.desk.profile == Some(Profile::Desktop) {
+            command.arg("--desktop-capacity");
+        }
+        let process = command
             .current_dir("/")
             .env_clear()
             .env("USER", &account.name)

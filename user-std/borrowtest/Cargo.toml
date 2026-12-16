@@ -21,6 +21,7 @@ test = false
 bench = false
 
 [dependencies]
+kami = { path = "../kami" }
 sumi-app = { path = "../sumi-app" }
 sumi-window = { path = "../sumi-window" }
 sumi-abi = { path = "../../crates/sumi-abi" }

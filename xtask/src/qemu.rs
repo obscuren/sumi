@@ -207,7 +207,7 @@ impl Console {
 /// The QEMU command shared by every mode (machine, serial, firmware, the ESP and the virtio
 /// disk), for a machine with `cores` cores booting from `files`. A reset ends QEMU
 /// (`-no-reboot`), so a kernel that resets the machine never boots twice by accident.
-fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
+pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
     machine_command(root, files, cores, false)
 }
 
@@ -1340,7 +1340,7 @@ pub const QUIET: Quiet = Quiet {
 
 /// [`run_until`] with its own [`Quiet`].
 #[allow(clippy::too_many_arguments)]
-fn run_watched(
+pub(crate) fn run_watched(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],

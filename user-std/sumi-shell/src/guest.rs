@@ -150,6 +150,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     }
                     dirty = true;
                 }
+                Event::Input(_) if popup.is_some() => bar.reset(),
                 Event::Input(input) => {
                     let Some(displayed): Option<&Layout> = layout.as_ref() else {
                         continue;

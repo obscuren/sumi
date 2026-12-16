@@ -1,0 +1,14 @@
+[application]
+id = "org.sumi.edit"
+name = "Sumi Edit"
+version = "0.1.0"
+executable = "bin/Edit"
+icon = "resources/icon.svg"
+category = "Productivity"
+
+[files]
+accepts = ["text/plain"]
+
+[lifecycle]
+restore_geometry = true
+restore_documents = true

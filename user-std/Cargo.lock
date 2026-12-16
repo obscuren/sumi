@@ -130,6 +130,7 @@ dependencies = [
 name = "borrowtest"
 version = "0.1.0"
 dependencies = [
+ "kami",
  "sumi-abi",
  "sumi-app",
  "sumi-proto",
@@ -360,6 +361,18 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "kami"
+version = "0.1.0"
+dependencies = [
+ "sumi",
+ "sumi-gfx",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-ui",
+ "sumi-window",
 ]
 
 [[package]]
@@ -680,6 +693,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sumi"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "sumi-abi",
+ "sumi-app",
+ "sumi-bundle",
+ "sumi-exchange",
+ "sumi-proto",
+ "sumi-recovery",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-abi"
 version = "0.1.0"
 
@@ -717,6 +744,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "serde",
+ "sumi-abi",
  "sumi-elf",
  "sumi-proto",
  "sumi-rt",

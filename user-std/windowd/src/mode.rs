@@ -164,7 +164,13 @@ mod tests {
                 l = layout(l.generation + 1, q.width, q.height);
                 let len = mapping_len(&l).unwrap();
                 assert_eq!(len.div_ceil(4096) * 2, expected);
-                assert!(Limits::for_seat(expected).unwrap().admit(1).is_ok());
+                assert!(
+                    Limits::fixture()
+                        .with_seat(expected)
+                        .unwrap()
+                        .admit(1)
+                        .is_ok()
+                );
                 let mut d = Desk::with_pool(l.generation, 2).unwrap();
                 d.state(active()).unwrap();
                 let f = d

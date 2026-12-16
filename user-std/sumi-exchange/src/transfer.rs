@@ -237,6 +237,27 @@ impl Session {
         self.gesture = Some((dest, o.id, now.saturating_add(INTERVAL)));
         Ok((o.id, &o.formats))
     }
+    /// Choose a single representation before fetching. A plain receiver
+    /// (including a terminal) never receives rich bytes. Primary is text only.
+    pub fn paste(
+        &mut self,
+        dest: Peer,
+        gesture: Gesture,
+        prefer_rich: bool,
+        now: u64,
+    ) -> Result<Ticket> {
+        if gesture == Gesture::Drop || prefer_rich && gesture != Gesture::Paste {
+            return Err(Error::Invalid);
+        }
+        let (offer, formats) = self.gesture(dest, gesture, now)?;
+        let format = if prefer_rich && formats.contains(&Format::Rich) {
+            Format::Rich
+        } else {
+            Format::Text
+        };
+        self.request(dest, offer, format, Operation::Copy, now)
+    }
+
     /// The request yields only a fetch ticket. No content has left the owner.
     pub fn request(
         &mut self,
@@ -295,6 +316,28 @@ impl Session {
         }
         Ok((p.source, &p.format))
     }
+    /// Bind the provider's wire tag to the negotiated representation.
+    /// Decodable UTF-8 bytes alone cannot identify the type of a reply.
+    pub fn deliver_bytes(
+        &mut self,
+        source: Peer,
+        t: Ticket,
+        format: Format,
+        bytes: Vec<u8>,
+        now: u64,
+    ) -> Result<Delivery<()>> {
+        self.expire(now);
+        let (owner, expected) = self.fetch(t)?;
+        if owner != source {
+            return Err(Error::Denied);
+        }
+        if *expected != format || format == Format::Rich && bytes.is_empty() {
+            self.retire(t);
+            return Err(Error::Invalid);
+        }
+        self.deliver(source, t, Payload::Bytes(bytes), now)
+    }
+
     pub fn deliver<F>(
         &mut self,
         source: Peer,
@@ -390,4 +433,51 @@ impl Session {
         self.owners.clear();
         self.session = 0
     }
+}
+
+#[test]
+fn rich_paste_negotiates_once_and_refuses_mistagged_or_replaced_data() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = Peer {
+        session: 1,
+        uid: 7,
+        app: 8,
+        pid: 9,
+    };
+    let b = Peer {
+        app: 10,
+        pid: 11,
+        ..a
+    };
+    s.offer(a, Slot::Clipboard, vec![Format::Text, Format::Rich], false)
+        .unwrap();
+    for (prefer, expected, wrong) in [
+        (true, Format::Rich, Format::Text),
+        (false, Format::Text, Format::Rich),
+    ] {
+        let t = s.paste(b, Gesture::Paste, prefer, 1).unwrap();
+        assert_eq!(s.fetch(t), Ok((a, &expected)));
+        assert!(s.deliver_bytes(b, t, expected, vec![1], 2).is_err());
+        assert!(
+            s.deliver_bytes(a, t, wrong, b"valid UTF-8".to_vec(), 3)
+                .is_err()
+        );
+        assert!(s.fetch(t).is_err());
+    }
+    let rich = s.paste(b, Gesture::Paste, true, 4).unwrap();
+    let received = s
+        .deliver_bytes(a, rich, Format::Rich, vec![0, 255], 4)
+        .unwrap();
+    assert_eq!(received.destination, b);
+    assert!(matches!(received.payload, Payload::Bytes(data) if data == [0,255]));
+    assert_eq!(s.finish(b, rich, true, 4), Ok(Finish::Keep));
+    let old = s.paste(b, Gesture::Paste, true, 4).unwrap();
+    s.offer(a, Slot::Clipboard, vec![Format::Text], false)
+        .unwrap();
+    assert!(s.deliver_bytes(a, old, Format::Rich, vec![255], 5).is_err());
+    let t = s.paste(b, Gesture::Paste, true, 6).unwrap();
+    assert_eq!(s.fetch(t), Ok((a, &Format::Text)));
+    s.deliver_bytes(a, t, Format::Text, b"plain".to_vec(), 7)
+        .unwrap();
+    assert_eq!(s.finish(b, t, true, 8), Ok(Finish::Keep));
 }

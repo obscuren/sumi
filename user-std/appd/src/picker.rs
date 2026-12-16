@@ -2,6 +2,7 @@
 //! the user's documents directory and the protected display endpoint.
 //! No application can ask it to open arbitrary paths or acquire a parent.
 use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use sumi_proto::{
     Header, NOT_FOUND, OK, Status,
     app::consent::{
@@ -38,6 +39,26 @@ fn until() -> u64 {
     deadline_after(crate::STARTUP)
 }
 fn choose(view: Handle, app: &str, first: &str, purpose: Purpose<'_>) -> Result<Selection> {
+    choose_until(
+        view,
+        app,
+        first,
+        purpose,
+        deadline_after(121_000_000_000),
+        &AtomicBool::new(false),
+    )
+}
+fn choose_until(
+    view: Handle,
+    app: &str,
+    first: &str,
+    purpose: Purpose<'_>,
+    deadline: u64,
+    cancelled: &AtomicBool,
+) -> Result<Selection> {
+    if cancelled.load(Ordering::Acquire) || sumi_rt::clock_get() >= deadline {
+        return Err(Failure::Unavailable);
+    }
     let mut random = [0; 16];
     random_get(&mut random).map_err(|_| Failure::Unavailable)?;
     let token = Token {
@@ -59,16 +80,33 @@ fn choose(view: Handle, app: &str, first: &str, purpose: Purpose<'_>) -> Result<
         return Err(Failure::Invalid);
     }
     let mut response = [0; 64];
-    let info = call(
-        h,
-        &mut b[..n],
-        &[],
-        &mut response,
-        &mut [],
-        deadline_after(121_000_000_000),
-    )
-    .map_err(|_| Failure::Unavailable)?;
-    if info.stamp.pid == 0 {
+    // Never resend an unanswered selection. Close the one-shot channel
+    // promptly if its application disappears while the form is visible.
+    use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one};
+    sumi_proto::header::set_txid(&mut b[..n], 1).map_err(|_| Failure::Invalid)?;
+    channel_write(h, &b[..n], &[]).map_err(|_| Failure::Unavailable)?;
+    loop {
+        if cancelled.load(Ordering::Acquire) || sumi_rt::clock_get() >= deadline {
+            return Err(Failure::Unavailable);
+        }
+        match wait_one(
+            h,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline.min(deadline_after(250_000_000)),
+        ) {
+            Ok(_) => break,
+            Err(sumi_rt::Error::TimedOut) => continue,
+            Err(_) => return Err(Failure::Unavailable),
+        }
+    }
+    let mut info = MsgInfo::default();
+    channel_read(h, &mut response, &mut [], &mut info).map_err(|_| Failure::Unavailable)?;
+    if info.stamp.pid == 0
+        || Header::decode(&response[..info.bytes as usize])
+            .map_err(Failure::Refused)?
+            .txid
+            != 1
+    {
         return Err(Failure::Invalid);
     }
     Selection::decode(&response[..info.bytes as usize], token).map_err(Failure::Refused)
@@ -130,6 +168,22 @@ fn deliver(parent: Handle, name: &str, f: OwnedHandle, before: StatReply) -> Res
 /// unambiguously are eligible. Open both visible objects before painting.
 /// Next cycles through the same list, including a partial last page.
 pub fn browse(view: Handle, parent: Handle, app: &str) -> Result<Option<OwnedHandle>> {
+    browse_until(
+        view,
+        parent,
+        app,
+        deadline_after(121_000_000_000),
+        &AtomicBool::new(false),
+    )
+}
+/// The absolute deadline covers all pages. Next never renews authority.
+pub fn browse_until(
+    view: Handle,
+    parent: Handle,
+    app: &str,
+    deadline: u64,
+    cancelled: &AtomicBool,
+) -> Result<Option<OwnedHandle>> {
     let mut names = Vec::new();
     let mut count = 0usize;
     let mut cursor = 0;
@@ -185,16 +239,17 @@ pub fn browse(view: Handle, parent: Handle, app: &str) -> Result<Option<OwnedHan
             number: (index + 1) as u8,
             count: count as u8,
         };
-        let (name, (f, before)) = match choose(view, app, first, purpose)? {
-            Selection::Cancel => return Ok(None),
-            Selection::First => (first.as_str(), a),
-            Selection::Second => (second.ok_or(Failure::Invalid)?, b.ok_or(Failure::Invalid)?),
-            Selection::Next if count > 1 => {
-                index = (index + 1) % count;
-                continue;
-            }
-            Selection::Next => return Err(Failure::Invalid),
-        };
+        let (name, (f, before)) =
+            match choose_until(view, app, first, purpose, deadline, cancelled)? {
+                Selection::Cancel => return Ok(None),
+                Selection::First => (first.as_str(), a),
+                Selection::Second => (second.ok_or(Failure::Invalid)?, b.ok_or(Failure::Invalid)?),
+                Selection::Next if count > 1 => {
+                    index = (index + 1) % count;
+                    continue;
+                }
+                Selection::Next => return Err(Failure::Invalid),
+            };
         return deliver(parent, name, f, before).map(Some);
     }
 }
@@ -215,6 +270,29 @@ impl SaveAs {
         name: &str,
         expected: usize,
     ) -> Result<Option<Self>> {
+        Self::begin_until(
+            view,
+            parent,
+            app,
+            name,
+            expected,
+            deadline_after(121_000_000_000),
+            &AtomicBool::new(false),
+        )
+    }
+    pub fn begin_until(
+        view: Handle,
+        parent: OwnedHandle,
+        app: &str,
+        name: &str,
+        expected: usize,
+        deadline: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Self>> {
+        // Validate before probing whether the destination exists.
+        if !label(name) || name.starts_with('.') {
+            return Err(Failure::Invalid);
+        }
         if expected > LIMIT {
             return Err(Failure::TooLarge);
         }
@@ -237,7 +315,7 @@ impl SaveAs {
         } else {
             Purpose::Create
         };
-        if choose(view, app, name, purpose)? != Selection::First {
+        if choose_until(view, app, name, purpose, deadline, cancelled)? != Selection::First {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -256,6 +334,17 @@ impl SaveAs {
         Ok(())
     }
     pub fn commit(self) -> Result<()> {
+        let mut staged = self.stage(until(), &AtomicBool::new(false))?;
+        send(
+            raw(&staged.parent),
+            &mut staged.message,
+            staged.ordinal,
+            until(),
+        )
+    }
+    /// Send only non-publishing parts. Dropping the directory connection
+    /// abandons the assembly, including on cancellation or failed validation.
+    pub fn stage(self, deadline: u64, cancelled: &AtomicBool) -> Result<Staged> {
         if self.bytes.len() != self.expected {
             return Err(Failure::Incomplete);
         }
@@ -274,7 +363,12 @@ impl SaveAs {
         let mut b = vec![0; MAX_REQUEST];
         let n = q.encode(&mut b).map_err(Failure::Refused)?;
         if n <= sumi_abi::MSG_MAX_BYTES {
-            return self.send(&mut b[..n], dir::publish::PUBLISH);
+            b.truncate(n);
+            return Ok(Staged {
+                parent: self.parent,
+                message: b,
+                ordinal: dir::publish::PUBLISH,
+            });
         }
         let mut random = [0; 8];
         random_get(&mut random).map_err(|_| Failure::Unavailable)?;
@@ -289,23 +383,84 @@ impl SaveAs {
             }
             .encode(&mut msg)
             .map_err(Failure::Refused)?;
-            self.send(&mut msg[..size], STAGE)?;
+            if cancelled.load(Ordering::Acquire) || sumi_rt::clock_get() >= deadline {
+                return Err(Failure::Unavailable);
+            }
+            if i * CHUNK + data.len() == n {
+                msg.truncate(size);
+                return Ok(Staged {
+                    parent: self.parent,
+                    message: msg,
+                    ordinal: STAGE,
+                });
+            }
+            send(
+                raw(&self.parent),
+                &mut msg[..size],
+                STAGE,
+                until().min(deadline),
+            )?;
         }
-        Ok(())
+        Err(Failure::Incomplete)
     }
-    fn send(&self, msg: &mut [u8], ordinal: u32) -> Result<()> {
+}
+
+/// Exactly one request remains, either PUBLISH or the final STAGE part.
+pub struct Staged {
+    parent: OwnedHandle,
+    message: Vec<u8>,
+    ordinal: u32,
+}
+impl Staged {
+    /// Consume the one-shot transaction on the broker thread immediately
+    /// after revalidating its owner. No filesystem wait on this path.
+    pub fn submit(mut self) -> Result<Publication> {
+        // A dedicated connection with no outstanding requests.
+        sumi_proto::header::set_txid(&mut self.message, 1).map_err(Failure::Refused)?;
+        sumi_rt::channel_write(raw(&self.parent), &self.message, &[])
+            .map_err(|_| Failure::Unavailable)?;
+        Ok(Publication {
+            parent: self.parent,
+            ordinal: self.ordinal,
+        })
+    }
+}
+pub struct Publication {
+    parent: OwnedHandle,
+    ordinal: u32,
+}
+impl Publication {
+    /// False means the reply has not arrived yet. Never send a second request.
+    pub fn poll(&self) -> Result<bool> {
         let mut reply = [0; 16];
-        let info = call(raw(&self.parent), msg, &[], &mut reply, &mut [], until())
-            .map_err(|_| Failure::Uncertain)?;
-        let h = Header::decode(&reply).map_err(|_| Failure::Uncertain)?;
-        if info.bytes != 16 || h.flags != 0 || h.ordinal != ordinal || info.stamp.pid == 0 {
+        let mut info = sumi_rt::MsgInfo::default();
+        match sumi_rt::channel_read(raw(&self.parent), &mut reply, &mut [], &mut info) {
+            Err(sumi_rt::Error::ShouldWait) => return Ok(false),
+            Err(_) => return Err(Failure::Uncertain),
+            Ok(()) => (),
+        }
+        if Header::decode(&reply).map_err(|_| Failure::Uncertain)?.txid != 1 {
             return Err(Failure::Uncertain);
         }
-        match h.status {
-            OK => Ok(()),
-            sumi_proto::EXISTS | sumi_proto::BUSY | NOT_FOUND => Err(Failure::Changed),
-            sumi_proto::IO => Err(Failure::Uncertain),
-            s => Err(Failure::Refused(s)),
-        }
+        check(reply, info, self.ordinal)?;
+        Ok(true)
+    }
+}
+fn send(parent: Handle, msg: &mut [u8], ordinal: u32, deadline: u64) -> Result<()> {
+    let mut reply = [0; 16];
+    let info =
+        call(parent, msg, &[], &mut reply, &mut [], deadline).map_err(|_| Failure::Uncertain)?;
+    check(reply, info, ordinal)
+}
+fn check(reply: [u8; 16], info: sumi_rt::MsgInfo, ordinal: u32) -> Result<()> {
+    let h = Header::decode(&reply).map_err(|_| Failure::Uncertain)?;
+    if info.bytes != 16 || h.flags != 0 || h.ordinal != ordinal || info.stamp.pid == 0 {
+        return Err(Failure::Uncertain);
+    }
+    match h.status {
+        OK => Ok(()),
+        sumi_proto::EXISTS | sumi_proto::BUSY | NOT_FOUND => Err(Failure::Changed),
+        sumi_proto::IO => Err(Failure::Uncertain),
+        s => Err(Failure::Refused(s)),
     }
 }

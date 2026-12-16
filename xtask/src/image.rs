@@ -444,6 +444,7 @@ const DESKTOP_CONFIG_FILES: &[(&str, &str)] = &[
 /// profile retains the same clients, copy credits and restart reserves.
 #[derive(Clone, Copy)]
 struct DesktopBudget {
+    expanded: bool,
     display: u64,
     window: u64,
     clients: u64,
@@ -468,10 +469,24 @@ impl DesktopBudget {
             && graphical
             && virtio
             && guest == crate::guest::Guest::X86;
+        let expanded = graphical && memory == crate::desktop_memory::Memory::EightGiB;
         Self {
+            expanded,
             display: if virtio { 17_920 } else { 16_384 },
-            window: if compact { 11_320 } else { 13_570 },
-            clients: if graphical { 10_056 } else { 6_984 },
+            window: if compact {
+                11_320
+            } else if expanded {
+                27_000
+            } else {
+                13_570
+            },
+            clients: if expanded {
+                36_352
+            } else if graphical {
+                10_056
+            } else {
+                6_984
+            },
         }
     }
 
@@ -487,13 +502,9 @@ impl DesktopBudget {
 }
 
 pub(crate) fn desktop_floor(graphical: bool, guest: crate::guest::Guest) -> u64 {
-    let floor = DesktopBudget::active(graphical, guest).floor();
-    // In a large-memory boot also verify that the guest can allocate
-    // above 4 GiB. Keep up to 1 GiB for firmware and kernel use.
-    match crate::desktop_memory::selected() {
-        crate::desktop_memory::Memory::Low => floor,
-        crate::desktop_memory::Memory::EightGiB => floor.max(7 * 1024 * 1024 * 1024 / 4096),
-    }
+    DesktopBudget::active(graphical, guest)
+        .floor()
+        .max(crate::desktop_memory::selected().minimum_frames())
 }
 
 pub(crate) fn compact_login(guest: crate::guest::Guest) -> bool {
@@ -536,10 +547,22 @@ fn desktop_profile(base: &str, which: Ramdisk, budget: DesktopBudget) -> String 
             &format!("[service dispd]\nargs = {args}"),
         );
     }
-    let extra = extra.replace(
-        "frames:13570 processes:1",
-        &format!("frames:{} processes:1", budget.window),
-    );
+    let extra = if budget.expanded {
+        extra
+            .replace(
+                "[service windowd]",
+                "[service windowd]\nargs = --desktop-capacity",
+            )
+            .replace(
+                "kernel_bytes:34M frames:13570",
+                &format!("kernel_bytes:94M frames:{}", budget.window),
+            )
+    } else {
+        extra.replace(
+            "frames:13570 processes:1",
+            &format!("frames:{} processes:1", budget.window),
+        )
+    };
     format!("{base}\n{extra}")
 }
 
@@ -548,8 +571,29 @@ const DESKTOP_SYSTEM: &str = "user/testconf/desktop-system.conf";
 /// Use exactly the same generated service text for assembly and the
 /// program inventory check. Only the isolated image gets test clients.
 pub(crate) fn service_text(src: &str, text: &str, which: Ramdisk) -> String {
+    service_profile(src, text, which, crate::desktop_memory::selected())
+}
+
+fn service_profile(
+    src: &str,
+    text: &str,
+    which: Ramdisk,
+    memory: crate::desktop_memory::Memory,
+) -> String {
     match (src, which) {
         ("user/testconf/desktop.conf", _) => desktop_services(text, which),
+        (DESKTOP_SYSTEM, Ramdisk::Graphical)
+            if memory == crate::desktop_memory::Memory::EightGiB =>
+        {
+            text.replace(
+                "[service logind]",
+                "[service logind]\nargs = graphical --desktop-capacity",
+            )
+            .replace(
+                "kernel_bytes:24M frames:65536",
+                "kernel_bytes:52M frames:101888",
+            )
+        }
         (DESKTOP_SYSTEM, Ramdisk::Graphical) => text
             .replace("[service logind]", "[service logind]\nargs = graphical")
             // Increase the aggregate cap by exactly the unreserved
@@ -655,6 +699,9 @@ fn kernel_cargo(
         .args(["--target-dir", "target/kernel"]);
     if ktest {
         cmd.args(["--features", "ktest"]);
+    }
+    if crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB {
+        cmd.args(["--features", "desktop-capacity"]);
     }
     Ok((cmd, programs.ramdisk, programs.sys))
 }
@@ -843,6 +890,54 @@ fn only_the_shutdown_boot_delays_kura_commits() {
     );
 }
 impl Image {
+    /// Extend only the disposable terminal image. The application is never
+    /// part of the checkout's system volume or an interactive login image.
+    pub(crate) fn sdk_bundle(
+        &mut self,
+        name: &str,
+        entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        let mut out = Writer::new();
+        let mut changed = false;
+        for entry in sumi_initrd::Archive::new(&self.initrd).entries() {
+            let entry = entry.map_err(|e| format!("{e:?}"))?;
+            let path = entry.path();
+            if path == "etc/services.conf" {
+                let config = std::str::from_utf8(entry.data).map_err(|e| e.to_string())?;
+                if config.matches("\nargs = terminal\n").count() != 1 {
+                    return Err("expected terminal test service".into());
+                }
+                let config = config.replace("\nargs = terminal\n", "\nargs = sdk\n");
+                changed = true;
+                out.add_file(path, config.as_bytes())
+            } else if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
+                out.add_dir(path)
+            } else {
+                out.add_file(path, entry.data)
+            }
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        if !changed {
+            return Err("missing SDK test services".into());
+        }
+        let mut dirs = BTreeSet::new();
+        for (file, bytes) in entries {
+            let path = format!("applications/{name}.app/{file}");
+            for (end, _) in path.match_indices('/') {
+                let dir = &path[..end];
+                if dirs.insert(dir.to_owned()) {
+                    out.add_dir(dir).map_err(|e| format!("{dir}: {e:?}"))?;
+                }
+            }
+            out.add_file(&path, &bytes)
+                .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        self.initrd = out.finish();
+        self.initrd
+            .resize(self.initrd.len().next_multiple_of(PAGE), 0);
+        Ok(())
+    }
+
     /// Reuse the compiled login system. Change just the first-stage service arguments.
     pub fn shutdown_test(&self) -> Result<Self, String> {
         let mut out = Writer::new();
@@ -1432,10 +1527,11 @@ mod tests {
                     let graphical = which == Ramdisk::Graphical;
                     let budget = DesktopBudget::new(graphical, guest, gpu, memory);
                     let text = desktop_profile(base, which, budget);
-                    let second = service_text(
+                    let second = service_profile(
                         DESKTOP_SYSTEM,
                         include_str!("../../user/testconf/desktop-system.conf"),
                         which,
+                        memory,
                     );
                     let text = crate::gpu::display_config(&text, gpu, false).unwrap();
                     if graphical {
@@ -1454,7 +1550,26 @@ mod tests {
                         && guest == crate::guest::Guest::X86
                         && gpu
                         && memory == Memory::Low;
-                    assert_eq!(frames("windowd"), if small { 11_320 } else { 13_570 });
+                    let expanded = graphical && memory == Memory::EightGiB;
+                    let cap = if small {
+                        11_320
+                    } else if expanded {
+                        27_000
+                    } else {
+                        13_570
+                    };
+                    assert_eq!(frames("windowd"), cap);
+                    assert_eq!(
+                        node("windowd").limits.kernel_bytes,
+                        Some(Amount::Exact(if expanded { 94 << 20 } else { 34 << 20 }))
+                    );
+                    assert_eq!(
+                        node("windowd")
+                            .args
+                            .iter()
+                            .any(|a| a == "--desktop-capacity"),
+                        expanded
+                    );
                     assert_eq!(
                         node("dispd").args.iter().any(|a| a == "compact-seat"),
                         small

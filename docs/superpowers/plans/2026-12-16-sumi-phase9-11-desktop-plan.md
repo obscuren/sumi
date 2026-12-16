@@ -120,7 +120,7 @@ changes. Neither integration was built in this milestone.
 
 ## A · Launch an ordinary Rust application
 
-- [ ] **A1 Static and dynamic verification.** Extend `sumi-bundle/src/{code,guest,installation}.rs`
+- [x] **A1 Static and dynamic verification.** Extend `sumi-bundle/src/{code,guest,installation}.rs`
   and the loader handoff. Keep the existing static extraction strict.
   Add a distinct bound executable and library view. Exercise static ELF,
   sealed-runtime dynamic ELF and a private transitive library. Substitute
@@ -128,35 +128,222 @@ changes. Neither integration was built in this milestone.
   verification and loading. Assert original pinned bytes or refusal,
   including missing libraries, unsafe links, unapproved late loads and
   storage loss. Record the actual runtime identity on both architectures.
-- [ ] **A2 Shared broker.** Extract resolution and admission from
+- [x] **A2 Shared broker.** Extract resolution and admission from
   `appd/src/driver/desktop.rs` and `desktop/commands.rs`. Route the
   launcher, Fude and authorised app requests through one operation.
   Reuse `programs.rs` choices and instance tickets. Test simultaneous
   opens, explicit instances, reopen, focus, direct ELF, denied launches
   while locked, failed readiness, crash and clean quit. Prove an ordinary
   client lacks terminal-only handles. Regress Suzuri, drafts and Doom.
-- [ ] **A3 Public Rust and context menu prototype.** Add `sumi` and
+- [x] **A3 Public Rust and context menu prototype.** Add `sumi` and
   `kami` in the user-std workspace. Compile a console consumer without
   GUI dependencies, a minimal Kami window and the existing C client.
   Adapt `sumi-app` dispatch and `sumi-ui` retained controls. Test keyed
   reconciliation, bindings, coalescing, focus, semantic roles, custom
   drawing, worker completion after close and idle rendering. Implement
   reusable menu presentation over `sumi-ui/src/command.rs`. Run M1–M3.
-- [ ] **A4 Host tooling.** Add the Cargo subcommand using existing target
+- [x] **A4 Host tooling.** Add the Cargo subcommand using existing target
   selection and bundle parsing. Exercise `cargo sumi new`, `run` and
   `bundle --release` in a temporary external crate. Check target ELF,
   layout, resources and dependencies. Keep source and build metadata
   outside the app. A run uses a disposable guest and normal admission.
   Verify malformed packaging fails before publication.
-- [ ] **A5 Authenticated proof.** Launch an ordinary Rust bundle and a
+- [x] **A5 Authenticated proof.** Launch an ordinary Rust bundle and a
   dynamic test bundle through both user entry points. Use a catalogue
   fixture for A. Compare lifecycle traces with the low-level C and direct
   clients. Confirm no hardcoded sample identity or per-app launch branch.
   B repeats without changing the image.
 
+### A5 through J · Development verification, 16 December 2026
+
+See the [case ledger, measurements and open work](2026-12-16-sumi-phase9-11-verification.md).
+Both architectures passed the installed Rust and dynamic C checks.
+B1 is verified. B2 through J have partial coverage. Keep the remaining boxes open until
+the corresponding end-to-end exercises pass.
+
+### A1 · Verified runtime evidence, 16 December 2026
+
+On top of `81ed6f50`, the broker reopens the reviewed directory and
+pins each executable object. The installation digest covers the main
+file, the exact Sumi interpreter and each transitive dependency under
+its resolved origin. Musl's built-in aliases use the interpreter.
+Other names search bundle `lib/` first and sealed `/sys/lib/` only on
+absence. A failed snapshot, invalid name, RPATH or RUNPATH refuses the
+launch. An inventory alone cannot authorize a dynamic launch.
+
+A marked dynamic child gets a per-job read-only view serving the search
+path and approved snapshots. It uses one broker worker thread with a
+128 KiB stack and at most 16 open files per view. The broker stops it on
+job cleanup. Static programs and the privileged Suzuri bootstrap retain
+their existing launch rules. Measure concurrent worker cost during C.
+
+The terminal guest builds short C fixtures with Sumi's TCC. These exercise
+the dynamic ABI independently of the Rust reference app planned for A5.
+The static and system-runtime fixtures returned 21. The private chain
+returned 42 after the leaf was renamed and replaced, and the direct
+library and executable overwritten. A fresh check refused the missing
+leaf, the valid replacement under the old approval, and a disconnected
+directory. A late load of the renamed file failed even with the bundle
+library path in the environment. The interpreter is sealed in the guest.
+Host tests substitute its bytes and each other object independently.
+
+| Guest | Interpreter | BLAKE3 of the pinned bytes |
+| --- | --- | --- |
+| AArch64 | `/sys/lib/ld-musl-aarch64.so.1` | `6389ac631aaf8c48f345173240b5e794d20df06e53c0ab7304509106eb9c5b8d` |
+| x86_64 | `/sys/lib/ld-musl-x86_64.so.1` | `cb05841d5d9f2a8bb9b5d2f819e6866152de1a9a44839c43182ef5e4c603b1ce` |
+
+Ran `cargo xtask desktop --terminal --headless` with each explicit
+`--arch` from the command list below on four virtual CPUs, TCG, 512 MiB
+and the boot display. The focused user-std command passed 226 tests.
+`cargo test -p sumi-elf -p xtask -p sumi-config` passed 419 tests.
+`cargo test -p sumi-kurafs --lib names_are_checked` passed the simulated
+disk check including refusal to create a symbolic link. Clippy passed
+for the host libraries and tests of appd and sumi-bundle.
+
+The guest test calls the same command binding as the job launcher.
+Authenticated user entry points remain for A2 and A5. No GPU or KuraFS
+branch was merged. The disposable storage check simulates a lost channel,
+with live pool removal and remount still due at integration.
+
+### A2 · Shared broker, 16 December 2026
+
+Changes after `be9a176f` on `codex/phase9-11`. Named requests use
+`appd/src/driver/launch.rs` to resolve the session catalogue, verify
+the pinned code and check the installation before reserving a ticket.
+`appd/src/launch.rs` admits verified bundles and requests against live
+instances. Tray and notification operations cannot restart a retired
+owner. A direct ELF keeps the separate child identity from its issuer.
+Only the verified system terminal receives a shell subtree, drafts or
+a direct issuer. Restore and the fixed panel shortcut stay private.
+
+Fude accepts `app activate NAME --instance ID` and
+`app quit NAME --instance ID`. Use the instance number from
+`app list --running` to distinguish instances. Without a target, a
+request matching multiple live instances returns `Ambiguous`.
+A plain `app run NAME` starts another instance for a multi-instance
+bundle. Single-instance requests share one start and queue until Ready.
+
+The Rust lifecycle connection's `open_application(gesture, directory)`
+returns a waitable result. Keep dispatching lifecycle events while waiting.
+The authenticated calling process must be ready and ordinary. Windowd
+consumes one current Open gesture on that process's focused window. The
+request can only launch an ordinary bundle. It cannot nominate an instance,
+pass a command, restore a session or terminate another app. The broker
+checks the target's normal permissions. A handled Reopen uses the target
+lease to activate its window or modal child. A late reply cannot move
+focus. Missing surfaces on headless clients have no focus target.
+
+Host verification passed 731 tests. The focused user-std command below
+also included `-p sumi-exchange -p suzuri` (261). Ran
+`cargo test -p xtask -p sumi-proto -p sumi-config` (466) and
+`cargo test --manifest-path fude/Cargo.toml application::tests` (4).
+Clippy passed for the appd, sumi-app, sumi-exchange and windowd host
+libraries and tests. The checks include cold-start coalescing, explicit
+targets, lock, expired readiness, failed startup, lost and uncertain
+delivery, quit, minimized window restoration and late acknowledgements.
+
+The headless desktop and login walkthroughs below passed on both
+AArch64 and x86_64. The desktop probe verified its exact startup handle
+list and confined filesystem. Map opened Notes with Enter and a repeated
+request using the same gesture was denied. An earlier runner waited for
+a second rendered frame and timed out. Notes handles the intent without
+drawing, so the runner now checks the reply and rejection directly.
+Both runs also reported launcher cold start and Reopen after replacement.
+The login tests exercised Fude launching Suzuri and ended with empty
+session jobs. Explicit instance arguments were exercised in host tests.
+
+Both doctor checks passed. QEMU 9.1.0, TCG, four CPUs, 512 MiB and the
+boot display were used with disposable accounts and disks. The x86_64
+terminal walkthrough covered the fixed shortcut route, reviewed drafts,
+direct sibling identity and independent cleanup. Doom itself was skipped
+because the optional engine source and WAD were absent. The authenticated
+ordinary reference bundle through both user entry points remains A5.
+The GPU branch at `51316725` also edits the desktop runner in a separate
+section. No GPU or KuraFS branch was merged.
+
+### A3 · Rust API and in-window menus, 16 December 2026
+
+The [console example](../../../user-std/sumi/examples/console.rs) reads the
+Notes manifest. The [Hello window](../../../user-std/kami/examples/hello.rs)
+uses the public builder from the design. Run the console example and inspect
+its graph with `cargo run --manifest-path user-std/Cargo.toml -p sumi --example console`
+and `cargo tree --manifest-path user-std/Cargo.toml -p sumi`. It printed
+`Notes (org.sumi.notes)`. The graph excludes the window, UI and graphics
+crates. Both examples built as static PIEs for each Sumi target using the
+desktop runner's compiler overlay, linker settings and Cargo selection
+`-p kami -p sumi --examples`.
+
+Kami uses the direct dispatcher and a single retained scene. The
+[view tests](../../../user-std/kami/tests/views.rs) started with a missing
+public prelude. They now cover observable bindings, coalescing, keyed reorder,
+document rebinding, selection, focus, semantic roles, clipped custom drawing,
+idle updates and rejection of late worker results. The
+[menu tests](../../../user-std/kami/tests/menus.rs) cover M1–M3.
+
+- M1 preserves a text range or multi-selection under a secondary click,
+  moves the caret outside the range, addresses an inactive tab and
+  cancels a drag. A dismissed popup consumes the click.
+- M2 uses Menu and Shift+F10, arrows, type-ahead, submenus, Escape and
+  Enter. Local menu rows expose focus, ordering, checked and disabled
+  states. A repeated Enter does not execute twice.
+- M3 exercises the same editor through a toolbar button, menu bar,
+  shortcut and context menu. Revoking permission stops dispatch.
+  Changing selection or closing the target cancels the pending action.
+
+The user-std host command below passed 272 tests. Clippy passed for
+`-p sumi -p kami -p sumi-ui --all-targets --no-deps -- -D warnings`.
+Both `cargo xtask desktop --terminal --headless --arch aarch64` and the
+x86_64 equivalent passed on QEMU TCG with four CPUs, 512 MiB and the
+1280×800 boot display. The direct Rust fixture opened a Kami window,
+focused the button with Tab and emitted exactly one marker after Shift+F10
+and Enter. The C and lower-level Rust clients passed alongside it.
+The toolbar comparison and final dismissal checks ran on the host.
+
+This prototype lays out the scene on invalidation and paints a fresh
+lease. Menus stay inside the owner. The editor uses a bounded single-line
+field and a scene-local clipboard. Authenticated application startup
+belongs to A5, owned popup capacity to C, external accessibility to D,
+and document editing and exchange to E. No GPU or KuraFS changes were
+integrated.
+
+### A4 · Host Cargo tooling, 16 December 2026
+
+The baseline on `aaff47f6` returned “no such command” for `cargo sumi`.
+Follow the [host walkthrough](../../desktop.md#build-a-rust-application-from-the-host)
+to build the plugin. The two binaries share xtask's architecture parsing,
+Rust overlay, linker settings and QEMU runner. The plugin clears Cargo's
+inherited toolchain selection so external projects use the checkout's
+pinned guest tools. Publication uses a validated snapshot of the manifest,
+static PIE and assets. The previous output survives validation failures.
+
+The disposable terminal image carries the external app in its boot
+archive. The SDK fixture stages a private user installation to support
+executable snapshots and read-only resources. A direct attempt to launch
+from the archive failed admission. The issuer now calls the normal
+driver's submit path with the discovered directory. Kami registers on
+first configure and replies to the broker over its activation connection.
+The session instance and the window generation have separate identities.
+The authenticated login and dynamic application cases remain in A5.
+
+- `cargo test -p xtask` passed 248 host tests including plugin discovery.
+  The external boot test is opt-in and ran separately.
+- `cargo test --manifest-path user-std/Cargo.toml -p kami -p sumi -p sumi-ui -p appd -p sumi-app -p sumi-bundle -p windowd --lib --tests`
+  passed 226 host tests.
+- `cargo test -p xtask --test cargo_sumi -- --ignored --nocapture`
+  created Sketch outside both workspaces. On aarch64 and x86_64 it
+  verified the ELF machine, layout and resource contents, rejected a bad
+  manifest without replacing the prior bundle, then launched and closed
+  the app in QEMU TCG with four CPUs, 512 MiB and a 1280×800 boot display.
+  Guest code read a nested resource and verified that writing failed.
+  The interactive display was not exercised.
+- Strict Clippy passed for the xtask library, binaries and CLI integration
+  test and for the Kami and appd host targets. An all-targets xtask run
+  also checks older unit tests and reports four existing `.err().expect()`
+  calls and a constant assertion. No GPU or KuraFS branch was merged.
+
 ## B · Install, remove and refresh
 
-- [ ] **B1 Catalogue.** Bind the authenticated catalogue to /applications
+- [x] **B1 Catalogue.** Bind the authenticated catalogue to /applications
   and ~/applications. Preserve trusted terminal bootstrap during migration.
   Implement explicit refresh and discovery of valid copied bundles. Resolve
   duplicates by origin and installation, never an arbitrary first match.
@@ -275,9 +462,13 @@ runner as each milestone lands. The planned Cargo plugin is not present
 on the base revision.
 
 ```sh
+cargo xtask applications-check --arch aarch64
+cargo xtask editor-check --arch aarch64
+cargo xtask applications-check --arch x86_64
+cargo xtask editor-check --arch x86_64
 cargo xtask doctor --arch aarch64
 cargo xtask doctor --arch x86_64
-cargo test --manifest-path user-std/Cargo.toml -p sumi-ui -p sumi-app -p sumi-bundle -p appd -p windowd -p sumi-shell --lib
+cargo test --manifest-path user-std/Cargo.toml -p kami -p sumi -p sumi-app -p sumi-bundle -p sumi-ui -p appd -p windowd -p sumi-exchange -p suzuri -p sumi-shell --lib --tests
 cargo xtask desktop --headless
 cargo xtask desktop --terminal --headless
 cargo xtask desktop --login --headless
@@ -297,4 +488,8 @@ Record optional Doom configuration and accelerator availability. Use the
 | --- | --- | --- | --- |
 | 0.1 | 110f390e · AArch64 | Baseline above, recorded in ca5d7b2f | Pass |
 | 0.2 | This change · AArch64 and x86_64 | Paired measurements and fault check above | Pass |
-| A–J | Pending | Add a row per check as work lands | Planned |
+| A1 | This change · AArch64 and x86_64 | 646 host tests and both headless terminal walkthroughs including verified runtime checks | Pass |
+| A2 | This change · AArch64 and x86_64 | 731 host tests, desktop and login on both guests, x86_64 terminal | Pass, optional Doom unavailable |
+| A3 | This change · AArch64 and x86_64 | 272 host tests including M1–M3, cross-built examples and both terminal walkthroughs | Pass |
+| A4 | This change · AArch64 and x86_64 | 474 host tests and external Cargo walkthrough on both guests | Pass |
+| A5–J | Pending | Add a row per check as work lands | Planned |

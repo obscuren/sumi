@@ -25,13 +25,21 @@ pub(crate) fn select(guest: Guest) -> Result<(), String> {
 }
 
 impl Memory {
-    fn parse(guest: Guest, choice: Option<&std::ffi::OsStr>) -> Result<Self, String> {
+    fn parse(_guest: Guest, choice: Option<&std::ffi::OsStr>) -> Result<Self, String> {
         match choice {
-            None => Ok(Self::default()),
+            None => Ok(Self::EightGiB),
             Some(v) if v == "512" => Ok(Self::Low),
-            Some(v) if v == "8192" && guest == Guest::X86 => Ok(Self::EightGiB),
-            Some(v) if v == "8192" => Err("8 GiB requires ARM high memory support. Use --arch x86_64 or SUMI_DESKTOP_MEMORY_MIB=512".into()),
-            Some(v) => Err(format!("invalid SUMI_DESKTOP_MEMORY_MIB {v:?}, expected 512 or 8192")),
+            Some(v) if v == "8192" => Ok(Self::EightGiB),
+            Some(v) => Err(format!(
+                "invalid SUMI_DESKTOP_MEMORY_MIB {v:?}, expected 512 or 8192"
+            )),
+        }
+    }
+
+    pub(crate) fn minimum_frames(self) -> u64 {
+        match self {
+            Self::Low => 91_008,
+            Self::EightGiB => 7 * 1024 * 256,
         }
     }
 
@@ -57,6 +65,10 @@ mod tests {
             assert!(size(guest, "8193").is_err());
         }
         assert_eq!(size(Guest::X86, "8192").unwrap(), "8G");
-        assert!(size(Guest::Arm, "8192").is_err());
+        assert_eq!(size(Guest::Arm, "8192").unwrap(), "8G");
+        for guest in [Guest::X86, Guest::Arm] {
+            assert_eq!(Memory::parse(guest, None).unwrap(), Memory::EightGiB);
+        }
+        assert_eq!(selected(), Memory::Low);
     }
 }

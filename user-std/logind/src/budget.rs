@@ -3,7 +3,7 @@
 //!
 //! Sessions are one per console and there are [`CONSOLES`] consoles, so each session's job is
 //! capped at an equal part of what `logind`'s job has left past `logind`'s own share:
-//! `(cap in force − OWN) / CONSOLES`, in frames and in kernel bytes. Against `logind`'s cap,
+//! `(cap in force − graphical cap − OWN) / CONSOLES`, in frames and in kernel bytes. Against `logind`'s cap,
 //! then, the sessions together can never take `logind`'s own share, nor one console's session
 //! another's.
 //!
@@ -118,10 +118,37 @@ pub const GRAPHICAL: JobLimits = JobLimits {
     max_priority: SESSION_PRIORITY,
     ..JobLimits::UNLIMITED
 };
-pub fn console_pool(mut cap: JobLimits, graphical: bool) -> JobLimits {
-    if graphical {
-        cap.frames = cap.frames.saturating_sub(GRAPHICAL.frames);
-        cap.kernel_bytes = cap.kernel_bytes.saturating_sub(GRAPHICAL.kernel_bytes);
+
+/// Five application jobs (including terminal subtrees), four shell roles
+/// and the broker. Keep the kernel heap cap shared: the root's kernel
+/// heap does not grow with guest RAM. These are caps, not reservations.
+pub const DESKTOP: JobLimits = JobLimits {
+    frames: 5 * 5632 + 4 * 1024 + 4096,
+    processes: 5 * 7 + 4 + 9,
+    threads: 5 * 18 + 4 * 2 + 14,
+    ..GRAPHICAL
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Fixture,
+    Desktop,
+}
+
+impl Profile {
+    pub fn limits(self) -> JobLimits {
+        match self {
+            Self::Fixture => GRAPHICAL,
+            Self::Desktop => DESKTOP,
+        }
+    }
+}
+
+pub fn console_pool(mut cap: JobLimits, desktop: Option<Profile>) -> JobLimits {
+    if let Some(profile) = desktop {
+        let limits = profile.limits();
+        cap.frames = cap.frames.saturating_sub(limits.frames);
+        cap.kernel_bytes = cap.kernel_bytes.saturating_sub(limits.kernel_bytes);
     }
     cap
 }
@@ -130,13 +157,35 @@ pub fn console_pool(mut cap: JobLimits, graphical: bool) -> JobLimits {
 mod tests {
     use super::*;
     #[test]
+    fn five_application_jobs_keep_the_same_five_console_slots() {
+        let cap = JobLimits {
+            frames: 101888,
+            kernel_bytes: 52 << 20,
+            ..JobLimits::UNLIMITED
+        };
+        let pool = console_pool(cap, Some(Profile::Desktop));
+        assert_eq!((pool.frames, pool.kernel_bytes), (65536, 24 << 20));
+        let slot = slot_limits(&pool);
+        assert!(OWN_FRAMES + CONSOLES * slot.frames + DESKTOP.frames <= cap.frames);
+        assert!(
+            OWN_KERNEL_BYTES + CONSOLES * slot.kernel_bytes + DESKTOP.kernel_bytes
+                <= cap.kernel_bytes
+        );
+        assert_eq!(slot.reserve_frames, START_FRAMES);
+        assert_eq!(slot.reserve_kernel_bytes, START_KERNEL_BYTES);
+        assert_eq!(DESKTOP.reserve_frames, 0);
+        assert_eq!(DESKTOP.reserve_kernel_bytes, 0);
+        assert_eq!((DESKTOP.processes, DESKTOP.threads), (48, 112));
+    }
+
+    #[test]
     fn desktop_and_all_five_slots_fit_without_spending_each_others_caps() {
         let cap = JobLimits {
             frames: 75592,
             kernel_bytes: 52 << 20,
             ..JobLimits::UNLIMITED
         };
-        let pool = console_pool(cap, true);
+        let pool = console_pool(cap, Some(Profile::Fixture));
         assert_eq!((pool.frames, pool.kernel_bytes), (65536, 24 << 20));
         let s = slot_limits(&pool);
         assert!(OWN_FRAMES + CONSOLES * s.frames + GRAPHICAL.frames <= cap.frames);
@@ -144,7 +193,7 @@ mod tests {
             OWN_KERNEL_BYTES + CONSOLES * s.kernel_bytes + GRAPHICAL.kernel_bytes
                 <= cap.kernel_bytes
         );
-        assert_eq!(console_pool(cap, false).frames, cap.frames);
+        assert_eq!(console_pool(cap, None).frames, cap.frames);
         assert_eq!(s.reserve_frames, START_FRAMES);
         assert_eq!(s.reserve_kernel_bytes, START_KERNEL_BYTES);
     }

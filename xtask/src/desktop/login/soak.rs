@@ -45,8 +45,15 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
         ]);
         steps.extend(close);
     }
-    // A third normal family must not evict either of the first two.
-    steps.extend(start);
+    // Fill every ordinary app slot. The next request must leave each
+    // existing client intact. Drain all slots before measuring idle use.
+    let capacity = match crate::desktop_memory::selected() {
+        crate::desktop_memory::Memory::Low => 2,
+        crate::desktop_memory::Memory::EightGiB => 5,
+    };
+    for _ in 1..capacity {
+        steps.extend(start);
+    }
     steps.extend([
         Monitor("sendkey meta_l-ret"),
         frame("client frame 1 pid"),
@@ -70,7 +77,9 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
             text: "client frame 1 pid",
         },
     ]);
-    steps.extend(close);
+    for _ in 1..capacity {
+        steps.extend(close);
+    }
     steps.extend([
         Type("ps -a\n"),
         Expect {

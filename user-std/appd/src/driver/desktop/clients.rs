@@ -1,4 +1,4 @@
-//! Each terminal owns two independent channels. One 32-bit port range
+//! Only a terminal owns a second, private direct-launch channel. One 32-bit port range
 //! per instance keeps late notifications from being attributed to a
 //! replacement. Offset zero is the clipboard, the rest belong to Fude.
 use super::*;
@@ -13,6 +13,8 @@ use sumi_proto::window::admission::Purpose;
 mod drag;
 struct Client {
     peer: Peer,
+    terminal: bool,
+    move_support: bool,
     direct: Option<Listener>,
     exchange: OwnedHandle,
     port: Handle,
@@ -49,7 +51,9 @@ pub(in crate::driver) struct Clients {
 }
 impl Clients {
     pub(super) fn terminals(&self) -> impl Iterator<Item = Instance> + '_ {
-        self.clients.keys().copied()
+        self.clients
+            .iter()
+            .filter_map(|(&i, c)| c.terminal.then_some(i))
     }
     pub(super) fn new(session: u64, user: u32) -> Result<Self, Error> {
         Ok(Self {
@@ -94,6 +98,28 @@ impl Clients {
         let base = CLIENTS | (i.serial << 32);
         let grant = broker.terminal_grant(i).map_err(|_| Error::AccessDenied)?;
         let direct = Some(Listener::shared(view, issuer, grant, port, base)?);
+        self.attach_client(child, port, exchange, direct)
+    }
+    pub(in crate::driver) fn attach_application(
+        &mut self,
+        child: &ChildJob,
+        port: Handle,
+        exchange: OwnedHandle,
+    ) -> Result<(), Error> {
+        self.attach_client(child, port, exchange, None)
+    }
+    fn attach_client(
+        &mut self,
+        child: &ChildJob,
+        port: Handle,
+        exchange: OwnedHandle,
+        direct: Option<Listener>,
+    ) -> Result<(), Error> {
+        let i = child.instance;
+        if i.serial >= (1 << 30) - 1 || self.clients.contains_key(&i) {
+            return Err(Error::Invalid);
+        }
+        let base = CLIENTS | (i.serial << 32);
         let peer = Peer {
             session: i.session,
             uid: child.owner.uid,
@@ -102,6 +128,8 @@ impl Clients {
         };
         let c = Client {
             peer,
+            terminal: direct.is_some(),
+            move_support: false,
             direct,
             exchange,
             port,
@@ -204,6 +232,11 @@ impl Clients {
         let child = children.get(&i)?;
         let result = channel::receive(raw(&c.exchange), None, deadline_after(100_000_000));
         let Ok((stamp, m)) = result else {
+            // Ordinary clients may opt out by closing the endpoint.
+            if !c.terminal {
+                self.retire(i);
+                return None;
+            }
             return Some(i);
         };
         let Ok(peer) = appd::exchange::authenticate(i.session, child.owner, &stamp) else {
@@ -212,10 +245,19 @@ impl Clients {
         if c.arm().is_err() {
             return Some(i);
         }
+        // This only describes the decoder on the authenticated endpoint.
+        // Old clients (including Suzuri) must never get unknown message tags.
+        if m == Clip::MoveSupport {
+            c.move_support = true;
+            return None;
+        }
         if protected {
             self.end_drag();
             self.cancel();
             return self.send(peer, Clip::Denied).err().map(|_| i);
+        }
+        if !c.terminal && matches!(m, Clip::Selected(_)) {
+            return c.send(Clip::Denied).err().map(|_| i);
         }
         self.message(peer, child, children, m).err().map(|_| i)
     }
@@ -227,6 +269,8 @@ impl Clients {
         m: Clip,
     ) -> Result<(), Error> {
         use Clip::*;
+        let rich = matches!(m, RichInput(_));
+        let moving = matches!(m, MoveInput(_));
         match m {
             Selected(v) => {
                 let q = sumi_proto::window::admission::Evidence {
@@ -262,10 +306,20 @@ impl Clients {
                 }
                 Ok(())
             }
-            Input(q) => {
+            Input(q) | RichInput(q) | MoveInput(q) => {
+                if moving && q.purpose != Purpose::Drag {
+                    return self.send(peer, Denied);
+                }
+                if rich && !matches!(q.purpose, Purpose::Copy | Purpose::Cut | Purpose::Paste) {
+                    return self.send(peer, Denied);
+                }
                 if !matches!(
                     q.purpose,
-                    Purpose::Copy | Purpose::Paste | Purpose::Primary | Purpose::Drag
+                    Purpose::Copy
+                        | Purpose::Cut
+                        | Purpose::Paste
+                        | Purpose::Primary
+                        | Purpose::Drag
                 ) {
                     return self.send(peer, Denied);
                 }
@@ -273,17 +327,28 @@ impl Clients {
                     return self.send(peer, Denied);
                 }
                 match q.purpose {
-                    Purpose::Drag => self.begin_drag(peer, child, q.serial),
-                    Purpose::Copy => {
+                    Purpose::Drag => self.begin_drag(
+                        peer,
+                        child,
+                        q.serial,
+                        if moving {
+                            Operation::Move
+                        } else {
+                            Operation::Copy
+                        },
+                    ),
+                    Purpose::Copy | Purpose::Cut => {
                         if self
                             .pending
                             .is_some_and(|p| p.ticket.offer.slot == Slot::Clipboard)
                         {
                             self.cancel()
                         }
-                        let Ok(o) =
-                            self.transfers
-                                .offer(peer, Slot::Clipboard, vec![Format::Text], false)
+                        let mut formats = vec![Format::Text];
+                        if rich {
+                            formats.push(Format::Rich);
+                        }
+                        let Ok(o) = self.transfers.offer(peer, Slot::Clipboard, formats, false)
                         else {
                             return self.send(peer, Denied);
                         };
@@ -296,16 +361,10 @@ impl Clients {
                             Gesture::Paste
                         };
                         let now = clock_get();
-                        let Ok((o, _)) = self.transfers.gesture(peer, gesture, now) else {
+                        let Ok(t) = self.transfers.paste(peer, gesture, rich, now) else {
                             return self.send(peer, Denied);
                         };
-                        let Ok(t) =
-                            self.transfers
-                                .request(peer, o, Format::Text, Operation::Copy, now)
-                        else {
-                            return self.send(peer, Denied);
-                        };
-                        let Ok((src, _)) = self.transfers.fetch(t) else {
+                        let Ok((src, format)) = self.transfers.fetch(t) else {
                             return self.send(peer, Denied);
                         };
                         self.pending = Some(Pending {
@@ -315,13 +374,15 @@ impl Clients {
                             until: now.saturating_add(2_000_000_000),
                             delivered: false,
                         });
-                        let fetch = if o.slot == Slot::Primary {
+                        let fetch = if t.offer.slot == Slot::Primary {
                             let Some((_, version)) = self.selection.filter(|(p, _)| *p == src)
                             else {
                                 self.cancel();
                                 return Ok(());
                             };
                             FetchPrimary(t.serial, version)
+                        } else if *format == Format::Rich {
+                            FetchRich(t.serial)
                         } else {
                             Fetch(t.serial)
                         };
@@ -333,7 +394,7 @@ impl Clients {
                     _ => self.send(peer, Denied),
                 }
             }
-            Data(id, s) => {
+            data @ (Data(id, _) | RichData(id, _)) => {
                 let Some(p) = self
                     .pending
                     .filter(|p| p.src == peer && p.ticket.serial == id && !p.delivered)
@@ -345,13 +406,40 @@ impl Clients {
                     self.end_drag();
                     return Ok(());
                 }
-                let Ok(d) = self.transfers.deliver(
-                    peer,
-                    p.ticket,
-                    Payload::<()>::Bytes(s.into_bytes()),
-                    clock_get(),
-                ) else {
-                    self.cancel();
+                // A slow provider can outlive the receiving window's
+                // focus or lease. Recheck before any bytes leave appd.
+                if !drop {
+                    let active = sumi_proto::window::admission::Evidence {
+                        purpose: Purpose::Active,
+                        epoch: 0,
+                        serial: 0,
+                    };
+                    let until = p.until.min(deadline_after(500_000_000));
+                    let receiver = self
+                        .clients
+                        .iter()
+                        .find(|(_, c)| c.peer == p.dst)
+                        .and_then(|(i, _)| jobs.get(i));
+                    if receiver.is_none_or(|job| job.exchange(active, until).is_err()) {
+                        self.cancel();
+                        return Ok(());
+                    }
+                }
+                let (format, bytes) = match data {
+                    Data(_, text) => (Format::Text, text.into_bytes()),
+                    RichData(_, bytes) => (Format::Rich, bytes),
+                    _ => unreachable!(),
+                };
+                let rich = format == Format::Rich;
+                let Ok(d) =
+                    self.transfers
+                        .deliver_bytes(peer, p.ticket, format, bytes, clock_get())
+                else {
+                    if drop {
+                        self.end_drag()
+                    } else {
+                        self.cancel()
+                    }
                     return Ok(());
                 };
                 let Payload::Bytes(bytes) = d.payload else {
@@ -360,42 +448,62 @@ impl Clients {
                 if d.destination != p.dst {
                     return Err(Error::Invalid);
                 }
-                let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+                let insert = if rich {
+                    InsertRich(id, bytes)
+                } else {
+                    let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+                    if drop {
+                        self.drag.ok_or(Error::Invalid)?.drop_text(id, text)
+                    } else {
+                        Insert(id, text)
+                    }
+                };
                 self.pending = Some(Pending {
                     delivered: true,
                     ..p
                 });
-                if self
-                    .send(
-                        p.dst,
-                        if drop {
-                            DropText(id, text)
-                        } else {
-                            Insert(id, text)
-                        },
-                    )
-                    .is_err()
-                {
+                if self.send(p.dst, insert).is_err() {
                     self.cancel()
                 }
                 Ok(())
             }
-            Accepted(id) => {
+            Accepted(id) | Published(id) => {
                 if let Some(p) = self
                     .pending
-                    .filter(|p| p.ticket.serial == id && p.dst == peer && p.delivered)
+                    .filter(|p| p.ticket.serial == id && p.dst == peer)
                 {
-                    self.pending = None;
-                    let _ = self.transfers.finish(peer, p.ticket, true, clock_get());
                     if p.ticket.offer.slot == Slot::Drag {
+                        // A queued receipt can outlive its endpoint. Fail closed
+                        // even if the close notification hasn't been dispatched.
+                        let live = self.clients.values().any(|c| {
+                            c.peer == peer
+                                && matches!(
+                                    wait_one(raw(&c.exchange), SIG_PEER_CLOSED, 0),
+                                    Err(Error::TimedOut)
+                                )
+                        });
+                        if p.delivered
+                            && live
+                            && let Some(d) = self.drag
+                            && let Some(reply) =
+                                d.finish(&mut self.transfers, peer, p.ticket, &m, clock_get())
+                        {
+                            let _ = self.send(d.src, reply);
+                        }
+                        self.pending = None;
                         self.end_drag()
+                    } else if p.delivered && matches!(m, Accepted(_)) {
+                        self.pending = None;
+                        let _ = self.transfers.finish(peer, p.ticket, true, clock_get());
                     }
                 }
                 Ok(())
             }
             Denied | Cancelled => {
                 if self.pending.is_some_and(|p| {
-                    if p.delivered {
+                    if p.ticket.offer.slot == Slot::Drag {
+                        p.dst == peer || p.src == peer
+                    } else if p.delivered {
                         p.dst == peer
                     } else {
                         p.src == peer

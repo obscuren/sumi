@@ -188,3 +188,52 @@ fn launcher_confirm_escape_seat_reset_and_unbind_never_activate_twice() {
     );
     d.bind_key(11, g, &Hotkey { action: 0, ..q }).unwrap();
 }
+#[test]
+fn launcher_secondary_press_only_inspects_the_visible_row() {
+    use sumi_proto::input::BUTTON;
+    let (mut d, l) = super::interaction::mapped();
+    let component = Component::Launcher;
+    d.bind_key(12, budget::grants(component), &chord(SPACE))
+        .unwrap();
+    assert_eq!(
+        actions(
+            &mut d,
+            &l,
+            &[(SPACE, 1, mods::SUPER), (SPACE, 0, mods::SUPER)]
+        ),
+        [(12, BEGIN)]
+    );
+    let geometry = budget::initial(component, (l.width, l.height), (448, 304)).unwrap();
+    d.publish(
+        &l,
+        crate::state::Image {
+            surface: 12,
+            geometry,
+            commit: 1,
+        },
+        "chooser",
+        vec![0; 448 * 304],
+    )
+    .unwrap();
+    let scene = d.scene.as_mut().unwrap();
+    scene.x = geometry.content.x + 41;
+    scene.y = geometry.content.y + 86;
+    let press = batch(1, &[(BUTTON, 2, 1)]);
+    let routed = d.input(&l, &press);
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].0, 12);
+    assert!(
+        matches!(routed[0].1.actions.as_slice(),[Action::Input(e)] if e.len()==1 && e[0].position==Some((41,86)) && e[0].code==2)
+    );
+    assert!(d.choosing(12));
+    d.input(&l, &batch(1, &[(BUTTON, 2, 0)]));
+    d.scene.as_mut().unwrap().x = 0;
+    let outside = d.input(&l, &press);
+    assert_eq!(outside.len(), 1);
+    assert_eq!(outside[0].0, 12);
+    assert!(matches!(
+        outside[0].1.actions.as_slice(),
+        [Action::Shortcut(CANCEL)]
+    ));
+    assert!(!d.choosing(12));
+}

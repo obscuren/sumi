@@ -181,8 +181,8 @@ scanout. Pixel loans charge the borrower's quota.
 | Profile | Maximum windowd pages | 1280×800 slots | 1920×1200 slots |
 | --- | ---: | ---: | ---: |
 | Desktop fixture and terminal, either architecture | 13,570 | 2 | 2 |
-| Graphical login, linear display or ARM VirtIO | 13,570 | 2 | 2 |
-| Graphical login, x86 VirtIO at 8 GiB | 13,570 | 2 | 2 |
+| Graphical login, either architecture at 8 GiB | 27,000 | 2 | 2 |
+| Graphical login, linear display or ARM VirtIO at 512 MiB | 13,570 | 2 | 2 |
 | Graphical login, x86 VirtIO at 512 MiB | 11,320 | 2 | 1 |
 
 The last profile cannot reserve a second HD image alongside the larger
@@ -199,13 +199,22 @@ copy for the ESP. The full executable stays in the build directory
 for debugging. Other images keep their existing boot files. This
 recovers about 2,300 pages without reducing service reserves.
 
-The `desktop` command accepts `SUMI_DESKTOP_MEMORY_MIB=512` or
-`SUMI_DESKTOP_MEMORY_MIB=8192`. A single selection drives the x86
-machine size, generated service limits, image validation and boot checks.
-The 8 GiB boot must expose at least 7 GiB of root job frames. The
-platform default remains 512 MiB until the shared memory change lands.
-The current ARM machine uses `highmem=off` and rejects an explicit
-8 GiB request. Its 512 MiB profile already has two HD images.
+The desktop defaults to 8 GiB on x86 and ARM. The `desktop` command
+accepts `SUMI_DESKTOP_MEMORY_MIB=512` or `SUMI_DESKTOP_MEMORY_MIB=8192`.
+A single selection drives the machine size, generated service limits,
+image validation and boot checks. The 8 GiB boot must expose at least
+7 GiB of root job frames. ARM uses high memory for RAM and keeps device
+windows low. The GPU selection stays independent of RAM size.
+
+At 8 GiB the graphical session allows five apps, six roots and six
+transients. The 27,000-page limit covers a 23,230-page HD admission
+floor including both images. Kernel memory has a separate 94 MiB limit.
+The login job's cap rises by 36,352 frames for desktop clients.
+Its reservation stays at 12,648 frames for the service and five console
+starts. The desktop client job has no frame reservation.
+Smaller images reduce the seat charge without changing the credits
+available to applications. The standalone desktop and terminal fixtures
+keep their two-client limits at either memory size.
 
 ### Reading diagnostics
 
@@ -296,7 +305,7 @@ pages on x86 VirtIO and 4,500 on ARM HVF. They recorded at least
 24,844 and 27,087 free root pages respectively at the sampling points.
 The profile tests separately check the configured caps and reserves.
 
-One x86 VirtIO 8 GiB run reported 2,059,479 root frames and 4,500
+Before the five-app integration, an x86 VirtIO 8 GiB run reported 2,059,479 root frames and 4,500
 charged seat pages. On initial login it presented slots 0 and 1 on
 submissions 1 and 2. On remount they appeared on submissions 1 and 3.
 Only scripted timing runs log the first successful presentation of each
@@ -333,7 +342,7 @@ cargo xtask gpu-check --arch x86_64 --gpu virtio
 cargo xtask gpu-check --arch aarch64 --gpu virtio
 SUMI_ARM_ACCEL=hvf cargo xtask gpu-check --arch aarch64 --gpu virtio --large
 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --timeout 260
-SUMI_DESKTOP_MEMORY_MIB=8192 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --large --timeout 335
+cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --large --timeout 450
 SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --large --timeout 335
 SUMI_ARM_ACCEL=hvf cargo xtask desktop --arch aarch64 --gpu virtio --headless --login --large --timeout 335
 cargo xtask desktop --arch aarch64 --gpu virtio --headless --timeout 260

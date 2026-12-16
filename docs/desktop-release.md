@@ -158,12 +158,12 @@ and frames in the retiring job.
 
 The [display tests](virtio-gpu.md#reproducible-stage-1-exercises)
 exercise direct and copied seats on disposable images. The HD x86 VirtIO
-login reserves two images at 8 GiB. Keep the 512 MiB case to check the
+login reserves two images at the default 8 GiB. Keep the 512 MiB case to check the
 single-image fallback and the five console reservations. The same quota
 and pitch expectations apply on remount.
 
 ```sh
-SUMI_DESKTOP_MEMORY_MIB=8192 cargo xtask desktop --headless --login --large --arch x86_64 --gpu virtio --timeout 335
+cargo xtask desktop --headless --login --large --arch x86_64 --gpu virtio --timeout 450
 SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --headless --login --large --arch x86_64 --gpu virtio --timeout 335
 ```
 

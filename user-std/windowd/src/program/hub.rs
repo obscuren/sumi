@@ -39,11 +39,26 @@ struct Slot {
     #[cfg(feature = "desktop-tests")]
     barrier: Option<Barrier>,
 }
+/// Sample compositor-owned resources at dispatch boundaries. Exclude
+/// shell profiles and their reserved popup from ordinary workload peaks.
+#[derive(Default, Debug)]
+struct Usage {
+    roots: usize,
+    children: usize,
+    mapped: usize,
+    handles: usize,
+    queued: usize,
+    pixels: usize,
+    buffer_pages: u64,
+    copy_pages: u64,
+}
+
 pub(super) struct Hub {
     #[cfg(feature = "desktop-tests")]
     pub(super) mode: windowd::mode::Mode,
     limits: Limits,
     pool: windowd::budget::Copies,
+    peak: Usage,
     port: Handle,
     log: Handle,
     generation: u64,
@@ -73,7 +88,8 @@ impl Hub {
             #[cfg(feature = "desktop-tests")]
             mode: Default::default(),
             limits,
-            pool: Default::default(),
+            pool: windowd::budget::Copies::new(limits),
+            peak: Usage::default(),
             port,
             log,
             generation,
@@ -365,13 +381,13 @@ impl Hub {
                 if direct && broker.is_none() {
                     return Err(NOT_FOUND);
                 }
-                if self.slots.iter().any(|s| {
-                    s.binding.pid == b.pid
-                        || (s.binding.app == b.app
-                            && (!direct || s.component.is_some() || s.binding.uid != b.uid))
-                }) {
-                    return Err(BUSY);
-                }
+                self.limits.bind(
+                    self.slots
+                        .iter()
+                        .map(|s| (s.binding, s.component.is_some(), s.direct)),
+                    b,
+                    direct,
+                )?;
                 let s = self
                     .slots
                     .iter_mut()
@@ -447,7 +463,7 @@ impl Hub {
         if !self.can_resize() {
             return Err(Error::Invalid);
         }
-        self.limits = Limits::for_seat(pages).map_err(|_| Error::Invalid)?;
+        self.limits = self.limits.with_seat(pages).map_err(|_| Error::Invalid)?;
         Ok(())
     }
     fn apply(&mut self, mut f: impl FnMut(&mut Client) -> Result<(), Error>) {
@@ -713,6 +729,50 @@ impl Hub {
                 break;
             }
         }
+        // The small login profile also waits for both terminal mappings.
+        // Once sampling starts, report the final drain even on that profile.
+        if self.limits.roots > 2 || self.slots.len() >= 2 || self.peak.roots != 0 {
+            self.measure(desk);
+        }
+    }
+    fn measure(&mut self, desk: &Desk) {
+        let mut now = Usage::default();
+        for slot in self.slots.iter().filter(|s| s.component.is_none()) {
+            now.roots += 1;
+            now.handles += 1; // issuer connection
+            let Some(root) = &slot.client else { continue };
+            now.children += usize::from(root.child.is_some());
+            for c in std::iter::once(root).chain(root.child.as_deref()) {
+                let r = c.usage();
+                now.handles += r.handles;
+                now.queued += r.queued;
+                now.buffer_pages += r.buffer_pages;
+                now.copy_pages += r.copy_pages;
+                now.mapped += usize::from(c.mapped());
+                now.pixels += desk.retained_pixels(c.id);
+            }
+        }
+        let peak = &mut self.peak;
+        if now.roots == 0 {
+            if peak.roots != 0 {
+                let _ = debug_format(self.log, format_args!("capacity peak {peak:?}"));
+                let _ = debug_format(self.log, format_args!("capacity drained {now:?}"));
+                *peak = Usage::default();
+            }
+            return;
+        }
+        let report = now.roots > peak.roots || now.mapped > peak.mapped;
+        peak.roots = peak.roots.max(now.roots);
+        peak.children = peak.children.max(now.children);
+        peak.mapped = peak.mapped.max(now.mapped);
+        peak.handles = peak.handles.max(now.handles);
+        peak.queued = peak.queued.max(now.queued);
+        peak.pixels = peak.pixels.max(now.pixels);
+        peak.buffer_pages = peak.buffer_pages.max(now.buffer_pages);
+        peak.copy_pages = peak.copy_pages.max(now.copy_pages);
+        if report {
+            let _ = debug_format(self.log, format_args!("capacity peak {peak:?}"));
+        }
     }
     pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
         self.apply(|c| c.submitted(frame, desk));
@@ -743,7 +803,7 @@ impl Handler for Hub {
             return Err(NOT_FOUND);
         }
         if o.from == self.broker_node {
-            if self.brokers.len() >= windowd::budget::SLOTS {
+            if self.brokers.len() >= self.limits.slots() {
                 return Err(BUSY);
             }
             self.brokers.insert(o.conn, stamp);

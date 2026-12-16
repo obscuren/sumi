@@ -120,6 +120,7 @@ pub(crate) fn check_machine(
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
     let terminal = shot("suzuri");
+    let launcher = dir.join("login-launcher.ppm");
     let original = dir.join("original.ppm");
     let copied = format!("screendump {}", dir.join("copied.ppm").display());
     let second = shot("second");
@@ -130,7 +131,25 @@ pub(crate) fn check_machine(
     let separate = format!("screendump {}", dir.join("separate.ppm").display());
     let ppm = |name: &str| format!("screendump {}", dir.join(format!("{name}.ppm")).display());
     let before = ppm("before");
+    let snapped = dir.join("snapped.ppm");
+    let switched = dir.join("switched-drag.ppm");
+    let source = dir.join("source.ppm");
     let hover = dir.join("hover.ppm");
+    let preview = dir.join("preview.ppm");
+    let active_title = |to| qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&original),
+        from: (100, 87),
+        to,
+        alternate: None,
+        size: (212, 17),
+    };
+    let indicator = qemu::PixelMatch {
+        reference: qemu::PixelSource::Solid([184, 67, 46]),
+        from: (0, 0),
+        to: (5, 60),
+        alternate: None,
+        size: (1, 1),
+    };
     let cancel = ppm("cancel");
     let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
@@ -235,10 +254,23 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-c"),
         Pause(300),
         Monitor("sendkey meta_l-spc"),
-        Pause(460),
+        Within(6),
+        Expect {
+            tag: "windowd",
+            text: "size=448x304 serial=1",
+        },
+        Within(6),
+        launcher_face(&launcher, large),
         Type("suz"),
         Pause(300),
         Monitor("sendkey ret"),
+        // A repaint of the first Suzuri has the same size. Wait for
+        // both mappings before accepting a terminal frame.
+        Within(12),
+        Await {
+            tag: "windowd",
+            text: "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
+        },
         Expect {
             tag: "windowd",
             text: "size=720x440 serial=1",
@@ -278,14 +310,35 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: resized,
         },
-        Pause(500),
+        // The snapped window covers the old title. Observe both focus
+        // changes before typing so the old frame cannot satisfy the next wait.
+        Within(6),
+        Screendump {
+            capture: &snapped,
+            wait_for: Some(active_title((4, 7))),
+        },
         Type("printf '\\033[2J\\033[H'\n"),
         Pause(360),
         Type("echo "),
         Monitor("sendkey meta_l-tab"),
-        Pause(470),
+        Within(6),
+        Screendump {
+            capture: &switched,
+            wait_for: Some(active_title((100, 87))),
+        },
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
-        Pause(460),
+        // The source cells must already contain the word before selection.
+        Within(4),
+        Screendump {
+            capture: &source,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Screenshot(&original),
+                from: (108, 116),
+                to: (108, 116),
+                alternate: None,
+                size: (64, 19),
+            }),
+        },
         Monitor("mouse_move -24 -21"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 56 0"),
@@ -303,13 +356,7 @@ pub(crate) fn check_machine(
         Within(4),
         Screendump {
             capture: &hover,
-            wait_for: Some(qemu::PixelMatch {
-                reference: qemu::PixelSource::Solid([184, 67, 46]),
-                from: (0, 0),
-                to: (5, 60),
-                alternate: None,
-                size: (1, 1),
-            }),
+            wait_for: Some(indicator),
         },
         Monitor("sendkey esc"),
         Pause(230),
@@ -320,7 +367,11 @@ pub(crate) fn check_machine(
         Monitor("mouse_button 1"),
         Pause(240),
         Monitor("mouse_move -82 -46"),
-        Pause(300),
+        Within(4),
+        Screendump {
+            capture: &preview,
+            wait_for: Some(indicator),
+        },
         Monitor("mouse_button 0"),
         // The recipient may submit intervening frames after release.
         // Wait for the eight cells on screen, without replaying input.
@@ -683,6 +734,7 @@ pub(crate) fn check_machine(
     for (name, preview, delivered) in [
         ("hover", true, false),
         ("cancel", false, false),
+        ("preview", true, false),
         ("dropped", false, true),
     ] {
         let bytes = std::fs::read(dir.join(format!("{name}.ppm"))).map_err(|e| e.to_string())?;

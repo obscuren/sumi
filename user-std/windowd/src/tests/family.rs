@@ -263,3 +263,123 @@ fn shaped_window_passes_content_press_to_lower_layer_without_using_alpha() {
     );
     assert!(d.focused(9));
 }
+
+#[test]
+fn three_roots_of_one_owner_survive_independent_close_and_reclaim_on_loss() {
+    use crate::{
+        budget::{Copies, Limits},
+        observe::{Grants, Owner},
+    };
+    use sumi_proto::window::{
+        admission::{Binding, Component},
+        desktop::{GEOMETRY, IDENTITY, INSPECT},
+    };
+    let limits = Limits::desktop();
+    let pool = Copies::new(limits);
+    let mut d = Desk::default();
+    let l = AttachedDesktop {
+        width: 1024,
+        height: 690,
+        stride: 1024,
+        ..layout()
+    };
+    d.state(state(1, true)).unwrap();
+    let owner = Owner {
+        app: 7,
+        pid: 19,
+        uid: 3,
+    };
+    let mut live = Vec::new();
+    let fields = GEOMETRY | IDENTITY | INSPECT;
+    let grants = Grants {
+        fields,
+        ..Default::default()
+    };
+    for first in [1, 4] {
+        for offset in 0..3 {
+            let surface = first + offset;
+            let b = Binding {
+                launch: surface,
+                generation: 1,
+                uid: owner.uid,
+                app: owner.app,
+                pid: owner.pid,
+            };
+            limits.admit(live.len()).unwrap();
+            limits.bind(live.iter().copied(), b, false).unwrap();
+            live.push((b, false, false));
+            d.owners.insert(surface, owner);
+            let mut geometry = Geometry::new((l.width, l.height), 320, 200).unwrap();
+            geometry.content.x += 220 * offset as u32;
+            d.publish(
+                &l,
+                Image {
+                    surface,
+                    commit: 1,
+                    geometry,
+                },
+                "Root",
+                vec![0; 320 * 200],
+            )
+            .unwrap();
+        }
+        let rows = d.enumerate(grants, fields);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.visible
+            && r.app == Some(owner.app)
+            && r.process == Some((owner.pid, owner.uid))));
+        assert!(d.raise(first) && d.focused(first));
+        let root = first + 1;
+        let mut request = child(HELPER);
+        request.parent = root;
+        let geometry = d
+            .scene
+            .unwrap()
+            .layers
+            .iter()
+            .find(|l| l.image.surface == root)
+            .unwrap()
+            .image
+            .geometry;
+        let (surface, geometry) = attach(root, geometry, 1, &request, (l.width, l.height)).unwrap();
+        let helper = pool.transient().unwrap();
+        d.publish(
+            &l,
+            Image {
+                surface,
+                commit: 1,
+                geometry,
+            },
+            "Helper",
+            vec![0; 240 * 160],
+        )
+        .unwrap();
+        assert_eq!(d.enumerate(grants, fields).len(), 3);
+        let pressure: Vec<_> = (1..limits.transients)
+            .map(|_| pool.transient().unwrap())
+            .collect();
+        assert!(matches!(pool.transient(), Err(sumi_proto::NO_SPACE)));
+        limits
+            .component(std::iter::repeat_n(None, limits.roots), Component::Panel)
+            .unwrap();
+        let (closed, _, _) = live.swap_remove(1);
+        assert_eq!(closed.launch, root);
+        d.remove_surface(closed.launch);
+        drop(helper);
+        assert!(pool.transient().is_ok());
+        assert_eq!(d.retained_pixels(root), 0);
+        assert_eq!(d.retained_pixels(surface), 0);
+        for id in [first, first + 2] {
+            assert_eq!(d.retained_pixels(id), 320 * 200);
+            assert!(d.raise(id) && d.focused(id));
+        }
+        // The broker closes all remaining family leases on process exit.
+        for (binding, _, _) in live.drain(..) {
+            d.remove_surface(binding.launch);
+        }
+        drop(pressure);
+        assert!(d.store.is_empty() && d.owners.is_empty());
+        assert!(d.enumerate(grants, fields).is_empty());
+        assert!(d.front().is_none());
+    }
+}

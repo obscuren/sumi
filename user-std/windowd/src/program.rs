@@ -258,14 +258,19 @@ fn run(
     let mut first = true;
     // Scripted login checks which of the negotiated slots reached the
     // output. Never enable per-frame logging for an ordinary session.
-    let mut trace_slots =
-        [std::env::args().nth(1).as_deref() == Some("--frame-timings"); seat::SLOTS];
+    let mut trace_slots = [std::env::args().skip(1).any(|s| s == "--frame-timings"); seat::SLOTS];
     #[cfg(feature = "desktop-tests")]
     let mut diagnostics = checks::Diagnostics::default();
 
     #[cfg(feature = "desktop-tests")]
     let original = (active.layout.width, active.layout.height);
-    let limits = windowd::budget::Limits::for_seat(active.pages).map_err(invalid)?;
+    let limits = if std::env::args().skip(1).any(|s| s == "--desktop-capacity") {
+        windowd::budget::Limits::desktop()
+    } else {
+        windowd::budget::Limits::fixture()
+    }
+    .with_seat(active.pages)
+    .map_err(invalid)?;
     let mut hub = hub::Hub::new(port, log, active.layout.generation, limits);
     let mut server = sumi_rt::serve::Server::new(port, _outgoing.ok_or(Error::Invalid)?)?;
     let mut seat = SeatState {

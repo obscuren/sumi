@@ -11,11 +11,71 @@ pub struct Launcher {
     pub(crate) drafting: bool,
     explicit: bool,
     stale: bool,
+    details: Option<u64>,
+    // Broker keys live for one launcher connection. A reinstall gets a
+    // fresh key even if all the displayed metadata remains unchanged.
+    pins: std::collections::BTreeSet<u64>,
 }
 impl Launcher {
     pub const WIDTH: u32 = 448;
     pub const HEIGHT: u32 = 304;
+    /// Never resolve a context target by title, even during a rescan.
+    pub fn details(&self) -> Option<&Program> {
+        let id = self.details?;
+        self.current().filter(|p| p.id == id && !self.stale)
+    }
+    pub fn toggle_details(&mut self) {
+        self.details = if self.details.is_some() || self.stale {
+            None
+        } else {
+            self.current().map(|p| p.id)
+        };
+    }
+    pub fn pinned(&self, id: u64) -> bool {
+        self.pins.contains(&id)
+    }
+    pub fn toggle_pin(&mut self) {
+        let Some(id) = self.details().filter(|p| p.available).map(|p| p.id) else {
+            return;
+        };
+        if !self.pins.remove(&id) {
+            self.pins.insert(id);
+        }
+        // Keep the details and the prior launch eligibility on this same
+        // installation even though its position in the results changed.
+        let explicit = self.explicit;
+        self.filter();
+        if let Some(i) = self.matches.iter().position(|&i| self.all[i].id == id) {
+            self.selected = i;
+            self.explicit = explicit;
+            self.details = Some(id);
+        }
+    }
+    pub fn point(&mut self, x: i32, y: i32, secondary: bool) {
+        if self.details.is_some() {
+            if !secondary && (18..268).contains(&x) && (218..246).contains(&y) {
+                self.toggle_pin();
+            } else {
+                self.details = None;
+            }
+            return;
+        }
+        if !(10..Self::WIDTH as i32 - 10).contains(&x) || !(66..274).contains(&y) {
+            return;
+        }
+        let row = self
+            .visible()
+            .nth(((y - 66) / 26) as usize)
+            .map(|(i, p)| (i, p.id));
+        if let Some((index, id)) = row {
+            self.selected = index;
+            self.explicit = true;
+            self.stale = false;
+            self.details = secondary.then_some(id);
+        }
+    }
     fn filter(&mut self) {
+        self.details = None;
         if self.drafting {
             self.matches.clear();
             return;
@@ -44,7 +104,12 @@ impl Launcher {
             .collect();
         self.matches.sort_by_cached_key(|&i| {
             let p = &self.all[i];
-            (rank(p), p.title.to_lowercase(), p.directory.clone())
+            (
+                rank(p),
+                !self.pins.contains(&p.id),
+                p.title.to_lowercase(),
+                p.directory.clone(),
+            )
         });
         self.selected = 0;
         self.explicit = false;
@@ -74,6 +139,26 @@ impl Launcher {
         let old = self.current().map(|p| p.id);
         let explicit = self.explicit;
         let stale = self.stale;
+        // Only a favourite can follow a rotated key. Never carry the
+        // selection, details target or launch eligibility across a rescan.
+        self.pins = self
+            .all
+            .iter()
+            .filter(|p| self.pinned(p.id))
+            .filter_map(|old| {
+                rows.iter()
+                    .find(|new| {
+                        new.available
+                            && (new.id == old.id
+                                || (old.favourite().is_some()
+                                    && old.favourite() == new.favourite()
+                                    && old.home == new.home
+                                    && old.directory == new.directory
+                                    && old.bundle == new.bundle))
+                    })
+                    .map(|p| p.id)
+            })
+            .collect();
         self.all = rows;
         self.filter();
         if let Some(id) = old {
@@ -100,6 +185,7 @@ impl Launcher {
         self.filter();
     }
     pub fn step(&mut self, delta: i32) {
+        self.details = None;
         if self.matches.is_empty() {
             return;
         }

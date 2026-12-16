@@ -8,7 +8,8 @@ use std::os::sumi::{
 };
 use std::process::{Child, Command, Stdio};
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
-use sumi_bundle::guest::Program;
+use sumi_bundle::{code::Bound, guest::Program};
+pub(crate) mod runtime;
 use sumi_proto::app::{Instance, Packet, SIZE};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
@@ -33,6 +34,10 @@ impl Drop for Job {
 pub type Broker = Session<Option<OwnedHandle>>;
 use sumi_proto::app::action;
 pub enum Incoming {
+    Publish(u64, u64, String, Vec<u8>, OwnedHandle),
+    Pick(u64, u64, OwnedHandle),
+    Root(sumi_exchange::root::Request, Option<OwnedHandle>),
+    Open(sumi_exchange::program::ApplicationOpen, OwnedHandle),
     Vote(sumi_proto::Stamp, sumi_proto::app::termination::Message),
     Lifecycle,
     Notice(sumi_exchange::notice::Message, OwnedHandle),
@@ -41,8 +46,12 @@ pub enum Incoming {
     Action(sumi_proto::Stamp, action::Message, Option<OwnedHandle>),
 }
 pub struct ChildJob {
+    pub bookmark: Option<[u8; 32]>,
     _lease: Option<Lease>,
+    roots: Vec<(Lease, Option<OwnedHandle>)>,
+    reopen: std::cell::Cell<Option<u64>>,
     _job: Job,
+    _runtime: Option<runtime::View>,
     child: Child,
     channel: OwnedHandle,
     pub instance: Instance,
@@ -62,10 +71,18 @@ pub struct Terminal {
     pub home: String,
     pub zone: String,
 }
+#[derive(Default)]
+pub struct Interactive {
+    pub bookmark: Option<[u8; 32]>,
+    pub previous: Option<[u8; 32]>,
+    pub clipboard: Option<OwnedHandle>,
+    pub placement: Option<appd::checkpoint::Placement>,
+}
 impl ChildJob {
+    #[cfg(feature = "desktop-tests")]
     pub fn start(
         parent: Handle,
-        program: Program,
+        program: impl Into<Bound<Program>>,
         name: &str,
         view: OwnedHandle,
         window_view: Option<(Handle, u16)>,
@@ -104,7 +121,7 @@ impl ChildJob {
     }
     pub fn spawn(
         parent: Handle,
-        program: Program,
+        program: impl Into<Bound<Program>>,
         name: &str,
         view: OwnedHandle,
         window_view: Option<(Handle, u16)>,
@@ -112,7 +129,66 @@ impl ChildJob {
         broker: &mut Broker,
         terminal: Option<Terminal>,
     ) -> Result<Self, Error> {
+        Self::spawn_inner(
+            parent,
+            program,
+            name,
+            view,
+            window_view,
+            ticket,
+            broker,
+            terminal,
+            Interactive::default(),
+        )
+    }
+    pub fn interactive(
+        parent: Handle,
+        program: impl Into<Bound<Program>>,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+        extras: Interactive,
+    ) -> Result<Self, Error> {
+        Self::spawn_inner(
+            parent,
+            program,
+            name,
+            view,
+            window_view,
+            ticket,
+            broker,
+            None,
+            extras,
+        )
+    }
+    fn spawn_inner(
+        parent: Handle,
+        program: impl Into<Bound<Program>>,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+        terminal: Option<Terminal>,
+        extras: Interactive,
+    ) -> Result<Self, Error> {
         let context = ticket.startup.ok_or(Error::Invalid)?;
+        // App slots are independent of windowd's roots and popups. The
+        // broker already holds this ticket and any starts pending review.
+        // Later requests must not displace a ticket already under review.
+        // Reopens are deliveries and never enter this path.
+        const APPLICATIONS: usize = 5;
+        if std::env::args().skip(1).any(|s| s == "--desktop-capacity")
+            && broker
+                .running()
+                .filter(|(id, _, _)| id.serial <= ticket.instance.serial)
+                .count()
+                > APPLICATIONS
+        {
+            return Err(Error::Busy);
+        }
         let until = sumi_rt::deadline_after(appd::STARTUP);
         let (mut lease, window) = match window_view {
             Some((view, _)) => {
@@ -137,10 +213,9 @@ impl ChildJob {
         let j = raw(&job.0);
         let (local, remote) = channel_create()?;
         let (channel, peer) = (own(local), own(remote));
-        let (image, len) = program.into_parts();
         let mut cmd = Command::new(name);
-        cmd.frozen_program(image, len)
-            .current_dir("/")
+        let runtime = runtime::bind(&mut cmd, program.into())?;
+        cmd.current_dir("/")
             .env_clear()
             .session(None)
             .terminal(0)
@@ -153,7 +228,21 @@ impl ChildJob {
         if let Some(w) = window {
             cmd.handle("window", w);
         }
-        let placement = terminal.as_ref().and_then(|t| t.placement);
+        let placement = terminal
+            .as_ref()
+            .and_then(|t| t.placement)
+            .or(extras.placement);
+        for (name, key) in [
+            ("SUMI_NEXT_BOOKMARK", extras.bookmark),
+            ("SUMI_PRIVATE_BOOKMARK", extras.previous),
+        ] {
+            if let Some(bytes) = key {
+                cmd.env(name, blake3::Hash::from(bytes).to_hex().as_str());
+            }
+        }
+        if let Some(end) = extras.clipboard {
+            cmd.handle("clipboard", end);
+        }
         if let Some(t) = terminal {
             if let Some(program) = t.shortcut {
                 cmd.env("SUMI_TERMINAL_PROGRAM", program);
@@ -217,8 +306,12 @@ impl ChildJob {
             }
         }
         let this = Self {
+            bookmark: extras.bookmark,
             _lease: lease,
+            roots: Vec::new(),
+            reopen: Default::default(),
             _job: job,
+            _runtime: runtime,
             child,
             channel,
             instance: ticket.instance,
@@ -255,8 +348,19 @@ impl ChildJob {
         channel_write(raw(&self.channel), &bytes[..n], &[])
     }
     pub fn revoke(&mut self) {
+        self.roots.clear();
         self._lease = None
     }
+    #[cfg(feature = "application-check")]
+    pub fn expect_success(&mut self, until: u64) -> Result<(), Error> {
+        wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
+        if self.child.wait().map_err(|_| Error::Invalid)?.success() {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
     pub fn wait_end(&self, until: u64) {
         let _ = wait_one(Handle(self.child.process()), SIG_EXITED, until);
     }
@@ -267,6 +371,9 @@ impl ChildJob {
         }
         if let Some((p, t)) = broker.next(self.instance, clock_get()) {
             self.send(p, t)?;
+            use sumi_proto::app::{Event, Intent};
+            self.reopen
+                .set((p.event == Event::Deliver(Intent::Reopen)).then_some(p.request));
             Ok(true)
         } else {
             Ok(false)
@@ -277,6 +384,47 @@ impl ChildJob {
             .as_ref()
             .ok_or(Error::AccessDenied)?
             .optional(op, q)
+    }
+    pub fn reap_roots(&mut self) {
+        sumi_exchange::root::reap(&mut self.roots, |reply| {
+            wait_one(raw(reply), SIG_PEER_CLOSED, 0)
+                .ok()
+                .map(|seen| seen & SIG_PEER_CLOSED != 0)
+        });
+    }
+    pub fn release_root(&mut self, id: (u64, u64)) {
+        if let Some(i) = self
+            .roots
+            .iter()
+            .position(|(lease, _)| lease.identity() == id)
+        {
+            self.roots.swap_remove(i);
+        }
+    }
+    pub fn add_root(
+        &mut self,
+        view: Handle,
+        proof: sumi_proto::window::admission::Evidence,
+        reply: OwnedHandle,
+        tracked: bool,
+    ) -> Result<(), Error> {
+        if self.roots.len() >= 2 || self._lease.is_none() {
+            return Err(Error::AccessDenied);
+        }
+        let until = sumi_rt::deadline_after(1_000_000_000);
+        self.exchange(proof, until)?;
+        let (mut lease, end) = Lease::reserve(view, until)?;
+        lease.bind(self.owner, until)?;
+        // Extra roots are ordinary windows without optional scopes.
+        lease.scope(0, until)?;
+        let (generation, launch) = lease.identity();
+        let token = sumi_exchange::root::Request::Release { generation, launch }
+            .encode()
+            .map_err(|_| Error::Invalid)?;
+        channel_write(raw(&reply), &token, &[raw(&end)])?;
+        let _ = end.into_raw_handle();
+        self.roots.push((lease, tracked.then_some(reply)));
+        Ok(())
     }
     pub fn restrict(&self, mask: u16) -> Result<(), Error> {
         self._lease
@@ -317,9 +465,10 @@ impl ChildJob {
         let h = raw(&self.channel);
         let mut b = vec![0; action::MAX];
         let mut info = MsgInfo::default();
-        let mut handles = [Handle(0)];
+        let mut handles = [Handle(0); 2];
         channel_read(h, &mut b, &mut handles, &mut info)?;
-        let doc = (info.handles == 1).then(|| own(handles[0]));
+        let doc = (info.handles >= 1).then(|| own(handles[0]));
+        let reply = (info.handles == 2).then(|| own(handles[1]));
         if Owner::from(&info.stamp) != self.owner {
             return Err(Error::AccessDenied);
         }
@@ -330,6 +479,37 @@ impl ChildJob {
             let m = sumi_proto::app::termination::Message::decode(bytes, info.handles as usize)
                 .map_err(|_| Error::Invalid)?;
             return Ok(Incoming::Vote(info.stamp, m));
+        }
+        if let Some(reply) = reply {
+            let q = sumi_exchange::picker::Save::decode(bytes, 2).map_err(|_| Error::Invalid)?;
+            // Copy before presenting consent. The client can never mutate
+            // the staged snapshot even if it retained a writable alias.
+            let mut data = vec![0; q.size];
+            if !data.is_empty() {
+                sumi_rt::vmo_read(raw(doc.as_ref().ok_or(Error::Invalid)?), 0, &mut data)?;
+            }
+            return Ok(Incoming::Publish(
+                q.epoch,
+                q.serial,
+                q.name.into(),
+                data,
+                reply,
+            ));
+        }
+        if bytes.starts_with(sumi_exchange::picker::PREFIX) {
+            let (epoch, serial) = sumi_exchange::picker::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Pick(epoch, serial, doc.ok_or(Error::Invalid)?));
+        }
+        if bytes.starts_with(sumi_exchange::root::PREFIX) {
+            let request = sumi_exchange::root::Request::decode(bytes, info.handles as usize)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Root(request, doc));
+        }
+        if bytes.starts_with(sumi_exchange::program::ApplicationOpen::PREFIX) {
+            let request = sumi_exchange::program::ApplicationOpen::decode(bytes)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Open(request, doc.ok_or(Error::Invalid)?));
         }
         if bytes.starts_with(b"SN01") {
             let m = sumi_exchange::notice::Message::decode(bytes).map_err(|_| Error::Invalid)?;
@@ -358,6 +538,15 @@ impl ChildJob {
         broker
             .receive(self.instance, &info.stamp, p, clock_get())
             .map_err(|_| Error::AccessDenied)?;
+        // Only a matching, authenticated completion may request focus.
+        // Headless clients and apps with no mapped surface have no focus target.
+        if self.reopen.get() == Some(p.request)
+            && broker.can_focus(p.request)
+            && let Some(lease) = &self._lease
+        {
+            self.reopen.set(None);
+            let _ = lease.reopen(sumi_rt::deadline_after(500_000_000));
+        }
         Ok(Incoming::Lifecycle)
     }
     #[cfg(feature = "desktop-tests")]

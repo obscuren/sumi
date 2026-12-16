@@ -1,7 +1,9 @@
 //! A separate endpoint for the verified terminal's Fude process. The
-//! private login controller, shell role attachment and path-based user
-//! catalogue are deliberately unreachable from this command channel.
+//! private login controller, shell role attachment and arbitrary
+//! paths are deliberately unreachable from this command channel.
 use super::*;
+use sumi_exchange::association::{Operation as Handler, Request as Association};
+use sumi_exchange::program::Message as ProgramRequest;
 use sumi_proto::app::{action::Body, control, permissions};
 pub(super) const SHELLS: u64 = 2 << 60;
 pub(super) struct Shell {
@@ -9,6 +11,7 @@ pub(super) struct Shell {
     terminal: Owner,
     sender: Option<Stamp>,
     last: u64,
+    book: appd::programs::Book,
     pub(super) pending: Option<Ticket>,
 }
 impl Shell {
@@ -23,6 +26,7 @@ impl Shell {
             terminal,
             sender: None,
             last: 0,
+            book: Default::default(),
             pending: None,
         };
         s.arm(port, i)?;
@@ -46,12 +50,61 @@ impl Shell {
         self.last = serial;
         Ok(())
     }
+    fn associate(
+        &self,
+        d: &mut Driver,
+        q: Association<'_>,
+        end: Option<OwnedHandle>,
+    ) -> Result<Option<Ticket>, Code> {
+        use appd::associations;
+        let uid = d.owner.uid;
+        let id = match q.operation {
+            Handler::Clear => None,
+            Handler::Set(key) => {
+                let choice = self.book.select(key).ok_or(Code::Stale)?;
+                let until = deadline_after(STARTUP);
+                let list = d.catalogue(until)?;
+                let record = d.registry.get(&choice.location).ok_or(Code::Stale)?;
+                let entry = list.get(&choice.location).map_err(|_| Code::Stale)?;
+                if Some(record.installation) != choice.installation
+                    || !choice.matches(entry, d.pin_application(entry, until)?.digest())
+                {
+                    return Err(Code::Stale);
+                }
+                if !entry.manifest.files.accepts.iter().any(|t| t == q.mime) {
+                    return Err(Code::Unsupported);
+                }
+                Some(record.installation)
+            }
+            Handler::Open => {
+                let id = associations::get(&d.access.dir, uid, q.mime)
+                    .map_err(|_| Code::Failed)?
+                    .ok_or(Code::Stale)?;
+                let (at, record) = d
+                    .registry
+                    .entries()
+                    .find(|(_, r)| r.installation == id)
+                    .map(|(a, r)| (a.clone(), r.clone()))
+                    .ok_or(Code::Stale)?;
+                let open = Open {
+                    serial: q.serial,
+                    target: 0,
+                    directory: &at.directory,
+                    intent: Intent::Documents,
+                };
+                return d
+                    .submit(open, end, Source::Default(&at, &record, q.mime))
+                    .map(Some);
+            }
+        };
+        associations::update(&d.access.dir, uid, q.mime, id).map_err(|_| Code::Failed)?;
+        Ok(None)
+    }
     fn request(&mut self, d: &mut Driver, i: Instance) -> Result<(), Error> {
         let h = raw(&self.channel);
         let mut b = vec![0; action::MAX];
         let (sender, n, end) = read(h, &mut b)?;
-        if end.is_some()
-            || self.sender.is_some_and(|s| sender != s)
+        if self.sender.is_some_and(|s| sender != s)
             || sender.uid != self.terminal.uid
             || sender.app != self.terminal.app
             || sender.pid == self.terminal.pid
@@ -63,27 +116,74 @@ impl Shell {
         }
         self.sender = Some(sender);
         let packet = &b[..n];
+        if end.is_some()
+            && !packet.starts_with(Association::PREFIX)
+            && sumi_proto::Header::decode(packet).map(|h| h.ordinal) != Ok(control::OPEN)
+        {
+            return Err(Error::AccessDenied);
+        }
         let deny = d.desktop.as_ref().is_none_or(|desk| desk.locked)
             || d.broker.preparing().is_some()
             || d.broker.committed();
         let reply = |serial, code| Driver::answer_to(h, serial, 0, code);
+        if packet.starts_with(Association::PREFIX) {
+            let q = Association::decode(packet, usize::from(end.is_some()))
+                .map_err(|_| Error::Invalid)?;
+            self.next(q.serial)?;
+            if deny || d.access.policy.list().is_none() {
+                return reply(q.serial, Code::Denied);
+            }
+            return match self.associate(d, q, end) {
+                Ok(Some(ticket)) => {
+                    self.pending = Some(ticket);
+                    Ok(())
+                }
+                Ok(None) => reply(q.serial, Code::Reset),
+                Err(code) => reply(q.serial, code),
+            };
+        }
+        if packet.starts_with(b"SP02") {
+            let request = ProgramRequest::decode(packet).map_err(|_| Error::Invalid)?;
+            let serial = request.serial();
+            self.next(serial)?;
+            if deny {
+                return reply(serial, Code::Denied);
+            }
+            return match request {
+                ProgramRequest::Scan(_) => d.list_programs(h, &mut self.book, serial),
+                ProgramRequest::Open(_, id) => {
+                    let Some(choice) = self.book.select(id) else {
+                        return reply(serial, Code::Stale);
+                    };
+                    let open = Open {
+                        serial,
+                        target: 0,
+                        directory: &choice.location.directory,
+                        intent: Intent::Launch,
+                    };
+                    match d.submit(open, None, Source::Launcher(choice)) {
+                        Ok(ticket) => {
+                            self.pending = Some(ticket);
+                            Ok(())
+                        }
+                        Err(code) => reply(serial, code),
+                    }
+                }
+                _ => reply(serial, Code::Denied),
+            };
+        }
         match sumi_proto::Header::decode(packet)
             .map_err(|_| Error::Invalid)?
             .ordinal
         {
             control::OPEN => {
-                let q = Open::decode(packet, 0).map_err(|_| Error::Invalid)?;
+                let q =
+                    Open::decode(packet, usize::from(end.is_some())).map_err(|_| Error::Invalid)?;
                 self.next(q.serial)?;
-                let desk = d.desktop.as_ref().ok_or(Error::Invalid)?;
-                if deny || q.directory != desk.entry.location.directory || q.target != 0 {
+                if deny {
                     return reply(q.serial, Code::Denied);
                 }
-                // A terminal launch creates an independent session. No
-                // template, command or shell data can be supplied here.
-                if q.intent != Intent::Launch {
-                    return reply(q.serial, Code::Unsupported);
-                }
-                match d.open_terminal(None) {
+                match d.submit(q, end, Source::Fude) {
                     Ok(ticket) => {
                         self.pending = Some(ticket);
                         Ok(())
@@ -94,7 +194,7 @@ impl Shell {
             permissions::INSPECT => {
                 let q = permissions::Query::decode(packet).map_err(|_| Error::Invalid)?;
                 self.next(q.serial)?;
-                if deny || !matches!(q.op, permissions::Operation::List(_)) {
+                if deny {
                     return reply(q.serial, Code::Denied);
                 }
                 d.permissions(h, q)
@@ -105,26 +205,34 @@ impl Shell {
                 if deny {
                     return reply(m.serial, Code::Denied);
                 }
+                if let Body::Send { directory, call } = m.body {
+                    return match d.start_action(m.serial, m.target, directory, call, None) {
+                        Ok(ticket) => {
+                            self.pending = Some(ticket);
+                            Ok(())
+                        }
+                        Err(code) => reply(m.serial, code),
+                    };
+                }
+                if let Body::Describe(index) = m.body {
+                    return d.describe(h, m.serial, m.target, index);
+                }
                 let Body::List(index) = m.body else {
-                    return reply(
-                        m.serial,
-                        if matches!(m.body, Body::Describe(_)) {
-                            Code::Stale
-                        } else {
-                            Code::Denied
-                        },
-                    );
+                    return reply(m.serial, Code::Denied);
                 };
                 let desk = d.desktop.as_ref().ok_or(Error::Invalid)?;
                 let Some((id, p, ready)) = d
                     .broker
                     .running()
-                    .filter(|(id, p, _)| {
-                        p.installation == desk.record.installation && d.children.contains_key(id)
-                    })
+                    .filter(|(id, _, _)| d.children.contains_key(id))
                     .nth(index as usize)
                 else {
                     return reply(m.serial, Code::Stale);
+                };
+                let entry = if p.installation == desk.record.installation {
+                    &desk.entry
+                } else {
+                    d.access.entries.get(&id).ok_or(Error::Invalid)?
                 };
                 actions::send(
                     h,
@@ -132,7 +240,7 @@ impl Shell {
                         serial: m.serial,
                         target: id,
                         body: Body::Running {
-                            directory: desk.entry.location.directory.clone(),
+                            directory: entry.location.directory.clone(),
                             background: p.background,
                             ready,
                         },
@@ -145,6 +253,13 @@ impl Shell {
     }
 }
 impl Driver {
+    pub(in crate::driver) fn invalidate_shell_books(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            for shell in desktop.shells.values_mut() {
+                shell.book.invalidate();
+            }
+        }
+    }
     pub(super) fn shell_command(&mut self, key: u64) {
         let i = Instance {
             session: self.generation,
@@ -177,13 +292,15 @@ impl Driver {
                 return true;
             };
             shell.pending = None;
-            Self::answer_to(
-                raw(&shell.channel),
-                shell.last,
-                t.instance.serial,
-                code(result),
-            )
-            .is_ok()
+            self.actions
+                .finish(
+                    Some(raw(&shell.channel)),
+                    t.id,
+                    shell.last,
+                    t.instance.serial,
+                    code(result),
+                )
+                .is_ok()
                 && shell.arm(raw(&self.port), *i).is_ok()
         });
     }

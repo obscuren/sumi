@@ -195,7 +195,7 @@ impl<H: Hooks> Hooks for Startup<H> {
         if self.group.is_some()
             && node.name == "logind"
             && node.program.as_deref() == Some("/sys/services/logind")
-            && node.args == ["graphical"]
+            && (node.args == ["graphical"] || node.args == ["graphical", "--desktop-capacity"])
         {
             self.graphical_login = true;
             let Ok((a, b)) = channel_create() else {

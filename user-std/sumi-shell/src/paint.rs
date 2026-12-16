@@ -105,6 +105,18 @@ impl Tray {
         if self.quiet {
             b.canvas.fill(Rect::new(155, 6, 2, 18), rgb(theme.ink));
         }
+        if let Some((quit, open, label)) = self.context() {
+            let activate = Rect::new(open, 4, 52, 22);
+            let close = Rect::new(quit, 4, 26, 22);
+            let start = if open == 2 { 54 } else { 2 };
+            let caption = if quit - start >= 52 { start } else { quit + 26 };
+            b.label(Rect::new(caption, 4, 52, 22), label, false, true, false)?;
+            b.field(close, false, false);
+            b.label(close, "×", true, true, false)?;
+            b.field(activate, false, false);
+            b.label(activate, "Open", false, true, false)?;
+            return Ok(());
+        }
         for (i, (token, item)) in self.rows.iter().enumerate() {
             if self.hover.is_some() && self.hover != Some(*token) {
                 continue;
@@ -123,18 +135,7 @@ impl Tray {
                 }
             }
             if self.hover == Some(*token) {
-                let label = if self.confirm.is_some() {
-                    format!("Quit {}?", item.label)
-                } else {
-                    item.label.clone()
-                };
-                b.label(
-                    Rect::new(29, 5, 125, 20),
-                    &label,
-                    self.confirm.is_some(),
-                    false,
-                    false,
-                )?;
+                b.label(Rect::new(29, 5, 125, 20), &item.label, false, false, false)?;
             }
         }
         Ok(())
@@ -188,6 +189,53 @@ impl Launcher {
             false,
             false,
         )?;
+        if let Some(item) = self.details() {
+            let origin = if item.home {
+                "~/applications"
+            } else {
+                "/applications"
+            };
+            let path = format!("{origin}/{}", item.directory);
+            b.label(
+                Rect::new(18, 76, w - 36, 28),
+                &item.title,
+                true,
+                false,
+                false,
+            )?;
+            b.label(
+                Rect::new(18, 108, w - 36, 28),
+                &item.bundle,
+                false,
+                false,
+                false,
+            )?;
+            b.label(Rect::new(18, 140, w - 36, 28), &path, false, false, false)?;
+            b.label(
+                Rect::new(18, 178, w - 36, 28),
+                &item.problem,
+                false,
+                false,
+                false,
+            )?;
+            if item.available {
+                let r = Rect::new(18, 218, 250, 28);
+                b.field(r, false, false);
+                let caption = if self.pinned(item.id) {
+                    "F2   Unpin from favourites"
+                } else {
+                    "F2   Pin to favourites"
+                };
+                b.label(r, caption, false, true, false)?;
+            }
+            let hint = if self.chosen().is_some() {
+                "Enter   Open     Menu   Back"
+            } else {
+                "Menu   Back"
+            };
+            b.label(Rect::new(18, 260, w - 36, 28), hint, true, false, false)?;
+            return Ok(());
+        }
         let mut empty = true;
         for (row, (index, item)) in self.visible().enumerate() {
             empty = false;
@@ -196,14 +244,25 @@ impl Launcher {
             if active {
                 b.canvas.fill(Rect::new(10, y, w - 20, 26), rgb(theme.ink));
             }
-            b.label(Rect::new(18, y, 192, 26), &item.title, true, false, active)?;
+            let title = if self.pinned(item.id) {
+                format!("• {}", item.title)
+            } else {
+                item.title.clone()
+            };
+            b.label(Rect::new(18, y, 192, 26), &title, true, false, active)?;
             b.label(
                 Rect::new(220, y, w - 240, 26),
-                if item.available {
-                    &item.directory
-                } else {
-                    "Unavailable"
-                },
+                &format!(
+                    "{}  {}",
+                    if item.home { "Home" } else { "System" },
+                    if item.available {
+                        &item.directory
+                    } else if item.problem.is_empty() {
+                        "Unavailable"
+                    } else {
+                        &item.problem
+                    }
+                ),
                 false,
                 false,
                 active,

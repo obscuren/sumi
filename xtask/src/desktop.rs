@@ -14,6 +14,22 @@ pub(super) use faults::faults;
 use image::Ramdisk;
 use qemu::Step::*;
 
+/// A frame log can precede presentation. Wait for the exposed lower right
+/// face of the centred 448×304 launcher before sending it any input.
+fn launcher_face(capture: &Path, large: bool) -> qemu::Step<'_> {
+    let center = if large { (960, 600) } else { (640, 400) };
+    Screendump {
+        capture,
+        wait_for: Some(qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid([0xc9, 0xc8, 0xc3]),
+            from: (0, 0),
+            to: (center.0 + 216, center.1 + 144),
+            alternate: None,
+            size: (1, 1),
+        }),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn launch(
     guest: guest::Guest,
@@ -849,12 +865,21 @@ pub(super) fn check(
                 text: "size=320x200 serial=1",
             },
             Pause(200),
+            // Map asks appd to open Notes from an unmodified Enter press.
+            Monitor("sendkey ret"),
+            // Notes handles New without presenting a frame. Map validates
+            // the reply and rejects replay before processing the next key.
+            Pause(500),
             Monitor("sendkey j"),
             Expect {
                 tag: "dispd",
                 text: "protected review shown",
             },
             Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "application open handled and replay denied",
+            },
             Expect {
                 tag: "appd",
                 text: "optional geometry accepted and gesture replay refused",

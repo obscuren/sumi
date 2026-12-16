@@ -482,6 +482,21 @@ pub fn parse_headers_for(
     file_len: u64,
     machine: Machine,
 ) -> Result<ElfImage, ElfError> {
+    parse_image(head, file_len, machine, false)
+}
+
+/// Check a shared object without requiring a process entry point. Never
+/// use this for either executable passed to spawn.
+pub fn parse_library(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
+    parse_image(head, file_len, Machine::TARGET, true)
+}
+
+fn parse_image(
+    head: &[u8],
+    file_len: u64,
+    machine: Machine,
+    library: bool,
+) -> Result<ElfImage, ElfError> {
     let t = ElfError::TooShort;
     let Header {
         kind,
@@ -574,9 +589,13 @@ pub fn parse_headers_for(
         }
     }
 
-    if !segments
-        .iter()
-        .any(|s| s.executable && entry >= s.vaddr && entry - s.vaddr < s.memsz)
+    if library && (kind != ElfKind::Dyn || interp || segments.is_empty()) {
+        return Err(ElfError::LinkerNotPlain);
+    }
+    if !library
+        && !segments
+            .iter()
+            .any(|s| s.executable && entry >= s.vaddr && entry - s.vaddr < s.memsz)
     {
         return Err(ElfError::EntryNotExecutable);
     }

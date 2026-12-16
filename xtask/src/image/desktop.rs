@@ -8,6 +8,13 @@ fn names(base: &str, path: &str) -> bool {
 /// Only test-account login, power and Doom scripts synchronise on
 /// windowd presentation logs. The owner profile must remain silent.
 pub(super) fn scripted_services(text: &str) -> String {
+    if text.contains("[service windowd]\nargs = --desktop-capacity") {
+        return text.replacen(
+            "args = --desktop-capacity",
+            "args = --desktop-capacity --frame-timings",
+            1,
+        );
+    }
     text.replacen(
         "[service windowd]",
         "[service windowd]\nargs = --frame-timings",
@@ -48,10 +55,18 @@ pub(super) fn check_profile(
             return Err(format!("invalid desktop service {}", n.name));
         }
     }
+    let capacity = budget.expanded.then_some("--desktop-capacity");
     if display.limits.frames != Some(sumi_config::Amount::Exact(budget.display))
         || window.limits.frames != Some(sumi_config::Amount::Exact(budget.window))
+        || window.limits.kernel_bytes
+            != Some(sumi_config::Amount::Exact(if budget.expanded {
+                94 << 20
+            } else {
+                34 << 20
+            }))
+        || login.limits.frames != Some(sumi_config::Amount::Exact(65_536 + budget.clients))
     {
-        return Err("unexpected graphical service frame limits".into());
+        return Err("unexpected graphical service limits".into());
     }
     let expected: &[&str] = if budget.compact() {
         &["graphical", "compact-seat", "virtio-gpu"]
@@ -69,13 +84,15 @@ pub(super) fn check_profile(
     }
     if display.args != expected
         || display.grants != [Grant::Framebuffer]
-        || login.args != ["graphical"]
-        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
-        || window
+        || login
             .args
             .iter()
             .map(String::as_str)
-            .ne(scripted.then_some("--frame-timings"))
+            .ne(std::iter::once("graphical").chain(capacity))
+        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
+        || window.args.iter().map(String::as_str).ne(capacity
+            .into_iter()
+            .chain(scripted.then_some("--frame-timings")))
         || !window.grants.is_empty()
         || window.desktop != Some(Desktop::Boot)
         || window.ns != ["/admin/display/desktop"]

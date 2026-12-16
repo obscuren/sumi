@@ -1,5 +1,8 @@
 //! Typed I2 commands. Only the shell started with the session's issuer
 //! can reach appd. The endpoint stays in this process.
+mod install;
+use sumi_exchange::association::{Operation as Handler, Request as Association};
+use sumi_exchange::program::{Message as Request, Program};
 use sumi_proto::app::{
     Instance, Intent,
     action::{Body, Call, MAX, MAX_ARGS, Message, Value},
@@ -11,7 +14,7 @@ const NONE: Instance = Instance {
     session: 0,
     serial: 0,
 };
-const USAGE: &str = "app list --running | run NAME | activate NAME | quit NAME | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
+const USAGE: &str = "app list [--running] | refresh | install [--home|--system] PATH.app | remove [--home|--system] NAME | info [--home|--system] NAME | run [--home|--system] NAME | open NAME PATH | default TYPE [--home|--system] NAME | default TYPE --clear | open --default TYPE PATH | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
 fn directory(s: &str) -> Result<String, String> {
     let s = s.strip_suffix(".app").unwrap_or(s);
     if s.is_empty()
@@ -64,7 +67,35 @@ fn safe(s: &str) -> String {
     }
     out
 }
+fn origin(home: bool) -> &'static str {
+    if home { "home" } else { "system" }
+}
+fn selection<'a>(args: &[&'a str]) -> Result<(Option<bool>, &'a str), String> {
+    match args {
+        [name] if !name.starts_with("--") => Ok((None, name)),
+        ["--home", name] => Ok((Some(true), name)),
+        ["--system", name] => Ok((Some(false), name)),
+        _ => Err(USAGE.into()),
+    }
+}
+fn describe(p: &Program) -> String {
+    format!(
+        "{} {} {} {} {}\n",
+        origin(p.home),
+        safe(&p.directory),
+        safe(&p.bundle),
+        safe(&p.title),
+        if p.available {
+            "ready".into()
+        } else if p.problem.is_empty() {
+            "unavailable".into()
+        } else {
+            safe(&p.problem)
+        }
+    )
+}
 enum Reply {
+    Catalogue(Vec<Program>),
     Answer(Answer),
     Action(Message),
     Record(Vec<u8>),
@@ -74,15 +105,20 @@ struct Client<F> {
     exchange: F,
 }
 impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
-    fn ask(
+    fn ask<E>(
         &mut self,
-        encode: impl FnOnce(u64, &mut [u8]) -> Result<usize, sumi_proto::Status>,
+        encode: impl FnOnce(u64, &mut [u8]) -> Result<usize, E>,
     ) -> Result<Reply, String> {
         let id = self.serial.checked_add(1).ok_or("session expired")?;
         let mut b = vec![0; MAX];
         let n = encode(id, &mut b).map_err(|_| "invalid or oversized request")?;
         self.serial = id;
         let response = (self.exchange)(&b[..n])?;
+        if let Ok(Request::List(serial, items)) = Request::decode(&response)
+            && serial == id
+        {
+            return Ok(Reply::Catalogue(items));
+        }
         if let Ok(a) = Answer::decode(&response)
             && a.serial == id
         {
@@ -99,6 +135,36 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
             return Ok(Reply::Record(response));
         }
         Err("invalid broker reply, outcome unknown".into())
+    }
+    fn program(&mut self, request: impl FnOnce(u64) -> Request) -> Result<Reply, String> {
+        self.ask(|serial, b| {
+            let bytes = request(serial).encode()?;
+            b.get_mut(..bytes.len())
+                .ok_or(sumi_exchange::Error::TooLarge)?
+                .copy_from_slice(&bytes);
+            Ok::<_, sumi_exchange::Error>(bytes.len())
+        })
+    }
+    fn scan(&mut self) -> Result<Vec<Program>, String> {
+        match self.program(Request::Scan)? {
+            Reply::Catalogue(items) => Ok(items),
+            other => Err(failure(other)),
+        }
+    }
+    fn lookup(&mut self, name: &str, home: Option<bool>) -> Result<Program, String> {
+        let directory = directory(name)?;
+        let rows = self.scan()?;
+        if home.is_none() && Program::truncated(&rows) {
+            return Err("incomplete catalogue, use --home or --system".into());
+        }
+        let mut matches = rows
+            .into_iter()
+            .filter(|p| p.directory == directory && home.is_none_or(|h| h == p.home));
+        let p = matches.next().ok_or("installation unavailable")?;
+        if matches.next().is_some() {
+            return Err("ambiguous installation, use --home or --system".into());
+        }
+        Ok(p)
     }
     fn action(&mut self, target: Instance, body: Body) -> Result<Reply, String> {
         self.ask(|serial, b| {
@@ -129,11 +195,115 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
         }
         Err("running list changed".into())
     }
+    #[cfg(test)]
     fn execute(&mut self, args: &[String]) -> Result<String, String> {
+        self.execute_in(args, None, std::path::Path::new("/"))
+    }
+    fn execute_in(
+        &mut self,
+        args: &[String],
+        shell_home: Option<&str>,
+        cwd: &std::path::Path,
+    ) -> Result<String, String> {
         use std::fmt::Write;
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         let mut out = String::new();
         match args.as_slice() {
+            ["list"] | ["refresh"] => {
+                for item in self.scan()? {
+                    out.push_str(&describe(&item));
+                }
+            }
+            [verb @ ("install" | "remove"), rest @ ..] => {
+                let (home, name) = selection(rest)?;
+                // Include broker-only installations such as the boot terminal.
+                if *verb == "remove" && home.is_none() && !self.lookup(name, None)?.home {
+                    return Err("system removal requires --system".into());
+                }
+                out = install::manage(*verb == "install", home, name, shell_home, cwd)?;
+                // Let the broker observe removal even when identical bytes are
+                // immediately reinstalled under the same name.
+                self.scan()
+                    .map_err(|e| format!("{}, catalogue refresh failed: {e}", out.trim_end()))?;
+            }
+            [verb @ ("info" | "run"), rest @ ..]
+                if *verb == "info" || rest.first().is_some_and(|s| s.starts_with("--")) =>
+            {
+                let (home, name) = selection(rest)?;
+                let p = self.lookup(name, home)?;
+                if *verb == "info" {
+                    out = describe(&p);
+                } else if !p.available {
+                    return Err(describe(&p).trim_end().into());
+                } else {
+                    match self.program(|serial| Request::Open(serial, p.id))? {
+                        Reply::Answer(a) if a.result == Code::Handled => {
+                            out = format!("{}\n", a.instance)
+                        }
+                        other => return Err(failure(other)),
+                    }
+                }
+            }
+            ["default", mime, rest @ ..] => {
+                if !sumi_exchange::association::valid(mime) {
+                    return Err("invalid media type".into());
+                }
+                let operation = if *rest == ["--clear"] {
+                    Handler::Clear
+                } else {
+                    let (home, name) = selection(rest)?;
+                    let p = self.lookup(name, home)?;
+                    if !p.available {
+                        return Err(describe(&p));
+                    }
+                    Handler::Set(p.id)
+                };
+                match self.ask(|serial, b| {
+                    Association {
+                        serial,
+                        operation,
+                        mime,
+                    }
+                    .encode(b)
+                })? {
+                    Reply::Answer(a) if a.result == Code::Reset => {
+                        out = format!("updated {mime}\n")
+                    }
+                    other => return Err(failure(other)),
+                }
+            }
+            ["open", "--default", mime, path] if !path.is_empty() => {
+                match self.ask(|serial, b| {
+                    Association {
+                        serial,
+                        operation: Handler::Open,
+                        mime,
+                    }
+                    .encode(b)
+                })? {
+                    Reply::Answer(a) if a.result == Code::Handled => {
+                        out = format!("{}\n", a.instance)
+                    }
+                    other => return Err(failure(other)),
+                }
+            }
+            ["open", name, path] if !path.is_empty() && !name.starts_with("--") => {
+                let directory = directory(name)?;
+                match self.ask(|serial, b| {
+                    Open {
+                        serial,
+                        target: 0,
+                        directory: &directory,
+                        intent: Intent::Documents,
+                    }
+                    .encode(b)
+                })? {
+                    Reply::Answer(a) if a.result == Code::Handled => {
+                        out = format!("{}\n", a.instance)
+                    }
+                    other => return Err(failure(other)),
+                }
+            }
             ["list", "--running"] => self.each(|id, name, bg, ready| {
                 let _ = writeln!(
                     out,
@@ -144,8 +314,20 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                     if ready { "ready" } else { "starting" }
                 );
             })?,
-            [verb @ ("run" | "activate" | "quit"), name] => {
+            [verb @ ("run" | "activate" | "quit"), name, options @ ..] => {
                 let directory = directory(name)?;
+                let target = match options {
+                    [] => 0,
+                    ["--instance", id]
+                        if *verb != "run" && id.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        id.parse::<u64>()
+                            .ok()
+                            .filter(|n| *n != 0)
+                            .ok_or("invalid instance ID")?
+                    }
+                    _ => return Err(USAGE.into()),
+                };
                 let intent = match *verb {
                     "run" => Intent::Launch,
                     "activate" => Intent::Reopen,
@@ -154,13 +336,16 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                 match self.ask(|serial, b| {
                     Open {
                         serial,
-                        target: 0,
+                        target,
                         directory: &directory,
                         intent,
                     }
                     .encode(b)
                 })? {
                     Reply::Answer(a) if a.result == Code::Handled => {
+                        if target != 0 && a.instance != target {
+                            return Err("unexpected instance".into());
+                        }
                         out = format!("{}\n", a.instance)
                     }
                     other => return Err(failure(other)),
@@ -293,11 +478,58 @@ fn failure(reply: Reply) -> String {
         _ => "unexpected broker reply".into(),
     }
 }
+// A console Fude can manage files subject to its own namespace
+// permissions. It never inherits a desktop launch endpoint.
+fn offline(args: &[String], home: Option<&str>, cwd: &std::path::Path) -> Result<String, String> {
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    match args.as_slice() {
+        [verb @ ("install" | "remove"), rest @ ..] => {
+            let (origin, name) = selection(rest)?;
+            install::manage(*verb == "install", origin, name, home, cwd)
+        }
+        _ => Err("no authorised desktop session".into()),
+    }
+}
+#[cfg(test)]
+#[test]
+fn offline_management_does_not_grant_desktop_access() {
+    let dir = tempfile::tempdir().unwrap();
+    for verb in [
+        "list",
+        "info",
+        "refresh",
+        "run",
+        "activate",
+        "quit",
+        "actions",
+        "permissions",
+        "reset",
+        "send",
+    ] {
+        assert_eq!(
+            offline(&[verb.to_string()], None, dir.path()).unwrap_err(),
+            "no authorised desktop session"
+        );
+    }
+    assert!(offline(&["install".into(), "No.app".into()], None, dir.path()).is_err());
+    assert!(
+        offline(
+            &["remove".into(), "../Other.app".into()],
+            dir.path().to_str(),
+            dir.path()
+        )
+        .is_err()
+    );
+}
 #[cfg(target_os = "sumi")]
-pub(crate) fn execute(args: &[String]) -> Result<String, String> {
+pub(crate) fn execute(
+    args: &[String],
+    home: Option<&str>,
+    cwd: &std::path::Path,
+) -> Result<String, String> {
     use std::{
         os::sumi::{
-            handle::{AsRawHandle, OwnedHandle},
+            handle::{AsRawHandle, IntoRawHandle, OwnedHandle},
             startup,
         },
         sync::{Mutex, OnceLock},
@@ -322,14 +554,44 @@ pub(crate) fn execute(args: &[String]) -> Result<String, String> {
         })
         .lock()
         .map_err(|_| "session unavailable")?;
-    let issuer = slot.as_mut().ok_or("no authorised desktop session")?;
+    let Some(issuer) = slot.as_mut() else {
+        return offline(args, home, cwd);
+    };
+    let mut document = match args {
+        [verb, _, path] | [verb, _, _, path]
+            if verb == "open"
+                && !path.is_empty()
+                && (args.len() == 3 || args[1] == "--default") =>
+        {
+            let input = std::path::Path::new(path);
+            let path = if input.has_root() {
+                input.to_owned()
+            } else {
+                cwd.join(input)
+            };
+            Some(
+                std::os::sumi::ns::open(path.to_str().ok_or("invalid path")?, 0)
+                    .map_err(|_| "cannot open file")?,
+            )
+        }
+        _ => None,
+    };
     let mut failed = false;
     let mut client = Client {
         serial: issuer.serial,
         exchange: |bytes: &[u8]| -> Result<Vec<u8>, String> {
             failed = true;
             let h = Handle(issuer.channel.as_raw_handle());
-            channel_write(h, bytes, &[]).map_err(|_| "cannot send to desktop")?;
+            if let Some(file) = document.take() {
+                if Open::decode(bytes, 1).is_err() && Association::decode(bytes, 1).is_err() {
+                    return Err("invalid document request".into());
+                }
+                channel_write(h, bytes, &[Handle(file.as_raw_handle())])
+                    .map_err(|_| "cannot send document")?;
+                let _ = file.into_raw_handle();
+            } else {
+                channel_write(h, bytes, &[]).map_err(|_| "cannot send to desktop")?;
+            }
             let unknown = "desktop connection lost, outcome unknown";
             wait_one(
                 h,
@@ -337,7 +599,7 @@ pub(crate) fn execute(args: &[String]) -> Result<String, String> {
                 deadline_after(125_000_000_000),
             )
             .map_err(|_| unknown)?;
-            let mut b = vec![0; MAX];
+            let mut b = vec![0; MAX.max(sumi_exchange::program::MAX)];
             let mut info = MsgInfo::default();
             let mut handles = [Handle(0)];
             channel_read(h, &mut b, &mut handles, &mut info).map_err(|_| unknown)?;
@@ -356,7 +618,7 @@ pub(crate) fn execute(args: &[String]) -> Result<String, String> {
             Ok(b)
         },
     };
-    let result = client.execute(args);
+    let result = client.execute_in(args, home, cwd);
     issuer.serial = client.serial;
     if failed {
         *slot = None
@@ -422,12 +684,79 @@ mod tests {
         };
         for args in [
             &["run", "../bad"][..],
+            &["run", "Notes", "--instance", "8"],
+            &["activate", "Notes", "--instance", "0"],
+            &["quit", "Notes", "--instance", "-1"],
+            &["quit", "Notes", "--instance", "18446744073709551616"],
             &["reset", "Notes", "all"],
             &["send", "A", "Bad"],
             &["send", "A", "open", "9223372036854775808"],
             &["send", "A", "open", &"a".repeat(4097)],
         ] {
             assert!(c.execute(&words(args)).is_err());
+        }
+    }
+    #[test]
+    fn default_open_never_sends_the_selected_path() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| {
+                assert!(bytes.starts_with(b"SAO1"));
+                assert!(bytes.ends_with(b"text/plain"));
+                assert!(!bytes.windows(6).any(|s| s == b"secret"));
+                Err("stop".into())
+            },
+        };
+        assert_eq!(
+            c.execute(&words(&["open", "--default", "text/plain", "/secret"])),
+            Err("stop".into())
+        );
+    }
+    #[test]
+    fn document_request_requires_one_handle_and_sends_no_path() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| {
+                assert!(Open::decode(bytes, 0).is_err());
+                let q = Open::decode(bytes, 1).unwrap();
+                assert_eq!(
+                    (q.directory, q.intent, q.target),
+                    ("Edit.app", Intent::Documents, 0)
+                );
+                assert!(!bytes.windows(6).any(|s| s == b"secret"));
+                Err("stop".into())
+            },
+        };
+        assert_eq!(
+            c.execute(&words(&["open", "Edit", "/secret"])),
+            Err("stop".into())
+        );
+    }
+    #[test]
+    fn explicit_activation_and_quit_use_the_requested_instance() {
+        for (verb, intent) in [("activate", Intent::Reopen), ("quit", Intent::Quit)] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |bytes: &[u8]| {
+                    let q = Open::decode(bytes, 0).unwrap();
+                    assert_eq!((q.directory, q.intent, q.target), ("Notes.app", intent, 19));
+                    let mut reply = vec![0; 64];
+                    let n = Answer {
+                        serial: q.serial,
+                        instance: 19,
+                        result: Code::Handled,
+                    }
+                    .encode(&mut reply)
+                    .unwrap();
+                    reply.truncate(n);
+                    Ok(reply)
+                },
+            };
+            assert_eq!(
+                c.execute(&words(&[verb, "Notes", "--instance", "19"]))
+                    .unwrap(),
+                "19\n"
+            );
         }
     }
     #[test]
@@ -455,5 +784,124 @@ mod tests {
             Err("Uncertain".into())
         );
         assert_eq!(c.serial, 1);
+    }
+
+    #[test]
+    fn catalogue_disambiguates_origin_and_uses_the_fresh_key() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| match Request::decode(bytes).unwrap() {
+                Request::Scan(n) => {
+                    let mut p = Program {
+                        id: n * 10,
+                        title: "Clock".into(),
+                        directory: "Clock.app".into(),
+                        bundle: "test.clock".into(),
+                        home: false,
+                        available: true,
+                        problem: String::new(),
+                    };
+                    let system = p.clone();
+                    p.id += 1;
+                    p.home = true;
+                    p.available = false;
+                    p.problem = "missing executable".into();
+                    Ok(Request::List(n, vec![system, p]).encode().unwrap())
+                }
+                Request::Open(6, 50) => {
+                    let mut reply = vec![0; 64];
+                    let n = Answer {
+                        serial: 6,
+                        instance: 42,
+                        result: Code::Handled,
+                    }
+                    .encode(&mut reply)
+                    .unwrap();
+                    reply.truncate(n);
+                    Ok(reply)
+                }
+                other => panic!("unexpected request {other:?}"),
+            },
+        };
+        let list = c.execute(&words(&["list"])).unwrap();
+        assert_eq!(
+            list,
+            "system Clock.app test.clock Clock ready\nhome Clock.app test.clock Clock missing executable\n"
+        );
+        assert_eq!(c.execute(&words(&["refresh"])).unwrap(), list);
+        assert!(
+            c.execute(&words(&["info", "Clock"]))
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+        assert!(
+            c.execute(&words(&["run", "--home", "Clock"]))
+                .unwrap_err()
+                .contains("missing executable")
+        );
+        assert_eq!(
+            c.execute(&words(&["run", "--system", "Clock"])).unwrap(),
+            "42\n"
+        );
+        assert_eq!(c.serial, 6);
+    }
+
+    #[test]
+    fn bare_lookups_never_assume_a_hidden_duplicate_is_absent() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| {
+                let Request::Scan(n) = Request::decode(bytes).unwrap() else {
+                    panic!()
+                };
+                let p = Program {
+                    id: 1,
+                    title: "Clock".into(),
+                    directory: "Clock.app".into(),
+                    home: true,
+                    bundle: "test.clock".into(),
+                    available: true,
+                    problem: String::new(),
+                };
+                let mut other = Program {
+                    id: 2,
+                    home: false,
+                    ..p.clone()
+                };
+                if n > 1 {
+                    other.directory = "Omitted.app".into();
+                    other.available = false;
+                    other.problem = Program::OVERFLOW.into();
+                }
+                Ok(Request::List(n, vec![p, other]).encode().unwrap())
+            },
+        };
+        assert!(
+            c.execute(&words(&["remove", "Clock"]))
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+        for verb in ["info", "remove"] {
+            assert!(
+                c.execute(&words(&[verb, "Clock"]))
+                    .unwrap_err()
+                    .contains("incomplete catalogue")
+            );
+        }
+        assert!(
+            c.execute(&words(&["info", "--home", "Clock"]))
+                .unwrap()
+                .starts_with("home Clock.app")
+        );
+    }
+
+    #[test]
+    fn catalogue_rejects_stale_replies() {
+        let mut c = Client {
+            serial: 3,
+            exchange: |_: &[u8]| Ok(Request::List(3, vec![]).encode().unwrap()),
+        };
+        assert!(c.execute(&words(&["list"])).is_err());
+        assert_eq!(c.serial, 4);
     }
 }

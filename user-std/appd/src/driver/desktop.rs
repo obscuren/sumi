@@ -19,7 +19,7 @@ mod commands;
 use appd::admission::shell::{Event, Listener};
 use sumi_exchange::link::{Link, PREFIX};
 const CONSOLE: u64 = 3 << 60;
-mod reopen;
+pub(super) mod reopen;
 use appd::terminal::{Role, Route, Selection};
 use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
 const POWER: u64 = ending::KEY - 11;
@@ -79,6 +79,7 @@ impl Driver {
         self.terminal(TerminalStart::Shell(line))
     }
     fn terminal(&mut self, start: TerminalStart<'_>) -> Result<Ticket, Code> {
+        self.broker.check_launch()?;
         let (line, saved, shortcut) = match start {
             TerminalStart::Shell(line) => (line, None, None),
             TerminalStart::Restore(entry) => (None, Some(entry), None),
@@ -117,16 +118,13 @@ impl Driver {
             .registry
             .launch_static(&d.entry.location, &d.record, code)
             .map_err(|_| Code::Stale)?;
-        let profile = Profile {
-            installation: d.record.installation,
-            multiple: true,
-            document: false,
-            background: false,
-        };
-        let ticket = self
-            .broker
-            .submit(profile, None, intent, clock_get(), until, state)
-            .map_err(|_| Code::Busy)?;
+        let ticket = self.broker.admit(
+            Destination::Bundle(launch::terminal_profile(&d.record), None),
+            intent,
+            clock_get(),
+            until,
+            state,
+        )?;
         let launch = || -> Result<(), Error> {
             let ns = own(ns::derive(
                 self.view,
@@ -182,7 +180,8 @@ impl Driver {
             Ok(())
         };
         if launch().is_err() {
-            self.broker.reject(ticket.instance, Outcome::Lost);
+            self.broker
+                .reject(ticket.instance, Outcome::Replied(Reply::Failed));
         }
         Ok(ticket)
     }
@@ -343,7 +342,7 @@ pub(super) struct Desktop {
     pub(super) clients: clients::Clients,
     parts: Vec<Part>,
     failures: [(u64, u8); 4],
-    locked: bool,
+    pub(super) locked: bool,
     last: u64,
     controller: Option<Stamp>,
 }

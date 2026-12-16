@@ -46,20 +46,12 @@ impl Driver {
                 let Some(method) = self.notice_export(i, &name) else {
                     return;
                 };
-                let Some((_, profile, _)) = self
-                    .broker
-                    .running()
-                    .find(|(k, _, ready)| *k == i && *ready)
-                else {
-                    return;
-                };
                 let Ok((tx, rx)) = sumi_rt::channel_create() else {
                     return;
                 };
                 let tx = own(tx);
-                let Ok(ticket) = self.broker.submit(
-                    profile,
-                    Some(i),
+                let Ok(ticket) = self.broker.admit(
+                    Destination::Live(i),
                     Intent::Action,
                     now,
                     deadline_after(STARTUP),

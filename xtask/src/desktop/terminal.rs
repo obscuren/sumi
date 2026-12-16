@@ -27,19 +27,7 @@ pub(crate) fn check(
     };
     let (first, second, restored) = (shot("first"), shot("second"), shot("restored"));
     let launcher = dir.join("terminal-launcher.ppm");
-    // Match the exposed face at the bottom right of the centred
-    // 448x304 launcher before sending its query or changing to Draft.
     let center = if large { (960, 600) } else { (640, 400) };
-    let programs = || Screendump {
-        capture: &launcher,
-        wait_for: Some(qemu::PixelMatch {
-            reference: qemu::PixelSource::Solid([0xc9, 0xc8, 0xc3]),
-            from: (0, 0),
-            to: (center.0 + 216, center.1 + 144),
-            alternate: None,
-            size: (1, 1),
-        }),
-    };
     let siblings = dir.join("siblings.ppm");
     let title = dir.join("first-title.ppm");
     let switched = dir.join("first-switched.ppm");
@@ -98,6 +86,10 @@ pub(crate) fn check(
         Await {
             tag: "appd",
             text: "first Suzuri ready",
+        },
+        Seen {
+            tag: "appd",
+            text: "bound runtime passed",
         },
         Pause(350),
         Type("echo one > /tmp/first\n"),
@@ -360,6 +352,26 @@ pub(crate) fn check(
             text: "verified rl client",
         },
         Pause(300),
+        Type("./rusthello kami > kami && echo ok > kamiok\n"),
+        Expect {
+            tag: "appd",
+            text: "attached kami client",
+        },
+        Pause(600),
+        Monitor("sendkey tab"),
+        Pause(220),
+        Monitor("sendkey shift-f10"),
+        Pause(250),
+        Monitor("sendkey ret"),
+        Pause(300),
+        Monitor("sendkey meta_l-esc"),
+        Pause(250),
+        Monitor("sendkey c"),
+        Expect {
+            tag: "appd",
+            text: "verified kami client",
+        },
+        Pause(300),
         Type("./sc > static && echo ok > staticok\n"),
         Expect {
             tag: "appd",
@@ -411,7 +423,7 @@ pub(crate) fn check(
         },
         Monitor("sendkey meta_l-spc"),
         Within(4),
-        programs(),
+        launcher_face(&launcher, large),
         Type("suz"),
         Pause(350),
         Monitor("sendkey ret"),
@@ -427,7 +439,7 @@ pub(crate) fn check(
         },
         Monitor("sendkey meta_l-spc"),
         Within(4),
-        programs(),
+        launcher_face(&launcher, large),
         Monitor("sendkey tab"),
         // The first glyph of Command draft replaces Programs here.
         Within(4),

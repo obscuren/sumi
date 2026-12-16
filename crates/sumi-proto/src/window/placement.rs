@@ -6,6 +6,9 @@ use crate::{
 };
 pub const READ: u32 = 0x1317;
 pub const RESTORE: u32 = 0x1318;
+/// Raise the bound application after it acknowledges a reopen. No
+/// client-supplied surface or workspace identifier is accepted.
+pub const REOPEN: u32 = 0x131a;
 pub const SIZE: usize = 28;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
