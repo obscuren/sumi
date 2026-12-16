@@ -1,6 +1,17 @@
-# Sumi
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/superpowers/specs/2026-12-06-desktop-mockups/logo/sumi-logo-light.svg">
+    <img src="docs/superpowers/specs/2026-12-06-desktop-mockups/logo/sumi-logo.svg" width="104" height="104" alt="Sumi logo">
+  </picture>
+</p>
 
-**An open-source operating system built to make computers personal again.**
+<h1 align="center">Sumi</h1>
+
+<p align="center"><strong>An open-source operating system built to make computers personal again.</strong></p>
+
+![Sumi’s drawing gallery displaying type, colours and a mountain landscape](docs/screenshots/drawing-gallery.png)
+
+*The drawing gallery running in Sumi on an emulated ARM machine.*
 
 ## Why I started Sumi
 
@@ -51,10 +62,38 @@ You can boot it in QEMU on x86-64 and AArch64, sign in to a graphical
 desktop, open a terminal, and explore Kura. Use a disposable disk while
 you experiment. The on-disk format is still changing.
 
+### Screenshots
+
+These screenshots come from the AArch64 desktop walkthroughs in QEMU
+using test accounts and sample applications.
+
+| Graphical login | Suzuri terminal |
+| --- | --- |
+| [![Sumi login screen](docs/screenshots/login.png)](docs/screenshots/login.png) | [![A Fude shell in Suzuri](docs/screenshots/terminal.png)](docs/screenshots/terminal.png) |
+| **Switching windows** | **Launching a program** |
+| [![Window switcher over the Colour study app](docs/screenshots/switcher.png)](docs/screenshots/switcher.png) | [![Programs launcher with sample applications](docs/screenshots/programs.png)](docs/screenshots/programs.png) |
+
 The [roadmap](docs/superpowers/plans/2026-12-15-sumi-kura-desktop-roadmap.md)
 puts desktop and application work first, followed by GPU support,
-networking, and local intelligence. You can try the
-[interactive Kokoro mockup](docs/superpowers/specs/2026-12-06-desktop-mockups/21-kokoro-desktop.html)
+networking, and local intelligence.
+
+## Design mockups
+
+These are designs for features in development or planned for later.
+Select an image to see it at full size.
+
+| Browsing earlier versions in Files | Asking Kokoro about a build error |
+| --- | --- |
+| [![Files showing saved versions of a document][versions]][versions] | [![Kokoro above the editor and terminal][assistant]][assistant] |
+| **Moving the conversation into its own window** | **Drawing a personal seal in Settings** |
+| [![A detached conversation with a proposed Rust edit][floating]][floating] | [![Assistant settings with a hand-drawn cat seal and live preview][settings]][settings] |
+
+[versions]: docs/superpowers/specs/2026-12-06-desktop-mockups/png/16-files-versions.png
+[assistant]: docs/superpowers/specs/2026-12-06-desktop-mockups/png/21-kokoro-code.png
+[floating]: docs/superpowers/specs/2026-12-06-desktop-mockups/png/21-kokoro-personal-popout.png
+[settings]: docs/superpowers/specs/2026-12-06-desktop-mockups/png/22-kokoro-personal.png
+
+Try the [interactive Kokoro mockup](docs/superpowers/specs/2026-12-06-desktop-mockups/21-kokoro-desktop.html)
 by opening the HTML file locally in a browser. Its replies and build
 output are simulated.
 
