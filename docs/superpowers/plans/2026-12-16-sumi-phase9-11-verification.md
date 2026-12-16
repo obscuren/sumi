@@ -280,6 +280,48 @@ Still inject replacement during consent, storage failures and concurrent
 user changes. The live column records broker grants and does not by
 itself demonstrate observer isolation.
 
+### Follow-up to c5bb2444
+
+Both final four-boot `applications-check` runs passed with the Fude
+list guard in `revoke-{arm,x}.log`. The updated policy captures show
+the grouped request, live reset, geometry alone after restart and both
+scopes after the manifest change.
+
+**E3 and M1–M5.** The expanded `editor-check` passed on both targets
+in `menu-{arm,x}.log`. Under `target/arm-boots/apps-44498` and
+`target/sumi/boots/apps-44723`, inspect `pointer-menu`, `range-menu`
+and `outside-dismissal` PNGs. The script selects a temporary marker by
+typing `se` and Enter in the pointer menu, right-clicks within it and
+dismisses the keyboard menu over New View. The first click must not
+open a second view. The next click must open one. Remount checks the
+exact document bytes after replacing the marker.
+
+The `row-menu` capture shows two selected files when the pointer targets
+the first. The `inactive-tab` and `inactive-closed` captures show
+copy.toml closing while picked.txt stays active. Export checks the
+picked text. These visual observations supplement the scripted checks.
+The guest runs above precede the layout fix. Host regressions reproduced
+physical letter search overriding committed text and composition keys
+acting on the popup. The updated dispatcher consumes paired edits once
+and uses committed Unicode for search. The keyboard layout changes were
+simulated in host tests. The suite passed 937 tests in `layout-host.log`
+with the external SDK guest test excluded. Strict lint passed.
+
+Both repeats in `layout-{arm,x}.log` passed, but ordinary letters can
+also pass through physical fallback. Review found the draw path disabled
+text mode during a popup. The revised surface switches text ownership
+through Off to clear any pending accent. A host test covers switching
+from text and non-text controls and back. The expanded guest script
+requires Escape to cancel an acute accent while keeping the menu open.
+The focused suite passed 938 tests with one opt-in skip in
+`accent-host.log` and strict lint passed in `accent-lint.log`.
+Windowd still maps the US layout in this checkout.
+
+The GPU branch moved to `d7a19953` during these checks. Its display
+leases and seat changes overlap windowd, boot tools and diagnostics.
+Reconcile those on integration and repeat seat, consent, drag and timing
+checks. The runs here still use the phase branch's boot display.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -436,9 +478,9 @@ release pass.
 | L9 | Typed protocol tests and live discovery | Filtered discovery, overflow and no replay |
 | L10 | External open, exact save and conflict tests | Batch refusal, picker cancellation and concurrent editing |
 | L11 | Fault and restart scripts | Compositor failure during deferred close |
-| M1 | Text and tree selection, guest keyboard menu | Guest secondary click on range and inactive tab |
-| M2 | Shift+F10 launcher details | Complete keyboard traversal and accessibility |
+| M1 | Guest text range, multi-selected file tree and inactive tab | Repeat on combined display |
+| M2 | Shift+F10, keyboard selection and host layout tests | Guest composition and accessibility |
 | M3 | Command routing and stale choices | Live access removal during popup |
 | M4 | Local edges, two scales and nested scrolling | Compositor and exhausted dialog slots |
-| M5 | Outside cancellation and logout | Lock, parent death and protected prompts with popup |
+| M5 | Dismissal over a live toolbar button and logout | Lock, parent death and protected prompts with popup |
 | M6 | Launcher inspection, host task, pin and tray tests | Favourites, frame, task and dead tray owner |

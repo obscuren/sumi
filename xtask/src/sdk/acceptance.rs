@@ -188,6 +188,12 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     ]);
     let before = shot("before-watch");
     let after = shot("after-watch");
+    let pointer_menu = shot("pointer-menu");
+    let range_menu = shot("range-menu");
+    let outside = shot("outside-dismissal");
+    let row_menu = shot("row-menu");
+    let tab_menu = shot("inactive-tab");
+    let closed_tab = shot("inactive-closed");
     let typed = shot("edited");
     let save = shot("save");
     let saved = shot("saved");
@@ -266,6 +272,49 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 text: "size=800x600 serial=1",
             },
             Pause(1000),
+            // Start at the Suzuri endpoint (166,122). Select the temporary
+            // marker through the editor's context menu. A failed command
+            // or lost range leaves the marker in the remounted file.
+            Type("remove me"),
+            Pause(500),
+            Monitor("mouse_move 110 110"),
+            Monitor("mouse_button 2"),
+            Pause(160),
+            Monitor("mouse_button 0"),
+            Pause(400),
+            Monitor(&pointer_menu),
+            // Escape cancels the accent. Without text mode this closes
+            // the menu and the marker survives in the saved document.
+            Monitor("sendkey alt-apostrophe"),
+            Pause(300),
+            Monitor("sendkey esc"),
+            Pause(300),
+            Type("se"),
+            Pause(300),
+            Monitor("sendkey ret"),
+            Pause(500),
+            // Inside the selected line, preserve both endpoints.
+            Monitor("mouse_move -110 -48"),
+            Monitor("mouse_button 2"),
+            Pause(160),
+            Monitor("mouse_button 0"),
+            Pause(400),
+            Monitor(&range_menu),
+            Monitor("sendkey esc"),
+            Pause(300),
+            Monitor("sendkey shift-f10"),
+            Pause(400),
+            // Dismiss on New View. This first click must not reach it.
+            Forbid { tag:"windowd", text:"size=600x400 serial=1" },
+            Monitor("mouse_move 110 -58"),
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 110 0"),
+            Monitor("mouse_move 28 0"),
+            Monitor("mouse_button 1"),
+            Pause(200),
+            Monitor("mouse_button 0"),
+            Pause(500),
+            Monitor(&outside),
             Type("fn main() {\n    // hello from "),
             Pause(300),
             Monitor("sendkey meta_l-v"),
@@ -284,13 +333,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor("sendkey ctrl-s"),
             Pause(1100),
             Monitor(&changed),
-            // From the Suzuri selection endpoint, click New View.
-            Monitor("mouse_move 110 0"),
-            Monitor("mouse_move 110 0"),
-            Monitor("mouse_move 110 0"),
-            Monitor("mouse_move 28 4"),
-            Pause(350),
+            // The same toolbar click now opens a second view.
             Monitor(&click),
+            Allow {tag:"windowd",text:"size=600x400 serial=1"},
             Monitor("mouse_button 1"),
             Pause(200),
             Monitor("mouse_button 0"),
@@ -382,8 +427,34 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor(&context),
             Monitor("sendkey esc"),
             Pause(350),
+            // Secondary click on the first selected file while the
+            // second is the keyboard lead. Preserve the group.
+            Monitor("mouse_move -110 88"),
+            Monitor("mouse_move -110 0"),
+            Monitor("mouse_move -110 0"),
+            Monitor("mouse_move -28 0"),
+            Monitor("mouse_button 2"),
+            Pause(160),
+            Monitor("mouse_button 0"),
+            Pause(450),
+            Monitor(&row_menu),
+            Monitor("sendkey esc"),
+            Pause(350),
             Monitor("sendkey esc"),
             Pause(550),
+            // Close copy.toml via its inactive tab. Export below must
+            // still publish the contents of picked.txt.
+            Monitor("mouse_move 0 -57"),
+            Monitor("mouse_button 2"),
+            Pause(160),
+            Monitor("mouse_button 0"),
+            Pause(450),
+            Monitor(&tab_menu),
+            Type("c"),
+            Pause(300),
+            Monitor("sendkey ret"),
+            Pause(600),
+            Monitor(&closed_tab),
             Monitor("sendkey ctrl-shift-s"),
             Pause(700),
             Type("export.txt"),

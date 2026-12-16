@@ -1,5 +1,7 @@
 #[cfg(any(test, target_os = "sumi"))]
 mod drag;
+#[cfg(test)]
+mod menu_input;
 use super::*;
 
 type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
@@ -60,6 +62,34 @@ fn view_requests_coalesce_and_do_not_replay() {
     q.clone().open();
     assert!(q.take());
     assert!(!q.take());
+}
+#[cfg(any(test, target_os = "sumi"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TextMode {
+    Off,
+    Responder,
+    Menu,
+}
+
+#[cfg(any(test, target_os = "sumi"))]
+impl TextMode {
+    fn wanted(scene: &Scene) -> Self {
+        if scene.popup.is_some() {
+            Self::Menu
+        } else if scene.focused().is_some_and(|id| {
+            scene.tree.value(id).is_some() || scene.controls.views[&id].text_handler.is_some()
+        }) {
+            Self::Responder
+        } else {
+            Self::Off
+        }
+    }
+
+    // Disable first when changing text owners. This clears windowd's
+    // pending dead key even when both owners accept committed text.
+    fn next(self, wanted: Self) -> Option<Self> {
+        (self != wanted).then_some(if self == Self::Off { wanted } else { Self::Off })
+    }
 }
 #[cfg(target_os = "sumi")]
 mod auxiliary;
@@ -268,7 +298,7 @@ impl Scene {
                 0x4d => End,
                 0x28 if !repeat => Enter,
                 0x29 if !repeat => Escape,
-                4..=29 => Type((b'a' + code as u8 - 4) as char),
+                4..=29 if modifiers & !mods::SHIFT == 0 => Type((b'a' + code as u8 - 4) as char),
                 _ => return,
             };
             let _ = self.menu_key(key);
@@ -1313,7 +1343,7 @@ fn run(
     let mut config: Option<Configure> = None;
     let mut redraw = false;
     let mut active = false;
-    let mut text = false;
+    let mut text = TextMode::Off;
     loop {
         while let Some(event) = next_event(&mut app, &mut observer, &mut closing) {
             match event {
@@ -1558,10 +1588,18 @@ impl Scene {
         use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT};
         let mut edits = edits.into_iter().peekable();
         for (i, e) in events.into_iter().enumerate() {
-            if let Some(edit) = edits.next_if(|edit| usize::from(edit.index) == i)
-                && self.popup.is_none()
-            {
-                if edit.kind == COMMIT_TEXT {
+            if let Some(edit) = edits.next_if(|edit| usize::from(edit.index) == i) {
+                // A paired edit owns the physical key, including Escape
+                // cancelling composition. Only committed text searches rows.
+                if self.popup.is_some() {
+                    if edit.kind == COMMIT_TEXT {
+                        for ch in edit.text.chars() {
+                            if self.menu_key(MenuKey::Type(ch)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                } else if edit.kind == COMMIT_TEXT {
                     self.commit_text(&edit.text);
                 } else {
                     let _ = self.edit(Edit::Preedit(if edit.kind == PREEDIT {

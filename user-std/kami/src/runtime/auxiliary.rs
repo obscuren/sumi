@@ -9,7 +9,7 @@ pub(super) struct Surface {
     scene: Scene,
     config: Option<Configure>,
     active: bool,
-    text: bool,
+    text: TextMode,
     redraw: bool,
     more: bool,
     prepared: bool,
@@ -22,7 +22,7 @@ impl Surface {
             scene,
             config: None,
             active: false,
-            text: false,
+            text: TextMode::Off,
             redraw: false,
             more: false,
             prepared: false,
@@ -100,19 +100,18 @@ pub(super) fn draw(
     c: &Configure,
     active: bool,
     redraw: &mut bool,
-    text: &mut bool,
+    text: &mut TextMode,
 ) -> Result<()> {
     *redraw |= scene.update(c.width, c.height, c.scale)?;
-    let wants = scene.popup.is_none()
-        && scene.focused().is_some_and(|id| {
-            scene.tree.value(id).is_some() || scene.controls.views[&id].text_handler.is_some()
-        });
     // windowd accepts text mode changes only on the active surface.
-    if active && wants != *text && w.input_supported() {
-        match w.set_text_input(wants) {
-            Ok(()) => *text = wants,
-            Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-            Err(e) => return Err(e.into()),
+    if active && w.input_supported() {
+        let wanted = TextMode::wanted(scene);
+        while let Some(next) = text.next(wanted) {
+            match w.set_text_input(next != TextMode::Off) {
+                Ok(()) => *text = next,
+                Err(sumi_proto::UNAVAILABLE) if w.connected() => break,
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     if *redraw
