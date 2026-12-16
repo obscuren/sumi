@@ -706,3 +706,60 @@ fn folders_missing_parent_consent_and_denied_descendants() {
         assert!(fs.lookup(h, "parent/child/data", &test()).is_err());
     }
 }
+
+#[test]
+fn former_parent_file_allows_saved_selection_and_alternate_copy() {
+    use crate::RecoveryScope;
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    fs.mkdir(h, "d", 0o700, &test(), NOW).unwrap();
+    put(&mut fs, h, "d/leaf", &test(), b"one").unwrap();
+    let (a, _) = point(&mut fs, 21);
+    fs.rename(h, "d", "away", &test(), NOW).unwrap();
+    let file = put(&mut fs, h, "d", &test(), b"live").unwrap();
+    let mut pin = None;
+    let mut q = Browse::history("d");
+    q.action = SELECT;
+    q.id = a.guid;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    q.action = READ;
+    q.child = "leaf".into();
+    assert_eq!(fs.browse(h, &test(), &q, &mut pin).unwrap().data, b"one");
+    q = Browse::history("d/leaf");
+    let found = fs.browse(h, &test(), &q, &mut pin).unwrap();
+    assert!(found.live.is_none());
+    assert_eq!(found.saved.unwrap().id, a.guid);
+    q.action = SELECT;
+    q.id = a.guid;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    let mut ask = Transaction {
+        action: PLAN,
+        id: a.guid,
+        path: q.path,
+        mode: EXACT,
+        ..Default::default()
+    };
+    let mut scope = RecoveryScope {
+        pin: pin.as_ref().unwrap(),
+        home: true,
+        destination: None,
+    };
+    assert!(fs.review_restore(&scope, &ask, [7; 16], NOW).is_err());
+    scope.destination = Some(h);
+    ask.mode = AS_COPY;
+    ask.to = "copy".into();
+    ask.destination = [3; 16];
+    let plan = fs.review_restore(&scope, &ask, [8; 16], NOW).unwrap();
+    let apply = Transaction {
+        action: APPLY,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..ask
+    };
+    fs.execute_restore(&scope, &apply, &plan).unwrap();
+    assert_eq!(fs.lookup(h, "d", &test()).unwrap(), file);
+    assert_eq!(fs.read(file, 0, 4).unwrap(), b"live");
+    let copy = fs.lookup(h, "copy", &test()).unwrap();
+    assert_eq!(fs.read(copy, 0, 3).unwrap(), b"one");
+}

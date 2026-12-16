@@ -308,3 +308,19 @@ a confidentiality limit for uncommitted free-space bytes. This evidence
 covers logical release, not media sanitisation. Only the opted-in runs
 extend the cut/shortening seed counts and large-tree, damage, random
 operation, model, full-pool and recovery size bounds.
+
+### R4 review at 6e41b1c2
+
+The planner compares full Item identity for files and raw saved modes
+for folders, although Make assigns private caller metadata. Existing
+folder and stale-plan controls do not establish fresh-ID idempotence.
+Browse propagates live NOT_DIR before searching saved paths. Section 5
+allows alternate copies while forbidding creation through files.
+Reproduce both separately and measure entry_path traversal.
+
+**Former parent.** Both regressions failed on 6e41b1c2. The direct
+history request returned NOT_DIR (-101) despite successful saved-parent
+READ. Treating only the live comparison as missing let HISTORY and SELECT
+reach the saved leaf. Exact traversal still failed and alternate copy
+returned one while the original file retained live. The debug service
+tests::history filter passed 11 in 0.02 s with this regression alone.
