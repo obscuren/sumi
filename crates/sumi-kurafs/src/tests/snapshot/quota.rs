@@ -455,3 +455,90 @@ fn full_pool_recovery() {
         clean(&mut p, "full pool");
     }
 }
+
+#[test]
+fn sparse_projection_through_replacement_and_release() {
+    fn checkpoint(mut p: P, v: VolId) -> P {
+        let projected = {
+            let mut view = p.trial();
+            view.commit(S).unwrap();
+            view.volume_usage(v, view.last_commit()).unwrap()
+        };
+        p.commit(S).unwrap();
+        assert_eq!(p.volume_usage(v, p.last_commit()).unwrap(), projected);
+        oracle(&mut p, v);
+        let mut p = reopen(p);
+        assert_eq!(p.volume_usage(v, p.last_commit()).unwrap(), projected);
+        oracle(&mut p, v);
+        p
+    }
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    let point = save(&mut p, v, 10);
+    let before = p.volume_usage(v, p.last_commit()).unwrap().charged();
+    let offset = 64 * PAGE;
+    let limit = {
+        let mut view = p.trial();
+        view.write(v, f, offset, b"x", S).unwrap();
+        view.commit(S).unwrap();
+        view.volume_usage(v, view.last_commit()).unwrap().charged()
+    };
+    assert!(limit > before && limit < before + offset);
+    p.set_limits(
+        v,
+        Limits {
+            limit,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    p.write(v, f, offset, b"x", S).unwrap();
+    let reserved = p.store.space().reserved();
+    assert_eq!(p.write(v, f, 0, b"y", S), Err(Error::NoSpace));
+    assert_eq!(p.store.space().reserved(), reserved);
+    let mut p = checkpoint(p, v);
+    assert_eq!(p.volume_usage(v, p.last_commit()).unwrap().charged(), limit);
+    let mut buf = [1];
+    assert_eq!(p.read(v, f, 0, &mut buf), Ok(1));
+    assert_eq!(buf, [0]);
+    p.set_limits(
+        v,
+        Limits {
+            limit: limit + 64 * PAGE,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    let g = p.clone_file(v, f, ROOT_OBJ, b"g", ROOT, S).unwrap();
+    let mut p = reopen(p);
+    oracle(&mut p, v);
+    p.write(v, f, offset, b"z", S).unwrap();
+    let mut p = checkpoint(p, v);
+    p.rename(v, ROOT_OBJ, b"g", ROOT_OBJ, b"a", S).unwrap();
+    let mut p = checkpoint(p, v);
+    assert_eq!(p.lookup(v, ROOT_OBJ, b"a"), Ok(Some(g)));
+    assert_eq!(p.read(v, g, offset, &mut buf), Ok(1));
+    assert_eq!(&buf, b"x");
+    p.set_limits(
+        v,
+        Limits {
+            limit: 1,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    p.set_size(v, g, 0, S).unwrap();
+    let mut p = checkpoint(p, v);
+    p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+    let mut p = checkpoint(p, v);
+    p.remove_snapshot(point, 501, [181; 16], S).unwrap();
+    let mut p = reopen(p);
+    deletion::drain(&mut p, 16);
+    let mut p = reopen(p);
+    oracle(&mut p, v);
+    assert_eq!(p.volume_usage(v, p.last_commit()).unwrap().settling, 0);
+    clean(&mut p, "settled");
+}

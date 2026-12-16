@@ -1,6 +1,6 @@
 # KuraFS after Stage 5 · review and verification plan
 
-16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R1 complete, R2 next
+16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R2 host checks complete, extended verification pending
 
 **R1 is fixed on the review branch. Release review continues.** The
 [handoff](2026-12-16-sumi-kurafs-review-handoff.md) reports a live block
@@ -263,3 +263,22 @@ ordinary tests before adding the regression. The ten opt-in engine cases
 and guest tests remain for R5–R6. The source of the inconsistent fixture
 was deliberate test construction. No ordinary workload producing that
 state was established.
+
+### R2 review at 3e056001
+
+Admission must include the dirty generation. quota::admit materialises
+isolated trees, dir::rename trials replacement, unlink uses freeing room,
+and with_room separates quota refusal from allocation retries. Existing
+quota tests cover grouped clone writes and lower limits, but lack a sparse
+exact-fit to replacement sequence compared across mount. Check this and
+track the opt-in pressure run separately.
+
+**R2 host result.** At 3e056001 the release quota filter passed 8 in
+0.03 s with full_pool_recovery opt-in. The added
+sparse_projection_through_replacement_and_release passed in 0.01 s.
+A trial commit sized the exact cap. A second dirty write failed without
+changing reservations or filling the hole. Trial, commit, physical oracle
+and reopen agreed through overwrite, rename onto a file, over-limit
+truncate and unlink. The clone retained x, and removal resumed after
+reopen with zero final settling. No accounting correction indicated.
+See R6 for pressure and broader coverage before closing.
