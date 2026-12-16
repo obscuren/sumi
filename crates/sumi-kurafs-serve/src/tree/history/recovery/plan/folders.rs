@@ -106,6 +106,44 @@ impl<D: Disk> Fs<D> {
         }
         Ok(true)
     }
+    pub(super) fn exact_match(
+        &mut self,
+        b: &Build<'_>,
+        (source, saved): (Node, Item),
+        (node, live): (Node, Item),
+        budget: &mut u64,
+    ) -> Result<bool, Status> {
+        // An untouched entry already matches. A recreated object has a
+        // new identity and the safe metadata assigned by Build::make.
+        if saved == live {
+            return Ok(true);
+        }
+        if live.mtime != saved.mtime
+            || live.uid != b.job.uid
+            || live.gid != b.job.gid
+            || live.mode != if saved.directory { 0o700 } else { 0o600 }
+            || !self.equal_payload(
+                Leaf {
+                    node: source,
+                    item: saved,
+                },
+                Leaf { node, item: live },
+                budget,
+            )?
+        {
+            return Ok(false);
+        }
+        if saved.directory {
+            return Ok(true);
+        }
+        let (Node::Saved { obj: src, .. }, Node::In { vol, obj }) = (source, node) else {
+            return Err(UNSUPPORTED);
+        };
+        self.pool
+            .recovery_layout_matches(&b.job.source, src, vol, obj, saved.size)
+            .map_err(status)
+    }
+
     pub(super) fn tree_actions(&mut self, b: &mut Build<'_>, t: Target<'_>) -> Result<(), Status> {
         let merge = b.job.mode == COMBINE;
         b.bind(b"saved");
@@ -130,10 +168,7 @@ impl<D: Disk> Fs<D> {
                         unchanged = false;
                         break;
                     };
-                    if s.item.mtime != c.item.mtime
-                        || s.item.mode != c.item.mode
-                        || !self.equal_payload(*s, *c, &mut budget)?
-                    {
+                    if !self.exact_match(b, (s.node, s.item), (c.node, c.item), &mut budget)? {
                         unchanged = false;
                         break;
                     }

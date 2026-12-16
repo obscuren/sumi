@@ -434,10 +434,16 @@ fn a_dead_tree_that_reaches_a_node_twice_is_still_freed() {
         events.contains(&Event::DeadSkipped { addr: twice.addr }),
         "{events:?}"
     );
-    let mut p = reopen(p);
+    // A retained root still has conflicting ownership. A fresh writer
+    // must refuse it. Continue the existing session to test retirement.
+    assert!(matches!(
+        Pool::open(p.disk_mut(), Mode::ReadWrite),
+        Err(crate::OpenError::Damaged(_))
+    ));
     assert_eq!(dead(&p), Vec::<VolId>::new());
     // Once the roots that held the volume are gone, the two blocks only they reached leak.
     let t = idle(&mut p, t, 80, 10);
+    let mut p = reopen(p);
     let r = p.check().unwrap();
     assert!(
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,
@@ -765,8 +771,14 @@ fn a_dead_tree_naming_a_live_node_frees_none_of_it() {
         events.contains(&Event::DeadSkipped { addr: u_leaf.addr }),
         "{events:?}"
     );
-    let mut p = reopen(p);
+    // A retained root still has conflicting ownership. A fresh writer
+    // must refuse it. Continue the existing session to test retirement.
+    assert!(matches!(
+        Pool::open(p.disk_mut(), Mode::ReadWrite),
+        Err(crate::OpenError::Damaged(_))
+    ));
     let t = idle(&mut p, t, 80, 10);
+    let mut p = reopen(p);
     let r = p.check().unwrap();
     assert!(
         r.damaged.is_empty() && r.doubly_used == 0 && r.leaked == 2,

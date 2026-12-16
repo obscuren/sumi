@@ -360,7 +360,12 @@ impl<D: Disk> Fs<D> {
                     use_saved: &q.use_saved,
                 },
             )?;
-        } else if old != Some(saved) {
+        } else if !match (live, old) {
+            (Some(node), Some(item)) => {
+                self.exact_match(&b, (source, saved), (node, item), &mut (16 << 20))?
+            }
+            _ => false,
+        } {
             if let Some(n) = live {
                 self.remove_entry(&mut b, live_parent.ok_or(BUSY)?, &name, n)?;
             }
