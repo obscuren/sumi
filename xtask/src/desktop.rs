@@ -93,10 +93,9 @@ pub(super) fn launch(
     })
 }
 
-// The complete large walkthrough with two switcher jobs already
-// measured 117 s before the launcher steps. Keep the absent-server and
-// fault cases independent of this longer input script.
-pub(super) const WALKTHROUGH_TIMEOUT: u64 = 150;
+// The large ARM walkthrough can reach the fifth login after 150 s under
+// parallel emulation. Keep per-step, idle and fault deadlines independent.
+pub(super) const WALKTHROUGH_TIMEOUT: u64 = 210;
 pub(super) fn check(
     place: &Place,
     image: &image::Image,

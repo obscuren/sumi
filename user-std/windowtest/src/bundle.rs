@@ -45,8 +45,17 @@ fn optional(w: &mut sumi_window::Window, c: &Connection, until: u64) -> Result<(
     check(ask(bits::OVERLAY)? == ResultCode::Denied)?;
     check(ask(bits::GEOMETRY)? == ResultCode::Handled)?;
     check(ask(bits::GEOMETRY)? == ResultCode::Denied)?;
-    w.observe(LIST, GEOMETRY, 0, 0)
-        .map_err(|_| Error::Invalid)?;
+    // The consent reply can arrive before windowd has resumed the seat.
+    // Retry only the read-only query within the original launch deadline.
+    loop {
+        match w.observe(LIST, GEOMETRY, 0, 0) {
+            Ok(()) => break,
+            Err(sumi_proto::UNAVAILABLE) if sumi_rt::clock_get() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return Err(Error::Invalid),
+        }
+    }
     check(w.observe(LIST, GEOMETRY | TITLES, 0, 0) == Err(sumi_proto::UNAVAILABLE))
 }
 fn actions(mut c: Connection, start: Launch, until: u64) -> Result<(), Error> {

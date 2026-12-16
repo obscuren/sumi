@@ -384,7 +384,9 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             tag: "init",
             text: "waiting for desktop applications",
         },
-        Expect {
+        // init may log its stop before logind logs completion on another CPU.
+        // Require a fresh completion for each boot, in either order with init.
+        SeenAfter {
             tag: "logind",
             text: "desktop session 1 ended, job empty",
         },
@@ -455,7 +457,9 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             tag: "logind",
             text: "desktop session 1 logout committed",
         },
-        Expect {
+        // init may log its stop before logind logs completion on another CPU.
+        // Require a fresh completion for each boot, in either order with init.
+        SeenAfter {
             tag: "logind",
             text: "desktop session 1 ended, job empty",
         },
