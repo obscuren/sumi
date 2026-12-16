@@ -8549,14 +8549,14 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         boots.push(boot(root, live, name.into(), graphical, move |_, place, o| {
             let cmdline = "sumi.boot=graphical";
             image::assemble(place.root, graphical, cmdline, large.then_some(MEASURE_RESOLUTION), &place.files)?;
-            desktop::login::check(place, 120, cmdline, large)?;
+            desktop::login::check(place, desktop::WALKTHROUGH_TIMEOUT, cmdline, large)?;
             o.pass(format!("xtask: {name} boot passed"));
             Ok(())
         }));
     }
     for (name, large) in [("terminal", false), ("terminal-hd", true)] {
         boots.push(boot(root, live, name.into(), terminal, move |_, place, o| {
-            desktop::terminal::check(place, terminal, large, 90)?;
+            desktop::terminal::check(place, terminal, large, desktop::WALKTHROUGH_TIMEOUT)?;
             o.pass(format!("xtask: {name} boot passed"));
             Ok(())
         }));

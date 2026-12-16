@@ -663,7 +663,7 @@ pub fn launch(
             headless_machine,
             &dir,
             &qemu::Console::live(),
-            timeout.unwrap_or(180),
+            timeout.unwrap_or(crate::desktop::WALKTHROUGH_TIMEOUT),
             &cmdline,
             large,
             crate::guest::Guest::Arm,

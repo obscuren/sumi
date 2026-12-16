@@ -3,6 +3,15 @@ use super::*;
 mod reopen;
 mod soak;
 
+/// Validate every PPM used as evidence, including those read after reboot.
+/// Screendump removes stale output and checks the monitor response.
+fn snapshot(capture: &Path) -> qemu::Step<'_> {
+    Screendump {
+        capture,
+        wait_for: None,
+    }
+}
+
 pub(crate) fn launch(
     root: &Path,
     headless: bool,
@@ -51,7 +60,12 @@ pub(crate) fn launch(
             ExitCode::FAILURE
         });
     }
-    check(&place, timeout.unwrap_or(120), cmdline, large)?;
+    check(
+        &place,
+        timeout.unwrap_or(WALKTHROUGH_TIMEOUT),
+        cmdline,
+        large,
+    )?;
     eprintln!("xtask: {name} passed");
     Ok(ExitCode::SUCCESS)
 }
@@ -122,20 +136,25 @@ pub(crate) fn check_machine(
     let terminal = shot("suzuri");
     let launcher = dir.join("login-launcher.ppm");
     let original = dir.join("original.ppm");
-    let copied = format!("screendump {}", dir.join("copied.ppm").display());
+    let copied = dir.join("copied.ppm");
     let second = shot("second");
     let pixels = dir.join("session.ppm");
-    let capture = format!("screendump {}", pixels.display());
     let other = shot("other");
     let primary = shot("primary");
-    let separate = format!("screendump {}", dir.join("separate.ppm").display());
-    let ppm = |name: &str| format!("screendump {}", dir.join(format!("{name}.ppm")).display());
-    let before = ppm("before");
+    let separate = dir.join("separate.ppm");
+    let before = dir.join("before.ppm");
     let snapped = dir.join("snapped.ppm");
     let switched = dir.join("switched-drag.ppm");
     let source = dir.join("source.ppm");
     let hover = dir.join("hover.ppm");
     let preview = dir.join("preview.ppm");
+    let word_at = |to| qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&original),
+        from: (108, 116),
+        to,
+        alternate: None,
+        size: (64, 19),
+    };
     let active_title = |to| qemu::PixelMatch {
         reference: qemu::PixelSource::Screenshot(&original),
         from: (100, 87),
@@ -150,15 +169,15 @@ pub(crate) fn check_machine(
         alternate: None,
         size: (1, 1),
     };
-    let cancel = ppm("cancel");
+    let cancel = dir.join("cancel.ppm");
     let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
     let admin = shot("admin");
     let listing = shot("shell-apps");
     let resumed = shot("resumed");
-    let empty = format!("screendump {}", dir.join("empty.ppm").display());
+    let empty = dir.join("empty.ppm");
     let hello = shot("hello");
-    let clean = format!("screendump {}", dir.join("clean.ppm").display());
+    let clean = dir.join("clean.ppm");
     let keys: Vec<_> = (1..=5).map(|i| format!("sendkey ctrl-alt-f{i}")).collect();
     let starts: Vec<_> = (1..=5)
         .map(|i| format!("shelltest logged in on {i} (session {})", i + 1))
@@ -219,7 +238,7 @@ pub(crate) fn check_machine(
         },
         Pause(360),
         Monitor(&active),
-        Monitor(&capture),
+        snapshot(&pixels),
         Monitor("sendkey meta_l-ret"),
         Await {
             tag: "windowd",
@@ -236,10 +255,7 @@ pub(crate) fn check_machine(
         Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),
-        Screendump {
-            capture: &original,
-            wait_for: None,
-        },
+        snapshot(&original),
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
@@ -281,7 +297,11 @@ pub(crate) fn check_machine(
         Pause(330),
         Monitor("sendkey ret"),
         Pause(350),
-        Monitor(&copied),
+        Within(4),
+        Screendump {
+            capture: &copied,
+            wait_for: Some(word_at((300, 116))),
+        },
         Monitor(&second),
         // Select just "sumi" in the second window. The clipboard remains
         // "suminine". Switch back and paste from both independent offers.
@@ -302,7 +322,11 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-v"),
         Pause(330),
         Monitor(&primary),
-        Monitor(&separate),
+        Within(4),
+        Screendump {
+            capture: &separate,
+            wait_for: Some(word_at((332, 116))),
+        },
         Monitor("sendkey ctrl-c"),
         Pause(300),
         Monitor("sendkey meta_l-left"),
@@ -331,20 +355,14 @@ pub(crate) fn check_machine(
         Within(4),
         Screendump {
             capture: &source,
-            wait_for: Some(qemu::PixelMatch {
-                reference: qemu::PixelSource::Screenshot(&original),
-                from: (108, 116),
-                to: (108, 116),
-                alternate: None,
-                size: (64, 19),
-            }),
+            wait_for: Some(word_at((108, 116))),
         },
         Monitor("mouse_move -24 -21"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 56 0"),
         Monitor("mouse_button 0"),
         Pause(300),
-        Monitor(&before),
+        snapshot(&before),
         Monitor("mouse_move -48 0"),
         Monitor("mouse_button 1"),
         Pause(240),
@@ -362,7 +380,7 @@ pub(crate) fn check_machine(
         Pause(230),
         Monitor("mouse_button 0"),
         Pause(330),
-        Monitor(&cancel),
+        snapshot(&cancel),
         Monitor("mouse_move 82 46"),
         Monitor("mouse_button 1"),
         Pause(240),
@@ -378,13 +396,7 @@ pub(crate) fn check_machine(
         Within(2),
         Screendump {
             capture: &dropped,
-            wait_for: Some(qemu::PixelMatch {
-                reference: qemu::PixelSource::Screenshot(&original),
-                alternate: None,
-                from: (108, 116),
-                to: (204, 36),
-                size: (64, 19),
-            }),
+            wait_for: Some(word_at((204, 36))),
         },
         Monitor("sendkey meta_l-tab"),
         Pause(440),
@@ -508,7 +520,7 @@ pub(crate) fn check_machine(
     steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
     steps.extend([
         Pause(240),
-        Monitor(&clean),
+        snapshot(&clean),
         Monitor("sendkey meta_l-ret"),
         Expect {
             tag: "windowd",
@@ -521,7 +533,7 @@ pub(crate) fn check_machine(
         Monitor("sendkey ret"),
         Pause(350),
         Monitor(&other),
-        Monitor(&empty),
+        snapshot(&empty),
         Type("ps -a\n"),
         Expect {
             tag: "privd",
@@ -712,7 +724,7 @@ pub(crate) fn check_machine(
         Ok(out)
     };
     let word = cells("original.ppm", 108)?;
-    if word.iter().all(|v| *v == word[0]) || word != cells("copied.ppm", 300)? {
+    if !all_cells_drawn(&word) || word != cells("copied.ppm", 300)? {
         return Err("clipboard text did not reach second shell".into());
     }
     let both = cells("separate.ppm", 300)?;
@@ -759,4 +771,39 @@ pub(crate) fn check_machine(
         }
     }
     reopen::check(machine()?, dir, console, timeout, large, seat)
+}
+
+fn all_cells_drawn(word: &[u8]) -> bool {
+    let (rgb, tail) = word.as_chunks::<3>();
+    let (rows, extra) = rgb.as_chunks::<64>();
+    tail.is_empty()
+        && extra.is_empty()
+        && rows.len() == 19
+        && (0..64).step_by(8).all(|x| {
+            let first = rows[0][x];
+            rows.iter()
+                .any(|row| row[x..x + 8].iter().any(|&pixel| pixel != first))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_requires_ink_in_each_of_the_eight_cells() {
+        let mut pixels = [50u8, 51, 50].repeat(64 * 19);
+        assert!(!all_cells_drawn(&pixels));
+        for col in 0..8 {
+            assert!(!all_cells_drawn(&pixels));
+            let ink = 3 * (18 * 64 + col * 8 + 7);
+            pixels[ink..ink + 3].copy_from_slice(&[244, 241, 238]);
+        }
+        assert!(all_cells_drawn(&pixels));
+        // A uniformly tinted selection still contains no glyph.
+        for row in pixels.as_chunks_mut::<{ 64 * 3 }>().0 {
+            row[3 * 24..3 * 32].copy_from_slice(&[215, 187, 153].repeat(8));
+        }
+        assert!(!all_cells_drawn(&pixels));
+    }
 }

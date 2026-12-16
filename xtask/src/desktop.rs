@@ -81,7 +81,7 @@ pub(super) fn launch(
         return Ok(ExitCode::SUCCESS);
     }
     if terminal && headless {
-        terminal::check(&place, &image, large, timeout.unwrap_or(90))?;
+        terminal::check(&place, &image, large, timeout.unwrap_or(WALKTHROUGH_TIMEOUT))?;
         eprintln!("xtask: {name} passed");
         return Ok(ExitCode::SUCCESS);
     }
@@ -149,8 +149,9 @@ fn frame_samples(steps: &mut Vec<qemu::Step<'_>>) {
     });
 }
 
-// The large ARM walkthrough can reach the fifth login after 150 s under
-// parallel emulation. Keep per-step, idle and fault deadlines independent.
+// Shared wall clock for the multi-application walkthroughs. A busy TCG
+// host can take over 120 s to reach logout while the guest is making
+// progress. Per-step, idle, reboot and fault deadlines are independent.
 pub(super) const WALKTHROUGH_TIMEOUT: u64 = 210;
 pub(super) fn check(
     place: &Place,

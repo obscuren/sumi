@@ -16,10 +16,10 @@ pub(super) fn check(
     let shot = |f: &str| format!("screendump {}", dir.join(f).display());
     let choice = format!("{} -f png", shot("console-access.png"));
     let direct = format!("{} -f png", shot("console-client.png"));
-    let source = shot("hello-source.ppm");
-    let sent = shot("hello-sent.ppm");
-    let moved = shot("hello-moved.ppm");
-    let reset = shot("default-appearance.ppm");
+    let source = dir.join("hello-source.ppm");
+    let sent = dir.join("hello-sent.ppm");
+    let moved = dir.join("hello-moved.ppm");
+    let reset = dir.join("default-appearance.ppm");
     let boot_log = format!("{} -f png", shot("boot-log.png"));
     let first = dir.join("restored.ppm");
     let other = dir.join("switched.ppm");
@@ -140,7 +140,7 @@ pub(super) fn check(
             text: "size=632x",
         },
         Pause(1300),
-        Monitor(&reset),
+        snapshot(&reset),
         // A console with no authenticated user cannot be selected.
         Monitor("sendkey ctrl-alt-g"),
         Expect {
@@ -210,13 +210,13 @@ pub(super) fn check(
         },
         Pause(600),
         Monitor(&direct),
-        Monitor(&source),
+        snapshot(&source),
         Monitor("sendkey meta_l-shift-2"),
         Pause(450),
-        Monitor(&sent),
+        snapshot(&sent),
         Monitor("sendkey meta_l-2"),
         Pause(450),
-        Monitor(&moved),
+        snapshot(&moved),
         Monitor("sendkey meta_l-shift-1"),
         Pause(250),
         Monitor("sendkey meta_l-1"),
