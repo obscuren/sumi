@@ -11,7 +11,7 @@ const NONE: Instance = Instance {
     session: 0,
     serial: 0,
 };
-const USAGE: &str = "app list --running | run NAME | activate NAME | quit NAME | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
+const USAGE: &str = "app list --running | run NAME | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
 fn directory(s: &str) -> Result<String, String> {
     let s = s.strip_suffix(".app").unwrap_or(s);
     if s.is_empty()
@@ -144,8 +144,20 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                     if ready { "ready" } else { "starting" }
                 );
             })?,
-            [verb @ ("run" | "activate" | "quit"), name] => {
+            [verb @ ("run" | "activate" | "quit"), name, options @ ..] => {
                 let directory = directory(name)?;
+                let target = match options {
+                    [] => 0,
+                    ["--instance", id]
+                        if *verb != "run" && id.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        id.parse::<u64>()
+                            .ok()
+                            .filter(|n| *n != 0)
+                            .ok_or("invalid instance ID")?
+                    }
+                    _ => return Err(USAGE.into()),
+                };
                 let intent = match *verb {
                     "run" => Intent::Launch,
                     "activate" => Intent::Reopen,
@@ -154,13 +166,16 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                 match self.ask(|serial, b| {
                     Open {
                         serial,
-                        target: 0,
+                        target,
                         directory: &directory,
                         intent,
                     }
                     .encode(b)
                 })? {
                     Reply::Answer(a) if a.result == Code::Handled => {
+                        if target != 0 && a.instance != target {
+                            return Err("unexpected instance".into());
+                        }
                         out = format!("{}\n", a.instance)
                     }
                     other => return Err(failure(other)),
@@ -422,12 +437,43 @@ mod tests {
         };
         for args in [
             &["run", "../bad"][..],
+            &["run", "Notes", "--instance", "8"],
+            &["activate", "Notes", "--instance", "0"],
+            &["quit", "Notes", "--instance", "-1"],
+            &["quit", "Notes", "--instance", "18446744073709551616"],
             &["reset", "Notes", "all"],
             &["send", "A", "Bad"],
             &["send", "A", "open", "9223372036854775808"],
             &["send", "A", "open", &"a".repeat(4097)],
         ] {
             assert!(c.execute(&words(args)).is_err());
+        }
+    }
+    #[test]
+    fn explicit_activation_and_quit_use_the_requested_instance() {
+        for (verb, intent) in [("activate", Intent::Reopen), ("quit", Intent::Quit)] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |bytes: &[u8]| {
+                    let q = Open::decode(bytes, 0).unwrap();
+                    assert_eq!((q.directory, q.intent, q.target), ("Notes.app", intent, 19));
+                    let mut reply = vec![0; 64];
+                    let n = Answer {
+                        serial: q.serial,
+                        instance: 19,
+                        result: Code::Handled,
+                    }
+                    .encode(&mut reply)
+                    .unwrap();
+                    reply.truncate(n);
+                    Ok(reply)
+                },
+            };
+            assert_eq!(
+                c.execute(&words(&[verb, "Notes", "--instance", "19"]))
+                    .unwrap(),
+                "19\n"
+            );
         }
     }
     #[test]

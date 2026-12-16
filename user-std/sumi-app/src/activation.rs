@@ -296,3 +296,63 @@ impl Connection {
         })
     }
 }
+
+/// Wait on this handle while continuing to dispatch lifecycle events.
+/// Dropping the receiver does not retry or undo an accepted request.
+pub struct LaunchResult {
+    local: OwnedHandle,
+    broker: Stamp,
+    serial: u64,
+}
+impl LaunchResult {
+    pub fn handle(&self) -> Handle {
+        Handle(self.local.as_raw_handle())
+    }
+    pub fn finish(self) -> Result<sumi_proto::app::control::Answer, Error> {
+        let mut bytes = [0; 64];
+        let mut info = MsgInfo::default();
+        channel_read(self.handle(), &mut bytes, &mut [], &mut info)?;
+        let answer = sumi_proto::app::control::Answer::decode(&bytes[..info.bytes as usize])
+            .map_err(|_| Error::Invalid)?;
+        if info.stamp != self.broker || answer.serial != self.serial {
+            return Err(Error::AccessDenied);
+        }
+        Ok(answer)
+    }
+}
+impl Connection {
+    /// Ask the session to open an ordinary application from a fresh user
+    /// gesture. This does not grant access to the launcher's catalogue.
+    pub fn open_application(
+        &self,
+        gesture: sumi_proto::window::Gesture,
+        directory: &str,
+    ) -> Result<LaunchResult, Error> {
+        use std::os::sumi::handle::IntoRawHandle;
+        if !self.registered {
+            return Err(Error::Invalid);
+        }
+        let bytes = sumi_exchange::program::ApplicationOpen {
+            epoch: gesture.epoch,
+            serial: gesture.serial,
+            directory: directory.to_owned(),
+        }
+        .encode()
+        .map_err(|_| Error::Invalid)?;
+        let (a, b) = sumi_rt::channel_create()?;
+        // SAFETY: both fresh endpoints immediately enter sole ownership.
+        let (local, remote) = unsafe {
+            (
+                OwnedHandle::from_raw_handle(a.0),
+                OwnedHandle::from_raw_handle(b.0),
+            )
+        };
+        channel_write(self.handle(), &bytes, &[b])?;
+        let _ = remote.into_raw_handle();
+        Ok(LaunchResult {
+            local,
+            broker: self.broker,
+            serial: gesture.serial,
+        })
+    }
+}

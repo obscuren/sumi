@@ -430,6 +430,7 @@ pub fn run() -> Result<(), Error> {
             connection.register(
                 &app,
                 Intent::Launch.bit()
+                    | Intent::Reopen.bit()
                     | Intent::Restore.bit()
                     | Intent::New.bit()
                     | Intent::Quit.bit(),

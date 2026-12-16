@@ -8,6 +8,9 @@ pub(super) mod desktop;
 mod ending;
 use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
+mod launch;
+use appd::launch::Destination;
+use launch::{Source, pin};
 mod notices;
 mod optional;
 mod programs;
@@ -18,7 +21,6 @@ use std::collections::BTreeMap;
 use std::os::sumi::handle::OwnedHandle;
 use sumi_bundle::{
     catalogue::{Catalogue, Location, Origin},
-    guest::pin,
     installation::Registry,
 };
 use sumi_proto::{
@@ -41,6 +43,7 @@ struct Driver {
     launcher: Option<programs::Launcher>,
     tray: tray::Registry,
     inbox: appd::notices::Inbox,
+    app_opens: BTreeMap<u64, launch::Pending>,
     program_ticket: Option<(u64, u64, u64)>,
     owner: Stamp,
     view: Handle,
@@ -118,6 +121,7 @@ impl Driver {
             launcher: None,
             tray: Default::default(),
             inbox: appd::notices::Inbox::new(generation),
+            app_opens: Default::default(),
             program_ticket: None,
             owner,
             view,
@@ -189,7 +193,7 @@ impl Driver {
             return Err(Error::Invalid);
         }
         self.serial = open.serial;
-        match self.submit(open, transfer, None, None) {
+        match self.submit(open, transfer, Source::Issuer) {
             Ok(t) => {
                 self.pending.insert(t.id, (open.serial, t.instance.serial));
             }
@@ -205,111 +209,6 @@ impl Driver {
             ISSUER,
         )
     }
-    fn submit(
-        &mut self,
-        open: Open<'_>,
-        transfer: Option<OwnedHandle>,
-        action: Option<(&Call, &mut Option<Method>)>,
-        selected: Option<&appd::programs::Choice>,
-    ) -> Result<Ticket, Code> {
-        if self.broker.preparing().is_some() || self.broker.committed() {
-            return Err(Code::Busy);
-        }
-        let until = deadline_after(STARTUP);
-        let mut catalogue = Catalogue::default();
-        let at = Location::new(Origin::Home, open.directory).map_err(|_| Code::Denied)?;
-        catalogue
-            .scan(Origin::Home, self.root, until)
-            .map_err(|_| Code::Failed)?;
-        let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
-        if let Some((q, method)) = action {
-            *method = Some(appd::actions::validate(
-                &entry.manifest,
-                action::Caller::User,
-                q,
-            )?);
-        }
-        // A document request can transfer only the selected data file.
-        // Never forward a parent directory or an executable connection.
-        if open.intent == Intent::Documents {
-            let h = raw(transfer.as_ref().ok_or(Code::Denied)?);
-            if entry.manifest.files.accepts.is_empty()
-                || sumi_rt::file::stat_full(h, until)
-                    .map_err(|_| Code::Denied)?
-                    .kind
-                    != sumi_proto::kind::FILE
-            {
-                return Err(Code::Denied);
-            }
-            crate::files::confine(h, sumi_proto::dir::Access::ReadOnly, until)
-                .map_err(|_| Code::Denied)?;
-        }
-        // No implicit extras. New rights require the consent service.
-        entry
-            .manifest
-            .supported(&["geometry", "overlay", "desktop"])
-            .map_err(|_| Code::Denied)?;
-        let set = pin(self.root, self.view, entry, 8 << 20, until).map_err(|_| Code::Denied)?;
-        if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
-            return Err(Code::Stale);
-        }
-        if self.registry.get(&at).is_none() {
-            self.registry
-                .install(entry, &set)
-                .map_err(|_| Code::Failed)?;
-            // Publish the installation before using its persistent state key.
-            if let Some(ledger) = self.access.policy.list()
-                && appd::policy::store::save(&self.access.dir, &self.registry, ledger).is_err()
-            {
-                self.cancel_optional();
-                if let Some(p) = self.access.pending.take() {
-                    self.broker.reject(p.ticket.instance, Outcome::Cancelled)
-                }
-                self.access.policy.storage_lost();
-                self.narrow(None);
-                return Err(Code::Failed);
-            }
-        }
-        let record = self.registry.get(&at).ok_or(Code::Stale)?;
-        let program = self
-            .registry
-            .launch_bound(&at, record, set)
-            .map_err(|_| Code::Stale)?;
-        let profile = Profile {
-            installation: record.installation,
-            multiple: !entry.manifest.lifecycle.single_instance,
-            document: !entry.manifest.files.accepts.is_empty(),
-            background: entry.manifest.lifecycle.background,
-        };
-        let target = (open.target != 0).then_some(Instance {
-            session: self.generation,
-            serial: open.target,
-        });
-        let ticket = self
-            .broker
-            .submit(profile, target, open.intent, clock_get(), until, transfer)
-            .map_err(|(e, _)| match e {
-                Refusal::Busy => Code::Busy,
-                Refusal::Ambiguous => Code::Ambiguous,
-                Refusal::Stale => Code::Stale,
-                Refusal::Expired => Code::Expired,
-                _ => Code::Denied,
-            })?;
-        if ticket.startup.is_some()
-            && let Err(e) = self.authorize(ticket, entry.clone(), program, open.intent)
-        {
-            self.access.retire(ticket.instance);
-            self.broker.reject(
-                ticket.instance,
-                if e == Error::AccessDenied {
-                    Outcome::Denied
-                } else {
-                    Outcome::Lost
-                },
-            );
-        }
-        Ok(ticket)
-    }
     fn retire(&mut self, i: Instance) {
         if let Some(d) = &mut self.desktop {
             d.clients.retire(i);
@@ -323,23 +222,10 @@ impl Driver {
     }
     fn step(&mut self) -> Result<(), Error> {
         for expired in self.broker.expire(clock_get()) {
-            if let Some(d) = &mut self.desktop {
-                d.clients.retire(expired);
-            }
-            self.inbox.retire(expired);
-            self.tray.retire(expired);
-            self.actions.exports.remove(&expired);
-            self.access.retire(expired);
-            self.children.remove(&expired);
+            // Session has recorded Expired or Uncertain already. Release
+            // the same platform resources as any other departing instance.
+            self.retire(expired);
         }
-        self.settle_restores();
-        self.settle_shells();
-        self.tray.settle(&mut self.broker);
-        if let Some(d) = &mut self.desktop {
-            d.panel_tickets.retain(|id| self.broker.take(*id).is_none());
-            d.clients.expire();
-        }
-        self.program_reply();
         self.check_exports();
         let mut failed = Vec::new();
         for (&i, child) in &self.children {
@@ -351,6 +237,18 @@ impl Driver {
         for i in failed {
             self.retire(i)
         }
+        // next() can finish unsupported or expired requests synchronously,
+        // and a failed send can retire a job. Drain those outcomes before
+        // sleeping, even if nobody else sends a message.
+        self.settle_restores();
+        self.settle_shells();
+        self.tray.settle(&mut self.broker);
+        if let Some(d) = &mut self.desktop {
+            d.panel_tickets.retain(|id| self.broker.take(*id).is_none());
+            d.clients.expire();
+        }
+        self.program_reply();
+        self.settle_app_opens();
         let mut replies = Vec::new();
         self.pending.retain(|id, &mut (serial, instance)| {
             if let Some(result) = self.broker.take(*id) {
@@ -468,6 +366,7 @@ impl Driver {
                 {
                     self.tray.post(i, m, reply, &self.broker)
                 }
+                Ok(Incoming::Open(q, reply)) if !lost => self.application_open(i, q, reply),
                 Ok(Incoming::Optional(q, reply)) if !lost => self.optional(i, q, reply),
                 Ok(Incoming::Action(stamp, m, d)) => {
                     lost |= self.action_response(i, stamp, m, d).is_err()

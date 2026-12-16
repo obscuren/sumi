@@ -1,5 +1,5 @@
 use super::*;
-use sumi_proto::window::placement::{Placement, READ, RESTORE, SIZE};
+use sumi_proto::window::placement::{Placement, READ, REOPEN, RESTORE, SIZE};
 impl Dispatch<'_> {
     pub(super) fn placement(
         &mut self,
@@ -32,6 +32,9 @@ impl Dispatch<'_> {
         let client = slot.client.as_mut().ok_or(NOT_FOUND)?;
         let mut reply = Reply::status(&h, OK);
         match h.ordinal {
+            REOPEN => self
+                .desk
+                .reopen_bound(self.layout, binding.generation, client.id)?,
             READ => {
                 let g = self.desk.saved(client.id).ok_or(NOT_FOUND)?;
                 let saved = Placement {

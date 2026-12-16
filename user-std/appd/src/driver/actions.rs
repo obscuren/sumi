@@ -148,7 +148,7 @@ impl Driver {
                 };
                 let mut method = None;
                 let ticket =
-                    match self.submit(open, Some(own(rx)), Some((&call, &mut method)), None) {
+                    match self.submit(open, Some(own(rx)), Source::Action(&call, &mut method)) {
                         Ok(t) => t,
                         Err(e) => return self.answer(serial, 0, e),
                     };

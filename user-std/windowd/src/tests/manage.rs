@@ -290,3 +290,17 @@ fn overlays_and_desktop_are_click_through_outside_ordinary_order() {
     );
     d.manage(&l, g, 7, &operation(SET_STATE, NORMAL)).unwrap();
 }
+
+#[test]
+fn broker_reopen_restores_only_the_bound_surface() {
+    let (mut d, l, g) = setup();
+    d.manage(&l, g, 7, &operation(SET_STATE, MINIMIZED))
+        .unwrap();
+    d.manage(&l, g, 7, &operation(SWITCH, 3)).unwrap();
+    assert!(d.reopen_bound(&l, 7, 999).is_err());
+    assert_eq!(d.desktop(), 3);
+    assert!(!d.visible(9));
+    d.reopen_bound(&l, 7, 9).unwrap();
+    assert!(d.focused(9));
+    assert!(d.visible(9));
+}

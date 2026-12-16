@@ -158,7 +158,7 @@ impl<T> crate::Session<T> {
                         Err(Code::Stale)
                     };
                 }
-                if choice.location.origin != Origin::Home {
+                if choice.location.origin == Origin::System && system.is_none() {
                     return Err(Code::Denied);
                 }
                 Ok(Selection::Ordinary(choice.clone()))
@@ -232,6 +232,53 @@ mod tests {
         assert_eq!(select(&session, 5, rows[0].id, &record), Err(Code::Denied));
     }
 
+    #[test]
+    fn launcher_accepts_an_ordinary_boot_entry_without_terminal_authority() {
+        use sumi_bundle::catalogue::Location;
+        let terminal = Entry::parse(
+            Location::new(Origin::System, "Suzuri.app").unwrap(),
+            include_bytes!("../../suzuri/Suzuri.app/app.toml"),
+        )
+        .unwrap();
+        let other = Entry::parse(
+            Location::new(Origin::System, "Notes.app").unwrap(),
+            include_bytes!("../../sumi-bundle/fixtures/Notes.app/app.toml"),
+        )
+        .unwrap();
+        let r = Record {
+            installation: [4; 32],
+            id: terminal.manifest.application.id.clone(),
+            manifest: terminal.source,
+            code: [5; 32],
+        };
+        let mut book = crate::programs::Book::default();
+        let row = book
+            .refresh(vec![(&other, Some([6; 32]))])
+            .unwrap()
+            .remove(0);
+        let owner = Owner {
+            uid: 7,
+            app: 2,
+            pid: 3,
+        };
+        let mut route = Route::new(owner, Role::Launcher).unwrap();
+        let session = crate::Session::<()>::new(6, 7).unwrap();
+        let (_, selection) = session
+            .receive_program(
+                &mut route,
+                &book,
+                owner,
+                &Message::Open(1, row.id).encode().unwrap(),
+                Some((&terminal, &r)),
+            )
+            .unwrap();
+        let Selection::Ordinary(choice) = selection.unwrap() else {
+            panic!()
+        };
+        assert!(choice.matches(&other, [6; 32]));
+        assert!(!choice.matches(&terminal, r.code));
+        assert!(!choice.matches(&other, [7; 32]));
+    }
     #[test]
     fn panel_is_launch_only_and_issuer_checks_replay_and_peer() {
         let owner = Owner {

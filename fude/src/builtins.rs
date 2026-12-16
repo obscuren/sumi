@@ -395,8 +395,8 @@ where
 words_builtin!(
     AppCommand,
     "Control applications in the authorised desktop session.",
-    "app list --running | run NAME | activate NAME | quit NAME | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE",
-    "Use the bundle directory name with or without .app. Integers and true or false are typed. Prefix text with str= to force a string. Reset accepts overlay, geometry or desktop."
+    "app list --running | run NAME | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE",
+    "Use the bundle directory name with or without .app. Get the session instance ID from app list --running. Integers and true or false are typed. Prefix text with str= to force a string. Reset accepts overlay, geometry or desktop."
 );
 
 #[cfg(target_os = "sumi")]

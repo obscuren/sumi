@@ -156,6 +156,10 @@ impl Lease {
         bytes.extend_from_slice(text.as_bytes());
         self.update(&mut bytes, APPEARANCE, until)
     }
+    pub fn reopen(&self, until: u64) -> Result<(), Error> {
+        use sumi_proto::window::placement::REOPEN;
+        self.update(&mut self.binding.encode(Header::new(REOPEN)), REOPEN, until)
+    }
     pub fn placement(&self, until: u64) -> Result<crate::checkpoint::Placement, Error> {
         use sumi_proto::window::placement::{Placement, READ, SIZE};
         let mut req = self.binding.encode(Header::new(READ));

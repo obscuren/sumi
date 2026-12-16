@@ -291,3 +291,104 @@ fn retiring_with_unread_requests_closes_every_transfer() {
         assert_eq!(s.take(id), Some(Outcome::Lost));
     }
 }
+
+#[test]
+fn shared_admission_coalesces_but_never_retargets_a_live_request() {
+    use crate::launch::Destination::*;
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let p = profile();
+    let a = s
+        .admit(Bundle(p, None), Intent::Launch, 1, 100, 10)
+        .unwrap();
+    let b = s
+        .admit(Bundle(p, None), Intent::Launch, 2, 100, 11)
+        .unwrap();
+    assert_eq!(a.instance, b.instance);
+    assert!(a.startup.is_some() && b.startup.is_none());
+    assert_eq!(
+        s.admit(Live(a.instance), Intent::Reopen, 2, 100, 12),
+        Err(sumi_proto::app::control::ResultCode::Stale)
+    );
+    ready(&mut s, a.instance);
+    let c = s.admit(Live(a.instance), Intent::Quit, 4, 100, 12).unwrap();
+    for (t, intent) in [(a, Intent::New), (b, Intent::Reopen), (c, Intent::Quit)] {
+        let (packet, _) = s.next(a.instance, 5).unwrap();
+        assert_eq!(packet.event, Event::Deliver(intent));
+        assert_eq!(s.take(t.id), None);
+        accept(&mut s, t.instance, Event::Complete(Reply::Handled), t.id).unwrap();
+        assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Handled)));
+    }
+    s.retire(a.instance);
+    assert!(
+        s.admit(Live(a.instance), Intent::Reopen, 6, 100, 13)
+            .is_err()
+    );
+    assert_eq!(s.running().count(), 0);
+}
+
+#[test]
+fn shared_admission_respects_lock_targets_and_failed_starts() {
+    use crate::launch::Destination::*;
+    use sumi_proto::app::control::ResultCode as Code;
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let p = Profile {
+        multiple: true,
+        ..profile()
+    };
+    let start = |s: &mut Session<u64>| s.admit(Bundle(p, None), Intent::Launch, 1, 100, 0);
+    let a = start(&mut s).unwrap();
+    let b = start(&mut s).unwrap();
+    assert_ne!(a.instance, b.instance);
+    assert_eq!(
+        s.admit(Bundle(p, None), Intent::Reopen, 1, 100, 0),
+        Err(Code::Ambiguous)
+    );
+    let target = s
+        .admit(Bundle(p, Some(b.instance)), Intent::Reopen, 1, 100, 0)
+        .unwrap();
+    assert_eq!(target.instance, b.instance);
+    s.reject(a.instance, Outcome::Replied(Reply::Failed));
+    assert_eq!(s.take(a.id), Some(Outcome::Replied(Reply::Failed)));
+    ready(&mut s, b.instance);
+    s.next(b.instance, 3).unwrap();
+    s.retire(b.instance);
+    assert_eq!(s.take(b.id), Some(Outcome::Uncertain));
+    assert_eq!(s.take(target.id), Some(Outcome::Lost));
+    let failed = start(&mut s).unwrap();
+    assert_eq!(s.expire(STARTUP + 2), vec![failed.instance]);
+    assert_eq!(s.take(failed.id), Some(Outcome::Expired));
+    assert!(s.lock(true).is_empty());
+    assert_eq!(start(&mut s), Err(Code::Denied));
+}
+
+#[test]
+fn late_or_locked_acknowledgements_cannot_move_focus() {
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Launch, 0);
+    ready(&mut s, a.instance);
+    s.next(a.instance, 2).unwrap();
+    accept(&mut s, a.instance, Event::Complete(Reply::Handled), a.id).unwrap();
+    s.take(a.id);
+    for late in [true, false] {
+        let t = s.submit(profile(), None, Intent::Reopen, 4, 10, 0).unwrap();
+        s.next(t.instance, 5).unwrap();
+        assert!(!s.can_focus(t.id));
+        s.receive(
+            t.instance,
+            &stamp(),
+            Packet {
+                instance: t.instance,
+                request: t.id,
+                event: Event::Complete(Reply::Handled),
+            },
+            if late { 10 } else { 6 },
+        )
+        .unwrap();
+        assert_eq!(s.can_focus(t.id), !late);
+        assert!(s.lock(true).is_empty());
+        assert!(!s.can_focus(t.id));
+        s.take(t.id);
+        assert!(s.lock(false).is_empty());
+        assert!(!s.can_focus(t.id));
+    }
+}

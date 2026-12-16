@@ -74,16 +74,10 @@ impl Shell {
             control::OPEN => {
                 let q = Open::decode(packet, 0).map_err(|_| Error::Invalid)?;
                 self.next(q.serial)?;
-                let desk = d.desktop.as_ref().ok_or(Error::Invalid)?;
-                if deny || q.directory != desk.entry.location.directory || q.target != 0 {
+                if deny {
                     return reply(q.serial, Code::Denied);
                 }
-                // A terminal launch creates an independent session. No
-                // template, command or shell data can be supplied here.
-                if q.intent != Intent::Launch {
-                    return reply(q.serial, Code::Unsupported);
-                }
-                match d.open_terminal(None) {
+                match d.submit(q, None, Source::Fude) {
                     Ok(ticket) => {
                         self.pending = Some(ticket);
                         Ok(())
@@ -119,12 +113,15 @@ impl Shell {
                 let Some((id, p, ready)) = d
                     .broker
                     .running()
-                    .filter(|(id, p, _)| {
-                        p.installation == desk.record.installation && d.children.contains_key(id)
-                    })
+                    .filter(|(id, _, _)| d.children.contains_key(id))
                     .nth(index as usize)
                 else {
                     return reply(m.serial, Code::Stale);
+                };
+                let entry = if p.installation == desk.record.installation {
+                    &desk.entry
+                } else {
+                    d.access.entries.get(&id).ok_or(Error::Invalid)?
                 };
                 actions::send(
                     h,
@@ -132,7 +129,7 @@ impl Shell {
                         serial: m.serial,
                         target: id,
                         body: Body::Running {
-                            directory: desk.entry.location.directory.clone(),
+                            directory: entry.location.directory.clone(),
                             background: p.background,
                             ready,
                         },

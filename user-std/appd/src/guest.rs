@@ -34,6 +34,7 @@ impl Drop for Job {
 pub type Broker = Session<Option<OwnedHandle>>;
 use sumi_proto::app::action;
 pub enum Incoming {
+    Open(sumi_exchange::program::ApplicationOpen, OwnedHandle),
     Vote(sumi_proto::Stamp, sumi_proto::app::termination::Message),
     Lifecycle,
     Notice(sumi_exchange::notice::Message, OwnedHandle),
@@ -43,6 +44,7 @@ pub enum Incoming {
 }
 pub struct ChildJob {
     _lease: Option<Lease>,
+    reopen: std::cell::Cell<Option<u64>>,
     _job: Job,
     _runtime: Option<runtime::View>,
     child: Child,
@@ -219,6 +221,7 @@ impl ChildJob {
         }
         let this = Self {
             _lease: lease,
+            reopen: Default::default(),
             _job: job,
             _runtime: runtime,
             child,
@@ -269,6 +272,9 @@ impl ChildJob {
         }
         if let Some((p, t)) = broker.next(self.instance, clock_get()) {
             self.send(p, t)?;
+            use sumi_proto::app::{Event, Intent};
+            self.reopen
+                .set((p.event == Event::Deliver(Intent::Reopen)).then_some(p.request));
             Ok(true)
         } else {
             Ok(false)
@@ -333,6 +339,11 @@ impl ChildJob {
                 .map_err(|_| Error::Invalid)?;
             return Ok(Incoming::Vote(info.stamp, m));
         }
+        if bytes.starts_with(sumi_exchange::program::ApplicationOpen::PREFIX) {
+            let request = sumi_exchange::program::ApplicationOpen::decode(bytes)
+                .map_err(|_| Error::Invalid)?;
+            return Ok(Incoming::Open(request, doc.ok_or(Error::Invalid)?));
+        }
         if bytes.starts_with(b"SN01") {
             let m = sumi_exchange::notice::Message::decode(bytes).map_err(|_| Error::Invalid)?;
             return Ok(Incoming::Notice(m, doc.ok_or(Error::Invalid)?));
@@ -360,6 +371,15 @@ impl ChildJob {
         broker
             .receive(self.instance, &info.stamp, p, clock_get())
             .map_err(|_| Error::AccessDenied)?;
+        // Only a matching, authenticated completion may request focus.
+        // Headless clients and apps with no mapped surface have no focus target.
+        if self.reopen.get() == Some(p.request)
+            && broker.can_focus(p.request)
+            && let Some(lease) = &self._lease
+        {
+            self.reopen.set(None);
+            let _ = lease.reopen(sumi_rt::deadline_after(500_000_000));
+        }
         Ok(Incoming::Lifecycle)
     }
     #[cfg(feature = "desktop-tests")]

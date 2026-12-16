@@ -787,12 +787,21 @@ pub(super) fn check(
                 text: "size=320x200 serial=1",
             },
             Pause(200),
+            // Map asks appd to open Notes from an unmodified Enter press.
+            Monitor("sendkey ret"),
+            // Notes handles New without presenting a frame. Map validates
+            // the reply and rejects replay before processing the next key.
+            Pause(500),
             Monitor("sendkey j"),
             Expect {
                 tag: "dispd",
                 text: "protected review shown",
             },
             Monitor("sendkey o"),
+            Expect {
+                tag: "appd",
+                text: "application open handled and replay denied",
+            },
             Expect {
                 tag: "appd",
                 text: "optional geometry accepted and gesture replay refused",

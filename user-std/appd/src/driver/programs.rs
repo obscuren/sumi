@@ -49,13 +49,7 @@ impl Launcher {
                     .supported(&["geometry", "overlay", "desktop"])
                     .is_ok()
                 {
-                    if origin == Origin::System {
-                        sumi_bundle::guest::pin_boot(root, e, 8 << 20, until)
-                    } else {
-                        pin(root, view, e, 8 << 20, until)
-                    }
-                    .ok()
-                    .map(|s| s.digest())
+                    pin(root, view, e, 8 << 20, until).ok().map(|s| s.digest())
                 } else {
                     None
                 };
@@ -153,7 +147,7 @@ impl Driver {
                         directory: &choice.location.directory,
                         intent: Intent::Launch,
                     };
-                    self.submit(open, None, None, Some(&choice))
+                    self.submit(open, None, Source::Launcher(&choice))
                 };
                 match ticket {
                     Ok(t) => self.program_ticket = Some((t.id, serial, t.instance.serial)),

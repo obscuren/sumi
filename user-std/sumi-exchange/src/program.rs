@@ -218,3 +218,87 @@ mod tests {
         assert!(Message::List(1, vec![bad]).encode().is_err());
     }
 }
+
+/// A child may request one ordinary launch with a consumed Open gesture.
+/// The one transferred endpoint is reserved for the asynchronous result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationOpen {
+    pub epoch: u64,
+    pub serial: u64,
+    pub directory: String,
+}
+impl ApplicationOpen {
+    pub const PREFIX: &'static [u8; 4] = b"SO01";
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        use sumi_proto::app::{
+            Intent,
+            control::{Open, SIZE},
+        };
+        if self.epoch == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut bytes = vec![0; 12 + SIZE];
+        bytes[..4].copy_from_slice(Self::PREFIX);
+        bytes[4..12].copy_from_slice(&self.epoch.to_le_bytes());
+        let n = Open {
+            serial: self.serial,
+            directory: &self.directory,
+            target: 0,
+            intent: Intent::Launch,
+        }
+        .encode(&mut bytes[12..])
+        .map_err(|_| Error::Invalid)?;
+        bytes.truncate(12 + n);
+        Ok(bytes)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        use sumi_proto::app::{Intent, control::Open};
+        let mut body = bytes.strip_prefix(Self::PREFIX).ok_or(Error::Invalid)?;
+        let epoch = u64::from_le_bytes(read(&mut body)?);
+        let q = Open::decode(body, 0).map_err(|_| Error::Invalid)?;
+        if epoch == 0 || q.target != 0 || q.intent != Intent::Launch {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            epoch,
+            serial: q.serial,
+            directory: q.directory.to_owned(),
+        })
+    }
+}
+#[cfg(test)]
+#[test]
+fn application_open_has_no_target_commands_or_issuer_operations() {
+    use sumi_proto::app::{
+        Intent,
+        control::{Open, SIZE},
+    };
+    let q = ApplicationOpen {
+        epoch: 3,
+        serial: 4,
+        directory: "Notes.app".into(),
+    };
+    let raw = q.encode().unwrap();
+    assert_eq!(ApplicationOpen::decode(&raw), Ok(q));
+    for n in 0..raw.len() {
+        assert!(ApplicationOpen::decode(&raw[..n]).is_err());
+    }
+    for (intent, target) in [
+        (Intent::Quit, 0),
+        (Intent::Login, 0),
+        (Intent::Launch, 7),
+        (Intent::Reopen, 0),
+    ] {
+        let mut bad = raw[..12].to_vec();
+        bad.resize(12 + SIZE, 0);
+        let n = Open {
+            intent,
+            target,
+            serial: 4,
+            directory: "Notes.app",
+        }
+        .encode(&mut bad[12..])
+        .unwrap();
+        assert!(ApplicationOpen::decode(&bad[..12 + n]).is_err());
+    }
+}

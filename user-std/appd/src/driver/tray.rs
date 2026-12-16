@@ -144,20 +144,13 @@ impl Driver {
         if self.tray.pending.len() < 8
             && let Some(i) = self.tray.entries.resolve(token)
         {
-            let found = self
-                .broker
-                .running()
-                .find(|(k, _, ready)| *ready && *k == i);
-            if let Some((_, profile, _)) = found
-                && let Ok(t) = self.broker.submit(
-                    profile,
-                    Some(i),
-                    intent,
-                    clock_get(),
-                    deadline_after(STARTUP),
-                    None,
-                )
-            {
+            if let Ok(t) = self.broker.admit(
+                Destination::Live(i),
+                intent,
+                clock_get(),
+                deadline_after(STARTUP),
+                None,
+            ) {
                 self.tray.pending.insert(t.id);
             }
         }

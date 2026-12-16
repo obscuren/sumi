@@ -128,7 +128,7 @@ changes. Neither integration was built in this milestone.
   verification and loading. Assert original pinned bytes or refusal,
   including missing libraries, unsafe links, unapproved late loads and
   storage loss. Record the actual runtime identity on both architectures.
-- [ ] **A2 Shared broker.** Extract resolution and admission from
+- [x] **A2 Shared broker.** Extract resolution and admission from
   `appd/src/driver/desktop.rs` and `desktop/commands.rs`. Route the
   launcher, Fude and authorised app requests through one operation.
   Reuse `programs.rs` choices and instance tickets. Test simultaneous
@@ -197,6 +197,62 @@ The guest test calls the same command binding as the job launcher.
 Authenticated user entry points remain for A2 and A5. No GPU or KuraFS
 branch was merged. The disposable storage check simulates a lost channel,
 with live pool removal and remount still due at integration.
+
+### A2 · Shared broker, 16 December 2026
+
+Changes after `be9a176f` on `codex/phase9-11`. Named requests use
+`appd/src/driver/launch.rs` to resolve the session catalogue, verify
+the pinned code and check the installation before reserving a ticket.
+`appd/src/launch.rs` admits verified bundles and requests against live
+instances. Tray and notification operations cannot restart a retired
+owner. A direct ELF keeps the separate child identity from its issuer.
+Only the verified system terminal receives a shell subtree, drafts or
+a direct issuer. Restore and the fixed panel shortcut stay private.
+
+Fude accepts `app activate NAME --instance ID` and
+`app quit NAME --instance ID`. Use the instance number from
+`app list --running` to distinguish instances. Without a target, a
+request matching multiple live instances returns `Ambiguous`.
+A plain `app run NAME` starts another instance for a multi-instance
+bundle. Single-instance requests share one start and queue until Ready.
+
+The Rust lifecycle connection's `open_application(gesture, directory)`
+returns a waitable result. Keep dispatching lifecycle events while waiting.
+The authenticated calling process must be ready and ordinary. Windowd
+consumes one current Open gesture on that process's focused window. The
+request can only launch an ordinary bundle. It cannot nominate an instance,
+pass a command, restore a session or terminate another app. The broker
+checks the target's normal permissions. A handled Reopen uses the target
+lease to activate its window or modal child. A late reply cannot move
+focus. Missing surfaces on headless clients have no focus target.
+
+Host verification passed 731 tests. The focused user-std command below
+also included `-p sumi-exchange -p suzuri` (261). Ran
+`cargo test -p xtask -p sumi-proto -p sumi-config` (466) and
+`cargo test --manifest-path fude/Cargo.toml application::tests` (4).
+Clippy passed for the appd, sumi-app, sumi-exchange and windowd host
+libraries and tests. The checks include cold-start coalescing, explicit
+targets, lock, expired readiness, failed startup, lost and uncertain
+delivery, quit, minimized window restoration and late acknowledgements.
+
+The headless desktop and login walkthroughs below passed on both
+AArch64 and x86_64. The desktop probe verified its exact startup handle
+list and confined filesystem. Map opened Notes with Enter and a repeated
+request using the same gesture was denied. An earlier runner waited for
+a second rendered frame and timed out. Notes handles the intent without
+drawing, so the runner now checks the reply and rejection directly.
+Both runs also reported launcher cold start and Reopen after replacement.
+The login tests exercised Fude launching Suzuri and ended with empty
+session jobs. Explicit instance arguments were exercised in host tests.
+
+Both doctor checks passed. QEMU 9.1.0, TCG, four CPUs, 512 MiB and the
+boot display were used with disposable accounts and disks. The x86_64
+terminal walkthrough covered the fixed shortcut route, reviewed drafts,
+direct sibling identity and independent cleanup. Doom itself was skipped
+because the optional engine source and WAD were absent. The authenticated
+ordinary reference bundle through both user entry points remains A5.
+The GPU branch at `51316725` also edits the desktop runner in a separate
+section. No GPU or KuraFS branch was merged.
 
 ## B · Install, remove and refresh
 
@@ -341,5 +397,6 @@ Record optional Doom configuration and accelerator availability. Use the
 | --- | --- | --- | --- |
 | 0.1 | 110f390e · AArch64 | Baseline above, recorded in ca5d7b2f | Pass |
 | 0.2 | This change · AArch64 and x86_64 | Paired measurements and fault check above | Pass |
-| A–J | Pending | Add a row per check as work lands | Planned |
 | A1 | This change · AArch64 and x86_64 | 646 host tests and both headless terminal walkthroughs including verified runtime checks | Pass |
+| A2 | This change · AArch64 and x86_64 | 731 host tests, desktop and login on both guests, x86_64 terminal | Pass, optional Doom unavailable |
+| A3–J | Pending | Add a row per check as work lands | Planned |
