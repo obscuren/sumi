@@ -79,8 +79,15 @@ networking, and local intelligence.
 
 ## Design mockups
 
-These are designs for features in development or planned for later.
-Select an image to see it at full size.
+**[Try the interactive mockups in your browser](https://obscuren.github.io/sumi/)**
+
+Open [Kokoro](https://obscuren.github.io/sumi/21-kokoro-desktop.html#chat)
+to explore a Rust build error. Drag the desktop edge, pop out the conversation,
+or [draw your own assistant seal](https://obscuren.github.io/sumi/22-kokoro-settings.html).
+You can also [try Sumi Edit](https://obscuren.github.io/sumi/18-editor.html#project).
+
+These are design studies. Replies and builds are simulated. Select a preview
+below to see the full-size image.
 
 | Browsing earlier versions in Files | Asking Kokoro about a build error |
 | --- | --- |
@@ -93,9 +100,8 @@ Select an image to see it at full size.
 [floating]: docs/superpowers/specs/2026-12-06-desktop-mockups/png/21-kokoro-personal-popout.png
 [settings]: docs/superpowers/specs/2026-12-06-desktop-mockups/png/22-kokoro-personal.png
 
-Try the [interactive Kokoro mockup](docs/superpowers/specs/2026-12-06-desktop-mockups/21-kokoro-desktop.html)
-by opening the HTML file locally in a browser. Its replies and build
-output are simulated.
+To explore offline, open the [mockup gallery](docs/superpowers/specs/2026-12-06-desktop-mockups/index.html)
+from a local checkout.
 
 ## Try Sumi
 

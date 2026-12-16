@@ -1,0 +1,47 @@
+name: Publish Sumi mockups
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/superpowers/specs/2026-12-06-desktop-mockups/**
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/superpowers/specs/2026-12-06-desktop-mockups
+      - name: Collect static mockups
+        working-directory: docs/superpowers/specs/2026-12-06-desktop-mockups
+        run: |
+          site="$RUNNER_TEMP/site"
+          mkdir -p "$site/fonts" "$site/logo" "$site/png"
+          cp *.html *.css *.js "$site/"
+          cp fonts/*.ttf fonts/*.txt "$site/fonts/"
+          cp logo/*.svg "$site/logo/"
+          cp png/*.png "$site/png/"
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/site
+      - id: deployment
+        uses: actions/deploy-pages@v4
