@@ -249,6 +249,37 @@ mismatched receipts, changed and secret selections, refused publication,
 disconnect, logout, suspension and rebind. Live process death during
 publication remains open.
 
+### Follow-up to 0365034c
+
+The revised drag publication fixture passed `applications-check` on
+both targets (`publish-{arm,x}.log`). Both `drag-confirmed.png` captures
+show the two retained samples and the removal receipt. The previous
+counter-only runs remain evidence for message order.
+
+**B2, D1 and G.** The 8 GiB application fixture now uses two more boots
+of the same isolated disk. Both early runs (`rights-{arm,x}.log`) passed.
+The third boot adds essential geometry and desktop requests to the
+user-installed dynamic Glaze manifest. Deny records both scopes.
+A second launch fails with no new review. After resetting both scopes,
+Remember permits both. Fude checks the remembered and live columns,
+resets geometry during execution and checks that only desktop remains.
+After clean logout, the fourth boot verifies that decision before
+launch. The prompt asks only for geometry. After remembering it,
+a manifest change and refresh invalidate both grants even with the
+same path and executable. The last prompt asks for both scopes and
+Allow once launches Glaze. Both sessions drain their jobs.
+
+Fude host tests exercise those six permission rows and reject stale
+replies, missing and ambiguous targets and an unterminated list before
+reset. A simulated missing end marker previously allowed the reset.
+The client now uses the registry capacity and requires an explicit
+end marker. The first guest runs preceded this defensive check.
+The updated host suite passed 935 tests (`revoke-host.log`) with the
+external SDK test excluded. Strict lint passed in `revoke-lint.log`.
+Still inject replacement during consent, storage failures and concurrent
+user changes. The live column records broker grants and does not by
+itself demonstrate observer isolation.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -385,7 +416,7 @@ release pass.
 | G1 | Shell and launcher | Independent tiler and shell role death |
 | G2 | Endpoint death and cleanup | Forgery and stale desktop IDs across restart |
 | G3 | Live overlay revocation | Installed geometry-only client privacy |
-| G4 | Protected review | Replacement, relogin and quiet denial matrix |
+| G4 | Grouped denial, scoped reset, reboot and replacement | Replacement during review and storage faults |
 | G5 | Scoped single-file open and copy | Sibling escape and remembered access replacement |
 | G6 | Login, lock and administration | Competing capture, input and clipboard clients |
 | G7 | Pressure, occlusion and readmission | Concurrent writes, storms and queue exhaustion |

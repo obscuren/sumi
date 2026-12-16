@@ -2,6 +2,8 @@
 use crate::{MONITOR_SOCKET, boot_files, guest::Guest, image, kura, qemu, std_toolchain};
 use std::{fs, path::Path, time::Duration};
 
+mod policy;
+
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
     ENABLED.get().is_some()
@@ -841,10 +843,6 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     if !editor && memory == crate::desktop_memory::Memory::EightGiB {
         // A fresh job and the same disk. The system installation survived
         // removal of the identically named home installation.
-        let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
-        reboot
-            .arg("-monitor")
-            .arg(format!("unix:{},server,nowait", monitor.display()));
         let received = shot("rich-received");
         let reply = shot("plain-received");
         let verified = shot("rich-verified");
@@ -1022,19 +1020,28 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 text: "desktop session 1 ended, job empty",
             },
         ]);
-        qemu::run_until(
-            reboot,
-            &relay,
-            &crate::fail_on(&[
-                ("windowd", "desktop stopped"),
-                ("logind", "desktop broker disconnected"),
-                ("init", "appd crashed"),
-            ]),
-            false,
-            Duration::from_secs(85),
-            Some(&monitor),
-            &qemu::Console::live(),
-        )?;
+        let (denied, live) = (shot("policy-denied"), shot("policy-live"));
+        let (saved, replaced) = (shot("policy-saved"), shot("policy-replaced"));
+        let [review, restore] = policy::steps(&denied, &live, &saved, &replaced);
+        for (steps, timeout) in [(relay, 85), (review, 120), (restore, 120)] {
+            let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
+            reboot
+                .arg("-monitor")
+                .arg(format!("unix:{},server,nowait", monitor.display()));
+            qemu::run_until(
+                reboot,
+                &steps,
+                &crate::fail_on(&[
+                    ("windowd", "desktop stopped"),
+                    ("logind", "desktop broker disconnected"),
+                    ("init", "appd crashed"),
+                ]),
+                false,
+                Duration::from_secs(timeout),
+                Some(&monitor),
+                &qemu::Console::live(),
+            )?;
+        }
     }
     kura::check_sys_files(&disk, &sys)
 }
