@@ -72,6 +72,10 @@ pub(crate) fn check(
             tag: "appd",
             text: "first Suzuri ready",
         },
+        Seen {
+            tag: "appd",
+            text: "bound runtime passed",
+        },
         Pause(350),
         Type("echo one > /tmp/first\n"),
         Expect {

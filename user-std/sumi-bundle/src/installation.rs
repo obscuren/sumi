@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     catalogue::{Entry, Location, MAX_ENTRIES, Origin},
-    code::{CodeSet, Digest, Frozen},
+    code::{Bound, CodeSet, Digest, Frozen},
 };
 use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +133,18 @@ impl Registry {
         moved.manifest = entry.source;
         self.records.insert(entry.location.clone(), moved);
         Ok(())
+    }
+    pub fn launch_bound<F: Frozen>(
+        &self,
+        at: &Location,
+        expected: &Record,
+        set: CodeSet<F>,
+    ) -> Result<Bound<F>> {
+        let live = self.get(at).ok_or(Error::Missing)?;
+        if live != expected {
+            return Err(Error::Changed);
+        }
+        set.into_bound(live.manifest, live.code)
     }
     pub fn launch_static<F: Frozen>(
         &self,

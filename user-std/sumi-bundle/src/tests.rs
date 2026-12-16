@@ -148,7 +148,11 @@ fn elf(tag: u8) -> Box<[u8]> {
 fn approval_is_bound_to_the_actual_frozen_executable_and_library_set() {
     let n = notes();
     let exe = || ("bin/notes".to_owned(), elf(1));
-    let lib = |v| ("lib/draw.so".to_owned(), elf(v));
+    let lib = |v| {
+        let mut b = elf(v);
+        b[16] = 3;
+        ("lib/draw.so".to_owned(), b)
+    };
     let ready = CodeSet::verify(&n, [exe()]).unwrap();
     let digest = ready.digest();
     assert_eq!(ready.into_static(n.source, digest).unwrap()[512], 1);
@@ -260,3 +264,5 @@ fn essential_unknown_blocks_launch_optional_unknown_stays_unavailable() {
             .is_err()
     );
 }
+
+mod runtime;

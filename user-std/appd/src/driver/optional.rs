@@ -29,8 +29,8 @@ fn answer(i: Instance, q: Request, h: OwnedHandle, result: Code) {
         let _ = channel_write(raw(&h), &b[..n], &[]);
     }
 }
-fn current(root: Handle, e: &Entry, check: &Check) -> bool {
-    pin_static(root, e, 8 << 20, deadline_after(STARTUP))
+fn current(root: Handle, view: Handle, e: &Entry, check: &Check) -> bool {
+    pin(root, view, e, 8 << 20, deadline_after(STARTUP))
         .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest)
 }
 impl Driver {
@@ -96,7 +96,7 @@ impl Driver {
             requested,
             interactive: true,
         };
-        if !current(self.root, entry, &check) {
+        if !current(self.root, self.view, entry, &check) {
             return Err(Code::Stale);
         }
         match self.access.policy.check(check.clone(), clock_get()) {
@@ -184,7 +184,7 @@ impl Driver {
             .access
             .entries
             .get(&i)
-            .is_some_and(|e| current(self.root, e, &check))
+            .is_some_and(|e| current(self.root, self.view, e, &check))
         {
             match self
                 .access

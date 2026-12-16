@@ -432,6 +432,15 @@ impl Server {
         self.watch(key, handler);
     }
 
+    /// Close all server-owned channels when a short-lived service stops.
+    /// The caller still owns the port.
+    pub fn shutdown(mut self, handler: &mut impl Handler) {
+        self.drop_end(None, handler);
+        while let Some(&key) = self.conns.keys().next() {
+            self.drop_end(Some(key), handler);
+        }
+    }
+
     /// Closes `outgoing` (`None`) or the connection `from`, telling the handler.
     fn drop_end(&mut self, from: Option<u64>, handler: &mut impl Handler) {
         self.released = true;

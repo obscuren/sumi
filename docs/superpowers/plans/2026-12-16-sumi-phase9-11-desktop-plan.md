@@ -120,7 +120,7 @@ changes. Neither integration was built in this milestone.
 
 ## A · Launch an ordinary Rust application
 
-- [ ] **A1 Static and dynamic verification.** Extend `sumi-bundle/src/{code,guest,installation}.rs`
+- [x] **A1 Static and dynamic verification.** Extend `sumi-bundle/src/{code,guest,installation}.rs`
   and the loader handoff. Keep the existing static extraction strict.
   Add a distinct bound executable and library view. Exercise static ELF,
   sealed-runtime dynamic ELF and a private transitive library. Substitute
@@ -153,6 +153,50 @@ changes. Neither integration was built in this milestone.
   fixture for A. Compare lifecycle traces with the low-level C and direct
   clients. Confirm no hardcoded sample identity or per-app launch branch.
   B repeats without changing the image.
+
+### A1 · Verified runtime evidence, 16 December 2026
+
+On top of `81ed6f50`, the broker reopens the reviewed directory and
+pins each executable object. The installation digest covers the main
+file, the exact Sumi interpreter and each transitive dependency under
+its resolved origin. Musl's built-in aliases use the interpreter.
+Other names search bundle `lib/` first and sealed `/sys/lib/` only on
+absence. A failed snapshot, invalid name, RPATH or RUNPATH refuses the
+launch. An inventory alone cannot authorize a dynamic launch.
+
+A marked dynamic child gets a per-job read-only view serving the search
+path and approved snapshots. It uses one broker worker thread with a
+128 KiB stack and at most 16 open files per view. The broker stops it on
+job cleanup. Static programs and the privileged Suzuri bootstrap retain
+their existing launch rules. Measure concurrent worker cost during C.
+
+The terminal guest builds short C fixtures with Sumi's TCC. These exercise
+the dynamic ABI independently of the Rust reference app planned for A5.
+The static and system-runtime fixtures returned 21. The private chain
+returned 42 after the leaf was renamed and replaced, and the direct
+library and executable overwritten. A fresh check refused the missing
+leaf, the valid replacement under the old approval, and a disconnected
+directory. A late load of the renamed file failed even with the bundle
+library path in the environment. The interpreter is sealed in the guest.
+Host tests substitute its bytes and each other object independently.
+
+| Guest | Interpreter | BLAKE3 of the pinned bytes |
+| --- | --- | --- |
+| AArch64 | `/sys/lib/ld-musl-aarch64.so.1` | `6389ac631aaf8c48f345173240b5e794d20df06e53c0ab7304509106eb9c5b8d` |
+| x86_64 | `/sys/lib/ld-musl-x86_64.so.1` | `cb05841d5d9f2a8bb9b5d2f819e6866152de1a9a44839c43182ef5e4c603b1ce` |
+
+Ran `cargo xtask desktop --terminal --headless` with each explicit
+`--arch` from the command list below on four virtual CPUs, TCG, 512 MiB
+and the boot display. The focused user-std command passed 226 tests.
+`cargo test -p sumi-elf -p xtask -p sumi-config` passed 419 tests.
+`cargo test -p sumi-kurafs --lib names_are_checked` passed the simulated
+disk check including refusal to create a symbolic link. Clippy passed
+for the host libraries and tests of appd and sumi-bundle.
+
+The guest test calls the same command binding as the job launcher.
+Authenticated user entry points remain for A2 and A5. No GPU or KuraFS
+branch was merged. The disposable storage check simulates a lost channel,
+with live pool removal and remount still due at integration.
 
 ## B · Install, remove and refresh
 
@@ -298,3 +342,4 @@ Record optional Doom configuration and accelerator availability. Use the
 | 0.1 | 110f390e · AArch64 | Baseline above, recorded in ca5d7b2f | Pass |
 | 0.2 | This change · AArch64 and x86_64 | Paired measurements and fault check above | Pass |
 | A–J | Pending | Add a row per check as work lands | Planned |
+| A1 | This change · AArch64 and x86_64 | 646 host tests and both headless terminal walkthroughs including verified runtime checks | Pass |

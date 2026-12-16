@@ -8,7 +8,8 @@ use std::os::sumi::{
 };
 use std::process::{Child, Command, Stdio};
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
-use sumi_bundle::guest::Program;
+use sumi_bundle::{code::Bound, guest::Program};
+pub(crate) mod runtime;
 use sumi_proto::app::{Instance, Packet, SIZE};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
@@ -43,6 +44,7 @@ pub enum Incoming {
 pub struct ChildJob {
     _lease: Option<Lease>,
     _job: Job,
+    _runtime: Option<runtime::View>,
     child: Child,
     channel: OwnedHandle,
     pub instance: Instance,
@@ -65,7 +67,7 @@ pub struct Terminal {
 impl ChildJob {
     pub fn start(
         parent: Handle,
-        program: Program,
+        program: impl Into<Bound<Program>>,
         name: &str,
         view: OwnedHandle,
         window_view: Option<(Handle, u16)>,
@@ -104,7 +106,7 @@ impl ChildJob {
     }
     pub fn spawn(
         parent: Handle,
-        program: Program,
+        program: impl Into<Bound<Program>>,
         name: &str,
         view: OwnedHandle,
         window_view: Option<(Handle, u16)>,
@@ -137,10 +139,9 @@ impl ChildJob {
         let j = raw(&job.0);
         let (local, remote) = channel_create()?;
         let (channel, peer) = (own(local), own(remote));
-        let (image, len) = program.into_parts();
         let mut cmd = Command::new(name);
-        cmd.frozen_program(image, len)
-            .current_dir("/")
+        let runtime = runtime::bind(&mut cmd, program.into())?;
+        cmd.current_dir("/")
             .env_clear()
             .session(None)
             .terminal(0)
@@ -219,6 +220,7 @@ impl ChildJob {
         let this = Self {
             _lease: lease,
             _job: job,
+            _runtime: runtime,
             child,
             channel,
             instance: ticket.instance,

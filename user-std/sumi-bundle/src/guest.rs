@@ -141,13 +141,26 @@ fn pin_from(
     until: u64,
     boot: bool,
 ) -> Result<CodeSet<Program>> {
+    let dir = reviewed(root, e, until)?;
+    let main = e.manifest.application.executable.clone();
+    let program = snapshot(raw(&dir), &main, limit, until, boot)?;
+    let code = CodeSet::verify(e, [(main, program)])?;
+    if code.requires_loader() {
+        return Err(Error::Unsupported("sealed runtime".into()));
+    }
+    Ok(code)
+}
+
+fn reviewed(root: Handle, e: &Entry, until: u64) -> Result<OwnedHandle> {
     let dir = open(root, &e.location.directory, kind::DIR, until)?;
     let current = Entry::parse(e.location.clone(), &manifest(&dir, until)?)?;
     if current.source != e.source {
         return Err(Error::Changed);
     }
-    let main = current.manifest.application.executable.clone();
-    let f = open(raw(&dir), &main, kind::FILE, until)?;
+    Ok(dir)
+}
+fn snapshot(dir: Handle, name: &str, limit: u64, until: u64, boot: bool) -> Result<Program> {
+    let f = open(dir, name, kind::FILE, until)?;
     let size = file::stat(raw(&f), until).map_err(|_| Error::Unavailable)?;
     if size == 0 || size > limit.min(MAX_CODE_BYTES) {
         return Err(Error::Limit);
@@ -166,14 +179,53 @@ fn pin_from(
     } else {
         let (vm, len) =
             file::get_snapshot(raw(&f), quota, until).map_err(|_| Error::Unavailable)?;
-        (own(vm.ok_or(Error::Missing)?), len)
+        // An existing private file without a usable snapshot is not an
+        // absent name. Never retry that case against the system image.
+        (own(vm.ok_or(Error::Unavailable)?), len)
     };
     if size != len {
         return Err(Error::Changed);
     }
-    let code = CodeSet::verify(&current, [(main, Program { vmo, len })])?;
-    if code.requires_loader() {
-        return Err(Error::Unsupported("sealed runtime".into()));
-    }
-    Ok(code)
+    Ok(Program { vmo, len })
+}
+
+/// Pin the main file and every executable mapping before authorizing a
+/// launch. The child never gets the broker's system or bundle directory.
+pub fn pin(
+    root: Handle,
+    view: Handle,
+    e: &Entry,
+    limit: u64,
+    until: u64,
+) -> Result<CodeSet<Program>> {
+    let dir = reviewed(root, e, until)?;
+    let main = snapshot(
+        raw(&dir),
+        &e.manifest.application.executable,
+        limit,
+        until,
+        false,
+    )?;
+    CodeSet::resolve(e, main, |path| {
+        if !path.starts_with("/sys/lib/") {
+            return snapshot(raw(&dir), path, limit, until, false);
+        }
+        let (h, k) = ns::open(view, path, 0, until).map_err(|status| {
+            if status == sumi_proto::NOT_FOUND {
+                Error::Missing
+            } else {
+                Error::Unavailable
+            }
+        })?;
+        let file = own(h);
+        if k != kind::FILE {
+            return Err(Error::Invalid("runtime file"));
+        }
+        let (vmo, len) = file::get_slice(raw(&file), until).map_err(|_| Error::Unavailable)?;
+        let vmo = own(vmo.ok_or(Error::Missing)?);
+        if len == 0 || len > MAX_CODE_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(Program { vmo, len })
+    })
 }

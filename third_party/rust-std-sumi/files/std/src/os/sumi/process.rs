@@ -17,6 +17,11 @@ pub impl(self) trait CommandExt {
     /// need a separately verified loader and are refused here.
     fn frozen_program(&mut self, snapshot: OwnedHandle, len: u64) -> &mut process::Command;
 
+    /// Pairs a frozen dynamic program with its verified Sumi interpreter.
+    /// Call after frozen_program. Supply a restricted "sys" handle for each
+    /// spawn. This marks the child secure and disables ambient loader lookup.
+    fn frozen_interpreter(&mut self, snapshot: OwnedHandle, len: u64) -> &mut process::Command;
+
     /// Gives the child `handle` under `name` (at most 32 bytes; not a name the command already
     /// gives: `ctl`, `fd:0`–`fd:2` as its `Stdio` say, or the spawn fails with
     /// `InvalidInput`). `ns` is allowed: it replaces the fresh connection to this process's
@@ -74,6 +79,11 @@ pub impl(self) trait CommandExt {
 impl CommandExt for process::Command {
     fn frozen_program(&mut self, snapshot: OwnedHandle, len: u64) -> &mut process::Command {
         self.as_inner_mut().set_frozen_program(snapshot.into_inner(), len);
+        self
+    }
+
+    fn frozen_interpreter(&mut self, snapshot: OwnedHandle, len: u64) -> &mut process::Command {
+        self.as_inner_mut().set_frozen_interpreter(snapshot.into_inner(), len);
         self
     }
 

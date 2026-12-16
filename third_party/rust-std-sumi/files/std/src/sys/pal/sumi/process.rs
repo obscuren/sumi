@@ -101,6 +101,7 @@ use crate::{fmt, io, mem};
 
 pub struct Command {
     program: OsString,
+    interpreter: Option<(OwnedHandle, u64)>,
     frozen: Option<(OwnedHandle, u64)>,
     args: Vec<OsString>,
     env: CommandEnv,
@@ -146,6 +147,7 @@ impl Command {
         Command {
             program: program.to_owned(),
             frozen: None,
+            interpreter: None,
             args: vec![program.to_owned()],
             env: Default::default(),
             cwd: None,
@@ -169,6 +171,12 @@ impl Command {
 
     pub fn set_frozen_program(&mut self, snapshot: OwnedHandle, len: u64) {
         self.frozen = Some((snapshot, len));
+        self.interpreter = None;
+    }
+
+    pub fn set_frozen_interpreter(&mut self, snapshot: OwnedHandle, len: u64) {
+        self.interpreter = Some((snapshot, len));
+        self.secure = true;
     }
 
     /// Marks the child's start (`std::os::sumi::process::CommandExt::secure`).
@@ -282,6 +290,11 @@ impl Command {
                 ));
             }
         };
+        if self.interpreter.is_some()
+            && (self.frozen.is_none() || !self.handles.iter().any(|(key, _)| key == b"sys"))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing bound runtime"));
+        }
         let env = self.env.capture();
         let (path, elf, file_len) = if let Some((snapshot, len)) = &self.frozen {
             let raw = sumi_sys::handle_duplicate(snapshot.sys(), VMO_FROZEN_RIGHTS).map_err(error)?;
@@ -301,13 +314,13 @@ impl Command {
             Some(Err(why)) => (Some(why), None),
             Some(Ok(head)) => match sumi_elf::parse_headers(&head, file_len) {
                 Err(why) => (Some(why), None),
-                Ok(image) if self.frozen.is_some() && image.interp => {
+                Ok(image) if self.frozen.is_some() && image.interp && self.interpreter.is_none() => {
                     return Err(io::const_error!(
                         io::ErrorKind::Unsupported,
                         "frozen program requires a verified interpreter",
                     ));
                 }
-                Ok(image) => match linker(&elf, &head, file_len, name)? {
+                Ok(image) => match linker(&elf, &head, file_len, name, self.interpreter.as_ref())? {
                     None => (None, None),
                     Some((interp, len)) => {
                         let refusal = if image.headers_vaddr.is_none() {
@@ -686,6 +699,7 @@ fn linker(
     head: &[u8],
     file_len: u64,
     name: &str,
+    pinned: Option<&(OwnedHandle, u64)>,
 ) -> io::Result<Option<(OwnedHandle, u64)>> {
     let (offset, len) = match sumi_elf::interp_range(head, file_len) {
         Ok(None) => return Ok(None),
@@ -707,6 +721,10 @@ fn linker(
                 named.escape_ascii()
             ),
         ));
+    }
+    if let Some((snapshot, len)) = pinned {
+        let handle = sumi_sys::handle_duplicate(snapshot.sys(), VMO_FROZEN_RIGHTS).map_err(error)?;
+        return Ok(Some((OwnedHandle::from_raw(handle.0), *len)));
     }
     let unusable = |e: io::Error| {
         io::Error::new(

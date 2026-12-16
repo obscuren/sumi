@@ -12,7 +12,7 @@ pub(super) const KEY: u64 = 1 << 63;
 pub(super) struct Pending {
     pub(super) ticket: Ticket,
     entry: Entry,
-    program: Program,
+    program: sumi_bundle::code::Bound<Program>,
     id: Review,
     prompt: Prompt,
     check: Check,
@@ -117,7 +117,7 @@ impl Driver {
         &mut self,
         ticket: Ticket,
         entry: Entry,
-        program: Program,
+        program: sumi_bundle::code::Bound<Program>,
         intent: Intent,
     ) -> Result<(), Error> {
         let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;
@@ -202,8 +202,14 @@ impl Driver {
             Ok(wire::Choice::Deny) => Choice::Deny,
             _ => Choice::Cancel,
         };
-        let current = pin_static(self.root, &entry, 8 << 20, deadline_after(STARTUP))
-            .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest);
+        let current = pin(
+            self.root,
+            self.view,
+            &entry,
+            8 << 20,
+            deadline_after(STARTUP),
+        )
+        .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest);
         let mut result = Outcome::Cancelled;
         if current {
             let response = self
@@ -238,7 +244,7 @@ impl Driver {
         &mut self,
         ticket: Ticket,
         entry: Entry,
-        program: Program,
+        program: sumi_bundle::code::Bound<Program>,
         bits: u16,
     ) -> Result<(), Error> {
         let r = self.registry.get(&entry.location).ok_or(Error::Invalid)?;

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::os::sumi::handle::OwnedHandle;
 use sumi_bundle::{
     catalogue::{Catalogue, Location, Origin},
-    guest::pin_static,
+    guest::pin,
     installation::Registry,
 };
 use sumi_proto::{
@@ -249,7 +249,7 @@ impl Driver {
             .manifest
             .supported(&["geometry", "overlay", "desktop"])
             .map_err(|_| Code::Denied)?;
-        let set = pin_static(self.root, entry, 8 << 20, until).map_err(|_| Code::Denied)?;
+        let set = pin(self.root, self.view, entry, 8 << 20, until).map_err(|_| Code::Denied)?;
         if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
             return Err(Code::Stale);
         }
@@ -271,8 +271,9 @@ impl Driver {
             }
         }
         let record = self.registry.get(&at).ok_or(Code::Stale)?;
-        let program = set
-            .into_static(record.manifest, record.code)
+        let program = self
+            .registry
+            .launch_bound(&at, record, set)
             .map_err(|_| Code::Stale)?;
         let profile = Profile {
             installation: record.installation,
