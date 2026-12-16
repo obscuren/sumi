@@ -1,6 +1,6 @@
 # KuraFS after Stage 5 · review and verification plan
 
-16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R2 host checks complete, extended verification pending
+16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R1–R5 verified, R6 in progress
 
 **R1 is fixed on the review branch. Release review continues.** The
 [handoff](2026-12-16-sumi-kurafs-review-handoff.md) reports a live block
@@ -154,16 +154,16 @@ Record a performance follow-up if warranted.
 
 ## R5 · Service and guest integration
 
-- [ ] Trace acknowledged writes through the service, flush and shutdown.
+- [x] Trace acknowledged writes through the service, flush and shutdown.
   Check stale handles and watches after service restart, fresh discovery,
   home removal and staged-copy cleanup. Compare client-visible results
   with the reopened pool. Record gaps against the
   [existing follow-ups](2026-12-14-sumi-phase10-followups.md#restart-behaviour-r75).
-- [ ] Run the existing recovery and pressure workflows on disposable
+- [x] Run the existing recovery and pressure workflows on disposable
   guests. Check stopped images independently and compare known file bytes
   before and after restart. Cover x86_64 and AArch64, including a detached
   cross-architecture Kura copy. Record guest architecture and accelerator.
-- [ ] Keep any display-only failures separate in the report. Record which
+- [x] Keep any display-only failures separate in the report. Record which
   storage assertions executed and rerun any blocked checks after integration.
 
 ## R6 · Verification and handoff
@@ -391,3 +391,57 @@ passwd could. Both wipe checks finished within retention (54/47 extra
 commits). The last-block and overcommit tests separate the freeing
 margin, system space and volume guarantees. service_cap_reopens_and_reduces_without_truncating
 covers the distinct service cap. R2 passed with no policy change.
+
+### R5 guest record
+
+**First combined runs.** The sandbox denied the QEMU monitor socket
+and Limine fetch. Retried outside it using the same disposable runners.
+The 9.1.0 retry started with 3e3d5667 (subsequent change only to this
+record). It ran 1:45:17.67 and exited 1. Both TCG guests passed Kura
+recovery, saved home, offline checks, maintenance refusal, desktop power
+and pressure. In kurafstest a held read failed after sync and restart,
+the old watch could no longer scan, NOTE_2 matched on reopen and a
+new scan found the note. Host controls cover watch overflow and
+disconnect, staged clone lease loss, removal and recreation. R75 still
+requires restarting consumers of a dead private storage handle.
+
+The runner reopened each pressure pool read-only and compared k5-note
+and k5-restored (original), the single undo preimage (changed), guest
+denial and limited probe, m7-shell (returned), exhaustion and rescan
+proof, scratch removal and cleared limit. The detached exchange read
+x86 on ARM and both x86 and arm on the return boot, checking the sealed
+system files after replacement. ARM max, cortex-a72 and host each passed
+at 1, 2 and 4 cores. The HVF service boot passed.
+
+**Independent stopped-image checks with 9.1.0.** Ran the R6 kura-check
+command for each disk.img under target/sumi/boots (x86) or
+target/arm-boots (ARM). Every count matched recomputation with zero
+repairs, damage, leaks or duplicate use.
+
+| Fixture | x86 verified blocks | ARM verified blocks |
+|---|---:|---:|
+| shutdown | 4876 | 5092 |
+| kura | 143 | 149 |
+| kura-saved | 154 | 156 |
+| desktop-pressure | 10347 | 10979 |
+| exchange-0, exchange-1, exchange-2 | 4872 then 5208 | 5309 |
+
+**Separate failures.** x86 priority_wakes_within_a_tick woke 14,277,154 ns
+late. x86 treats ktest all as a literal name and ran nothing on that
+attempt. The full name with --repeat 3 passed all three (4.8 s).
+ARM passed its 441-test kernel run. QEMU 9.1.0 asserted in hvf_vcpu_exec
+at graphical input after the refused login. The remaining HVF checks
+required a rerun. No kernel, desktop, graphics or runner change made.
+
+For the retry, verified the local Homebrew cache archives against their
+bottle manifests, relocated QEMU 11.1.4 and libslirp 4.9.8 beneath
+target/review/emulator and re-signed the local copies preserving the ARM
+hypervisor entitlement. Set PATH to prefer the extracted qemu/11.1.4/bin
+and SUMI_QEMU_SHARE to its share/qemu for these commands only. Both
+doctors resolved 11.1.4 with matching firmware. No system install changed.
+
+**R5 closeout at 858b8f8d.** The blank ARM disk was detected.
+`cargo xtask hvf-check` on 11.1.4 passed services, login and reopen
+at both resolutions and desktop power in 467.31 s. The blocked checks
+therefore ran with the documented emulator. No storage assertion failed.
+See R6 for the complete repeat with the paired firmware.
