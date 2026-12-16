@@ -455,3 +455,163 @@ fn full_pool_recovery() {
         clean(&mut p, "full pool");
     }
 }
+
+#[test]
+fn sparse_projection_through_replacement_and_release() {
+    fn checkpoint(mut p: P, v: VolId) -> P {
+        let projected = {
+            let mut view = p.trial();
+            view.commit(S).unwrap();
+            view.volume_usage(v, view.last_commit()).unwrap()
+        };
+        p.commit(S).unwrap();
+        assert_eq!(p.volume_usage(v, p.last_commit()).unwrap(), projected);
+        oracle(&mut p, v);
+        let mut p = reopen(p);
+        assert_eq!(p.volume_usage(v, p.last_commit()).unwrap(), projected);
+        oracle(&mut p, v);
+        p
+    }
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    let point = save(&mut p, v, 10);
+    let before = p.volume_usage(v, p.last_commit()).unwrap().charged();
+    let offset = 64 * PAGE;
+    let limit = {
+        let mut view = p.trial();
+        view.write(v, f, offset, b"x", S).unwrap();
+        view.commit(S).unwrap();
+        view.volume_usage(v, view.last_commit()).unwrap().charged()
+    };
+    assert!(limit > before && limit < before + offset);
+    p.set_limits(
+        v,
+        Limits {
+            limit,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    p.write(v, f, offset, b"x", S).unwrap();
+    let reserved = p.store.space().reserved();
+    assert_eq!(p.write(v, f, 0, b"y", S), Err(Error::NoSpace));
+    assert_eq!(p.store.space().reserved(), reserved);
+    let mut p = checkpoint(p, v);
+    assert_eq!(p.volume_usage(v, p.last_commit()).unwrap().charged(), limit);
+    let mut buf = [1];
+    assert_eq!(p.read(v, f, 0, &mut buf), Ok(1));
+    assert_eq!(buf, [0]);
+    p.set_limits(
+        v,
+        Limits {
+            limit: limit + 64 * PAGE,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    let g = p.clone_file(v, f, ROOT_OBJ, b"g", ROOT, S).unwrap();
+    let mut p = reopen(p);
+    oracle(&mut p, v);
+    p.write(v, f, offset, b"z", S).unwrap();
+    let mut p = checkpoint(p, v);
+    p.rename(v, ROOT_OBJ, b"g", ROOT_OBJ, b"a", S).unwrap();
+    let mut p = checkpoint(p, v);
+    assert_eq!(p.lookup(v, ROOT_OBJ, b"a"), Ok(Some(g)));
+    assert_eq!(p.read(v, g, offset, &mut buf), Ok(1));
+    assert_eq!(&buf, b"x");
+    p.set_limits(
+        v,
+        Limits {
+            limit: 1,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    p.set_size(v, g, 0, S).unwrap();
+    let mut p = checkpoint(p, v);
+    p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+    let mut p = checkpoint(p, v);
+    p.remove_snapshot(point, 501, [181; 16], S).unwrap();
+    let mut p = reopen(p);
+    deletion::drain(&mut p, 16);
+    let mut p = reopen(p);
+    oracle(&mut p, v);
+    assert_eq!(p.volume_usage(v, p.last_commit()).unwrap().settling, 0);
+    clean(&mut p, "settled");
+}
+
+#[test]
+fn detached_and_settling_blocks_count_once_across_restart() {
+    let mut p = fresh();
+    let (v, f) = add(&mut p, 1, VolumeKind::File);
+    deletion::sparse(&mut p, v, f, 0, 180);
+    let point = save(&mut p, v, 10);
+    let root = p.vol(v).unwrap().disk_root.unwrap();
+    let original = blocks(&mut p, v, root);
+    let limit = p.volume_usage(v, p.last_commit()).unwrap().charged();
+    p.set_limits(
+        v,
+        Limits {
+            limit,
+            ..Default::default()
+        },
+        S,
+    )
+    .unwrap();
+    p.unlink(v, ROOT_OBJ, b"a", S).unwrap();
+    p.commit(S).unwrap();
+    assert!(p.has_background_work());
+    for _ in 0..64 {
+        p = reopen(p);
+        let mut roots = vec![p.vol(v).unwrap().disk_root.unwrap()];
+        roots.extend(p.history.records.ranges.values().map(|w| w.root));
+        let mut live = BTreeSet::new();
+        for root in roots {
+            live.extend(blocks(&mut p, v, root));
+        }
+        let u = p.volume_usage(v, p.last_commit()).unwrap();
+        assert_eq!(u.live, live.len() as u64 * PAGE);
+        assert_eq!(u.history, original.difference(&live).count() as u64 * PAGE);
+        if !p.has_background_work() {
+            break;
+        }
+        p.commit(S).unwrap();
+    }
+    assert!(!p.has_background_work());
+    oracle(&mut p, v);
+    let root = p.vol(v).unwrap().disk_root.unwrap();
+    let live = blocks(&mut p, v, root);
+    p.remove_snapshot(point, 501, [181; 16], S).unwrap();
+    assert!(p.has_background_work());
+    // Stay within the keep so released addresses cannot be reused.
+    for _ in 0..32 {
+        p = reopen(p);
+        let (used, pending) = allocated(&p);
+        assert!(original.is_subset(&used));
+        let remaining = original
+            .difference(&live)
+            .filter(|a| !pending.contains(a))
+            .count() as u64
+            * PAGE;
+        let u = p.volume_usage(v, p.last_commit()).unwrap();
+        assert_eq!(u.draining, remaining);
+        assert_eq!(
+            u.settling,
+            remaining
+                + if p.has_background_work() {
+                    POINT_BYTES
+                } else {
+                    0
+                }
+        );
+        if !p.has_background_work() {
+            break;
+        }
+        p.commit(S).unwrap();
+    }
+    assert!(!p.has_background_work());
+    oracle(&mut p, v);
+}

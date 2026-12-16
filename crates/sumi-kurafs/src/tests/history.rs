@@ -265,6 +265,117 @@ fn shared_leaf_at_two_cuts_counts_once_and_fences_writers() {
     clean(&mut q, "read-only history");
 }
 
+/// The checker already rejects a missing clone claim. Opening that view for
+/// writes must reject it too, even if an older slot predates history support.
+#[test]
+fn writable_selection_requires_extent_ownership() {
+    for flags in [0, SNAPSHOT_RO] {
+        let (mut p, v, _, ptr) = fixture(BLOCK);
+        let b = p
+            .create(v, ROOT_OBJ, b"b", ObjKind::File, ROOT, 2 * S)
+            .unwrap();
+        p.set_size(v, b, PAGE, 2 * S).unwrap();
+        p.vput(
+            v,
+            Key {
+                obj: b.0,
+                ty: TY_EXTENT,
+                off: 0,
+            },
+            &encode_ptr(&ptr),
+        )
+        .unwrap();
+        p.ro_compat = flags;
+        let selected = p.commit(2 * S).unwrap();
+        let root = p.vol(v).unwrap().disk_root.unwrap();
+        let twin = copies(&p, &root)[0];
+        for rewind in [false, true] {
+            if rewind {
+                p.ro_compat |= SNAPSHOT_RO;
+                p.commit(3 * S).unwrap();
+            }
+            let image = p.disk_mut().image();
+            for bad_twin in [false, true] {
+                let mut disk = SimDisk::from_image(image.to_vec());
+                // A good second copy permits inspection, but the first must
+                // not be rewritten while deciding whether to admit the writer.
+                if bad_twin {
+                    disk.fail_reads(twin * PAGE, PAGE);
+                }
+                disk.start_trace();
+                let mut reader = Pool::open_at(&mut disk, selected, Mode::ReadOnly).unwrap();
+                assert_eq!(reader.ro_compat, flags);
+                assert!(reader.check().unwrap().doubly_used > 0);
+                drop(reader);
+                let error = if rewind {
+                    Pool::open_at(&mut disk, selected, Mode::ReadWrite).err()
+                } else {
+                    Pool::open(&mut disk, Mode::ReadWrite).err()
+                };
+                assert!(
+                    matches!(error, Some(OpenError::Damaged(d)) if d.what == crate::DamageKind::Tree),
+                    "flags={flags} rewind={rewind} bad_twin={bad_twin}: {error:?}"
+                );
+                assert!(
+                    disk.take_trace().is_empty(),
+                    "flags={flags} rewind={rewind} bad_twin={bad_twin}"
+                );
+                assert!(disk.image() == image);
+            }
+        }
+    }
+}
+
+#[test]
+fn valid_rewind_keeps_live_and_retired_extents_distinct() {
+    for flags in [0, SNAPSHOT_RO] {
+        let (mut p, v, a, ptr) = fixture(BLOCK);
+        let b = p
+            .create(v, ROOT_OBJ, b"b", ObjKind::File, ROOT, 2 * S)
+            .unwrap();
+        p.write(v, b, 0, &[0x31; BLOCK], 2 * S).unwrap();
+        p.ro_compat = flags;
+        let selected = p.commit(2 * S).unwrap();
+        let physical = copies(&p, &ptr)[0];
+        let mut p = Pool::open(p.into_disk(), Mode::ReadWrite).unwrap();
+        assert_eq!(p.ro_compat, flags);
+        p.ro_compat |= SNAPSHOT_RO;
+        p.write(v, b, 0, &[0x77; BLOCK], 3 * S).unwrap();
+        p.commit(3 * S).unwrap();
+
+        let mut p = Pool::open_at(p.into_disk(), selected, Mode::ReadWrite).unwrap();
+        assert_eq!(p.ro_compat, flags);
+        p.unlink(v, ROOT_OBJ, b"a", 4 * S).unwrap();
+        p.commit(4 * S).unwrap();
+        let mut disk = p.into_disk();
+        let mut buf = [0; BLOCK];
+        let mut old = Pool::open_at(&mut disk, selected, Mode::ReadOnly).unwrap();
+        assert_eq!(old.read(v, a, 0, &mut buf), Ok(BLOCK));
+        assert_eq!(buf, [0x5c; BLOCK]);
+        drop(old);
+
+        // First the retired extent is held by the old root. After the
+        // commit and time windows pass only b needs its data allocation.
+        for held in [true, false] {
+            let reached = verify_kept_roots(&mut disk);
+            let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
+            allocation_matches(&p, &reached, "after rewind and unlink");
+            let (used, pending) = allocated(&p);
+            assert_eq!(used.contains(&physical), held);
+            assert_eq!(pending.contains(&physical), held);
+            assert_eq!(p.lookup(v, ROOT_OBJ, b"a"), Ok(None));
+            assert_eq!(p.read(v, b, 0, &mut buf), Ok(BLOCK));
+            assert_eq!(buf, [0x31; BLOCK]);
+            if held {
+                for n in 1..=70 {
+                    p.commit(n * 10 * S).unwrap();
+                }
+            }
+            disk = p.into_disk();
+        }
+    }
+}
+
 #[test]
 fn clone_counts_are_per_file_and_per_view() {
     for case in [

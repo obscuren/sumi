@@ -172,8 +172,8 @@ use crate::format::history::{
     DEAD_TREE, HISTORY_BITS, SNAPSHOT_RO, Shared, TY_HOLD, TY_RANGE, TY_REMOVAL, TY_SET, WORK_RO,
 };
 use crate::format::{
-    BlockPtr, CHUNK_TREE, KIND_BITMAP, Key, MAX_HEIGHT, Node, POOL_TREE, PTR_BLOCKS_MAX, TY_CHUNK,
-    TY_CLONE, TY_DEAD_VOLUME, TY_DEVICE, TY_DIR_ENTRY, TY_EXTENT, TY_INODE, TY_PENDING,
+    BlockPtr, CHUNK_TREE, KIND_BITMAP, Key, MAX_HEIGHT, Node, POOL_TREE, PTR_BLOCKS_MAX, Slot,
+    TY_CHUNK, TY_CLONE, TY_DEAD_VOLUME, TY_DEVICE, TY_DIR_ENTRY, TY_EXTENT, TY_INODE, TY_PENDING,
     TY_SNAPSHOT, TY_SPACE, TY_VOLUME, TY_VOLUME_NAME,
 };
 use crate::pool::{Pool, written_root};
@@ -246,6 +246,17 @@ struct Root {
     history: u64,
     chunk: BlockPtr,
     pool: BlockPtr,
+}
+
+impl From<&Slot> for Root {
+    fn from(slot: &Slot) -> Self {
+        Self {
+            commit: slot.commit,
+            history: slot.ro_compat & HISTORY_BITS,
+            chunk: slot.chunk_root,
+            pool: slot.pool_root,
+        }
+    }
 }
 
 /// What the walk knows of a block (an extent) it met.
@@ -1393,12 +1404,7 @@ impl<D: Disk> Pool<D> {
                 read_ring(self.store.disk_mut(), self.label.pool_blocks).map_err(Error::Disk)?;
             for c in older {
                 match found.slots.get(&c) {
-                    Some(s) => out.push(Root {
-                        commit: c,
-                        history: s.ro_compat & HISTORY_BITS,
-                        chunk: s.chunk_root,
-                        pool: s.pool_root,
-                    }),
+                    Some(s) => out.push(Root::from(s)),
                     None => {
                         let mut io = true;
                         for copy in 0..COPIES {
@@ -1426,16 +1432,37 @@ impl<D: Disk> Pool<D> {
         Ok((out, missing))
     }
 
-    /// A C writer must prove that every saved extent is still owned and
-    /// allocated before releasing pending blocks or dropping newer slots.
-    /// Missing bitmap pages are rebuilt separately from the same trees.
-    pub(crate) fn validate_history_before_write(&mut self, missing: &[u64]) -> Result<(), Error> {
-        let w = self.walk_all(false)?;
-        if w.unreadable || self.ring.blind() {
-            return Err(Error::Disk(DiskError::Io));
+    /// Check the selected root and all roots that survive a rewind before
+    /// dropping slots or releasing pending blocks. Missing bitmaps are rebuilt
+    /// or held separately. Even a pool without snapshots can have conflicts.
+    pub(crate) fn validate_ownership_before_write(
+        &mut self,
+        slots: &BTreeMap<u64, Slot>,
+        missing: &[u64],
+    ) -> Result<(), Error> {
+        // Use the same counting slots that selected this view. Later checks
+        // and rebuilds still reread the ring to detect changes on disk.
+        let roots: Vec<_> = slots
+            .range(..=self.last)
+            .rev()
+            .map(|(_, slot)| Root::from(slot))
+            .collect();
+        let w = self.walk_roots(&roots, &[], false)?;
+        // A shared view requires complete evidence, including readable ring
+        // slots. A plain volume can still open with local read errors. Blind
+        // slots hold release (R12) and unprovable rebuilds hold chunks (R25).
+        if roots.iter().any(|r| r.history != 0) {
+            if w.unreadable || self.ring.blind() {
+                return Err(Error::Disk(DiskError::Io));
+            }
+            if !w.proven() {
+                return Err(crate::pool::damaged(0, DamageKind::Tree));
+            }
         }
+        // In every format reject conflicting owners, ambiguous mappings and
+        // reachable blocks marked free. A leak alone cannot cause reuse.
         let skip = missing.iter().copied().collect();
-        if !w.proven() || w.compare(&self.store, &skip).1 != 0 {
+        if w.doubly != 0 || w.uncertain || w.compare(&self.store, &skip).1 != 0 {
             return Err(crate::pool::damaged(0, DamageKind::Tree));
         }
         Ok(())
@@ -1445,10 +1472,19 @@ impl<D: Disk> Pool<D> {
     /// pending lists.
     fn walk_all(&mut self, read_data: bool) -> Result<Walk, Error> {
         let (roots, missing) = self.roots()?;
+        self.walk_roots(&roots, &missing, read_data)
+    }
+
+    fn walk_roots(
+        &mut self,
+        roots: &[Root],
+        missing: &[Missing],
+        read_data: bool,
+    ) -> Result<Walk, Error> {
         let mut w = Walk::new(self.store.chunks().chunk_blocks(), read_data);
         w.stale_bitmaps = self.space_rebuilt.is_some();
         w.blind_root = self.ring.blind();
-        for &(_, what) in &missing {
+        for &(_, what) in missing {
             w.pool_item(what);
             if what == DamageKind::Unreadable {
                 w.unreadable = true;

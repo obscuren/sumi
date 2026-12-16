@@ -8,6 +8,12 @@
 
 ## Order and evidence
 
+During Kami, windowing and D1–D2 review, use the
+[future context and action questions](../specs/2026-12-16-sumi-local-intelligence-vision.md#decisions-to-preserve-during-earlier-work).
+Check that semantic selection and command targets survive ordinary redraws
+and that stale targets fail safely in M3 and M5. Record any interface gaps.
+Local inference and assistant integration follow networking.
+
 Keep the roadmap letters for traceability. Start with 0, A1 and A2.
 A3–A5 deliver public launch and packaging. B and C both precede the
 multi-app checks in D and E. Start the basic menu in A3 and qualify it

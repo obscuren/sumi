@@ -1575,13 +1575,25 @@ fn a_refused_supersede_keeps_the_stale_copy_out() {
 fn a_lost_twin_brings_a_stale_copy_back_for_a_while() {
     // R38: B-65 is torn (here: corrupted) after 11 went stale. At the next open ring A's 11
     // counts again, though blocks only it reached were reused.
-    let mut disk = stale_timed_copy(0).into_disk();
+    let mut p = stale_timed_copy(0);
     let t = RECENT_SLOTS + 1;
+    let disk = p.disk_mut();
     disk.corrupt(slot_block(POOL_BLOCKS, 1, t) * BLOCK as u64 + 100, &[0xFF]);
-    let mut p = Pool::open(disk, Mode::ReadWrite).unwrap();
-    assert!(commits(&p).contains(&11));
-    let r = p.check().unwrap();
+    let writes = disk.writes();
+    let mut reader = Pool::open(&mut *disk, Mode::ReadOnly).unwrap();
+    assert!(commits(&reader).contains(&11));
+    let r = reader.check().unwrap();
     assert!(r.doubly_used > 0, "{r:?}");
+    drop(reader);
+    assert!(matches!(
+        Pool::open(&mut *disk, Mode::ReadWrite),
+        Err(OpenError::Damaged(_))
+    ));
+    assert_eq!(disk.writes(), writes);
+
+    // Keep testing R38 supersession in the simulator. Model the ring
+    // observed above in the already-open session, without a new writer.
+    p.ring = crate::ring::read_ring(disk, POOL_BLOCKS).unwrap().ring;
     // A shortening cannot drop it while ring A refuses (B-65 holds no slot to write over, R37
     // does not apply): it fails.
     p.press();

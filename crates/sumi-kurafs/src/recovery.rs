@@ -468,16 +468,35 @@ impl<D: Disk> Pool<D> {
         }
         Ok(*h.finalize().as_bytes())
     }
-    fn restore_bytes(
+    /// Compare hole placement for equal-length files during exact planning.
+    /// Include dirty pages without committing the caller's generation.
+    pub fn recovery_layout_matches(
         &mut self,
-        q: &Job,
+        reader: &SnapshotReader,
         src: ObjId,
-        id: ObjId,
+        dest: VolId,
+        live: ObjId,
         size: u64,
-        total: &mut u64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let saved = self.saved_view(reader)?;
+        let expected = self.restore_ranges(saved, src, size)?;
+        let actual = if self.uncommitted() {
+            let mut view = self.trial();
+            view.materialise()?;
+            view.restore_ranges(dest.into(), live, size)?
+        } else {
+            self.restore_ranges(dest.into(), live, size)?
+        };
+        Ok(expected == actual)
+    }
+
+    fn restore_ranges(
+        &mut self,
+        view: snapshot::View,
+        src: ObjId,
+        size: u64,
+    ) -> Result<Vec<(u64, u64)>, Error> {
         use crate::data::{decode_extent, extent_key, extents_end};
-        let view = self.saved_view(&q.source)?;
         let mut start = 0;
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         if self
@@ -512,6 +531,19 @@ impl<D: Disk> Pool<D> {
                 break;
             }
         }
+        Ok(ranges)
+    }
+
+    fn restore_bytes(
+        &mut self,
+        q: &Job,
+        src: ObjId,
+        id: ObjId,
+        size: u64,
+        total: &mut u64,
+    ) -> Result<(), Error> {
+        let view = self.saved_view(&q.source)?;
+        let ranges = self.restore_ranges(view, src, size)?;
         self.set_size(q.dest, id, size, q.now)?;
         let mut buf = vec![0; 65536];
         for (mut off, end) in ranges {

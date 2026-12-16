@@ -74,7 +74,9 @@ impl<D: Disk> Fs<D> {
             .uuid;
         if matches!(q.action, HISTORY | SELECT) {
             out.live = match self.lookup(anchor, &q.path, who) {
-                Err(NOT_FOUND) => None,
+                // A live file can hide an older directory. Only the live
+                // candidate is absent. Destination traversal stays strict.
+                Err(NOT_FOUND | NOT_DIR) => None,
                 Err(e) => return Err(e),
                 Ok(n) => Some(self.recovery_stat(n, who, uuid)?),
             };

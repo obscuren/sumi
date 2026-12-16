@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Sumi · Pull down the desktop</title>
+<link rel="stylesheet" href="sumi.css">
+<style>
+.screen{width:100%;height:100dvh;min-height:440px;--lift:0px;--time:320ms}
+button,input{color:inherit;font:inherit;border:none;background:none}
+button{cursor:pointer;padding:4px 9px}
+button:hover,button:focus-visible{outline:1px solid currentColor;outline-offset:-2px}
+[hidden]{display:none!important}
+#desk{position:absolute;inset:var(--lift) 0 30px;transition:top var(--time) ease;overflow:hidden;background:var(--desk)}
+#workspace{max-width:1400px;height:100%;margin:auto;position:relative}
+#files{left:6%;top:9%;width:43%;height:76%}
+#paper{right:6%;width:48%;top:6%;height:87%}
+.content{overflow:auto}
+.pathbox{padding:5px 10px;background:#ecebe6}
+.entry{display:flex;align-items:center;gap:10px;width:100%;padding:7px;text-align:left}
+.entry:before{content:'';width:11px;height:14px;border:1px solid;box-shadow:inset 0 -3px var(--seal)}
+.entry.sel{background:var(--selection);color:white}
+.entry span,.push{margin-left:auto}
+#invoice{background:#f6f5ef;padding:5% 7%;font-size:14px;line-height:1.55}
+.flex{display:flex;align-items:center;gap:9px}
+#brand{font-size:21px;font-weight:600;letter-spacing:-.7px}
+#brand i{background:var(--seal);width:25px;height:25px;display:inline-block;clip-path:polygon(0 100%,0 0,40% 0,100% 100%,60% 100%,0 0,100% 0,100% 100%)}
+#invoice h2{margin:6% 0 3%;font-weight:400;font-size:25px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin-top:12px}
+td,th{border-bottom:1px solid #c9c8c3;padding:6px 0;text-align:right}
+td:first-child,th:first-child{text-align:left}
+#invoice small{color:#696861}
+
+#sheet{position:absolute;inset:0 0 auto;height:max(90px,var(--lift));transition:height var(--time) ease;
+background:var(--face);color:var(--ink);overflow:hidden}
+#inside{max-width:1260px;margin:auto;padding:10px 3% 14px;height:100%;display:flex;flex-direction:column;gap:5px}
+footer{height:34px;flex:none}
+form{display:flex;flex:1;min-width:0;align-items:center;gap:6px}
+input{min-width:0;flex:1;padding:5px 9px;outline:none;font-size:15px;height:32px;background:var(--paper)}
+input:focus{background:#ecebe6}
+#suggest{text-align:left}
+#sheet button:hover{background:var(--selection);color:var(--selection-text)}
+#body{display:grid;grid-template-columns:1fr 28%;gap:5px;min-height:0;flex:1}
+#history,aside{overflow:auto;background:var(--paper);padding:3px 10px}
+#history{display:flex;flex-direction:column;scrollbar-width:thin;font-size:14px;line-height:1.45}
+#history>*{flex:none}
+#history>:first-child{margin-top:auto}
+.turn{display:grid;grid-template-columns:62px 1fr;gap:4px 8px;border-top:1px solid var(--face-pressed);overflow-wrap:anywhere}
+.turn b{font-size:13px}
+.turn b:last-of-type{color:#963421}
+.turn div:first-of-type{color:var(--title-inactive-text)}
+aside strong{display:block;padding:5px 0}
+aside button{display:block;width:100%;text-align:left;padding:6px 3px;border-top:1px solid var(--face-pressed)}
+aside button span{float:right;font-variant-numeric:tabular-nums}
+aside p{margin:8px 0;color:var(--title-inactive-text)}
+#desk{z-index:1;box-shadow:0 -1px var(--outline),0 -3px 5px #0004,0 -9px 14px #0002;isolation:isolate}
+#edge{position:absolute;inset:0 0 auto;height:12px;cursor:ns-resize;touch-action:none;z-index:1000;display:grid;place-items:center}
+.revealed #edge{border-top:1px solid var(--bevel-light)}
+.revealed #grip{height:4px;width:54px;border-block:1px solid var(--outline);box-shadow:0 1px var(--bevel-light)}
+#edge:hover #grip,#edge:focus-visible #grip{border-color:var(--seal)}
+#edge:focus:not(:focus-visible){outline:none}
+#desk:not(:focus-within) #edge:focus{outline:none}
+#history pre{background:var(--term-bg);color:var(--term-fg);padding:8px;font:13px/1.6 "Sumi Mono";white-space:pre-wrap;margin:5px 0}
+#history a{color:inherit}
+#history button{margin-right:6px}
+#codeEditor{left:31%;top:4%;width:64%;height:57%}
+#console{left:31%;top:63%;width:64%;height:33%}
+#project{left:5%;top:4%;width:25%;height:92%}
+#rust{white-space:pre;tab-size:4;background:#ecebe6!important;font:14px/1.5 "Sumi Mono";padding:10px 16px}
+#output{overflow:auto;font:13px/1.5 "Sumi Mono";white-space:pre-wrap}
+#project .entry:before{flex:none}
+@media(max-width:700px){#project{display:none}#codeEditor,#console{left:2%;width:96%}}
+.dragging{--time:0ms;user-select:none;cursor:ns-resize}
+.bar{z-index:3}
+#workspace{top:0;height:100%}
+#files{width:39%;left:5%;top:6%;height:64%}
+#paper{width:49%;right:5%;top:5%;height:90%}
+#notes{left:10%;width:36%;top:58%;height:38%}
+textarea{resize:none;min-height:0;font:15px/1.5 "Sumi UI";color:var(--ink);background:#f2efe1!important}
+.title{touch-action:none;cursor:move}
+.title button{padding:0 5px;color:var(--ink)}
+#workspace .win{min-height:104px;max-height:100%}
+#empty{padding:12px 0}
+#empty button{display:block;color:white;text-decoration:underline}
+#history .turn{padding:10px 0}
+#history .turn:first-child{border-top:0}
+#history:focus-visible{outline:1px solid #999}
+.bar .on{background:#454644;color:white}
+#tools{margin-left:auto;display:flex;gap:3px}
+.screen:not(.revealed) #tools{display:none}
+.revealed .clock{display:none}
+.screen:not(.expanded) #body{visibility:hidden}
+.screen:not(.expanded) #compact{display:none}
+@media(max-width:850px){
+.optional,aside,footer strong,#fresh{display:none}
+.expanded #fresh{display:block}
+#body{display:flex}#history{width:100%;font-size:14px}
+#inside{padding:10px 8px 18px}footer{gap:4px!important}
+footer button,.bbtn{padding:0 5px}
+#files{left:1%;width:44%}#paper{right:1%;width:53%}#notes{left:2%;width:44%}
+#invoice{padding:10px}#edge span{display:none}
+}
+@media(max-width:590px){
+#files,#notes{width:72%}#paper{width:87%;top:9%}
+footer svg,#compact,.smallhide{display:none}
+#suggest{font-size:12px;padding:2px}
+.bar{gap:2px}#tools{gap:1px}
+}
+@media(prefers-reduced-motion:reduce){.screen{--time:0ms}}
+
+.detached #desk{transition:none}
+#sheet.win{inset:auto;left:5%;top:9%;width:min(660px,92%);height:min(495px,85%);
+  min-width:min(360px,100%);min-height:min(230px,100%);max-width:100%;
+  resize:both;transition:none;container-type:inline-size}
+#sheet.win #inside{width:100%;padding:5px 5px 12px;min-height:0;flex:1}
+#sheet.win #body{grid-template-columns:1fr 30%}
+#sheet.win :is(#compact,footer strong,footer i,#hide){display:none}
+#sheet.win #fresh{display:block}
+#sheet:not(.win)>.title,.screen:not(.expanded) #pop,.detached #edge{display:none}
+@container (max-width:560px){
+  #sheet.win #body{display:flex;flex-direction:column-reverse}
+  #sheet.win aside{display:flex;padding:2px;flex:none;gap:4px}
+  #sheet.win aside :is(strong,p,span),#sheet.win .optional{display:none}
+  #sheet.win aside button{border:0;padding:2px;font-size:12px}
+  #sheet.win #history{flex:1}
+}
+#preferences{margin:auto;padding:0;background:transparent;border:0;width:min(865px,97vw);max-width:97vw;max-height:97dvh}
+#preferences::backdrop{background:#24242355}
+.identity{display:inline-flex;gap:5px;align-items:center;min-width:0;max-width:145px}
+.identity svg{flex:none}
+.identity span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.turn{grid-template-columns:minmax(72px,19%) minmax(0,1fr)}
+.turn b:last-of-type{color:var(--color)}
+.turn .identity{display:flex;align-items:flex-start}
+.answer{white-space:pre-line}
+#caption .identity svg{background:var(--paper);padding:1px}
+#task{max-width:145px}
+#settingsButton{margin-left:3px}
+#sheet.win footer .identity{display:none}
+@media(max-width:850px){footer .identity,.bar [data-win]{display:none}}
+@media(max-width:620px){#tools,.bar #switcher{display:none}.turn{grid-template-columns:1fr}}
+</style>
+<main class="screen" id="screen">
+<section id="sheet" aria-label="Kokoro">
+<div class="title" id="caption"><span class="identity"></span><button class="push raised" id="minimize" aria-label="Minimize Kokoro">_</button></div>
+<div id="inside">
+
+<div class="flex"><button id="suggest"></button><span class="push optional">Files　 /　 2 invoices</span><button class="raised" id="settingsButton">Settings…</button></div>
+<div id="body">
+<div class="sunken" id="history" role="log" tabindex="0"></div>
+<aside class="sunken"><strong>Sources</strong>
+<button data-doc="0">North Paper.pdf<span>€84.70</span></button>
+<button data-doc="1">Studio Ink.pdf<span>€36.30</span></button>
+<p>2 invoices · Page 1 of each</p>
+<p>Select a source to inspect it on the desktop.</p></aside>
+
+</div>
+<footer class="flex">
+<strong class="identity"></strong>
+<form><input class="sunken" aria-label="Open or ask" autocomplete="off"><button class="raised" id="send">Ask ↵</button></form>
+<button class="raised" id="fresh">New</button><button class="raised" id="pop">Pop out</button><button class="raised" id="compact">Fold</button><button class="raised" id="hide">Hide<span class="optional">　Esc</span></button>
+</footer>
+</div></section>
+<div id="desk">
+<div id="edge" tabindex="0" role="separator" aria-label="Desktop edge" aria-orientation="horizontal"
+>
+<i id="grip"></i></div>
+<div id="workspace">
+<section class="win" id="files">
+<div class="title">Files — ~/Studio/December </div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>Go</span></div>
+<div class="pathbox sunken">↑　 /home/jeff/Studio/December</div>
+<div class="content sunken">
+<div class="entry raised">Name<span>Size</span></div>
+<button class="entry sel" data-doc="0">North Paper.pdf<span>204 KB</span></button>
+<button class="entry sel" data-doc="1">Studio Ink.pdf<span>118 KB</span></button>
+<div class="entry">Print schedule.txt<span>3 KB</span></div>
+<div class="entry">Proofs.zip<span>18 MB</span></div>
+<button class="entry" data-win="notes">Studio notes.txt<span>9 KB</span></button>
+</div><div class="statusbar sunken">5 items · 2 selected</div>
+</section>
+<section class="win active" id="paper">
+<div class="title"><i class="sq"></i><span id="filename"></span></div>
+<div class="menubar"><span>File</span><span>View</span><span>Page</span></div>
+<div id="invoice" class="content sunken"></div>
+<div class="statusbar sunken">Page 1 of 1　 ·　 Fit width</div>
+</section>
+
+<section id="notes" class="win">
+<div class="title">Sumi Edit — Studio notes.txt</div>
+<textarea class="content sunken" aria-label="Studio notes" spellcheck="false">December print run
+
+Check paper and ink costs before VAT.
+Send the final figures to the studio.</textarea></section>
+<section id="terminal" hidden class="win active" style="inset:12% 9% 12% 25%">
+<div class="title">Terminal — ~/Studio</div><div class="termarea sunken grid">jeff@sumi ~/Studio $ <span class="cur"> </span></div></section>
+</div></div>
+
+<div class="bar">
+<button class="bbtn start raised" id="launcher" title="Super + Space"><img src="logo/sumi-logo-16.svg" width="16" alt="">Sumi</button>
+<a class="bbtn raised" style="color:inherit;text-decoration:none" id="switcher" href="?demo=code">Code demo</a>
+<button class="bbtn raised" data-win="files">Files</button>
+<button class="bbtn raised" data-win="notes">Edit</button>
+<button class="bbtn raised smallhide" data-win="paper">Preview</button>
+<button class="bbtn raised optional" data-win="terminal">Terminal</button>
+<button class="bbtn raised" id="preferencesButton">Settings</button>
+<button class="bbtn raised" id="task" hidden><span class="identity"></span></button><span class="clock sunken push optional">jeff · Wed 16 Dec · 14:02</span><div id="tools"><button class="bbtn raised" id="closed">Closed</button>
+<button class="bbtn raised" id="invoked">Runner</button>
+<button class="bbtn raised" id="chat">Conversation</button></div>
+</div></main>
+<dialog id="preferences" aria-label="Personal assistant settings"><div class="embedded"></div></dialog>
+<script src="kokoro-settings.js"></script>
+<script>
+const $=id=>document.getElementById(id)
+const root=$('screen'), field=document.querySelector('input'), log=$('history')
+const code=new URLSearchParams(location.search).get('demo')!=='invoices'
+const examples=code?[
+  ['Why did the build fail?', 'Line 4 uses title after line 3 moved the String into print_title. The function only prints the text, so it can borrow it.'],
+  ['Show me the change.', 'Pass a reference and let print_title accept a string slice.'],
+  ['Why not clone it?', 'Cloning would also work, but it copies the text into a new allocation. A shared reference lets both calls read the same text.']
+]:[
+  ['How much did we spend on these two invoices?', '€121.00 including VAT. North Paper billed €84.70 and Studio Ink billed €36.30.'],
+  ['And before tax?', '€100.00 before VAT. That’s €70.00 for paper and €30.00 for ink. The remaining €21.00 is VAT.'],
+  ['Which one cost more?', 'North Paper cost €48.40 more including VAT, or €40.00 more before tax.'],
+  ['When are they due?', 'North Paper is due 23 December and Studio Ink is due 30 December.']
+]
+const original=`fn main() {
+    let title = String::from("Studio notes");
+    print_title(title);
+    println!("Saved: {title}");
+}
+
+fn print_title(text: String) {
+    println!("{text}");
+}`
+const fixed=original.replace('print_title(title)', 'print_title(&title)').replace('text: String','text: &str')
+function build(){
+  const source=$('rust').value
+  $('output').textContent='jeff@sumi ~/src/notes $ cargo build\n'
+  const result=document.createElement('span')
+  result.className=source===fixed?'c2':'c1'
+  result.textContent=source===fixed?'Finished dev profile · build succeeded':
+    source===original?'error[E0382]: borrow of moved value: title\n  → src/main.rs:4:23  ·  value moved on line 3':
+    'This mock build only recognizes the original example and the suggested edit.'
+  $('output').append(result)
+}
+if(code){
+  $('switcher').href='?demo=invoices'
+  $('switcher').textContent='Invoices'
+  $('workspace').innerHTML=`
+    <section class="win" id="project"><div class="title">Files — ~/src/notes</div>
+    <div class="content sunken"><div class="entry">Cargo.toml</div><div class="entry">Cargo.lock</div>
+    <div class="entry">src</div><button class="entry sel" data-win="codeEditor">　main.rs</button></div></section>
+    <section class="win active" id="codeEditor"><div class="title"><i class="sq"></i>Sumi Edit — src/main.rs</div>
+    <textarea id="rust" spellcheck="false" aria-label="Rust source" class="content sunken"></textarea>
+    <div class="flex"><button id="build" class="raised">Build</button><button id="resetCode" class="raised">Restore example</button>
+    <span class="push">Rust　·　UTF-8　</span></div></section>
+    <section class="win" id="console"><div class="title">Terminal — ~/src/notes · Simulated build</div>
+    <div class="termarea sunken" id="output"></div></section>`
+  const bar=document.querySelectorAll('.bar [data-win]')
+  bar[0].dataset.win='project'
+  bar[1].dataset.win='codeEditor'
+  bar[2].remove()
+  bar[3].dataset.win='console'
+  document.querySelector('#inside .push').textContent='Sumi Edit　 /　 main.rs'
+  document.querySelector('aside').innerHTML=`<strong>Sources</strong>
+    <button data-win="codeEditor">src/main.rs<span>Lines 1–9</span></button>
+    <button data-win="console">Build output<span>E0382</span></button>`
+  $('rust').value=original
+  $('build').onclick=()=>{build();activate($('console'))}
+  $('resetCode').onclick=()=>{$('rust').value=original;build()}
+  build()
+}
+function offerEdit(turn){
+  const diff=document.createElement('pre')
+  diff.textContent='− print_title(title);\n+ print_title(&title);\n− fn print_title(text: String) {\n+ fn print_title(text: &str) {'
+  const apply=document.createElement('button')
+  apply.className='raised'
+  apply.textContent='Apply and build'
+  apply.onclick=()=>{
+    if($('rust').value!==original){
+      apply.textContent='Source changed · review main.rs'
+      return
+    }
+    $('rust').value=fixed
+    $('build').click()
+    apply.textContent='Applied'
+    apply.disabled=true
+  }
+  turn.lastChild.append(diff,apply)
+}
+let next=0
+function preview(i){
+  activate($('paper'))
+  $('paper').hidden=false
+  const [name,number,due,item,net,tax,total]=i?
+    ['Studio Ink','SI-281','30','Black ink · 2 bottles','30.00','6.30','36.30']:
+    ['North Paper','NP-1042','23','A3 stock · 500 sheets','70.00','14.70','84.70']
+  $('filename').textContent='Preview — '+name+'.pdf'
+  $('invoice').innerHTML=`<div class="flex" id="brand"><i></i>${name}<small class="push">2026</small></div>
+    <h2>Invoice　${number}</h2><small>Bill to　 /　 Studio　 ·　 Due ${due} December 2026</small>
+    <table><tr><td>${item}</td><td>€${net}</td></tr><tr><td>VAT　21%</td><td>€${tax}</td></tr>
+    <tr><th>Amount due</th><th>€${total}</th></tr></table>`
+}
+document.querySelectorAll('[data-doc]').forEach(b=>b.onclick=()=>preview(+b.dataset.doc))
+const steps=code?[
+  ['Pass &title on line 3.', 'Change the parameter to text: &str.', 'Run cargo build again.'],
+  ['Borrow title at the call site.', 'Accept a string slice in print_title.', 'Review the diff before applying it.'],
+  ['Cloning allocates another string.', 'Borrowing reuses the original.', 'Use a clone if you need independent ownership.']
+]:[
+  ['North Paper billed €84.70.', 'Studio Ink billed €36.30.', 'Together that comes to €121.00.'],
+  ['North Paper cost €70 before tax.', 'Studio Ink cost €30 before tax.', 'The difference is €21 in VAT.'],
+  ['Compare €84.70 with €36.30.', 'Subtract the smaller amount to get €48.40.'],
+  ['North Paper is due 23 December.', 'Studio Ink is due 30 December.']
+]
+const brief=code?[
+  'Line 3 moves title before line 4 can use it.',
+  'Borrow title as &str.',
+  'Borrowing avoids a copy.'
+]:['€121.00 including VAT.', '€100.00 before VAT.', 'North Paper, by €48.40 including VAT.', '23 and 30 December.']
+let profile={...KokoroSettings.defaults}
+function decorate(label){
+  const text=document.createElement('span')
+  text.textContent=profile.assistant
+  label.title=profile.assistant
+  label.replaceChildren(KokoroSettings.icon(profile.pixels,15),text)
+}
+function styleTurn(turn){
+  decorate(turn.querySelector('.identity'))
+  const idx=Number(turn.dataset.example)
+  if(idx<0)return
+  const [first,...rest]=examples[idx][1].split(/(?<=\.) /)
+  const short=profile.detail==='Brief'?brief[idx]:first
+  turn.querySelector('.answer').textContent=KokoroSettings.format(profile,short,rest.join(' '),steps[idx],!turn.previousElementSibling)
+}
+function personalize(){
+  root.style.setProperty('--color',KokoroSettings.inks[profile.ink])
+  sheet.setAttribute('aria-label',profile.assistant)
+  $('minimize').setAttribute('aria-label','Minimize '+profile.assistant)
+  for(const label of document.querySelectorAll('#caption .identity,footer .identity,#task .identity'))decorate(label)
+  for(const turn of log.querySelectorAll('.turn'))styleTurn(turn)
+  log.scrollTop=log.scrollHeight
+}
+function answer(q){
+  const idx=code?(/clone|copy/i.test(q)?2:/show|change|fix|patch/i.test(q)?1:/fail|build|error|borrow|why/i.test(q)?0:-1):[/spend|total|how much|sum/i,/before|without|excluding|net|vat|tax/i,/more|expensive|difference/i,/due|when/i]
+    .map(r=>r.test(q)).lastIndexOf(true)
+  const turn=document.createElement('div')
+  turn.className='turn'
+  turn.innerHTML='<b>You</b><div></div><b class="identity"></b><div><span class="answer"></span></div>'
+  turn.children[1].textContent=q
+  turn.dataset.example=idx
+  if(idx<0)turn.querySelector('.answer').textContent='This mockup has scripted replies. Try the suggested question above.'
+
+  log.querySelector('#empty')?.remove()
+  if(code && idx===1)offerEdit(turn)
+  log.append(turn)
+  styleTurn(turn)
+  if(idx>=0)next=(idx+1)%examples.length
+  field.value=''
+  if(!expanded())setHeight(preferred)
+  update()
+  log.scrollTop=log.scrollHeight
+  field.focus()
+}
+const edge=$('edge'), compact=90, limit=()=>root.clientHeight-205
+let lift=0, preferred=Math.max(300,Math.round(innerHeight*.43)), resume=compact
+let detached=false, dockHeight=0, bounds={}
+const sheet=$('sheet')
+const expanded=()=>detached||lift>=180
+function setHeight(value){
+  lift=Math.max(0,Math.min(value,limit()))
+  root.style.setProperty('--lift',lift+'px')
+  root.classList.toggle('expanded',expanded())
+  sheet.inert=!lift&&!detached
+  root.classList.toggle('revealed',lift>0)
+  edge.setAttribute('aria-valuemax',limit())
+  edge.setAttribute('aria-valuenow',Math.round(lift))
+  for(const [id,active] of [['closed',!lift],['invoked',lift&&!expanded()],['chat',expanded()]]){
+    $(id).classList.toggle('on',!!active)
+    $(id).setAttribute('aria-pressed',!!active)
+  }
+  if(lift&&!root.classList.contains('dragging'))resume=lift
+}
+let previousFocus
+function show(value){
+  if(detached){
+    sheet.hidden=!value
+    if(value){activate(sheet);field.focus()}
+    return
+  }
+  if(!lift && value && $('workspace').contains(document.activeElement))previousFocus=document.activeElement
+  setHeight(value)
+  if(value)field.focus({preventScroll:true})
+  else if(previousFocus?.isConnected)previousFocus.focus()
+}
+$('closed').onclick=$('hide').onclick=()=>show(0)
+$('compact').onclick=$('invoked').onclick=()=>show(compact)
+$('chat').onclick=()=>show(preferred)
+$('launcher').onclick=()=>show((detached?!sheet.hidden:lift)?0:resume)
+document.onkeydown=e=>{
+  if($('preferences').open)return
+  if(e.key==='Escape')show(0)
+  if((e.metaKey||e.ctrlKey)&&e.code==='Space'){e.preventDefault();$('launcher').click()}
+}
+window.onresize=()=>{setHeight(lift);keepVisible()}
+edge.onkeydown=e=>{
+  const actions={Home:0,End:limit(),ArrowUp:lift<=compact?0:Math.max(compact,lift-24),
+    ArrowDown:!lift?compact:Math.max(180,lift+24),Enter:expanded()?compact:preferred}
+  if(Object.hasOwn(actions,e.key)){e.preventDefault();setHeight(actions[e.key])}
+}
+function drag(handle,start,move,finish){
+  handle.onpointerdown=e=>{
+    if(e.button!==0||!e.isPrimary||e.target.closest('button'))return
+    const origin=start(e)
+    handle.setPointerCapture(e.pointerId)
+    handle.onpointermove=p=>move(origin,p)
+    handle.onlostpointercapture=()=>{
+      handle.onpointermove=null
+      finish(origin)
+    }
+  }
+}
+drag(edge,e=>{
+  const y=$('desk').offsetTop
+  root.classList.add('dragging')
+  setHeight(y)
+  return {offset:e.clientY-y,initial:y}
+},(o,e)=>setHeight(e.clientY-o.offset),o=>{
+  root.classList.remove('dragging')
+  const target=Math.abs(lift-o.initial)<3?(lift?lift:compact):lift<50?0:lift<164?compact:Math.max(205,lift)
+  if(target>=180)preferred=target
+  show(target)
+})
+edge.ondblclick=()=>show(expanded()?compact:preferred)
+let depth=5
+function activate(win){
+  document.querySelectorAll('.win.active').forEach(w=>w.classList.remove('active'))
+  win.hidden=false
+  win.classList.add('active')
+  win.style.zIndex=++depth
+}
+function keepVisible(){
+  if(!detached||sheet.hidden)return
+  const area=$('workspace')
+  sheet.style.left=Math.max(0,Math.min(sheet.offsetLeft,area.clientWidth-sheet.offsetWidth))+'px'
+  sheet.style.top=Math.max(0,Math.min(sheet.offsetTop,area.clientHeight-sheet.offsetHeight))+'px'
+}
+new ResizeObserver(keepVisible).observe(sheet)
+$('task').onclick=()=>show(1)
+$('minimize').onclick=()=>show(0)
+$('pop').onclick=()=>{
+  detached=!detached
+  root.classList.toggle('detached',detached)
+  $('pop').textContent=detached?'Dock':'Pop out'
+  $('task').hidden=!detached
+  if(detached){
+    dockHeight=lift
+    setHeight(0)
+    $('workspace').append(sheet)
+    sheet.classList.add('win')
+    Object.assign(sheet.style,bounds)
+    sheet.style.maxHeight='calc(100dvh - 30px)'
+    activate(sheet)
+  }else{
+    bounds={left:sheet.style.left,top:sheet.style.top,width:sheet.style.width,height:sheet.style.height}
+    root.prepend(sheet)
+    sheet.classList.remove('win','active')
+    sheet.removeAttribute('style')
+    setHeight(dockHeight)
+  }
+  field.focus({preventScroll:true})
+  log.scrollTop=log.scrollHeight
+}
+for(const win of document.querySelectorAll('.win,#sheet')){
+  const title=win.querySelector('.title')
+  if(win!==sheet)title.insertAdjacentHTML('beforeend','<button class="push raised" aria-label="Minimize">_</button>')
+  if(win!==sheet)title.lastChild.onclick=()=>win.hidden=true
+  win.onpointerdown=()=>{if(win!==sheet||detached)activate(win)}
+
+  drag(title,e=>({x:e.clientX-win.offsetLeft,y:e.clientY-win.offsetTop}),(o,e)=>{
+    const area=$('workspace')
+    const left=Math.max(0,Math.min(e.clientX-o.x,area.clientWidth-win.offsetWidth))
+    const top=Math.max(0,Math.min(e.clientY-o.y,area.clientHeight-win.offsetHeight))
+    win.style.left=100*left/area.clientWidth+'%'
+    win.style.top=100*top/area.clientHeight+'%'
+  },()=>{})
+}
+document.querySelectorAll('[data-win]').forEach(b=>b.onclick=()=>activate($(b.dataset.win)))
+function match(){
+  const q=field.value.trim().toLowerCase()
+  return q && (code?['Settings','Files','Terminal','Edit']:['Settings','Files','Terminal','Edit','Preview']).find(app=>app.toLowerCase().startsWith(q))
+}
+function update(){
+  field.placeholder=log.querySelector('.turn')?'Ask a follow-up or open an app…':code?'Open an app or ask about the build…':'Open an app or ask about the two invoices…'
+  $('send').textContent=match()?'Open '+match()+' ↵':'Ask ↵'
+  $('suggest').textContent='Try　'+examples[next][0]
+}
+field.oninput=update
+document.querySelector('form').onsubmit=e=>{
+  e.preventDefault()
+  const app=match()
+  if(app==='Settings'){
+    field.value=''
+    update()
+    $('settingsButton').click()
+    return
+  }
+  if(app){
+    const apps=code?{Edit:'codeEditor',Files:'project',Terminal:'console'}:{Edit:'notes',Preview:'paper'}
+    activate($(apps[app]||app.toLowerCase()))
+    field.value=''
+    update()
+    show(0)
+  }else if(field.value.trim())answer(field.value.trim())
+  else field.focus()
+}
+$('suggest').onclick=()=>answer(examples[next][0])
+function clearThread(){
+  log.innerHTML='<div id="empty"></div>'
+  $('empty').textContent=code?'Ask about main.rs and the last build.':'Ask about the two invoices selected in Files.'
+  next=0
+  field.value=''
+  update()
+}
+$('fresh').onclick=()=>{clearThread();show(compact)}
+// Keep the newest reply above the field throughout a resize.
+new ResizeObserver(()=>{if(expanded())log.scrollTop=log.scrollHeight}).observe(log)
+const openSettings=KokoroSettings.mount($('preferences').firstElementChild,values=>{
+  profile=values
+  $('preferences').close()
+  if(!detached&&!lift)show(resume)
+  if(detached)activate(sheet)
+  personalize()
+  field.focus({preventScroll:true})
+})
+$('settingsButton').onclick=$('preferencesButton').onclick=()=>openSettings(profile)
+personalize()
+if(!code)preview(0)
+clearThread()
+setHeight(0)
+if(location.hash==='#runner')show(compact)
+if(location.hash==='#error')answer(examples[0][0])
+if(location.hash==='#chat'){answer(examples[0][0]);answer(examples[1][0])}
+</script></html>
