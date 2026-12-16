@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Sumi Edit · desktop study</title><link rel="stylesheet" href="sumi.css">
+<style>
+.screen{width:100vw;height:100dvh;display:grid;place-items:center;padding:0 12px 30px}
+.win{position:relative;width:min(760px,96vw);height:min(555px,89vh)}
+.folder .win{width:min(1080px,96vw);height:min(740px,91vh)}
+button,input{font:inherit;color:inherit;border:0;background:transparent;padding:3px 10px}
+button{cursor:pointer}button:hover,button:focus-visible,.selected{background:var(--selection);color:var(--selection-text)}
+.tools,.tabs,.foot,.search{display:flex;gap:3px;align-items:center;padding:3px}
+.tools{border-top:1px solid var(--bevel-shadow)}.tools i{height:18px;border-left:1px solid var(--bevel-shadow);margin:0 4px}
+.body,article{display:flex;min-height:0;flex:1;gap:3px}
+article{flex-direction:column;gap:0}aside{width:195px;background:var(--paper);padding:4px}
+aside button{display:block;width:100%;text-align:left;padding:4px 0 4px 33px}
+aside strong{display:block;padding:5px 8px}aside small{display:block;padding:7px 8px;color:var(--ink-dim);font-size:12px}
+.tabs{padding:0 0 0 2px;gap:1px}.tabs button{padding:4px 16px}
+.tabs .selected{background:var(--paper);color:var(--ink);font-weight:600;box-shadow:inset 0 2px var(--seal)}
+#paper{flex:1;overflow:auto;background:#ecebe6;position:relative;min-height:0}
+#page{min-height:100%;font:16px/1.6 "Sumi UI",sans-serif;white-space:pre-wrap;padding:30px 7%;outline:none}
+.code #page{font:14px/21px "Sumi Mono",monospace;padding:10px 0;white-space:pre;counter-reset:lines;min-width:max-content}
+.code #page div{counter-increment:lines;min-height:21px}
+.code #page div:before{content:counter(lines);display:inline-block;width:38px;text-align:right;color:#77766f;font-size:12px;padding-right:10px;border-right:1px solid #c9c8c3;margin-right:14px;background:#dfded8;user-select:none}
+.code #page .bad{background:#ebd9ce}.code #page .jump{background:#f9edbe}
+b{color:#803930}em{color:#356341;font-style:normal}u{text-decoration:none;color:#355779}
+#out{background:var(--term-bg);color:var(--term-fg);padding:8px 13px;font:13px/21px "Sumi Mono";margin-top:3px}
+#out button{color:var(--a1);padding:0;text-decoration:underline}
+.foot span{padding:2px 9px}.fill{flex:1}.search input{background:#ecebe6}
+.screen:not(.folder) .browse,.screen:not(.project) .dev,[hidden]{display:none!important}
+@media(max-width:700px){aside,.clock,.desks,.tools i{display:none}.tools,.bar,.foot{flex-wrap:wrap}.bar button{padding:2px 4px}.win,.folder .win{height:90vh}.foot span{padding:2px 4px}}
+.menu{z-index:5;max-height:calc(100vh - 38px);overflow:auto}
+.menu button.it{width:100%;text-align:left}
+.menu button.it:is(:hover,:focus):enabled{background:var(--selection);color:var(--selection-text);outline:none}
+.menu button.it:is(:hover,:focus):enabled .k{color:var(--face)}
+.menu button.it:disabled{background:transparent;color:var(--ink-dim);cursor:default}
+#page::selection,#page *::selection{background:var(--selection);color:var(--selection-text)}
+</style>
+<div class="screen" id="desk">
+<div class="win active">
+<div class="title"><span class="sq"></span><span id="caption"></span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>Search</span><span>View</span><span class="dev">Build</span><span>Tools</span><span>Help</span></div>
+<div class="tools"><button class="raised" onclick="show('Untitled')">New</button><button class="raised" id="folder">Open folder…</button><button class="raised" id="save">Save</button><i></i><button class="raised" onclick="document.execCommand('undo')">Undo</button><button class="raised" id="findBtn">Find…</button><span class="fill"></span><button class="raised browse" id="projectAction">Open project…</button><button class="raised browse" id="tree">Files</button><button class="raised dev" id="build">▶ Build</button><button class="raised dev" id="toggle">Output</button></div>
+<div class="body">
+<aside class="sunken browse" id="side"><small>~/src</small><strong>▾　<i class="ico dir"></i>　greetings</strong><div id="files"></div>
+<button id="projectFile" title="Open the sample project">greetings.project</button></aside>
+<article>
+<div class="tabs browse" id="tabs"></div>
+<div class="search" hidden id="searchbar">Find <input class="sunken" id="query"><button class="raised" id="next">Next</button><button onclick="searchbar.hidden=true">×</button></div>
+<div class="sunken" id="paper"><div id="page" contenteditable="true" spellcheck="false"></div></div>
+<div class="sunken dev" id="out">
+<div id="cmd" hidden><span class="c4">~/src/greetings</span> $ tcc -o hello main.c</div>
+<button id="error" hidden>main.c:8: error: 'greetng' undeclared</button>
+<div id="result">No builds yet</div></div>
+</article></div>
+<div class="foot"><span class="sunken fill" id="status"></span><span class="sunken" id="kind"></span><span class="sunken">UTF-8</span><span class="sunken">LF</span></div>
+</div>
+<div class="bar"><span class="bbtn start raised"><img src="logo/sumi-logo-16.svg" width="16" alt="">Sumi</span><span class="desks sunken"><span class="on has">1</span><span>2</span><span>3</span><span>4</span></span>
+<button class="bbtn raised" id="note">Packing list.txt — Sumi Edit</button><button class="bbtn raised" id="code">greetings — Sumi Edit</button><span class="clock sunken" style="margin-left:auto">jeff · Wed 16 Dec · 14:02</span></div>
+</div>
+<script>
+const plain='Packing list.txt', source='main.c';
+const docs={
+  [plain]:'Weekend on the coast\n\nTake the early train to Den Helder. Meet Sam at the ferry terminal and pick up the bikes on the other side.\n\nFor the ride\n\n    Rain jackets and gloves\n    Two lights, fully charged\n    Thermos and sandwiches\n    Paper map of the island\n\nBefore we leave, check the last ferry back on Sunday.',
+  [source]:'#include <stdio.h>\n#include "greeting.h"\n\nint main(void)\n{\n    const char *greeting = GREETING;\n\n    puts(greetng);\n    return 0;\n}',
+  'greeting.h':'#define GREETING "Hello, Sumi!"',
+  'README.txt':'Greetings\n\nA tiny program to test the C compiler.\n\nBuild with tcc -o hello main.c and run ./hello.',
+  'Untitled':''
+};
+const names=[source,'greeting.h','README.txt'], dirty=new Set();
+let current, projectOpen=false, built=false;
+function setProject(open){
+  projectOpen=open;
+  desk.classList.toggle('project',open);
+  projectAction.textContent=open?'Close project':'Open project…';
+  projectFile.classList.toggle('selected',open);
+  if(!open){built=false;out.hidden=true;cmd.hidden=error.hidden=true;result.textContent='No builds yet'}
+  show(names.includes(current)?current:source);
+}
+projectAction.onclick=()=>setProject(!projectOpen);
+projectFile.onclick=()=>setProject(true);
+out.hidden=true;
+function buttons(parent,list){
+  parent.replaceChildren();
+  for(const name of list){
+    const b=document.createElement('button');
+    b.textContent=name+(dirty.has(name)?' •':'');
+    b.className=name===current?'selected':'raised';
+    if(parent===files && b.className==='raised')b.className='';
+    b.onclick=()=>show(name);parent.append(b);
+  }
+}
+function labels(){
+  caption.textContent=current+(dirty.has(current)?' •':'')+(names.includes(current)?' — greetings':'')+' — Sumi Edit';
+  buttons(files,names);buttons(tabs,names);
+  document.getElementById('status').textContent=dirty.has(current)?'Modified':(names.includes(current)?'~/src/greetings/':'')+current;
+}
+function show(name){
+  current=name;
+  const browsing=names.includes(name), c=/\.[ch]$/.test(name);
+  desk.classList.toggle('folder',browsing);desk.classList.toggle('code',c);
+  code.classList.toggle('on',browsing);note.classList.toggle('on',!browsing);
+  desk.classList.toggle('project',projectOpen && browsing);
+  kind.textContent=c?'C source':'Plain text';
+  folder.textContent=browsing?'Close folder':'Open folder…';
+  if(c){
+    page.replaceChildren();
+    for(const line of docs[name].split('\n')){
+      const row=document.createElement('div');
+      if(built && name===source && line.includes('greetng'))row.className='bad';
+      for(const token of line.split(/("[^"]*"|<[^>]*>|#\w+|\b(?:int|void|const|char|return|puts|main)\b)/g)){
+        const tag=/^["<]/.test(token)?'em':/^(puts|main)$/.test(token)?'u':/^(#\w+|int|void|const|char|return)$/.test(token)?'b':'span';
+        const s=document.createElement(tag);s.textContent=token;row.append(s);
+      }
+      page.append(row);
+    }
+  }else page.textContent=docs[name];
+  paper.scrollTop=0;labels();
+}
+page.oninput=()=>{docs[current]=page.innerText;dirty.add(current);labels()};
+save.onclick=()=>{dirty.delete(current);labels();document.getElementById('status').textContent='Saved in this preview'};
+note.onclick=()=>show(plain);code.onclick=()=>show(source);
+folder.onclick=()=>{
+  if(names.includes(current)){setProject(false); show(plain)}
+  else {side.hidden=false;show(source)}
+};
+tree.onclick=()=>side.hidden=!side.hidden;
+toggle.onclick=()=>{out.hidden=!out.hidden};
+findBtn.onclick=()=>{searchbar.hidden=false;query.focus()};
+next.onclick=()=>{if(query.value){page.focus();window.find(query.value,false,false,true)}};
+error.onclick=()=>{
+  show(source);const row=page.querySelector('.bad');if(!row)return;
+  row.classList.add('jump');row.scrollIntoView({block:'nearest'});page.focus();
+  const walker=document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
+  while(walker.nextNode()){
+    const n=walker.currentNode,i=n.data.indexOf('greetng');
+    if(i>=0){getSelection().setBaseAndExtent(n,i,n,i+7);break}
+  }
+};
+build.onclick=()=>{
+  built=true;cmd.hidden=false;show(current);
+  out.hidden=false;error.hidden=!docs[source].includes('greetng');
+  result.textContent=error.hidden?'Preview · sample typo removed (no compiler running)':'Build stopped · 1 error';
+};
+show(location.hash==='#folder'?source:plain);
+if(location.hash==='#project')setProject(true);
+// Preview only. Clipboard contents stay inside this page.
+const popup=document.createElement('div');
+popup.className='menu';
+popup.hidden=true;
+popup.setAttribute('role','menu');
+desk.append(popup);
+let clip='', origin, savedRange;
+function dismiss(){
+  if(popup.hidden)return;
+  popup.hidden=true;
+  if(origin?.isConnected)origin.focus({preventScroll:true});
+  if(savedRange && page.contains(savedRange.startContainer)){
+    const sel=getSelection();sel.removeAllRanges();sel.addRange(savedRange);
+  }
+  savedRange=null;
+}
+function context(target,x,y,keyboard){
+  const item=target.closest('#files button,#tabs button,#projectFile');
+  if(!item && !page.contains(target))return;
+  dismiss();
+  origin=item||page;
+  popup.replaceChildren();
+  function add(label,action,hint='',disabled=false){
+    const row=document.createElement('button');
+    row.className='it';row.setAttribute('role','menuitem');
+    row.textContent=label;row.disabled=disabled;row.tabIndex=-1;
+    const key=document.createElement('span');key.className='k';key.textContent=hint;
+    row.append(key);
+    row.onclick=()=>{dismiss();action()};
+    popup.append(row);
+  }
+  const divider=()=>popup.append(document.createElement('hr'));
+  if(item){
+    const name=item.textContent.replace(/ •$/,'');
+    if(item===projectFile){
+      add(projectOpen?'Close Project':'Open Project',()=>setProject(!projectOpen));
+    }else{
+      add(item.parentElement===tabs?'Activate Tab':'Open',()=>show(name));
+    }
+    add('Copy Path',()=>{clip='~/src/greetings/'+name});
+  }else{
+    const sel=getSelection();
+    const inside=sel.rangeCount && page.contains(sel.anchorNode) && page.contains(sel.focusNode);
+    const hit=inside && Array.from(sel.getRangeAt(0).getClientRects()).some(r=>x>=r.left && x<=r.right && y>=r.top && y<=r.bottom);
+    if(!keyboard && !hit){
+      const pos=document.caretPositionFromPoint?.(x,y);
+      if(pos && page.contains(pos.offsetNode))sel.collapse(pos.offsetNode,pos.offset);
+      else {
+        const r=document.caretRangeFromPoint?.(x,y);
+        if(r && page.contains(r.startContainer))sel.collapse(r.startContainer,r.startOffset);
+      }
+    }
+    if(sel.rangeCount && page.contains(sel.anchorNode) && page.contains(sel.focusNode)){
+      savedRange=sel.getRangeAt(0).cloneRange();
+      if(keyboard){
+        const r=savedRange.getBoundingClientRect();
+        if(r.height){x=r.left;y=r.bottom}
+      }
+    }
+    const selected=savedRange?.toString()||'';
+    add('Undo',()=>document.execCommand('undo'),'Ctrl+Z',!document.queryCommandEnabled('undo'));
+    divider();
+    add('Cut',()=>{clip=selected;document.execCommand('delete')},'',!selected);
+    add('Copy',()=>{clip=selected},'',!selected);
+    add('Paste',()=>document.execCommand('insertText',false,clip),'',!clip);
+    divider();
+    add('Select All',()=>getSelection().selectAllChildren(page),'Ctrl+A');
+    add('Find…',()=>{query.value=selected;findBtn.click()},'Ctrl+F');
+  }
+  popup.hidden=false;
+  popup.style.left=Math.max(0,Math.min(x,innerWidth-popup.offsetWidth-5))+'px';
+  popup.style.top=Math.max(0,Math.min(y,innerHeight-popup.offsetHeight-34))+'px';
+  popup.querySelector('button:enabled')?.focus({preventScroll:true});
+}
+desk.addEventListener('contextmenu',e=>{
+  if(!e.target.closest('#page,#files button,#tabs button,#projectFile,.menu'))return;
+  e.preventDefault();context(e.target,e.clientX,e.clientY,false);
+});
+document.addEventListener('keydown',e=>{
+  if(!popup.hidden){
+    const rows=[...popup.querySelectorAll('button:enabled')];
+    const i=rows.indexOf(document.activeElement);
+    if(e.key==='Escape'||e.key==='Tab')dismiss();
+    else if(e.key==='Enter'||e.key===' ')rows[i]?.click();
+    else if(e.key==='Home')rows[0].focus();
+    else if(e.key==='End')rows.at(-1).focus();
+    else if(['ArrowDown','ArrowUp'].includes(e.key))rows[(i+(e.key==='ArrowDown'?1:-1)+rows.length)%rows.length].focus();
+    e.preventDefault();
+  }else if(e.key==='ContextMenu'||(e.key==='F10'&&e.shiftKey)){
+    const r=e.target.getBoundingClientRect();e.preventDefault();
+    context(e.target,r.left+16,r.top+20,true);
+  }
+},true);
+let eatClick=false;
+document.addEventListener('pointerdown',e=>{
+  eatClick=!popup.hidden&&!popup.contains(e.target);
+  if(eatClick){e.preventDefault();e.stopPropagation();dismiss()}
+},true);
+document.addEventListener('click',e=>{
+  if(eatClick && e.detail){e.preventDefault();e.stopPropagation();eatClick=false}
+},true);
+window.addEventListener('blur',dismiss);
+window.addEventListener('resize',dismiss);
+</script></html>

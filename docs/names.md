@@ -19,6 +19,15 @@ Why: the owner found ink names for services "vague and arbitrary" ("Gaku has cra
 | File system | **Kura Filesystem**, KuraFS (蔵): crate `sumi-kurafs`, service `kurafsd`, tool `kura` (owner, 2026-12-11) | storehouse | (not in menus) |
 | Terminal app | **Suzuri** (硯) | inkstone | Terminal |
 
+## Graphical platform · 16 December 2026
+
+**Kami** names the graphical environment and windowing system.
+**Kami UI** is the declarative Rust framework, imported through
+`kami::prelude::*`. **Sumi** owns the platform APIs in `sumi` and the
+`cargo sumi` tooling. **Sumi Edit** is the text and project editor.
+See the [9.11 design](superpowers/specs/2026-12-16-sumi-phase9-11-desktop-design.md)
+for the planned public crates and the boundary with existing libraries.
+
 Phase 9 uses the descriptive name `windowd` for the window server.
 The application format is **Sumi App Bundle** (SAB). Its directory
 ends in `.app`, as in `Suzuri.app`. See [the desktop guide](desktop.md).
