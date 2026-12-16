@@ -1,8 +1,8 @@
 # KuraFS after Stage 5 · review and verification plan
 
-16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · Planned
+16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R1 complete, R2 next
 
-**Release remains blocked on writable mount and block ownership.** The
+**R1 is fixed on the review branch. Release review continues.** The
 [handoff](2026-12-16-sumi-kurafs-review-handoff.md) reports a live block
 becoming eligible for reuse on an inconsistent test pool. It establishes
 neither data loss on an ordinary disk nor how that inconsistency might
@@ -55,21 +55,21 @@ bits decide whether to call `validate_history_before_write`. Trace the
 whole open sequence, including any writes during load, before selecting
 a fix. Preserve both maintenance checks before root selection.
 
-- [ ] Use a permanent simulator regression for the handoff case. Cover
+- [x] Use a permanent simulator regression for the handoff case. Cover
   `ro_compat = 0`, `SNAPSHOT_RO` and a mixed ring with an older unflagged
   root. Exercise ordinary open and explicit `open_at` rewind. Include
   clean controls for each state, legitimate clones and shared history.
-- [ ] Require refusal for inconsistent ownership before changing the
+- [x] Require refusal for inconsistent ownership before changing the
   source. Check the disk write trace and compare the entire image before
   and after refusal, including both ring copies. Check read-only diagnostics
   separately. A failed rewind must preserve the newer commits.
-- [ ] On valid pools follow replacement, unlink, snapshot deletion,
+- [x] On valid pools follow replacement, unlink, snapshot deletion,
   retirement, commit and reopen. Check both stripes where present against
   [the physical walk](../../../crates/sumi-kurafs/src/tests/pool.rs)
   and compare file bytes to a separately maintained model. Distinguish
   old roots legitimately holding pending blocks from live blocks eligible
   for reuse. Show eventual release after the last holder and keep expire.
-- [ ] Re-run existing blind-slot, rewind, bitmap reconstruction, unknown
+- [x] Re-run existing blind-slot, rewind, bitmap reconstruction, unknown
   feature and purge tests. Resolve any conflict with documented degraded
   operation explicitly. Measure valid mount reads and elapsed time before
   and after the change on the same small and history-heavy pools.
@@ -206,4 +206,60 @@ cargo xtask kura-check "$DISPOSABLE_IMAGE"
 
 | Section | Revision and evidence | Decision and next step |
 | --- | --- | --- |
-| R1 | [Prior handoff](2026-12-16-sumi-kurafs-review-handoff.md) at `2f000bb8` | Open blocker. Start with the simulator controls on `ca0aeabc`. |
+| R1 | `01a5e0d7` · [Host results](#r1-evidence--16-december-2026) | Fixed and verified on this branch. Resume at R2 with grouped writes and reservations. |
+
+### R1 evidence · 16 December 2026
+
+**Finding.** On the original engine at `ca0aeabc`, the simulator's
+read-only check reported duplicate ownership while the unflagged writable
+open returned success. The regression failed before any retirement. This
+reproduces the admission error. It does not show that normal writes caused
+the initial inconsistency.
+
+**Decision.** Every writer now checks the selected commit and older
+counting roots before policy installation, rewind or release. The store
+stays read-only through policy installation, so even an incidental repair
+cannot write during these checks. A successful mount can repair on later
+reads or an explicit check. The disk format and public API are unchanged.
+
+- `writable_selection_requires_extent_ownership` covers ordinary open
+  and rewind with flags zero and `SNAPSHOT_RO`, with both good copies
+  and with one unreadable metadata copy. The mixed case rewinds past a
+  newer flagged commit. All eight refusals require tree damage, no writes
+  or flushes and byte-for-byte identical durable images.
+- `valid_rewind_keeps_live_and_retired_extents_distinct` reopens both
+  feature states, rewinds, unlinks and compares independently expected
+  bytes and physical allocation before and after the retention window.
+  The existing clone and snapshot deletion cases exercise valid sharing,
+  saved views, final release and reuse.
+- Conflicts in retained removed-volume trees and a stale timed root
+  exposed after twin loss (R38) now stop fresh writers. The simulator
+  exercises retirement and supersession separately in an existing session.
+  A reachable block marked free also blocks writable open. A leak alone
+  does not. Plain pools retain blind-slot release holds (R12), whole-chunk
+  holds on uncertain bitmap rebuild (R25) and local read diagnostics.
+  Shared views still require a complete walk. Both maintenance checks and
+  unknown-feature checks precede writable admission.
+
+**Mount cost.** Median of 11 release-mode opens per simulated pool in
+`writable_open_cost`. These host timings are indicative. The read counts
+show the effect of using the slots already read at selection. Later
+checks and rebuilds still read the ring afresh.
+
+| Pool | Base reads | R1 reads | Base median | R1 median |
+| --- | ---: | ---: | ---: | ---: |
+| One file, no history | 157 | 173 | 103 µs | 147 µs |
+| One file, 12 saved versions | 490 | 342 | 2.075 ms | 1.295 ms |
+
+```sh
+cargo test --locked --offline --release -p sumi-kurafs --lib writable_ -- --nocapture --test-threads=1
+cargo test --locked --offline --release -p sumi-kurafs -p sumi-kurafs-serve
+```
+
+**Results at `01a5e0d7`.** The two targeted tests passed. The full
+ordinary release suites passed 275 engine tests in 41.15 seconds and
+90 service tests in 0.14 seconds. The unmodified engine had passed 272
+ordinary tests before adding the regression. The ten opt-in engine cases
+and guest tests remain for R5–R6. The source of the inconsistent fixture
+was deliberate test construction. No ordinary workload producing that
+state was established.
