@@ -897,8 +897,13 @@ impl Client {
                             if q.generation != generation {
                                 return Err(sumi_proto::UNAVAILABLE);
                             }
-                            desk.bind_key(self.id, self.observer.grants, &q)
-                                .map(|()| None)
+                            desk.bind_key(self.id, self.observer.grants, &q)?;
+                            // Session verification can precede the launcher's
+                            // initial scan. Mark registration, never keystrokes.
+                            if s.timing.is_some() && self.component == Some(Component::Launcher) {
+                                let _ = sumi_rt::debug_write(self.log, "launcher shortcuts registered");
+                            }
+                            Ok(None)
                         })
                     } else {
                         Observe::decode(msg).and_then(|q| {

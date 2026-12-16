@@ -8,7 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use sumi::document::private::PrivateEntry;
 use sumi_proto::screen::mods;
 use surface::Surface;
-use workspace::{Panel, VIEW, Workspace};
+use workspace::{OPEN_PAGE, Panel, VIEW, Workspace};
 
 #[derive(Clone)]
 struct Ui {
@@ -20,6 +20,7 @@ struct Ui {
     replace: State<String>,
     name: State<String>,
     folder_name: State<String>,
+    selected: State<Vec<u64>>,
 }
 impl Ui {
     fn new() -> Self {
@@ -32,6 +33,7 @@ impl Ui {
             replace: State::new(String::new()),
             name: State::new(String::new()),
             folder_name: State::new(String::new()),
+            selected: State::new(vec![]),
         }
     }
     fn export(&self) -> Option<kami::Export> {
@@ -90,8 +92,18 @@ impl Ui {
         let mut w = self.model.borrow_mut();
         let old_panel = w.panel;
         let old_folder = w.folder.clone();
+        let old_page = w.page;
+        let old_base = w.row_base;
         if let Err(e) = f(&mut w) {
             w.report(e);
+        }
+        if w.panel == Panel::Open
+            && (old_panel != w.panel || old_folder != w.folder || old_page != w.page)
+        {
+            self.selected
+                .set(w.open_rows().next().map(|(id, _)| id).into_iter().collect());
+        } else if old_base != w.row_base {
+            self.selected.set(vec![]);
         }
         if old_panel != w.panel || old_folder != w.folder {
             self.folder_name.set(String::new());
@@ -130,8 +142,106 @@ impl Ui {
                 true
             })
     }
+    fn file_tree(&self, w: &Workspace) -> View {
+        let items: Vec<_> = w
+            .open_rows()
+            .map(|(id, entry)| {
+                (
+                    id,
+                    match entry {
+                        PrivateEntry::Folder(name) => format!("{name}/"),
+                        PrivateEntry::File(name) => name.clone(),
+                    },
+                )
+            })
+            .collect();
+        let ids: Vec<_> = items.iter().map(|&(id, _)| id).collect();
+        let selection = self.selected.clone();
+        let all = selection.clone();
+        let page_ids = ids.clone();
+        let ui = self.clone();
+        let mut tree = FileTree::new(items, selection.binding())
+            .label("Private files")
+            .autofocus(true)
+            .grow(0)
+            .key(69)
+            .on_command(
+                Command::SelectAll,
+                |_| true,
+                move |_| all.set(page_ids.clone()),
+            )
+            .on_key(move |key, m, repeat| {
+                match key {
+                    0x51 | 0x52 => {
+                        // First is the keyboard target, last is the fixed range anchor.
+                        let old = selection.get();
+                        let index =
+                            |k: Option<&u64>| ids.iter().position(|id| Some(id) == k).unwrap_or(0);
+                        let lead = index(old.first());
+                        let next = if old.is_empty() {
+                            0
+                        } else if key == 0x51 {
+                            (lead + 1).min(ids.len() - 1)
+                        } else {
+                            lead.saturating_sub(1)
+                        };
+                        let anchor = if m & mods::SHIFT != 0 {
+                            index(old.last())
+                        } else {
+                            next
+                        };
+                        let mut range = ids[next.min(anchor)..=next.max(anchor)].to_vec();
+                        if next > anchor {
+                            range.reverse();
+                        }
+                        selection.set(range);
+                    }
+                    0x28 if !repeat => ui.open_selected(&ids),
+                    0x29 if !repeat => ui.update(Workspace::dismiss),
+                    _ => return false,
+                }
+                true
+            });
+        for command in [
+            Command::Open,
+            Command::Custom("kami.copy-path".into()),
+            Command::Copy,
+        ] {
+            let open = command == Command::Open;
+            let multiple = command == Command::Copy;
+            let check = self.clone();
+            let invoke = self.clone();
+            tree = tree.on_command(
+                command,
+                move |item| {
+                    item.is_some_and(|key| {
+                        check.selected.get().contains(&key)
+                            && check.model.borrow().row_enabled(key, open)
+                    })
+                },
+                move |item| {
+                    let keys = if multiple {
+                        invoke.selected.get()
+                    } else {
+                        item.into_iter().collect()
+                    };
+                    invoke.update(|w| w.act_on_rows(&keys, open));
+                },
+            );
+        }
+        // Editing shortcuts must not fall through to the document behind the list.
+        for command in [Command::Cut, Command::Paste, Command::Undo, Command::Redo] {
+            tree = tree.on_command(command, |_| false, |_| {});
+        }
+        tree
+    }
+    fn open_selected(&self, ids: &[u64]) {
+        if let Some(key) = self.selected.get().first().filter(|key| ids.contains(key)) {
+            self.update(|w| w.act_on_rows(&[*key], true));
+        }
+    }
     fn browser(&self, w: &Workspace, rows: &mut Vec<View>) {
-        const PAGE: usize = 3;
+        let page_size = if w.panel == Panel::Open { OPEN_PAGE } else { 3 };
         let mut header = vec![];
         if let Some(parent) = w.folder.parent() {
             header.push(self.button("Up", move |w| w.browse(parent.clone())).key(61));
@@ -176,24 +286,42 @@ impl Ui {
                 Ok(())
             }));
         }
-        for (index, entry) in w.files.iter().skip(PAGE * page).take(PAGE).enumerate() {
-            let label = match entry {
-                PrivateEntry::Folder(name) => format!("{}/", short(name, 14)),
-                PrivateEntry::File(name) => short(name, 14),
-            };
-            let entry = entry.clone();
-            let folder = w.folder.clone();
-            entries.push(
-                self.button(label, move |w| {
-                    if w.folder != folder || w.panel != panel || w.page != page {
-                        return Ok(());
-                    }
-                    w.choose_entry(&entry)
-                })
-                .key(70 + index as u64),
-            );
+        if panel == Panel::Open && w.open_rows().next().is_some() {
+            rows.push(self.file_tree(w));
+            let ui = self.clone();
+            let ids: Vec<_> = w.open_rows().map(|(id, _)| id).collect();
+            let targets = ids.clone();
+            entries.push(Button::new("Open selected", move || ui.open_selected(&targets)).key(70));
+            let selected = self.selected.clone();
+            entries.push(Button::new("Select page", move || {
+                selected.set(ids.clone())
+            }));
+        } else {
+            for (index, entry) in w
+                .files
+                .iter()
+                .skip(page_size * page)
+                .take(page_size)
+                .enumerate()
+            {
+                let label = match entry {
+                    PrivateEntry::Folder(name) => format!("{}/", short(name, 14)),
+                    PrivateEntry::File(name) => short(name, 14),
+                };
+                let entry = entry.clone();
+                let folder = w.folder.clone();
+                entries.push(
+                    self.button(label, move |w| {
+                        if w.folder != folder || w.panel != panel || w.page != page {
+                            return Ok(());
+                        }
+                        w.choose_entry(&entry)
+                    })
+                    .key(70 + index as u64),
+                );
+            }
         }
-        if w.files.len() > PAGE * (page + 1) {
+        if w.files.len() > page_size * (page + 1) {
             entries.push(self.button("More", move |w| {
                 w.page = page + 1;
                 Ok(())

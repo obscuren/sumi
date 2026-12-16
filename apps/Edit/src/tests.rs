@@ -740,3 +740,138 @@ fn recycled_view_waits_for_frozen_documents_before_resetting() {
     replacement.commit_text("new ");
     assert_eq!(ui.model.borrow().buffer().text(), "new draft");
 }
+
+#[test]
+#[cfg(unix)]
+fn private_tree_preserves_range_targets_clicked_row_and_rejects_stale_choices() {
+    let dir = std::env::temp_dir().join(format!("edit-range-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(file), file).unwrap();
+    }
+    let (ui, mut scene) = launch();
+    ui.update(|w| {
+        *w = Workspace::preview(dir.clone());
+        w.input("draft");
+        w.command(&Command::Open)
+    });
+    scene.update(800, 600, 1).unwrap();
+    let tree = scene.id(69).expect("folder tree");
+    assert_eq!(scene.focused(), Some(tree));
+    scene.key(0x51, mods::SHIFT, false);
+    scene.update(800, 600, 1).unwrap();
+    let right = |scene: &mut Scene, row| {
+        let r = scene.tree().bounds(tree).unwrap();
+        let y = (r.y..r.y + r.h as i32)
+            .find(|&y| scene.tree().row_at(tree, y) == Some(row))
+            .unwrap();
+        for down in [true, false] {
+            scene.pointer(r.x + 1, y, true, down).unwrap();
+        }
+    };
+    right(&mut scene, 3);
+    assert_eq!(ui.selected.get(), [3]);
+    scene.key(0x29, 0, false);
+    assert_eq!(scene.focused(), Some(tree));
+    scene.key(0x52, 0, false);
+    scene.key(0x52, 0, false);
+    scene.key(0x51, mods::SHIFT, false);
+    scene.update(800, 600, 1).unwrap();
+    right(&mut scene, 1);
+    assert_eq!(ui.selected.get(), [2, 1]);
+    assert_eq!(ui.model.borrow().buffer().text(), "draft");
+    scene.menu_key(kami::MenuKey::End).unwrap();
+    scene.menu_key(kami::MenuKey::Enter).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    assert_eq!(scene.focused(), Some(tree));
+    scene.key(0x43, mods::SHIFT, false);
+    scene.key(0x28, 0, false);
+    scene.update(800, 600, 1).unwrap();
+    assert_eq!(ui.model.borrow().buffer().text(), "b.txt");
+    scene.invoke(Command::New).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    scene.invoke(Command::Paste).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    assert_eq!(ui.model.borrow().buffer().text(), "a.txt");
+    scene.invoke(Command::Open).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    scene.invoke(Command::SelectAll).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    assert_eq!(ui.selected.get().len(), 3);
+    scene.invoke(Command::Copy).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    scene.key(0x65, 0, false);
+    ui.selected.set(vec![]);
+    assert_eq!(
+        scene.menu_key(kami::MenuKey::Enter),
+        Err(kami::Reject::Stale)
+    );
+    scene.update(800, 600, 1).unwrap();
+    scene.key(0x51, 0, false);
+    scene.update(800, 600, 1).unwrap();
+    scene.key(0x65, 0, false);
+    std::fs::remove_file(dir.join("a.txt")).unwrap();
+    scene.menu_key(kami::MenuKey::Enter).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    assert_eq!(ui.model.borrow().panel, Panel::Open);
+    assert!(ui.selected.get().is_empty());
+    assert_eq!(scene.invoke(Command::Open), Err(kami::Reject::Disabled));
+    scene.key(0x29, 0, false);
+    scene.update(800, 600, 1).unwrap();
+    scene.invoke(Command::New).unwrap();
+    scene.update(800, 600, 1).unwrap();
+    scene.invoke(Command::Paste).unwrap();
+    assert_eq!(ui.model.borrow().buffer().text(), "a.txt\nb.txt\nc.txt");
+    std::fs::remove_file(dir.join("b.txt")).unwrap();
+    std::fs::remove_file(dir.join("c.txt")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn full_tab_strip_disables_file_open_without_falling_back_to_the_document() {
+    let (ui, mut scene) = launch();
+    ui.update(|w| {
+        while w.enabled(&Command::New) {
+            w.command(&Command::New)?;
+        }
+        w.input("unsaved");
+        w.panel = Panel::Open;
+        w.files = vec![PrivateEntry::File("notes".into())];
+        Ok(())
+    });
+    scene.update(800, 600, 1).unwrap();
+    scene.key(0x65, 0, false);
+    let menu = scene.menu_rows();
+    assert!(menu.iter().any(|r| r.label == "Open" && !r.enabled));
+    assert!(menu.iter().any(|r| r.label == "Copy Path" && r.enabled));
+    scene.dismiss();
+    for command in [Command::Open, Command::Cut, Command::Paste, Command::Undo] {
+        assert_eq!(scene.invoke(command), Err(kami::Reject::Disabled));
+    }
+    assert_eq!(ui.model.borrow().buffer().text(), "unsaved");
+    assert_eq!(ui.model.borrow().panel, Panel::Open);
+}
+
+#[test]
+#[cfg(unix)]
+fn failed_refresh_retires_old_rows() {
+    let dir = std::env::temp_dir().join(format!("edit-refresh-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut w = Workspace::preview(dir.clone());
+    std::fs::write(dir.join("a"), "").unwrap();
+    w.command(&Command::Open).unwrap();
+    let id = w.open_rows().next().unwrap().0;
+    w.dismiss().unwrap();
+    std::fs::remove_file(dir.join("a")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    w.command(&Command::Open).unwrap();
+    assert!(w.open_rows().next().is_none());
+    w.dismiss().unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("b"), "").unwrap();
+    w.command(&Command::Open).unwrap();
+    let fresh = w.open_rows().next().unwrap().0;
+    std::fs::remove_file(dir.join("b")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_ne!(id, fresh);
+}

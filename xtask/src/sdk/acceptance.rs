@@ -10,46 +10,50 @@ pub(crate) fn enabled() -> bool {
 fn fixtures(root: &Path, guest: Guest, dir: &Path) -> Result<Vec<image::SysFile>, String> {
     let source = dir.join(format!("Sketch-{}", std::process::id()));
     fs::create_dir(&source).map_err(|e| e.to_string())?;
-    let project = source.join("Sketch");
-    super::create(root, &project)?;
-    let tools = std_toolchain::ensure_for(root, guest)?;
-    fs::write(
-        project.join("src/main.rs"),
-        include_str!("fixtures/sketch.rs"),
-    )
-    .map_err(|e| e.to_string())?;
-    let spec = project.join("app.toml");
-    let mut manifest = fs::read_to_string(&spec).map_err(|e| e.to_string())?;
-    manifest.push_str(
-        r#"
+    let mut files = Vec::new();
+    for (name, main) in [
+        ("Sketch", include_str!("fixtures/sketch.rs")),
+        ("Paper", include_str!("fixtures/paper.rs")),
+    ] {
+        let project = source.join(name);
+        super::create(root, &project)?;
+        let tools = std_toolchain::ensure_for(root, guest)?;
+        fs::write(project.join("src/main.rs"), main).map_err(|e| e.to_string())?;
+        if name == "Sketch" {
+            let spec = project.join("app.toml");
+            let mut manifest = fs::read_to_string(&spec).map_err(|e| e.to_string())?;
+            manifest.push_str(
+                r#"
 [actions.double]
 description="Double an integer"
 arguments=["integer"]
 result="integer"
 caller="user"
 "#,
-    );
-    fs::write(spec, manifest).map_err(|e| e.to_string())?;
-    let out = root.join(crate::boot_parent(guest)).join("sketch-target");
-    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)
-        .args(["--bin", "Sketch"])
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("Sketch build failed: {status}"));
-    }
-    let binary = out.join(format!("{}-unknown-sumi/release/Sketch", guest.name()));
-    let mut files = Vec::new();
-    for (path, data) in super::package::collect(&project, "Sketch", &binary, guest)? {
-        files.push(image::SysFile {
-            path: format!("share/test/Sketch.app/{path}"),
-            mode: if path.starts_with("bin/") {
-                0o755
-            } else {
-                0o644
-            },
-            data,
-        });
+            );
+            fs::write(spec, manifest).map_err(|e| e.to_string())?;
+        }
+        let out = root.join(crate::boot_parent(guest)).join("sketch-target");
+        let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)
+            .args(["--bin", name])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("{name} build failed: {status}"));
+        }
+        let binary = out.join(format!("{}-unknown-sumi/release/{name}", guest.name()));
+
+        for (path, data) in super::package::collect(&project, name, &binary, guest)? {
+            files.push(image::SysFile {
+                path: format!("share/test/{name}.app/{path}"),
+                mode: if path.starts_with("bin/") {
+                    0o755
+                } else {
+                    0o644
+                },
+                data,
+            });
+        }
     }
     fs::remove_dir_all(source).map_err(|e| e.to_string())?;
     files.push(image::SysFile {
@@ -168,6 +172,10 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             tag: "logind",
             text: "desktop session 1 verified",
         },
+        Await {
+            tag: "windowd",
+            text: "launcher shortcuts registered",
+        },
         Pause(600),
         Monitor("sendkey meta_l-ret"),
         Await {
@@ -183,6 +191,10 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let saved = shot("saved");
     let changed = shot("changed");
     let second = shot("second");
+    let waiting = shot("dirty-logout");
+    let resumed = shot("dirty-resumed");
+    let selection = shot("open-selection");
+    let context = shot("open-context");
     let click = shot("click");
     let external = shot("external");
     let details = shot("details");
@@ -285,6 +297,19 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Type("// other view\n"),
             Pause(600),
             Monitor(&second),
+            // Both views share an unsaved buffer. The protected logout must
+            // wait for the participant. Cancel and edit in the same view.
+            Monitor("sendkey ctrl-alt-q"),
+            Expect{tag:"dispd",text:"protected form Confirm"},
+            Monitor("sendkey ret"),
+            Expect{tag:"dispd",text:"protected form Waiting"},
+            Pause(500),
+            Monitor(&waiting),
+            Monitor("sendkey esc"),
+            Pause(1200),
+            Type("// after cancel\n"),
+            Pause(600),
+            Monitor(&resumed),
             Monitor("sendkey meta_l-esc"),
             Pause(300),
             Monitor("sendkey c"),
@@ -345,10 +370,27 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(700),
             Type("picked.txt\n"),
             Pause(1400),
+            Monitor("sendkey ctrl-o"),
+            Pause(800),
+            Monitor("sendkey shift-down"),
+            Pause(400),
+            Monitor(&selection),
+            Monitor("sendkey shift-f10"),
+            Pause(400),
+            Monitor(&context),
+            Monitor("sendkey esc"),
+            Pause(350),
+            Monitor("sendkey esc"),
+            Pause(550),
             Monitor("sendkey ctrl-shift-s"),
             Pause(700),
             Type("export.txt"),
             Pause(400),
+            Monitor("sendkey meta_l-s"),
+            Expect{tag:"dispd",text:"protected review shown"},
+            Pause(400),
+            Monitor("sendkey esc"),
+            Pause(750),
             Monitor("sendkey meta_l-s"),
             Expect{tag:"dispd",text:"protected review shown"},
             Pause(400),
@@ -522,6 +564,13 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     Expect {
                         tag: "windowd",
                         text,
+                    },
+                    // Mapping precedes the first acknowledged frame. Sending
+                    // another shortcut before that acknowledgement can race
+                    // the outstanding request on the launcher connection.
+                    Expect {
+                        tag: "windowd",
+                        text: "client frame 1 pid ",
                     },
                 ]);
             }
@@ -771,7 +820,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         let original = verify_saved(
             &disk,
             b"hello.rs",
-            b"// other view\nfn main() {\n    // hello from suminine\n}\n// saved twice\n",
+            b"// other view\n// after cancel\nfn main() {\n    // hello from suminine\n}\n// saved twice\n",
         )?;
         let recovered = verify_saved(
             &disk,
@@ -788,6 +837,140 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         if original != recovered || original != picked || original == replacement {
             return Err("incorrect private storage identity after retry or replacement".into());
         }
+    }
+    if !editor && memory == crate::desktop_memory::Memory::EightGiB {
+        // A fresh job and the same disk. The system installation survived
+        // removal of the identically named home installation.
+        let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
+        reboot
+            .arg("-monitor")
+            .arg(format!("unix:{},server,nowait", monitor.display()));
+        let received = shot("rich-received");
+        let reply = shot("plain-received");
+        let verified = shot("rich-verified");
+        qemu::run_until(
+            reboot,
+            &[
+                Await {
+                    tag: "dispd",
+                    text: "protected form Entry",
+                },
+                Pause(500),
+                Type("shelltest\n"),
+                Secret(qemu::Protected("sumi-test-password\n")),
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 1 verified",
+                },
+                Pause(700),
+                Await {
+                    tag: "windowd",
+                    text: "launcher shortcuts registered",
+                },
+                Monitor("sendkey meta_l-ret"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=720x440 serial=1",
+                },
+                Pause(900),
+                Type("app install /sys/share/test/Paper.app && app run --system Sketch\n"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=400x200 serial=1",
+                },
+                Pause(900),
+                Monitor("sendkey meta_l-c"),
+                Pause(600),
+                Monitor("sendkey meta_l-spc"),
+                Pause(700),
+                Type("paper"),
+                Pause(500),
+                Monitor("sendkey shift-f10"),
+                Pause(400),
+                Monitor("sendkey f2"),
+                Pause(400),
+                Monitor("sendkey shift-f10"),
+                Pause(400),
+                Monitor("sendkey ret"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=420x210 serial=1",
+                },
+                Pause(900),
+                Monitor("sendkey meta_l-v"),
+                Pause(750),
+                Monitor(&received),
+                Monitor("sendkey meta_l-c"),
+                Pause(600),
+                Monitor("sendkey meta_l-tab"),
+                Pause(650),
+                Monitor("sendkey meta_l-v"),
+                Pause(750),
+                Monitor(&reply),
+                Monitor("sendkey meta_l-c"),
+                Pause(600),
+                Monitor("sendkey meta_l-tab"),
+                Pause(650),
+                Monitor("sendkey meta_l-v"),
+                Pause(750),
+                Monitor(&verified),
+                Monitor("sendkey meta_l-esc"),
+                Pause(350),
+                Monitor("sendkey c"),
+                Expect {
+                    tag: "windowd",
+                    text: "retired launch",
+                },
+                Pause(750),
+                Monitor("sendkey meta_l-esc"),
+                Pause(350),
+                Monitor("sendkey c"),
+                Expect {
+                    tag: "windowd",
+                    text: "retired launch",
+                },
+                Pause(750),
+                // Failed receipt assertions kill the fixture broker. Require an
+                // independently installed dynamic client to start afterwards.
+                Type("app run Glaze\n"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=380x190 serial=1",
+                },
+                Pause(600),
+                Monitor("sendkey meta_l-esc"),
+                Pause(350),
+                Monitor("sendkey c"),
+                Expect {
+                    tag: "windowd",
+                    text: "retired launch",
+                },
+                Pause(600),
+                Monitor("sendkey ctrl-alt-q"),
+                Expect {
+                    tag: "dispd",
+                    text: "protected form Confirm",
+                },
+                Monitor("sendkey ret"),
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 1 logout committed",
+                },
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 1 ended, job empty",
+                },
+            ],
+            &crate::fail_on(&[
+                ("windowd", "desktop stopped"),
+                ("logind", "desktop broker disconnected"),
+                ("init", "appd crashed"),
+            ]),
+            false,
+            Duration::from_secs(85),
+            Some(&monitor),
+            &qemu::Console::live(),
+        )?;
     }
     kura::check_sys_files(&disk, &sys)
 }

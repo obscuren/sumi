@@ -178,6 +178,39 @@ startup deadline in `dispd/src/state/startup.rs` precedes that request.
 Keep this recovery case open for GPU and KuraFS integration. The cause of
 the storage delay remains unknown.
 
+### Follow-up to 0c20d614
+
+On both targets, `applications-check` (`exchange-{arm,x}.log`) restarted
+on the same disk, installed Paper for the user and launched the surviving
+system Sketch. Paper accepted a rich selection, sent a plain receipt to
+Sketch and verified a second distinct rich selection dependent on that
+receipt. The three captures show the count advancing from one to two
+with “Paper replied” in between. Paper asserts both receipts on exit.
+Glaze ran afterwards and the session job drained. Earlier trials raced
+the first launcher registration on Arm and terminal initialisation on
+x86. The runner waits for registration and the first frame after each
+capacity increase. The five-root check remains required.
+
+Both `editor-check` runs (`dirty-{arm,x}.log`) reached protected Waiting
+with a shared dirty document. Cancelling resumed editing in the second
+view. Remount verified the added comment. The runner also cancels a
+protected export before retrying. The Open captures show range selection
+and a keyboard context menu. Private row actions compare names and types,
+so replacing a file with another of the same name and type is indistinguishable
+at listing time. Copy Path stays inside Edit.
+
+After those fixture builds, host regressions reproduced recycled private
+row IDs after a failed refresh, paste to a rebuilt handler and scrolling
+onto a disabled command despite an enabled visible alternative. All three
+passed after fixes. The host suite passed 922 tests in `rail-host.log`
+with the external SDK guest test excluded. Strict lint passed. Menu tests
+exercise local edges at both scales, pointer scrolling, submenu ancestry,
+type-ahead, mixed buttons and stale validation. Checkpoint tests simulate
+interrupted staging and stale acknowledgements with one account writer.
+Watch tests drive the real retry loop with simulated disconnects and
+overflow. Only usable events reset the 50, 250 and 1000 ms retry sequence.
+Live fault injection remains open.
+
 ## Evidence by milestone
 
 **A5 and B.** The checker copies a scaffold-built Sketch bundle and C
@@ -235,8 +268,8 @@ The text exchange client is gesture-bound. The Suzuri selection
 remount. A host test rejects acknowledgement if the responder refuses
 insertion. The Rust client and broker support lazy opaque rich data with
 a plain fallback. Callers must mark secret fields and invalidate stale
-responders. Still exercise two independently installed exchange clients,
-rich transfer, failed moves, protected replacement and folder navigation in the guest,
+responders. Still exercise drag copy between installed apps,
+failed moves, protected replacement and folder navigation in the guest,
 deferred termination under faults and slow storage. No project execution is enabled.
 
 **F.** The launcher shows installation origin and diagnostics. Inspect a
@@ -329,14 +362,14 @@ release pass.
 | L4 | Local command validation | Cross-client command denial and vanished targets |
 | L5 | Host generation and responder checks | Hidden worker and observer destruction races |
 | L6 | Deferred votes, shared model and two guest views | Deferred two-window close and stale tokens |
-| L7 | Clean commit and job drain | Pending saves, cancellation and hung participant |
+| L7 | Clean drain and dirty logout cancellation | Pending saves and hung participant |
 | L8 | Opt-in placement and Edit reboot | Output replacement, expired access and crash loop |
 | L9 | Typed protocol tests and live discovery | Filtered discovery, overflow and no replay |
 | L10 | External open, exact save and conflict tests | Batch refusal, picker cancellation and concurrent editing |
 | L11 | Fault and restart scripts | Compositor failure during deferred close |
-| M1 | Inside and outside editor selection | Guest tree multi-selection and inactive tab |
+| M1 | Text and tree selection, guest keyboard menu | Guest secondary click on range and inactive tab |
 | M2 | Shift+F10 launcher details | Complete keyboard traversal and accessibility |
 | M3 | Command routing and stale choices | Live access removal during popup |
-| M4 | Host menu placement tests | All edges, scales and exhausted dialog slots |
+| M4 | Local edges, two scales and nested scrolling | Compositor and exhausted dialog slots |
 | M5 | Outside cancellation and logout | Lock, parent death and protected prompts with popup |
 | M6 | Launcher inspection, host task, pin and tray tests | Favourites, frame, task and dead tray owner |

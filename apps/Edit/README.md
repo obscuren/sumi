@@ -52,7 +52,17 @@ current atomic save operation accepts up to 96 KiB. Its path and siblings
 stay with the caller. Save asks for a private destination. Reopening the
 same verified object selects the existing tab and preserves pending edits.
 Navigate or create folders from Open and Save. These folders stay inside
-Edit's private storage and cannot run a project. With Edit's main window
+Edit's private storage and cannot run a project.
+
+In **Open**, click a row or use Up and Down. Hold Shift with either
+arrow to extend a range, or press Ctrl+A to select the page. Enter opens
+the current row. Right-clicking a selected row preserves the range.
+**Open** and **Copy Path** in the menu act on the clicked row. Menu or
+Shift+F10 targets the current keyboard row. With the list focused,
+Ctrl+C copies all selected paths in listing order for pasting within
+Edit. Paths are relative to the private storage root.
+
+With Edit's main window
 focused, Super+O requests the protected chooser for an existing file in
 `~/documents`. It lists up to 64 visible files with short printable ASCII
 names. Escape cancels. An empty or missing directory returns no file.

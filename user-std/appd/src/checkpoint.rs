@@ -160,8 +160,20 @@ impl Snapshot {
     ) -> io::Result<Option<Entry>> {
         self.claim_geometry(dir, app, role)
     }
-    /// Persist the attempt before handing it to the launcher. Even a
-    /// process that crashes immediately consumes its retry allowance.
+    // appd is the single writer for this account. A failed sync after
+    // rename can leave disk ahead of memory. Never publish another claim
+    // or completion from stale state, even if the requested role matches.
+    fn transition(&mut self, dir: &Path, next: Self) -> io::Result<()> {
+        if Self::load(dir, self.user)?.as_ref() != Some(self) {
+            return Err(bad());
+        }
+        next.save(dir)?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Claim only from a saved snapshot. Persist the attempt before
+    /// handing it to the launcher. An immediate crash still consumes a retry.
     pub fn claim(
         &mut self,
         dir: &Path,
@@ -183,8 +195,7 @@ impl Snapshot {
         slot.attempt = next.last;
         slot.failures += 1;
         let result = *slot;
-        next.save(dir)?;
-        *self = next;
+        self.transition(dir, next)?;
         Ok(Some(result))
     }
     pub fn stable(&mut self, dir: &Path, entry: Entry) -> io::Result<()> {
@@ -199,9 +210,7 @@ impl Snapshot {
             .ok_or_else(bad)?;
         slot.attempt = 0;
         slot.failures = 0;
-        next.save(dir)?;
-        *self = next;
-        Ok(())
+        self.transition(dir, next)
     }
     fn encode(&self) -> io::Result<Vec<u8>> {
         let mut b = MAGIC.to_vec();
@@ -357,6 +366,8 @@ fn geometry_roles_exclude_documents_wrong_generations_and_exhausted_attempts() {
     let dir = std::env::temp_dir().join(format!("sumi-geometry-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     assert!(s.claim_geometry(&dir, &record, 6).unwrap().is_none());
+    assert!(s.claim_geometry(&dir, &record, 1).is_err());
+    s.save(&dir).unwrap();
     for _ in 0..LIMIT {
         let saved = s.claim_geometry(&dir, &record, 1).unwrap().unwrap();
         assert_eq!(saved.placement, placement);

@@ -30,6 +30,47 @@ impl Dirty {
     }
 }
 
+/// Registering successfully does not prove the stream works. Only a
+/// usable change (including a completed overflow scan) resets backoff.
+/// Stop after consecutive failures until an explicit listing restarts us.
+fn follow<W>(
+    mut stream: Option<W>,
+    mut reconnect: impl FnMut(u64) -> Option<W>,
+    mut wait: impl FnMut(&mut W) -> Option<u8>,
+    mut rescan: impl FnMut(&mut W) -> bool,
+    mut signal: impl FnMut() -> bool,
+) {
+    const DELAYS_MS: [u64; 3] = [50, 250, 1000];
+    let mut delays = DELAYS_MS.into_iter();
+    loop {
+        if let Some(mut watch) = stream.take() {
+            while let Some(op) = wait(&mut watch) {
+                if !signal() {
+                    return;
+                }
+                if op == sumi_proto::dir::watch::OVERFLOW {
+                    // Invalidate before scanning and again after ACK: a
+                    // listing started during recovery may have raced a write.
+                    if !rescan(&mut watch) {
+                        break;
+                    }
+                    if !signal() {
+                        return;
+                    }
+                }
+                delays = DELAYS_MS.into_iter();
+            }
+            if !signal() {
+                return;
+            }
+        }
+        stream = delays.find_map(&mut reconnect);
+        if stream.is_none() || !signal() {
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn bursts_coalesce_but_changes_during_refresh_and_failed_wakes_retry() {
@@ -99,7 +140,7 @@ pub(super) use guest::Watches;
 
 #[cfg(target_os = "sumi")]
 mod guest {
-    use super::Dirty;
+    use super::{Dirty, follow};
     use crate::guest::{own, raw};
     use std::{
         sync::Arc,
@@ -160,36 +201,19 @@ mod guest {
                             }
                         })
                     };
-                    let mut stream = first;
-                    loop {
-                        if let Ok(mut watch) = stream {
-                            while let Ok(event) = watch.wait(WAIT_FOREVER) {
-                                if signal().is_err() {
-                                    return;
-                                }
-                                if event.op == OVERFLOW {
-                                    // ACK only a complete current listing. Kura retries
-                                    // a raced scan within this absolute deadline.
-                                    if watch.scan(deadline_after(SECOND)).is_err() {
-                                        break;
-                                    }
-                                    if signal().is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            if signal().is_err() {
-                                return;
-                            }
-                        }
-                        // No polling when idle. After bounded reconnect attempts
-                        // the next explicit listing can restart a failed worker.
-                        let Some(next) = reconnect(&path) else { return };
-                        stream = Ok(next);
-                        if signal().is_err() {
-                            return;
-                        }
-                    }
+                    follow(
+                        first.ok(),
+                        |delay| {
+                            thread::sleep(Duration::from_millis(delay));
+                            let root = own(sumi_rt::ns::root()?);
+                            reopen(raw(&root), &path, || signal().is_ok()).ok()
+                        },
+                        |watch| watch.wait(WAIT_FOREVER).ok().map(|event| event.op),
+                        // Watch::scan retries a raced page or ACK only
+                        // within this absolute deadline.
+                        |watch| watch.scan(deadline_after(SECOND)).is_ok(),
+                        || signal().is_ok(),
+                    );
                 })
                 .ok();
         }
@@ -197,20 +221,7 @@ mod guest {
 
     const SECOND: u64 = 1_000_000_000;
 
-    fn reconnect(path: &str) -> Option<Watch> {
-        for delay in [50, 250, 1000] {
-            thread::sleep(Duration::from_millis(delay));
-            let Some(root) = sumi_rt::ns::root().map(own) else {
-                continue;
-            };
-            if let Ok(stream) = reopen(raw(&root), path) {
-                return Some(stream);
-            }
-        }
-        None
-    }
-
-    fn reopen(view: Handle, path: &str) -> Result<Watch, Status> {
+    fn reopen(view: Handle, path: &str, invalidate: impl Fn() -> bool) -> Result<Watch, Status> {
         match Watch::open(view, path, deadline_after(SECOND)) {
             Err(NOT_FOUND) => {
                 // A new user's applications directory can be absent. Watch
@@ -222,6 +233,12 @@ mod guest {
                     deadline_after(SECOND),
                 )?;
                 while !dir.scan(deadline_after(SECOND))?.contains_key(name) {
+                    // A directory may have appeared during the broker's
+                    // listing and disappeared before parent registration.
+                    // Invalidate that listing before the indefinite wait.
+                    if !invalidate() {
+                        return Err(sumi_proto::UNAVAILABLE);
+                    }
                     loop {
                         let event = dir.wait(WAIT_FOREVER)?;
                         if event.op == OVERFLOW || event.name == name || event.to == name {
@@ -234,4 +251,72 @@ mod guest {
             result => result,
         }
     }
+}
+
+#[test]
+fn reconnect_budget_bounds_repeated_disconnects_and_failed_overflow_scans() {
+    use sumi_proto::dir::watch::OVERFLOW;
+    for event in [None, Some(OVERFLOW)] {
+        let mut delays = Vec::new();
+        let mut scans = 0;
+        let dirty = Dirty::default();
+        follow(
+            Some(()),
+            |ms| {
+                delays.push(ms);
+                Some(())
+            },
+            |_| event,
+            |_| {
+                scans += 1;
+                false
+            },
+            || dirty.signal(|| Ok::<_, ()>(())).is_ok(),
+        );
+        assert_eq!(delays, [50, 250, 1000]);
+        assert_eq!(scans, if event.is_some() { 4 } else { 0 });
+        assert!(dirty.take());
+    }
+}
+
+#[test]
+fn overflow_invalidates_a_racing_listing_and_restart_invalidates_the_gap() {
+    use sumi_proto::dir::watch::{CHANGE, CREATE, OVERFLOW, REMOVE, RENAME};
+    let changes = Dirty::default();
+    let mut events = [CREATE, CHANGE, REMOVE, RENAME, OVERFLOW].into_iter();
+    let mut delays = Vec::new();
+    let mut scans = 0;
+    follow(
+        None,
+        |ms| {
+            delays.push(ms);
+            match delays.len() {
+                1 => None,
+                2 => Some(()),
+                3 => {
+                    // Consume the wake issued on stream loss. The next open
+                    // must still report changes missed across disconnection.
+                    assert!(changes.take());
+                    Some(())
+                }
+                _ => None,
+            }
+        },
+        |_| {
+            // Each registration, change, and completed overflow scan
+            // invalidates any listing made before it.
+            assert!(changes.take());
+            events.next()
+        },
+        |_| {
+            scans += 1;
+            assert!(changes.take()); // listing raced overflow recovery
+            true
+        },
+        || changes.signal(|| Ok::<_, ()>(())).is_ok(),
+    );
+    assert_eq!(scans, 1);
+    // Usable events reset the budget; opening and immediately failing does not.
+    assert_eq!(delays, [50, 250, 50, 250, 1000]);
+    assert!(changes.take());
 }

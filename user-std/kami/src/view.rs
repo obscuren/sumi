@@ -1,8 +1,36 @@
 use super::*;
+/// An immutable snapshot of one selection. Rich data is opaque and must
+/// represent the same selection as the plain fallback.
+#[derive(PartialEq, Eq)]
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+pub struct ClipboardSelection {
+    pub(crate) revision: u64,
+    pub(crate) text: String,
+    pub(crate) rich: Option<Vec<u8>>,
+}
+impl ClipboardSelection {
+    /// Pass the actual field secrecy flag. A secret selection can never
+    /// be advertised, even through the plain representation.
+    pub fn rich(
+        revision: u64,
+        text: String,
+        bytes: Vec<u8>,
+        secret: bool,
+    ) -> sumi::clipboard::Result<Self> {
+        sumi::clipboard::RichSelection::new(&text, &bytes, secret)?;
+        Ok(Self {
+            revision,
+            text,
+            rich: Some(bytes),
+        })
+    }
+}
+type RichHandler = Box<dyn Fn(&[u8]) -> bool>;
+
 // Executed only by the Sumi event loop and the host dispatcher tests.
 #[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
 pub(crate) struct ClipboardActions {
-    pub selection: Box<dyn Fn() -> Option<(u64, String)>>,
+    pub selection: Box<dyn Fn() -> Option<ClipboardSelection>>,
     pub remove: Box<dyn Fn(u64)>,
 }
 type KeyHandler = Box<dyn Fn(u16, u16, bool) -> bool>;
@@ -29,6 +57,7 @@ pub struct View {
     pub(crate) draw: Option<Draw>,
     pub(crate) key_handler: Option<KeyHandler>,
     pub(crate) clipboard: Option<ClipboardActions>,
+    pub(crate) rich_handler: Option<RichHandler>,
     pub(crate) text_handler: Option<TextHandler>,
     pub(crate) context_point: Option<Box<dyn Fn(i32, i32)>>,
     pub(crate) point_handler: Option<Box<dyn Fn(i32, i32)>>,
@@ -56,6 +85,7 @@ impl View {
             draw: None,
             key_handler: None,
             clipboard: None,
+            rich_handler: None,
             text_handler: None,
             context_point: None,
             point_handler: None,
@@ -107,9 +137,35 @@ impl View {
         remove: impl Fn(u64) + 'static,
     ) -> Self {
         self.clipboard = Some(ClipboardActions {
+            selection: Box::new(move || {
+                selection().map(|(revision, text)| ClipboardSelection {
+                    revision,
+                    text,
+                    rich: None,
+                })
+            }),
+            remove: Box::new(remove),
+        });
+        self
+    }
+    /// Offer a validated selection for desktop Copy or Cut. Deletion is
+    /// conditional on acknowledgement and a matching current snapshot.
+    pub fn on_rich_clipboard(
+        mut self,
+        selection: impl Fn() -> Option<ClipboardSelection> + 'static,
+        remove: impl Fn(u64) + 'static,
+    ) -> Self {
+        self.clipboard = Some(ClipboardActions {
             selection: Box::new(selection),
             remove: Box::new(remove),
         });
+        self
+    }
+    /// Prefer opaque rich bytes on paste. Validate the entire untrusted
+    /// payload before applying it. Return false to decline it. Plain-only
+    /// offers go through the ordinary committed-text handler.
+    pub fn on_rich_paste(mut self, insert: impl Fn(&[u8]) -> bool + 'static) -> Self {
+        self.rich_handler = Some(Box::new(insert));
         self
     }
     /// Receive committed UTF-8 text independently of physical key presses.
@@ -139,6 +195,7 @@ impl View {
     pub(crate) fn interactive_canvas(&self) -> bool {
         self.kind == Kind::Canvas
             && (self.clipboard.is_some()
+                || self.rich_handler.is_some()
                 || self.key_handler.is_some()
                 || self.text_handler.is_some()
                 || self.context_point.is_some()

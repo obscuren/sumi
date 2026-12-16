@@ -5,6 +5,7 @@ use sumi::lifecycle::Event::*;
 fn main() -> kami::Result<()> {
     let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = events.clone();
+    let replied = State::new(false);
     App::new("Sketch")
         .export(
             Method {
@@ -19,7 +20,44 @@ fn main() -> kami::Result<()> {
             },
         )
         .unwrap()
-        .window("Sketch", |_| Text::new("Welcome to Sumi").padding(24))
+        .window("Sketch", move |_| {
+            let reply = replied.clone();
+            let received = replied.get();
+            let label = if received {
+                "Paper replied"
+            } else {
+                "Welcome to Sumi"
+            };
+            Column::new((
+                Text::new(label).padding(24),
+                Drawing::new("Sample selection", |_, _| {})
+                    .autofocus(true)
+                    .on_rich_clipboard(
+                        move || {
+                            let bytes = if received {
+                                vec![0, 255, 2]
+                            } else {
+                                vec![0, 255, 1]
+                            };
+                            kami::ClipboardSelection::rich(
+                                u64::from(received),
+                                "sample".into(),
+                                bytes,
+                                false,
+                            )
+                            .ok()
+                        },
+                        |_| {},
+                    )
+                    .on_text_checked(move |text| {
+                        if text != "Paper receipt" {
+                            return false;
+                        }
+                        reply.set(true);
+                        true
+                    }),
+            ))
+        })
         .on_event(move |e| {
             log.borrow_mut().push(match e {
                 WillFinishLaunching(_) => 1,

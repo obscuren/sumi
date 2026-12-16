@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+mod tests;
 use std::result::Result as StdResult;
 use sumi_proto::screen::mods;
 use sumi_ui::command::{
@@ -89,6 +91,7 @@ struct Level {
     items: Vec<Item>,
     cursor: usize,
     prefix: String,
+    first: usize,
 }
 impl Level {
     fn new(items: Vec<Item>) -> Self {
@@ -97,6 +100,7 @@ impl Level {
             items,
             cursor,
             prefix: String::new(),
+            first: 0,
         }
     }
     fn step(&mut self, back: bool) {
@@ -131,32 +135,82 @@ pub(crate) struct Popup {
     item: Option<Id>,
     anchor: (i32, i32),
     viewport: (u32, u32),
-    pressed: Option<usize>,
+    pressed: Option<(Hit, bool)>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    Row(usize),
+    Back,
+    Earlier,
+    Later,
 }
 const ROW: u32 = 24;
+const RAIL: u32 = 20;
 impl Popup {
     fn level(&self) -> &Level {
         self.levels.last().unwrap()
     }
-    fn geometry(&self) -> (Rect, usize) {
-        let l = self.level();
+    fn capacity(&self) -> usize {
+        (self.viewport.1 / ROW).max(1) as usize
+    }
+    fn reveal(&mut self) {
+        let capacity = self.capacity();
+        let l = self.levels.last_mut().unwrap();
+        l.first = l
+            .first
+            .clamp((l.cursor + 1).saturating_sub(capacity), l.cursor);
+    }
+    fn geometry(&self) -> Rect {
         let (w, h) = self.viewport;
         let width = w.min(220);
-        let height = h.min(l.items.len() as u32 * ROW);
-        let x = self.anchor.0.clamp(0, (w - width) as i32);
-        let y = self.anchor.1.clamp(0, (h - height) as i32);
-        (
-            Rect::new(x, y, width, height),
-            (l.cursor + 1).saturating_sub((height / ROW).max(1) as usize),
+        let height = h.min(self.level().items.len() as u32 * ROW);
+        Rect::new(
+            self.anchor.0.clamp(0, (w - width) as i32),
+            self.anchor.1.clamp(0, (h - height) as i32),
+            width,
+            height,
         )
     }
-    fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        let (r, start) = self.geometry();
-        if x < r.x || y < r.y || x >= r.x + r.w as i32 || y >= r.y + r.h as i32 {
+    // Keep navigation separate from the item column, even in a one-row dialog.
+    fn rail(&self) -> Vec<(Rect, Hit, &'static str)> {
+        let r = self.geometry();
+        let mut buttons = vec![];
+        if self.levels.len() > 1 {
+            buttons.push((Hit::Back, "<"));
+        }
+        if self.level().items.len() > self.capacity() {
+            buttons.extend([(Hit::Earlier, "^"), (Hit::Later, "v")]);
+        }
+        let count = buttons.len() as u32;
+        let w = RAIL.min(r.w / 2);
+        buttons
+            .into_iter()
+            .enumerate()
+            .map(|(i, (hit, label))| {
+                let y = r.h * i as u32 / count;
+                let end = r.h * (i as u32 + 1) / count;
+                (
+                    Rect::new(r.x + (r.w - w) as i32, r.y + y as i32, w, end - y),
+                    hit,
+                    label,
+                )
+            })
+            .collect()
+    }
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let r = self.geometry();
+        let inside = |r: Rect| x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32;
+        if !inside(r) {
             return None;
         }
-        let index = start + (y - r.y) as usize / ROW as usize;
-        (index < self.level().items.len()).then_some(index)
+        for (area, hit, _) in self.rail() {
+            if inside(area) {
+                return Some(hit);
+            }
+        }
+        let offset = (y - r.y) as usize / ROW as usize;
+        let index = self.level().first + offset;
+        (offset < self.capacity() && index < self.level().items.len()).then_some(Hit::Row(index))
     }
     pub(crate) fn paint(
         &self,
@@ -165,11 +219,20 @@ impl Popup {
         env: &Environment,
     ) -> Result<()> {
         let t = &env.theme;
-        let (r, start) = self.geometry();
+        let r = self.geometry();
+        let start = self.level().first;
+        let rail = self.rail();
+        let available =
+            r.w.saturating_sub(10 + rail.first().map_or(0, |b| b.0.w)) * u32::from(c.scale());
+        let scale = c.scale();
+        let layout = |label: &str| {
+            sumi_gfx::text::layout(label, sumi_gfx::text::Face::Ui, t.ui_size, scale)
+                .map_err(|_| sumi_ui::Error::Text)
+        };
         c.with_clip(r, |c| -> Result<()> {
             c.fill(r, Color::rgb(t.face));
             let l = self.level();
-            for (i, item) in l.items.iter().enumerate().skip(start) {
+            for (i, item) in l.items.iter().enumerate().skip(start).take(self.capacity()) {
                 let y = r.y + ((i - start) as u32 * ROW) as i32;
                 if y >= r.y + r.h as i32 {
                     break;
@@ -192,9 +255,13 @@ impl Popup {
                 {
                     label.push_str(&format!("   Ctrl+{}", (b'A' + k.key as u8 - 4) as char))
                 }
-                let line =
-                    sumi_gfx::text::layout(&label, sumi_gfx::text::Face::Ui, t.ui_size, c.scale())
-                        .map_err(|_| sumi_ui::Error::Text)?;
+                let mut line = layout(&label)?;
+                if line.width() > available {
+                    let suffix = if row.submenu { "...  >" } else { "..." };
+                    label.truncate(line.prefix(available.saturating_sub(layout(suffix)?.width())));
+                    label.push_str(suffix);
+                    line = layout(&label)?;
+                }
                 fonts
                     .draw(
                         c,
@@ -209,6 +276,18 @@ impl Popup {
                         }),
                     )
                     .map_err(|_| sumi_ui::Error::Text)?;
+            }
+            for (area, _, label) in rail {
+                c.with_clip(area, |c| -> Result<()> {
+                    c.fill(area, Color::rgb(t.face));
+                    c.outline(area, Color::rgb(t.shadow));
+                    let line = layout(label)?;
+                    let y = area.h.saturating_sub(line.height().div_ceil(scale.into())) / 2;
+                    fonts
+                        .draw(c, (area.x + 4, area.y + y as i32), &line, Color::rgb(t.ink))
+                        .map_err(|_| sumi_ui::Error::Text)?;
+                    Ok(())
+                })?;
             }
             c.outline(r, Color::rgb(t.shadow));
             Ok(())
@@ -304,6 +383,10 @@ impl Scene {
             chosen: None,
         };
         selection.execute(&self.context(), &mut router)?;
+        // Validation callbacks may invalidate a bound selection themselves.
+        if self.dirty.get() {
+            return Err(Reject::Stale);
+        }
         let (id, command) = router.chosen.ok_or(Reject::Unsupported)?;
         let v = &self.controls.views[&id];
         if let Some(b) = &v.field {
@@ -402,6 +485,12 @@ impl Scene {
                     )
                 }
                 Entry::Group(label, sub) => {
+                    if label.trim().is_empty()
+                        || label.len() > sumi_gfx::text::MAX_LINE - 16
+                        || label.chars().any(char::is_control)
+                    {
+                        continue;
+                    }
                     let children = self.entries(sub, id, item, depth + 1, left);
                     if children.is_empty() {
                         continue;
@@ -442,7 +531,7 @@ impl Scene {
             return false;
         };
         let items = self.entries(menu, id, item, 1, &mut 128);
-        if items.is_empty() {
+        if items.is_empty() || self.dirty.get() || self.size.0 == 0 || self.size.1 == 0 {
             return false;
         }
         self.tree.reset();
@@ -455,6 +544,7 @@ impl Scene {
             viewport: (self.size.0, self.size.1),
             pressed: None,
         });
+        self.popup.as_mut().unwrap().reveal();
         self.redraw = true;
         true
     }
@@ -471,6 +561,14 @@ impl Scene {
             r.x
         };
         self.open(id, self.current_item(id), (x, r.y + r.h as i32))
+    }
+    /// Submenu labels from the root to the parent of the current rows.
+    pub fn menu_path(&self) -> Vec<&str> {
+        let Some(p) = &self.popup else { return vec![] };
+        p.levels[..p.levels.len() - 1]
+            .iter()
+            .map(|l| l.items[l.cursor].row.label.as_str())
+            .collect()
     }
     pub fn menu_rows(&self) -> Vec<MenuRow> {
         let Some(p) = &self.popup else { return vec![] };
@@ -489,6 +587,10 @@ impl Scene {
     }
     pub fn menu_key(&mut self, key: MenuKey) -> StdResult<(), Reject> {
         use MenuKey::*;
+        if self.dirty.get() {
+            self.dismiss();
+            return Err(Reject::Stale);
+        }
         let p = self.popup.as_mut().ok_or(Reject::Stale)?;
         self.redraw = true;
         p.pressed = None;
@@ -508,15 +610,28 @@ impl Scene {
                 l.step(true)
             }
             Type(c) => {
-                if l.prefix.len() < 64 {
-                    l.prefix.extend(c.to_lowercase())
+                let matches = |i: &Item, prefix: &str| {
+                    i.row.enabled && i.row.label.to_lowercase().starts_with(prefix)
+                };
+                if l.prefix.len() >= 64 {
+                    l.prefix.clear();
                 }
-                if let Some(index) = l.items.iter().position(|i| {
-                    i.row.enabled && i.row.label.to_lowercase().starts_with(&l.prefix)
-                }) {
-                    l.cursor = index
+                l.prefix.extend(c.to_lowercase());
+                if let Some(index) = l.items.iter().position(|i| matches(i, &l.prefix)) {
+                    l.cursor = index;
                 } else {
-                    l.prefix.clear()
+                    // Start a new search on a mismatch. Repeating an initial
+                    // cycles matching rows when no longer prefix matches.
+                    l.prefix.clear();
+                    l.prefix.extend(c.to_lowercase());
+                    if let Some(index) = (1..=l.items.len())
+                        .map(|n| (l.cursor + n) % l.items.len())
+                        .find(|&i| matches(&l.items[i], &l.prefix))
+                    {
+                        l.cursor = index;
+                    } else {
+                        l.prefix.clear();
+                    }
                 }
             }
             Left | Escape => {
@@ -544,6 +659,9 @@ impl Scene {
                 }
             }
         }
+        if let Some(p) = &mut self.popup {
+            p.reveal()
+        }
         Ok(())
     }
 }
@@ -567,12 +685,40 @@ impl Scene {
                 return Ok(());
             }
             if down {
-                p.pressed = hit
-            } else if let Some(i) = p.pressed.take()
-                && hit == Some(i)
+                p.pressed = hit.map(|h| (h, secondary))
+            } else if let Some((pressed, button)) = p.pressed.take()
+                && button == secondary
+                && hit == Some(pressed)
             {
-                p.levels.last_mut().unwrap().cursor = i;
-                let _ = self.menu_key(MenuKey::Enter);
+                match pressed {
+                    Hit::Row(i) => {
+                        if p.level().items[i].row.enabled {
+                            p.levels.last_mut().unwrap().cursor = i;
+                            let _ = self.menu_key(MenuKey::Enter);
+                        }
+                    }
+                    Hit::Back => {
+                        let _ = self.menu_key(MenuKey::Left);
+                    }
+                    Hit::Earlier | Hit::Later => {
+                        let capacity = p.capacity();
+                        let l = p.levels.last_mut().unwrap();
+                        let last = l.items.len().saturating_sub(capacity);
+                        l.first = if pressed == Hit::Earlier {
+                            l.first.saturating_sub(1)
+                        } else {
+                            (l.first + 1).min(last)
+                        };
+                        let end = (l.first + capacity).min(l.items.len());
+                        let nearest = l.cursor.clamp(l.first, end - 1);
+                        l.cursor = (l.first..end)
+                            .filter(|&i| l.items[i].row.enabled)
+                            .min_by_key(|&i| i.abs_diff(nearest))
+                            .unwrap_or(nearest);
+                        l.prefix.clear();
+                        self.redraw = true;
+                    }
+                }
             }
             return Ok(());
         }

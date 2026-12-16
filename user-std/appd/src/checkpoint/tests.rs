@@ -144,3 +144,67 @@ fn geometry_opt_in_cannot_restore_an_application_bookmark() {
     other.code = [19; 32];
     assert!(s.restore_roles(&other, true).is_empty());
 }
+
+#[test]
+fn stale_claim_and_late_success_cannot_roll_back_durable_failures_or_new_logout() {
+    let dir = std::env::temp_dir().join(format!("sumi-checkpoint-race-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut snapshot = snap();
+    snapshot.save(&dir).unwrap();
+    let mut stale = Snapshot::load(&dir, 8).unwrap().unwrap();
+    let first = snapshot.claim(&dir, &rec(), 4, true, &[]).unwrap().unwrap();
+    let mut reboot = Snapshot::load(&dir, 8).unwrap().unwrap();
+    reboot.claim(&dir, &rec(), 4, true, &[]).unwrap().unwrap();
+    assert!(reboot.restore_roles(&rec(), true).is_empty());
+    let late = snapshot.stable(&dir, first);
+    let retry = stale.claim(&dir, &rec(), 4, true, &[]);
+    let after = Snapshot::load(&dir, 8).unwrap().unwrap();
+    // A logout publication disables reopening while the old attempt
+    // is still in memory. An invalidated token cannot undo that choice.
+    let disabled = Snapshot::new(8, false);
+    disabled.save(&dir).unwrap();
+    let late_after_logout = snapshot.stable(&dir, first);
+    let current = Snapshot::load(&dir, 8).unwrap().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(late.is_err() && retry.is_err());
+    assert_eq!(after, reboot);
+    assert!(late_after_logout.is_err());
+    assert_eq!(current, disabled);
+}
+
+#[test]
+fn interrupted_logout_and_failed_completion_keep_the_last_published_attempt() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("sumi-checkpoint-logout-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut snapshot = snap();
+    snapshot.save(&dir).unwrap();
+    let token = snapshot.claim(&dir, &rec(), 4, true, &[]).unwrap().unwrap();
+    let durable = snapshot.clone();
+    let staging = dir.join("reopen.new");
+    let disabled = Snapshot::new(8, false);
+    let next = disabled.encode().unwrap();
+    for n in [0, next.len() / 2, next.len()] {
+        fs::write(&staging, &next[..n]).unwrap();
+        assert_eq!(Snapshot::load(&dir, 8).unwrap(), Some(durable.clone()));
+    }
+    fs::remove_file(&staging).unwrap();
+    fs::create_dir(&staging).unwrap(); // Deterministically refuse staging writes.
+    assert!(disabled.save(&dir).is_err());
+    assert!(snapshot.stable(&dir, token).is_err());
+    assert_eq!(snapshot, durable);
+    assert_eq!(Snapshot::load(&dir, 8).unwrap(), Some(durable.clone()));
+    // Revocation and explicit opens suppress a claim before any write.
+    assert_eq!(snapshot.claim(&dir, &rec(), 4, false, &[]).unwrap(), None);
+    assert_eq!(
+        snapshot.claim(&dir, &rec(), 4, true, &[[7; 32]]).unwrap(),
+        None
+    );
+    fs::remove_dir(&staging).unwrap();
+    fs::write(dir.join(NAME), b"incomplete").unwrap();
+    assert!(snapshot.claim(&dir, &rec(), 4, true, &[]).is_err());
+    assert!(snapshot.stable(&dir, token).is_err());
+    assert_eq!(fs::read(dir.join(NAME)).unwrap(), b"incomplete");
+    assert_eq!(snapshot, durable);
+    fs::remove_dir_all(dir).unwrap();
+}

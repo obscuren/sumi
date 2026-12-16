@@ -567,9 +567,13 @@ fn activation_keeps_one_window_until_quit() {
 #[cfg(any(test, target_os = "sumi"))]
 struct Responder {
     id: Id,
+    // A rebuild can replace handlers while preserving key and focus.
+    bindings: Rc<Cell<bool>>,
     generation: Work,
     revision: Option<u64>,
     selection: String,
+    rich: Option<Vec<u8>>,
+    prefer_rich: bool,
 }
 
 #[cfg(any(test, target_os = "sumi"))]
@@ -584,28 +588,32 @@ impl Responder {
         {
             return None;
         }
-        let (revision, selection) = if paste {
-            if view.text_handler.is_none() && view.field.is_none() {
+        let (revision, selection, rich) = if paste {
+            if view.text_handler.is_none() && view.field.is_none() && view.rich_handler.is_none() {
                 return None;
             }
-            (None, String::new())
+            (None, String::new(), None)
         } else if let Some(actions) = &view.clipboard {
-            let (revision, text) = (actions.selection)()?;
-            (Some(revision), text)
+            let snapshot = (actions.selection)()?;
+            (Some(snapshot.revision), snapshot.text, snapshot.rich)
         } else {
-            (None, scene.selection(id)?.to_owned())
+            (None, scene.selection(id)?.to_owned(), None)
         };
         Some(Self {
             id,
             generation: scene.work(),
+            bindings: scene.dirty.clone(),
             revision,
             selection,
+            rich,
+            prefer_rich: paste && view.rich_handler.is_some(),
         })
     }
     fn current(&self, scene: &Scene) -> bool {
         !scene.closed
             && !scene.dirty.get()
             && scene.popup.is_none()
+            && Rc::ptr_eq(&self.bindings, &scene.dirty)
             && scene.focused() == Some(self.id)
             && Arc::ptr_eq(&self.generation.0, &scene.generation)
     }
@@ -619,13 +627,31 @@ impl Responder {
         }
         if let Some(revision) = self.revision {
             if let Some(actions) = &view.clipboard
-                && (actions.selection)().is_some_and(|(r, s)| r == revision && s == self.selection)
+                && (actions.selection)().is_some_and(|s| {
+                    s.revision == revision && s.text == self.selection && s.rich == self.rich
+                })
             {
                 (actions.remove)(revision);
                 scene.redraw = true;
             }
         } else if scene.selection(self.id) == Some(&self.selection) {
             let _ = scene.edit(Edit::Delete);
+        }
+    }
+    fn insert(&self, scene: &mut Scene, data: sumi::clipboard::Content<'_>) -> bool {
+        use sumi::clipboard::Content;
+        match data {
+            Content::Text(text) => self.paste(scene, text),
+            Content::Rich(bytes) => {
+                if !self.prefer_rich || !self.current(scene) {
+                    return false;
+                }
+                let view = &scene.controls.views[&self.id];
+                let accepted =
+                    !view.readonly && view.rich_handler.as_ref().is_some_and(|f| f(bytes));
+                scene.redraw |= accepted;
+                accepted
+            }
         }
     }
     fn paste(&self, scene: &mut Scene, text: &str) -> bool {
@@ -895,10 +921,25 @@ mod guest {
                         return;
                     };
                     let clip = self.clipboard.as_mut().unwrap();
-                    let sent = match key {
-                        6 => clip.copy(g, &target.selection),
-                        27 => clip.cut(g, &target.selection),
-                        _ => clip.paste(g),
+                    let sent = if let Some(bytes) = &target.rich {
+                        // Only a validated ClipboardSelection can supply these bytes.
+                        let Ok(snapshot) =
+                            sumi::clipboard::RichSelection::new(&target.selection, bytes, false)
+                        else {
+                            return;
+                        };
+                        if key == 27 {
+                            clip.cut_rich(g, snapshot)
+                        } else {
+                            clip.copy_rich(g, snapshot)
+                        }
+                    } else {
+                        match key {
+                            6 => clip.copy(g, &target.selection),
+                            27 => clip.cut(g, &target.selection),
+                            _ if target.prefer_rich => clip.paste_rich(g),
+                            _ => clip.paste(g),
+                        }
                     };
                     if sent.is_ok() {
                         self.responder = Some(target)
@@ -916,8 +957,8 @@ mod guest {
                 return;
             };
             let target = self.responder.as_ref();
-            match clip.receive(self.focus, deadline_after(TIMEOUT), |text| {
-                target.is_some_and(|t| t.paste(scene, text))
+            match clip.receive_typed(self.focus, deadline_after(TIMEOUT), |content| {
+                target.is_some_and(|t| t.insert(scene, content))
             }) {
                 Ok(Event::Idle) => (),
                 Ok(event) => {
@@ -1513,5 +1554,49 @@ fn mixed_text_and_gesture_use_the_last_press() {
             ..key(4, 0)
         }]),
         Some(None)
+    );
+}
+
+#[test]
+fn rich_cut_rechecks_both_representations_and_paste_requires_opt_in() {
+    use sumi::clipboard::Content;
+    assert!(ClipboardSelection::rich(1, "private".into(), vec![1], true).is_err());
+    let byte = Rc::new(Cell::new(1u8));
+    let state = byte.clone();
+    let mut scene = Scene::new(move |_| {
+        let selected = state.clone();
+        let removed = state.clone();
+        Drawing::new("Styled", |_, _| {})
+            .on_rich_clipboard(
+                move || ClipboardSelection::rich(1, "x".into(), vec![selected.get()], false).ok(),
+                move |_| removed.set(0),
+            )
+            .on_rich_paste(|b| b == [0, 255])
+            .on_text_checked(|s| s == "plain")
+    });
+    scene.update(300, 200, 1).unwrap();
+    let cut = Responder::new(&scene, false, true).unwrap();
+    byte.set(2);
+    cut.cut(&mut scene);
+    assert_eq!(byte.get(), 2);
+    Responder::new(&scene, false, true).unwrap().cut(&mut scene);
+    assert_eq!(byte.get(), 0);
+    let paste = Responder::new(&scene, true, false).unwrap();
+    assert!(paste.insert(&mut scene, Content::Text("plain")));
+    assert!(!paste.insert(&mut scene, Content::Rich(&[7])));
+    assert!(paste.insert(&mut scene, Content::Rich(&[0, 255])));
+    scene.dirty.set(true);
+    scene.update(300, 200, 1).unwrap();
+    assert!(!paste.insert(&mut scene, Content::Rich(&[0, 255])));
+    let paste = Responder::new(&scene, true, false).unwrap();
+    scene.change_document();
+    assert!(!paste.insert(&mut scene, Content::Rich(&[0, 255])));
+    let mut plain =
+        Scene::new(|_| Drawing::new("Text", |_, _| {}).on_text(|_| panic!("rich downgraded")));
+    plain.update(300, 200, 1).unwrap();
+    assert!(
+        !Responder::new(&plain, true, false)
+            .unwrap()
+            .insert(&mut plain, Content::Rich(&[7]))
     );
 }

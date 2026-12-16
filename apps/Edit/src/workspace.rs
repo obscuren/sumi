@@ -12,6 +12,7 @@ use sumi_proto::{dir::publish::LIMIT, screen::mods};
 
 pub const VIEW: ViewId = ViewId(1);
 const MAX_TABS: usize = 8;
+pub const OPEN_PAGE: usize = 6;
 impl Model for Buffer {
     fn load(bytes: &[u8]) -> Result<Self> {
         Ok(Self::new(
@@ -52,6 +53,7 @@ pub struct Workspace {
     pub folder: PrivateFolder,
     pub files: Vec<PrivateEntry>,
     pub page: usize,
+    pub row_base: u64,
     pub numbers: bool,
     pub highlight: bool,
     reply: Option<kami::CloseReply>,
@@ -159,6 +161,18 @@ impl Workspace {
         if matches!(self.panel, Panel::Save(..)) {
             files.retain(|entry| matches!(entry, PrivateEntry::Folder(_)));
         }
+        self.set_listing(folder, files)
+    }
+    fn set_listing(&mut self, folder: PrivateFolder, files: Vec<PrivateEntry>) -> Result<()> {
+        // A retired page must never resolve to the same numeric rows in
+        // a new listing, including when a folder is refreshed in place.
+        let base = self
+            .row_base
+            .checked_add(self.files.len() as u64)
+            .ok_or(Error::TooLarge)?;
+        base.checked_add(files.len() as u64)
+            .ok_or(Error::TooLarge)?;
+        self.row_base = base;
         self.folder = folder;
         self.files = files;
         self.page = 0;
@@ -167,11 +181,11 @@ impl Workspace {
     }
     fn picker(&mut self, panel: Panel) {
         self.panel = panel;
-        self.files.clear();
         self.page = 0;
         // An unavailable listing must not abandon a pending dirty close.
         // Leave Up, Cancel and explicit filename entry available.
         if let Err(e) = self.browse(self.folder.clone()) {
+            let _ = self.set_listing(self.folder.clone(), Vec::new());
             self.report(e);
         }
     }
@@ -181,6 +195,61 @@ impl Workspace {
         }
         let folder = self.provider.create_folder(&self.folder, name)?;
         self.browse(folder)
+    }
+    pub fn open_rows(&self) -> impl Iterator<Item = (u64, &PrivateEntry)> {
+        self.files
+            .iter()
+            .enumerate()
+            .skip(self.page * OPEN_PAGE)
+            .take(OPEN_PAGE)
+            .map(|(i, e)| (self.row_base + i as u64 + 1, e))
+    }
+    fn row(&self, key: u64) -> Option<&PrivateEntry> {
+        self.open_rows()
+            .find(|&(id, _)| id == key)
+            .map(|(_, entry)| entry)
+    }
+    pub fn row_enabled(&self, key: u64, open: bool) -> bool {
+        self.panel == Panel::Open
+            && self.row(key).is_some_and(|entry| {
+                !open
+                    || matches!(entry, PrivateEntry::Folder(_))
+                    || self.tabs.keys().len() < MAX_TABS
+            })
+    }
+    pub fn act_on_rows(&mut self, keys: &[u64], open: bool) -> Result<()> {
+        if keys.is_empty()
+            || (open && keys.len() != 1)
+            || !keys.iter().all(|&key| self.row_enabled(key, open))
+        {
+            return Err(Error::Stale);
+        }
+        // Never reinterpret an old row index against a changed directory.
+        let current = self.provider.list_in(&self.folder)?;
+        if current != self.files {
+            self.set_listing(self.folder.clone(), current)?;
+            self.status = "Folder changed. Select again.".into();
+            return Ok(());
+        }
+        if open {
+            let entry = self.row(keys[0]).ok_or(Error::Stale)?.clone();
+            return self.choose_entry(&entry);
+        }
+        let mut paths = Vec::new();
+        for (key, entry) in self.open_rows() {
+            if keys.contains(&key) {
+                let (PrivateEntry::Folder(name) | PrivateEntry::File(name)) = entry;
+                let path = self.folder.path();
+                paths.push(if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}/{name}")
+                });
+            }
+        }
+        self.clipboard = paths.join("\n");
+        self.status = format!("Copied {} private path(s) to Edit", paths.len());
+        Ok(())
     }
     pub fn choose_entry(&mut self, entry: &PrivateEntry) -> Result<()> {
         if !self.files.contains(entry) {
