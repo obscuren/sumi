@@ -459,7 +459,7 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
             let _ = debug_write(log, "direct child retired");
             written(&home, "built", "ok\n")?;
             let _ = debug_write(log, "TCC built window clients");
-            for sample in ["hello", "cd", "cl", "rd", "rl", "static"] {
+            for sample in ["hello", "cd", "cl", "rd", "rl", "kami", "static"] {
                 let event = next()?;
                 let Event::Attached(o) = event else {
                     return Err(format!("hello admission {sample} {event:?}"));
@@ -467,7 +467,9 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
                 let _ = debug_format(log, format_args!("attached {sample} client"));
                 require(next()? == Event::Exited(o))?;
                 written(&home, &format!("{sample}ok"), "ok\n")?;
-                if sample != "hello" {
+                if sample == "kami" {
+                    written(&home, sample, "kami menu\n")?;
+                } else if sample != "hello" {
                     written(&home, sample, "1\n2\n3\n4\n7\n8\n9\n10\n11\n12\n")?;
                 }
                 let _ = debug_format(log, format_args!("verified {sample} client"));

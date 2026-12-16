@@ -113,6 +113,21 @@ fn run(explicit: bool) -> Result<(), i32> {
     }
 }
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("kami") {
+        use kami::prelude::*;
+        let result = App::new("Hello")
+            .window("Hello", |_| {
+                Button::new("Welcome to Sumi", || {})
+                    .context_menu(|m| m.command(Command::Find))
+                    .on_command(Command::Find, |_| true, |_| println!("kami menu"))
+            })
+            .run();
+        return if result.is_ok() {
+            std::process::ExitCode::SUCCESS
+        } else {
+            std::process::ExitCode::FAILURE
+        };
+    }
     if run(std::env::args().nth(1).as_deref() == Some("loop")).is_ok() {
         std::process::ExitCode::SUCCESS
     } else {

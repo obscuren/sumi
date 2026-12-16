@@ -1,0 +1,15 @@
+[package]
+name = "sumi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-app = { path = "../sumi-app" }
+sumi-bundle = { path = "../sumi-bundle" }
+sumi-recovery = { path = "../sumi-recovery" }

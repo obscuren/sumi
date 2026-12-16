@@ -135,7 +135,7 @@ changes. Neither integration was built in this milestone.
   opens, explicit instances, reopen, focus, direct ELF, denied launches
   while locked, failed readiness, crash and clean quit. Prove an ordinary
   client lacks terminal-only handles. Regress Suzuri, drafts and Doom.
-- [ ] **A3 Public Rust and context menu prototype.** Add `sumi` and
+- [x] **A3 Public Rust and context menu prototype.** Add `sumi` and
   `kami` in the user-std workspace. Compile a console consumer without
   GUI dependencies, a minimal Kami window and the existing C client.
   Adapt `sumi-app` dispatch and `sumi-ui` retained controls. Test keyed
@@ -253,6 +253,51 @@ because the optional engine source and WAD were absent. The authenticated
 ordinary reference bundle through both user entry points remains A5.
 The GPU branch at `51316725` also edits the desktop runner in a separate
 section. No GPU or KuraFS branch was merged.
+
+### A3 · Rust API and in-window menus, 16 December 2026
+
+The [console example](../../../user-std/sumi/examples/console.rs) reads the
+Notes manifest. The [Hello window](../../../user-std/kami/examples/hello.rs)
+uses the public builder from the design. Run the console example and inspect
+its graph with `cargo run --manifest-path user-std/Cargo.toml -p sumi --example console`
+and `cargo tree --manifest-path user-std/Cargo.toml -p sumi`. It printed
+`Notes (org.sumi.notes)`. The graph excludes the window, UI and graphics
+crates. Both examples built as static PIEs for each Sumi target using the
+desktop runner's compiler overlay, linker settings and Cargo selection
+`-p kami -p sumi --examples`.
+
+Kami uses the direct dispatcher and a single retained scene. The
+[view tests](../../../user-std/kami/tests/views.rs) started with a missing
+public prelude. They now cover observable bindings, coalescing, keyed reorder,
+document rebinding, selection, focus, semantic roles, clipped custom drawing,
+idle updates and rejection of late worker results. The
+[menu tests](../../../user-std/kami/tests/menus.rs) cover M1–M3.
+
+- M1 preserves a text range or multi-selection under a secondary click,
+  moves the caret outside the range, addresses an inactive tab and
+  cancels a drag. A dismissed popup consumes the click.
+- M2 uses Menu and Shift+F10, arrows, type-ahead, submenus, Escape and
+  Enter. Local menu rows expose focus, ordering, checked and disabled
+  states. A repeated Enter does not execute twice.
+- M3 exercises the same editor through a toolbar button, menu bar,
+  shortcut and context menu. Revoking permission stops dispatch.
+  Changing selection or closing the target cancels the pending action.
+
+The user-std host command below passed 272 tests. Clippy passed for
+`-p sumi -p kami -p sumi-ui --all-targets --no-deps -- -D warnings`.
+Both `cargo xtask desktop --terminal --headless --arch aarch64` and the
+x86_64 equivalent passed on QEMU TCG with four CPUs, 512 MiB and the
+1280×800 boot display. The direct Rust fixture opened a Kami window,
+focused the button with Tab and emitted exactly one marker after Shift+F10
+and Enter. The C and lower-level Rust clients passed alongside it.
+The toolbar comparison and final dismissal checks ran on the host.
+
+This prototype lays out the scene on invalidation and paints a fresh
+lease. Menus stay inside the owner. The editor uses a bounded single-line
+field and a scene-local clipboard. Authenticated application startup
+belongs to A5, owned popup capacity to C, external accessibility to D,
+and document editing and exchange to E. No GPU or KuraFS changes were
+integrated.
 
 ## B · Install, remove and refresh
 
@@ -377,7 +422,7 @@ on the base revision.
 ```sh
 cargo xtask doctor --arch aarch64
 cargo xtask doctor --arch x86_64
-cargo test --manifest-path user-std/Cargo.toml -p sumi-ui -p sumi-app -p sumi-bundle -p appd -p windowd -p sumi-shell --lib
+cargo test --manifest-path user-std/Cargo.toml -p kami -p sumi -p sumi-app -p sumi-bundle -p sumi-ui -p appd -p windowd -p sumi-exchange -p suzuri -p sumi-shell --lib --tests
 cargo xtask desktop --headless
 cargo xtask desktop --terminal --headless
 cargo xtask desktop --login --headless
@@ -399,4 +444,5 @@ Record optional Doom configuration and accelerator availability. Use the
 | 0.2 | This change · AArch64 and x86_64 | Paired measurements and fault check above | Pass |
 | A1 | This change · AArch64 and x86_64 | 646 host tests and both headless terminal walkthroughs including verified runtime checks | Pass |
 | A2 | This change · AArch64 and x86_64 | 731 host tests, desktop and login on both guests, x86_64 terminal | Pass, optional Doom unavailable |
+| A3 | This change · AArch64 and x86_64 | 272 host tests including M1–M3, cross-built examples and both terminal walkthroughs | Pass |
 | A3–J | Pending | Add a row per check as work lands | Planned |

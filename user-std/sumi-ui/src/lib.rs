@@ -67,6 +67,7 @@ pub struct Node {
     kind: Kind,
     label: String,
     min: Size,
+    padding: u16,
     grow: u8,
     enabled: bool,
     visible: bool,
@@ -79,6 +80,7 @@ pub struct Node {
     field: edit::Field,
     rows: Vec<(Id, String)>,
     chosen: Option<Id>,
+    highlighted: Option<BTreeSet<Id>>,
     line_height: u32,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
@@ -89,6 +91,7 @@ impl Node {
             kind,
             label: String::new(),
             min: Size::default(),
+            padding: 0,
             grow: 0,
             enabled: true,
             visible: true,
@@ -101,6 +104,7 @@ impl Node {
             field: edit::Field::default(),
             rows: Vec::new(),
             chosen: None,
+            highlighted: None,
             line_height: 1,
         }
     }
@@ -110,6 +114,10 @@ impl Node {
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
         self.min = Size { w, h };
+        self
+    }
+    pub fn padding(mut self, inset: u16) -> Self {
+        self.padding = inset;
         self
     }
     pub fn grow(mut self, weight: u8) -> Self {

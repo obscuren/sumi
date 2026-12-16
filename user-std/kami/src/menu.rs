@@ -1,0 +1,664 @@
+use super::*;
+use std::result::Result as StdResult;
+use sumi_proto::screen::mods;
+use sumi_ui::command::{
+    self as cmd, Argument, Context, Handler, Origin, Outcome, Selection, Target, Window,
+};
+
+pub(crate) fn defaults() -> cmd::Commands {
+    use Command::*;
+    let mut commands = cmd::Commands::default();
+    for (command, label, key) in [
+        (Undo, "Undo", 29),
+        (Redo, "Redo", 28),
+        (Cut, "Cut", 27),
+        (Copy, "Copy", 6),
+        (Paste, "Paste", 25),
+        (SelectAll, "Select All", 4),
+        (Find, "Find", 9),
+        (Open, "Open", 18),
+        (Close, "Close", 26),
+        (Save, "Save", 22),
+        (Custom("kami.copy-path".into()), "Copy Path", 0),
+        (Custom("kami.close-others".into()), "Close Others", 0),
+    ] {
+        let mut spec = Spec::new(command, label, Schema::None).unwrap();
+        if key != 0 {
+            spec = spec.shortcut(Shortcut {
+                key,
+                modifiers: mods::CTRL,
+            })
+        }
+        commands.add(spec).unwrap();
+    }
+    commands
+}
+#[derive(Default)]
+pub struct Menu(Vec<Entry>);
+enum Entry {
+    Item(Command, bool),
+    Separator,
+    Group(String, Menu),
+}
+impl Menu {
+    pub fn standard_editing(self) -> Self {
+        use Command::*;
+        self.command(Undo)
+            .command(Redo)
+            .separator()
+            .command(Cut)
+            .command(Copy)
+            .command(Paste)
+            .separator()
+            .command(SelectAll)
+    }
+    pub fn command(self, c: Command) -> Self {
+        self.checked(c, false)
+    }
+    pub fn checked(mut self, c: Command, checked: bool) -> Self {
+        self.0.push(Entry::Item(c, checked));
+        self
+    }
+    pub fn separator(mut self) -> Self {
+        self.0.push(Entry::Separator);
+        self
+    }
+    pub fn submenu(mut self, label: impl Into<String>, build: impl FnOnce(Self) -> Self) -> Self {
+        self.0
+            .push(Entry::Group(label.into(), build(Self::default())));
+        self
+    }
+}
+/// Ordered accessibility data for the current menu level.
+#[derive(Clone, Debug)]
+pub struct MenuRow {
+    pub label: String,
+    pub shortcut: Option<Shortcut>,
+    pub enabled: bool,
+    pub checked: bool,
+    pub submenu: bool,
+    pub separator_before: bool,
+    pub focused: bool,
+}
+struct Item {
+    row: MenuRow,
+    action: Option<Selection>,
+    children: Vec<Item>,
+}
+struct Level {
+    items: Vec<Item>,
+    cursor: usize,
+    prefix: String,
+}
+impl Level {
+    fn new(items: Vec<Item>) -> Self {
+        let cursor = items.iter().position(|i| i.row.enabled).unwrap_or(0);
+        Self {
+            items,
+            cursor,
+            prefix: String::new(),
+        }
+    }
+    fn step(&mut self, back: bool) {
+        let len = self.items.len();
+        for _ in 0..len {
+            self.cursor = (self.cursor + if back { len - 1 } else { 1 }) % len;
+            if self.items[self.cursor].row.enabled {
+                break;
+            }
+        }
+    }
+}
+pub enum MenuKey {
+    Up,
+    Down,
+    Home,
+    End,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Type(char),
+}
+pub(crate) struct Press {
+    button: Id,
+    responder: Id,
+    item: Option<Id>,
+    action: Option<Selection>,
+}
+pub(crate) struct Popup {
+    levels: Vec<Level>,
+    item: Option<Id>,
+    anchor: (i32, i32),
+    viewport: (u32, u32),
+    pressed: Option<usize>,
+}
+const ROW: u32 = 24;
+impl Popup {
+    fn level(&self) -> &Level {
+        self.levels.last().unwrap()
+    }
+    fn geometry(&self) -> (Rect, usize) {
+        let l = self.level();
+        let (w, h) = self.viewport;
+        let width = w.min(220);
+        let height = h.min(l.items.len() as u32 * ROW);
+        let x = self.anchor.0.clamp(0, (w - width) as i32);
+        let y = self.anchor.1.clamp(0, (h - height) as i32);
+        (
+            Rect::new(x, y, width, height),
+            (l.cursor + 1).saturating_sub((height / ROW).max(1) as usize),
+        )
+    }
+    fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        let (r, start) = self.geometry();
+        if x < r.x || y < r.y || x >= r.x + r.w as i32 || y >= r.y + r.h as i32 {
+            return None;
+        }
+        Some(start + (y - r.y) as usize / ROW as usize)
+    }
+    pub(crate) fn paint(
+        &self,
+        c: &mut Canvas<'_>,
+        fonts: &mut Fonts,
+        env: &Environment,
+    ) -> Result<()> {
+        let t = &env.theme;
+        let (r, start) = self.geometry();
+        c.with_clip(r, |c| -> Result<()> {
+            c.fill(r, Color::rgb(t.face));
+            let l = self.level();
+            for (i, item) in l.items.iter().enumerate().skip(start) {
+                let y = r.y + ((i - start) as u32 * ROW) as i32;
+                if y >= r.y + r.h as i32 {
+                    break;
+                }
+                let row = &item.row;
+                let selected = i == l.cursor && row.enabled;
+                if selected {
+                    c.fill(Rect::new(r.x, y, r.w, ROW), Color::rgb(t.title))
+                }
+                if row.separator_before {
+                    c.fill(Rect::new(r.x, y, r.w, 1), Color::rgb(t.shadow))
+                }
+                let mut label = format!("{}{}", if row.checked { "* " } else { "  " }, row.label);
+                if row.submenu {
+                    label.push_str("  >")
+                }
+                if let Some(k) = row.shortcut
+                    && k.modifiers == mods::CTRL
+                    && (4..=29).contains(&k.key)
+                {
+                    label.push_str(&format!("   Ctrl+{}", (b'A' + k.key as u8 - 4) as char))
+                }
+                let line =
+                    sumi_gfx::text::layout(&label, sumi_gfx::text::Face::Ui, t.ui_size, c.scale())
+                        .map_err(|_| sumi_ui::Error::Text)?;
+                fonts
+                    .draw(
+                        c,
+                        (r.x + 5, y + 4),
+                        &line,
+                        Color::rgb(if !row.enabled {
+                            t.inactive_text
+                        } else if selected {
+                            t.title_text
+                        } else {
+                            t.ink
+                        }),
+                    )
+                    .map_err(|_| sumi_ui::Error::Text)?;
+            }
+            c.outline(r, Color::rgb(t.shadow));
+            Ok(())
+        })
+    }
+}
+struct Router<'a> {
+    scene: &'a Scene,
+    item: Option<Id>,
+    chosen: Option<(Id, Command)>,
+}
+impl Handler for Router<'_> {
+    fn validate(&self, target: Target, command: &Command, _: &Argument) -> cmd::State {
+        use Command::*;
+        use cmd::State::*;
+        let Target::Widget(_, id) = target else {
+            return Unsupported;
+        };
+        let s = self.scene;
+        let Some(v) = s.controls.views.get(&id) else {
+            return Unsupported;
+        };
+        let enabled = if v.field.is_some()
+            && matches!(command, Undo | Redo | Copy | Cut | Paste | SelectAll)
+        {
+            match command {
+                Copy => s.selection(id).is_some(),
+                Cut => !v.readonly && s.selection(id).is_some(),
+                Paste => !v.readonly && !s.clipboard.is_empty(),
+                SelectAll => s.tree.value(id).is_some_and(|t| !t.is_empty()),
+                Undo | Redo => {
+                    !v.readonly
+                        && s.history.get(&id).is_some_and(|h| {
+                            if *command == Undo {
+                                !h.undo.is_empty()
+                            } else {
+                                !h.redo.is_empty()
+                            }
+                        })
+                }
+                _ => false,
+            }
+        } else if let Some(a) = v.actions.iter().find(|a| &a.command == command) {
+            (a.enabled)(self.item)
+        } else {
+            return Unsupported;
+        };
+        if enabled { Enabled } else { Disabled }
+    }
+    fn perform(&mut self, target: Target, command: &Command, _: &Argument) -> Outcome {
+        let Target::Widget(_, id) = target else {
+            return Outcome::Failed;
+        };
+        self.chosen = Some((id, command.clone()));
+        Outcome::Handled
+    }
+}
+impl Scene {
+    pub fn register(&mut self, spec: Spec) -> StdResult<(), Reject> {
+        self.commands.add(spec)
+    }
+    fn context(&self) -> Context<'_> {
+        Context {
+            key: Some(Window {
+                tree: &self.tree,
+                id: 1,
+                document: None,
+                associated: None,
+            }),
+        }
+    }
+    fn resolve(&self, c: &Command, id: Id, item: Option<Id>) -> StdResult<Selection, Reject> {
+        let spec = self.commands.get(c).ok_or(Reject::Unsupported)?;
+        self.context().resolve(
+            spec,
+            Origin::Context(id),
+            Argument::None,
+            &Router {
+                scene: self,
+                item,
+                chosen: None,
+            },
+        )
+    }
+    fn execute(&mut self, selection: Selection, item: Option<Id>) -> StdResult<(), Reject> {
+        use Command::*;
+        if self.closed || self.dirty.get() {
+            return Err(Reject::Stale);
+        }
+        let mut router = Router {
+            scene: self,
+            item,
+            chosen: None,
+        };
+        selection.execute(&self.context(), &mut router)?;
+        let (id, command) = router.chosen.ok_or(Reject::Unsupported)?;
+        let v = &self.controls.views[&id];
+        if let Some(b) = &v.field {
+            match command {
+                Copy | Cut => {
+                    let copy = self.selection(id).ok_or(Reject::Disabled)?.to_owned();
+                    if command == Cut {
+                        self.edit(Edit::Delete).map_err(|_| Reject::Invalid)?;
+                    }
+                    self.clipboard = copy;
+                    return Ok(());
+                }
+                SelectAll => return self.edit(Edit::SelectAll).map_err(|_| Reject::Invalid),
+                Paste => {
+                    return self
+                        .edit(Edit::Insert(&self.clipboard.clone()))
+                        .map_err(|_| Reject::Invalid);
+                }
+                Undo | Redo => {
+                    let h = self.history.get_mut(&id).ok_or(Reject::Disabled)?;
+                    let (from, to) = if command == Undo {
+                        (&mut h.undo, &mut h.redo)
+                    } else {
+                        (&mut h.redo, &mut h.undo)
+                    };
+                    let value = from.pop().ok_or(Reject::Disabled)?;
+                    self.tree
+                        .set_value(id, &value)
+                        .map_err(|_| Reject::Invalid)?;
+                    to.push(b.get());
+                    b.set(value);
+                    return Ok(());
+                }
+                _ => (),
+            }
+        }
+        let a = v
+            .actions
+            .iter()
+            .find(|a| a.command == command)
+            .ok_or(Reject::Unsupported)?;
+        (a.invoke)(item);
+        Ok(())
+    }
+    fn current_item(&self, id: Id) -> Option<Id> {
+        let v = self.controls.views.get(&id)?;
+        v.tab.or_else(|| {
+            v.selected
+                .as_ref()?
+                .get()
+                .into_iter()
+                .find(|key| v.rows.iter().any(|r| r.0 == *key))
+        })
+    }
+    /// Shared entry point for toolbar and menu bar commands.
+    pub fn invoke(&mut self, command: Command) -> StdResult<(), Reject> {
+        let id = self.focused().ok_or(Reject::Unsupported)?;
+        let item = self.current_item(id);
+        let selection = self.resolve(&command, id, item)?;
+        self.execute(selection, item)
+    }
+    pub fn shortcut(&mut self, k: Shortcut) -> StdResult<(), Reject> {
+        let spec = self.commands.lookup(k).ok_or(Reject::Unsupported)?;
+        self.invoke(spec.command().clone())
+    }
+    fn entries(
+        &self,
+        menu: &Menu,
+        id: Id,
+        item: Option<Id>,
+        depth: usize,
+        left: &mut usize,
+    ) -> Vec<Item> {
+        let mut rows = vec![];
+        let mut separator = false;
+        for entry in &menu.0 {
+            if *left == 0 || depth > 4 {
+                break;
+            }
+            *left -= 1;
+            let (label, shortcut, checked, action, children) = match entry {
+                Entry::Separator => {
+                    separator = !rows.is_empty();
+                    continue;
+                }
+                Entry::Item(c, checked) => {
+                    let Some(spec) = self.commands.get(c) else {
+                        continue;
+                    };
+                    (
+                        spec.label().to_owned(),
+                        spec.binding(),
+                        *checked,
+                        self.resolve(c, id, item).ok(),
+                        vec![],
+                    )
+                }
+                Entry::Group(label, sub) => {
+                    let children = self.entries(sub, id, item, depth + 1, left);
+                    if children.is_empty() {
+                        continue;
+                    }
+                    (label.clone(), None, false, None, children)
+                }
+            };
+            rows.push(Item {
+                row: MenuRow {
+                    label,
+                    shortcut,
+                    checked,
+                    enabled: action.is_some() || !children.is_empty(),
+                    submenu: !children.is_empty(),
+                    separator_before: separator,
+                    focused: false,
+                },
+                action,
+                children,
+            });
+            separator = false;
+        }
+        rows
+    }
+    fn open(&mut self, id: Id, item: Option<Id>, anchor: (i32, i32)) -> bool {
+        self.present(id, id, item, anchor)
+    }
+    fn present(&mut self, source: Id, id: Id, item: Option<Id>, anchor: (i32, i32)) -> bool {
+        if self.closed || self.dirty.get() {
+            return false;
+        }
+        let Some(menu) = self
+            .controls
+            .views
+            .get(&source)
+            .and_then(|v| v.menu.as_ref())
+        else {
+            return false;
+        };
+        let items = self.entries(menu, id, item, 1, &mut 128);
+        if items.is_empty() {
+            return false;
+        }
+        self.tree.reset();
+        self.command_press = None;
+        self.secondary = None;
+        self.popup = Some(Popup {
+            levels: vec![Level::new(items)],
+            item,
+            anchor,
+            viewport: (self.size.0, self.size.1),
+            pressed: None,
+        });
+        self.redraw = true;
+        true
+    }
+    pub fn keyboard_menu(&mut self) -> bool {
+        let Some(id) = self.focused() else {
+            return false;
+        };
+        let Some(r) = self.tree.bounds(id) else {
+            return false;
+        };
+        let x = if self.tree.value(id).is_some() {
+            self.tree.caret_x(id, &self.env).unwrap_or(r.x)
+        } else {
+            r.x
+        };
+        self.open(id, self.current_item(id), (x, r.y + r.h as i32))
+    }
+    pub fn menu_rows(&self) -> Vec<MenuRow> {
+        let Some(p) = &self.popup else { return vec![] };
+        let l = p.level();
+        l.items
+            .iter()
+            .enumerate()
+            .map(|(i, r)| MenuRow {
+                focused: l.cursor == i,
+                ..r.row.clone()
+            })
+            .collect()
+    }
+    pub fn dismiss(&mut self) {
+        self.redraw |= self.popup.take().is_some()
+    }
+    pub fn menu_key(&mut self, key: MenuKey) -> StdResult<(), Reject> {
+        use MenuKey::*;
+        let p = self.popup.as_mut().ok_or(Reject::Stale)?;
+        self.redraw = true;
+        p.pressed = None;
+        let l = p.levels.last_mut().unwrap();
+        if !matches!(key, Type(_)) {
+            l.prefix.clear()
+        }
+        match key {
+            Up => l.step(true),
+            Down => l.step(false),
+            Home => {
+                l.cursor = l.items.len() - 1;
+                l.step(false)
+            }
+            End => {
+                l.cursor = 0;
+                l.step(true)
+            }
+            Type(c) => {
+                if l.prefix.len() < 64 {
+                    l.prefix.extend(c.to_lowercase())
+                }
+                if let Some(index) = l.items.iter().position(|i| {
+                    i.row.enabled && i.row.label.to_lowercase().starts_with(&l.prefix)
+                }) {
+                    l.cursor = index
+                } else {
+                    l.prefix.clear()
+                }
+            }
+            Left | Escape => {
+                if p.levels.len() > 1 {
+                    let child = p.levels.pop().unwrap();
+                    let parent = p.levels.last_mut().unwrap();
+                    parent.items[parent.cursor].children = child.items;
+                } else if matches!(key, Escape) {
+                    self.dismiss()
+                }
+            }
+            Enter | Right => {
+                let i = &mut l.items[l.cursor];
+                if !i.row.enabled {
+                    return Err(Reject::Disabled);
+                }
+                if i.row.submenu {
+                    let children = std::mem::take(&mut i.children);
+                    p.levels.push(Level::new(children));
+                } else if matches!(key, Enter) {
+                    let action = i.action.take().ok_or(Reject::Stale)?;
+                    let item = p.item;
+                    self.dismiss();
+                    self.execute(action, item)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Scene {
+    pub fn motion(&mut self, x: i32, y: i32) {
+        if let Some((_, a, b)) = self.secondary
+            && (a.abs_diff(x) > 4 || b.abs_diff(y) > 4)
+        {
+            self.secondary = None
+        }
+    }
+    pub fn pointer(&mut self, x: i32, y: i32, secondary: bool, down: bool) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        self.motion(x, y);
+        if let Some(p) = &mut self.popup {
+            let hit = p.hit(x, y);
+            if down && hit.is_none() {
+                self.dismiss();
+                return Ok(());
+            }
+            if down {
+                p.pressed = hit
+            } else if let Some(i) = p.pressed.take()
+                && hit == Some(i)
+            {
+                p.levels.last_mut().unwrap().cursor = i;
+                let _ = self.menu_key(MenuKey::Enter);
+            }
+            return Ok(());
+        }
+        if secondary {
+            if down {
+                self.command_press = None;
+                self.tree.reset();
+                self.secondary = self.tree.hit(x, y).map(|id| (id, x, y));
+                return Ok(());
+            }
+            let Some((id, _, _)) = self.secondary.take() else {
+                return Ok(());
+            };
+            if self.tree.hit(x, y) != Some(id) {
+                return Ok(());
+            }
+            let Some(v) = self.controls.views.get(&id).filter(|v| v.menu.is_some()) else {
+                return Ok(());
+            };
+            let mut item = v.tab;
+            if v.field.is_some() {
+                self.tree.place_caret(id, x, true, &self.env)?;
+            }
+            if let Some(b) = &v.selected {
+                let Some(row) = self.tree.row_at(id, y) else {
+                    return Ok(());
+                };
+                item = Some(row);
+                if !b.get().contains(&row) {
+                    b.set(vec![row]);
+                    self.update(self.size.0, self.size.1, self.size.2)?;
+                    self.redraw = true;
+                }
+            }
+            self.open(id, item, (x, y));
+        } else if down {
+            self.secondary = None;
+            self.command_press = None;
+            if let Some(button) = self.tree.hit(x, y)
+                && let Some(view) = self.controls.views.get(&button)
+                && (view.bar || view.toolbar.is_some())
+            {
+                if let Some(responder) = self.focused() {
+                    let item = self.current_item(responder);
+                    let action = view
+                        .toolbar
+                        .as_ref()
+                        .and_then(|c| self.resolve(c, responder, item).ok());
+                    self.command_press = Some(Press {
+                        button,
+                        responder,
+                        item,
+                        action,
+                    });
+                }
+                return Ok(());
+            }
+            self.tree.press(x, y);
+            if let Some(id) = self.tree.hit(x, y)
+                && self.tree.value(id).is_some()
+            {
+                self.tree.place_caret(id, x, false, &self.env)?
+            }
+        } else if let Some(press) = self.command_press.take() {
+            if self.tree.hit(x, y) == Some(press.button) && self.focused() == Some(press.responder)
+            {
+                if let Some(selection) = press.action {
+                    let _ = self.execute(selection, press.item);
+                } else if self.controls.views[&press.button].bar {
+                    let r = self.tree.bounds(press.button).unwrap();
+                    self.present(
+                        press.button,
+                        press.responder,
+                        press.item,
+                        (r.x, r.y + r.h as i32),
+                    );
+                }
+            }
+        } else if let Some(id) = self.tree.release(x, y) {
+            let v = &self.controls.views[&id];
+            if let Some(action) = &v.click {
+                action()
+            }
+            if let (Some(b), Some(row)) = (&v.selected, self.tree.chosen(id)) {
+                b.set(vec![row])
+            }
+        }
+        Ok(())
+    }
+}
