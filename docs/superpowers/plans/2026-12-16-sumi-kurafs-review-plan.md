@@ -1,0 +1,209 @@
+# KuraFS after Stage 5 · review and verification plan
+
+16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · Planned
+
+**Release remains blocked on writable mount and block ownership.** The
+[handoff](2026-12-16-sumi-kurafs-review-handoff.md) reports a live block
+becoming eligible for reuse on an inconsistent test pool. It establishes
+neither data loss on an ordinary disk nor how that inconsistency might
+arise. Stage 5 A–M and the ARM port are on the base branch. The
+[roadmap](2026-12-15-sumi-kura-desktop-roadmap.md#order-after-stage-4)
+puts this review before Stage 6.
+
+## Scope and parallel work
+
+- Work in `.worktrees/kurafs-review`. Keep builds, disposable images and
+  logs local to this checkout. Use the in-memory simulator first. Never
+  run these checks on a development disk, personal accounts or another
+  session's image. Use detached copies for guest exchange.
+- Own the Kura engine, service and recovery behaviour. The desktop session
+  owns Phase 9.11 and the GPU session owns virtio display. Use existing
+  guest runners. Coordinate any necessary change to shared interfaces,
+  xtask or boot configuration before editing those files. Record the
+  actual revisions used for any later combined test.
+- Preserve the disk format and public contracts. Keep Stage 6 features
+  (scrub, repair, status and rescue) in a separate design and plan.
+  Desktop development can proceed while storage release checks remain open.
+
+## How to run the review
+
+Start with R1. Continue R2–R5 even if a finding needs a separate design
+decision. For each section first record the invariant, code path, existing
+coverage, missing evidence and conclusion. Keep review notes separate
+from implementation. For a confirmed defect, capture a focused regression
+that fails on the affected revision, then verify the smallest correction
+and its valid controls. Commit each verified fix with its test separately.
+Use stable test names and record the revision so a new session can resume
+without temporary test sources.
+
+| ID | Starting evidence | Decision needed |
+| --- | --- | --- |
+| R1 | Release blocker observed on a disposable pool | Can every writable selection prove ownership before mutation? |
+| R2 | Review stopped here, no failure recorded | Do projected and committed charges match under pressure? |
+| R3 | Stage 5 has prior qualification results | Are lifetime, publication and maintenance guarantees preserved? |
+| R4 | Two recovery observations, one debug timing sample | Which outcomes violate the contract, and what is the measured cost? |
+| R5 | Service and guest checks predate the combined base | Does storage recover consistently across service restart and both architectures? |
+| R6 | No new verification yet | Is the evidence sufficient to begin Stage 6 design? |
+
+## R1 · Writable mount and ownership
+
+Read [open_inner](../../../crates/sumi-kurafs/src/pool.rs),
+[the checker](../../../crates/sumi-kurafs/src/check.rs) and
+[the block lifetime rules](../specs/2026-12-15-sumi-kura-stage5-design.md#4-which-block-can-be-reused).
+At the base revision, the selected slot's known read-only compatibility
+bits decide whether to call `validate_history_before_write`. Trace the
+whole open sequence, including any writes during load, before selecting
+a fix. Preserve both maintenance checks before root selection.
+
+- [ ] Use a permanent simulator regression for the handoff case. Cover
+  `ro_compat = 0`, `SNAPSHOT_RO` and a mixed ring with an older unflagged
+  root. Exercise ordinary open and explicit `open_at` rewind. Include
+  clean controls for each state, legitimate clones and shared history.
+- [ ] Require refusal for inconsistent ownership before changing the
+  source. Check the disk write trace and compare the entire image before
+  and after refusal, including both ring copies. Check read-only diagnostics
+  separately. A failed rewind must preserve the newer commits.
+- [ ] On valid pools follow replacement, unlink, snapshot deletion,
+  retirement, commit and reopen. Check both stripes where present against
+  [the physical walk](../../../crates/sumi-kurafs/src/tests/pool.rs)
+  and compare file bytes to a separately maintained model. Distinguish
+  old roots legitimately holding pending blocks from live blocks eligible
+  for reuse. Show eventual release after the last holder and keep expire.
+- [ ] Re-run existing blind-slot, rewind, bitmap reconstruction, unknown
+  feature and purge tests. Resolve any conflict with documented degraded
+  operation explicitly. Measure valid mount reads and elapsed time before
+  and after the change on the same small and history-heavy pools.
+
+**Close R1** only with an unchanged source on refusal, valid opens and
+rewinds, and allocation plus content evidence through reopen. Record any
+remaining uncertainty about the origin of the inconsistent state.
+
+## R2 · Quotas, reservations and forward progress
+
+Resume at [quota.rs](../../../crates/sumi-kurafs/src/quota.rs),
+[dir.rs](../../../crates/sumi-kurafs/src/dir.rs) and
+[service policy](../../../crates/sumi-kurafs-serve/src/policy.rs).
+Use [the independent quota tests](../../../crates/sumi-kurafs/src/tests/snapshot/quota.rs)
+and [writes and pressure](../specs/2026-12-15-sumi-kura-stage5-design.md#writes-and-pressure).
+
+- [ ] For each operation compare the initial charge, concurrent pending
+  reservations, projected change, actual commit and reopened totals.
+  Cover sparse growth, same-size overwrite under a manual point, clones,
+  rename over an existing entry, unlink, truncation and history release.
+  Reconcile live, charged history, automatic-only, catalogue and settling
+  amounts with physical extents. Count detached work once.
+- [ ] Run below, at and above a limit. Check a fitting write, rejection
+  without partial mutation, cancellation returning reservations, and
+  recovery by shrinking an already over-limit home. Include a release
+  that temporarily needs extra metadata and resumes after restart.
+- [ ] Separate the freeing margin, system reserve, volume guarantees
+  and service cap. Check ordinary growth stops in time for freeing work
+  to complete and delegated service writes to stay within their cap.
+  Under pressure verify protected history survives and blocked releases
+  do not trigger repeated eviction.
+
+**Close R2** when charges reconcile after settlement, refusals preserve
+the namespace and bytes, and freeing work makes progress on a full pool.
+
+## R3 · Lifetime, commit and maintenance
+
+- [ ] Trace data and metadata from allocation through tree publication,
+  sharing, last reference, pending release and reuse. Check sparse data,
+  split trees, snapshot drain, interrupted clone staging and detached
+  ranges. Compare the retained roots and current allocation after restart.
+- [ ] Review representative existing simulator cuts around data flush,
+  root publication and acknowledgement. Before acknowledgement allow
+  only a complete permitted state. After acknowledgement require every
+  promised change. Keep the lost-acknowledgement negative control.
+- [ ] Recheck [purge and restart](../specs/2026-12-15-sumi-kura-purge-recovery.md)
+  through quarantine, wipe, flush and release, including home removal
+  and name reuse. An active or unreadable maintenance record must still
+  stop ordinary mount. Check resumed work does not repeat completed effects.
+- [ ] Verify released service blocks are wiped on every copy before reuse.
+  Record the separately documented R15 limitation for uncommitted bytes
+  in free space. Do not promise full media erasure.
+
+**Close R3** with model comparisons at each selected restart boundary,
+including a record of paths covered only by the extended suite.
+
+## R4 · Restore semantics and browsing cost
+
+Compare [the recovery contract](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md)
+with [history](../../../crates/sumi-kurafs-serve/src/tree/history.rs)
+and [recovery](../../../crates/sumi-kurafs-serve/src/tree/history/recovery.rs).
+
+- [ ] Repeat an exact restore with fresh operation IDs. Compare content,
+  holes, preserved metadata and all planned effects under the safe metadata
+  rules. For a true no-op require unchanged status and no new undo point.
+  Track commit count and charge separately. Test replay of the same ID
+  independently and retain a real change as a control.
+- [ ] When a former parent is now a file, compare direct lookup, selection
+  by ID, saved-parent browsing and copy to a valid alternate directory.
+  Record which routes the contract supports. Verify restored bytes and
+  preserve the live file. Never write through it.
+- [ ] Verify cancellation, intervening edits, quota refusal and restart
+  leave either the complete old state or the promised new state with
+  its required undo. Reopen and verify undo from disk.
+- [ ] Repeat the nested read comparison in release mode. Use the same
+  saved file, 32 reads per batch, home and nested handles, and 0 versus
+  1,000 unrelated directories. Record repeated timings, median and range.
+  Investigate repeatable scaling separately from correctness fixes.
+
+**Close R4** with a contract decision and evidence for each observation.
+Record a performance follow-up if warranted.
+
+## R5 · Service and guest integration
+
+- [ ] Trace acknowledged writes through the service, flush and shutdown.
+  Check stale handles and watches after service restart, fresh discovery,
+  home removal and staged-copy cleanup. Compare client-visible results
+  with the reopened pool. Record gaps against the
+  [existing follow-ups](2026-12-14-sumi-phase10-followups.md#restart-behaviour-r75).
+- [ ] Run the existing recovery and pressure workflows on disposable
+  guests. Check stopped images independently and compare known file bytes
+  before and after restart. Cover x86_64 and AArch64, including a detached
+  cross-architecture Kura copy. Record guest architecture and accelerator.
+- [ ] Keep any display-only failures separate in the report. Record which
+  storage assertions executed and rerun any blocked checks after integration.
+
+## R6 · Verification and handoff
+
+Run from the review worktree. Start with the narrowest applicable test
+filter, then run the ordinary host suites.
+
+```sh
+cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p sumi-proto -p xtask
+cargo test --locked --offline --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p kurafsd -p sumi-recovery -p tools
+```
+
+Check prerequisites using the [ARM guide](../../arm64.md). Schedule the
+long runs separately from concurrent desktop and GPU tests. Keep extended
+engine cases opt-in. The combined architecture run includes desktop pressure
+and disk exchange. Supply a stopped disposable image for the final command.
+
+```sh
+cargo xtask doctor --arch aarch64
+cargo xtask doctor --arch x86_64
+cargo xtask test --all-arch --jobs 1
+cargo test --locked --offline --release -p sumi-kurafs -- --ignored --test-threads=1
+cargo xtask kura-check "$DISPOSABLE_IMAGE"
+```
+
+- [ ] Record each result below or link a review report. Include revision,
+  invariant, command, fixture or seed, expected and actual result, test
+  counts, elapsed time, skipped cases, fix commit and remaining gaps.
+  Historical M.7 results are baseline evidence only.
+- [ ] Classify each finding as fixed and verified, expected behaviour,
+  deferred with rationale, or open blocker. Keep data loss, premature
+  reuse, unverified durability and unresolved release blockers visible.
+- [ ] Once the review is complete, update the
+  [Stage 5 checklist](2026-12-15-sumi-kura-stage5-plan.md) with the evidence
+  link. Hand off protected cases, performance costs and remaining limits
+  to the [Stage 6 design](2026-12-14-sumi-phase10-followups.md#stage-6-integrity-and-recovery).
+  Keep any merge into main and desktop release sign-off separate.
+
+### Review record
+
+| Section | Revision and evidence | Decision and next step |
+| --- | --- | --- |
+| R1 | [Prior handoff](2026-12-16-sumi-kurafs-review-handoff.md) at `2f000bb8` | Open blocker. Start with the simulator controls on `ca0aeabc`. |
