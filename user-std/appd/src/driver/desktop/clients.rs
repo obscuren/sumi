@@ -1,4 +1,4 @@
-//! Each terminal owns two independent channels. One 32-bit port range
+//! Only a terminal owns a second, private direct-launch channel. One 32-bit port range
 //! per instance keeps late notifications from being attributed to a
 //! replacement. Offset zero is the clipboard, the rest belong to Fude.
 use super::*;
@@ -13,6 +13,7 @@ use sumi_proto::window::admission::Purpose;
 mod drag;
 struct Client {
     peer: Peer,
+    terminal: bool,
     direct: Option<Listener>,
     exchange: OwnedHandle,
     port: Handle,
@@ -49,7 +50,9 @@ pub(in crate::driver) struct Clients {
 }
 impl Clients {
     pub(super) fn terminals(&self) -> impl Iterator<Item = Instance> + '_ {
-        self.clients.keys().copied()
+        self.clients
+            .iter()
+            .filter_map(|(&i, c)| c.terminal.then_some(i))
     }
     pub(super) fn new(session: u64, user: u32) -> Result<Self, Error> {
         Ok(Self {
@@ -94,6 +97,28 @@ impl Clients {
         let base = CLIENTS | (i.serial << 32);
         let grant = broker.terminal_grant(i).map_err(|_| Error::AccessDenied)?;
         let direct = Some(Listener::shared(view, issuer, grant, port, base)?);
+        self.attach_client(child, port, exchange, direct)
+    }
+    pub(in crate::driver) fn attach_application(
+        &mut self,
+        child: &ChildJob,
+        port: Handle,
+        exchange: OwnedHandle,
+    ) -> Result<(), Error> {
+        self.attach_client(child, port, exchange, None)
+    }
+    fn attach_client(
+        &mut self,
+        child: &ChildJob,
+        port: Handle,
+        exchange: OwnedHandle,
+        direct: Option<Listener>,
+    ) -> Result<(), Error> {
+        let i = child.instance;
+        if i.serial >= (1 << 30) - 1 || self.clients.contains_key(&i) {
+            return Err(Error::Invalid);
+        }
+        let base = CLIENTS | (i.serial << 32);
         let peer = Peer {
             session: i.session,
             uid: child.owner.uid,
@@ -102,6 +127,7 @@ impl Clients {
         };
         let c = Client {
             peer,
+            terminal: direct.is_some(),
             direct,
             exchange,
             port,
@@ -204,6 +230,11 @@ impl Clients {
         let child = children.get(&i)?;
         let result = channel::receive(raw(&c.exchange), None, deadline_after(100_000_000));
         let Ok((stamp, m)) = result else {
+            // Ordinary clients may opt out by closing the endpoint.
+            if !c.terminal {
+                self.retire(i);
+                return None;
+            }
             return Some(i);
         };
         let Ok(peer) = appd::exchange::authenticate(i.session, child.owner, &stamp) else {
@@ -216,6 +247,9 @@ impl Clients {
             self.end_drag();
             self.cancel();
             return self.send(peer, Clip::Denied).err().map(|_| i);
+        }
+        if !c.terminal && matches!(m, Clip::Selected(_)) {
+            return c.send(Clip::Denied).err().map(|_| i);
         }
         self.message(peer, child, children, m).err().map(|_| i)
     }
@@ -265,7 +299,11 @@ impl Clients {
             Input(q) => {
                 if !matches!(
                     q.purpose,
-                    Purpose::Copy | Purpose::Paste | Purpose::Primary | Purpose::Drag
+                    Purpose::Copy
+                        | Purpose::Cut
+                        | Purpose::Paste
+                        | Purpose::Primary
+                        | Purpose::Drag
                 ) {
                     return self.send(peer, Denied);
                 }
@@ -274,7 +312,7 @@ impl Clients {
                 }
                 match q.purpose {
                     Purpose::Drag => self.begin_drag(peer, child, q.serial),
-                    Purpose::Copy => {
+                    Purpose::Copy | Purpose::Cut => {
                         if self
                             .pending
                             .is_some_and(|p| p.ticket.offer.slot == Slot::Clipboard)
@@ -344,6 +382,25 @@ impl Clients {
                 if drop && self.target(jobs, Purpose::Deliver) != Some(p.dst) {
                     self.end_drag();
                     return Ok(());
+                }
+                // A slow provider can outlive the receiving window's
+                // focus or lease. Recheck before any text leaves appd.
+                if !drop {
+                    let active = sumi_proto::window::admission::Evidence {
+                        purpose: Purpose::Active,
+                        epoch: 0,
+                        serial: 0,
+                    };
+                    let until = p.until.min(deadline_after(500_000_000));
+                    let receiver = self
+                        .clients
+                        .iter()
+                        .find(|(_, c)| c.peer == p.dst)
+                        .and_then(|(i, _)| jobs.get(i));
+                    if receiver.is_none_or(|job| job.exchange(active, until).is_err()) {
+                        self.cancel();
+                        return Ok(());
+                    }
                 }
                 let Ok(d) = self.transfers.deliver(
                     peer,

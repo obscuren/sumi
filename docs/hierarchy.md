@@ -25,7 +25,7 @@ The development runner keeps the persistent disk in this checkout's
 | Path | What | Who writes | Held by | Source |
 |---|---|---|---|---|
 | `/boot` | the boot module's files: the programs that start the system (the early set: `init`, `nsd`, `supervisor`, `devd` and its drivers, `dispd`, `consoled`, `kurafsd`), the first stage of the service configuration (`/boot/etc/services.conf`), and on graphical boots the deferred `windowd` and `appd` binaries and desktop clients. The rescue system is planned for Stage 6 | nobody (read-only) | the boot module | phase 6; rescue: phase 10 §8.3 [decided]; the early set since stage 4, Task 9 (R94) |
-| `/boot/applications/Suzuri.app` | immutable system terminal in the graphical broker's private view, pinned here pending installation support | read-only | boot module | phase 9.9 |
+| `/boot/applications/Suzuri.app` | immutable system terminal in the graphical broker's private view, reserved for bootstrap alongside installed applications | read-only | boot module | phase 9.9 |
 | `/sys` | the system: sealed, versioned | only the update service | `kurafsd` (Kura volume `sys`, sealed) | 7.7 (image), phase 10 §9 [decided]; served from Kura since stage 4, Task 7 |
 | `/sys/bin`, `/sys/lib`, `/sys/include` | the system's programs, libraries, C headers | (as `/sys`) | (as `/sys`) | 7.7 [decided] |
 | `/sys/services` | the service programs of the second stage (`accountd`, `ramfsd`, `logind`, `privd`), `0755`; not on `PATH` (a service is not a command) | (as `/sys`) | (as `/sys`) | phase 10 stage 4, Task 9 (R94) |

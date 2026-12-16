@@ -237,7 +237,7 @@ fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) ->
             "-cpu",
             "max",
             "-m",
-            "512M",
+            crate::desktop_memory::selected().qemu(),
             "-smp",
             &cores.to_string(),
             // Multi-threaded TCG: the vCPUs run truly in parallel on host threads, so races

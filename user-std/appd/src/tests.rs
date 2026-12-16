@@ -392,3 +392,14 @@ fn late_or_locked_acknowledgements_cannot_move_focus() {
         assert!(!s.can_focus(t.id));
     }
 }
+
+#[test]
+fn unsupported_cold_document_does_not_leave_an_invisible_job() {
+    let mut s = Session::new(1, 7).unwrap();
+    let t = ask(&mut s, Intent::Documents, 1);
+    s.bind(t.instance, Owner::from(&stamp())).unwrap();
+    accept(&mut s, t.instance, Event::Ready(Intent::Launch.bit()), 0).unwrap();
+    assert!(s.next(t.instance, 4).is_none());
+    assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Unsupported)));
+    assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [t.instance]);
+}

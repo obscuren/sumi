@@ -55,12 +55,16 @@ fn schema() -> u16 {
 pub struct Lifecycle {
     pub single_instance: bool,
     pub background: bool,
+    /// Allow a fresh, payload-free launch at the saved placement when
+    /// the authenticated user also opts into session reopening.
+    pub restore_geometry: bool,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
             single_instance: true,
             background: false,
+            restore_geometry: false,
         }
     }
 }

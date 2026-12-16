@@ -188,6 +188,43 @@ impl Launcher {
             false,
             false,
         )?;
+        if let Some(item) = self.details() {
+            let origin = if item.home {
+                "~/applications"
+            } else {
+                "/applications"
+            };
+            let path = format!("{origin}/{}", item.directory);
+            b.label(
+                Rect::new(18, 76, w - 36, 28),
+                &item.title,
+                true,
+                false,
+                false,
+            )?;
+            b.label(
+                Rect::new(18, 108, w - 36, 28),
+                &item.bundle,
+                false,
+                false,
+                false,
+            )?;
+            b.label(Rect::new(18, 140, w - 36, 28), &path, false, false, false)?;
+            b.label(
+                Rect::new(18, 178, w - 36, 28),
+                &item.problem,
+                false,
+                false,
+                false,
+            )?;
+            let hint = if self.chosen().is_some() {
+                "Enter   Open     Menu   Back"
+            } else {
+                "Menu   Back"
+            };
+            b.label(Rect::new(18, 260, w - 36, 28), hint, true, false, false)?;
+            return Ok(());
+        }
         let mut empty = true;
         for (row, (index, item)) in self.visible().enumerate() {
             empty = false;
@@ -199,11 +236,17 @@ impl Launcher {
             b.label(Rect::new(18, y, 192, 26), &item.title, true, false, active)?;
             b.label(
                 Rect::new(220, y, w - 240, 26),
-                if item.available {
-                    &item.directory
-                } else {
-                    "Unavailable"
-                },
+                &format!(
+                    "{}  {}",
+                    if item.home { "Home" } else { "System" },
+                    if item.available {
+                        &item.directory
+                    } else if item.problem.is_empty() {
+                        "Unavailable"
+                    } else {
+                        &item.problem
+                    }
+                ),
                 false,
                 false,
                 active,

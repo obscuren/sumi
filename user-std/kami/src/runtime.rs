@@ -1,14 +1,94 @@
 use super::*;
+
+type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
+
+type DocumentHandler =
+    Box<dyn Fn(sumi::document::selected::Selected) -> sumi::document::Result<()>>;
+
+#[cfg(any(test, target_os = "sumi"))]
+use sumi::action::{Call, Caller};
+use sumi::action::{Method, Type, Value};
+type ActionHandler = Box<dyn Fn(&[Value]) -> Option<Value>>;
+#[derive(Default)]
+struct Exports(Vec<(Method, ActionHandler)>);
+impl Exports {
+    #[cfg(any(test, target_os = "sumi"))]
+    fn invoke(&self, caller: Caller, call: &Call) -> Option<Value> {
+        let (method, run) = self
+            .0
+            .iter()
+            .find(|(method, _)| method.accepts(caller, call))?;
+        // I2 encodes strings in at most 4096 UTF-8 bytes. Reject bad
+        // handler output as a failed call without losing the window.
+        run(&call.arguments)
+            .filter(|v| v.kind() == method.result && !matches!(v,Value::String(s) if s.len()>4096))
+    }
+}
+
 pub struct App {
+    exports: Exports,
+    document: Option<DocumentHandler>,
     name: String,
+    size: (u32, u32),
+    can_close: Option<Box<dyn Fn() -> bool>>,
+    observer: Option<Observer>,
     window: Option<(String, Scene)>,
 }
 impl App {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            size: (400, 200),
+            can_close: None,
+            observer: None,
+            exports: Exports::default(),
+            document: None,
             window: None,
         }
+    }
+    /// Observe lifecycle events on the UI thread before Kami applies
+    /// its default action. A later registration replaces the previous one.
+    pub fn on_event(mut self, observer: impl FnMut(&sumi::lifecycle::Event<()>) + 'static) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+    /// Request the initial content size within the ordinary window bounds.
+    /// The window manager can reduce it further to fit the display.
+    pub fn size(mut self, width: u32, height: u32) -> Self {
+        self.size = (width.clamp(160, 800), height.clamp(100, 600));
+        self
+    }
+    /// Return false to cancel a close, quit, or session termination request.
+    pub fn can_close(mut self, check: impl Fn() -> bool + 'static) -> Self {
+        self.can_close = Some(Box::new(check));
+        self
+    }
+    /// Handle one broker-selected file on the UI thread, before the first
+    /// paint on a cold open. Return an error to reject the request.
+    pub fn on_document(
+        mut self,
+        handler: impl Fn(sumi::document::selected::Selected) -> sumi::document::Result<()> + 'static,
+    ) -> Self {
+        self.document = Some(Box::new(handler));
+        self
+    }
+    /// Expose a scalar action explicitly declared in app.toml. Local commands
+    /// remain private. Returning None declines an invocation.
+    pub fn export(
+        mut self,
+        method: Method,
+        handler: impl Fn(&[Value]) -> Option<Value> + 'static,
+    ) -> std::result::Result<Self, Reject> {
+        if !method.valid()
+            || method.result == Type::Document
+            || method.arguments.contains(&Type::Document)
+            || self.exports.0.len() >= sumi::action::MAX_METHODS
+            || self.exports.0.iter().any(|(m, _)| m.name == method.name)
+        {
+            return Err(Reject::Invalid);
+        }
+        self.exports.0.push((method, Box::new(handler)));
+        Ok(self)
     }
     pub fn window(
         mut self,
@@ -32,7 +112,15 @@ impl App {
         let title = if title.is_empty() { self.name } else { title };
         #[cfg(target_os = "sumi")]
         {
-            run(&title, scene)
+            run(
+                &title,
+                scene,
+                self.observer,
+                self.size,
+                self.can_close.as_deref(),
+                self.document,
+                self.exports,
+            )
         }
         #[cfg(not(target_os = "sumi"))]
         {
@@ -43,6 +131,27 @@ impl App {
 }
 
 impl Scene {
+    /// Deliver only committed text to the focused responder.
+    pub fn commit_text(&mut self, text: &str) {
+        self.insert_text(text);
+    }
+    fn insert_text(&mut self, text: &str) -> bool {
+        if self.closed || self.popup.is_some() {
+            return false;
+        }
+        let Some(view) = self.focused().and_then(|id| self.controls.views.get(&id)) else {
+            return false;
+        };
+        if view.readonly {
+            return false;
+        }
+        if let Some(handler) = &view.text_handler {
+            self.redraw = true;
+            handler(text)
+        } else {
+            self.edit(Edit::Insert(text)).is_ok()
+        }
+    }
     pub fn key(&mut self, code: u16, modifiers: u16, repeat: bool) {
         use sumi_proto::screen::mods;
         if self.closed {
@@ -70,6 +179,14 @@ impl Scene {
             if !repeat {
                 self.keyboard_menu();
             }
+            return;
+        }
+        if let Some(handler) = self
+            .focused()
+            .and_then(|id| self.controls.views.get(&id)?.key_handler.as_ref())
+            && handler(code, modifiers, repeat)
+        {
+            self.redraw = true;
             return;
         }
         if modifiers & mods::CTRL != 0 {
@@ -116,6 +233,158 @@ impl Scene {
         }
     }
 }
+#[cfg(any(test, target_os = "sumi"))]
+fn next_event(
+    app: &mut sumi::lifecycle::Dispatcher<()>,
+    observer: &mut Option<Observer>,
+    can_close: Option<&dyn Fn() -> bool>,
+) -> Option<sumi::lifecycle::Event<()>> {
+    let event = app.poll()?;
+    if let Some(observe) = observer {
+        observe(&event);
+    }
+    use sumi::lifecycle::{Event, Vote};
+    if let Event::ShouldClose(token) | Event::ShouldTerminate(token) = &event
+        && can_close.is_some_and(|check| !check())
+    {
+        app.decide(*token, Vote::Cancel);
+    } else {
+        app.default_action(&event);
+    }
+    Some(event)
+}
+
+#[test]
+fn size_is_bounded_for_initial_window_creation() {
+    assert_eq!(App::new("Editor").size, (400, 200));
+    assert_eq!(App::new("Editor").size(0, u32::MAX).size, (160, 600));
+    assert_eq!(App::new("Editor").size(u32::MAX, 0).size, (800, 100));
+}
+
+#[test]
+fn dirty_window_vetoes_close_quit_and_logout_until_saved() {
+    use sumi::{
+        Instance, Intent,
+        lifecycle::{Dispatcher, Event::*, Launch},
+    };
+    use sumi_proto::app::termination::{Attempt, Message, Reason, Step};
+    let instance = Instance {
+        session: 1,
+        serial: 3,
+    };
+    let mut app = Dispatcher::new(Launch {
+        reason: Intent::Launch,
+        instance: Some(instance),
+        window: 4,
+        generation: 1,
+    });
+    let dirty = Rc::new(Cell::new(true));
+    let state = dirty.clone();
+    let ui = App::new("Editor").can_close(move || !state.get());
+    let poll = |app: &mut Dispatcher<()>| next_event(app, &mut None, ui.can_close.as_deref());
+    while poll(&mut app).is_some() {}
+    app.opened();
+    assert!(matches!(poll(&mut app), Some(DidOpen(4))));
+    app.close();
+    assert!(matches!(poll(&mut app), Some(ShouldClose(_))));
+    assert!(poll(&mut app).is_none());
+    app.quit();
+    assert!(matches!(poll(&mut app), Some(ShouldTerminate(_))));
+    assert!(poll(&mut app).is_none());
+    let request = Message {
+        instance,
+        attempt: Attempt {
+            session: 1,
+            number: 1,
+        },
+        step: Step::Prepare(Reason::Logout),
+    };
+    assert!(app.session_message(request));
+    assert!(matches!(poll(&mut app), Some(ShouldTerminate(_))));
+    assert_eq!(app.take_vote().unwrap().step, Step::Cancel);
+    assert!(app.session_message(Message {
+        step: Step::Abort,
+        ..request
+    }));
+    assert!(matches!(poll(&mut app), Some(TerminationCancelled(_))));
+    assert_eq!(app.main_window(), Some(4));
+    dirty.set(false);
+    app.close();
+    assert!(matches!(poll(&mut app), Some(ShouldClose(_))));
+    assert!(matches!(poll(&mut app), Some(WillClose)));
+}
+
+#[test]
+fn observer_sees_the_complete_window_close_sequence() {
+    use sumi::{
+        Intent,
+        lifecycle::{Dispatcher, Event::*, Launch},
+    };
+    let trace = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = trace.clone();
+    let mut observer = App::new("Trace")
+        .on_event(move |e| {
+            log.borrow_mut().push(match e {
+                WillFinishLaunching(_) => 1,
+                DidFinishLaunching(_) => 2,
+                Ready => 3,
+                DidOpen(_) => 4,
+                ShouldClose(_) => 7,
+                WillClose => 8,
+                DidClose(_) => 9,
+                LastWindowClosed => 10,
+                ShouldTerminate(_) => 11,
+                WillTerminate => 12,
+                _ => return,
+            })
+        })
+        .observer;
+    let mut app = Dispatcher::new(Launch {
+        reason: Intent::Launch,
+        instance: Some(sumi::Instance {
+            session: 1,
+            serial: 2,
+        }),
+        window: 3,
+        generation: 1,
+    });
+    while let Some(event) = next_event(&mut app, &mut observer, None) {
+        match event {
+            Ready => app.opened(),
+            DidOpen(_) => app.close(),
+            WillClose => app.destroyed(),
+            _ => (),
+        }
+    }
+    assert!(app.ended());
+    assert_eq!(&*trace.borrow(), &[1, 2, 3, 4, 7, 8, 9, 10, 11, 12]);
+}
+
+// A plain launch of a document app is delivered as New. The initial
+// scene already owns that untitled document. Never claim a later New
+// without a document factory, or create a blank tab for an explicit open.
+#[cfg(any(test, target_os = "sumi"))]
+fn handlers(documents: bool) -> u16 {
+    use sumi::Intent;
+    let base = Intent::Launch.bit() | Intent::Reopen.bit() | Intent::Quit.bit();
+    if documents {
+        base | Intent::Documents.bit() | Intent::New.bit()
+    } else {
+        base
+    }
+}
+
+#[test]
+fn document_launcher_advertises_the_initial_untitled_request() {
+    use sumi::Intent;
+    assert_ne!(handlers(true) & Intent::New.bit(), 0);
+    assert_ne!(handlers(true) & Intent::Documents.bit(), 0);
+    assert_eq!(
+        handlers(false) & (Intent::New.bit() | Intent::Documents.bit()),
+        0
+    );
+}
+
 #[cfg(any(test, target_os = "sumi"))]
 fn activate(app: &mut sumi::lifecycle::Dispatcher<()>, intent: sumi::Intent) -> sumi::Reply {
     use sumi::{Intent, Reply};
@@ -166,6 +435,105 @@ fn activation_keeps_one_window_until_quit() {
     assert!(closed && app.ended());
 }
 
+#[cfg(any(test, target_os = "sumi"))]
+struct Responder {
+    id: Id,
+    generation: Work,
+    revision: Option<u64>,
+    selection: String,
+}
+
+#[cfg(any(test, target_os = "sumi"))]
+impl Responder {
+    fn new(scene: &Scene, paste: bool, cut: bool) -> Option<Self> {
+        let id = scene.focused()?;
+        let view = scene.controls.views.get(&id)?;
+        if scene.closed
+            || scene.popup.is_some()
+            || scene.dirty.get()
+            || ((paste || cut) && view.readonly)
+        {
+            return None;
+        }
+        let (revision, selection) = if paste {
+            if view.text_handler.is_none() && view.field.is_none() {
+                return None;
+            }
+            (None, String::new())
+        } else if let Some(actions) = &view.clipboard {
+            let (revision, text) = (actions.selection)()?;
+            (Some(revision), text)
+        } else {
+            (None, scene.selection(id)?.to_owned())
+        };
+        Some(Self {
+            id,
+            generation: scene.work(),
+            revision,
+            selection,
+        })
+    }
+    fn current(&self, scene: &Scene) -> bool {
+        !scene.closed
+            && !scene.dirty.get()
+            && scene.popup.is_none()
+            && scene.focused() == Some(self.id)
+            && Arc::ptr_eq(&self.generation.0, &scene.generation)
+    }
+    fn cut(&self, scene: &mut Scene) {
+        if !self.current(scene) {
+            return;
+        }
+        let view = &scene.controls.views[&self.id];
+        if view.readonly {
+            return;
+        }
+        if let Some(revision) = self.revision {
+            if let Some(actions) = &view.clipboard
+                && (actions.selection)().is_some_and(|(r, s)| r == revision && s == self.selection)
+            {
+                (actions.remove)(revision);
+                scene.redraw = true;
+            }
+        } else if scene.selection(self.id) == Some(&self.selection) {
+            let _ = scene.edit(Edit::Delete);
+        }
+    }
+    fn paste(&self, scene: &mut Scene, text: &str) -> bool {
+        if !self.current(scene) || scene.controls.views[&self.id].readonly {
+            return false;
+        }
+        scene.insert_text(text)
+    }
+}
+
+#[test]
+fn delayed_cut_and_paste_never_target_a_replacement_selection_or_document() {
+    let revision = State::new(1);
+    let r = revision.clone();
+    let mut scene = Scene::new(move |_| {
+        let selected = r.clone();
+        let remove = r.clone();
+        Drawing::new("Editor", |_, _| {})
+            .on_clipboard(
+                move || Some((selected.get(), "x".into())),
+                move |_| remove.set(3),
+            )
+            .on_text(|_| panic!("stale paste"))
+    });
+    scene.update(300, 200, 1).unwrap();
+    let cut = Responder::new(&scene, false, true).unwrap();
+    revision.set(2);
+    cut.cut(&mut scene);
+    assert_eq!(revision.get(), 2);
+    Responder::new(&scene, false, true).unwrap().cut(&mut scene);
+    assert_eq!(revision.get(), 3);
+    let paste = Responder::new(&scene, true, false).unwrap();
+    scene.change_document();
+    scene.update(300, 200, 1).unwrap();
+    assert!(!paste.paste(&mut scene, "x"));
+}
+
 #[cfg(target_os = "sumi")]
 mod guest {
     use super::*;
@@ -188,6 +556,7 @@ mod guest {
 
     const WINDOW: u64 = 1;
     const APPLICATION: u64 = 2;
+    const CLIPBOARD: u64 = 3;
     const TIMEOUT: u64 = 10_000_000_000;
 
     impl From<sumi_rt::Error> for Error {
@@ -197,9 +566,17 @@ mod guest {
     }
 
     pub(super) struct Broker {
+        document: Option<super::DocumentHandler>,
+        exports: Exports,
+        pub(super) waiting_document: bool,
+        untitled_request: Option<u64>,
         connection: Connection,
         port: OwnedHandle,
         window_armed: bool,
+        clipboard: Option<sumi::clipboard::Clipboard>,
+        focus: Option<u64>,
+        key: Option<u16>,
+        responder: Option<Responder>,
     }
 
     impl Broker {
@@ -207,11 +584,117 @@ mod guest {
             Handle(self.port.as_raw_handle())
         }
 
+        fn arm_clipboard(&mut self) {
+            if let Some(clip) = &self.clipboard
+                && wait_async(
+                    clip.handle(),
+                    SIG_READABLE | SIG_PEER_CLOSED,
+                    self.port(),
+                    CLIPBOARD,
+                )
+                .is_err()
+            {
+                self.clipboard = None;
+            }
+        }
+        fn cancel(&mut self) {
+            if let Some(clip) = &mut self.clipboard {
+                clip.invalidate()
+            }
+            self.key = None;
+            self.responder = None;
+        }
+        pub(super) fn input(&mut self, wire: &Wire, scene: &Scene, prepared: bool) {
+            use sumi_proto::{
+                screen::mods::SUPER,
+                window::{BUTTON, KEY},
+            };
+            if self.clipboard.is_none() {
+                return;
+            }
+            if prepared {
+                self.cancel();
+                return;
+            }
+            match wire {
+                Wire::Focus(f) => {
+                    self.cancel();
+                    self.focus = f.focused.then_some(f.epoch);
+                }
+                Wire::Input(batch) => {
+                    if let Some(e) = batch.events.iter().rev().find(|e| {
+                        e.value == 1 && (e.kind == BUTTON || e.kind == KEY && e.code < 0xe0)
+                    }) {
+                        self.cancel();
+                        if e.kind == KEY
+                            && e.mods == SUPER
+                            && self.focus == Some(batch.epoch)
+                            && scene.popup.is_none()
+                            && matches!(e.code, 6 | 27 | 25)
+                        {
+                            self.key = Some(e.code);
+                        }
+                    } else if batch.events.iter().any(|e| e.kind == KEY && e.value == 2) {
+                        self.cancel();
+                    }
+                }
+                Wire::Text(_) | Wire::Close => self.cancel(),
+                Wire::Gesture(g) if Some(g.epoch) == self.focus => {
+                    let Some(key) = self.key.take() else { return };
+                    let Some(target) = Responder::new(scene, key == 25, key == 27) else {
+                        return;
+                    };
+                    let clip = self.clipboard.as_mut().unwrap();
+                    let sent = match key {
+                        6 => clip.copy(g, &target.selection),
+                        27 => clip.cut(g, &target.selection),
+                        _ => clip.paste(g),
+                    };
+                    if sent.is_ok() {
+                        self.responder = Some(target)
+                    }
+                }
+                _ => (),
+            }
+        }
+        fn receive_clipboard(&mut self, scene: &mut Scene, prepared: bool) {
+            use sumi::clipboard::Event;
+            if prepared {
+                self.cancel()
+            }
+            let Some(clip) = &mut self.clipboard else {
+                return;
+            };
+            let target = self.responder.as_ref();
+            match clip.receive(self.focus, deadline_after(TIMEOUT), |text| {
+                target.is_some_and(|t| t.paste(scene, text))
+            }) {
+                Ok(Event::Idle) => (),
+                Ok(event) => {
+                    if let Some(t) = self.responder.take()
+                        && event == Event::Cut
+                    {
+                        t.cut(scene)
+                    }
+                }
+                Err(_) => {
+                    self.clipboard = None;
+                    self.responder = None;
+                }
+            }
+            self.arm_clipboard();
+        }
         pub(super) fn register(&mut self, app: &Dispatcher<()>) -> Result<()> {
-            self.connection.register(
-                app,
-                Intent::Launch.bit() | Intent::Reopen.bit() | Intent::Quit.bit(),
-            )?;
+            let handlers = handlers(self.document.is_some());
+            if self.exports.0.is_empty() {
+                self.connection.register(app, handlers)?;
+            } else {
+                self.connection.register_actions(
+                    app,
+                    handlers,
+                    self.exports.0.iter().map(|(m, _)| m.clone()).collect(),
+                )?;
+            }
             self.arm()
         }
 
@@ -229,6 +712,7 @@ mod guest {
             &mut self,
             w: &mut Window,
             app: &mut Dispatcher<()>,
+            scene: &mut Scene,
         ) -> Result<Option<Wire>> {
             self.connection.flush_votes(app)?;
             // Synchronous frame operations may have queued surface events.
@@ -241,13 +725,57 @@ mod guest {
             }
             match port_wait(self.port(), WAIT_FOREVER)?.key {
                 WINDOW => self.window_armed = false,
+                CLIPBOARD => self.receive_clipboard(scene, app.prepared()),
                 APPLICATION => {
                     match self.connection.incoming(deadline_after(TIMEOUT))? {
+                        Incoming::Work(work)
+                            if work.intent == Intent::Action && !app.prepared() =>
+                        {
+                            self.waiting_document = false;
+                            let request = work.request;
+                            let value = self
+                                .connection
+                                .invocation(work, deadline_after(TIMEOUT))
+                                .ok()
+                                .and_then(|v| self.exports.invoke(v.caller, &v.call));
+                            if let Some(value) = value {
+                                self.connection.complete_action(request, value, None)?;
+                            } else {
+                                self.connection.complete(request, sumi::Reply::Failed)?;
+                            }
+                        }
                         Incoming::Work(work) => {
-                            let answer = activate(app, work.intent);
+                            let cold = std::mem::take(&mut self.waiting_document);
+                            let answer = if work.intent == Intent::New
+                                && self.untitled_request.take() == Some(work.request)
+                            {
+                                sumi::Reply::Handled
+                            } else if work.intent == Intent::Documents {
+                                self.cancel();
+                                match (self.document.as_ref(), work.transfer) {
+                                    (Some(handle), Some(file)) if !app.prepared() => {
+                                        if sumi::document::selected::Selected::read(file)
+                                            .and_then(handle)
+                                            .is_ok()
+                                        {
+                                            scene.change_document();
+                                            sumi::Reply::Handled
+                                        } else {
+                                            if cold {
+                                                app.quit();
+                                            }
+                                            sumi::Reply::Failed
+                                        }
+                                    }
+                                    _ => sumi::Reply::Unsupported,
+                                }
+                            } else {
+                                activate(app, work.intent)
+                            };
                             self.connection.complete(work.request, answer)?;
                         }
                         Incoming::Termination(message) => {
+                            self.cancel();
                             if !app.session_message(message) {
                                 return Err(Error::Platform(sumi_proto::BAD_MESSAGE));
                             }
@@ -261,14 +789,19 @@ mod guest {
         }
     }
 
-    pub(super) fn start(title: &str) -> Result<(Option<Broker>, Option<Window>, Launch)> {
+    pub(super) fn start(
+        title: &str,
+        size: (u32, u32),
+        document: Option<super::DocumentHandler>,
+        exports: Exports,
+    ) -> Result<(Option<Broker>, Option<Window>, Launch)> {
         Ok(
             match (startup::take("application"), startup::take("window")) {
                 (Some(endpoint), Some(surface)) => {
                     let (connection, mut launch) =
                         Connection::start(endpoint, 0, deadline_after(TIMEOUT))?;
                     let window =
-                        Window::connect(Handle(surface.into_raw_handle()), title, 400, 200)?;
+                        Window::connect(Handle(surface.into_raw_handle()), title, size.0, size.1)?;
                     let (generation, id) = window.identity();
                     // The broker session remains in launch.instance. Windowd
                     // assigns its own generation for surface activity.
@@ -276,15 +809,28 @@ mod guest {
                     launch.window = id;
                     // SAFETY: port_create returns a fresh owned port.
                     let port = unsafe { OwnedHandle::from_raw_handle(port_create()?.0) };
-                    (
-                        Some(Broker {
-                            connection,
-                            port,
-                            window_armed: false,
-                        }),
-                        Some(window),
-                        launch,
-                    )
+                    let session = launch.instance.ok_or(Error::NoWindow)?.session;
+                    let mut broker = Broker {
+                        exports,
+                        waiting_document: launch.reason == Intent::Documents,
+                        untitled_request: (launch.reason == Intent::Launch && document.is_some())
+                            .then_some(launch.instance.ok_or(Error::NoWindow)?.serial),
+                        document,
+                        connection,
+                        port,
+                        window_armed: false,
+                        focus: None,
+                        key: None,
+                        responder: None,
+                        clipboard: sumi::clipboard::Clipboard::take(
+                            session,
+                            deadline_after(TIMEOUT),
+                        )
+                        .ok()
+                        .flatten(),
+                    };
+                    broker.arm_clipboard();
+                    (Some(broker), Some(window), launch)
                 }
                 (None, None) => (
                     None,
@@ -303,22 +849,29 @@ mod guest {
 }
 
 #[cfg(target_os = "sumi")]
-fn run(title: &str, mut scene: Scene) -> Result<()> {
+fn run(
+    title: &str,
+    mut scene: Scene,
+    mut observer: Option<Observer>,
+    size: (u32, u32),
+    mut can_close: Option<&dyn Fn() -> bool>,
+    document: Option<DocumentHandler>,
+    exports: Exports,
+) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
     use sumi_proto::window::{BUTTON, COMMIT_TEXT, Configure, KEY, MOTION, PREEDIT, VISIBLE};
     use sumi_window::{Event as Wire, Window};
-    let (mut broker, mut win, launch) = guest::start(title)?;
+    let (mut broker, mut win, launch) = guest::start(title, size, document, exports)?;
     let mut app = Dispatcher::<()>::new(launch);
     let mut config: Option<Configure> = None;
     let mut redraw = false;
     let mut active = false;
     let mut text = false;
     loop {
-        while let Some(event) = app.poll() {
-            app.default_action(&event);
+        while let Some(event) = next_event(&mut app, &mut observer, can_close) {
             match event {
                 Event::DidFinishLaunching(_) if broker.is_none() => {
-                    let w = Window::direct(title, 400, 200)?;
+                    let w = Window::direct(title, size.0, size.1)?;
                     let (generation, id) = w.identity();
                     if !app.attach_direct(generation, id) {
                         return Err(Error::NoWindow);
@@ -326,6 +879,9 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
                     win = Some(w);
                 }
                 Event::WillClose => {
+                    // LastWindowClosed requests termination again. The
+                    // approved window is no longer available for a veto.
+                    can_close = None;
                     scene.close();
                     win.take().ok_or(Error::NoWindow)?.destroy()?;
                     app.destroyed()
@@ -341,19 +897,28 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
             return Ok(());
         }
         let w = win.as_mut().ok_or(Error::NoWindow)?;
-        if let Some(c) = &config {
+        if let Some(c) = &config
+            && !broker.as_ref().is_some_and(|b| b.waiting_document)
+        {
             redraw |= scene.update(c.width, c.height, c.scale)?;
-            let wants = active
-                && scene.popup.is_none()
-                && scene
-                    .focused()
-                    .is_some_and(|id| scene.tree.value(id).is_some());
-            if wants != text && w.input_supported() {
-                w.set_text_input(wants)?;
-                text = wants
+            let wants = scene.popup.is_none()
+                && scene.focused().is_some_and(|id| {
+                    scene.tree.value(id).is_some()
+                        || scene.controls.views[&id].text_handler.is_some()
+                });
+            // windowd accepts text mode changes only on the active surface.
+            if active && wants != text && w.input_supported() {
+                match w.set_text_input(wants) {
+                    Ok(()) => text = wants,
+                    Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
+                    Err(e) => return Err(e.into()),
+                }
             }
             if redraw
-                && w.prepare_single(c.serial)?
+                && match w.prepare_single(c.serial) {
+                    Err(sumi_proto::UNAVAILABLE) if w.connected() => false,
+                    result => result?,
+                }
                 && let Some(mut frame) = w.frame()
             {
                 let width = c.width * u32::from(c.scale);
@@ -367,12 +932,18 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
                 )
                 .map_err(|_| Error::NoWindow)?;
                 scene.paint(&mut canvas, active)?;
-                frame.commit()?;
-                redraw = false;
+                // Focus and visibility are delivered separately. A new
+                // foreground window may already cover this frame. Keep
+                // the invalidation and wait for an event before retrying.
+                match frame.commit() {
+                    Ok(_) => redraw = false,
+                    Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         let event = if let Some(broker) = &mut broker {
-            match broker.wait(w, &mut app) {
+            match broker.wait(w, &mut app, &mut scene) {
                 Ok(None) => continue,
                 Ok(Some(event)) => Ok(event),
                 Err(error) => Err(error),
@@ -380,6 +951,9 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
         } else {
             w.wait().map_err(Error::from)
         };
+        if let (Some(broker), Ok(wire)) = (&mut broker, &event) {
+            broker.input(wire, &scene, app.prepared());
+        }
         match event {
             Ok(Wire::Configure(c)) => {
                 app.configured(&c);
@@ -421,11 +995,16 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
             }
             Ok(Wire::Text(t)) if !app.prepared() && scene.popup.is_none() => {
                 for e in t.edits {
-                    let _ = scene.edit(match e.kind {
-                        COMMIT_TEXT => Edit::Insert(&e.text),
-                        PREEDIT => Edit::Preedit(&e.text),
-                        _ => Edit::Preedit(""),
-                    });
+                    if e.kind == COMMIT_TEXT {
+                        scene.commit_text(&e.text);
+                    } else {
+                        let preedit = if e.kind == PREEDIT {
+                            e.text.as_str()
+                        } else {
+                            ""
+                        };
+                        let _ = scene.edit(Edit::Preedit(preedit));
+                    }
                 }
             }
             Ok(Wire::Close) => app.close(),
@@ -433,4 +1012,76 @@ fn run(title: &str, mut scene: Scene) -> Result<()> {
             _ => (),
         }
     }
+}
+
+#[test]
+fn scalar_exports_require_explicit_declarations_and_validate_each_call() {
+    let mut m = Method {
+        name: "double".into(),
+        arguments: vec![Type::Integer],
+        result: Type::Integer,
+        policy: Caller::User,
+    };
+    let app = App::new("Test")
+        .export(m.clone(), |args| match args {
+            [Value::Integer(1)] => Some(Value::Integer(2)),
+            [Value::Integer(_)] => Some(Value::Unit),
+            _ => panic!("invalid arguments reached handler"),
+        })
+        .unwrap();
+    let mut call = Call {
+        name: m.name.clone(),
+        arguments: vec![Value::Integer(1)],
+    };
+    assert_eq!(
+        app.exports.invoke(Caller::User, &call),
+        Some(Value::Integer(2))
+    );
+    assert_eq!(app.exports.invoke(Caller::Public, &call), None);
+    call.arguments[0] = Value::Integer(3);
+    assert_eq!(app.exports.invoke(Caller::User, &call), None);
+    call.arguments[0] = Value::Boolean(true);
+    assert_eq!(app.exports.invoke(Caller::User, &call), None);
+    assert!(app.export(m.clone(), |_| None).is_err());
+    m.result = Type::Document;
+    assert!(App::new("Test").export(m, |_| None).is_err());
+}
+
+#[test]
+fn oversized_scalar_reply_fails_only_the_invocation() {
+    let app = App::new("Test")
+        .export(
+            Method {
+                name: "repeat".into(),
+                arguments: vec![Type::Integer],
+                result: Type::String,
+                policy: Caller::User,
+            },
+            |args| match args {
+                [Value::Integer(n)] => Some(Value::String("é".repeat(*n as usize))),
+                _ => None,
+            },
+        )
+        .unwrap();
+    let invoke = |n| {
+        app.exports.invoke(
+            Caller::User,
+            &Call {
+                name: "repeat".into(),
+                arguments: vec![Value::Integer(n)],
+            },
+        )
+    };
+    assert_eq!(invoke(2049), None);
+    assert_eq!(invoke(2048), Some(Value::String("é".repeat(2048))));
+}
+
+#[test]
+fn refusal_by_a_bounded_canvas_does_not_acknowledge_paste() {
+    let mut scene =
+        Scene::new(|_| Drawing::new("Editor", |_, _| {}).on_text_checked(|text| text.len() <= 3));
+    scene.update(300, 200, 1).unwrap();
+    let paste = Responder::new(&scene, true, false).unwrap();
+    assert!(!paste.paste(&mut scene, "long"));
+    assert!(paste.paste(&mut scene, "ok"));
 }

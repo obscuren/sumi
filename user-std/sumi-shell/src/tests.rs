@@ -8,6 +8,8 @@ fn command_entry_is_explicit_and_never_uses_an_application_label() {
         title: "echo surprise".into(),
         bundle: "org.text".into(),
         directory: "Text.app".into(),
+        home: false,
+        problem: String::new(),
         available: true,
     }]);
     l.insert("echo");
@@ -201,6 +203,8 @@ fn launch_preserves_selection_on_refresh_and_invalidates_changed_identity() {
         title: name.into(),
         bundle: format!("org.{name}"),
         directory: format!("{name}{id}.app"),
+        home: false,
+        problem: String::new(),
         available: true,
     };
     let mut l = Launcher::default();
@@ -234,6 +238,8 @@ fn launcher_scrolls_eight_rows_and_refuses_unavailable_programs() {
                 title: format!("App{id:02}"),
                 directory: format!("App{id:02}.app"),
                 bundle: format!("org.app{id}"),
+                home: false,
+                problem: String::new(),
                 available: id != 12,
             })
             .collect(),
@@ -405,4 +411,32 @@ fn clock_and_paint_use_real_time_and_only_the_given_strip() {
         pixels[1280],
         sumi_gfx::Color::rgb(sumi_gfx::appearance::Theme::SYSTEM.light).premultiplied()
     );
+}
+
+#[test]
+fn launcher_context_never_retargets_a_removed_installation() {
+    use sumi_exchange::program::Program;
+    let row = |id| Program {
+        id,
+        title: "Edit".into(),
+        bundle: "org.edit".into(),
+        directory: "Edit.app".into(),
+        available: true,
+        home: id == 2,
+        problem: String::new(),
+    };
+    let mut l = Launcher::default();
+    l.refresh(vec![row(1), row(2)]);
+    l.point(14, 100, true);
+    assert_eq!(l.details().unwrap().id, 2);
+    assert_eq!(l.chosen(), Some(2));
+    l.refresh(vec![row(1)]);
+    assert!(l.details().is_none());
+    assert!(l.selection(4).is_none());
+    l.point(14, 70, false);
+    assert_eq!(l.chosen(), Some(1));
+    l.toggle_details();
+    assert_eq!(l.details().unwrap().id, 1);
+    l.reset();
+    assert!(l.details().is_none());
 }

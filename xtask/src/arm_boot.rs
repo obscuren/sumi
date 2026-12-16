@@ -10,7 +10,10 @@ use std::{
 pub fn matrix(root: &Path, hvf: bool) -> Result<bool, String> {
     let _lock = crate::lock_dir(root.join("target/sumi/aarch64/boot-check"))?;
     let mut passed = true;
-    for cpu in ["max", "cortex-a72"].into_iter().chain(hvf.then_some("host")) {
+    for cpu in ["max", "cortex-a72"]
+        .into_iter()
+        .chain(hvf.then_some("host"))
+    {
         for cores in ["1", "2", "4"] {
             let args = ["--cpu", cpu, "--cores", cores];
             let command = format!("boot-check --arch aarch64 {}", args.join(" "));
@@ -170,7 +173,11 @@ grants = job
         "virtio-blk-pci,drive=data,disable-legacy=on,addr=0x2",
     ]);
     let status = qemu::run_serial(cmd, 90, &qemu::Console::live(), &mut |_| {})?;
-    fs::write(dir.join(format!("serial-{cpu}-{cores}-{blank}.log")), &status.output).map_err(io)?;
+    fs::write(
+        dir.join(format!("serial-{cpu}-{cores}-{blank}.log")),
+        &status.output,
+    )
+    .map_err(io)?;
     if !passed(status.code, &status.output, cores, blank)
         || (cpu == "cortex-a72" && !status.output.contains("seeded from device tree rng-seed"))
     {
@@ -324,6 +331,9 @@ fn build_kernel(
                 .args(["--features", "ktest"])
                 .envs(programs.iter().map(|(key, path)| (*key, path)));
         }
+        if crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB {
+            command.args(["--features", "desktop-capacity"]);
+        }
         if check {
             command.args(["--features", "arm-boot-check"]);
         }
@@ -361,6 +371,16 @@ fn build_kernel(
 // interrupt controller exposes a different MSI interface on newer QEMU.
 const VIRT: &str = "virt,gic-version=3,acpi=off,highmem=off,kernel-irqchip=off";
 
+fn virt_machine() -> &'static str {
+    match crate::desktop_memory::selected() {
+        crate::desktop_memory::Memory::Low => VIRT,
+        // Keep PCI and GIC apertures below guest RAM on both profiles.
+        crate::desktop_memory::Memory::EightGiB => {
+            "virt,gic-version=3,acpi=off,highmem=on,highmem-ecam=off,highmem-mmio=off,highmem-redists=off,kernel-irqchip=off"
+        }
+    }
+}
+
 /// Probe a paused machine without opening an ESP or a data disk. Guest failures
 /// after startup must always reach the caller, even during automatic selection.
 pub(crate) fn probe_hvf() -> Result<(), String> {
@@ -370,8 +390,25 @@ pub(crate) fn probe_hvf() -> Result<(), String> {
     }
     let mut child = Command::new(qemu::emulator(Guest::Arm))
         .args([
-            "-machine", VIRT, "-cpu", "host", "-accel", "hvf", "-m", "512M", "-smp", "4",
-            "-display", "none", "-nic", "none", "-serial", "none", "-monitor", "stdio", "-S",
+            "-machine",
+            virt_machine(),
+            "-cpu",
+            "host",
+            "-accel",
+            "hvf",
+            "-m",
+            crate::desktop_memory::selected().qemu(),
+            "-smp",
+            "4",
+            "-display",
+            "none",
+            "-nic",
+            "none",
+            "-serial",
+            "none",
+            "-monitor",
+            "stdio",
+            "-S",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -435,7 +472,7 @@ pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Co
     cmd.current_dir(dir)
         .args([
             "-machine",
-            VIRT,
+            virt_machine(),
             "-cpu",
             cpu,
             "-accel",
@@ -445,7 +482,7 @@ pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Co
                 "tcg,thread=multi"
             },
             "-m",
-            "512M",
+            crate::desktop_memory::selected().qemu(),
             "-smp",
             &cores.to_string(),
             "-serial",

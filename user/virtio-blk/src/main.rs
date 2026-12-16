@@ -454,6 +454,9 @@ fn main() -> i64 {
         let _ = debug_write(log, "no memory for the queue");
         return 3;
     };
+    if phys.iter().all(|&address| address >= 1 << 32) {
+        let _ = debug_write(log, "queue and headers above 4 GiB");
+    }
     let (queue_page, header_page) = pages;
     let (device, queue) = match bring_up(&bars, &caps, &info, queue_page, phys[0]) {
         Ok(d) => d,

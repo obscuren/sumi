@@ -1,7 +1,33 @@
 //! Surface IDs in the high range are one-generation children. There is
-//! one simultaneous child reservation per launch, reused only after death.
+//! one simultaneous child per root. Ordinary children share a separate
+//! bounded pool. The panel retains its own dedicated popup reservation.
 use crate::state::Geometry;
 use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, window::*};
+pub const ROOTS: usize = 6;
+const _: () = assert!(ROOTS <= desktop::WINDOWS);
+pub const TRANSIENTS: usize = 6;
+
+/// A reservation follows the child through installation, abort, and
+/// destruction. No second request can race a queued close.
+#[derive(Clone)]
+pub struct Transients(std::rc::Rc<std::cell::Cell<usize>>);
+pub struct Reservation(Transients);
+impl Transients {
+    pub fn new(limit: usize) -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(limit)))
+    }
+    pub fn take(&self) -> Result<Reservation, Status> {
+        self.0.set(self.0.get().checked_sub(1).ok_or(NO_SPACE)?);
+        Ok(Reservation(self.clone()))
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let free = &self.0.0;
+        free.set(free.get() + 1);
+    }
+}
+
 pub const ROOT_LIMIT: u64 = 1 << 43;
 pub const PANEL_POPUP_PAGES: u64 = 64;
 const CHILD: u64 = 1 << 60;

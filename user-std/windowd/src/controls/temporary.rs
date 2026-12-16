@@ -51,8 +51,31 @@ impl Controls {
         out: &mut Vec<(u64, Routing)>,
     ) -> bool {
         if let Some(a) = self.active {
-            // A pointer press cancels without falling through to a
-            // different window. Motion alone cannot change selection.
+            // Only the visible launcher may receive a row selection.
+            // Swallow the press here so an outside click cannot reach
+            // a window underneath the chooser. Enter remains the only
+            // acceptance gesture, including after a right click.
+            if a.key == SPACE
+                && e.kind == BUTTON
+                && matches!(e.code, 1 | 2)
+                && e.value == 1
+                && e.mods == 0
+                && let Some(layer) = s.layers.top().filter(|l| l.image.surface == a.owner)
+            {
+                let g = layer.image.geometry;
+                if g.pick(s.x, s.y, false) == crate::state::Hit::Content {
+                    let mut r = Routing::default();
+                    r.send(
+                        e,
+                        Some((
+                            s.x as i32 - g.content.x as i32,
+                            s.y as i32 - g.content.y as i32,
+                        )),
+                    );
+                    out.push((a.owner, r));
+                    return true;
+                }
+            }
             let (action, eat) = match (e.kind, e.code, e.value) {
                 (BUTTON, _, 1) => (CANCEL, true),
                 (KEY, 0x29, 1) => (CANCEL, true),

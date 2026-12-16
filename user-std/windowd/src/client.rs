@@ -264,6 +264,7 @@ pub struct Client {
     supplied: Option<(Owned, Owned)>,
     panel_click_until: u64,
     panel_child: bool,
+    _transient: Option<crate::family::Reservation>,
     pool: crate::budget::Copies,
     pub observer: crate::observe::Observer,
     pub binding: Binding,
@@ -283,7 +284,34 @@ pub struct Client {
     live: Option<Live>,
 }
 
+pub struct Usage {
+    pub handles: usize,
+    pub queued: usize,
+    pub buffer_pages: u64,
+    pub copy_pages: u64,
+}
+
 impl Client {
+    pub fn usage(&self) -> Usage {
+        let mut handles =
+            usize::from(self.basic.is_some()) + 2 * usize::from(self.supplied.is_some());
+        let (mut queued, mut buffer_pages, mut copy_pages) = (0, 0, 0);
+        if let Some(s) = &self.live {
+            let (pending, transfers) = s.output.usage();
+            let (buffers, pages) = s.state.buffer_usage();
+            handles += 1 + transfers + buffers;
+            queued = pending;
+            buffer_pages = pages;
+            copy_pages = s.work.as_ref().map_or(0, |w| w._credit.pages());
+        }
+        Usage {
+            handles,
+            queued,
+            buffer_pages,
+            copy_pages,
+        }
+    }
+
     pub fn reserve(
         port: Handle,
         log: Handle,
@@ -333,6 +361,7 @@ impl Client {
             supplied: None,
             panel_click_until: 0,
             panel_child: false,
+            _transient: None,
             pool,
             id: binding.launch,
             child: None,
@@ -512,7 +541,7 @@ impl Client {
             input_epoch: 0,
             keyboard: Default::default(),
             lost: false,
-            timing: (std::env::args().nth(1).as_deref() == Some("--frame-timings"))
+            timing: (std::env::args().skip(1).any(|s| s == "--frame-timings"))
                 .then(FrameTiming::default),
         };
         let r = g.content;
@@ -591,6 +620,11 @@ impl Client {
                     supplied: None,
                     panel_click_until: 0,
                     panel_child: false,
+                    _transient: if panel {
+                        None
+                    } else {
+                        Some(self.pool.transient()?)
+                    },
                     pool: self.pool.clone(),
                     binding: self.binding,
                     id,

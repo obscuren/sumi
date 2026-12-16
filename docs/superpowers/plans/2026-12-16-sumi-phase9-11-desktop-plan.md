@@ -148,11 +148,18 @@ changes. Neither integration was built in this milestone.
   layout, resources and dependencies. Keep source and build metadata
   outside the app. A run uses a disposable guest and normal admission.
   Verify malformed packaging fails before publication.
-- [ ] **A5 Authenticated proof.** Launch an ordinary Rust bundle and a
+- [x] **A5 Authenticated proof.** Launch an ordinary Rust bundle and a
   dynamic test bundle through both user entry points. Use a catalogue
   fixture for A. Compare lifecycle traces with the low-level C and direct
   clients. Confirm no hardcoded sample identity or per-app launch branch.
   B repeats without changing the image.
+
+### A5 through J · Development verification, 16 December 2026
+
+See the [case ledger, measurements and open work](2026-12-16-sumi-phase9-11-verification.md).
+Both architectures passed the installed Rust and dynamic C checks.
+B1 is verified. B2 through J have partial coverage. Keep the remaining boxes open until
+the corresponding end-to-end exercises pass.
 
 ### A1 · Verified runtime evidence, 16 December 2026
 
@@ -336,7 +343,7 @@ The authenticated login and dynamic application cases remain in A5.
 
 ## B · Install, remove and refresh
 
-- [ ] **B1 Catalogue.** Bind the authenticated catalogue to /applications
+- [x] **B1 Catalogue.** Bind the authenticated catalogue to /applications
   and ~/applications. Preserve trusted terminal bootstrap during migration.
   Implement explicit refresh and discovery of valid copied bundles. Resolve
   duplicates by origin and installation, never an arbitrary first match.
@@ -455,6 +462,10 @@ runner as each milestone lands. The planned Cargo plugin is not present
 on the base revision.
 
 ```sh
+cargo xtask applications-check --arch aarch64
+cargo xtask editor-check --arch aarch64
+cargo xtask applications-check --arch x86_64
+cargo xtask editor-check --arch x86_64
 cargo xtask doctor --arch aarch64
 cargo xtask doctor --arch x86_64
 cargo test --manifest-path user-std/Cargo.toml -p kami -p sumi -p sumi-app -p sumi-bundle -p sumi-ui -p appd -p windowd -p sumi-exchange -p suzuri -p sumi-shell --lib --tests

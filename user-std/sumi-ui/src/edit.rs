@@ -188,7 +188,7 @@ impl Tree {
             .filter(|id| self.nodes.get(id).is_some_and(|n| n.kind == Kind::Dialog));
         self.focus = old
             .focus
-            .filter(|id| self.active(*id) && self.nodes[id].kind.focusable());
+            .filter(|id| self.active(*id) && self.nodes[id].focusable());
     }
     pub fn set_value(&mut self, id: Id, text: &str) -> Result<(), Error> {
         let node = self.nodes.get_mut(&id).ok_or(Error::Identity)?;

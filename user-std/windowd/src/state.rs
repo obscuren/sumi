@@ -128,6 +128,15 @@ impl<H> Surface<H> {
             pending: None,
         }
     }
+    pub fn buffer_usage(&self) -> (usize, u64) {
+        (
+            self.buffers.len(),
+            self.buffers
+                .iter()
+                .map(|(_, _, w, h, _)| (u64::from(*w) * u64::from(*h) * 4).div_ceil(4096))
+                .sum(),
+        )
+    }
     pub fn register(
         &mut self,
         req: &RegisterBuffer,

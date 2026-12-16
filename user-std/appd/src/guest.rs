@@ -66,7 +66,13 @@ pub struct Terminal {
     pub home: String,
     pub zone: String,
 }
+#[derive(Default)]
+pub struct Interactive {
+    pub clipboard: Option<OwnedHandle>,
+    pub placement: Option<appd::checkpoint::Placement>,
+}
 impl ChildJob {
+    #[cfg(feature = "desktop-tests")]
     pub fn start(
         parent: Handle,
         program: impl Into<Bound<Program>>,
@@ -116,7 +122,66 @@ impl ChildJob {
         broker: &mut Broker,
         terminal: Option<Terminal>,
     ) -> Result<Self, Error> {
+        Self::spawn_inner(
+            parent,
+            program,
+            name,
+            view,
+            window_view,
+            ticket,
+            broker,
+            terminal,
+            Interactive::default(),
+        )
+    }
+    pub fn interactive(
+        parent: Handle,
+        program: impl Into<Bound<Program>>,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+        extras: Interactive,
+    ) -> Result<Self, Error> {
+        Self::spawn_inner(
+            parent,
+            program,
+            name,
+            view,
+            window_view,
+            ticket,
+            broker,
+            None,
+            extras,
+        )
+    }
+    fn spawn_inner(
+        parent: Handle,
+        program: impl Into<Bound<Program>>,
+        name: &str,
+        view: OwnedHandle,
+        window_view: Option<(Handle, u16)>,
+        ticket: Ticket,
+        broker: &mut Broker,
+        terminal: Option<Terminal>,
+        extras: Interactive,
+    ) -> Result<Self, Error> {
         let context = ticket.startup.ok_or(Error::Invalid)?;
+        // App slots are independent of windowd's roots and popups. The
+        // broker already holds this ticket and any starts pending review.
+        // Later requests must not displace a ticket already under review.
+        // Reopens are deliveries and never enter this path.
+        const APPLICATIONS: usize = 5;
+        if std::env::args().skip(1).any(|s| s == "--desktop-capacity")
+            && broker
+                .running()
+                .filter(|(id, _, _)| id.serial <= ticket.instance.serial)
+                .count()
+                > APPLICATIONS
+        {
+            return Err(Error::Busy);
+        }
         let until = sumi_rt::deadline_after(appd::STARTUP);
         let (mut lease, window) = match window_view {
             Some((view, _)) => {
@@ -156,7 +221,13 @@ impl ChildJob {
         if let Some(w) = window {
             cmd.handle("window", w);
         }
-        let placement = terminal.as_ref().and_then(|t| t.placement);
+        let placement = terminal
+            .as_ref()
+            .and_then(|t| t.placement)
+            .or(extras.placement);
+        if let Some(end) = extras.clipboard {
+            cmd.handle("clipboard", end);
+        }
         if let Some(t) = terminal {
             if let Some(program) = t.shortcut {
                 cmd.env("SUMI_TERMINAL_PROGRAM", program);
@@ -262,6 +333,16 @@ impl ChildJob {
     pub fn revoke(&mut self) {
         self._lease = None
     }
+    #[cfg(feature = "application-check")]
+    pub fn expect_success(&mut self, until: u64) -> Result<(), Error> {
+        wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
+        if self.child.wait().map_err(|_| Error::Invalid)?.success() {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
     pub fn wait_end(&self, until: u64) {
         let _ = wait_one(Handle(self.child.process()), SIG_EXITED, until);
     }

@@ -1,0 +1,536 @@
+//! Exercise post-assembly application installation on a fresh graphical test disk.
+use crate::{MONITOR_SOCKET, boot_files, guest::Guest, image, kura, qemu, std_toolchain};
+use std::{fs, path::Path, time::Duration};
+
+static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+pub(crate) fn enabled() -> bool {
+    ENABLED.get().is_some()
+}
+
+fn fixtures(root: &Path, guest: Guest, dir: &Path) -> Result<Vec<image::SysFile>, String> {
+    let source = dir.join(format!("Sketch-{}", std::process::id()));
+    fs::create_dir(&source).map_err(|e| e.to_string())?;
+    let project = source.join("Sketch");
+    super::create(root, &project)?;
+    let tools = std_toolchain::ensure_for(root, guest)?;
+    fs::write(
+        project.join("src/main.rs"),
+        include_str!("fixtures/sketch.rs"),
+    )
+    .map_err(|e| e.to_string())?;
+    let spec = project.join("app.toml");
+    let mut manifest = fs::read_to_string(&spec).map_err(|e| e.to_string())?;
+    manifest.push_str(
+        r#"
+[actions.double]
+description="Double an integer"
+arguments=["integer"]
+result="integer"
+caller="user"
+"#,
+    );
+    fs::write(spec, manifest).map_err(|e| e.to_string())?;
+    let out = root.join(crate::boot_parent(guest)).join("sketch-target");
+    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)
+        .args(["--bin", "Sketch"])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("Sketch build failed: {status}"));
+    }
+    let binary = out.join(format!("{}-unknown-sumi/release/Sketch", guest.name()));
+    let mut files = Vec::new();
+    for (path, data) in super::package::collect(&project, "Sketch", &binary, guest)? {
+        files.push(image::SysFile {
+            path: format!("share/test/Sketch.app/{path}"),
+            mode: if path.starts_with("bin/") {
+                0o755
+            } else {
+                0o644
+            },
+            data,
+        });
+    }
+    fs::remove_dir_all(source).map_err(|e| e.to_string())?;
+    files.push(image::SysFile {
+        path: "share/test/glaze.toml".into(),
+        mode: 0o644,
+        data: br#"[application]
+id = "local.sumi.glaze"
+name = "Glaze"
+version = "0.1.0"
+executable = "bin/glaze"
+"#
+        .to_vec(),
+    });
+    files.push(image::SysFile {
+        path: "share/test/glaze.c".into(),
+        mode: 0o644,
+        data: concat!(
+            "#define SUMI_CHECK_ORDER 1\n",
+            include_str!("../../../user/c/window/check.c")
+        )
+        .replace("400, 200", "380, 190")
+        .replace("\"Hello\"", "\"Glaze\"")
+        .into_bytes(),
+    });
+    Ok(files)
+}
+
+fn editor_files(root: &Path, guest: Guest) -> Result<Vec<image::SysFile>, String> {
+    let project = root.join("apps/Edit");
+    let tools = std_toolchain::ensure_for(root, guest)?;
+    let out = project.join("target");
+    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)
+        .args(["--bin", "Edit", "--locked"])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("Edit build failed: {status}"));
+    }
+    let binary = out.join(format!("{}-unknown-sumi/release/Edit", guest.name()));
+    Ok(super::package::collect(&project, "Edit", &binary, guest)?
+        .into_iter()
+        .map(|(path, data)| image::SysFile {
+            path: format!("share/test/Edit.app/{path}"),
+            mode: if path.starts_with("bin/") {
+                0o755
+            } else {
+                0o644
+            },
+            data,
+        })
+        .collect())
+}
+
+pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), String> {
+    use qemu::Step::*;
+    ENABLED
+        .set(())
+        .map_err(|_| "duplicate applications-check")?;
+    let image = image::test_image(root, guest, image::Ramdisk::Graphical)?;
+    let files = boot_files(root, &format!("apps-{}", std::process::id()), &image)?;
+    image::assemble(root, &image, "sumi.boot=graphical", None, &files)?;
+    let dir = root.join(files.esp.parent().unwrap());
+    // Supply sources and a packaged app as ordinary files, outside both catalogue roots.
+    let mut sys = image.sys().ok_or("missing test sys volume")?.to_vec();
+    sys.extend(if editor {
+        editor_files(root, guest)?
+    } else {
+        fixtures(root, guest, &dir)?
+    });
+    let disk = root.join(&files.disk);
+    kura::sync_sys(&disk, &sys, kura::now_ns())?;
+    let monitor = dir.join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(root, &files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    let shot = |label: &str| {
+        format!(
+            "screendump {} -f png",
+            dir.join(format!("{label}.png")).display()
+        )
+    };
+    let installed = shot("installed");
+    let ready = shot("compiled");
+    let peak = shot("peak");
+    let action = shot("action");
+    let system = shot("system");
+    let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
+    let memory = crate::desktop_memory::selected();
+    let mut steps = vec![ExpectAtLeast {
+        tag: "job",
+        text: "kernel heap,",
+        min: memory.minimum_frames(),
+        warn: None,
+    }];
+    if memory == crate::desktop_memory::Memory::EightGiB {
+        steps.extend([
+            Seen {
+                tag: "pmm",
+                text: "high frame above 4 GiB verified",
+            },
+            Await {
+                tag: "virtio-blk",
+                text: "queue and headers above 4 GiB",
+            },
+        ]);
+    }
+    steps.extend([
+        Await {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        Secret(qemu::Protected("sumi-test-password\n")),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(600),
+        Monitor("sendkey meta_l-ret"),
+        Await {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(650),
+    ]);
+    let before = shot("before-watch");
+    let after = shot("after-watch");
+    let typed = shot("edited");
+    let save = shot("save");
+    let saved = shot("saved");
+    let changed = shot("changed");
+    let external = shot("external");
+    let details = shot("details");
+    let restored = shot("restored");
+    if editor {
+        steps.extend([
+            Type("echo reopen=on > .sumi-desktop\n"),
+            Pause(500),
+            Type("app install /sys/share/test/Edit.app\n"),
+            Pause(2000),
+            Type("cd applications; mv Edit.app incoming\n"),
+            Pause(500),
+            Type("app refresh\n"),
+            Pause(700),
+            Monitor(&installed),
+            // Copy an actual Suzuri selection into the new editor job.
+            Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
+            Pause(500),
+            Monitor("mouse_move -110 -110"),
+            Monitor("mouse_move -110 -110"),
+            Monitor("mouse_move -110 -110"),
+            Monitor("mouse_move -110 -110"),
+            Monitor("mouse_move -110 -110"),
+            Monitor("mouse_move -110 -110"),
+            Monitor("mouse_move 110 110"),
+            Monitor("mouse_move 0 12"),
+            Monitor("mouse_button 1"),
+            Monitor("mouse_move 56 0"),
+            Monitor("mouse_button 0"),
+            Monitor("sendkey meta_l-c"),
+            Pause(500),
+            Type("sleep 4 && mv incoming Edit.app &\n"),
+            Pause(450),
+            Monitor("sendkey meta_l-spc"),
+            Pause(650),
+            Type("edit"),
+            Pause(450),
+            Monitor(&before),
+            Pause(5000),
+            Monitor(&after),
+            Monitor("sendkey shift-f10"),
+            Pause(500),
+            Monitor(&details),
+            Monitor("sendkey shift-f10"),
+            Pause(300),
+            Monitor("sendkey ret"),
+            Expect {
+                tag: "windowd",
+                text: "size=800x600 serial=1",
+            },
+            Pause(1000),
+            Type("fn main() {\n    // hello from "),
+            Pause(300),
+            Monitor("sendkey meta_l-v"),
+            Pause(700),
+            Type("\n}\n"),
+            Pause(700),
+            Monitor(&typed),
+            Monitor("sendkey ctrl-s"),
+            Pause(600),
+            Monitor(&save),
+            Type("hello.rs\n"),
+            Pause(900),
+            Monitor(&saved),
+            Type("// saved twice\n"),
+            Pause(500),
+            Monitor("sendkey ctrl-s"),
+            Pause(1100),
+            Monitor(&changed),
+            Monitor("sendkey meta_l-esc"),
+            Pause(300),
+            Monitor("sendkey c"),
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(700),
+            // Mapping alone does not establish that the issuer got Handled.
+            // Only a successful cold New lets the shell send the quit.
+            Type("app run Edit && sleep 1 && app quit Edit\n"),
+            Expect {
+                tag: "windowd",
+                text: "size=800x600 serial=1",
+            },
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(700),
+            Type("app open Edit /sys/share/test/Edit.app/app.toml\n"),
+            Expect {
+                tag: "windowd",
+                text: "size=800x600 serial=1",
+            },
+            Pause(1600),
+            Monitor(&external),
+            Monitor("sendkey ctrl-s"),
+            Pause(700),
+            Type("copy.toml\n"),
+            Pause(1400),
+        ]);
+        if memory == crate::desktop_memory::Memory::EightGiB {
+            steps.extend([
+                Monitor("sendkey ctrl-alt-q"),
+                Expect {
+                    tag: "dispd",
+                    text: "protected form Confirm",
+                },
+                Monitor("sendkey ret"),
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 1 logout committed",
+                },
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 1 ended, job empty",
+                },
+                Expect {
+                    tag: "dispd",
+                    text: "protected form Entry",
+                },
+                Type("shelltest\n"),
+                Secret(qemu::Protected("sumi-test-password\n")),
+                Expect {
+                    tag: "logind",
+                    text: "desktop session 2 verified",
+                },
+                Expect {
+                    tag: "windowd",
+                    text: "size=800x600 serial=1",
+                },
+                Pause(1300),
+                Monitor(&restored),
+            ]);
+        } else {
+            steps.extend([
+                Monitor("sendkey meta_l-esc"),
+                Pause(300),
+                Monitor("sendkey c"),
+                Expect {
+                    tag: "windowd",
+                    text: "retired launch",
+                },
+                Pause(500),
+            ]);
+        }
+    } else {
+        steps.extend([
+            Type("app install /sys/share/test/Sketch.app\n"),
+            Pause(1200),
+            Type("app list\n"),
+            Pause(700),
+            Monitor(&installed),
+            Type("mkdir Glaze.app; mkdir Glaze.app/bin\n"),
+            Pause(350),
+            Type("cp /sys/share/test/glaze.toml Glaze.app/app.toml\n"),
+            Pause(350),
+            Type("tcc -o Glaze.app/bin/glaze /sys/share/test/glaze.c\n"),
+            Pause(1800),
+            Type("app install Glaze.app\n"),
+            Pause(800),
+            Type("app refresh\n"),
+            Pause(900),
+            Monitor(&ready),
+        ]);
+        for (i, capture) in captures.iter().enumerate() {
+            let rust = i % 2 == 0;
+            if i < 2 {
+                steps.push(Type(if rust {
+                    "app run Sketch\n"
+                } else {
+                    "app run Glaze\n"
+                }));
+            } else {
+                steps.extend([
+                    Monitor("sendkey meta_l-spc"),
+                    Pause(650),
+                    Type(if rust { "sketch" } else { "glaze" }),
+                    Pause(350),
+                    Monitor("sendkey ret"),
+                ]);
+            }
+            steps.extend([
+                Expect {
+                    tag: "windowd",
+                    text: if rust {
+                        "size=400x200 serial=1"
+                    } else {
+                        "size=380x190 serial=1"
+                    },
+                },
+                Pause(600),
+                Monitor(capture),
+                Monitor("sendkey meta_l-esc"),
+                Pause(300),
+                Monitor("sendkey c"),
+                Expect {
+                    tag: "windowd",
+                    text: "retired launch",
+                },
+                Pause(650),
+            ]);
+        }
+        // The test broker checks every exit status. A final launch proves
+        // the last client passed its lifecycle assertions and released its slot.
+        steps.extend([
+            Type("app info --home Sketch && app run --home Sketch\n"),
+            Expect {
+                tag: "windowd",
+                text: "size=400x200 serial=1",
+            },
+        ]);
+        if memory == crate::desktop_memory::Memory::EightGiB {
+            // A frame of the previous terminal can have the same size.
+            // Wait for each mapping before issuing the next shortcut.
+            for text in [
+                "roots: 3, children: 0, mapped: 3",
+                "roots: 4, children: 0, mapped: 4",
+                "roots: 5, children: 0, mapped: 5",
+            ] {
+                steps.extend([
+                    Pause(750),
+                    Monitor("sendkey meta_l-ret"),
+                    Expect {
+                        tag: "windowd",
+                        text,
+                    },
+                ]);
+            }
+            steps.extend([
+                Pause(800),
+                Monitor(&peak),
+                Type("app run Glaze || exit\n"),
+                Expect {
+                    tag: "windowd",
+                    text: "retired launch",
+                },
+                Pause(850),
+                Type("app actions Sketch && app send Sketch double 21 && app reset Sketch geometry\n"),
+                Pause(1300),
+                Monitor(&action),
+                Type("app send Sketch double 21 && app reset Sketch geometry && app run Glaze\n"),
+                Expect {
+                    tag: "windowd",
+                    text: "size=380x190 serial=1",
+                },
+                Pause(500),
+                Monitor("sendkey meta_l-esc"),
+                Pause(300),
+                Monitor("sendkey c"),
+                Expect {tag:"windowd",text:"retired launch"},
+                Pause(500),
+                // The text console has no desktop issuer. It can install
+                // system-wide only via a separate administrator decision.
+                Monitor("sendkey ctrl-alt-f1"),
+                Pause(500),
+                Type("shelltest\n"),
+                Secret(qemu::Protected("sumi-test-password\n")),
+                Expect {tag:"logind",text:"shelltest logged in on 1 (session 2)"},
+                Pause(700),
+                Type("sudo fude -c 'app install --system /sys/share/test/Sketch.app'\n"),
+                Expect {tag:"dispd",text:"prompt on 1"},
+                Pause(300),
+                Secret(qemu::Protected("sumi-test-password\n")),
+                Expect {tag:"privd",text:"run-as-root fude for shelltest: granted (password)"},
+                Pause(1900),
+                Monitor("sendkey ctrl-alt-f6"),
+                Pause(900),
+                Type("app refresh\n"),
+                Pause(900),
+                Monitor(&system),
+                // Both copies exist. Removing the running installation
+                // does not redirect an ambiguous bare name or kill its job.
+                Type("app info --home Sketch && app info --system Sketch && ! app run Sketch && app remove --home Sketch && app run --system Sketch\n"),
+                Expect {tag:"windowd",text:"size=400x200 serial=1"},
+                Pause(600),
+            ]);
+        }
+    }
+    qemu::run_until(
+        cmd,
+        &steps,
+        &crate::fail_on(&[
+            ("windowd", "desktop stopped"),
+            ("logind", "desktop broker disconnected"),
+            (
+                "logind",
+                if editor {
+                    "desktop session 2 ended"
+                } else {
+                    "desktop session 1 ended"
+                },
+            ),
+            ("init", "appd crashed"),
+        ]),
+        false,
+        Duration::from_secs(if editor { 85 } else { 125 }),
+        Some(&monitor),
+        &qemu::Console::live(),
+    )?;
+    if editor {
+        verify_saved(
+            &disk,
+            b"hello.rs",
+            b"fn main() {\n    // hello from suminine\n}\n// saved twice\n",
+        )?;
+        verify_saved(
+            &disk,
+            b"copy.toml",
+            include_bytes!("../../../apps/Edit/app.toml"),
+        )?;
+    }
+    kura::check_sys_files(&disk, &sys)
+}
+
+// Inspect only the isolated test user's private installation on a read-only remount.
+fn verify_saved(disk: &Path, name: &[u8], expected: &[u8]) -> Result<(), String> {
+    use sumi_kurafs::{Mode, ObjKind, ROOT_OBJ};
+    let mut pool = kura::open_pool(disk, Mode::ReadOnly)?;
+    let v = pool
+        .volume("desktop/state")
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("missing desktop state")?;
+    let mut dir = ROOT_OBJ;
+    for name in ["user-1002", "1002"] {
+        dir = pool
+            .lookup(v, dir, name.as_bytes())
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or_else(|| format!("missing {name}"))?;
+    }
+    let entries = pool
+        .read_dir(v, dir, 0, 256)
+        .map_err(|e| format!("{e:?}"))?;
+    for e in entries.entries {
+        if e.kind != ObjKind::Dir || !e.name.starts_with(b"state-") {
+            continue;
+        }
+        if let Some(obj) = pool.lookup(v, e.obj, name).map_err(|e| format!("{e:?}"))? {
+            let mut buf = vec![0; expected.len() + 1];
+            let n = pool
+                .read(v, obj, 0, &mut buf)
+                .map_err(|e| format!("{e:?}"))?;
+            if &buf[..n] == expected {
+                return Ok(());
+            }
+            return Err(format!("unexpected saved editor contents ({n} bytes)"));
+        }
+    }
+    Err(format!(
+        "missing {} after editor close",
+        String::from_utf8_lossy(name)
+    ))
+}

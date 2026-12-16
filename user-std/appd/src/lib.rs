@@ -85,7 +85,7 @@ struct Running<T> {
     profile: Profile,
     owner: Option<Owner>,
     start_by: u64,
-    action_only_start: bool,
+    awaiting_first_delivery: bool,
     handlers: Option<u16>,
     pending: VecDeque<Work<T>>,
     sent: Option<(u64, u64)>,
@@ -228,7 +228,7 @@ impl<T> Session<T> {
                 Running {
                     profile,
                     owner: None,
-                    action_only_start: intent == Intent::Action,
+                    awaiting_first_delivery: matches!(intent, Intent::Action | Intent::Documents),
                     start_by: now.saturating_add(STARTUP),
                     handlers: None,
                     pending: VecDeque::new(),
@@ -330,7 +330,7 @@ impl<T> Session<T> {
             } else if mask & w.intent.bit() == 0 {
                 Outcome::Replied(Reply::Unsupported)
             } else {
-                r.action_only_start = false;
+                r.awaiting_first_delivery = false;
                 r.sent = Some((w.id, w.deadline));
                 return Some((
                     Packet {
@@ -345,13 +345,13 @@ impl<T> Session<T> {
         }
         None
     }
-    /// An instance started solely for an action must not survive if all
+    /// An instance waiting for an action or selected file must not survive if all
     /// requests were withdrawn before the first delivery. Another queued
     /// request, even a plain open, still owns the start.
     pub fn abandoned_starts(&self) -> impl Iterator<Item = Instance> + '_ {
         self.live
             .iter()
-            .filter(|(_, r)| r.action_only_start && r.pending.is_empty())
+            .filter(|(_, r)| r.awaiting_first_delivery && r.pending.is_empty())
             .map(|(&i, _)| i)
     }
     pub fn cancel(&mut self, id: u64) -> bool {
@@ -463,3 +463,7 @@ impl<T> Session<T> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, not(target_os = "sumi")))]
+#[path = "driver/watches.rs"]
+mod watches;

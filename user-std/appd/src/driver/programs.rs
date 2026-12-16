@@ -6,12 +6,13 @@ use appd::{
     programs::Book,
     terminal::{Role, Route, Selection},
 };
-use sumi_exchange::program::{MAX, Message as Request};
+use sumi_exchange::program::MAX;
 pub(super) const KEY: u64 = 0;
 pub(super) struct Launcher {
     h: OwnedHandle,
     route: Route,
     book: Book,
+    invalidated: bool,
 }
 impl Launcher {
     fn arm(&self, port: Handle) -> Result<(), Error> {
@@ -28,48 +29,20 @@ impl Launcher {
         .map_err(|_| Error::Invalid)?;
         channel_write(raw(&self.h), &b[..n], &[])
     }
-    fn list(
-        &mut self,
-        root: Handle,
-        view: Handle,
-        serial: u64,
-        origin: Origin,
-    ) -> Result<(), Error> {
-        let mut catalogue = Catalogue::default();
-        let until = deadline_after(STARTUP);
-        if catalogue.scan(origin, root, until).is_err() {
-            self.book.invalidate();
-            return self.result(serial, 0, Code::Failed);
-        }
-        let entries = catalogue
-            .list(origin)
-            .map(|e| {
-                let digest = if e
-                    .manifest
-                    .supported(&["geometry", "overlay", "desktop"])
-                    .is_ok()
-                {
-                    pin(root, view, e, 8 << 20, until).ok().map(|s| s.digest())
-                } else {
-                    None
-                };
-                (e, digest)
-            })
-            .collect();
-        if clock_get() >= until {
-            self.book.invalidate();
-            return self.result(serial, 0, Code::Expired);
-        }
-        let Ok(items) = self.book.refresh(entries) else {
-            return self.result(serial, 0, Code::Failed);
-        };
-        let packet = Request::List(serial, items)
-            .encode()
-            .map_err(|_| Error::Invalid)?;
-        channel_write(raw(&self.h), &packet, &[])
-    }
 }
 impl Driver {
+    pub(super) fn invalidate_programs(&mut self) {
+        self.invalidate_shell_books();
+        let Some(l) = &mut self.launcher else { return };
+        l.book.invalidate();
+        if !l.invalidated {
+            l.invalidated = true;
+            if channel_write(raw(&l.h), sumi_exchange::program::INVALIDATED, &[]).is_err() {
+                self.launcher = None;
+            }
+        }
+    }
+
     pub(super) fn attach_launcher(
         &mut self,
         packet: &[u8],
@@ -103,6 +76,7 @@ impl Driver {
             route: Route::new(owner, Role::Launcher).map_err(|_| Error::Invalid)?,
             h,
             book: Book::default(),
+            invalidated: false,
         };
         if self.program_ticket.is_none() {
             launcher.arm(raw(&self.port))?;
@@ -129,16 +103,10 @@ impl Driver {
             )
             .map_err(|_| Error::AccessDenied)?;
         match selection {
-            Ok(Selection::Scan) => l.list(
-                self.root,
-                self.view,
-                serial,
-                if self.desktop.is_some() {
-                    Origin::System
-                } else {
-                    Origin::Home
-                },
-            )?,
+            Ok(Selection::Scan) => {
+                l.invalidated = false;
+                self.list_programs(raw(&l.h), &mut l.book, serial)?;
+            }
             Ok(Selection::Ordinary(choice)) => {
                 let ticket = {
                     let open = Open {

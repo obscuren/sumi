@@ -1,0 +1,17 @@
+[package]
+name = "Edit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+sumi = { path = "../../user-std/sumi" }
+kami = { path = "../../user-std/kami" }
+sumi-gfx = { path = "../../user-std/sumi-gfx" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+unicode-segmentation = "=1.13.3"
+
+[profile.release]
+panic = "abort"

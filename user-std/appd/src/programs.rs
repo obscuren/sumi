@@ -1,16 +1,55 @@
 //! Connection-local program identities. A rescan preserves a key only
 //! while all identity inputs agree. Invalidated keys cannot name a new app.
-use sumi_bundle::catalogue::{Entry, Location};
+use sumi_bundle::catalogue::{Catalogue, Entry, Location, Origin};
 use sumi_exchange::{
     Error, Result,
     program::{Message, Program},
 };
+
+fn present(list: &Catalogue, at: &Location) -> bool {
+    list.get(at).is_ok()
+        || list
+            .rejected(at.origin)
+            .iter()
+            .any(|(s, _)| s == &at.directory)
+}
+
+/// A failed pin does not remove a manifest from the scan. A rejected
+/// manifest also proves the directory was present. Only a successful
+/// enumeration missing both kinds of entry establishes removal.
+pub fn confirmed_absent(list: &Catalogue, at: &Location) -> bool {
+    list.online(at.origin) && !present(list, at)
+}
+
+/// Include incomplete copies in ambiguity checks. A broken home copy
+/// must never silently redirect a bare open to the system installation.
+pub fn bare(
+    list: &Catalogue,
+    boot: Option<&Location>,
+    name: &str,
+) -> std::result::Result<Location, sumi_proto::app::control::ResultCode> {
+    use sumi_proto::app::control::ResultCode as Code;
+    let home = Location::new(Origin::Home, name).map_err(|_| Code::Denied)?;
+    if boot.is_none() {
+        return Ok(home);
+    }
+    let system = Location::new(Origin::System, name).map_err(|_| Code::Denied)?;
+    if boot == Some(&system) || present(list, &system) {
+        if present(list, &home) {
+            return Err(Code::Ambiguous);
+        }
+        return Ok(system);
+    }
+    Ok(home)
+}
+
 type Digest = [u8; 32];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Choice {
     pub location: Location,
     manifest: Digest,
     code: Option<Digest>,
+    pub installation: Option<Digest>,
 }
 impl Choice {
     pub fn matches(&self, e: &Entry, code: Digest) -> bool {
@@ -33,14 +72,28 @@ impl Book {
         self.keys.clear();
     }
     pub fn refresh(&mut self, entries: Vec<(&Entry, Option<Digest>)>) -> Result<Vec<Program>> {
+        let entries = entries
+            .into_iter()
+            .map(|(e, code)| (e, code, None))
+            .collect();
+        self.publish(entries, vec![])
+    }
+    /// An installed choice also carries the broker-issued generation. This
+    /// prevents a byte-identical reinstall from reviving another client's key.
+    pub fn publish(
+        &mut self,
+        entries: Vec<(&Entry, Option<Digest>, Option<Digest>)>,
+        rejected: Vec<(Location, &'static str)>,
+    ) -> Result<Vec<Program>> {
         let old = std::mem::take(&mut self.keys);
         let mut next = Vec::new();
         let mut rows = Vec::new();
-        for (e, code) in entries {
+        for (e, code, installation) in entries {
             let choice = Choice {
                 location: e.location.clone(),
                 manifest: e.source,
                 code,
+                installation,
             };
             let id = if let Some((id, _)) = old.iter().find(|(_, key)| key == &choice) {
                 *id
@@ -55,6 +108,12 @@ impl Book {
                 bundle: app.id.clone(),
                 directory: e.location.directory.clone(),
                 available: code.is_some(),
+                home: e.location.origin == Origin::Home,
+                problem: if code.is_some() {
+                    String::new()
+                } else {
+                    "Check executable and permissions".into()
+                },
             };
             // A deceptive label from one bundle must not hide its peers.
             if Message::List(1, vec![row.clone()]).encode().is_err() {
@@ -63,6 +122,23 @@ impl Book {
             next.push((id, choice));
             rows.push(row);
         }
+        for (at, problem) in rejected {
+            self.last = self.last.checked_add(1).ok_or(Error::TooLarge)?;
+            let row = Program {
+                id: self.last,
+                home: at.origin == Origin::Home,
+                title: at.directory.clone(),
+                directory: at.directory,
+                bundle: String::new(),
+                available: false,
+                problem: problem.into(),
+            };
+            if Message::List(1, vec![row.clone()]).encode().is_ok() {
+                rows.push(row);
+            }
+        }
+        let (rows, retained) = Program::bounded_list(rows)?;
+        next.truncate(retained);
         let list = Message::List(1, rows);
         list.encode()?;
         self.keys = next;
@@ -82,6 +158,112 @@ mod tests {
             include_bytes!("../../sumi-bundle/fixtures/Notes.app/app.toml"),
         )
         .unwrap()
+    }
+    #[test]
+    fn only_a_complete_scan_can_retire_a_missing_installation() {
+        let e = notes();
+        let data = include_bytes!("../../sumi-bundle/fixtures/Notes.app/app.toml").as_slice();
+        let mut list = Catalogue::default();
+        let mut book = Book::default();
+        let verified = || vec![(&e, Some([2; 32]), Some([3; 32]))];
+        let first = book.publish(verified(), vec![]).unwrap()[0].id;
+        assert!(!confirmed_absent(&list, &e.location));
+        for bytes in [data, b"broken".as_slice()] {
+            list.refresh(Origin::Home, [Ok(("Notes.app", bytes))])
+                .unwrap();
+            assert!(!confirmed_absent(&list, &e.location));
+            let bad = book
+                .publish(vec![], vec![(e.location.clone(), "Unavailable")])
+                .unwrap();
+            assert!(!bad[0].available);
+            assert!(book.select(bad[0].id).is_none());
+            assert!(book.select(first).is_none());
+        }
+        let retry = book.publish(verified(), vec![]).unwrap()[0].id;
+        assert_ne!(first, retry);
+        assert_eq!(book.select(retry).unwrap().installation, Some([3; 32]));
+        list.refresh(Origin::Home, []).unwrap();
+        assert!(confirmed_absent(&list, &e.location));
+    }
+
+    #[test]
+    fn rejected_bundles_cannot_blank_the_catalogue() {
+        let e = notes();
+        for width in [1, 100] {
+            let broken = (0..256)
+                .map(|i| {
+                    (
+                        Location::new(Origin::Home, &format!("{}{}.app", "X".repeat(width), i))
+                            .unwrap(),
+                        "Check app.toml",
+                    )
+                })
+                .collect();
+            let mut book = Book::default();
+            let rows = book
+                .publish(vec![(&e, Some([2; 32]), None)], broken)
+                .unwrap();
+            assert!(book.select(rows[0].id).is_some());
+            let last = rows.last().unwrap();
+            assert!(last.problem.starts_with("Catalogue full"));
+            assert!(book.select(last.id).is_none());
+            Message::List(1, rows).encode().unwrap();
+        }
+    }
+    #[test]
+    fn bare_opens_reject_duplicates_including_broken_and_reserved_copies() {
+        use sumi_proto::app::control::ResultCode as Code;
+        let boot = Location::new(Origin::System, "Terminal.app").unwrap();
+        let data = include_bytes!("../../sumi-bundle/fixtures/Notes.app/app.toml").as_slice();
+        let mut list = Catalogue::default();
+        list.refresh(Origin::System, [Ok(("Notes.app", data))])
+            .unwrap();
+        list.refresh(Origin::Home, []).unwrap();
+        let resolve = |list: &Catalogue, name| bare(list, Some(&boot), name);
+        assert_eq!(resolve(&list, "Notes.app").unwrap().origin, Origin::System);
+        assert_eq!(resolve(&list, "Terminal.app").unwrap(), boot);
+        list.refresh(
+            Origin::Home,
+            [
+                Ok(("Notes.app", &[][..])),
+                Ok(("Terminal.app", data)),
+                Ok(("Copy.app", data)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(resolve(&list, "Notes.app"), Err(Code::Ambiguous));
+        assert_eq!(resolve(&list, "Terminal.app"), Err(Code::Ambiguous));
+        assert_eq!(resolve(&list, "Copy.app").unwrap().origin, Origin::Home);
+        assert_eq!(resolve(&list, "../Copy.app"), Err(Code::Denied));
+    }
+    #[test]
+    fn identical_copies_and_reinstalls_have_distinct_keys() {
+        let home = notes();
+        let mut system = home.clone();
+        system.location.origin = Origin::System;
+        let mut book = Book::default();
+        let publish = |book: &mut Book, generation| {
+            book.publish(
+                vec![
+                    (&system, Some([1; 32]), Some([2; 32])),
+                    (&home, Some([1; 32]), Some([generation; 32])),
+                ],
+                vec![(
+                    Location::new(Origin::Home, "Broken.app").unwrap(),
+                    "Check app.toml",
+                )],
+            )
+            .unwrap()
+        };
+        let first = publish(&mut book, 3);
+        assert!(!first[0].home && first[1].home);
+        assert_ne!(first[0].id, first[1].id);
+        assert!(book.select(first[2].id).is_none());
+        assert_eq!(first[2].problem, "Check app.toml");
+        let next = publish(&mut book, 4);
+        assert_eq!(first[0].id, next[0].id);
+        assert_ne!(first[1].id, next[1].id);
+        assert!(book.select(first[1].id).is_none());
     }
     #[test]
     fn refresh_preserves_only_exact_installations_and_never_recycles_keys() {

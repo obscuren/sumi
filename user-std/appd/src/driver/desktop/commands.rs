@@ -1,7 +1,8 @@
 //! A separate endpoint for the verified terminal's Fude process. The
-//! private login controller, shell role attachment and path-based user
-//! catalogue are deliberately unreachable from this command channel.
+//! private login controller, shell role attachment and arbitrary
+//! paths are deliberately unreachable from this command channel.
 use super::*;
+use sumi_exchange::program::Message as ProgramRequest;
 use sumi_proto::app::{action::Body, control, permissions};
 pub(super) const SHELLS: u64 = 2 << 60;
 pub(super) struct Shell {
@@ -9,6 +10,7 @@ pub(super) struct Shell {
     terminal: Owner,
     sender: Option<Stamp>,
     last: u64,
+    book: appd::programs::Book,
     pub(super) pending: Option<Ticket>,
 }
 impl Shell {
@@ -23,6 +25,7 @@ impl Shell {
             terminal,
             sender: None,
             last: 0,
+            book: Default::default(),
             pending: None,
         };
         s.arm(port, i)?;
@@ -50,8 +53,7 @@ impl Shell {
         let h = raw(&self.channel);
         let mut b = vec![0; action::MAX];
         let (sender, n, end) = read(h, &mut b)?;
-        if end.is_some()
-            || self.sender.is_some_and(|s| sender != s)
+        if self.sender.is_some_and(|s| sender != s)
             || sender.uid != self.terminal.uid
             || sender.app != self.terminal.app
             || sender.pid == self.terminal.pid
@@ -63,21 +65,57 @@ impl Shell {
         }
         self.sender = Some(sender);
         let packet = &b[..n];
+        if end.is_some()
+            && sumi_proto::Header::decode(packet).map(|h| h.ordinal) != Ok(control::OPEN)
+        {
+            return Err(Error::AccessDenied);
+        }
         let deny = d.desktop.as_ref().is_none_or(|desk| desk.locked)
             || d.broker.preparing().is_some()
             || d.broker.committed();
         let reply = |serial, code| Driver::answer_to(h, serial, 0, code);
+        if packet.starts_with(b"SP02") {
+            let request = ProgramRequest::decode(packet).map_err(|_| Error::Invalid)?;
+            let serial = request.serial();
+            self.next(serial)?;
+            if deny {
+                return reply(serial, Code::Denied);
+            }
+            return match request {
+                ProgramRequest::Scan(_) => d.list_programs(h, &mut self.book, serial),
+                ProgramRequest::Open(_, id) => {
+                    let Some(choice) = self.book.select(id) else {
+                        return reply(serial, Code::Stale);
+                    };
+                    let open = Open {
+                        serial,
+                        target: 0,
+                        directory: &choice.location.directory,
+                        intent: Intent::Launch,
+                    };
+                    match d.submit(open, None, Source::Launcher(choice)) {
+                        Ok(ticket) => {
+                            self.pending = Some(ticket);
+                            Ok(())
+                        }
+                        Err(code) => reply(serial, code),
+                    }
+                }
+                _ => reply(serial, Code::Denied),
+            };
+        }
         match sumi_proto::Header::decode(packet)
             .map_err(|_| Error::Invalid)?
             .ordinal
         {
             control::OPEN => {
-                let q = Open::decode(packet, 0).map_err(|_| Error::Invalid)?;
+                let q =
+                    Open::decode(packet, usize::from(end.is_some())).map_err(|_| Error::Invalid)?;
                 self.next(q.serial)?;
                 if deny {
                     return reply(q.serial, Code::Denied);
                 }
-                match d.submit(q, None, Source::Fude) {
+                match d.submit(q, end, Source::Fude) {
                     Ok(ticket) => {
                         self.pending = Some(ticket);
                         Ok(())
@@ -88,7 +126,7 @@ impl Shell {
             permissions::INSPECT => {
                 let q = permissions::Query::decode(packet).map_err(|_| Error::Invalid)?;
                 self.next(q.serial)?;
-                if deny || !matches!(q.op, permissions::Operation::List(_)) {
+                if deny {
                     return reply(q.serial, Code::Denied);
                 }
                 d.permissions(h, q)
@@ -99,15 +137,20 @@ impl Shell {
                 if deny {
                     return reply(m.serial, Code::Denied);
                 }
+                if let Body::Send { directory, call } = m.body {
+                    return match d.start_action(m.serial, m.target, directory, call, None) {
+                        Ok(ticket) => {
+                            self.pending = Some(ticket);
+                            Ok(())
+                        }
+                        Err(code) => reply(m.serial, code),
+                    };
+                }
+                if let Body::Describe(index) = m.body {
+                    return d.describe(h, m.serial, m.target, index);
+                }
                 let Body::List(index) = m.body else {
-                    return reply(
-                        m.serial,
-                        if matches!(m.body, Body::Describe(_)) {
-                            Code::Stale
-                        } else {
-                            Code::Denied
-                        },
-                    );
+                    return reply(m.serial, Code::Denied);
                 };
                 let desk = d.desktop.as_ref().ok_or(Error::Invalid)?;
                 let Some((id, p, ready)) = d
@@ -142,6 +185,13 @@ impl Shell {
     }
 }
 impl Driver {
+    pub(in crate::driver) fn invalidate_shell_books(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            for shell in desktop.shells.values_mut() {
+                shell.book.invalidate();
+            }
+        }
+    }
     pub(super) fn shell_command(&mut self, key: u64) {
         let i = Instance {
             session: self.generation,
@@ -174,13 +224,15 @@ impl Driver {
                 return true;
             };
             shell.pending = None;
-            Self::answer_to(
-                raw(&shell.channel),
-                shell.last,
-                t.instance.serial,
-                code(result),
-            )
-            .is_ok()
+            self.actions
+                .finish(
+                    Some(raw(&shell.channel)),
+                    t.id,
+                    shell.last,
+                    t.instance.serial,
+                    code(result),
+                )
+                .is_ok()
                 && shell.arm(raw(&self.port), *i).is_ok()
         });
     }

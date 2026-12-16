@@ -1,6 +1,8 @@
 //! Dedicated list and launch connection. Opaque keys are scoped to one
 //! connection. Open carries only a key. Terminal may carry one unsubmitted editor line.
 use super::{Error, Result};
+/// Unsolicited broker-to-launcher notice. It cannot authorize an Open.
+pub const INVALIDATED: &[u8] = b"SP02-invalidated";
 pub const MAX: usize = 48 * 1024;
 pub const COUNT: usize = 256;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -10,6 +12,8 @@ pub struct Program {
     pub bundle: String,
     pub directory: String,
     pub available: bool,
+    pub home: bool,
+    pub problem: String,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionAction {
@@ -48,6 +52,73 @@ fn string(b: &mut &[u8]) -> Result<String> {
 pub fn valid_draft(line: &str) -> bool {
     !line.trim().is_empty() && line.len() <= 128 && line.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
+impl Program {
+    /// A bounded list ends in this diagnostic when additional rows were omitted.
+    pub const OVERFLOW: &'static str = "Catalogue full. Remove unused bundles and refresh";
+
+    pub fn truncated(items: &[Self]) -> bool {
+        items.last().is_some_and(|p| p.problem == Self::OVERFLOW)
+    }
+
+    fn append(&self, b: &mut Vec<u8>) -> Result<()> {
+        let p = self;
+        if p.id == 0
+            || p.title.is_empty()
+            || (p.bundle.is_empty() && p.problem.is_empty())
+            || (p.available && !p.problem.is_empty())
+            || !p.directory.ends_with(".app")
+            || p.directory.contains(['/', '\\'])
+        {
+            return Err(Error::Invalid);
+        }
+        b.extend(p.id.to_le_bytes());
+        b.push(p.available as u8);
+        b.push(p.home as u8);
+        for s in [&p.title, &p.bundle, &p.directory, &p.problem] {
+            if s.len() > 255
+                || s.chars().any(|c| {
+                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+            {
+                return Err(Error::Invalid);
+            }
+            b.push(s.len() as u8);
+            b.extend(s.as_bytes());
+        }
+
+        Ok(())
+    }
+    /// Preserve the prefix of a catalogue which fits one reply. Applications
+    /// precede diagnostics. An overflow consumes the last row as a warning
+    /// about the first omitted entry, with no executable choice attached.
+    pub fn bounded_list(mut items: Vec<Self>) -> Result<(Vec<Self>, usize)> {
+        let mut b = Message::List(1, vec![]).encode()?;
+        let mut offsets = Vec::new();
+        for p in &items {
+            offsets.push(b.len());
+            p.append(&mut b)?;
+            if offsets.len() > COUNT || b.len() > MAX {
+                for (i, &offset) in offsets.iter().enumerate().rev() {
+                    if i >= COUNT {
+                        continue;
+                    }
+                    b.truncate(offset);
+                    let row = &mut items[i];
+                    row.problem = Self::OVERFLOW.into();
+                    row.available = false;
+                    row.append(&mut b)?;
+                    if b.len() <= MAX {
+                        items.truncate(i + 1);
+                        return Ok((items, i));
+                    }
+                }
+                return Err(Error::TooLarge);
+            }
+        }
+        let count = items.len();
+        Ok((items, count))
+    }
+}
 impl Message {
     pub fn serial(&self) -> u64 {
         match self {
@@ -63,7 +134,7 @@ impl Message {
         if self.serial() == 0 {
             return Err(Error::Invalid);
         }
-        let mut b = b"SP01".to_vec();
+        let mut b = b"SP02".to_vec();
         b.extend(self.serial().to_le_bytes());
         match self {
             Self::Session(_, kind) => b.push(match kind {
@@ -89,28 +160,10 @@ impl Message {
                 b.extend((items.len() as u16).to_le_bytes());
                 let mut keys = std::collections::BTreeSet::new();
                 for p in items {
-                    if p.id == 0
-                        || !keys.insert(p.id)
-                        || !p.directory.ends_with(".app")
-                        || p.directory.contains(['/', '\\'])
-                    {
+                    if !keys.insert(p.id) {
                         return Err(Error::Invalid);
                     }
-                    b.extend(p.id.to_le_bytes());
-                    b.push(p.available as u8);
-                    for s in [&p.title, &p.bundle, &p.directory] {
-                        if s.is_empty()
-                            || s.len() > 255
-                            || s.chars().any(|c| {
-                                c.is_control()
-                                    || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                            })
-                        {
-                            return Err(Error::Invalid);
-                        }
-                        b.push(s.len() as u8);
-                        b.extend(s.as_bytes());
-                    }
+                    p.append(&mut b)?;
                     if b.len() > MAX {
                         return Err(Error::TooLarge);
                     }
@@ -121,7 +174,7 @@ impl Message {
         Ok(b)
     }
     pub fn decode(mut b: &[u8]) -> Result<Self> {
-        if b.len() > MAX || read::<4>(&mut b)? != *b"SP01" {
+        if b.len() > MAX || read::<4>(&mut b)? != *b"SP02" {
             return Err(Error::Invalid);
         }
         let serial = number(&mut b)?;
@@ -149,9 +202,15 @@ impl Message {
                             [1] => true,
                             _ => return Err(Error::Invalid),
                         },
+                        home: match read(&mut b)? {
+                            [0] => false,
+                            [1] => true,
+                            _ => return Err(Error::Invalid),
+                        },
                         title: string(&mut b)?,
                         bundle: string(&mut b)?,
                         directory: string(&mut b)?,
+                        problem: string(&mut b)?,
                     });
                 }
                 Self::List(serial, rows)
@@ -175,7 +234,43 @@ mod tests {
             bundle: "org.text".into(),
             directory: "Text.app".into(),
             available: true,
+            home: false,
+            problem: String::new(),
         }
+    }
+    #[test]
+    fn overflow_survives_the_wire_and_only_flags_incomplete_lists() {
+        let items: Vec<_> = (1..=COUNT + 1)
+            .map(|id| Program {
+                id: id as u64,
+                ..item()
+            })
+            .collect();
+        assert!(!Program::truncated(
+            &Program::bounded_list(items[..COUNT].to_vec()).unwrap().0
+        ));
+        let (rows, retained) = Program::bounded_list(items).unwrap();
+        assert_eq!(retained, COUNT - 1);
+        let wire = Message::List(1, rows).encode().unwrap();
+        let Message::List(_, rows) = Message::decode(&wire).unwrap() else {
+            panic!()
+        };
+        assert!(Program::truncated(&rows));
+    }
+
+    #[test]
+    fn diagnostics_require_an_unavailable_installation_and_valid_origin() {
+        let mut row = item();
+        row.home = true;
+        row.problem = "Missing executable".into();
+        assert!(Message::List(1, vec![row.clone()]).encode().is_err());
+        row.available = false;
+        row.bundle.clear();
+        let frame = Message::List(1, vec![row]);
+        let mut bytes = frame.encode().unwrap();
+        assert_eq!(Message::decode(&bytes), Ok(frame));
+        bytes[24] = 2;
+        assert!(Message::decode(&bytes).is_err());
     }
     #[test]
     fn request_and_list_reject_truncation_surplus_and_ambiguous_ids() {

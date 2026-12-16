@@ -213,6 +213,25 @@ fn approved_manifest_and_minimal_launch_defaults() {
     assert!(m.lifecycle.single_instance && m.permissions.optional.is_empty());
 }
 #[test]
+fn geometry_restore_requires_an_explicit_boolean() {
+    assert!(
+        !Manifest::parse(NOTES.as_bytes())
+            .unwrap()
+            .lifecycle
+            .restore_geometry
+    );
+    let with = |value| {
+        let text = NOTES.replace(
+            "[lifecycle]",
+            &format!("[lifecycle]\nrestore_geometry = {value}"),
+        );
+        Manifest::parse(text.as_bytes())
+    };
+    assert!(with("true").unwrap().lifecycle.restore_geometry);
+    assert!(!with("false").unwrap().lifecycle.restore_geometry);
+    assert!(with("'true'").is_err());
+}
+#[test]
 fn invalid_manifests_are_refused_before_discovery() {
     for (old, new) in [
         ("org.sumi.notes", "one"),

@@ -12,11 +12,13 @@ use sumi_proto::app::action::{self, Call, Message, Method};
 mod inspect;
 mod launch;
 use appd::launch::Destination;
-use launch::{Source, pin};
+mod catalogue;
+use launch::Source;
 mod notices;
 mod optional;
 mod programs;
 mod tray;
+mod watches;
 use super::guest::*;
 use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
 use std::collections::BTreeMap;
@@ -45,6 +47,7 @@ struct Driver {
     ending: Option<ending::Control>,
     issuer: Handle,
     launcher: Option<programs::Launcher>,
+    watches: watches::Watches,
     tray: tray::Registry,
     inbox: appd::notices::Inbox,
     app_opens: BTreeMap<u64, launch::Pending>,
@@ -125,6 +128,7 @@ impl Driver {
             ending: control.map(ending::Control::new),
             issuer,
             launcher: None,
+            watches: Default::default(),
             tray: Default::default(),
             inbox: appd::notices::Inbox::new(generation),
             app_opens: Default::default(),
@@ -250,7 +254,15 @@ impl Driver {
         self.settle_shells();
         self.tray.settle(&mut self.broker);
         if let Some(d) = &mut self.desktop {
-            d.panel_tickets.retain(|id| self.broker.take(*id).is_none());
+            // A disconnected shell may have left a typed result in flight.
+            // Drain the ticket and drop any transfer without forwarding it.
+            d.panel_tickets.retain(|id| {
+                let Some(result) = self.broker.take(*id) else {
+                    return true;
+                };
+                let _ = self.actions.finish(None, *id, 0, 0, code(result));
+                false
+            });
             d.clients.expire();
         }
         self.program_reply();
@@ -288,7 +300,7 @@ impl Driver {
             self.inbox
                 .protect(self.access.pending.is_some() || self.access.optional.is_some());
             self.tray.notices(self.inbox.preview(clock_get()));
-            let key = match port_wait(
+            let packet = match port_wait(
                 raw(&self.port),
                 self.broker
                     .deadline()
@@ -306,10 +318,18 @@ impl Driver {
                             .map_or(WAIT_FOREVER, |p| p.deadline),
                     ),
             ) {
-                Ok(p) => p.key,
+                Ok(p) => p,
                 Err(Error::TimedOut) => continue,
                 Err(e) => return Err(e),
             };
+            // Drain invalidation before a concurrently queued Open.
+            if self.watches.take() {
+                self.invalidate_programs();
+            }
+            if packet.kind == sumi_abi::PACKET_USER {
+                continue;
+            }
+            let key = packet.key;
             if self.desktop_event(key)? {
                 continue;
             }
@@ -384,6 +404,13 @@ impl Driver {
                 _ => lost = true,
             }
             if lost {
+                // In the disposable acceptance image a failed lifecycle
+                // assertion must prevent the next launch from succeeding.
+                #[cfg(feature = "application-check")]
+                self.children
+                    .get_mut(&i)
+                    .ok_or(Error::Invalid)?
+                    .expect_success(deadline_after(STARTUP))?;
                 #[cfg(feature = "desktop-tests")]
                 if self.sdk.is_some() {
                     let child = self.children.remove(&i).ok_or(Error::Invalid)?;

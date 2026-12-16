@@ -1,10 +1,16 @@
-//! Only the two authenticated terminal slots are restorable here.
-//! No other broker child, direct client, shell job or command line is saved.
+//! Restore authenticated terminals and explicitly opted-in installations.
+//! Never persist a direct client, document, shell job or command line.
 use super::*;
 use appd::checkpoint::{Entry as Saved, Snapshot};
 use appd::settings::Settings;
 use std::path::Path;
-const SLOTS: u64 = 2;
+fn slots() -> usize {
+    if std::env::args().skip(1).any(|s| s == "--desktop-capacity") {
+        5
+    } else {
+        2
+    }
+}
 
 pub(super) struct Attempts {
     snapshot: Snapshot,
@@ -24,12 +30,13 @@ impl Driver {
         let mut next = Snapshot::new(self.owner.uid, enabled());
         if next.reopen {
             let until = deadline_after(500_000_000);
-            for (index, i) in d
+            let limit = slots();
+            let mut count = 0;
+            for i in d
                 .clients
                 .terminals()
                 .filter(|i| d.shells.contains_key(i))
-                .take(SLOTS as usize)
-                .enumerate()
+                .take(limit)
             {
                 let Some(child) = self.children.get(&i) else {
                     continue;
@@ -37,7 +44,39 @@ impl Driver {
                 let Ok(p) = child.placement(until) else {
                     continue;
                 };
-                if next.record(&d.record, index as u64 + 1, p, None).is_err() {
+                count += 1;
+                if next.record(&d.record, count as u64, p, None).is_err() {
+                    return;
+                }
+            }
+            // Preserve the two-terminal fixture. The large profile shares
+            // five slots, with terminal sessions taking priority.
+            for (i, entry) in &self.access.entries {
+                if limit == 2 || count >= limit || clock_get() >= until {
+                    break;
+                }
+                let Some((subject, _)) = self.access.live.get(i) else {
+                    continue;
+                };
+                let Some(record) = self.registry.get(&entry.location) else {
+                    continue;
+                };
+                if !entry.manifest.lifecycle.restore_geometry
+                    || subject.user != self.owner.uid
+                    || subject.installation != record.installation
+                    || subject.code != record.code
+                    || record.manifest != entry.source
+                {
+                    continue;
+                }
+                let Some(child) = self.children.get(i) else {
+                    continue;
+                };
+                let Ok(p) = child.placement(until) else {
+                    continue;
+                };
+                count += 1;
+                if next.record(record, count as u64, p, None).is_err() {
                     return;
                 }
             }
@@ -56,12 +95,43 @@ impl Driver {
         };
         let record = d.record.clone();
         let mut pending = Vec::new();
-        for role in 1..=SLOTS {
+        let limit = slots();
+        for role in 1..=limit as u64 {
             let Ok(Some(saved)) = snapshot.claim_terminal(&self.access.dir, &record, role) else {
                 continue;
             };
             if let Ok(ticket) = self.terminal(TerminalStart::Restore(saved)) {
                 pending.push((ticket, saved));
+            }
+        }
+        if limit > 2 && pending.len() < limit {
+            let candidates: Vec<_> = self
+                .registry
+                .entries()
+                .filter(|(_, app)| app.installation != record.installation)
+                .flat_map(|(at, app)| {
+                    snapshot
+                        .geometry_roles(app)
+                        .into_iter()
+                        .map(move |role| (at.clone(), app.clone(), role))
+                })
+                .take(limit - pending.len())
+                .collect();
+            let until = deadline_after(STARTUP);
+            if !candidates.is_empty()
+                && let Ok(catalogue) = self.catalogue(until)
+            {
+                for (location, app, role) in candidates {
+                    if clock_get() >= until {
+                        break;
+                    }
+                    if let Ok(entry) = catalogue.get(&location)
+                        && let Some(attempt) =
+                            self.restore_installed(&mut snapshot, entry, &app, role, until)
+                    {
+                        pending.push(attempt);
+                    }
+                }
             }
         }
         if !pending.is_empty() {
@@ -77,7 +147,7 @@ impl Driver {
             let Some(result) = self.broker.take(t.id) else {
                 return true;
             };
-            // Suzuri registers only once its own surface has mapped.
+            // Only a live instance that handled the launch clears its attempt.
             if result == Outcome::Replied(Reply::Handled) && self.children.contains_key(&t.instance)
             {
                 let _ = a.snapshot.stable(&self.access.dir, *saved);

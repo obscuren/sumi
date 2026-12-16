@@ -9,7 +9,12 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
 
 [dependencies]
+sumi-exchange = { path = "../sumi-exchange" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-app = { path = "../sumi-app" }
 sumi-bundle = { path = "../sumi-bundle" }
 sumi-recovery = { path = "../sumi-recovery" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+sumi-abi = { path = "../../crates/sumi-abi" }

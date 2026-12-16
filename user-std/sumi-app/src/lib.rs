@@ -219,9 +219,18 @@ impl<E> Dispatcher<E> {
     /// A direct client can create its first window during did-finish.
     /// No identity can change after Ready or while launch events remain.
     pub fn attach_direct(&mut self, generation: u64, window: u64) -> bool {
+        self.target.instance.is_none()
+            && self.target.reason == sumi_proto::app::Intent::Direct
+            && self.attach_first(generation, window)
+    }
+    /// Bind windowd's identity without changing the instance from appd.
+    pub fn attach_brokered(&mut self, generation: u64, window: u64) -> bool {
+        self.target.instance.is_some()
+            && self.target.reason != sumi_proto::app::Intent::Direct
+            && self.attach_first(generation, window)
+    }
+    fn attach_first(&mut self, generation: u64, window: u64) -> bool {
         if self.phase != Phase::Launching
-            || self.target.instance.is_some()
-            || self.target.reason != sumi_proto::app::Intent::Direct
             || self.target.generation != 0
             || self.target.window != 0
             || generation == 0
@@ -619,3 +628,27 @@ pub mod activation;
 pub mod inbox;
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn brokered_window_keeps_its_session_and_binds_once_before_ready() {
+    use sumi_proto::app::{Instance, Intent};
+    let instance = Instance { session: 31, serial: 7 };
+    let launch = Launch {
+        reason: Intent::Launch,
+        instance: Some(instance),
+        generation: 0,
+        window: 0,
+    };
+    let mut d = Dispatcher::<()>::new(launch);
+    assert!(!d.attach_brokered(12, 3));
+    assert_eq!(d.poll(), Some(Event::WillFinishLaunching(launch)));
+    assert_eq!(d.poll(), Some(Event::DidFinishLaunching(launch)));
+    assert!(!d.attach_direct(12, 3));
+    assert!(d.attach_brokered(12, 3));
+    assert_eq!(d.target.instance, Some(instance));
+    assert_eq!(d.target.generation, 12);
+    assert!(!d.attach_brokered(12, 4));
+    assert_eq!(d.poll(), Some(Event::Ready));
+    d.opened();
+    assert_eq!(d.poll(), Some(Event::DidOpen(3)));
+}

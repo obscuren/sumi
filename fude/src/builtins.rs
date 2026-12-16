@@ -395,8 +395,8 @@ where
 words_builtin!(
     AppCommand,
     "Control applications in the authorised desktop session.",
-    "app list --running | run NAME | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE",
-    "Use the bundle directory name with or without .app. Get the session instance ID from app list --running. Integers and true or false are typed. Prefix text with str= to force a string. Reset accepts overlay, geometry or desktop."
+    "app list [--running] | refresh | info NAME | install PATH.app | remove NAME | run NAME | open NAME PATH | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE",
+    "Use --home or --system before the name for info, install, remove or run. The default install location is your home. Use the bundle directory name with or without .app. Get the session instance ID from app list --running. Integers and true or false are typed. Prefix text with str= to force a string. Reset accepts overlay, geometry or desktop."
 );
 
 #[cfg(target_os = "sumi")]
@@ -406,7 +406,8 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for AppCommand {
         self,
         context: ExecutionContext<'_, SE>,
     ) -> Result<ExecutionResult, Self::Error> {
-        match crate::application::execute(&self.args) {
+        let home = context.shell.env_str("HOME");
+        match crate::application::execute(&self.args, home.as_deref(), context.shell.working_dir()) {
             Ok(output) => {
                 write!(context.stdout(), "{output}")?;
                 Ok(status(0))

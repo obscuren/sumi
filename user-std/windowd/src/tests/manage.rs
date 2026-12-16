@@ -304,3 +304,32 @@ fn broker_reopen_restores_only_the_bound_surface() {
     assert!(d.focused(9));
     assert!(d.visible(9));
 }
+
+#[test]
+fn overlapping_roots_survive_parking_fullscreen_and_replacement() {
+    let (mut d, l, g) = setup();
+    let mut second = Geometry::new((l.width, l.height), 340, 220).unwrap();
+    second.policy = true;
+    second.content.x = 400;
+    let mut third = second;
+    third.content.x = 600;
+    add(&mut d, &l, second, 10);
+    add(&mut d, &l, third, 11);
+    assert!((9..=11).all(|id| d.visible(id)));
+    assert_eq!(d.enumerate(g, GEOMETRY).len(), 3);
+    assert!(d.raise(9));
+    d.manage(&l, g, 7, &operation(SET_STATE, FULLSCREEN))
+        .unwrap();
+    d.reflow(&l);
+    assert!(d.visible(9) && !d.visible(10) && !d.visible(11));
+    d.manage(&l, g, 7, &operation(MOVE_TO, 3)).unwrap();
+    assert!(!d.visible(9) && d.visible(10) && d.visible(11));
+    assert_eq!(d.retained_pixels(9), 480 * 300);
+    for id in 9..=11 {
+        d.remove_surface(id);
+        assert_eq!(d.retained_pixels(id), 0);
+    }
+    assert!(d.store.is_empty());
+    add(&mut d, &l, third, 12);
+    assert!(d.visible(12));
+}

@@ -163,7 +163,7 @@ pub(super) fn check(
             tag: "job",
             text: "kernel heap,",
             // Same conservative 512 MiB image floor as consoles_fit_the_memory.
-            min: 91_008,
+            min: crate::desktop_memory::selected().minimum_frames(),
             warn: None,
         },
         Seen {

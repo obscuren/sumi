@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! Declarative, UI-thread owned windows for Sumi.
+pub mod document;
+pub use document::DocumentApp;
 mod menu;
 mod runtime;
 mod state;
@@ -19,8 +21,8 @@ use sumi_ui::{Kind, Node, Tree};
 pub use view::*;
 pub mod prelude {
     pub use crate::{
-        App, Binding, Button, Column, Command, Dialog, Direction, Drawing, Edit, FileTree, Menu,
-        MenuKey, Row, Scene, Scroll, Split, State, Tab, Text, TextEditor, View,
+        App, Binding, Button, Column, Command, Dialog, Direction, DocumentApp, Drawing, Edit,
+        FileTree, Menu, MenuKey, Row, Scene, Scroll, Split, State, Tab, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -87,6 +89,7 @@ impl Controls {
         tree.add(
             parent,
             Node::new(id, v.kind)
+                .interactive_canvas(v.interactive_canvas())
                 .label(&v.label)
                 .grow(v.grow)
                 .padding(v.padding),
@@ -199,6 +202,18 @@ impl Scene {
                 )
             })?;
             tree.retain_controls(&self.tree);
+            let request = controls.views.iter().find(|(id, v)| {
+                v.autofocus
+                    && (tree.focused().is_none()
+                        || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
+            });
+            if let Some((&id, _)) = request {
+                tree.focus(id)?;
+            } else if self.controls.views.is_empty()
+                && let Some((&id, _)) = controls.views.iter().find(|(_, v)| v.interactive_canvas())
+            {
+                tree.focus(id)?;
+            }
             tree.layout(w, h, scale, &self.env)?;
             // A rebind may retire an editor even when the caller reused a key.
             if self

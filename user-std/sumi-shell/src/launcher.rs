@@ -11,11 +11,43 @@ pub struct Launcher {
     pub(crate) drafting: bool,
     explicit: bool,
     stale: bool,
+    details: Option<u64>,
 }
 impl Launcher {
     pub const WIDTH: u32 = 448;
     pub const HEIGHT: u32 = 304;
+    /// Never resolve a context target by title, even during a rescan.
+    pub fn details(&self) -> Option<&Program> {
+        let id = self.details?;
+        self.current().filter(|p| p.id == id && !self.stale)
+    }
+    pub fn toggle_details(&mut self) {
+        self.details = if self.details.is_some() || self.stale {
+            None
+        } else {
+            self.current().map(|p| p.id)
+        };
+    }
+    pub fn point(&mut self, x: i32, y: i32, secondary: bool) {
+        if self.details.take().is_some()
+            || !(10..Self::WIDTH as i32 - 10).contains(&x)
+            || !(66..274).contains(&y)
+        {
+            return;
+        }
+        let row = self
+            .visible()
+            .nth(((y - 66) / 26) as usize)
+            .map(|(i, p)| (i, p.id));
+        if let Some((index, id)) = row {
+            self.selected = index;
+            self.explicit = true;
+            self.stale = false;
+            self.details = secondary.then_some(id);
+        }
+    }
     fn filter(&mut self) {
+        self.details = None;
         if self.drafting {
             self.matches.clear();
             return;
@@ -100,6 +132,7 @@ impl Launcher {
         self.filter();
     }
     pub fn step(&mut self, delta: i32) {
+        self.details = None;
         if self.matches.is_empty() {
             return;
         }

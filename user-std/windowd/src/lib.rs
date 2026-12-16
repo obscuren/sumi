@@ -71,6 +71,9 @@ pub struct Desk {
 }
 
 impl Desk {
+    pub fn retained_pixels(&self, id: u64) -> usize {
+        self.store.get(&id).map_or(0, |s| s.pixels.len())
+    }
     pub fn menu_open(&self) -> bool {
         self.scene.as_ref().is_some_and(|s| s.menu.is_some())
     }

@@ -3,6 +3,7 @@
 use super::*;
 mod broker;
 pub(super) use broker::{KEY_BROKER, KEY_END};
+use logind::budget::Profile;
 use logind::dialogue::{Account, DELAY_NS};
 use sumi_proto::{
     accounts::Verify,
@@ -48,7 +49,7 @@ enum Stage {
     Ending,
 }
 pub(super) struct Desktop {
-    graphical: bool,
+    profile: Option<Profile>,
     shutdown: Option<std::os::sumi::handle::OwnedHandle>,
     committed: bool,
     power_until: u64,
@@ -69,7 +70,13 @@ impl Desktop {
         let on = views
             .is_some_and(|h| wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_VIEW).is_ok());
         Self {
-            graphical: views.is_some(),
+            profile: views.map(|_| {
+                if std::env::args().skip(1).any(|s| s == "--desktop-capacity") {
+                    Profile::Desktop
+                } else {
+                    Profile::Fixture
+                }
+            }),
             shutdown: None,
             committed: false,
             power_until: WAIT_FOREVER,
@@ -117,7 +124,7 @@ impl Desktop {
             .as_ref()
             .or(self.draining.as_ref())
             .ok_or(NOT_FOUND)?;
-        let mut pids = [0; logind::budget::GRAPHICAL.processes as usize];
+        let mut pids = [0; logind::budget::DESKTOP.processes as usize];
         let count = sumi_rt::job_list(s.job, &mut pids).map_err(|_| UNAVAILABLE)?;
         let live = pids
             .get(..usize::try_from(count).map_err(|_| UNAVAILABLE)?)
@@ -155,10 +162,10 @@ impl Desktop {
 }
 impl Logind {
     pub(crate) fn graphical_enabled(&self) -> bool {
-        self.desk.graphical
+        self.desk.profile.is_some()
     }
     pub(crate) fn console_pool(&self, cap: JobLimits) -> JobLimits {
-        logind::budget::console_pool(cap, self.desk.graphical)
+        logind::budget::console_pool(cap, self.desk.profile)
     }
     fn drop_desktop(&mut self) {
         self.desk.power_until = WAIT_FOREVER;
@@ -464,8 +471,10 @@ impl Logind {
         let Some(number) = self.sessions.checked_add(1) else {
             return self.refused_desktop();
         };
-        let limits = logind::budget::GRAPHICAL;
-        let Ok(job) = job_create(self.job, &limits, JOB_NEW_APP) else {
+        let Some(profile) = self.desk.profile else {
+            return self.refused_desktop();
+        };
+        let Ok(job) = job_create(self.job, &profile.limits(), JOB_NEW_APP) else {
             return self.refused_desktop();
         };
         let mut s = Session {

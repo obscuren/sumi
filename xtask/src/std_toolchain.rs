@@ -394,6 +394,9 @@ pub fn build(
     image: crate::image::Ramdisk,
 ) -> Result<PathBuf, String> {
     let mut cmd = cargo_build(root, toolchain);
+    if crate::sdk::acceptance::enabled() && packages.contains(&("appd", "appd")) {
+        cmd.args(["--features", "appd/application-check"]);
+    }
     if image == crate::image::Ramdisk::Desktop && packages.contains(&("windowd", "windowd")) {
         cmd.args(["--features", "windowd/desktop-tests,dispd/desktop-tests,appd/desktop-tests"]);
     }

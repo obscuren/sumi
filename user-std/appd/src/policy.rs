@@ -1,5 +1,6 @@
 //! Consent decisions never depend on an app's display strings. Only the
 //! broker constructs requests from verified manifests and caller grants.
+pub mod review;
 pub mod store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use sumi_bundle::code::Digest;
@@ -149,6 +150,28 @@ impl Policy {
     pub fn list(&self) -> Option<&Ledger> {
         self.choices.as_ref()
     }
+    /// None selects scratch data in the disposable fixture only. Even
+    /// apps requesting no extra rights need a durable installation on login.
+    pub fn data_root<'a>(
+        &self,
+        desktop: bool,
+        directory: &'a std::path::Path,
+    ) -> Result<Option<&'a std::path::Path>, Response> {
+        match (&self.choices, desktop) {
+            (Some(_), _) => Ok(Some(directory)),
+            (None, false) => Ok(None),
+            (None, true) => Err(Response::Storage),
+        }
+    }
+
+    /// The driver has one protected prompt. Drop a pending review when
+    /// its installation cannot be verified, without altering saved choices.
+    pub fn cancel_subject(&mut self, who: Subject) -> bool {
+        let before = self.reviews.len();
+        self.reviews.retain(|_, p| p.check.who != who);
+        self.reviews.len() != before
+    }
+
     pub fn pending(&self, id: Review) -> Option<(&Check, &Rights)> {
         self.reviews.get(&id).map(|p| (&p.check, &p.missing))
     }

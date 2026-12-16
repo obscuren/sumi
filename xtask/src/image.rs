@@ -447,10 +447,15 @@ pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
                 // Six HD console screens belong to dispd. Pixel loans and
                 // the F6 buffer are charged through their clients' quotas.
                 .replace("frames:19456 max_priority:24", "frames:16384 max_priority:24");
-            format!(
-                "{base}\n{}",
-                include_str!("../../user/testconf/desktop-login.conf")
-            )
+            let window = include_str!("../../user/testconf/desktop-login.conf");
+            if crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB {
+                let expanded = window
+                    .replace("[service windowd]", "[service windowd]\nargs = --desktop-capacity")
+                    .replace("kernel_bytes:34M frames:11320", "kernel_bytes:94M frames:27000");
+                format!("{base}\n{expanded}")
+            } else {
+                format!("{base}\n{window}")
+            }
         }
         Ramdisk::Terminal => format!(
             "{base}\n{}",
@@ -471,6 +476,10 @@ const DESKTOP_SYSTEM: &str = "user/testconf/desktop-system.conf";
 pub(crate) fn service_text(src: &str, text: &str, which: Ramdisk) -> String {
     match (src, which) {
         ("user/testconf/desktop.conf", _) => desktop_services(text, which),
+        (DESKTOP_SYSTEM, Ramdisk::Graphical)
+            if crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB => text
+            .replace("[service logind]", "[service logind]\nargs = graphical --desktop-capacity")
+            .replace("kernel_bytes:24M frames:65536", "kernel_bytes:52M frames:101888"),
         (DESKTOP_SYSTEM, Ramdisk::Graphical) => text
             .replace("[service logind]", "[service logind]\nargs = graphical")
             // Increase the aggregate cap by exactly the unreserved
@@ -576,6 +585,9 @@ fn kernel_cargo(
         .args(["--target-dir", "target/kernel"]);
     if ktest {
         cmd.args(["--features", "ktest"]);
+    }
+    if crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB {
+        cmd.args(["--features", "desktop-capacity"]);
     }
     Ok((cmd, programs.ramdisk, programs.sys))
 }

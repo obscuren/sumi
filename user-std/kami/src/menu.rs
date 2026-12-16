@@ -607,6 +607,20 @@ impl Scene {
                     self.redraw = true;
                 }
             }
+            if let Some(handler) = self
+                .controls
+                .views
+                .get(&id)
+                .and_then(|v| v.context_point.as_ref())
+                && let Some((dx, dy)) = self.tree.local_point(id, x, y)
+            {
+                handler(dx, dy);
+                self.update(self.size.0, self.size.1, self.size.2)?;
+                self.redraw = true;
+                if self.tree.hit(x, y) != Some(id) {
+                    return Ok(());
+                }
+            }
             self.open(id, item, (x, y));
         } else if down {
             self.secondary = None;
@@ -631,6 +645,17 @@ impl Scene {
                 return Ok(());
             }
             self.tree.press(x, y);
+            if let Some(id) = self.tree.hit(x, y)
+                && let Some(handler) = self
+                    .controls
+                    .views
+                    .get(&id)
+                    .and_then(|v| v.point_handler.as_ref())
+                && let Some((dx, dy)) = self.tree.local_point(id, x, y)
+            {
+                handler(dx, dy);
+                self.redraw = true;
+            }
             if let Some(id) = self.tree.hit(x, y)
                 && self.tree.value(id).is_some()
             {

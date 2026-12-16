@@ -142,13 +142,76 @@ must fit appd's 8 MiB launch limit. Rebuilding replaces the previous
 output for the same application only after validation. If you change
 the application ID, move the old output aside first.
 
+### Register commands and actions
+
+In Kami, `App::command` registers a local UI command. For an operation
+that a shell may invoke, declare a typed action in the bundle manifest
+and register the matching method with `App::export`. For example, the
+[Sketch acceptance client](../xtask/src/sdk/fixtures/sketch.rs) declares
+
+```toml
+[actions.double]
+description = "Double an integer"
+arguments = ["integer"]
+result = "integer"
+caller = "user"
+```
+
+With this version of Sketch running, `app actions Sketch` lists the
+export. In the authenticated Suzuri shell, `app send Sketch double 21`
+prints `42`. Use `str=21` when an action expects text. A scalar string
+result can contain up to 4096 UTF-8 bytes. If delivery is uncertain,
+check what happened before repeating the command. Use the lower-level
+activation API for actions carrying document handles.
+
+For a file open, declare accepted types under `[files]` and register
+`App::on_document`. The [Edit implementation](../apps/Edit/src/main.rs)
+validates the supplied selection and updates the same model the window
+renders. The handler may reject the request before the first paint.
+
+## Install and open an application
+
+Start Suzuri with Super+Enter. In Fude, use the path to a bundle already
+on the guest. The example assumes a copy in the current directory.
+
+```sh
+app install Edit.app
+app list
+app info --home Edit
+app run --home Edit
+```
+
+Install copies files into `~/applications` and refuses an occupied name.
+Use `app remove --home Edit` to remove that installation. This leaves its
+private data in place. The system location is `/applications`. The
+`--system` option selects that location and still requires write access.
+For example, in the applications-check fixture, use
+`sudo fude -c 'app install --system /sys/share/test/Sketch.app'` for a trusted
+bundle at that location. The admin shell manages files only. Use
+`app refresh` after a manual copy or a change inside a bundle. If two
+installations share a name, specify the origin for info, run and removal.
+The launcher shows the origin. Right-click a result or use Shift+F10
+to inspect it. Enter launches the selected result.
+
+Use `app permissions` to see remembered and live scopes. In the
+authenticated Suzuri shell, `app reset Sketch geometry` clears the decision
+for the exact installation and narrows its live access. Other reset
+scopes are `overlay` and `desktop`. An ambiguous installation needs to
+be disambiguated before reset.
+
+To open an existing UTF-8 file from Suzuri, use `app open Edit notes.txt`
+with an unambiguous installation. Edit receives a read-only connection
+to that file. Save creates a copy in Edit's private storage. The Open
+panel browses those private files. A system file picker is still pending.
+See the [editor guide](../apps/Edit/README.md) for keys and test commands.
+
 ## Try an application
 
 Suzuri is an ordinary Rust application in a **Sumi App Bundle**.
 The broker opens `/boot/applications/Suzuri.app` in its private view.
 Fude in a terminal cannot browse `/boot`. Use the `app` commands below.
 The system-wide [bundle directory](hierarchy.md) `/applications` is mounted.
-The broker still pins the boot copy of Suzuri until installation support lands.
+The broker still pins the boot copy of Suzuri as the trusted bootstrap terminal.
 See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
 [the event loop](../user-std/suzuri/src/client.rs) and
 [the delegate client](../user-std/windowtest/src/application.rs).
@@ -163,8 +226,11 @@ app permissions
 app run Suzuri
 ```
 
-The desktop currently admits **two ordinary top-level window families**
-alongside the four shell roles. The last command opens a second
+The 8 GiB graphical login profile admits five ordinary applications
+alongside the shell. Its window budget allows six roots in total. The
+small fixture keeps two families. Use
+`SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --login --headless`
+to select the small profile. The last Fude command opens a second
 terminal. Type `exit` there to return
 to the first one. To compile and run a standalone graphical executable,
 use the [C Hello source](../user/c/window/hello.c) included in the
@@ -215,8 +281,10 @@ reopen=on
 ```
 
 Primary selection permits middle-click paste between terminals.
-Reopen restores up to two verified terminal placements at the next
-login after normal logout. Shell commands, scrollback and existing
+Reopen restores up to five verified placements after normal logout.
+Terminals have priority. Installed apps can opt in with
+`restore_geometry = true` under `[lifecycle]` in their manifest. The
+small profile restores up to two terminals. Shell commands, scrollback and existing
 processes are never restored. The optional `~/.sumi-appearance`
 file uses [the drawing library's parser](../user-std/sumi-gfx/src/appearance.rs).
 For example, `seal=972921` changes the shell accent on the next login.

@@ -8,6 +8,13 @@ fn names(base: &str, path: &str) -> bool {
 /// Only test-account login, power and Doom scripts synchronise on
 /// windowd presentation logs. The owner profile must remain silent.
 pub(super) fn scripted_services(text: &str) -> String {
+    if text.contains("[service windowd]\nargs = --desktop-capacity") {
+        return text.replacen(
+            "args = --desktop-capacity",
+            "args = --desktop-capacity --frame-timings",
+            1,
+        );
+    }
     text.replacen(
         "[service windowd]",
         "[service windowd]\nargs = --frame-timings",
@@ -42,15 +49,19 @@ pub(super) fn check_profile(scripted: bool, text: &str, system: &str) -> Result<
             return Err(format!("invalid desktop service {}", n.name));
         }
     }
+    let expanded = crate::desktop_memory::selected() == crate::desktop_memory::Memory::EightGiB;
+    let capacity = expanded.then_some("--desktop-capacity");
     if display.args != ["graphical"]
         || display.grants != [Grant::Framebuffer]
-        || login.args != ["graphical"]
-        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
-        || window
+        || login
             .args
             .iter()
             .map(String::as_str)
-            .ne(scripted.then_some("--frame-timings"))
+            .ne(std::iter::once("graphical").chain(capacity))
+        || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
+        || window.args.iter().map(String::as_str).ne(capacity
+            .into_iter()
+            .chain(scripted.then_some("--frame-timings")))
         || !window.grants.is_empty()
         || window.desktop != Some(Desktop::Boot)
         || window.ns != ["/admin/display/desktop"]

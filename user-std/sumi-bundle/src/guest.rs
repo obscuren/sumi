@@ -39,7 +39,9 @@ fn open(dir: Handle, name: &str, kind: u32, until: u64) -> Result<OwnedHandle> {
 }
 fn names(root: Handle, until: u64) -> Result<Vec<String>> {
     let mut cursor = 0;
-    let mut budget = MAX_ENTRIES;
+    // Bound enumeration independently of the manifest budget. Temporary
+    // installation directories must not displace a valid bundle.
+    let mut budget = 4 * MAX_ENTRIES;
     let mut list = Vec::new();
     let mut reply = vec![0; HEADER_LEN + 10 + dir::READ_DIR_MAX];
     loop {
@@ -57,6 +59,9 @@ fn names(root: Handle, until: u64) -> Result<Vec<String>> {
         }
         for e in page.entries {
             if e.kind == kind::DIR && e.name.ends_with(".app") {
+                if list.len() == MAX_ENTRIES {
+                    return Err(Error::Limit);
+                }
                 list.push(e.name.to_owned())
             }
         }

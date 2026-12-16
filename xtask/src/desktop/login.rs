@@ -127,7 +127,7 @@ pub(crate) fn check_machine(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            min: 91_008,
+            min: crate::desktop_memory::selected().minimum_frames(),
             warn: None,
         },
         Await {

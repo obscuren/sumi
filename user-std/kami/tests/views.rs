@@ -99,3 +99,92 @@ fn rebinding_same_key_drops_focus_and_old_subscription() -> kami::Result<()> {
     assert!(!s.update(200, 100, 1)?);
     Ok(())
 }
+
+#[test]
+fn interactive_drawing_takes_focus_and_receives_local_input_outside_menus() -> kami::Result<()> {
+    use sumi_proto::screen::mods;
+    let points = State::new(vec![]);
+    let keys = State::new(vec![]);
+    let text = State::new(String::new());
+    let (p, k, t) = (points.clone(), keys.clone(), text.clone());
+    let mut scene = Scene::new(move |_| {
+        let (p, k, t) = (p.clone(), k.clone(), t.clone());
+        Column::new((
+            Text::new(t.get()),
+            Drawing::new("Passive", |_, _| {}).key(1),
+            Drawing::new("Editor", |_, _| {})
+                .key(2)
+                .context_menu(|m| m.command(Command::Save))
+                .on_point(move |x, y| {
+                    let mut all = p.get();
+                    all.push((x, y));
+                    p.set(all)
+                })
+                .on_key(move |code, mods, repeat| {
+                    let mut all = k.get();
+                    all.push((code, mods, repeat));
+                    k.set(all);
+                    code != 0x2b
+                })
+                .on_text(move |s| t.set(t.get() + s)),
+            Button::new("Other", || {}).key(3),
+        ))
+        .padding(8)
+    });
+    scene.update(500, 350, 1)?;
+    let id = scene.id(2).unwrap();
+    assert_eq!(scene.focused(), Some(id));
+    assert!(scene.focus(scene.id(1).unwrap()).is_err());
+    scene.commit_text("ßあ");
+    scene.update(500, 350, 1)?;
+    assert_eq!(scene.focused(), Some(id));
+    scene.key(4, mods::CTRL, true);
+    assert_eq!(keys.get(), vec![(4, mods::CTRL, true)]);
+    scene.key(0x2b, 0, false);
+    assert_eq!(scene.focused(), scene.id(3));
+    scene.commit_text("ignored");
+    let r = scene.tree().bounds(id).unwrap();
+    for down in [true, false] {
+        scene.pointer(r.x + 5, r.y + 4, false, down)?;
+    }
+    assert_eq!(points.get(), vec![(5, 4)]);
+    assert_eq!(scene.focused(), Some(id));
+    assert!(scene.keyboard_menu());
+    scene.key(0x51, 0, false);
+    scene.commit_text("blocked");
+    scene.key(0x29, 0, false);
+    assert_eq!(keys.get().len(), 2);
+    assert_eq!(text.get(), "ßあ");
+    scene.close();
+    scene.commit_text("closed");
+    assert_eq!(text.get(), "ßあ");
+    Ok(())
+}
+
+#[test]
+fn autofocus_restores_the_editor_without_stealing_focus_during_updates() -> kami::Result<()> {
+    let shown = State::new(true);
+    let query = State::new(String::new());
+    let (active, field) = (shown.clone(), query.clone());
+    let mut scene = Scene::new(move |_| {
+        let mut controls = vec![
+            Drawing::new("Editor", |_, _| {})
+                .on_key(|_, _, _| true)
+                .autofocus(true)
+                .key(10),
+        ];
+        if active.get() {
+            controls.push(TextEditor::new(field.binding()).key(11));
+        }
+        Column::new(controls)
+    });
+    scene.update(400, 200, 1)?;
+    scene.focus(scene.id(11).unwrap())?;
+    query.set("find".to_owned());
+    scene.update(400, 200, 1)?;
+    assert_eq!(scene.focused(), scene.id(11));
+    shown.set(false);
+    scene.update(400, 200, 1)?;
+    assert_eq!(scene.focused(), scene.id(10));
+    Ok(())
+}

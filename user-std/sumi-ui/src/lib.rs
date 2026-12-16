@@ -70,6 +70,7 @@ pub struct Node {
     padding: u16,
     grow: u8,
     enabled: bool,
+    interactive_canvas: bool,
     visible: bool,
     parent: Option<Id>,
     children: Vec<Id>,
@@ -94,6 +95,7 @@ impl Node {
             padding: 0,
             grow: 0,
             enabled: true,
+            interactive_canvas: false,
             visible: true,
             parent: None,
             children: Vec::new(),
@@ -107,6 +109,14 @@ impl Node {
             highlighted: None,
             line_height: 1,
         }
+    }
+    /// Opt a custom-painted input control into keyboard focus and traversal.
+    pub fn interactive_canvas(mut self, enabled: bool) -> Self {
+        self.interactive_canvas = enabled && self.kind == Kind::Canvas;
+        self
+    }
+    fn focusable(&self) -> bool {
+        self.interactive_canvas || self.kind.focusable()
     }
     pub fn label(mut self, text: &str) -> Self {
         self.label = text.to_owned();
@@ -231,6 +241,12 @@ impl Tree {
     pub fn bounds(&self, id: Id) -> Option<Rect> {
         self.nodes.get(&id).map(|n| n.clip)
     }
+    /// Convert a point to the same origin used by custom painting, even
+    /// when the view is only partly visible inside a scroll container.
+    pub fn local_point(&self, id: Id, x: i32, y: i32) -> Option<(i32, i32)> {
+        let r = self.nodes.get(&id)?.rect;
+        Some((x.checked_sub(r.x)?, y.checked_sub(r.y)?))
+    }
     fn order(&self, id: Id, v: &mut Vec<Id>) {
         v.push(id);
         for &child in &self.nodes[&id].children {
@@ -317,7 +333,7 @@ impl Tree {
         self.focus
     }
     pub fn focus(&mut self, id: Id) -> Result<(), Error> {
-        if !self.active(id) || !self.nodes[&id].kind.focusable() {
+        if !self.active(id) || !self.nodes[&id].focusable() {
             return Err(Error::Inactive);
         }
         if self.focus != Some(id) {
@@ -332,7 +348,7 @@ impl Tree {
     pub fn traverse(&mut self, back: bool) -> Option<Id> {
         let mut ids = Vec::new();
         self.order(self.modal.unwrap_or(self.root), &mut ids);
-        ids.retain(|i| self.nodes[i].kind.focusable() && self.active(*i));
+        ids.retain(|i| self.nodes[i].focusable() && self.active(*i));
         if back {
             ids.reverse()
         }

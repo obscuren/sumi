@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
+application-check = []
 desktop-tests = ["dep:sumi-config"]
 
 [dependencies]

@@ -1,4 +1,12 @@
 use super::*;
+// Executed only by the Sumi event loop and the host dispatcher tests.
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+pub(crate) struct ClipboardActions {
+    pub selection: Box<dyn Fn() -> Option<(u64, String)>>,
+    pub remove: Box<dyn Fn(u64)>,
+}
+type KeyHandler = Box<dyn Fn(u16, u16, bool) -> bool>;
+type TextHandler = Box<dyn Fn(&str) -> bool>;
 type Draw = Box<dyn Fn(Rect, &mut Canvas<'_>)>;
 pub(crate) struct Action {
     pub command: Command,
@@ -14,10 +22,16 @@ pub struct View {
     pub(crate) children: Vec<View>,
     pub(crate) field: Option<Binding<String>>,
     pub(crate) readonly: bool,
+    pub(crate) autofocus: bool,
     pub(crate) toolbar: Option<Command>,
     pub(crate) bar: bool,
     pub(crate) click: Option<Box<dyn Fn()>>,
     pub(crate) draw: Option<Draw>,
+    pub(crate) key_handler: Option<KeyHandler>,
+    pub(crate) clipboard: Option<ClipboardActions>,
+    pub(crate) text_handler: Option<TextHandler>,
+    pub(crate) context_point: Option<Box<dyn Fn(i32, i32)>>,
+    pub(crate) point_handler: Option<Box<dyn Fn(i32, i32)>>,
     pub(crate) menu: Option<Menu>,
     pub(crate) actions: Vec<Action>,
     pub(crate) rows: Vec<(Id, String)>,
@@ -35,10 +49,16 @@ impl View {
             children: vec![],
             field: None,
             readonly: false,
+            autofocus: false,
             toolbar: None,
             bar: false,
             click: None,
             draw: None,
+            key_handler: None,
+            clipboard: None,
+            text_handler: None,
+            context_point: None,
+            point_handler: None,
             menu: None,
             actions: vec![],
             rows: vec![],
@@ -62,9 +82,67 @@ impl View {
         self.grow = n;
         self
     }
+    /// Request focus when this control appears or the flag turns on.
+    /// Later rebuilds preserve other focused responders.
+    pub fn autofocus(mut self, enabled: bool) -> Self {
+        self.autofocus = enabled;
+        self
+    }
     pub fn read_only(mut self, yes: bool) -> Self {
         self.readonly = yes;
         self
+    }
+    /// Handle a focused key press (HID code, modifiers, repeat).
+    /// Return true to suppress Kami's default key action.
+    pub fn on_key(mut self, handler: impl Fn(u16, u16, bool) -> bool + 'static) -> Self {
+        self.key_handler = Some(Box::new(handler));
+        self
+    }
+    /// Publish only the selected text and its revision. On successful
+    /// cut, remove only if the same selection revision is still current.
+    /// Paste uses the committed-text callback.
+    pub fn on_clipboard(
+        mut self,
+        selection: impl Fn() -> Option<(u64, String)> + 'static,
+        remove: impl Fn(u64) + 'static,
+    ) -> Self {
+        self.clipboard = Some(ClipboardActions {
+            selection: Box::new(selection),
+            remove: Box::new(remove),
+        });
+        self
+    }
+    /// Receive committed UTF-8 text independently of physical key presses.
+    pub fn on_text(self, handler: impl Fn(&str) + 'static) -> Self {
+        self.on_text_checked(move |text| {
+            handler(text);
+            true
+        })
+    }
+    /// Return false if the responder cannot apply the entire insertion.
+    /// Clipboard acknowledgement depends on this result.
+    pub fn on_text_checked(mut self, handler: impl Fn(&str) -> bool + 'static) -> Self {
+        self.text_handler = Some(Box::new(handler));
+        self
+    }
+    /// Receive a primary press in logical coordinates relative to the view.
+    pub fn on_point(mut self, handler: impl Fn(i32, i32) + 'static) -> Self {
+        self.point_handler = Some(Box::new(handler));
+        self
+    }
+    /// Prepare a drawing's selection on secondary release, before commands
+    /// are resolved. Keyboard invocation keeps the current selection.
+    pub fn on_context_point(mut self, handler: impl Fn(i32, i32) + 'static) -> Self {
+        self.context_point = Some(Box::new(handler));
+        self
+    }
+    pub(crate) fn interactive_canvas(&self) -> bool {
+        self.kind == Kind::Canvas
+            && (self.clipboard.is_some()
+                || self.key_handler.is_some()
+                || self.text_handler.is_some()
+                || self.context_point.is_some()
+                || self.point_handler.is_some())
     }
     pub fn context_menu(mut self, build: impl FnOnce(Menu) -> Menu) -> Self {
         self.menu = Some(build(Menu::default()));

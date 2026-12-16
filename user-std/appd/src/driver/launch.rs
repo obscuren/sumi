@@ -1,7 +1,8 @@
 //! All named opens use the catalogue held by this session. The source
 //! comes from an authenticated channel, never a field in a client packet.
 use super::*;
-use sumi_bundle::{catalogue::Entry, code::CodeSet, guest::Program, installation::Record};
+use appd::checkpoint::{Entry as Saved, Placement, Snapshot};
+use sumi_bundle::{catalogue::Entry, code::Bound, guest::Program, installation::Record};
 
 pub(super) enum Source<'a> {
     Issuer,
@@ -11,20 +12,6 @@ pub(super) enum Source<'a> {
     Action(&'a Call, &'a mut Option<Method>),
 }
 
-// System here means the immutable boot catalogue opened by desktop::serve.
-// A mutable catalogue must always use snapshots, even for an administrator.
-pub(super) fn pin(
-    root: Handle,
-    view: Handle,
-    e: &Entry,
-    limit: u64,
-    until: u64,
-) -> sumi_bundle::Result<CodeSet<Program>> {
-    match e.location.origin {
-        Origin::System => sumi_bundle::guest::pin_boot(root, e, limit, until),
-        Origin::Home => sumi_bundle::guest::pin(root, view, e, limit, until),
-    }
-}
 pub(super) fn terminal_profile(record: &Record) -> Profile {
     Profile {
         installation: record.installation,
@@ -41,20 +28,35 @@ impl Driver {
         source: Source<'_>,
     ) -> Result<Ticket, Code> {
         self.broker.check_launch()?;
-        let origin = if self.desktop.is_some() {
-            Origin::System
-        } else {
-            Origin::Home
-        };
-        let at = Location::new(origin, open.directory).map_err(|_| Code::Denied)?;
         let selected = match source {
             Source::Launcher(choice) => Some(choice),
             Source::Fude
-                if !matches!(open.intent, Intent::Launch | Intent::Reopen | Intent::Quit) =>
+                if !matches!(
+                    open.intent,
+                    Intent::Launch | Intent::Reopen | Intent::Quit | Intent::Documents
+                ) =>
             {
                 return Err(Code::Unsupported);
             }
             _ => None,
+        };
+        let until = deadline_after(STARTUP);
+        let catalogue = self.catalogue(until)?;
+        let at = if let Some(choice) = selected {
+            if choice.installation.is_some_and(|generation| {
+                self.registry
+                    .get(&choice.location)
+                    .is_none_or(|r| r.installation != generation)
+            }) {
+                return Err(Code::Stale);
+            }
+            choice.location.clone()
+        } else {
+            appd::programs::bare(
+                &catalogue,
+                self.desktop.as_ref().map(|d| &d.entry.location),
+                open.directory,
+            )?
         };
         if let Some(d) = &self.desktop
             && d.entry.location == at
@@ -73,14 +75,9 @@ impl Driver {
             }
             // A live request can never manufacture a second terminal or
             // receive its shell handles. Revalidate the system identity.
-            let set = pin(
-                self.root,
-                self.view,
-                &d.entry,
-                4 << 20,
-                deadline_after(STARTUP),
-            )
-            .map_err(|_| Code::Stale)?;
+            let set =
+                sumi_bundle::guest::pin_boot(self.root, &d.entry, 4 << 20, deadline_after(STARTUP))
+                    .map_err(|_| Code::Stale)?;
             self.registry
                 .launch_static(&at, &d.record, set)
                 .map_err(|_| Code::Stale)?;
@@ -91,11 +88,6 @@ impl Driver {
                 deadline_after(STARTUP),
             );
         }
-        let until = deadline_after(STARTUP);
-        let mut catalogue = Catalogue::default();
-        catalogue
-            .scan(origin, self.root, until)
-            .map_err(|_| Code::Failed)?;
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
         if let Source::Action(q, method) = source {
             *method = Some(appd::actions::validate(
@@ -124,41 +116,91 @@ impl Driver {
             .manifest
             .supported(&["geometry", "overlay", "desktop"])
             .map_err(|_| Code::Denied)?;
-        let set = pin(self.root, self.view, entry, 8 << 20, until).map_err(|_| Code::Denied)?;
+        let set = self.pin_application(entry, until)?;
         if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
             return Err(Code::Stale);
         }
-        if self.registry.get(&at).is_none() {
-            self.registry
-                .install(entry, &set)
-                .map_err(|_| Code::Failed)?;
-            // Publish the installation before using its persistent state key.
-            if let Some(ledger) = self.access.policy.list()
-                && appd::policy::store::save(&self.access.dir, &self.registry, ledger).is_err()
-            {
-                self.cancel_optional();
-                if let Some(p) = self.access.pending.take() {
-                    self.broker.reject(p.ticket.instance, Outcome::Cancelled)
-                }
-                self.access.policy.storage_lost();
-                self.narrow(None);
-                return Err(Code::Failed);
-            }
-        }
+        self.register(entry, &set)?;
         let record = self.registry.get(&at).ok_or(Code::Stale)?;
         let program = self
             .registry
             .launch_bound(&at, record, set)
             .map_err(|_| Code::Stale)?;
-        let profile = Profile {
+        let profile = Self::profile(entry, record);
+        let ticket = self.reserve_open(profile, open, transfer, until)?;
+        self.start_verified(ticket, entry, program, open.intent, None);
+        Ok(ticket)
+    }
+
+    fn profile(entry: &Entry, record: &Record) -> Profile {
+        Profile {
             installation: record.installation,
             multiple: !entry.manifest.lifecycle.single_instance,
             document: !entry.manifest.files.accepts.is_empty(),
             background: entry.manifest.lifecycle.background,
-        };
-        let ticket = self.reserve_open(profile, open, transfer, until)?;
+        }
+    }
+
+    /// The private checkpoint only selects a placement. Reopen current
+    /// code through normal admission, with no transfer or interactive review.
+    pub(super) fn restore_installed(
+        &mut self,
+        snapshot: &mut Snapshot,
+        entry: &Entry,
+        record: &Record,
+        role: u64,
+        until: u64,
+    ) -> Option<(Ticket, Saved)> {
+        self.broker.check_launch().ok()?;
+        if !entry.manifest.lifecycle.restore_geometry
+            || entry.source != record.manifest
+            || entry.manifest.application.id != record.id
+            || (entry.manifest.lifecycle.single_instance
+                && self
+                    .broker
+                    .running()
+                    .any(|(_, p, _)| p.installation == record.installation))
+        {
+            return None;
+        }
+        let set = self.pin_application(entry, until).ok()?;
+        let program = self
+            .registry
+            .launch_bound(&entry.location, record, set)
+            .ok()?;
+        let saved = snapshot
+            .claim_geometry(&self.access.dir, record, role)
+            .ok()??;
+        let ticket = self
+            .broker
+            .admit(
+                Destination::Bundle(Self::profile(entry, record), None),
+                Intent::Launch,
+                clock_get(),
+                until,
+                None,
+            )
+            .ok()?;
+        self.start_verified(
+            ticket,
+            entry,
+            program,
+            Intent::Launch,
+            Some(saved.placement),
+        );
+        Some((ticket, saved))
+    }
+
+    fn start_verified(
+        &mut self,
+        ticket: Ticket,
+        entry: &Entry,
+        program: Bound<Program>,
+        intent: Intent,
+        placement: Option<Placement>,
+    ) {
         if ticket.startup.is_some()
-            && let Err(e) = self.authorize(ticket, entry.clone(), program, open.intent)
+            && let Err(e) = self.authorize(ticket, entry.clone(), program, intent, placement)
         {
             self.access.retire(ticket.instance);
             self.broker.reject(
@@ -170,7 +212,6 @@ impl Driver {
                 },
             );
         }
-        Ok(ticket)
     }
 
     fn reserve_open(
