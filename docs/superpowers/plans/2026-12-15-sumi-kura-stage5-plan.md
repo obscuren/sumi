@@ -1168,7 +1168,10 @@ pressure, fault injection, resource measurements and stopped-image
 checks have separate [M.7 evidence](2026-12-15-sumi-kura-stage5-m-restore-plan.md#evidence-by-criterion).
 The normal run excludes all ten extended engine tests.
 
-- [ ] Conduct the thorough KuraFS review after M and before Stage 6.
+- [x] Conduct the thorough KuraFS review after M and before Stage 6.
+  [R1–R6 evidence and design handoff](2026-12-16-sumi-kurafs-review-plan.md#r6-verification-and-stage-6-handoff)
+  covers the ownership and restore fixes, extended tests and guest storage
+  checks. The combined run had a separate desktop check failure.
 
 **Stage 5 completion requires passing evidence for A–M.** The K proof and L mixed run passed. Scrub,
 repair, `kura status` and independent rescue boot require a separate

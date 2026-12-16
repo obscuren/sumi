@@ -1,8 +1,8 @@
 # KuraFS after Stage 5 · review and verification plan
 
-16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R1–R5 verified, R6 in progress
+16 December 2026 · Base `ca0aeabc` · Branch `codex/kurafs-review` · R1–R6 reviewed
 
-**R1 is fixed on the review branch. Release review continues.** The
+**Ready for Stage 6 design. Desktop release remains separate.** The
 [handoff](2026-12-16-sumi-kurafs-review-handoff.md) reports a live block
 becoming eligible for reuse on an inconsistent test pool. It establishes
 neither data loss on an ordinary disk nor how that inconsistency might
@@ -189,14 +189,14 @@ cargo test --locked --offline --release -p sumi-kurafs -- --ignored --test-threa
 cargo xtask kura-check "$DISPOSABLE_IMAGE"
 ```
 
-- [ ] Record each result below or link a review report. Include revision,
+- [x] Record each result below or link a review report. Include revision,
   invariant, command, fixture or seed, expected and actual result, test
   counts, elapsed time, skipped cases, fix commit and remaining gaps.
   Historical M.7 results are baseline evidence only.
-- [ ] Classify each finding as fixed and verified, expected behaviour,
+- [x] Classify each finding as fixed and verified, expected behaviour,
   deferred with rationale, or open blocker. Keep data loss, premature
   reuse, unverified durability and unresolved release blockers visible.
-- [ ] Once the review is complete, update the
+- [x] Once the review is complete, update the
   [Stage 5 checklist](2026-12-15-sumi-kura-stage5-plan.md) with the evidence
   link. Hand off protected cases, performance costs and remaining limits
   to the [Stage 6 design](2026-12-14-sumi-phase10-followups.md#stage-6-integrity-and-recovery).
@@ -206,7 +206,12 @@ cargo xtask kura-check "$DISPOSABLE_IMAGE"
 
 | Section | Revision and evidence | Decision and next step |
 | --- | --- | --- |
-| R1 | `01a5e0d7` · [Host results](#r1-evidence--16-december-2026) | Fixed and verified on this branch. Resume at R2 with grouped writes and reservations. |
+| R1 | `01a5e0d7` · [Host results](#r1-evidence--16-december-2026) | Fixed and verified on this branch. Retain the ownership gate. |
+| R2 | `6e763413`, `3e3d5667`, `858b8f8d` | Physical accounting and full-pool recovery passed. |
+| R3 | `6e41b1c2` | Lifetime, publication and maintenance passed. Preserve R15 limits. |
+| R4 | `2414fe42`, `46178e5a`, `7ec0ed64` | Two fixes verified. Nested traversal cost deferred. |
+| R5 | `225e66a3` | Both storage workflows and detached exchange passed. |
+| R6 | [Final results](#r6-verification-and-stage-6-handoff) | Storage gates passed. Combined desktop result tracked separately. |
 
 ### R1 evidence · 16 December 2026
 
@@ -445,3 +450,71 @@ doctors resolved 11.1.4 with matching firmware. No system install changed.
 at both resolutions and desktop power in 467.31 s. The blocked checks
 therefore ran with the documented emulator. No storage assertion failed.
 See R6 for the complete repeat with the paired firmware.
+
+### R6 verification and Stage 6 handoff
+
+The final code is `3e3d5667`. The two commits through `225e66a3`
+after it changed only this record. No merge, external push or Stage 6
+implementation. Results below use the commands in [R6](#r6--verification-and-handoff)
+and default test fixtures. Durations are elapsed host time.
+
+| Run | Evidence | Result |
+|---|---|---|
+| Locked offline engine, service, protocol, xtask | 3e3d5667, 119.22 s | 277 + 93 + 118 + 243 = 731 passed after socket retry. Ten opt-in engine cases excluded. |
+| Locked offline user-std command | 46178e5a plus timing test, 30.96 s and 225e66a3, 7.22 s | 167 passed on each run. |
+| Ordinary engine and service release | 3e3d5667, 46.68 s | 277 + 93 passed, ten excluded. Both opt-in recovery cases also passed separately in 0.22 s of test time. |
+| Serial opt-in engine release | 3e056001, 7179.10 s then final code at 858b8f8d, 7781.22 s | 10/10 passed on each run. No ignored case left unrun. |
+| Both doctors and all-arch with one job | QEMU 11.1.4, started at 858b8f8d, 6576.06 s | Both doctors passed. Combined exit **1** on x86 graphical-hd. Storage and kernel results below. |
+| Independent kura-check | Same stopped fixtures as R5, regenerated on 11.1.4 | 11 clean, 0.15–0.79 s each. |
+
+The extended suite checked the 200,000-key tree, 40 cuts per write
+boundary and five seeds per keep-shortening boundary, data model seeds
+2–6 at 20,000 operations each, the two fragmented pool sizes, 8 MiB
+and 1,000-entry recovery, 50,000 damaged images and 2,000 random crash
+seeds starting at 1, and 10,000 calls per seed 2–6 both with and without
+retries. No model violation, unexpected refusal of a required commit,
+panic or premature reuse was reported.
+
+**Combined run on 11.1.4.** Each architecture ran 2,350 host tests
+(ten opt-in cases excluded each time). The main kernel runs passed
+457 on x86 and 441 on ARM, including the previous scheduling failure.
+Both TCG guests passed the Kura and pressure scripts and restart checks.
+The ARM CPU matrix, blank disk, detached x86 → ARM → x86 exchange and
+four-core HVF services, both logins with reopen and desktop power passed.
+Optional Doom was skipped for missing local inputs. Stopped checks in
+the order shutdown, kura, kura-saved, desktop-pressure verified
+4,876 / 143 / 151 / 10,607 blocks on x86 and 5,092 / 149 / 156 / 10,982
+on ARM. Exchange verified 4,872 / 5,309 / 5,208. Each free count matched,
+with zero repairs, damage, leaks or duplicate use.
+
+**Desktop exception.** The x86 graphical-hd check saw the preview
+colour (184, 67, 46) at (5, 60) in dropped.ppm after release. This
+stopped that script before its reopen. The separate scripted
+`cargo xtask desktop --arch x86_64 --login --headless --large` retry
+timed out at 120 s waiting for a 380×180 window (step 271).
+After the engine run ended, the same command with `--timeout 300`
+passed including reopen in 197.03 s at `225e66a3`. The two failures
+occurred at different checks. Their cause remains open for the desktop
+session. Recheck the combined run after integration before desktop
+sign-off. No assertion, runner or display code was changed.
+
+**Decision.** Proceed to [Stage 6 design and planning](2026-12-14-sumi-phase10-followups.md#stage-6-integrity-and-recovery).
+No unresolved storage release blocker was observed on these fixtures.
+The R1 inconsistent ownership fixture was deliberately constructed.
+Its origin in ordinary operation remains unestablished. Treat the
+following as constraints on any proposed scrub, repair or rescue path.
+
+- Preserve both maintenance fences, refusal without writes, the complete
+  retained-root ownership check, read-only diagnostics and the blind
+  slot and uncertain bitmap holds. Carry forward R1 mount read costs.
+- Keep sparse layout, sharing, detached accounting, settling, the
+  freeing margin and delegated reserve distinct. Reuse the physical
+  oracle and client byte model, including lost acknowledgements and
+  restart after a second cut. Verify every released service copy.
+- Retain the former-parent, fresh-ID no-op, undo and stale authority
+  tests. Track nested browsing separately. The R4 layout comparison
+  may materialise dirty trees in isolation. Its cost on many dirty
+  files remains unmeasured.
+- R15 free-space remnants and R75 stale service handles remain known
+  limits. Simulator and QEMU results do not establish physical-device
+  flush behaviour, secure erasure or desktop release readiness.
