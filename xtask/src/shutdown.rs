@@ -329,11 +329,65 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         Pause(600),
     ]);
     let scheduled = format!("screendump {} -f png", dir.join("scheduled.png").display());
+    let narrow = format!("screendump {} -f png", dir.join("restore-narrow.png").display());
+    let wide = format!("screendump {} -f png", dir.join("restore-wide.png").display());
+    let saved = format!("screendump {} -f png", dir.join("restore-history.png").display());
+    let diff = format!("screendump {} -f png", dir.join("restore-diff.png").display());
+    let review = format!("screendump {} -f png", dir.join("restore-review.png").display());
+    let cancel = format!("screendump {} -f png", dir.join("restore-confirm.png").display());
     script.extend([
         // Keep the published executable and recovered bytes in the same home
         // through a warm reset. Compare their results after real shutdown.
         Type("echo original > k5-note && kura snap qual && echo changed > k5-note\n"),
+        Pause(850),
+    ]);
+    if pressure {
+        // Exercise the same selection across two geometry changes. Cancel
+        // inside a read-only preview, then prove Fude owns the terminal again.
+        script.extend([
+            Type("kura restore k5-note\n"),
+            Pause(1100),
+            Monitor("sendkey meta_l-left"),
+            Pause(900),
+            Monitor(&narrow),
+            Monitor("sendkey meta_l-up"),
+            Pause(900),
+            Monitor(&wide),
+            Monitor("sendkey meta_l-down"),
+            Pause(700),
+            enter,
+            Pause(600),
+            Monitor("sendkey ctrl-c"),
+            Pause(850),
+            Type("echo returned > m7-shell\n"),
+            Pause(500),
+        ]);
+    }
+    script.extend([
+        // Drive the normal app in the desktop terminal. The offline oracle
+        // checks the result and the exact pre-image after both power transitions.
+        Type("kura restore k5-note\n"),
+        Pause(1250),
+        Monitor(&saved),
+        Type("d"),
         Pause(600),
+        Monitor(&diff),
+        Type("r"),
+        Pause(400),
+        Monitor("sendkey down"),
+        Pause(350),
+        enter,
+        Pause(1100),
+        Monitor(&review),
+        Type("l"),
+        Pause(400),
+        enter,
+        Pause(500),
+        Monitor(&cancel),
+        Monitor("sendkey down"),
+        Pause(350),
+        enter,
+        Pause(1300),
         Forbid {
             tag: "privd",
             text: "kura.usage usage home/guest",
@@ -343,8 +397,8 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         // Wait on a real grant request after all four ordinary Fude
         // commands succeed. Keep the standard boot's deadlines intact.
         script.extend([
-            Type("kuraqual --desktop-pressure && cp .versions/*-qual-*/k5-note k5-restored && tcc -o k5-hello /sys/share/examples/hello.c && kura quota guest 64KiB --warn 32KiB\n"),
-            Within(150),
+            Type("kuraqual --before-restore && kura snap scale && kuraqual --check-restore && kuraqual --desktop-pressure && cp .versions/*-qual-*/k5-note k5-restored && tcc -o k5-hello /sys/share/examples/hello.c && kura quota guest 64KiB --warn 32KiB\n"),
+            Within(220),
         ]);
     } else {
         script.extend([
@@ -381,6 +435,8 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             text: "guest logged in on 3",
         },
         Pause(700),
+        Type("kura restore /home/shelltest/k5-note --list >/tmp/denied; echo $? > denied\n"),
+        Pause(650),
         Type("echo ready > probe; cp /bin/fude large || echo limited > probe\n"),
         Pause(1200),
         Type("exit\n"),
@@ -559,11 +615,13 @@ fn check_desktop_pool(path: &Path, pressure: bool) -> Result<(), String> {
         return Err(format!("desktop pool after shutdown: {report:?}"));
     }
     let mut files = vec![
-        ("home/shelltest", "k5-note", "changed\n"),
+        ("home/shelltest", "k5-note", "original\n"),
+        ("home/guest", "denied", "3\n"),
         ("home/shelltest", "k5-restored", "original\n"),
         ("home/guest", "probe", "limited\n"),
     ];
     if pressure {
+        files.push(("home/shelltest", "m7-shell", "returned\n"));
         files.push((
             "home/shelltest",
             "k5-pressure",
@@ -573,6 +631,15 @@ fn check_desktop_pool(path: &Path, pressure: bool) -> Result<(), String> {
             .volume("home/shelltest")
             .map_err(|e| format!("{e:?}"))?
             .ok_or("missing pressure home")?;
+        let proof = p.lookup(v, ROOT_OBJ, b"m7-proof")
+            .map_err(|e| format!("{e:?}"))?.ok_or("missing restore proof")?;
+        let mut bytes = [0; 512];
+        let n = p.read(v, proof, 0, &mut bytes).map_err(|e| format!("{e:?}"))?;
+        let report = std::str::from_utf8(&bytes[..n]).map_err(|e| e.to_string())?;
+        if !report.starts_with("m7-files first=") || !report.contains("\nm7-data first=") {
+            return Err("incomplete restore evidence".into());
+        }
+        eprintln!("xtask: restore timings\n{report}");
         if p.limits(v).map_err(|e| format!("{e:?}"))?.limit != 0
             || p.lookup(v, ROOT_OBJ, b"k5-scratch")
                 .map_err(|e| format!("{e:?}"))?
@@ -581,6 +648,21 @@ fn check_desktop_pool(path: &Path, pressure: bool) -> Result<(), String> {
             return Err("pressure test needs an uncapped home and a removed scratch tree".into());
         }
     }
+    let v = p.volume("home/shelltest").map_err(|e| format!("{e:?}"))?.ok_or("missing home")?;
+    let points = p.snapshots(v).map_err(|e| format!("{e:?}"))?;
+    let undo: Vec<_> = points.iter().filter(|s| s.label.starts_with(b"before-restore-")).collect();
+    let [point] = undo.as_slice() else {
+        return Err(format!("expected one restore point, found {}", undo.len()));
+    };
+    let r = p.open_snapshot(point.id).map_err(|e| format!("{e:?}"))?;
+    let obj = p.snapshot_lookup(&r, ROOT_OBJ, b"k5-note")
+        .map_err(|e| format!("{e:?}"))?.ok_or("missing restored file in undo point")?;
+    let mut before = [0; 9];
+    let n = p.snapshot_read(&r, obj, 0, &mut before).map_err(|e| format!("{e:?}"))?;
+    if before.get(..n) != Some(b"changed\n".as_slice()) {
+        return Err("undo point lost the last edit".into());
+    }
+    drop(r);
     for (home, name, want) in files {
         let v = p
             .volume(home)

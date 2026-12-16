@@ -583,12 +583,19 @@ fn desktop_pressure() -> Result<(), String> {
         .map_err(|e| format!("post-pressure sync: {e}"))
 }
 
+mod recovery;
 fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--desktop-pressure") {
-        return match desktop_pressure() {
+    let check = match std::env::args().nth(1).as_deref() {
+        Some("--desktop-pressure") => Some(desktop_pressure()),
+        Some("--before-restore") => Some(recovery::prepare()),
+        Some("--check-restore") => Some(recovery::verify()),
+        _ => None,
+    };
+    if let Some(result) = check {
+        return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("desktop pressure failed: {e}");
+                eprintln!("desktop qualification failed: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

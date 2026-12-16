@@ -1,6 +1,6 @@
 # Kura Stage 5 M — Interactive recovery implementation and acceptance plan
 
-**16 December 2026 · M.1 approved · M.2–M.7 scheduled**
+**16 December 2026 · M.1–M.7 implemented and qualified · Review follows**
 
 [Recovery design and five screens](../specs/2026-12-15-sumi-kura-stage5-m-restore-design.md) ·
 [Stage 5 plan and results](2026-12-15-sumi-kura-stage5-plan.md) ·
@@ -95,19 +95,19 @@ and the library.
 
 ## M.3 · Interactive browser, previews and diffs
 
-- [ ] Build a pure browser state machine and a thin terminal adapter in
+- [x] Build a pure browser state machine and a thin terminal adapter in
   `user-std/tools`. Keep file classification, range reads and typed diffs
   in `sumi-recovery`. Separate selected point, selected child, scroll,
   request generation, comparison direction and focused pane.
-- [ ] Use `sumi-proto::term` and the existing job connection. Follow
+- [x] Use `sumi-proto::term` and the existing job connection. Follow
   `user-std/rawcrash` and `termtest` for raw mode, resize and teardown.
   Handle fragmented escape sequences, key repeat, abort, loss of foreground,
   colour capability, tiny displays and selection changes during a read.
-- [ ] Test the five screen states against fixed clocks and data using
+- [x] Test the five screen states against fixed clocks and data using
   `sumi-term` cells. Include mixed-width text, binary, huge lines, missing
   final newlines and adversarial content. Disable actual publication until
   its server gate passes. Test confirmation with a fake transport only.
-- [ ] Run an instrumented read-only client through a desktop Fude session
+- [x] Run an instrumented read-only client through a desktop Fude session
   and a console job. Check live resize and return to a working shell,
   including client failure. Confirm no request capable of writing is sent.
 
@@ -135,26 +135,26 @@ as part of integrated M.7 qualification.
 
 ## M.4 · Files, publication and undo
 
-- [ ] Write an independent before/after model in `crates/sumi-kurafs/src/tests`.
+- [x] Write an independent before/after model in `crates/sumi-kurafs/src/tests`.
   Include accepted but uncommitted writes. Inject failures immediately
   before and after the undo barrier before implementing the happy path.
-- [ ] Specify record layout, bounds and feature fencing alongside the
+- [x] Specify record layout, bounds and feature fencing alongside the
   [current layout](../specs/2026-12-15-sumi-kura-stage5-layout.md).
   Extend `snapshot/journal.rs`, decoding, checker, space reconstruction,
   host open and guest open together. Exercise malformed receipts and
   unknown features. Respect the existing K maintenance gate. No automatic
   conversion of persistent disks.
-- [ ] Add service-side planning alongside `tree/history.rs`. Bind both
+- [x] Add service-side planning alongside `tree/history.rs`. Bind both
   scoped ends, principal, policy, content generations, absence and parent
   revisions. Test the ordinary permission checks at plan and consumption,
   including dirty edits between calls. Expire a plan on lost authority.
-- [ ] Implement isolated admission and final publication in the engine
+- [x] Implement isolated admission and final publication in the engine
   using `pool/projection.rs`, `pool.rs`, `store.rs`, `data.rs`, `quota.rs`
   and the snapshot engine. Prove a private write cannot reuse a protected
   extent. Include manual charge, result records and worst-case temporary
   demand in the reservation. Exclude ordinary auto-commit and pressure
   retry inside the private writer. Bound each step and abort safely.
-- [ ] Commit the undo point and prepared record together where required.
+- [x] Commit the undo point and prepared record together where required.
   Pin until settled. Verify the complete displaced contents through that
   point before writing a replacement. Test damage discovered after saving
   and a scoped client that lacks permission to create a home snapshot.
@@ -163,7 +163,7 @@ as part of integrated M.7 qualification.
   the final receipt. Test name collisions, alternate destination, absent
   targets, missing parents, lost replies, source deletion attempts and
   authority revocation. Verify restore of the actual undo point.
-- [ ] Measure peak frames, private allocations, writer exclusion and
+- [x] Measure peak frames, private allocations, writer exclusion and
   response time under concurrent ordinary I/O. Establish enforced bounds
   and a documented over-budget refusal before enabling file writes.
 
@@ -194,22 +194,22 @@ Clippy passed. Guest service latency and pressure remain M.7 checks.
 
 ## M.5 · Folder recovery
 
-- [ ] Expand the change model to include empty folders, metadata changes,
+- [x] Expand the change model to include empty folders, metadata changes,
   type changes, saved-only and live-only subtrees and per-file decisions.
   Drive preview and execution from the same immutable plan. Make every
   removal inspectable before interactive acceptance. Changing mode or any
   decision discards the prior token and regenerates costs and effects.
-- [ ] Extend the private writer using `dir.rs` and `object.rs`. Check
+- [x] Extend the private writer using `dir.rs` and `object.rs`. Check
   every right and operation bound before mutation. Handle non-empty
   replacement inside the private tree. Retire only displaced objects.
   Validate parent link counts, cookies, clone sharing, retained history,
   owner indexes, dead lists, charges and sparse extents. Ensure a live
   handle can never acquire a newly restored object by ID reuse.
-- [ ] Revalidate the entire destination, including unchanged descendants
+- [x] Revalidate the entire destination, including unchanged descendants
   and parent bindings. Integrate `tree/watches.rs`. Inject concurrent
   writes through already-open handles, creation inside a reviewed folder,
   rename away and back, mode changes, stale scans and watch overflow.
-- [ ] Repeat file failure tests for nested copy, exact replacement,
+- [x] Repeat file failure tests for nested copy, exact replacement,
   merge, an individual child and recreated parents. Measure the agreed
   maximum transaction. Reject partial coverage and unbounded writer
   pauses. If the private writer cannot meet the bounds, return for design
@@ -242,17 +242,17 @@ remaining adversarial cases belong to M.6 and M.7.
 
 ## M.6 · Scripting and CLI integration
 
-- [ ] Extend `user-std/tools/src/specs.rs`, `user-std/tools/src/bin/kura.rs` and
+- [x] Extend `user-std/tools/src/specs.rs`, `user-std/tools/src/bin/kura.rs` and
   `sumi-args` tests. Route `restore` before the current snap-only
   validation of `--list`. Keep structured help with separate commands
   and options. Validate the complete action matrix and `--`. Retest
   existing snap, versions, quota, volume and clean forms.
-- [ ] Connect the terminal frontend and scripts to the same library.
+- [x] Connect the terminal frontend and scripts to the same library.
   Detect terminal input and output separately. Bind confirmations to the
   reviewed plan, invalidate approval on change and never consume piped
   text as consent. Keep `--to` exclusive. Preserve separate operation
   and point IDs. Run scripts against the same permission fixtures.
-- [ ] Freeze versioned JSON lines, safe text output and exit codes with
+- [x] Freeze versioned JSON lines, safe text output and exit codes with
   fixtures. Test control bytes, large numbers, missing UTC, no results,
   stale cursors, truncated streams, skips, incomplete comparisons,
   cancellation and result lookup after a lost reply. Verify invalid
@@ -288,33 +288,175 @@ Remaining fault scenarios and cross-terminal qualification follow.
 
 ## M.7 · Qualification and handoff
 
-- [ ] Use independent SimDisk state and physical ownership models.
+- [x] Use independent SimDisk state and physical ownership models.
   Capture all writes and flushes for short traces. Interrupt every
   barrier, exercise slot refusal, old timed twins, duplicate loss, failed
   final flush and dropped replies. Reopen each image twice. Verify the
   operation, unrelated sentinel, historical roots, holders, owner and
   accounting projections and the absence of leaked reservations.
-- [ ] Extend `user-std/kurafstest`, `xtask/src/runner.rs` and desktop
+- [x] Extend `user-std/kurafstest`, `xtask/src/main.rs` and desktop
   test drivers. Boot disposable two-user images through real Fude and TTY
   sessions. Exercise resize, abort, confirmed writes, shutdown, failed
   client, killed guest, restart and permission denial. Compare visible
   cells with the five examples and read back actual bytes independently.
-- [ ] Run the opt-in fault and pressure matrix. Record the machine,
+- [x] Run the opt-in fault and pressure matrix. Record the machine,
   pool size, history depth, input counts, time, high-water memory,
   allocations, writer exclusion, first-page and cancel latency. Check the
   boot image and service budgets against L on the 512 MiB machine. Treat
   starvation, leaks, ambiguous results and unchecked limits as blockers.
-- [ ] Update `docs/kura.md` with executable examples, exact undo scope,
+- [x] Update `docs/kura.md` with executable examples, exact undo scope,
   charges and release, conflict table, safe JSON use, failure handling
   and limits. Update `docs/invariants.md`, the disk layout, master plan,
-  follow-ups and roadmap with measured evidence. Keep purge disabled
-  pending its own proof. Schedule the thorough KuraFS review after M,
-  before Stage 6. Do not mark Stage 5 complete with an open gate.
+  follow-ups and roadmap with measured evidence. Retain the K purge
+  fence and rerun its interaction with M. Conduct the thorough KuraFS
+  review after M and before Stage 6. Do not mark Stage 5 complete with an open gate.
+
+**16 December 2026 · verification**
+
+The delivery commits on the integration branch are `db9064c9` (M.1),
+`8838ae3e` (M.2), `951749b2` (M.3), `0f2e24d0` (M.4), `53e5e9aa`
+(M.5) and `b73ec9a6` (M.6). M.7 adds the tests below, the scoped
+worker, the uncached pre-image check and the operator guide.
+All tests used SimDisk or disposable guest images with automated accounts.
+
+### Evidence by criterion
+
+| Criteria | Evidence |
+|---|---|
+| AC01–04 | In-memory history pages and service tests cover clock regression, equal times, multiple labels, identical rewrites, gap boundaries, aliases, renamed and deleted parents, permission filtering and stale selection. An exact selection pins the root. Host daemon tests verify the 120 s approval and 300 s pin boundaries and that disconnect releases the pin. The picker alone can filter siblings. Recursive comparisons and recovery refuse hidden children. |
+| AC05–07 | Terminal cell tests exercise the five screen types, narrow layout, default Cancel, fragmented keys and missing final newlines. Tests cover invalid UTF-8, NUL, hostile controls, literal escape notation and incomplete comparisons. Each selection reads synchronously. A failed fetch clears the old selection. See guest exercises below. |
+| AC08–12 | Tests cover copy naming through candidate 1,000, explicit collision, sparse representation, dirty pre-image, restoration of the pre-image, no save authority, disconnected source and alternate destination changes. Quota, manual catalogue and manifest refusal make no writes. Full 128 and 256 MiB fragmented media leave all 32 points, ring and live bytes unchanged. The last permissible operation age is 511 commits. No new publication at 512. |
+| AC13–15 | File and folder models cover file/directory conflicts, empty folders, mixed conflict choices, a readable child alone, parent recreation and a nested destination edit. Check the original object is inaccessible after replacement, the retained sibling is unchanged and active watches receive terminal invalidation. The independent 1,000-entry and 8 MiB readbacks run on both SimDisk and Sumi. |
+| AC16–18 | CLI argument and truncated-stream tests run in the host suite. M.6 exercised exact IDs, script consent, live-only names, stale hashes, fresh merge and receipt lookup from Fude. JSON and cancellation checks are described below. |
+| AC19–20 | Seed `0x54a9` records 24 file cuts. Seed `0xb194` adds 24 nested replacement cuts, 12 copy cuts with missing parents and 24 merge cuts. Separate runs inject each of four failed flushes with seeds `0x6510–0x6512` and refusal of both copies of a ring slot at each barrier. Check receipts, sentinels, selected and displaced bytes, then reopen and walk the pool. Force damage to selected, displaced and newly saved data. Decoder cases cover truncation, torn IDs, invalid phases, stale generation and malformed destinations. An active selection blocks purge. After release an authorised purge removes both payloads from the raw image and all accessible roots, preserving a sibling. Receipts outlive removed points and grant no access. |
+| AC21–22 | See the guest runs, resource measurements, default suite and separate extended qualification below. |
+
+### Findings during qualification
+
+- An ordinary group sync during confirmation invalidated a plan despite
+  unchanged reviewed bytes. Allow a bounded commit gap. Rebuild under
+  writer exclusion, including the next undo number and full target digest.
+- An inline pre-image could be verified against a cached writer leaf
+  even after both newly persisted copies became unreadable. The fault
+  test initially returned success. A fresh read-only open now verifies
+  the generation, receipt, undo snapshot and displaced data before any
+  removal. Under the same fault it stops at prepared with the edit intact.
+- A damaged merge receipt lacking both undo fields passed decoding.
+  Require both fields for merge and preparation and reject invalid UTF-8
+  locations. A failed re-selection could retain the former client choice.
+  Clear old selections before use and limit each navigation fetch to
+  eight saved members, even with many collapsed saves.
+- Serving publication synchronously blocked unrelated reads for up to
+  409 ms on the folder and 1,232 ms on the file. The scoped worker
+  leaves the server reading the old, read-only view with repairs blocked.
+  On the first repeat, worst observed reads took 9.42 and 5.30 ms.
+  The pressure fixture now counts reads **during** review and apply.
+  A reader running only during startup fails the progress check.
+
+### Pressure measurements
+
+A separate `cargo xtask desktop-pressure` used a fresh 128 MiB disk
+in the four-core, 512 MiB Sumi guest on an arm64 host. A measurement-only
+build in the disposable checkout used the existing `consoled` counting
+allocator in `kurafsd`. These numbers include successful application
+reads and actual disk I/O. They are samples on this machine.
+
+| Request | First page | Review | Apply | Release pin | Other reads during review and apply | Slowest read | Peak service heap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 files | 3.34 ms | 149.60 ms | 265.32 ms | 0.44 ms | 51 | 3.46 ms | 7,134,144 B |
+| 8 MiB data | 0.73 ms | 402.84 ms | 815.48 ms | 0.28 ms | 153 | 14.50 ms | 11,869,312 B |
+
+The longest measured writer exclusion was 814.94 ms. Ordinary writes
+and new historical opens can receive busy during that interval. Idle
+connections cost 857 bytes each in the host allocation test with 256
+opens, below the 2,048-byte target. The peak **sampled whole root job**
+was 55,401 of 94,691 frames. Sampling can miss transient peaks. The
+desktop file replacement took 93.08 ms in the service and peaked at
+677,920 B of live heap. Its separate plan requests took 68.33 and
+41.37 ms. A warm reset, fresh login and clean power-off retained the
+expected bytes, the single dirty undo, and the denial in the other user's
+home. The offline checker verified 10,618 blocks. The free count matched
+at 5,298 with no repairs, damage, leaks or double use.
+
+A half-screen snap, maximise and return to normal kept the selected GUID
+and `original` inline preview. Ctrl+C from the preview returned input to
+Fude. An ordinary shell command then wrote `returned`, checked independently
+on the stopped pool. The confirmation screenshot showed Cancel selected.
+The test client and allocator probe are absent from ordinary boot images.
+
+### Script and terminal evidence
+
+A separate 94.1 s console boot drove the ordinary command through Fude.
+The first harness could truncate a long JSON line at the diagnostic
+log limit and assumed a particular order between two files written
+within a 200 ms poll. Neither was a safe oracle. A disposable checker
+then sent each ASCII JSON line in 108-byte fragments, with ordered
+independent checks. Python's JSON decoder parsed all 23 records from
+eight requests. It verified the schema, end markers, exact saved and
+current diff data, comparison hash, missing-consent error, copy, merge
+skip, replacement and matching durable fields on receipt lookup.
+An `echo yes` pipeline refused replacement with exit 2. A bare invocation
+with closed input returned 2. Readback of the live edit agreed before
+and after each refusal. Merge added the missing child and kept the
+edited and live-only entries. The replacement and independent copy both
+contained the saved bytes. Ctrl+C and Q each returned to a functioning
+console. The checker, allocator and temporary script edits were removed
+and compared byte-for-byte with the worktree before the final OS run.
+
+### Scope of the evidence
+
+The writer can pause ordinary mutations while it prepares or commits.
+This release bounds work by request size and service resources. Timings
+are measurements, without a hard wall-clock guarantee under arbitrary
+device delay. The 8 MiB data cap bounds allocated file payload. The
+private tree, metadata and projected writes use additional heap. A
+selected subtree must fit in one atomic publication. For a very large
+folder, select a child or a smaller subtree.
+
+The host suite injects request, read, flush, slot and power failures.
+The guest runs test both terminal paths, peer cleanup, a host kill of
+the VM, reboot and shutdown. Forced terminal job death is covered by
+the existing terminal crash suite. It is separate from the restore
+program's own Ctrl+C and quit tests. No concurrent preview replies can
+arrive out of order because one synchronous request owns the selection.
+This evidence does not establish safety against a device that falsely
+acknowledges flushes, malicious firmware or a future unsupported format.
+
+### Regression runs
+
+The first automated `cargo xtask test --jobs 4` passed in 934.2 s
+(700.4 s of boots, 2,323 host tests, 457 kernel tests, ten extended
+tests skipped). Its 151.6 s login persistence test verified the saved
+copy, exact replacement and undo through guest loss and restart. The
+103.4 s desktop power test included independent user denial. Both
+stopped images passed `kura-check`, with 4,903 and 4,273 blocks checked.
+Strict Clippy passed for the engine, serving library, daemon, recovery
+library and CLI. The protocol crate's ordinary Clippy check reports one
+existing `manual_is_multiple_of` warning in `privilege.rs` outside the
+recovery code. Its 118 tests passed.
+
+The final build passed `cargo xtask test --jobs 4` in 902.5 s
+(691.6 s of boots). The host suites passed 2,333 tests and excluded
+all ten extended engine tests. The kernel reported 457 passed. The
+152.0 s persistence run recovered `original` through the normal TTY
+browser, verified the dirty undo and saved copy, exercised purge, killed
+the guest and checked restart on the same disk. The desktop power run
+passed in 103.2 s. Independent read-only checks after shutdown verified
+4,904 and 4,274 blocks respectively. Both matched the recorded free count
+and reported no repairs, damage, leaks or double use.
+
+The explicitly selected M tests including both size cases passed,
+as did the expanded fragmented-media cases. The full opt-in L repeat
+started against the earlier M engine build, independently of both normal
+runs. Its first seven tests including the 100,000-operation model passed
+before this commit. Record the complete run separately in the KuraFS
+review. It does not replace the targeted tests of subsequent changes.
 
 ## Acceptance criteria
 
-All rows below are **pending**. A pass requires the expected result and
-independent evidence. Record failures, fixes and reruns by criterion.
+These are the original scenarios. The evidence by criterion above and the
+verification notes for each step describe what ran. Review coverage and
+remaining limits separately from the implementation checklist.
 
 | ID | Exercise | Required result |
 |---|---|---|
@@ -343,8 +485,7 @@ independent evidence. Record failures, fixes and reruns by criterion.
 
 ## Test selection
 
-These are future implementation checks. M.1 verifies documents and links
-only. Once the new library exists, run targeted host suites as appropriate.
+Run the targeted host suites from the repository root.
 
 ```sh
 cargo test --locked --offline -p sumi-proto -p sumi-kurafs -p sumi-kurafs-serve -p xtask
@@ -356,7 +497,14 @@ Keep extended cases explicitly ignored with a reason and a dedicated
 filter. Compare the ordinary test list with the ignored list. Ensure
 `cargo xtask test --jobs 4` never opts into the extended cases. Run the
 [separate L qualification](2026-12-15-sumi-kura-stage5-plan.md#opt-in-release-qualification)
-and M's explicit extended matrix for M.7. Record exact invocations once
-the fixtures exist. Check stopped images with `cargo xtask kura-check`
+and the M.7 checks below on disposable pools.
+
+```sh
+cargo test --locked --offline --release -p sumi-kurafs --lib tests::snapshot::recovery -- --include-ignored --nocapture
+cargo test --locked --offline --release -p sumi-kurafs --lib tests::snapshot::quota::full_pool_recovery -- --ignored --exact
+cargo xtask desktop-pressure
+```
+
+Check stopped images with `cargo xtask kura-check`
 and the independent expected-content model. A structurally clean pool
 alone cannot prove recovery of acknowledged data.

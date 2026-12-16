@@ -2,7 +2,7 @@
 //! touches raw mode. All bytes supplied to the renderer are untrusted.
 use sumi_recovery::{
     Item, Member, hex,
-    text::{safe, timestamp},
+    text::{name as display_name, safe, timestamp},
 };
 use unicode_width::UnicodeWidthChar;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,7 +94,7 @@ fn info(m: &Member) -> String {
         m.number,
         timestamp(m.time),
         size(m.item),
-        safe(&m.label)
+        display_name(&m.label)
     )
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +219,7 @@ impl Browser {
             };
             lines.push((format!("Kura  /  {header}"), "1;36"));
             lines.push((
-                safe(&sumi_recovery::below(&self.path, &p.path))
+                display_name(&sumi_recovery::below(&self.path, &p.path))
                     .trim_end_matches('/')
                     .into(),
                 "",
@@ -536,7 +536,7 @@ mod job {
         let mut line = |s: String, k: Option<usize>| {
             let mut buf = String::new();
             let mut cells = 0;
-            for c in safe(&s).chars() {
+            for c in display_name(&s).chars() {
                 let n = c.width().unwrap_or(0);
                 if n + cells > width {
                     b.pane.lines.push(std::mem::take(&mut buf));
@@ -661,7 +661,7 @@ mod job {
                 }
                 Key::Enter if !need_l && !need_p => {
                     let lines = vec![
-                        format!("{}  #{}", r.destination, m.number),
+                        format!("{}  #{}", display_name(&r.destination), m.number),
                         format!("Operation  {}", hex(r.op)),
                         if r.undo != [0; 16] {
                             "Save current home for undo".into()
@@ -701,14 +701,14 @@ mod job {
         };
         let mut cursor = 0;
         loop {
-            let page = api.children(path, false, cursor)?;
+            let page = api.readable_children(path, cursor)?;
             for (name, item) in page.entries {
                 if p.targets.len() >= 4096 {
                     return Err(sumi_proto::NO_SPACE);
                 }
                 p.lines.push(format!(
                     "{}{}  {}",
-                    safe(&name),
+                    display_name(&name),
                     if item.directory { "/" } else { "" },
                     size(item)
                 ));
@@ -720,45 +720,53 @@ mod job {
             cursor = page.next;
         }
         if p.lines.is_empty() {
-            p.lines.push("(empty folder)".into())
+            p.lines.push("(no readable entries)".into())
         }
         Ok(p)
     }
     fn history(api: &mut Api, b: &mut Browser) -> R<()> {
         let target = b.rows.get(b.selected).map(|s| s.id);
-        loop {
-            b.rows = api
-                .groups
-                .iter()
-                .flat_map(|group| {
-                    group
-                        .iter()
-                        .take(if b.expanded { group.len() } else { 1 })
-                        .cloned()
-                })
-                .collect();
-            if api.complete || b.rows.len() > b.selected + 1 {
-                break;
+        b.inline.clear();
+        api.selected = None;
+        // Bound each fetch even if every visible save collapses into
+        // one row. Fetch more only as navigation approaches the end.
+        if !api.complete && (b.rows.is_empty() || b.selected + 1 >= b.rows.len()) {
+            for _ in 0..8 {
+                if !api.history()? || api.complete {
+                    break;
+                }
             }
-            api.history()?;
         }
+        b.rows = api
+            .groups
+            .iter()
+            .flat_map(|group| {
+                group
+                    .iter()
+                    .take(if b.expanded { group.len() } else { 1 })
+                    .cloned()
+            })
+            .collect();
         if let Some(id) = target
             && let Some(i) = b.rows.iter().position(|m| m.id == id)
         {
             b.selected = i
         }
         b.selected = b.selected.min(b.rows.len().saturating_sub(1));
-        b.inline.clear();
         b.current = api.live;
         if let Some(row) = b.rows.get(b.selected) {
             api.select(row.id)?;
+            b.current = api.live;
+            if !api.complete && b.selected + 1 == b.rows.len() {
+                b.message = "More saves available. Down loads more, Right expands.".into();
+            }
             if row.item.directory {
-                let r = api.children("", false, 0)?;
+                let r = api.readable_children("", 0)?;
                 b.inline = r
                     .entries
                     .iter()
                     .take(10)
-                    .map(|(n, i)| format!("{}  {}", safe(n), size(*i)))
+                    .map(|(n, i)| format!("{}  {}", display_name(n), size(*i)))
                     .collect();
             } else {
                 let data = api.window("", false, row.item, 0, 4096)?;
@@ -808,7 +816,7 @@ mod job {
             for e in w.effects.into_iter().skip(1) {
                 p.lines.push(format!(
                     "{}   {} / {}",
-                    safe(&e.path),
+                    display_name(&e.path),
                     e.action(false),
                     e.action(true)
                 ));
@@ -848,13 +856,11 @@ mod job {
             }
             Up | Down | PageUp | PageDown | Home => {
                 let step = rows.saturating_sub(7).max(1) as isize;
-                if mode == Mode::History && k == PageDown {
-                    for _ in 0..step {
-                        if api.complete {
-                            break;
-                        }
-                        api.history()?;
-                    }
+                if mode == Mode::History
+                    && matches!(k, Down | PageDown)
+                    && b.selected + 1 == b.rows.len()
+                    && !api.complete
+                {
                     history(api, b)?;
                 }
                 b.move_by(match k {

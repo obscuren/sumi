@@ -27,6 +27,7 @@ use sumi_rt::{Error, Handle, MsgInfo, debug_format, handle_close, vmo_create_cha
 use crate::open::{At, Conn, OpenArgs, no_pool_open, storage_node};
 use crate::versions::{VersionStore, fill};
 use crate::{PoolDisk, now};
+pub mod recover;
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -37,6 +38,7 @@ fn close(handles: &[Handle]) {
 /// The service's state between requests.
 pub struct Kurafsd {
     pub log: Handle,
+    pub recovery_task: Option<recover::Task>,
     pub fs: Fs<PoolDisk>,
     /// The skeleton a new home gets, read once at start: what `REMOVE_HOME` compares with.
     pub skel: Vec<SkelEntry>,
@@ -757,11 +759,16 @@ impl Handler for Kurafsd {
                     if !handles.is_empty() || header.txid == 0 || info.stamp.pid == 0 {
                         return Err(BAD_MESSAGE);
                     }
+                    if matches!(
+                        header.ordinal,
+                        kura::recovery::TRANSACT | kura::recovery::BROWSE
+                    ) {
+                        c.expire_recovery(sumi_rt::clock_get());
+                    }
                     if header.ordinal == kura::recovery::TRANSACT {
                         use kura::recovery::{
                             APPLY, LINK, PLAN, RESULT, Report, Transaction, WIRE,
                         };
-                        use sumi_kurafs_serve::RecoveryScope;
                         if c.access != dir::Access::Normal
                             || c.kind != kind::DIR
                             || Who::from_stamp(&info.stamp) != c.who
@@ -819,24 +826,30 @@ impl Handler for Kurafsd {
                                             && h.who == c.who
                                     })
                                     .ok_or(denied())?;
-                                let scope = RecoveryScope {
-                                    pin,
-                                    destination: resolve(q.destination)?,
-                                    home: resolve(q.home)? == Some(Node::Homes),
-                                };
-                                if q.action == PLAN {
-                                    c.pending = None;
-                                    let plan = self.fs.review_restore(&scope, &q, nonce, now())?;
-                                    let report = plan.report.clone();
-                                    c.pending = Some((Box::new(plan), mono));
-                                    report
-                                } else {
-                                    let (plan, t) = c.pending.take().ok_or(sumi_proto::BUSY)?;
+                                let destination = resolve(q.destination)?;
+                                let home = resolve(q.home)? == Some(Node::Homes);
+                                let prior = c.pending.take();
+                                let token = if q.action == APPLY {
+                                    let (plan, t) = prior.ok_or(sumi_proto::BUSY)?;
                                     if mono.saturating_sub(t) >= 120_000_000_000 {
                                         return Err(sumi_proto::BUSY);
                                     }
-                                    self.fs.execute_restore(&scope, &q, &plan)?
-                                }
+                                    Some(plan)
+                                } else {
+                                    None
+                                };
+                                self.recovery_task = Some(recover::Task {
+                                    conn,
+                                    header,
+                                    pin: pin.clone(),
+                                    home,
+                                    destination,
+                                    request: q,
+                                    token,
+                                    nonce,
+                                });
+                                // The outer handler defers the response to run_recovery.
+                                return Ok(Reply::status(&header, OK));
                             }
                             _ => return Err(BAD_MESSAGE),
                         };
@@ -1002,7 +1015,11 @@ impl Handler for Kurafsd {
         };
         let _ = self.fs.pool_mut().storage_scope(None);
         self.conns.insert(conn, c);
-        reply
+        if self.recovery_task.is_some() {
+            None
+        } else {
+            reply
+        }
     }
 
     fn closed(&mut self, conn: u64) {

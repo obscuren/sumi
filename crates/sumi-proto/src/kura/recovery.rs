@@ -9,6 +9,9 @@ pub const READ: u8 = 3;
 pub const LIST: u8 = 4;
 pub const RELEASE: u8 = 5;
 pub const STAT: u8 = 6;
+/// Saved children visible to this reader for navigation only. LIST
+/// remains strict for comparisons and recursive decisions.
+pub const NAVIGATE: u8 = 7;
 pub fn relative(s: &str) -> Result<(), Status> {
     if path::check_nonempty(s, false)
         .map_err(|_| BAD_MESSAGE)?
@@ -43,7 +46,8 @@ impl Browse {
         if self.path.len() + self.child.len() + usize::from(!self.child.is_empty())
             > crate::PATH_MAX
             || (self.id == [0; 16]) != (self.action == HISTORY)
-            || !(HISTORY..=STAT).contains(&self.action)
+            || !(HISTORY..=NAVIGATE).contains(&self.action)
+            || self.action == NAVIGATE && self.current
             || (matches!(self.action, HISTORY | SELECT | RELEASE)
                 && (!self.child.is_empty() || self.current))
             || (matches!(self.action, SELECT | RELEASE | STAT) && self.cursor != 0)

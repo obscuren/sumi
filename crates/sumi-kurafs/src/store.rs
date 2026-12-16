@@ -82,6 +82,17 @@ impl<D: Disk> Store<D> {
         &self.alloc
     }
 
+    pub(crate) fn reader(&mut self) -> Self
+    where
+        D: Clone,
+    {
+        Store {
+            disk: self.disk.clone(),
+            alloc: self.alloc.clone(),
+            events: Vec::new(),
+            read_only: true,
+        }
+    }
     pub(crate) fn fork(&mut self) -> Store<crate::quota::Trial<'_>> {
         Store {
             disk: crate::quota::Trial::new(&mut self.disk),

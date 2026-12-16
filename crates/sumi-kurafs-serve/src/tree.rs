@@ -282,6 +282,15 @@ impl<D: Disk> Fs<D> {
         }
     }
 
+    /// Unpublished read-only service view. Keep the live watch registry on
+    /// the writer. New watch streams and history readers wait for publication.
+    pub fn recovery_read_view(&mut self) -> Result<Self, Status>
+    where
+        D: Clone,
+    {
+        let pool = self.pool.recovery_read_view().map_err(status)?;
+        Ok(Self::new(pool, self.pool_uuid, self.random_id))
+    }
     /// Whether the volume `vol` is [`VolumeKind::Sealed`] (invariant K5): a sealed volume
     /// refuses every change through the tree, for everyone, and only the library changes it
     /// (xtask's path). `NOT_FOUND` if there is no such volume.

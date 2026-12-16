@@ -275,6 +275,183 @@ fn saved_connections_are_immutable_and_pinned() {
 }
 
 #[test]
+fn historical_navigation_can_select_authorised_sibling_without_partial_recursive_restore() {
+    use crate::RecoveryScope;
+    use sumi_proto::kura::recovery::*;
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    let d = fs.mkdir(h, "folder", 0o700, &test(), NOW).unwrap();
+    put(&mut fs, d, "public", &test(), b"one").unwrap();
+    put(&mut fs, d, "hidden", &test(), b"secret").unwrap();
+    fs.set_mode(d, "hidden", 0, &test(), NOW).unwrap();
+    let (a, _) = point(&mut fs, 41);
+    let mut q = Browse::history("folder");
+    q.id = a.guid;
+    q.action = SELECT;
+    let mut pin = None;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    q.action = LIST;
+    assert!(fs.browse(h, &test(), &q, &mut pin).is_err());
+    q.action = NAVIGATE;
+    let shown = fs.browse(h, &test(), &q, &mut pin).unwrap();
+    assert_eq!(shown.entries.len(), 1);
+    assert_eq!(shown.entries[0].0, "public");
+    q.current = true;
+    assert!(fs.browse(h, &test(), &q, &mut pin).is_err());
+    let scope = RecoveryScope {
+        pin: pin.as_ref().unwrap(),
+        home: false,
+        destination: None,
+    };
+    let mut t = Transaction {
+        action: PLAN,
+        id: a.guid,
+        path: q.path,
+        mode: AS_COPY,
+        ..Default::default()
+    };
+    assert!(fs.review_restore(&scope, &t, [4; 16], NOW).is_err());
+    t.child = "hidden".into();
+    assert!(fs.review_restore(&scope, &t, [5; 16], NOW).is_err());
+    t.child = "public".into();
+    assert_eq!(
+        fs.review_restore(&scope, &t, [6; 16], NOW)
+            .unwrap()
+            .report
+            .created,
+        1
+    );
+}
+
+#[test]
+fn saved_child_copy_rejects_retargeting_and_ends_destination_watch() {
+    use crate::RecoveryScope;
+    use sumi_proto::{dir::watch as w, kura::recovery::*};
+    let mut fs = world().fs;
+    let h = home(&mut fs);
+    fs.mkdir(h, "folder", 0o700, &test(), NOW).unwrap();
+    let d = fs.lookup(h, "folder", &test()).unwrap();
+    let live = put(&mut fs, d, "leaf", &test(), b"one").unwrap();
+    put(&mut fs, d, "other", &test(), b"two").unwrap();
+    let (a, _) = point(&mut fs, 41);
+    fs.write(live, 0, b"six", NOW).unwrap();
+    let mut q = Browse::history("folder");
+    q.action = SELECT;
+    q.id = a.guid;
+    let mut pin = None;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    q.id = [9; 16];
+    assert!(fs.browse(h, &test(), &q, &mut pin).is_err());
+    assert!(pin.is_none());
+    q.id = a.guid;
+    fs.browse(h, &test(), &q, &mut pin).unwrap();
+    let ask = Transaction {
+        action: PLAN,
+        id: a.guid,
+        path: q.path,
+        child: "leaf".into(),
+        to: "copy".into(),
+        destination: [3; 16],
+        mode: AS_COPY,
+        ..Default::default()
+    };
+    let scope = RecoveryScope {
+        pin: pin.as_ref().unwrap(),
+        home: false,
+        destination: Some(d),
+    };
+    let apply = |plan: &crate::RestorePlan| Transaction {
+        action: APPLY,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..ask.clone()
+    };
+    let before = fs.review_restore(&scope, &ask, [4; 16], NOW).unwrap();
+    fs.rename(h, "folder", "moved", &test(), NOW).unwrap();
+    fs.mkdir(h, "folder", 0o700, &test(), NOW).unwrap();
+    let new = fs.lookup(h, "folder", &test()).unwrap();
+    assert!(
+        fs.execute_restore(&scope, &apply(&before), &before)
+            .is_err()
+    );
+    let scope = RecoveryScope {
+        destination: Some(new),
+        ..scope
+    };
+    assert!(
+        fs.execute_restore(&scope, &apply(&before), &before)
+            .is_err()
+    );
+    assert!(fs.lookup(d, "copy", &test()).is_err());
+    assert!(fs.lookup(new, "copy", &test()).is_err());
+
+    let collision = fs.review_restore(&scope, &ask, [5; 16], NOW).unwrap();
+    let created = put(&mut fs, new, "copy", &test(), b"two").unwrap();
+    assert!(
+        fs.execute_restore(&scope, &apply(&collision), &collision)
+            .is_err()
+    );
+    assert_eq!(fs.read(created, 0, 3).unwrap(), b"two");
+    assert!(fs.review_restore(&scope, &ask, [6; 16], NOW).is_err());
+    let ask = Transaction {
+        to: "fresh".into(),
+        ..ask
+    };
+    let plan = fs.review_restore(&scope, &ask, [7; 16], NOW).unwrap();
+    let prior = fs
+        .watch(
+            71,
+            new,
+            &test(),
+            w::Request {
+                op: w::REGISTER,
+                seq: 0,
+                cursor: 0,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!fs.watch_ready(71));
+    let apply = Transaction {
+        action: APPLY,
+        op: plan.report.op,
+        digest: plan.report.digest,
+        ..ask
+    };
+    let res = fs.execute_restore(&scope, &apply, &plan).unwrap();
+    assert_eq!(res.destination, "/home/test/folder/fresh");
+    assert_eq!(res.undo, [0; 16]);
+    assert!(fs.watch_ready(71));
+    assert!(
+        fs.watch(
+            71,
+            new,
+            &test(),
+            w::Request {
+                op: w::WAIT,
+                seq: prior.seq,
+                cursor: 0
+            }
+        )
+        .is_err()
+    );
+    let copy = fs.lookup(new, "fresh", &test()).unwrap();
+    assert_eq!(fs.read(copy, 0, 3).unwrap(), b"one");
+    assert_eq!(fs.read(live, 0, 3).unwrap(), b"six");
+    assert!(fs.lookup(new, "other", &test()).is_err());
+    assert!(
+        fs.restore_result(h, &guest(), "folder/leaf", res.op)
+            .is_err()
+    );
+    assert_eq!(
+        fs.restore_result(h, &test(), "folder/leaf", res.op)
+            .unwrap()
+            .phase,
+        AS_COPY
+    );
+}
+
+#[test]
 fn replacing_a_file_requires_home_authority_and_a_fresh_plan() {
     use crate::RecoveryScope;
     use sumi_proto::kura::recovery::*;
@@ -323,6 +500,8 @@ fn replacing_a_file_requires_home_authority_and_a_fresh_plan() {
     t.op = plan.report.op;
     t.digest = plan.report.digest;
     t.flags = LOSSES;
+    // A group sync of the already reviewed bytes may race the dialog.
+    fs.commit(NOW).unwrap();
     let result = fs.execute_restore(&scope, &t, &plan).unwrap();
     assert_eq!(result.phase, EXACT);
     assert!(fs.read(f, 0, 3).is_err());
@@ -333,6 +512,12 @@ fn replacing_a_file_requires_home_authority_and_a_fresh_plan() {
             .unwrap()
             .undo,
         result.undo
+    );
+    assert_eq!(
+        fs.restore_result(h, &test(), "note", result.op)
+            .unwrap()
+            .charge,
+        sumi_kurafs::quota::POINT_BYTES
     );
     let point = fs.pool().snapshots(saved.volume).unwrap().pop().unwrap().id;
     let r = fs.pool_mut().open_snapshot(point).unwrap();

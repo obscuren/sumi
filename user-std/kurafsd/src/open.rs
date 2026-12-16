@@ -19,6 +19,34 @@ use sumi_proto::dir::{self, CREATE, NODE, TRUNCATE};
 use sumi_proto::{IO, NOT_DIR, NOT_FOUND, Status, kind};
 use sumi_ramfs::{Who, heap_room};
 
+// A confirmed operation also has a separately bounded set of sessions.
+// An idle connection never retains a manifest or a caller's conflict list.
+#[cfg(any(test, target_os = "sumi"))]
+impl Conn {
+    pub(crate) fn expire_recovery(&mut self, mono: u64) {
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|s| mono.saturating_sub(s.touched) >= 300_000_000_000)
+        {
+            self.recovery = None;
+        }
+        if self.recovery.is_none()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, t)| mono.saturating_sub(*t) >= 120_000_000_000)
+        {
+            self.pending = None;
+        }
+        if self
+            .link
+            .is_some_and(|(_, t)| mono.saturating_sub(t) >= 120_000_000_000)
+        {
+            self.link = None;
+        }
+    }
+}
 /// The connections one client app may hold on `kurafsd` (item 7; the owner's floor).
 pub const OPENS_PER_APP: usize = 256;
 /// The most heap one open connection may cost `kurafsd`, in bytes (the measurement's bound).
@@ -71,9 +99,9 @@ pub struct Conn {
     pub account: bool,
     /// Only the namespace opener can start personal recovery.
     pub opener: Option<(u64, u64)>,
-    #[cfg(target_os = "sumi")]
+    #[cfg(any(test, target_os = "sumi"))]
     pub link: Option<([u8; 16], u64)>,
-    #[cfg(target_os = "sumi")]
+    #[cfg(any(test, target_os = "sumi"))]
     pub pending: Option<(Box<sumi_kurafs_serve::RestorePlan>, u64)>,
     pub recovery: Option<sumi_kurafs_serve::HistoryPin>,
     pub _pin: Option<sumi_kurafs::SnapshotReader>,
@@ -94,9 +122,9 @@ impl Conn {
             at,
             permit: None,
             opener: None,
-            #[cfg(target_os = "sumi")]
+            #[cfg(any(test, target_os = "sumi"))]
             link: None,
-            #[cfg(target_os = "sumi")]
+            #[cfg(any(test, target_os = "sumi"))]
             pending: None,
             recovery: None,
             account: false,
@@ -284,9 +312,9 @@ pub fn open<D: Disk>(
             at: At::Tree(opened.node),
             permit: None,
             opener: open.on_behalf_of.map(|s| (s.pid, s.app)),
-            #[cfg(target_os = "sumi")]
+            #[cfg(any(test, target_os = "sumi"))]
             link: None,
-            #[cfg(target_os = "sumi")]
+            #[cfg(any(test, target_os = "sumi"))]
             pending: None,
             recovery: None,
             _pin: fs.pin(opened.node)?,
@@ -445,9 +473,9 @@ mod tests {
             at: At::Tree(at),
             permit: None,
             opener: None,
-            #[cfg(target_os = "sumi")]
+            #[cfg(any(test, target_os = "sumi"))]
             link: None,
-            #[cfg(target_os = "sumi")]
+            #[cfg(any(test, target_os = "sumi"))]
             pending: None,
             recovery: None,
             account: false,
@@ -619,6 +647,77 @@ mod tests {
     /// served as [`storage_node`] is a tree node connection on the volume's root: an open on it
     /// acts as the stamp `nsd` forwarded (root may make a file in the root's `0700` volume),
     /// and as `nobody` without one (refused).
+    #[test]
+    fn idle_recovery_loses_approvals_before_the_pin_and_disconnect_releases_it() {
+        use sumi_kurafs_serve::RecoveryScope;
+        use sumi_proto::kura::recovery::*;
+        let mut fs = fs();
+        let v = fs.pool_mut().volume("home/root").unwrap().unwrap();
+        let point = fs
+            .pool_mut()
+            .create_snapshot_set(
+                sumi_kurafs::SnapshotRequest {
+                    principal: 7,
+                    set: [15; 16],
+                    members: &[v],
+                    label: b"",
+                    kind: sumi_kurafs::SnapshotKind::Manual,
+                    utc_ns: None,
+                    bucket: 0,
+                },
+                NOW,
+                || Ok([16; 16]),
+            )
+            .unwrap()
+            .members[0];
+        let anchor = fs.volume_root("home/root").unwrap();
+        let mut c = Conn::bare(At::Tree(anchor), kind::DIR);
+        let mut q = Browse::history("note");
+        q.action = SELECT;
+        q.id = point.guid;
+        let who = Who::new(0, 0, &[]);
+        fs.browse(anchor, &who, &q, &mut c.recovery).unwrap();
+        let scope = RecoveryScope {
+            pin: c.recovery.as_ref().unwrap(),
+            home: false,
+            destination: None,
+        };
+        let plan = fs
+            .review_restore(
+                &scope,
+                &Transaction {
+                    action: PLAN,
+                    id: point.guid,
+                    path: "note".into(),
+                    mode: AS_COPY,
+                    ..Default::default()
+                },
+                [10; 16],
+                NOW,
+            )
+            .unwrap();
+        c.pending = Some((Box::new(plan), 1));
+        c.link = Some(([9; 16], 1));
+        c.recovery.as_mut().unwrap().touched = 1;
+        c.expire_recovery(120_000_000_000);
+        assert!(c.link.is_some() && c.pending.is_some());
+        c.expire_recovery(120_000_000_001);
+        assert!(c.link.is_none() && c.pending.is_none());
+        c.expire_recovery(300_000_000_000);
+        assert!(
+            fs.pool_mut()
+                .remove_snapshot(point, 7, [17; 16], NOW)
+                .is_err()
+        );
+        c.expire_recovery(300_000_000_001);
+        assert!(c.recovery.is_none());
+        fs.browse(anchor, &who, &q, &mut c.recovery).unwrap();
+        drop(c);
+        fs.pool_mut()
+            .remove_snapshot(point, 7, [17; 16], NOW)
+            .unwrap();
+    }
+
     #[test]
     fn history_children_pin_and_control_cannot_be_reopened() {
         let mut fs = fs();

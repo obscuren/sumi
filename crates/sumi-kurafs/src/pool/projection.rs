@@ -5,9 +5,15 @@ use crate::quota::Trial;
 
 impl<D: Disk> Pool<D> {
     pub(crate) fn trial(&mut self) -> Pool<Trial<'_>> {
+        self.view_with(Store::fork)
+    }
+    fn view_with<'a, T: Disk>(
+        &'a mut self,
+        f: impl FnOnce(&'a mut Store<D>) -> Store<T>,
+    ) -> Pool<T> {
         Pool {
             policy: self.policy.for_trial(),
-            store: self.store.fork(),
+            store: f(&mut self.store),
             cache: self.cache.clone(),
             chunk_tree: self.chunk_tree.clone(),
             pool_tree: self.pool_tree.clone(),
@@ -42,6 +48,23 @@ impl<D: Disk> Pool<D> {
     }
 }
 
+impl<D: Disk + Clone> Pool<D> {
+    /// Capture the accepted state for the duration of a single recovery
+    /// request. The caller must drop this view before resuming normal work.
+    /// No background work, purge, rewind shortening or unrelated writer is
+    /// allowed in that interval. Both new generations retain the base root.
+    /// The disk clone must point to the same serialized device.
+    pub fn recovery_read_view(&mut self) -> Result<Self, Error> {
+        self.writable()?;
+        if self.has_background_work() || self.ring.blind() || !self.store.space().held().is_empty()
+        {
+            return Err(Error::Busy);
+        }
+        let mut other = self.view_with(Store::reader);
+        other.mode = Mode::ReadOnly;
+        Ok(other)
+    }
+}
 impl Pool<Trial<'_>> {
     pub(crate) fn materialise(&mut self) -> Result<(), Error> {
         if self.uncommitted() {

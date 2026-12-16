@@ -1,6 +1,6 @@
 # Kura Stage 5 — implementation and verification plan
 
-**15 December 2026 · A–L verified · M.1 approved**
+**16 December 2026 · A–M implemented · Review follows**
 
 [Stage 5 design](../specs/2026-12-15-sumi-kura-stage5-design.md) ·
 [Roadmap](2026-12-15-sumi-kura-desktop-roadmap.md) ·
@@ -1120,7 +1120,7 @@ cargo test --locked --offline -p sumi-kurafs -p sumi-kurafs-serve -p xtask
 ```
 
 For the full OS regression, use the runner's automated accounts in a
-disposable checkout. Both commands skip all eight extended Kura tests.
+disposable checkout. Both commands skip all ten extended Kura tests after M.
 The OS regression invokes ordinary `cargo test` before the guest boots.
 
 ```sh
@@ -1160,8 +1160,14 @@ qualification. See the [formal design and terminal examples](../specs/2026-12-15
 and [M.1–M.7 implementation and acceptance plan](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
 
 - [x] M.1 reviewed. Proceed after K and L under the 16 December instruction.
-- [ ] Complete history, browser, file and folder transactions, scripting,
+- [x] Complete history, browser, file and folder transactions, scripting,
   fault injection, real terminal tests and operator guidance in M.2–M.7.
+The final M build passed 2,333 host tests and 457 kernel tests in
+the automated four-job run. The two terminal paths, dirty pre-image,
+pressure, fault injection, resource measurements and stopped-image
+checks have separate [M.7 evidence](2026-12-15-sumi-kura-stage5-m-restore-plan.md#evidence-by-criterion).
+The normal run excludes all ten extended engine tests.
+
 - [ ] Conduct the thorough KuraFS review after M and before Stage 6.
 
 **Stage 5 completion requires passing evidence for A–M.** The K proof and L mixed run passed. Scrub,

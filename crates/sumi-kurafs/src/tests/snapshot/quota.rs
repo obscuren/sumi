@@ -292,7 +292,7 @@ fn full_pool_recovery() {
         let mut p = Pool::format(SimDisk::new(mib << 20), &opts(0)).unwrap();
         let mut t = S;
         let (v, huge) = add(&mut p, 1, VolumeKind::File);
-        let (h, _) = add(&mut p, 2, VolumeKind::File);
+        let (h, live) = add(&mut p, 2, VolumeKind::File);
         let service = p
             .create_volume("service/accountd", [3; 16], VolumeKind::Service, ROOT, t)
             .unwrap();
@@ -307,6 +307,7 @@ fn full_pool_recovery() {
         for n in 10..42 {
             save(&mut p, h, n);
         }
+        p.write(h, live, 0, b"later", t).unwrap();
         for i in 0..192 {
             p.create(
                 v,
@@ -334,6 +335,25 @@ fn full_pool_recovery() {
         let refill = fill(&mut p, v, "again", BIG_BYTES, 8, &mut t);
         let tiny = fill(&mut p, v, "tiny", 0, 16, &mut t);
         assert!(p.write(v, probe, 0, &[5; BLOCK], t).is_err());
+        // Use the real, fragmented reserve ceiling. A failed interactive
+        // restore cannot drop the oldest point, trim the keep, or publish
+        // even its preparatory record to make room.
+        {
+            let history = p.snapshots(h).unwrap();
+            let first = history.first().unwrap().id;
+            let reader = p.open_snapshot(first).unwrap();
+            let q = super::recovery::job(&p, h, reader, live);
+            let before = p.disk_mut().writes();
+            let kept = p.kept_roots();
+            assert_eq!(p.restore(&q), Err(Error::NoSpace));
+            assert_eq!(p.disk_mut().writes(), before);
+            assert_eq!(p.kept_roots(), kept);
+            assert_eq!(p.snapshots(h).unwrap().len(), 32);
+            assert_eq!(p.recovery_result(q.op, q.uid, q.scope).unwrap(), None);
+            let mut out = [0; 5];
+            assert_eq!(p.read(h, live, 0, &mut out), Ok(5));
+            assert_eq!(&out, b"later");
+        }
         // Ordinary root, including root with a service inode, gets no bypass.
         assert_eq!(
             p.write(service, passwd, 0, &[4; BLOCK], t),

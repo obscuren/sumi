@@ -11,6 +11,10 @@ pub struct Display {
     pub binary: bool,
     pub next: u64,
 }
+/// Keep a literal backslash distinct from the notation for a control.
+pub fn name(s: &str) -> String {
+    safe(&s.replace('\\', "\\\\"))
+}
 pub fn safe(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -315,6 +319,12 @@ pub fn diff(a: &[u8], b: &[u8], (na, nb): (u64, u64), absent: bool) -> Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn terminal_names_distinguish_literal_escape_notation() {
+        assert_ne!(name("\n"), name(r"\u{a}"));
+        assert_ne!(name("\u{202e}"), name(r"\u{202e}"));
+        assert_eq!(name(r"one\two"), r"one\\two");
+    }
     #[test]
     fn hostile_and_binary() {
         let text = safe("f\u{1b}]52;x\u{07}\n\u{85}\u{202e}");

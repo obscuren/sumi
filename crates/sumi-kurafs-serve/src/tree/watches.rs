@@ -220,6 +220,9 @@ impl<D: Disk> Fs<D> {
     pub(crate) fn force_wrap(&mut self, key: u64) {
         self.watches.0.get_mut(&key).unwrap().seq = u64::MAX;
     }
+    pub fn retain_watches(&mut self, mut live: impl FnMut(u64) -> bool) {
+        self.watches.0.retain(|key, _| live(*key));
+    }
     pub fn unwatch(&mut self, key: u64) {
         self.watches.0.remove(&key);
     }

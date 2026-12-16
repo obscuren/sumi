@@ -379,6 +379,7 @@ name = "kurafstest"
 version = "0.1.0"
 dependencies = [
  "sumi-proto",
+ "sumi-recovery",
  "sumi-rt",
 ]
 

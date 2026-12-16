@@ -175,6 +175,13 @@ fn command_help_has_sections_and_fits_the_console() {
         Some("Usage: kura COMMAND [OPTIONS] [ARG]...")
     );
     let (commands, options) = rest.split_once("\n\nOptions:\n").unwrap();
+    for command in [
+        "restore PATH --list",
+        "restore PATH --from ID",
+        "restore PATH --result OP",
+    ] {
+        assert!(commands.contains(command));
+    }
     for (label, about) in specs::KURA.commands {
         assert!(
             commands
@@ -183,8 +190,17 @@ fn command_help_has_sections_and_fits_the_console() {
             "{label}"
         );
     }
-    assert!(options.lines().any(|line| line.starts_with("  --list ")));
-    assert!(options.lines().last().unwrap().starts_with("  --help "));
+    assert!(
+        options
+            .lines()
+            .any(|line| line.starts_with("  -f, --force "))
+    );
+    assert!(
+        options
+            .lines()
+            .any(|line| line.starts_with("      --list "))
+    );
+    assert!(options.lines().last().unwrap().starts_with("      --help "));
 }
 
 #[test]

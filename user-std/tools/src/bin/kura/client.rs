@@ -8,12 +8,13 @@ use sumi_proto::{
 use sumi_recovery::{
     Effect, Item, Member, Recovery, Walk,
     guest::{Connection, Review, connect},
-    text::{Display, timestamp},
+    text::{Display, name as display_name, timestamp},
 };
 type Api = Recovery<Connection>;
 fn status(s: Status) -> u8 {
     match s {
         p::NOT_FOUND => 3,
+        s if s == p::from_error(sumi_abi::Error::Busy) => 4,
         p::BUSY | p::EXISTS | p::NOT_EMPTY | p::NOT_DIR => 4,
         p::NO_SPACE => 5,
         p::UNSUPPORTED | p::CROSS_DEVICE => 6,
@@ -67,7 +68,7 @@ impl<W: Write> Output<W> {
                         quote(path),
                         quote(state)
                     ),
-                    format!("CURRENT  {human}  {path}"),
+                    format!("CURRENT  {human}  {}", display_name(path)),
                 )?;
             }
             if !found {
@@ -98,7 +99,7 @@ impl<W: Write> Output<W> {
                     m.number,
                     timestamp(m.time),
                     size(m.item),
-                    m.label
+                    display_name(&m.label)
                 ),
             )?;
         }
@@ -166,7 +167,7 @@ impl<W: Write> Output<W> {
                 self.row(
                     "entry",
                     format!(",\"path\":{}{}", quote(&name), meta(i)),
-                    format!("{name}  {}  {:o}", size(i), i.mode),
+                    format!("{}  {}  {:o}", display_name(&name), size(i), i.mode),
                 )?;
             }
             if page.next == 0 {
@@ -206,7 +207,7 @@ impl<W: Write> Output<W> {
             ),
             format!(
                 "{}   {exact} / {merge}",
-                if e.path.is_empty() { "." } else { &e.path }
+                display_name(if e.path.is_empty() { "." } else { &e.path })
             ),
         )
     }
@@ -264,17 +265,18 @@ impl<W: Write> Output<W> {
             UNCHANGED => "unchanged",
             _ => return Err(7),
         };
-        let mut human = format!("{state}  {}", r.destination);
+        let mut human = format!("{state}  {}", display_name(&r.destination));
         if r.phase != UNCHANGED {
             self.op = Some(r.op);
             human += &format!("  op {}", hex(r.op))
         }
         if r.undo != [0; 16] {
             human += &format!(
-                "  undo {}  #{}  {}",
+                "  undo {}  #{}  {}  manual charge {} bytes",
                 hex(r.undo),
                 r.number,
-                timestamp(Some(r.time))
+                timestamp((r.time != 0).then_some(r.time)),
+                r.charge
             )
         }
         if r.skipped != 0 {
@@ -309,7 +311,7 @@ impl<W: Write> Output<W> {
             } else {
                 r.skipped.to_string()
             },
-            number((!lookup).then_some(r.charge))
+            number(Some(r.charge))
         );
         self.row("outcome", fields, human)?;
         if r.phase == 1 {

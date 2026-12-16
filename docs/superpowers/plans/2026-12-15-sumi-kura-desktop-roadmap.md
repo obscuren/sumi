@@ -61,8 +61,9 @@ The greeter, physical power button and rescue path remain separate work.
 2. Complete [Stage 5](2026-12-15-sumi-kura-stage5-plan.md).
    A–L have verification records. The [operator guide](../../kura.md)
    describes [bounded purge](../specs/2026-12-15-sumi-kura-purge-recovery.md).
-   Proceed through
-   [interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md).
+   [Interactive file and folder recovery](2026-12-15-sumi-kura-stage5-m-restore-plan.md)
+   uses the shared `sumi-recovery` library. See its M.7 evidence before
+   changing the history, permissions, purge or publication code.
    Conduct the thorough KuraFS review after M and before Stage 6. Fresh
    development pools are acceptable until KuraFS v2.
 3. Complete **Kura Stage 6** — integrity checks, repair from a second

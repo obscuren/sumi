@@ -93,6 +93,8 @@ mod cloning;
 #[cfg(target_os = "sumi")]
 mod conn;
 mod decide;
+#[cfg(target_os = "sumi")]
+mod device;
 mod open;
 mod versions;
 
@@ -114,7 +116,7 @@ mod program {
         timer_set, wait_async,
     };
 
-    use crate::blk::{BlkDisk, Channel, open_blk0};
+    use crate::blk::{BlkDisk, open_blk0};
     use crate::conn::{self, Kurafsd};
     use crate::decide::{NoPool, TestArgs, no_pool, sync_status, test_args};
     use crate::open::OPENS_PER_APP;
@@ -147,7 +149,7 @@ mod program {
     const TEST_MARKER: [&str; 3] = ["state", "kurafsd", "test-exit"];
 
     /// The disk the pool is on: the Kura partition of `/dev/blk0`.
-    pub type PoolDisk = Partition<BlkDisk<Channel>>;
+    pub type PoolDisk = crate::device::Device;
 
     /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
     pub fn now() -> u64 {
@@ -202,7 +204,8 @@ mod program {
                 format!("pool: maintenance recovery refused: {e:?}"),
             ));
         }
-        Pool::open(part, Mode::ReadWrite).map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
+        Pool::open(PoolDisk::new(part), Mode::ReadWrite)
+            .map_err(|e| (NoPool::Open(e), format!("pool: {e:?}")))
     }
 
     /// The file at `path` below the root of volume `vol` of `fs`'s pool, if it is there (at
@@ -297,6 +300,11 @@ mod program {
                 .into_iter()
                 .chain(k.copies.deadline())
                 .chain(k.conns.values().filter_map(|c| {
+                    c.pending
+                        .as_ref()
+                        .map(|(_, t)| t.saturating_add(120_000_000_000))
+                }))
+                .chain(k.conns.values().filter_map(|c| {
                     c.recovery
                         .as_ref()
                         .map(|s| s.touched.saturating_add(300_000_000_000))
@@ -383,7 +391,14 @@ mod program {
     }
 
     /// One packet: the server's, or the timer's.
-    fn handle(k: &mut Kurafsd, server: &mut Server, cadence: &mut Cadence, packet: &Packet) {
+    fn handle(
+        k: &mut Kurafsd,
+        server: &mut Server,
+        cadence: &mut Cadence,
+        packet: &Packet,
+        own: Option<Handle>,
+    ) -> bool {
+        let mut stopping = false;
         match packet.key {
             KEY_TIMER => {
                 cadence.watched = false;
@@ -393,11 +408,33 @@ mod program {
                 server.dispatch(packet, k);
                 // Storage ends its request opened, served before any other packet.
                 k.adopt_storage(server);
+                if let Some(task) = k.recovery_task.take() {
+                    // A publication joins before a timer commit, STOP, or another
+                    // writer. Keep consuming normal read requests in the meantime.
+                    let port = cadence.port;
+                    k.run_recovery(task, server, |srv, reader| {
+                        match port_wait(port, deadline_after(1_000_000)) {
+                            Ok(p) if stop_asked(own, port, &p) => {
+                                stopping = true;
+                                return false;
+                            }
+                            Ok(p) if p.key == KEY_TIMER => {
+                                cadence.watched = false;
+                                cadence.armed = None;
+                            }
+                            Ok(p) if srv.owns(p.key) => srv.dispatch(&p, reader),
+                            Err(sumi_rt::Error::TimedOut) | Ok(_) => {}
+                            Err(_) => return false,
+                        }
+                        true
+                    });
+                }
                 k.wake_watches(server);
             }
             // The lifecycle channel's without a `STOP` (`stop_asked` watched it again).
             _ => {}
         }
+        stopping
     }
 
     /// The no-pool state (R96): serves its nodes with `conn::NoPool` until the port fails
@@ -545,6 +582,7 @@ mod program {
             let _ = debug_format(log, format_args!("cannot watch lifecycle: {e:?}"));
         }
         let mut k = Kurafsd {
+            recovery_task: None,
             log,
             fs,
             skel,
@@ -580,14 +618,17 @@ mod program {
             // A `STOP` ends the drain: nothing after it is read (module docs, 6).
             let mut stopping = stop_asked(own, port, &packet);
             if !stopping {
-                handle(&mut k, &mut server, &mut cadence, &packet);
+                stopping = handle(&mut k, &mut server, &mut cadence, &packet, own);
                 for _ in 0..DRAIN {
+                    if stopping || k.fs.pool().is_failed() {
+                        break;
+                    }
                     match port_wait(port, 0) {
                         Ok(p) if stop_asked(own, port, &p) => {
                             stopping = true;
                             break;
                         }
-                        Ok(p) => handle(&mut k, &mut server, &mut cadence, &p),
+                        Ok(p) => stopping = handle(&mut k, &mut server, &mut cadence, &p, own),
                         Err(_) => break,
                     }
                 }
@@ -598,12 +639,7 @@ mod program {
             let now_mono = clock_get();
             k.copies.expire(now_mono);
             for c in k.conns.values_mut() {
-                if c.recovery
-                    .as_ref()
-                    .is_some_and(|s| now_mono.saturating_sub(s.touched) >= 300_000_000_000)
-                {
-                    c.recovery = None;
-                }
+                c.expire_recovery(now_mono);
             }
             // The drain's commit: due by the policy, or asked for by a `SYNC` (which needs one
             // only if anything changed), shared by every `SYNC` drained.

@@ -12,7 +12,14 @@ pub struct RecoveryScope<'a> {
 }
 pub struct RestorePlan {
     pub report: Report,
-    request: Transaction,
+    request: [u8; 32],
+}
+fn request_digest(q: &Transaction) -> Result<[u8; 32], Status> {
+    // Bound the retained state of an abandoned plan independently of
+    // how many individual merge decisions the caller supplied.
+    let mut buffer = alloc::vec![0u8;WIRE];
+    let n = q.encode(&mut buffer)?;
+    Ok(binding(buffer.get(..n).ok_or(sumi_proto::BAD_MESSAGE)?))
 }
 struct Build<'a> {
     who: &'a Who,
@@ -57,7 +64,27 @@ fn copied(name: &str, folder: bool, when: &str, n: u16) -> String {
     };
     format!("{stem} (restored {when}){extra}{suffix}")
 }
+fn exclusive_name(
+    name: &str,
+    folder: bool,
+    when: &str,
+    mut exists: impl FnMut(&str) -> Result<bool, Status>,
+) -> Result<String, Status> {
+    for n in 1..=1000 {
+        let candidate = copied(name, folder, when, n);
+        path::check_name(&candidate)?;
+        if !exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(EXISTS)
+}
 fn result(report: &mut Report, r: ResultRow) -> Result<(), Status> {
+    report.charge = if r.undo == [0; 16] {
+        0
+    } else {
+        sumi_kurafs::quota::POINT_BYTES
+    };
     report.phase = r.phase;
     report.op = r.op;
     report.undo = r.undo;
@@ -295,19 +322,10 @@ impl<D: Disk> Fs<D> {
                 }
                 None => format!("snapshot {}", point.id.number),
             };
-            let mut candidate = None;
-            for i in 1..=1000 {
-                let n = copied(&name, saved.directory, &when, i);
-                path::check_name(&n)?;
-                if let Some(d) = live_parent
-                    && self.matches_live(d, &n, who)?.is_some()
-                {
-                    continue;
-                }
-                candidate = Some(n);
-                break;
-            }
-            name = candidate.ok_or(EXISTS)?;
+            name = exclusive_name(&name, saved.directory, &when, |n| match live_parent {
+                Some(d) => Ok(self.matches_live(d, n, who)?.is_some()),
+                None => Ok(false),
+            })?;
         }
         let dest = join(&ap, &join(destpath, &name));
         if v == sv
@@ -354,6 +372,7 @@ impl<D: Disk> Fs<D> {
         }
         if b.job.destructive() {
             self.allowed_home(&b)?;
+            b.bind(&self.pool.recovery_number(v).map_err(status)?.to_le_bytes());
         }
         b.job.intent = binding(&b.proof);
         b.report.digest = b.job.intent;
@@ -383,7 +402,7 @@ impl<D: Disk> Fs<D> {
         }
         Ok(RestorePlan {
             report,
-            request: q.clone(),
+            request: request_digest(q)?,
         })
     }
     pub fn execute_restore(
@@ -398,7 +417,7 @@ impl<D: Disk> Fs<D> {
         prior.op = [0; 16];
         prior.digest = [0; 32];
         if q.action != APPLY
-            || p.request != prior
+            || p.request != request_digest(&prior)?
             || p.report.op != q.op
             || p.report.digest != q.digest
             || (p.report.missing != 0 && q.flags & PARENTS == 0)
@@ -417,7 +436,6 @@ impl<D: Disk> Fs<D> {
         let r = self.pool.restore(&job).map_err(status)?;
         self.watch_detach(job.dest);
         result(&mut report, r)?;
-        report.charge = p.report.charge;
         Ok(report)
     }
     pub fn restore_result(
@@ -471,6 +489,20 @@ impl<D: Disk> Fs<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exclusive_naming_stops_at_the_bound_or_first_error() {
+        let mut probes = 0;
+        let full = exclusive_name("a.txt", false, "T", |_| {
+            probes += 1;
+            Ok(true)
+        });
+        assert_eq!(full, Err(EXISTS));
+        assert_eq!(probes, 1000);
+        let last = exclusive_name("a.txt", false, "T", |s| Ok(!s.ends_with(" 1000.txt"))).unwrap();
+        assert_eq!(last, "a (restored T) 1000.txt");
+        assert_eq!(exclusive_name("x", false, "T", |_| Err(IO)), Err(IO));
+        assert!(exclusive_name(&"x".repeat(255), false, "T", |_| Ok(false)).is_err());
+    }
     #[test]
     fn safe_names() {
         assert_eq!(

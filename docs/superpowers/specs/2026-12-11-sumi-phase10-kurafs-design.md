@@ -645,8 +645,9 @@ Open for the v2 talk (each changes what v2 builds):
 **`kura restore PATH`** moved from v2 to Stage 5 M by owner decision on
 15 December 2026. The [recovery design](2026-12-15-sumi-kura-stage5-m-restore-design.md)
 and [acceptance plan](../plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md)
-are under review. Browse accessible versions of files and folders, including
-deleted paths, through `.versions` and `VERSIONS`. Preview, compare and
+were approved on 16 December. Browse accessible versions of files and
+folders, including deleted paths, through `BROWSE` on the same saved
+trees as `.versions` and `VERSIONS`. Preview, compare and
 recover a copy by default. In-place replacement and folder merge require
 a guaranteed pre-image of the current data. An ordinary write alone cannot
 guarantee undo. Pool rewind remains a separate rescue operation.

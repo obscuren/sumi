@@ -39,7 +39,7 @@ purge protocol before destructive work. Stage 6 owns integrity reporting, scrub,
 repair and rescue boot. Stage 7 owns the updater, multiple pools and backup
 transport. The owner added interactive `kura restore PATH` to Stage 5 M
 on 15 December 2026. Its [separate design](2026-12-15-sumi-kura-stage5-m-restore-design.md)
-is awaiting review.
+was approved on 16 December. See the [operator guide](../../kura.md) for the delivered commands.
 
 ## 2. What must survive a crash
 
@@ -434,7 +434,7 @@ caller's home for `snap`.
 | `kura volume create`, `limit`, `reserve`, `remove` | `kura.volume`. Restrict create and remove to ordinary managed data volumes. Preserve system, home and service lifecycles. Require an empty, unpinned volume without snapshots or pending work to remove it. |
 | `kura clean PATH…` | `kura.clean` per path. Show resolved path, owner, size, scope and recursive count. Remove the approved live entry. Existing snapshots remain. Report partial success across paths. |
 | `kura clean --snapshots VOLUME [--before DATE]` | Same action bound to the exact eligible automatic IDs and exclusive UTC cutoff. No wildcards evaluated after approval. |
-| `kura restore PATH` (M, proposed) | Historical access at each component and ordinary caller writes. Copy by default. Refuse destructive actions without guaranteed undo. No admin grant. |
+| `kura restore PATH` (M) | Historical access at each component and ordinary caller writes. Copy by default. Refuse destructive actions without guaranteed undo. No admin grant. |
 | `kura purge --list DIR` and `kura purge [-f] PATH` | See §9. Limit listing to authorised historical entries. |
 
 For a privileged operation use `privd` with `group=admin password=yes

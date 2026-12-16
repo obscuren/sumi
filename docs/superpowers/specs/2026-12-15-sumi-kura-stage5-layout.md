@@ -4,11 +4,16 @@
 
 Read-only compatibility bit 128 introduces type 35, keyed by operation
 ID in the same low/high order as management results. Its low half is the
-reviewed generation. Unknown operations from earlier generations cannot
-execute. The 512 most recent results are retained. The value encodes
+reviewed generation. A fresh request requires a live connection-bound
+plan, the original caller and intent and a new check of the reviewed
+tree. Periodic sync is allowed between review and execution. Reject
+future generation numbers and ages of 512 commits or more. The 512
+most recent results are retained, so an evicted operation cannot run
+again. Commit is the tree generation, which may precede the successful
+ring slot number if a write to an earlier slot was skipped. The value encodes
 version (1 byte), phase (1), UID (4), scope digest (32), intent digest
 (32), commit (8), undo GUID (16), undo number (8), UTC ns (8) and the
-resolved, relative Kura destination, at most 914 bytes. Decode canonical
+resolved, relative UTF-8 Kura destination, at most 914 bytes. Decode canonical
 components, key, phase, bounds and undo pairing on load and on the
 independent walk. A receipt is private and grants no data access.
 
@@ -16,7 +21,8 @@ Phase 1 is the manual pre-image publication. It includes every accepted
 dirty write in that snapshot cut. Phases 2–4 mean copy, replacement
 and merge respectively. A destructive operation advances the same row
 in its second generation. A fresh copy has no prepared generation.
-Expired plans cannot execute. Restart never resumes an overwrite.
+A prepared or merged result must name its undo. A copy cannot name one.
+An exact restore of a missing path has no undo. Expired plans cannot execute. Restart never resumes an overwrite.
 Receipt eviction leaves the independent manual snapshot intact.
 
 No new staging tree is selectable. The normal commit walk owns all new

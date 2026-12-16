@@ -4,7 +4,7 @@ use super::*;
 mod plan;
 pub use plan::{RecoveryScope, RestorePlan};
 use sumi_proto::kura::recovery::*;
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HistoryPin {
     pub reader: SnapshotReader,
     pub path: String,
@@ -56,8 +56,10 @@ impl<D: Disk> Fs<D> {
             revision: self.pool.last_commit(),
             ..Found::default()
         };
-        if q.action == RELEASE {
+        if matches!(q.action, SELECT | RELEASE) {
             *pin = None;
+        }
+        if q.action == RELEASE {
             return Ok(out);
         }
         let prefix = self.entry_path(vol, dir, who)?;
@@ -168,11 +170,21 @@ impl<D: Disk> Fs<D> {
             READ if !item.directory => {
                 out.data = self.read(node, q.cursor, CHUNK)?;
             }
-            LIST if item.directory => {
+            LIST | NAVIGATE if item.directory => {
                 let (entries, next) = self.read_dir(node, who, q.cursor, 1024)?;
                 for (name, _) in entries {
-                    let n = self.child(node, &name, who)?;
-                    out.entries.push((name, self.recovery_stat(n, who, uuid)?));
+                    let child = self
+                        .child(node, &name, who)
+                        .and_then(|n| self.recovery_stat(n, who, uuid));
+                    // A directory can be readable even when some children
+                    // are private. Only the picker may filter. Comparisons
+                    // and plans always require a complete authorised tree.
+                    match child {
+                        Err(e) if q.action == NAVIGATE && (e == denied() || e == UNSUPPORTED) => {
+                            continue;
+                        }
+                        other => out.entries.push((name, other?)),
+                    }
                 }
                 out.next = next;
             }

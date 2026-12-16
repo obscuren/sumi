@@ -106,12 +106,17 @@ impl<T: Transport> Recovery<T> {
         Ok(true)
     }
     pub fn invalidate(&mut self) {
+        self.selected = None;
+        self.live = None;
         self.groups.clear();
         self.cursor = 0;
         self.revision = None;
         self.complete = false;
     }
     pub fn select(&mut self, id: Id) -> Result<Member> {
+        // Never keep a formerly selected version actionable if a new
+        // selection fails, even when both versions have identical bytes.
+        self.selected = None;
         let q = Browse {
             action: SELECT,
             id,
@@ -152,6 +157,10 @@ impl<T: Transport> Recovery<T> {
             Err(NOT_FOUND) if current => Ok(None),
             r => r?.live.map(Some).ok_or(BAD_MESSAGE),
         }
+    }
+    /// Picker-only listing. Never feed these filtered rows into a comparison.
+    pub fn readable_children(&mut self, path: &str, cursor: u64) -> Result<Found> {
+        self.part(NAVIGATE, path, false, cursor)
     }
     pub fn children(&mut self, path: &str, current: bool, cursor: u64) -> Result<Found> {
         self.part(LIST, path, current, cursor)
@@ -442,6 +451,50 @@ mod tests {
         assert_eq!(client.transport.reads, 2);
         client.cancel().unwrap();
         assert!(client.read("", false, 0).is_err());
+    }
+
+    #[test]
+    fn history_groups_respect_order_gaps_and_failed_reselection() {
+        struct Saves;
+        impl Transport for Saves {
+            fn exchange(&mut self, q: &Browse) -> Result<Found> {
+                if q.action == SELECT && q.id != [1; 16] {
+                    return Err(NOT_FOUND);
+                }
+                let index = q.cursor as usize;
+                let identity = [7, 7, 7, 8, 7][index];
+                Ok(Found {
+                    revision: 15,
+                    next: if index == 4 { 0 } else { q.cursor + 1 },
+                    saved: Some(Member {
+                        id: [index as u8 + 1; 16],
+                        item: Item {
+                            identity: [identity; 16],
+                            ..Default::default()
+                        },
+                        label: format!("save-{index}"),
+                        number: 10 - q.cursor,
+                        time: Some([10, 10, 20, 5, 8][index]),
+                        gap: index == 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            }
+        }
+        let mut client = Recovery::new(Source::new("gone").unwrap(), Saves);
+        while client.history().unwrap() {}
+        assert_eq!(
+            client.groups.iter().map(Vec::len).collect::<Vec<_>>(),
+            [2, 1, 1, 1]
+        );
+        assert_eq!(client.groups[0][1].number, 9);
+        assert_eq!(client.groups[1][0].label, "save-2");
+        assert_eq!(client.groups[2][0].item.identity, [8; 16]);
+        client.select([1; 16]).unwrap();
+        assert_eq!(client.select([2; 16]), Err(NOT_FOUND));
+        assert!(client.selected.is_none());
+        assert_eq!(client.read("", false, 0), Err(NOT_FOUND));
     }
 
     #[test]

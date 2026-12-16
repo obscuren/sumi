@@ -249,7 +249,7 @@ would lose information. Directory timestamps cannot prove tree equality.
 
 ## 4. Preview and comparison
 
-Read on demand. Propose windows of 64 KiB of text or 4 KiB of hex, with
+Read on demand. Use windows of 64 KiB of text or 4 KiB of hex, with
 offsets and explicit continuation. Show file length, kind, saved time,
 modification time and accessible mode. Treat NUL or invalid UTF-8 as
 binary, carrying incomplete UTF-8 across chunk boundaries. Hex includes
@@ -262,7 +262,7 @@ against an empty side with an explicit absence marker. Use colour for
 additions and deletions when supported. Keep `+`, `-` and headers in
 monochrome. No colour in pipes, JSON or when `NO_COLOR` is set.
 
-Propose 1 MiB and 20,000 lines per side, 2 million comparison steps, 2 MiB
+Limit comparison to 1 MiB and 20,000 lines per side, 2 million comparison steps, 2 MiB
 of rendered output and an 8 MiB client working budget. Use a linear-space
 algorithm with cancellation. Stop at the first bound. Report incomplete,
 offer ranged previews and never claim equality from a matching prefix.
@@ -284,7 +284,7 @@ back into a path resolver or shell.
 | Replace, present | Make the selected name contain exactly the saved hierarchy, bytes, lengths, holes and empty folders under the safe metadata policy. | Show every live-only path and every overwrite. Require a complete plan, confirmed undo and publication as one change. |
 | Merge | Add saved-only entries and recurse into common directories. Keep **all** live-only entries, irrespective of time. | Two directories are required. Preserve retained objects and their metadata. Protect the pre-merge tree, including for an additions-only merge. |
 
-**Names.** Use the saved time as shown, in `YYYY-MM-DD HH-MM` form.
+**Names.** Use the saved time in UTC, in `YYYY-MM-DD HH-MM` form.
 With no valid time use `snapshot NUMBER`. Insert ` (restored TIME)`
 before a regular file's last non-leading, non-trailing dot and extension.
 Treat `.profile` and folder names as whole names. On collision propose
@@ -336,7 +336,7 @@ generation or ctime. The immutable undo point retains the actual originals.
 
 ## 6. Guaranteed undo
 
-**Proposal for review.** Reuse a durable **manual snapshot of the
+Reuse a durable **manual snapshot of the
 destination home** immediately before a destructive operation. Restoring
 one subtree from it only changes that subtree. A home-wide retained cut
 can also hold unrelated blocks after later writes. Disclose that scope,
@@ -493,7 +493,7 @@ be admitted as a fresh retry. Receipt expiry never removes undo.
 
 ## 8. Shared API and service boundary
 
-Proposed `user-std/sumi-recovery` is a host-testable Rust library in
+`user-std/sumi-recovery` is a host-testable Rust library in
 the ordinary `sumi-std` workspace. Keep policy, typed results, comparison
 and request validation independent of the terminal. Files 10.6 consumes
 the same library. Only `kurafsd` and the engine decide what is allowed.
@@ -551,7 +551,7 @@ kura restore PATH --result OP [--json]
   stale-plan checks or any other refusal.
 - A script's `--yes` approves the specified policy against the state
   observed in that invocation. Rebuild and revalidate the plan within
-  it. A prior `--diff` is informational. Propose optional `--expect HASH`
+  it. A prior `--diff` is informational. Use optional `--expect HASH`
   on replace and merge for scripts that need to bind to the exact
   comparison from `--diff --json`. Return a hash for each applicable
   mode only for complete authorised plans. Reject any mismatch.
@@ -593,7 +593,7 @@ escaped presentation.
 | `outcome` | Operation ID if submitted, state, chosen destination, commit, undo ID, changes and skips. |
 | `end`, `error` | Completeness, optional comparison hashes, stable error code on failure and operation ID if issued. |
 
-Proposed exits are 0 for completed requests including an empty list or a
+The exit codes are 0 for completed requests including an empty list or a
 diff with changes, 2 for usage or missing consent, 3 for unavailable
 history or denied access without distinguishing hidden points, 4 for
 conflict, stale or busy, 5 for quota, space or undo refusal, 6 for an
@@ -603,11 +603,54 @@ incomplete comparison or unsupported operation, 7 for damage or I/O,
 A bounded preview with a continuation is valid. An incomplete diff is
 never a clean comparison.
 
-## 10. Review gate
+## 10. Implemented boundaries and review
 
-The [M plan](../plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md)
-defines the evidence required before release. Review the manual home
-snapshot and its charge, merge conflict policy, bounded single publication
-and scripting details before implementing them. M cannot relax K's
-maintenance checks. Existing commands remain
-as described in the operator guide until the relevant gates pass.
+The approved decisions above govern the implementation. These are the
+concrete limits and refinements from M.2–M.7.
+
+- The CLI and reusable `sumi-recovery` library use `BROWSE` (0x1125) and
+  `TRANSACT` (0x1126) on a live directory channel. The existing `VERSIONS`
+  and `.versions` interfaces remain available. History returns an explicit
+  member per step, including saves equal to live. The terminal fetches at
+  most eight members at a time near the end. Order follows cuts, independent
+  of label timestamps. `NAVIGATE` shows readable saved children. Strict
+  `LIST`, comparisons and recursive actions require the entire selected
+  tree to be accessible. Reads are synchronous and pinned, with no pending
+  preview reply that could be installed after a different selection.
+- One active pin per connection, eight per UID and 64 per service. Five
+  idle minutes release the pin. Pairings and pending approvals last two
+  minutes at most. A failed selection invalidates the old choice. Approval
+  also expires after 512 commits. A group sync within that interval
+  permits execution only if all reviewed identities and decisions still
+  match, including the proposed next undo number.
+- The undo publication includes accepted dirty writes. Before proceeding,
+  open the newly published pool through a **fresh read-only reader**.
+  Check the selected generation, prepared receipt and undo GUID. Recompute
+  the displaced tree digest from its saved metadata and bytes. A transient
+  failure here leaves the original destination and may leave the manual
+  point. Never use the writer's cached copy as durability evidence.
+- The service owns one writer. A scoped worker builds the plan or handles
+  publication. During it the server services ordinary reads on a frozen
+  view of the accepted state with repairs disabled. No writer, new saved
+  handles, maintenance or management operations enter during this window.
+  Such requests can return busy. Close remains live. The service joins
+  before returning a result or stopping. Successful publication ends
+  directory watches on that volume, requiring clients to register again.
+- Each service inventory is limited to 2 MiB. A transaction has at most
+  4,096 create/remove actions, 8 MiB of **copied payload** and 16 MiB
+  of displaced file lengths. These limits are distinct from the service's
+  total heap. Dry-run allocation and normal quota accounting must admit
+  both commits. No partial staging is visible. The server may reject a
+  smaller tree due to metadata, path, comparison, quota or reserve costs.
+  A browser review shows logical data bytes and the initial manual charge.
+  A whole-home cut can retain more blocks as other files change.
+- New objects have the ordinary caller's identity and private modes
+  (0600 or 0700), including recovery from an undo point. Saved metadata
+  remains available on that point. A restore receipt proves the operation's
+  outcome at its tree generation. Explicit removal or a later authorised
+  purge can invalidate the saved GUID. A receipt never pins the content,
+  grants ownership, or guarantees that a name still exists.
+
+See the [disk layout](2026-12-15-sumi-kura-stage5-layout.md),
+[operator guide](../../kura.md) and
+[qualification record](../plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md#acceptance-criteria).

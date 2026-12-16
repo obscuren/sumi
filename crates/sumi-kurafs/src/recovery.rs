@@ -34,7 +34,8 @@ pub struct ResultRow {
     pub name: Vec<u8>,
 }
 fn valid_location(name: &[u8]) -> bool {
-    name.len() <= crate::format::VALUE_MAX - 110
+    core::str::from_utf8(name).is_ok()
+        && name.len() <= crate::format::VALUE_MAX - 110
         && name
             .split(|&b| b == b'/')
             .all(|c| crate::dir::check_name(c).is_ok() && c != b".versions")
@@ -76,7 +77,7 @@ impl ResultRow {
             || r.scope == [0; 32]
             || r.intent == [0; 32]
             || (r.number == 0) != (r.undo == [0; 16])
-            || r.phase == PREPARED && r.number == 0
+            || matches!(r.phase, PREPARED | MERGE) && r.number == 0
             || r.phase == COPY && r.number != 0
             || !valid_location(name)
         {
@@ -148,6 +149,10 @@ impl Job {
     }
 }
 impl<D: Disk> Pool<D> {
+    /// Number to bind to the proposed manual undo point.
+    pub fn recovery_number(&self, v: VolId) -> Result<u64, Error> {
+        self.vol(v)?.snapshot_number()
+    }
     pub fn recovery_result(
         &self,
         op: Id,
@@ -208,7 +213,12 @@ impl<D: Disk> Pool<D> {
         self.writable()?;
         self.saved_view(&q.source)?;
         let k = binding_key(TY_RECOVERY, q.op);
-        if k.obj != self.last
+        // A harmless group sync can happen during confirmation. Permit
+        // a bounded gap, always followed by the full fresh projection. An
+        // evicted operation necessarily predates at least KEEP publications.
+        if k.obj == 0
+            || k.obj > self.last
+            || self.last - k.obj >= KEEP as u64
             || k.off == 0
             || self.history.records.recoveries.contains_key(&q.op)
             || self.ring.blind()
@@ -302,8 +312,23 @@ impl<D: Disk> Pool<D> {
             {
                 return Err(Error::Invalid);
             }
-            let rd = self.open_snapshot(*saved.members.first().ok_or(Error::Invalid)?)?;
-            if self.preimage(q, Some(&rd))? != before {
+            // The writer's node cache can still contain the original dirty
+            // leaf, including all bytes of an inline file. Require that a
+            // fresh reader can find the receipt and undo without that cache.
+            let commit = self.last_commit();
+            let disk: &mut dyn Disk = self.store.disk_mut();
+            let mut cold = Pool::open(disk, Mode::ReadOnly).map_err(|why| match why {
+                OpenError::Disk(e) => Error::Disk(e),
+                OpenError::Damaged(d) => Error::Damaged(d),
+                _ => Error::Invalid,
+            })?;
+            if cold.last_commit() != commit
+                || cold.recovery_result(q.op, q.uid, q.scope)?.as_ref() != Some(&row)
+            {
+                return Err(Error::Invalid);
+            }
+            let rd = cold.open_snapshot(*saved.members.first().ok_or(Error::Invalid)?)?;
+            if cold.preimage(q, Some(&rd))? != before {
                 return Err(Error::Invalid);
             }
         }
@@ -506,5 +531,50 @@ impl<D: Disk> Pool<D> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn receipt_refuses_damaged_phase_id_scope_and_destination() {
+        let mut op = [4; 16];
+        op[..8].copy_from_slice(&12u64.to_le_bytes());
+        let k = binding_key(TY_RECOVERY, op);
+        let row = ResultRow {
+            op,
+            uid: 501,
+            scope: [2; 32],
+            intent: [3; 32],
+            phase: MERGE,
+            commit: 14,
+            number: 2,
+            utc: 1,
+            undo: [1; 16],
+            name: b"home/test/a".to_vec(),
+        };
+        let bytes = row.bytes();
+        assert_eq!(ResultRow::parse(k, &bytes, 14).unwrap(), row);
+        for len in 0..=110 {
+            assert!(ResultRow::parse(k, &bytes[..len], 14).is_err())
+        }
+        assert!(ResultRow::parse(k, &bytes, 13).is_err());
+        for range in [0..1, 1..2, 6..38, 38..70, 70..78, 78..94, 94..102, 78..102] {
+            let mut torn = bytes.clone();
+            torn[range.clone()].fill(0);
+            assert!(ResultRow::parse(k, &torn, 14).is_err(), "{range:?}");
+        }
+        for name in [
+            b"/abs".as_slice(),
+            b"a//b",
+            b"a/../b",
+            b".versions/target",
+            b"bad/\xff",
+        ] {
+            let mut torn = bytes[..110].to_vec();
+            torn.extend_from_slice(name);
+            assert!(ResultRow::parse(k, &torn, 14).is_err(), "{name:?}");
+        }
     }
 }
