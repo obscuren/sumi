@@ -155,7 +155,8 @@ impl Popup {
         if x < r.x || y < r.y || x >= r.x + r.w as i32 || y >= r.y + r.h as i32 {
             return None;
         }
-        Some(start + (y - r.y) as usize / ROW as usize)
+        let index = start + (y - r.y) as usize / ROW as usize;
+        (index < self.level().items.len()).then_some(index)
     }
     pub(crate) fn paint(
         &self,

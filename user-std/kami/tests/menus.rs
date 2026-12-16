@@ -237,3 +237,22 @@ fn editing_history_and_outside_click_are_local_to_the_window() -> kami::Result<(
     assert_eq!(scene.focused(), Some(id));
     Ok(())
 }
+
+#[test]
+fn blank_strip_below_scrolled_menu_dismisses_without_selecting() -> kami::Result<()> {
+    let model = State::new("Hello".to_owned());
+    let mut scene = Scene::new(move |_| TextEditor::new(model.binding()).key(8));
+    scene.update(320, 100, 1)?;
+    let id = scene.id(8).unwrap();
+    scene.focus(id)?;
+    scene.key(0x65, 0, false);
+    scene.menu_key(MenuKey::End).unwrap();
+    let rows = scene.menu_rows();
+    assert!(rows.len() > 4 && rows.last().unwrap().focused);
+    // Four 24-pixel rows leave four blank pixels below the final command.
+    scene.pointer(120, 98, false, true)?;
+    scene.pointer(120, 98, false, false)?;
+    assert!(scene.menu_rows().is_empty());
+    assert_eq!(scene.selection(id), None);
+    Ok(())
+}
