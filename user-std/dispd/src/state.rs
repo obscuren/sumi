@@ -279,8 +279,8 @@ pub struct State {
     startup: startup::Startup,
     consent: Option<Consent>,
     front: u8,
-    /// The user has pressed a switch key: screen 1 attaching no longer comes forward (R97).
-    user_switched: bool,
+    /// A switch key or shutdown disabled automatic console 1 selection (R97).
+    suppress_auto_switch: bool,
     mods: Modifiers,
     /// Keys held: the screen that got the press, or `None` if no screen did (one of
     /// `dispd`'s own keys, or a key whose screen was switched away from and got its release).
@@ -309,7 +309,7 @@ impl State {
             startup: Default::default(),
             consent: None,
             front: LOG_SCREEN,
-            user_switched: false,
+            suppress_auto_switch: false,
             mods: Modifiers::default(),
             held: BTreeMap::new(),
             blocked_keys: Default::default(),
@@ -417,7 +417,7 @@ impl State {
     /// screen or `conn` is a screen already. A screen attached while in front gets `Front`
     /// (once the program has the reply: the caller writes the reply before carrying out
     /// [`State::take`]'s actions). Screen 1 attaching is then shown, as a switch shows it,
-    /// unless the user has switched since `dispd` started (R97).
+    /// unless a user switch, shutdown or foreground prompt prevents it (R97).
     pub fn attach(&mut self, conn: u64, n: u8, ticket: Ticket) -> Status {
         if !screen::valid_screen(n) {
             return NOT_FOUND;
@@ -433,6 +433,9 @@ impl State {
             conn: Some(conn),
             ticket,
             check: in_front && self.config.log_frames,
+            // A zero-ticket prompt belongs to the foreground slot, even
+            // when the log producer has not yet attached to that slot.
+            boxes: core::mem::take(&mut self.screens[i].boxes),
             ..Screen::default()
         };
         if in_front {
@@ -440,7 +443,11 @@ impl State {
                 conn,
                 event: Event::Front,
             });
-        } else if n == 1 && self.front == LOG_SCREEN && !self.user_switched {
+        } else if n == 1
+            && self.front == LOG_SCREEN
+            && !self.suppress_auto_switch
+            && !self.boxed(self.front)
+        {
             self.switch(1, self.last_ns);
         }
         OK
@@ -586,7 +593,7 @@ impl State {
                     self.hold(e.code, None);
                     match own {
                         Own::Switch(n) => {
-                            self.user_switched = true;
+                            self.suppress_auto_switch = true;
                             self.cancel_start();
                             self.switch(n, e.time_ns)
                         }
@@ -606,7 +613,7 @@ impl State {
                 {
                     self.hold(e.code, None);
                     self.cancel_start();
-                    self.user_switched = true;
+                    self.suppress_auto_switch = true;
                     self.switch(12, e.time_ns);
                     self.out.push(Action::Log("boot log selected".into()));
                     return;
@@ -727,10 +734,15 @@ impl State {
         }
     }
 
-    /// Shows screen `n` (see the module docs).
+    /// The shutdown log takes priority even when already selected
+    /// underneath a splash. A late registration may not reclaim it.
     pub fn going_down(&mut self, now: u64) {
+        self.suppress_auto_switch = true;
+        self.cancel_start();
         self.switch(LOG_SCREEN, now);
     }
+
+    /// Shows screen `n` (see the module docs).
     fn switch(&mut self, n: u8, time_ns: u64) {
         if n == self.front || slot(n).is_none() || (n == DESKTOP && !self.has_desktop()) {
             return;
@@ -895,7 +907,24 @@ impl State {
     /// damage (copied for the screen in front, `Shown` for every screen that sent some).
     /// Consecutive inputs for one screen go in one `Input` of at most 64 events.
     pub fn take(&mut self) -> Vec<Action> {
-        let hidden = self.row_hidden();
+        self.take_for_display(false)
+    }
+
+    /// The splash must yield to any trusted foreground interaction.
+    pub fn splash_visible(&self) -> bool {
+        self.start_deadline().is_some()
+            && self.front != DESKTOP
+            && !self.stopping()
+            && !self.boxed(self.front)
+            && !self.reviewing()
+    }
+
+    /// The splash covers the log, but its producer still needs Shown to
+    /// return its buffer. On cancellation the display restores the whole
+    /// latest console. Keep the diagnostic copy for a pending pixel check.
+    pub fn take_for_display(&mut self, splash: bool) -> Vec<Action> {
+        let covered = splash && self.front == LOG_SCREEN && self.splash_visible();
+        let hidden = covered || self.row_hidden();
         let mut out: Vec<Action> = Vec::with_capacity(self.out.len());
         for action in self.out.drain(..) {
             if hidden && action == Action::Row {
@@ -954,7 +983,7 @@ impl State {
             let Some(conn) = screen.conn else { continue };
             // A borrowed screen's own damage is answered, never copied: its buffer waits.
             if n == self.front && screen.borrow.is_none() {
-                if !rects.is_empty() {
+                if !rects.is_empty() && (!covered || due) {
                     out.push(Action::Copy { screen: n, rects });
                 }
                 if due {

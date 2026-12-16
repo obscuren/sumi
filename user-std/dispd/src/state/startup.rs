@@ -57,7 +57,9 @@ impl State {
             self.cancel_start();
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if !self.has_desktop() {
+        // The admin box owns keyboard input. Registration can finish
+        // in the same drain as the prompt, before its first draw.
+        if !self.has_desktop() || self.boxed(self.front) {
             return Ok(false);
         }
         self.cancel_start();

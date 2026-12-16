@@ -29,7 +29,7 @@ pub(super) fn run(
         format: if info.red_shift == 16 { BGRX } else { RGBX },
     };
     let backend = match output {
-        Output::Linear => None,
+        Output::Linear { .. } => None,
         Output::Virtio {
             channel: Some(ch),
             pixels,

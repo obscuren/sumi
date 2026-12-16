@@ -175,6 +175,95 @@ fn boxes_queue() {
     assert_eq!(s.prompt(999, &ticket(3), asked("one more")), BUSY);
 }
 
+#[test]
+fn first_log_attachment_preserves_a_pending_zero_ticket_prompt() {
+    let mut s = state(false);
+    s.supervise_desktop(true, 0);
+    assert!(s.take_start());
+    assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+    chord(&mut s, &[KEY_A]);
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
+    assert_eq!(typed(&s, LOG_SCREEN), Some(1));
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(1), Ok(false));
+    assert_eq!(s.front(), LOG_SCREEN);
+    assert_eq!(s.mark(LOG_SCREEN), Mark::Admin);
+    assert!(box_last(&s.take_for_display(true), LOG_SCREEN));
+    chord(&mut s, &[KEY_B]);
+    chord(&mut s, &[ENTER]);
+    assert_eq!(
+        answers(&s.take_for_display(true)),
+        [(7, Some(b"ab".to_vec()))]
+    );
+    assert_eq!(s.poll_start(2), Ok(true));
+}
+
+#[test]
+fn automatic_startup_never_redirects_admin_input() {
+    for case in 0..3 {
+        let mut s = state(false);
+        s.supervise_desktop(true, 0);
+        assert!(s.take_start());
+        let deadline = s.start_deadline().unwrap();
+        assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
+        // All three events may be in the same drain, before any draw.
+        assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+        assert_eq!(s.attach(101, 1, ticket(1)), OK);
+        assert_eq!(s.front(), LOG_SCREEN);
+        s.register_desktop().unwrap();
+        assert_eq!(s.poll_start(1), Ok(false));
+        assert_eq!(s.front(), LOG_SCREEN);
+        chord(&mut s, &[KEY_A]);
+        assert_eq!(typed(&s, LOG_SCREEN), Some(1));
+        match case {
+            0 => {
+                s.prompt_gone(7);
+                assert_eq!(s.poll_start(2), Ok(true));
+                assert_eq!(s.front(), DESKTOP);
+            }
+            1 => {
+                chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+                assert_eq!(s.poll_start(2), Ok(false));
+                assert_eq!(s.front(), 1);
+            }
+            _ => {
+                assert!(s.poll_start(deadline).is_err());
+                s.prompt_gone(7);
+                assert_eq!(s.poll_start(deadline + 1), Ok(false));
+                assert_eq!(s.front(), LOG_SCREEN);
+            }
+        }
+    }
+}
+
+#[test]
+fn splash_keeps_the_admin_box_above_fresh_log_damage() {
+    let mut s = state(false);
+    s.supervise_desktop(true, 0);
+    assert!(s.take_start());
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
+    s.take_for_display(true);
+    assert!(s.splash_visible());
+
+    // A zero ticket targets the screen in front, even during startup.
+    assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+    assert!(!s.splash_visible());
+    assert!(box_last(&s.take_for_display(true), LOG_SCREEN));
+    s.damage(112, &[s.whole()]);
+    let actions = s.take_for_display(true);
+    assert!(sent(&actions, 112, &Event::Shown));
+    assert!(actions.contains(&Action::Copy {
+        screen: LOG_SCREEN,
+        rects: vec![s.whole()],
+    }));
+    assert_eq!(s.mark(LOG_SCREEN), Mark::Admin);
+    assert!(box_last(&actions, LOG_SCREEN), "{actions:?}");
+
+    s.prompt_gone(7);
+    assert!(s.splash_visible());
+}
+
 /// Over a borrowed screen the box brings the status row back (with `■ admin`) and is drawn
 /// after every present; when it goes, the picture is shown again and the row hidden.
 #[test]

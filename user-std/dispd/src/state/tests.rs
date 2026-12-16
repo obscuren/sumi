@@ -569,6 +569,58 @@ fn first_f6_requests_once_and_never_steals_a_console_on_restart() {
 }
 
 #[test]
+fn splash_acknowledges_the_log_without_repainting_over_it() {
+    let mut s = state(true);
+    s.supervise_desktop(true, 0);
+    assert!(s.take_start());
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
+    s.damage(112, &[s.whole()]);
+    let first = s.take_for_display(true);
+    assert!(first.iter().any(|a| matches!(a, Action::Copy { .. })));
+    assert!(first.contains(&Action::Check { screen: LOG_SCREEN }));
+    assert!(sent(&first, 112, &Event::Shown));
+    for count in 1..=1024 {
+        s.unseen(112, count);
+        s.damage(112, &[s.whole()]);
+        let actions = s.take_for_display(true);
+        assert!(sent(&actions, 112, &Event::Shown));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Copy { .. } | Action::Row))
+        );
+    }
+    // A non-splash launch and a cancelled splash both show fresh damage.
+    for splash in [false, true] {
+        if splash {
+            s.cancel_start();
+        }
+        s.damage(112, &[s.whole()]);
+        assert!(
+            s.take_for_display(splash)
+                .iter()
+                .any(|a| matches!(a, Action::Copy { .. }))
+        );
+    }
+}
+
+#[test]
+fn shutdown_during_a_splash_keeps_the_log_despite_late_registration() {
+    let mut s = state(false);
+    s.supervise_desktop(true, 0);
+    assert!(s.take_start());
+    assert!(s.splash_visible());
+    s.going_down(1);
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), LOG_SCREEN);
+    assert!(!s.splash_visible());
+    assert_eq!(s.start_deadline(), None);
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(2), Ok(false));
+    assert_eq!(s.front(), LOG_SCREEN);
+}
+
+#[test]
 fn boot_deadline_escape_disconnect_and_function_keys_cancel_foregrounding() {
     for case in 0..5 {
         let mut s = attached(false);

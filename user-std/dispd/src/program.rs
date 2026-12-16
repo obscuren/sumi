@@ -440,14 +440,14 @@ impl Display {
     }
 
     /// Carries out what the state asks, in order.
-    fn act(&mut self, server: &Server) {
+    fn act(&mut self, server: &Server, splash: bool) {
         let (w, h) = (self.width, self.height);
         let stride = self.info.stride as usize;
         let mut buf = vec![0u8; 2048];
         let borrows = &self.borrows;
         self.outbox
             .retry(&mut |c, e| write_event(server, borrows, &mut buf, c, e));
-        for action in self.state.take() {
+        for action in self.state.take_for_display(splash) {
             match action {
                 Action::Send { conn, event } => {
                     let borrows = &self.borrows;
@@ -1012,6 +1012,7 @@ fn run() -> u8 {
     let first = splash.or_else(|| boot.take("desk-boot"));
     let mut progress = splash;
     let mut counts = (0, 0);
+    let mut drawn = None;
     let mut startup = first.or_else(|| boot.take("desk-f6"));
     if startup.is_some() {
         d.state.supervise_desktop(first.is_some(), clock_get());
@@ -1045,8 +1046,17 @@ fn run() -> u8 {
                     );
                 }
             }
-            if d.state.start_deadline().is_some() {
-                d.boot_screen(counts);
+            if d.state.splash_visible() {
+                // A port wake is not damage. In particular, waiting for the
+                // system volume can take thousands of IPC turns. Redraw if
+                // another writer dirtied the backing or progress changed.
+                if drawn != Some(counts) || d.output.needs_restore() {
+                    d.boot_screen(counts);
+                    drawn = Some(counts);
+                }
+            } else if d.state.start_deadline().is_some() {
+                // A foreground prompt takes precedence over boot progress.
+                drawn = None;
             } else {
                 close(&[h]);
                 progress = None;
@@ -1101,7 +1111,7 @@ fn run() -> u8 {
             Err(_) => d.say(format_args!("desktop startup timed out")),
             _ => {}
         }
-        d.act(&server);
+        d.act(&server, progress.is_some());
         let attached = d.state.has_desktop();
         d.pump_seat();
         if d.state.protected() && d.state.front() == dispd::state::DESKTOP {
@@ -1111,7 +1121,7 @@ fn run() -> u8 {
         }
         // A failed send can restore the console without another wake.
         if attached && !d.state.has_desktop() {
-            d.act(&server);
+            d.act(&server, progress.is_some());
         }
     }
 }

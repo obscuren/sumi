@@ -11,7 +11,9 @@ use sumi_proto::{
 use sumi_rt::{SIG_PEER_CLOSED, SIG_READABLE};
 
 pub(super) enum Output {
-    Linear,
+    Linear {
+        dirty: bool,
+    },
     Virtio {
         mode: Mode,
         pixels: Handle,
@@ -107,7 +109,7 @@ impl Output {
         linear: &'static mut [u32],
     ) -> Result<(Self, &'static mut [u32]), Error> {
         if !std::env::args().any(|a| a == "virtio-gpu") {
-            return Ok((Self::Linear, linear));
+            return Ok((Self::Linear { dirty: false }, linear));
         }
         let mode = Mode {
             width: info.width,
@@ -150,13 +152,24 @@ impl Output {
             fb,
         ))
     }
+    /// Did another writer touch the image since the last flush? Direct
+    /// scanout only needs a dirty bit, buffered scanout has a rectangle.
+    pub fn needs_restore(&self) -> bool {
+        match self {
+            Self::Linear { dirty } => *dirty,
+            Self::Virtio { damage, .. } => damage.is_some(),
+        }
+    }
+
     pub fn full(&mut self) {
-        if let Self::Virtio { mode, damage, .. } = self {
-            *damage = Some(mode.full())
+        match self {
+            Self::Linear { dirty } => *dirty = true,
+            Self::Virtio { mode, damage, .. } => *damage = Some(mode.full()),
         }
     }
     pub fn damage(&mut self, r: Rect) {
         let Self::Virtio { mode, damage, .. } = self else {
+            self.full();
             return;
         };
         if !mode.contains(r) {
@@ -195,6 +208,9 @@ impl Output {
             damage,
         } = self
         else {
+            if let Self::Linear { dirty } = self {
+                *dirty = false;
+            }
             return WAIT_FOREVER;
         };
         let now = clock_get();
