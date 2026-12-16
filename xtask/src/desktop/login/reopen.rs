@@ -79,9 +79,11 @@ pub(super) fn check(
                 "size=632x738"
             },
         },
+        // The snapped window can cover the normal one before its first
+        // presentation. Require both mappings before switching between them.
         Await {
             tag: "windowd",
-            text: "size=720x440",
+            text: "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
         },
         Pause(900),
         Within(6),
@@ -91,6 +93,12 @@ pub(super) fn check(
         },
         Monitor(&image),
         Monitor("sendkey meta_l-tab"),
+        // Await also remembers a normal frame shown before the switch.
+        Within(6),
+        Await {
+            tag: "windowd",
+            text: "size=720x440",
+        },
         Pause(650),
         Within(6),
         Screendump {

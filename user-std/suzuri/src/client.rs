@@ -292,8 +292,7 @@ fn arm(h: Handle, port: Handle, key: u64) -> Result<(), Error> {
 }
 
 pub fn run() -> Result<(), Error> {
-    let (mut connection, mut start) =
-        Connection::start(take("application")?, 0, deadline_after(WAIT))?;
+    let (mut connection, start) = Connection::start(take("application")?, 0, deadline_after(WAIT))?;
     let mut clip = Clipboard::new(start.generation)?;
     let program = std::env::var("SUMI_TERMINAL_PROGRAM").ok();
     let title = match program.as_deref() {
@@ -304,7 +303,7 @@ pub fn run() -> Result<(), Error> {
     let mut win =
         Window::connect_ordered(Handle(take("window")?.into_raw_handle()), title, 720, 440)
             .map_err(bad)?;
-    start.window = win.identity().1;
+    let start = super::window_launch(start, win.identity());
     let mut app = Dispatcher::<()>::new(start);
     while let Some(e) = app.poll() {
         app.default_action(&e)

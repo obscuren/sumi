@@ -51,33 +51,30 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
         crate::desktop_memory::Memory::Low => 2,
         crate::desktop_memory::Memory::EightGiB => 5,
     };
-    for _ in 1..capacity {
-        steps.extend(start);
+    // Every existing terminal can redraw at 720×440. A repaint must not
+    // trigger another shortcut before the new client has its own mapping.
+    // Only the first terminal has no sibling that can supply this repaint.
+    const MAPPED: [&str; 4] = [
+        "capacity peak Usage { roots: 2, children: 0, mapped: 2,",
+        "capacity peak Usage { roots: 3, children: 0, mapped: 3,",
+        "capacity peak Usage { roots: 4, children: 0, mapped: 4,",
+        "capacity peak Usage { roots: 5, children: 0, mapped: 5,",
+    ];
+    steps.extend(start);
+    for count in 2..=capacity {
+        steps.extend([
+            Monitor("sendkey meta_l-ret"),
+            Within(12),
+            frame(MAPPED[count - 2]),
+        ]);
+        if count == capacity {
+            steps.extend([frame("client frame 1 pid"), Pause(700)]);
+        } else {
+            steps.extend([frame("size=720x440 serial=1"), Pause(460)]);
+        }
     }
-    steps.extend([
-        Monitor("sendkey meta_l-ret"),
-        frame("client frame 1 pid"),
-        Pause(700),
-        Forbid {
-            tag: "windowd",
-            text: "client frame 1 pid",
-        },
-        Forbid {
-            tag: "windowd",
-            text: "retired launch",
-        },
-        Monitor("sendkey meta_l-ret"),
-        Pause(850),
-        Allow {
-            tag: "windowd",
-            text: "retired launch",
-        },
-        Allow {
-            tag: "windowd",
-            text: "client frame 1 pid",
-        },
-    ]);
-    for _ in 1..capacity {
+    overflow(&mut steps);
+    for _ in 2..capacity {
         steps.extend(close);
     }
     steps.extend([
@@ -92,6 +89,10 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
         Pause(380),
     ]);
     steps.extend(close);
+    steps.push(frame(concat!(
+        "capacity drained Usage { roots: 0, children: 0, mapped: 0, ",
+        "handles: 0, queued: 0, pixels: 0, buffer_pages: 0, copy_pages: 0 }",
+    )));
     // Cold idle is 1721/1740 pages. Leave room for retained glyphs and
     // broker collections, well below a surviving terminal's footprint.
     steps.extend([
@@ -115,4 +116,64 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
         Pause(340),
     ]);
     steps
+}
+
+fn overflow(steps: &mut Vec<qemu::Step<'static>>) {
+    steps.extend([
+        Forbid {
+            tag: "windowd",
+            text: "client frame 1 pid",
+        },
+        Forbid {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Monitor("sendkey meta_l-ret"),
+        Pause(850),
+        // A pause delays the next key but consumes no serial output. Keep
+        // both guards open through an edit before allowing the first exit.
+        Type("exit"),
+        Within(12),
+        Expect {
+            tag: "windowd",
+            text: "edit_to_shown=",
+        },
+        Allow {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Type("\n"),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(450),
+        Allow {
+            tag: "windowd",
+            text: "client frame 1 pid",
+        },
+    ]);
+}
+
+#[test]
+fn overflow_guards_stay_active_until_a_surviving_terminal_answers() {
+    let mut steps = Vec::new();
+    overflow(&mut steps);
+    // The live runner consumes timing directives without feeding serial lines.
+    steps.retain(|step| !matches!(step, Pause(_) | Within(_)));
+    let edited = "  1.100 windowd client frame 9 pid 61 edit_to_shown=140us";
+    let retired = "  1.200 windowd retired launch 26";
+    for unexpected in ["  1.050 windowd client frame 1 pid 65", retired] {
+        assert!(qemu::replay(&steps, &[], &[unexpected, edited, retired]).is_err());
+    }
+    assert!(
+        qemu::replay(
+            &steps,
+            &[],
+            &[edited, "  1.150 windowd client frame 1 pid 65", retired]
+        )
+        .is_err()
+    );
+    assert_eq!(qemu::replay(&steps, &[], &[edited]), Ok(false));
+    assert_eq!(qemu::replay(&steps, &[], &[edited, retired]), Ok(true));
 }
