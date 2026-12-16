@@ -262,6 +262,30 @@ remaining adversarial cases belong to M.6 and M.7.
 and verify the outcome. A failed parse, comparison or consent check never
 creates a file, parent, snapshot or operation record.
 
+**16 December 2026 · verification**
+
+The restore grammar is isolated ahead of generic argument parsing so it
+can reject duplicate and foreign flags before opening the namespace.
+Tests live with the parser. Host recovery, tools library and kura suites
+passed (4 + 8 + 8). Strict host Clippy passed. The Sumi build and
+separate disposable login runs exercised the following paths.
+
+* Read a GUID from a Fude pipeline. Preview saved text, emit a unified
+  diff and parse all six records using an independent JSON reader. Copy
+  to a new name, replace and read the changed bytes from the undo point.
+* Observe the real alternate screen in a test-only build. Check history,
+  diff direction, removal acknowledgement and Cancel before accepting.
+  Verify shell return status, live bytes and undo bytes (19.8 s boot).
+* Diff a folder and use the returned merge hash. Restore a missing file,
+  retain an edited file and a live-only entry. A now-stale replace hash
+  refused with exit 4. A new exact plan succeeded. Query its operation
+  and require exit zero (55.8 s boot). The first harness used the wrong
+  column for the operation ID and correctly received a usage error.
+
+Receipt lookup reports durable facts. Transient per-operation counts are
+null after lookup. Loss of a reply is reconciled by query, never replay.
+Remaining fault scenarios and cross-terminal qualification follow.
+
 ## M.7 · Qualification and handoff
 
 - [ ] Use independent SimDisk state and physical ownership models.

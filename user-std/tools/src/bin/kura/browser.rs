@@ -19,6 +19,9 @@ enum Key {
     Copy,
     Restore,
     Quit,
+    Losses,
+    Parents,
+    Toggle,
     Ignore,
 }
 #[derive(Default)]
@@ -32,6 +35,9 @@ impl Decoder {
                 b'd' => Diff,
                 b'r' => Restore,
                 b'c' => Copy,
+                b'p' => Parents,
+                b'l' => Losses,
+                b' ' => Toggle,
                 b'\n' | b'\r' => Enter,
                 8 | 127 => Back,
                 _ => Ignore,
@@ -99,6 +105,7 @@ enum Mode {
     Preview,
     Diff,
     Actions,
+    Review,
     Confirm,
 }
 #[derive(Default, Clone)]
@@ -135,16 +142,20 @@ impl Browser {
         }
     }
     fn menu(&mut self, dir: bool) {
+        let (path, item) = self.selected_path();
         let mut lines = vec![
             "Restore as a copy".to_string(),
             "Restore in place".to_string(),
         ];
         if dir {
-            lines.push("Merge and keep conflicts".into())
+            lines.push("Merge and keep conflicts".into());
+            lines.push("Merge and use all saved files".into())
         }
         lines.push("Cancel".into());
         self.push(Pane {
             mode: Mode::Actions,
+            focus: Some(item),
+            path,
             lines,
             ..Pane::default()
         });
@@ -200,8 +211,10 @@ impl Browser {
                 Mode::History => "Restore",
                 Mode::Folder => "Saved folder",
                 Mode::Preview => "Preview",
+                Mode::Diff if !p.targets.is_empty() => "Folder restore effects",
                 Mode::Diff => "Saved -> Current",
                 Mode::Actions => "Restore options",
+                Mode::Review => "Review restore",
                 Mode::Confirm => "Confirm restore",
             };
             lines.push((format!("Kura  /  {header}"), "1;36"));
@@ -244,8 +257,8 @@ impl Browser {
                     lines.push((info(m), "36"))
                 }
                 let count = rows.saturating_sub(lines.len() + 3);
-                let choose =
-                    !p.targets.is_empty() || matches!(p.mode, Mode::Actions | Mode::Confirm);
+                let choose = !p.targets.is_empty()
+                    || matches!(p.mode, Mode::Actions | Mode::Review | Mode::Confirm);
                 let top = if choose {
                     (p.pos + 1).saturating_sub(count)
                 } else {
@@ -278,12 +291,21 @@ impl Browser {
                 match p.mode {
                     Mode::History => "Up/Down Select   Right Expand   Enter Open   D Diff",
                     Mode::Actions | Mode::Confirm => "Up/Down Select   Enter Choose   Esc Cancel",
+                    Mode::Review => "Up/Down Review   PgUp/PgDn Scroll",
                     _ => "PgUp/PgDn Scroll   Left Back   D Diff",
                 }
                 .into(),
                 "1",
             ));
-            lines.push(("C Copy   R Restore   Q Quit".into(), "1"));
+            lines.push((
+                if matches!(p.mode, Mode::Review | Mode::Actions | Mode::Confirm) {
+                    "Esc Cancel   Q Quit"
+                } else {
+                    "C Copy   R Restore   Q Quit"
+                }
+                .into(),
+                "1",
+            ));
         }
         for (i, (line, style)) in lines.iter().take(rows).enumerate() {
             if i > 0 {
@@ -356,6 +378,14 @@ mod tests {
         assert!(!b.expanded);
         assert!(grid(&b, 80, 20).contains("Preview"));
         b.back();
+        b.push(Pane {
+            mode: Mode::Review,
+            lines: vec!["remove  live.log".into(), "replace  notes".into()],
+            ..Pane::default()
+        });
+        b.move_by(1);
+        assert!(grid(&b, 80, 24).contains("> replace  notes"));
+        b.back();
         b.menu(true);
         assert!(grid(&b, 80, 20).contains("> Restore as a copy"));
         b.confirmation(vec!["overwrite".into()]);
@@ -382,7 +412,7 @@ mod job {
     use super::*;
     use std::{
         io::{self, IsTerminal, Write},
-        os::sumi::terminal::{self, Event, Modes, Ready, Terminal},
+        os::sumi::terminal::{self, Modes, Ready, Terminal},
         time::Duration,
     };
     use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE};
@@ -403,6 +433,265 @@ mod job {
     }
     fn io<T>(r: io::Result<T>) -> R<T> {
         r.map_err(|_| UNAVAILABLE)
+    }
+
+    use sumi_proto::{
+        CANCELLED,
+        kura::recovery::{AS_COPY, COMBINE, EXACT, UNCHANGED},
+    };
+    use sumi_recovery::guest::Review;
+    fn checkpoint(tty: &Terminal) -> R<()> {
+        if matches!(io(tty.wait(Some(Duration::ZERO)))?, Ready::Input) {
+            let mut k = [0];
+            if io(tty.read_input(&mut k))? == 0 || matches!(k[0], 3 | 27 | b'q' | b'Q') {
+                return Err(CANCELLED);
+            }
+        }
+        Ok(())
+    }
+    fn drain(tty: &Terminal) -> R<()> {
+        // Require a quiet edge on each transition into a decision screen.
+        for _ in 0..64 {
+            match io(tty.wait(Some(Duration::from_millis(35))))? {
+                Ready::Input => {
+                    let mut buf = [0; 128];
+                    let n = io(tty.read_input(&mut buf))?;
+                    if n == 0 || buf[..n].iter().any(|b| matches!(*b, 3 | 27 | b'q' | b'Q')) {
+                        return Err(CANCELLED);
+                    }
+                }
+                Ready::Event => {
+                    tty.next_event();
+                }
+                Ready::TimedOut => return Ok(()),
+            }
+        }
+        Err(CANCELLED)
+    }
+    fn read_key(tty: &Terminal, decoder: &mut Decoder) -> R<Key> {
+        loop {
+            let timeout = (!decoder.0.is_empty()).then_some(Duration::from_millis(100));
+            match io(tty.wait(timeout))? {
+                Ready::Event => {
+                    tty.next_event();
+                    return Ok(Key::Ignore);
+                }
+                Ready::TimedOut => return Ok(decoder.timeout()),
+                Ready::Input => {
+                    let mut byte = [0];
+                    if io(tty.read_input(&mut byte))? == 0 {
+                        return Ok(Key::Quit);
+                    }
+                    if let Some(k) = decoder.byte(byte[0]) {
+                        return Ok(k);
+                    }
+                }
+            }
+        }
+    }
+    fn details(review: &Review, id: sumi_recovery::Id) -> Vec<String> {
+        let r = &review.prepared.report;
+        let mode = match review.mode {
+            AS_COPY => "Copy",
+            COMBINE => "Merge",
+            _ => "Replace",
+        };
+        let mut lines = vec![
+            format!("{mode}  {}", r.destination),
+            format!("Saved  {}", hex(id)),
+            format!("Operation  {}", hex(r.op)),
+            format!(
+                "{} bytes   {} create  {} remove  {} skip",
+                r.bytes, r.created, r.removed, r.skipped
+            ),
+        ];
+        if r.missing > 0 {
+            let parts = r.destination.rsplit_once('/').map(|x| x.0).unwrap_or("");
+            let mut p = parts;
+            let mut add = vec![];
+            for _ in 0..r.missing {
+                add.push(format!("Create directory  {p}"));
+                p = p.rsplit_once('/').map_or("", |x| x.0);
+            }
+            lines.push(format!("Existing parent  {p}"));
+            lines.extend(add.into_iter().rev())
+        }
+        if r.undo != [0; 16] {
+            lines.extend([
+                format!("Undo  #{}  {}", r.number, hex(r.undo)),
+                format!(
+                    "Save entire home until removed ({} B + retained blocks)",
+                    r.charge
+                ),
+            ]);
+        }
+        if r.phase == UNCHANGED {
+            lines.push("No changes".into())
+        }
+        lines
+    }
+    fn review_page(b: &mut Browser, review: &Review, width: usize) -> Vec<Option<usize>> {
+        let mut links = vec![];
+        b.pane.lines.clear();
+        let mut line = |s: String, k: Option<usize>| {
+            let mut buf = String::new();
+            let mut cells = 0;
+            for c in safe(&s).chars() {
+                let n = c.width().unwrap_or(0);
+                if n + cells > width {
+                    b.pane.lines.push(std::mem::take(&mut buf));
+                    links.push(k);
+                    cells = 0;
+                }
+                buf.push(c);
+                cells += n;
+            }
+            b.pane.lines.push(buf);
+            links.push(k)
+        };
+        for s in details(review, b.rows[0].id) {
+            line(s, None)
+        }
+        for (i, e) in review.effects.iter().enumerate() {
+            let name = if e.path.is_empty() { "." } else { &e.path };
+            line(format!("{}  {name}", review.action(e)), Some(i));
+        }
+        b.pane.pos = b.pane.pos.min(links.len().saturating_sub(1));
+        links
+    }
+    fn decide(tty: &Terminal, review: &mut Review, m: &Member, mut api: Option<&mut Api>) -> R<()> {
+        let mut b = Browser {
+            rows: vec![m.clone()],
+            path: review.prepared.report.destination.clone(),
+            pane: Pane {
+                mode: Mode::Review,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut decoder = Decoder::default();
+        let mut losses = false;
+        let mut parents = false;
+        let mut width = 0;
+        let mut links = vec![];
+        let colour = std::env::var_os("NO_COLOR").is_none();
+        drain(tty)?;
+        loop {
+            let size = io(tty.size())?;
+            let (cols, rows) = (size.cols as usize, size.rows as usize);
+            let small = cols < 36 || rows < 10;
+            let r = &review.prepared.report;
+            if !small && width != cols {
+                if b.pane.mode == Mode::Confirm {
+                    b.back()
+                }
+                width = cols;
+                links = review_page(&mut b, review, cols - 4);
+            }
+            let need_p = r.missing != 0 && !parents;
+            let need_l = r.removed != 0 && !losses;
+            b.message = if b.pane.mode == Mode::Confirm {
+                "".into()
+            } else if need_p {
+                "P  Allow creating missing parents".into()
+            } else if need_l {
+                "L  Accept listed removals".into()
+            } else if review.mode == COMBINE && api.is_some() && !review.overwrite {
+                "Space  Toggle file   Enter  Continue".into()
+            } else {
+                "Enter  Continue".into()
+            };
+            let mut out = io::stdout();
+            io(out.write_all(b.frame(cols, rows, colour).as_bytes()))?;
+            io(out.flush())?;
+            let k = read_key(tty, &mut decoder)?;
+            if k == Key::Quit {
+                return Err(CANCELLED);
+            }
+            if small || k == Key::Ignore {
+                continue;
+            }
+            let step = (rows - 7) as isize;
+            match k {
+                Key::Back if b.pane.mode == Mode::Confirm => b.back(),
+                Key::Back => return Err(CANCELLED),
+                Key::Up => b.move_by(-1),
+                Key::Down => b.move_by(1),
+                Key::PageUp => b.move_by(-step),
+                Key::PageDown => b.move_by(step),
+                Key::Home => b.move_by(isize::MIN),
+                Key::Enter if b.pane.mode == Mode::Confirm => {
+                    if b.pane.pos + 1 != b.pane.lines.len() {
+                        return Err(CANCELLED);
+                    }
+                    return Ok(());
+                }
+                Key::Losses if b.pane.mode == Mode::Review => losses = true,
+                Key::Parents if b.pane.mode == Mode::Review => parents = true,
+                Key::Toggle
+                    if b.pane.mode == Mode::Review
+                        && review.mode == COMBINE
+                        && !review.overwrite =>
+                {
+                    let Some(api) = api.as_deref_mut() else {
+                        continue;
+                    };
+                    let Some(i) = links[b.pane.pos] else { continue };
+                    let e = &review.effects[i];
+                    if !e.content_changed {
+                        continue;
+                    }
+                    let name = review.relative(e).to_string();
+                    let mut files = review.choices.clone();
+                    match files.binary_search(&name) {
+                        Ok(i) => {
+                            files.remove(i);
+                        }
+                        Err(i) => files.insert(i, name),
+                    }
+                    *review =
+                        api.review_with(&review.child, COMBINE, None, false, files, || {
+                            checkpoint(tty)
+                        })?;
+                    b.pane.pos = 0;
+                    width = 0;
+                    losses = false;
+                    parents = false;
+                    drain(tty)?;
+                }
+                Key::Enter if !need_l && !need_p => {
+                    let lines = vec![
+                        format!("{}  #{}", r.destination, m.number),
+                        format!("Operation  {}", hex(r.op)),
+                        if r.undo != [0; 16] {
+                            "Save current home for undo".into()
+                        } else {
+                            "Keep all live entries".into()
+                        },
+                    ];
+                    b.confirmation(lines);
+                    drain(tty)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    fn start(tty: &'static Terminal) -> R<Guard> {
+        let original = io(tty.modes())?;
+        io(tty.set_modes(Modes::RAW))?;
+        let guard = Guard(tty, original);
+        let mut out = io::stdout();
+        io(out.write_all(b"\x1b[?1049h\x1b[?25l"))?;
+        io(out.flush())?;
+        Ok(guard)
+    }
+    pub fn approve(review: &mut Review, m: &Member) -> R<()> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err(BAD_MESSAGE);
+        }
+        let tty = terminal::current().ok_or(UNAVAILABLE)?;
+        let _guard = start(tty)?;
+        decide(tty, review, m, None)
     }
     fn folder(api: &mut Api, path: &str) -> R<Pane> {
         let mut p = Pane {
@@ -511,7 +800,9 @@ mod job {
         };
         if item.directory || other.is_some_and(|x| x.directory) {
             let mut w = Walk::new(path, Some(item), other);
-            while w.advance(api)? {}
+            while w.advance(api)? {
+                checkpoint(terminal::current().ok_or(UNAVAILABLE)?)?;
+            }
             p.lines.push("Exact restore effects   /   Merge".into());
             p.targets.push((path.into(), item));
             for e in w.effects.into_iter().skip(1) {
@@ -539,15 +830,6 @@ mod job {
             return Ok(());
         }
         let (path, item) = b.selected_path();
-        if matches!(mode, Mode::Confirm | Mode::Actions) && k == Enter {
-            let i = b.pane.pos;
-            if mode == Mode::Confirm || i + 1 == b.pane.lines.len() {
-                b.back();
-                return Ok(());
-            }
-            b.confirmation(vec!["Read-only preview. Restore is unavailable.".into()]);
-            return Ok(());
-        }
         match k {
             Expand if mode == Mode::History => {
                 b.expanded = !b.expanded;
@@ -603,15 +885,16 @@ mod job {
                 b.push(compare(api, &path, item)?)
             }
             Restore if !matches!(mode, Mode::Confirm | Mode::Actions) => {
+                if api.stat(&path, false)? != Some(item) {
+                    return Err(sumi_proto::BUSY);
+                }
                 b.menu(item.directory);
-                b.message = "Read only. Restore is not enabled.".into();
             }
-            Copy => b.message = "Read only. Restore is not enabled.".into(),
             _ => {}
         }
         Ok(())
     }
-    pub fn run(path: String) -> R<()> {
+    pub fn run(path: String) -> R<Option<(Api, Review)>> {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(BAD_MESSAGE);
         }
@@ -622,41 +905,18 @@ mod job {
             ..Browser::default()
         };
         history(&mut api, &mut b)?;
-        let original = io(tty.modes())?;
-        io(tty.set_modes(Modes::RAW))?;
-        let _guard = Guard(tty, original);
+        let guard = start(tty)?;
         let mut out = io::stdout();
-        io(out.write_all(b"\x1b[?1049h\x1b[?25l"))?;
         let colour = std::env::var_os("NO_COLOR").is_none();
         let mut decoder = Decoder::default();
-        let mut size = io(tty.size())?;
         loop {
+            let size = io(tty.size())?;
             let rows = usize::from(size.rows);
             let cols = usize::from(size.cols);
             let frame = b.frame(cols, rows, colour);
             io(out.write_all(frame.as_bytes()))?;
             io(out.flush())?;
-            let key = loop {
-                let timeout = (!decoder.0.is_empty()).then_some(Duration::from_millis(100));
-                match io(tty.wait(timeout))? {
-                    Ready::Event => {
-                        if let Some(Event::Resized(s)) = tty.next_event() {
-                            size = s;
-                        }
-                        break Key::Ignore;
-                    }
-                    Ready::TimedOut => break decoder.timeout(),
-                    Ready::Input => {
-                        let mut byte = [0];
-                        if io(tty.read_input(&mut byte))? == 0 {
-                            break Key::Quit;
-                        }
-                        if let Some(k) = decoder.byte(byte[0]) {
-                            break k;
-                        }
-                    }
-                }
-            };
+            let key = read_key(tty, &mut decoder)?;
             if key == Key::Quit {
                 break;
             }
@@ -664,12 +924,61 @@ mod job {
                 continue;
             }
             b.message.clear();
+            let selected = if b.rows.is_empty() {
+                None
+            } else if key == Key::Copy && b.pane.mode != Mode::Actions {
+                Some(0)
+            } else if key == Key::Enter && b.pane.mode == Mode::Actions {
+                Some(b.pane.pos)
+            } else {
+                None
+            };
+            if let Some(i) = selected {
+                let (path, item) = b.selected_path();
+                if b.pane.mode == Mode::Actions {
+                    let cancelled = i + 1 == b.pane.lines.len();
+                    b.back();
+                    if cancelled {
+                        continue;
+                    }
+                }
+                let mode = match i {
+                    0 => AS_COPY,
+                    1 => EXACT,
+                    _ => COMBINE,
+                };
+                let choice = (|| {
+                    if api.stat(&path, false)? != Some(item) {
+                        return Err(sumi_proto::BUSY);
+                    }
+                    let mut review =
+                        api.review_with(&path, mode, None, i == 3, vec![], || checkpoint(tty))?;
+                    decide(tty, &mut review, &b.rows[b.selected], Some(&mut api))?;
+                    Ok(review)
+                })();
+                match choice {
+                    Ok(r) => {
+                        drop(guard);
+                        return Ok(Some((api, r)));
+                    }
+                    Err(CANCELLED) => b.message = "Cancelled".into(),
+                    Err(s) => b.message = format!("Cannot restore ({s}). Try a copy."),
+                }
+                continue;
+            }
             if let Err(e) = update(&mut api, &mut b, key, rows) {
+                if e == sumi_proto::BUSY {
+                    api.invalidate();
+                    b.pane = Pane::default();
+                    b.stack.clear();
+                    history(&mut api, &mut b)?;
+                }
                 b.message = format!("Unavailable ({e}). Q quits.");
             }
         }
-        api.cancel()
+        api.cancel()?;
+        Ok(None)
     }
 }
 #[cfg(target_os = "sumi")]
-pub use job::run;
+pub use job::{approve, run};

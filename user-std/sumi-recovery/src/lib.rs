@@ -174,9 +174,29 @@ pub struct Effect {
     pub change: Change,
     pub saved: Option<Item>,
     pub current: Option<Item>,
+    pub content_changed: bool,
+    pub blocked: bool,
 }
 impl Effect {
     pub fn action(&self, merge: bool) -> &'static str {
+        if merge {
+            if self.blocked {
+                return "skip branch";
+            }
+            if self.change == Change::Type {
+                return "keep type conflict";
+            }
+            if self
+                .saved
+                .zip(self.current)
+                .is_some_and(|(s, c)| s.directory && c.directory)
+            {
+                return "keep directory";
+            }
+            if self.change == Change::Modified && !self.content_changed {
+                return "keep identical bytes";
+            }
+        }
         match self.change {
             Change::Added => "restore",
             Change::Same => "unchanged",
@@ -196,6 +216,7 @@ pub struct Walk {
     pub complete: bool,
     seen: usize,
     revision: Option<u64>,
+    inspected: u64,
 }
 enum Work {
     Inspect(usize, u64),
@@ -227,6 +248,10 @@ fn effect(path: String, a: Option<Item>, b: Option<Item>) -> Effect {
         change,
         saved: a,
         current: b,
+        content_changed: a
+            .zip(b)
+            .is_some_and(|(x, y)| !x.directory && !y.directory && x.size != y.size),
+        blocked: false,
     }
 }
 impl Walk {
@@ -236,6 +261,7 @@ impl Walk {
             effects: vec![effect(path.into(), saved, live)],
             complete: false,
             seen: 0,
+            inspected: 0,
             revision: None,
         }
     }
@@ -267,10 +293,13 @@ impl Walk {
                         self.tasks.push(Work::Page(i, false, 0))
                     }
                 } else if let (Some(a), Some(b)) = (e.saved, e.current)
-                    && e.change == Change::Same
+                    && a.size == b.size
                     && a.identity != b.identity
                     && off < a.size
                 {
+                    if self.inspected >= 16 << 20 {
+                        return Err(NO_SPACE);
+                    }
                     let x = api.part(READ, &e.path, false, off)?;
                     self.check(&x, Some(a))?;
                     let y = api.part(READ, &e.path, true, off)?;
@@ -278,7 +307,9 @@ impl Walk {
                     if x.data.is_empty() || y.data.is_empty() {
                         return Err(BUSY);
                     }
+                    self.inspected += x.data.len() as u64;
                     if x.data != y.data {
+                        self.effects[i].content_changed = true;
                         self.effects[i].change = Change::Modified
                     } else {
                         self.tasks.push(Work::Inspect(i, off + x.data.len() as u64))
@@ -320,7 +351,9 @@ impl Walk {
                         (Some(item), opposite)
                     };
                     self.tasks.push(Work::Inspect(self.effects.len(), 0));
-                    self.effects.push(effect(path, a, b));
+                    let mut child = effect(path, a, b);
+                    child.blocked = e.blocked || e.change == Change::Type;
+                    self.effects.push(child);
                 }
             }
             Work::Finish(i) => {

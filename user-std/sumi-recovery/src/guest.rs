@@ -206,3 +206,109 @@ impl Recovery<Connection> {
         Ok(r)
     }
 }
+
+/// The server digest covers the complete saved and live inventories and
+/// destination bindings. Bracket every client-side walk with the same plan.
+/// A changed plan requires a new review, even when counts stayed equal.
+pub struct Review {
+    pub prepared: Prepared,
+    pub effects: Vec<Effect>,
+    pub choices: Vec<String>,
+    pub overwrite: bool,
+    pub mode: u8,
+    pub child: String,
+}
+impl Review {
+    pub fn relative<'a>(&self, e: &'a Effect) -> &'a str {
+        e.path
+            .strip_prefix(&self.child)
+            .unwrap_or(&e.path)
+            .trim_start_matches('/')
+    }
+    pub fn action(&self, e: &Effect) -> &'static str {
+        if self.mode == AS_COPY {
+            return "copy";
+        }
+        if self.prepared.report.phase == UNCHANGED {
+            return "keep";
+        }
+        if self.mode == EXACT {
+            return match (e.saved, e.current) {
+                (None, _) => "remove",
+                (_, None) => "restore",
+                _ => "replace",
+            };
+        }
+        if e.content_changed
+            && (self.overwrite || self.choices.iter().any(|s| s == self.relative(e)))
+        {
+            return "overwrite";
+        }
+        e.action(true)
+    }
+}
+impl Recovery<Connection> {
+    pub fn review(
+        &mut self,
+        child: &str,
+        mode: u8,
+        to: Option<&str>,
+        overwrite: bool,
+        choices: Vec<String>,
+    ) -> Result<Review> {
+        self.review_with(child, mode, to, overwrite, choices, || Ok(()))
+    }
+    pub fn review_with(
+        &mut self,
+        child: &str,
+        mode: u8,
+        to: Option<&str>,
+        overwrite: bool,
+        choices: Vec<String>,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<Review> {
+        let first = self.plan_files(child, mode, to, overwrite, &choices)?;
+        let digest = first.report.digest;
+        let mut prepared = first;
+        let mut effects = vec![];
+        if mode != AS_COPY {
+            drop(prepared);
+            let saved = self.stat(child, false)?;
+            let current = self.stat(child, true)?;
+            let mut walk = Walk::new(child, saved, current);
+            while walk.advance(self)? {
+                checkpoint()?;
+            }
+            effects = walk.effects;
+            prepared = self.plan_files(child, mode, to, overwrite, &choices)?;
+            if digest != prepared.report.digest {
+                return Err(BUSY);
+            }
+            let r = &prepared.report;
+            if r.phase != UNCHANGED {
+                let lost = effects
+                    .iter()
+                    .filter(|e| {
+                        if mode == EXACT {
+                            e.current.is_some()
+                        } else {
+                            e.content_changed
+                                && (overwrite || choices.iter().any(|p| below(child, p) == e.path))
+                        }
+                    })
+                    .count();
+                if lost != r.removed as usize {
+                    return Err(BUSY);
+                }
+            }
+        }
+        Ok(Review {
+            prepared,
+            effects,
+            choices,
+            overwrite,
+            child: child.into(),
+            mode,
+        })
+    }
+}

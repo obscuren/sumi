@@ -8,6 +8,8 @@ use tools::specs::KURA;
 #[cfg(any(test, target_os = "sumi"))]
 #[path = "kura/browser.rs"]
 mod browser;
+#[path = "kura/restore.rs"]
+mod restore;
 fn size(s: &str) -> Option<u64> {
     let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -31,7 +33,6 @@ enum Command {
     Purge(String, bool),
     PurgeList(String),
     Versions(String),
-    Restore(String),
 }
 fn managed(s: &str) -> String {
     if s.starts_with("data/") {
@@ -44,25 +45,6 @@ fn parse(a: &Parsed) -> Option<Command> {
     let [cmd, tail @ ..] = a.operands.as_slice() else {
         return None;
     };
-    if cmd == "restore" {
-        let [path] = tail else { return None };
-        if path.is_empty()
-            || [
-                "info",
-                "remove",
-                "warn",
-                "before",
-                "snapshots",
-                "force",
-                "list",
-            ]
-            .iter()
-            .any(|k| a.has(k))
-        {
-            return None;
-        }
-        return Some(Command::Restore(path.clone()));
-    }
     if cmd == "purge" {
         let [path] = tail else { return None };
         if path.is_empty()
@@ -187,6 +169,10 @@ fn parse(a: &Parsed) -> Option<Command> {
     Some(Command::Manage(q))
 }
 fn main() -> ExitCode {
+    let mut raw = std::env::args().skip(1);
+    if raw.next().as_deref() == Some("restore") {
+        return restore::main(raw.collect());
+    }
     let a = KURA.args();
     let cmd = parse(&a).unwrap_or_else(|| KURA.usage_error("invalid command, option or size"));
     #[cfg(target_os = "sumi")]
@@ -204,7 +190,7 @@ fn main() -> ExitCode {
             Command::Paths(paths) => drop(paths),
             Command::Purge(path, force) => drop((path, force)),
             Command::PurgeList(path) => drop(path),
-            Command::Versions(path) | Command::Restore(path) => drop(path),
+            Command::Versions(path) => drop(path),
         }
         eprintln!("kura: requires a running Sumi system");
         ExitCode::FAILURE
@@ -485,7 +471,6 @@ mod guest {
                     }
                 }
             }
-            Command::Restore(path) => browser::run(path)?,
             Command::Versions(path) => {
                 let absolute = std::path::absolute(path).map_err(|_| BAD_MESSAGE)?;
                 let dir = absolute
