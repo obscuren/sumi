@@ -449,8 +449,25 @@ struct DesktopBudget {
     clients: u64,
 }
 impl DesktopBudget {
-    fn new(graphical: bool, guest: crate::guest::Guest, virtio: bool) -> Self {
-        let compact = graphical && virtio && guest == crate::guest::Guest::X86;
+    fn active(graphical: bool, guest: crate::guest::Guest) -> Self {
+        Self::new(
+            graphical,
+            guest,
+            crate::gpu::enabled(),
+            crate::desktop_memory::selected(),
+        )
+    }
+
+    fn new(
+        graphical: bool,
+        guest: crate::guest::Guest,
+        virtio: bool,
+        memory: crate::desktop_memory::Memory,
+    ) -> Self {
+        let compact = memory == crate::desktop_memory::Memory::Low
+            && graphical
+            && virtio
+            && guest == crate::guest::Guest::X86;
         Self {
             display: if virtio { 17_920 } else { 16_384 },
             window: if compact { 11_320 } else { 13_570 },
@@ -470,20 +487,32 @@ impl DesktopBudget {
 }
 
 pub(crate) fn desktop_floor(graphical: bool, guest: crate::guest::Guest) -> u64 {
-    DesktopBudget::new(graphical, guest, crate::gpu::enabled()).floor()
+    let floor = DesktopBudget::active(graphical, guest).floor();
+    // In a large-memory boot also verify that the guest can allocate
+    // above 4 GiB. Keep up to 1 GiB for firmware and kernel use.
+    match crate::desktop_memory::selected() {
+        crate::desktop_memory::Memory::Low => floor,
+        crate::desktop_memory::Memory::EightGiB => floor.max(7 * 1024 * 1024 * 1024 / 4096),
+    }
 }
 
 pub(crate) fn compact_login(guest: crate::guest::Guest) -> bool {
-    DesktopBudget::new(true, guest, crate::gpu::enabled()).compact()
+    DesktopBudget::active(true, guest).compact()
 }
 
 /// The inventory reader uses the plain profile. Guest-specific changes
 /// below affect quotas and flags only, never the program list.
 pub(crate) fn desktop_services(base: &str, which: Ramdisk) -> String {
-    desktop_profile(base, which, crate::guest::Guest::X86, false)
+    let budget = DesktopBudget::new(
+        which == Ramdisk::Graphical,
+        crate::guest::Guest::X86,
+        false,
+        crate::desktop_memory::Memory::Low,
+    );
+    desktop_profile(base, which, budget)
 }
 
-fn desktop_profile(base: &str, which: Ramdisk, guest: crate::guest::Guest, virtio: bool) -> String {
+fn desktop_profile(base: &str, which: Ramdisk, budget: DesktopBudget) -> String {
     let extra = match which {
         Ramdisk::Graphical => include_str!("../../user/testconf/desktop-login.conf"),
         Ramdisk::Terminal => include_str!("../../user/testconf/desktop-terminal.conf"),
@@ -492,7 +521,6 @@ fn desktop_profile(base: &str, which: Ramdisk, guest: crate::guest::Guest, virti
         _ => return base.to_owned(),
     };
     let graphical = which == Ramdisk::Graphical;
-    let budget = DesktopBudget::new(graphical, guest, virtio);
     let mut base = base.replace(
         "frames:16384 max_priority:24",
         &format!("frames:{} max_priority:24", budget.display),
@@ -702,8 +730,7 @@ fn ramdisk_for(
             let services = desktop_profile(
                 std::str::from_utf8(&data).map_err(|e| e.to_string())?,
                 which,
-                guest,
-                crate::gpu::enabled(),
+                DesktopBudget::active(which == Ramdisk::Graphical, guest),
             );
             data = if which == Ramdisk::Graphical && !local {
                 desktop::scripted_services(&services)
@@ -1065,7 +1092,7 @@ fn validate_desktop(
             !local,
             std::str::from_utf8(first).map_err(|e| e.to_string())?,
             std::str::from_utf8(second).map_err(|e| e.to_string())?,
-            guest,
+            DesktopBudget::active(true, guest),
             crate::gpu::enabled(),
         )?;
     }
@@ -1372,14 +1399,22 @@ mod tests {
 
     #[test]
     fn desktop_caps_preserve_five_console_slots_and_the_frame_margin() {
+        use crate::desktop_memory::Memory;
+        for memory in [Memory::Low, Memory::EightGiB] {
+            check_desktop_caps(memory);
+        }
+    }
+
+    fn check_desktop_caps(memory: crate::desktop_memory::Memory) {
+        use crate::desktop_memory::Memory;
         use sumi_config::Amount;
         let base = include_str!("../../user/testconf/desktop.conf");
         for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
             for gpu in [false, true] {
                 for which in [Ramdisk::Graphical, Ramdisk::Terminal, Ramdisk::Desktop] {
                     let graphical = which == Ramdisk::Graphical;
-                    let budget = DesktopBudget::new(graphical, guest, gpu);
-                    let text = desktop_profile(base, which, guest, gpu);
+                    let budget = DesktopBudget::new(graphical, guest, gpu, memory);
+                    let text = desktop_profile(base, which, budget);
                     let second = service_text(
                         DESKTOP_SYSTEM,
                         include_str!("../../user/testconf/desktop-system.conf"),
@@ -1387,9 +1422,9 @@ mod tests {
                     );
                     let text = crate::gpu::display_config(&text, gpu, false).unwrap();
                     if graphical {
-                        desktop::check_profile(false, &text, &second, guest, gpu).unwrap();
+                        desktop::check_profile(false, &text, &second, budget, gpu).unwrap();
                         let scripted = desktop::scripted_services(&text);
-                        desktop::check_profile(true, &scripted, &second, guest, gpu).unwrap();
+                        desktop::check_profile(true, &scripted, &second, budget, gpu).unwrap();
                     }
                     let (mut config, late) = sumi_config::two_stage(&text, &second).unwrap();
                     config.nodes.extend(late.nodes);
@@ -1398,7 +1433,15 @@ mod tests {
                         Some(Amount::Exact(n)) => n,
                         _ => panic!("expected a fixed cap for {name}"),
                     };
-                    assert_eq!(frames("windowd"), budget.window);
+                    let small = graphical
+                        && guest == crate::guest::Guest::X86
+                        && gpu
+                        && memory == Memory::Low;
+                    assert_eq!(frames("windowd"), if small { 11_320 } else { 13_570 });
+                    assert_eq!(
+                        node("dispd").args.iter().any(|a| a == "compact-seat"),
+                        small
+                    );
                     assert_eq!(frames("dispd"), budget.display);
                     assert!(frames("dispd") >= 6 * 2194 + 1792 + if gpu { 2400 } else { 0 });
                     assert_eq!(
@@ -1429,7 +1472,9 @@ mod tests {
                     assert!(total + 16_384 <= budget.floor());
                     assert!(
                         budget.floor()
-                            <= if guest == crate::guest::Guest::Arm {
+                            <= if memory == Memory::EightGiB {
+                                7 * 1024 * 1024 * 1024 / 4096
+                            } else if guest == crate::guest::Guest::Arm {
                                 96_000
                             } else if gpu {
                                 93_000

@@ -89,6 +89,18 @@ pub(crate) fn check_machine(
     let monitor = dir.join(MONITOR_SOCKET);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
+    let seat = if large && image::compact_login(guest) {
+        "desk ready 1920x1200 stride 1920 quota 2250 pages slots=1"
+    } else if large {
+        "desk ready 1920x1200 stride 1920 quota 4500 pages slots=2"
+    } else {
+        "desk ready 1280x800 stride 1280 quota 2000 pages slots=2"
+    };
+    let resized = if large {
+        "size=952x1138 serial=2"
+    } else {
+        "size=632x738 serial=2"
+    };
     let initial = if cmdline == "sumi.boot=graphical" {
         "desktop waiting desk-splash"
     } else {
@@ -108,7 +120,7 @@ pub(crate) fn check_machine(
     );
     let pass = Secret(qemu::Protected("sumi-test-password\n"));
     let terminal = shot("suzuri");
-    let original = format!("screendump {}", dir.join("original.ppm").display());
+    let original = dir.join("original.ppm");
     let copied = format!("screendump {}", dir.join("copied.ppm").display());
     let second = shot("second");
     let pixels = dir.join("session.ppm");
@@ -120,7 +132,7 @@ pub(crate) fn check_machine(
     let before = ppm("before");
     let hover = ppm("hover");
     let cancel = ppm("cancel");
-    let dropped = ppm("dropped");
+    let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
     let admin = shot("admin");
     let listing = shot("shell-apps");
@@ -157,13 +169,7 @@ pub(crate) fn check_machine(
         },
         Await {
             tag: "windowd",
-            text: if large && image::compact_login(guest) {
-                "quota 2250 pages slots=1"
-            } else if large {
-                "quota 4500 pages slots=2"
-            } else {
-                "quota 2000 pages slots=2"
-            },
+            text: seat,
         },
         Await {
             tag: "dispd",
@@ -211,7 +217,10 @@ pub(crate) fn check_machine(
         Pause(250),
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
         Pause(450),
-        Monitor(&original),
+        Screendump {
+            capture: &original,
+            wait_for: None,
+        },
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
         Monitor("mouse_move -110 -110"),
@@ -267,11 +276,7 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-left"),
         Expect {
             tag: "windowd",
-            text: if large {
-                "size=952x1138 serial=2"
-            } else {
-                "size=632x738 serial=2"
-            },
+            text: resized,
         },
         Pause(500),
         Type("printf '\\033[2J\\033[H'\n"),
@@ -305,8 +310,18 @@ pub(crate) fn check_machine(
         Monitor("mouse_move -82 -46"),
         Pause(300),
         Monitor("mouse_button 0"),
-        Pause(520),
-        Monitor(&dropped),
+        // The recipient may submit intervening frames after release.
+        // Wait for the eight cells on screen, without replaying input.
+        Within(2),
+        Screendump {
+            capture: &dropped,
+            wait_for: Some(qemu::PixelMatch {
+                reference: &original,
+                from: (108, 116),
+                to: (204, 36),
+                size: (64, 19),
+            }),
+        },
         Monitor("sendkey meta_l-tab"),
         Pause(440),
         Monitor("sendkey ctrl-c"),
@@ -671,5 +686,5 @@ pub(crate) fn check_machine(
             }
         }
     }
-    reopen::check(machine()?, dir, console, timeout, large)
+    reopen::check(machine()?, dir, console, timeout, large, seat)
 }

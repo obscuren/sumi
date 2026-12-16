@@ -5,6 +5,7 @@ mod arm_boot;
 mod c;
 mod completions;
 mod desktop;
+mod desktop_memory;
 mod doctor;
 mod doom;
 mod gpu;
@@ -109,6 +110,9 @@ fn run() -> Result<ExitCode, String> {
         Some(g) => g,
         None => guest::Guest::native()?,
     };
+    if cmd == "desktop" {
+        desktop_memory::select(guest)?;
+    }
     if matches!(
         cmd.as_str(),
         "bare-check" | "std-check" | "fude-check" | "kibi-check"

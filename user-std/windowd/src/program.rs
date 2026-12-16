@@ -137,6 +137,10 @@ fn run(
     let mut desk = Desk::with_pool(layout.generation, count).map_err(invalid)?;
     let mut ready = false;
     let mut first = true;
+    // Scripted login checks which of the negotiated slots reached the
+    // output. Never enable per-frame logging for an ordinary session.
+    let mut trace_slots =
+        [std::env::args().nth(1).as_deref() == Some("--frame-timings"); seat::SLOTS];
     #[cfg(feature = "desktop-tests")]
     let mut diagnostics = checks::Diagnostics::default();
 
@@ -242,8 +246,13 @@ fn run(
                                     s.presented,
                                 )
                                 .map_err(invalid)?;
-                            #[cfg(feature = "desktop-tests")]
-                            if s.submission == 1 || s.submission.is_multiple_of(256) {
+                            let first_use = current
+                                && s.presented
+                                && std::mem::take(&mut trace_slots[s.slot as usize]);
+                            if first_use
+                                || (cfg!(feature = "desktop-tests")
+                                    && (s.submission == 1 || s.submission.is_multiple_of(256)))
+                            {
                                 let _ = debug_format(
                                     log,
                                     format_args!(

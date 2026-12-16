@@ -19,7 +19,7 @@ pub(super) fn check_profile(
     scripted: bool,
     text: &str,
     system: &str,
-    guest: crate::guest::Guest,
+    budget: super::DesktopBudget,
     gpu: bool,
 ) -> Result<(), String> {
     let (mut config, second) = sumi_config::two_stage(text, system)
@@ -48,7 +48,6 @@ pub(super) fn check_profile(
             return Err(format!("invalid desktop service {}", n.name));
         }
     }
-    let budget = super::DesktopBudget::new(true, guest, gpu);
     if display.limits.frames != Some(sumi_config::Amount::Exact(budget.display))
         || window.limits.frames != Some(sumi_config::Amount::Exact(budget.window))
     {
@@ -134,7 +133,13 @@ mod tests {
         )
     }
     fn profile(scripted: bool, text: &str, system: &str) -> Result<(), String> {
-        check_profile(scripted, text, system, crate::guest::Guest::X86, false)
+        let budget = super::super::DesktopBudget::new(
+            true,
+            crate::guest::Guest::X86,
+            false,
+            crate::desktop_memory::Memory::Low,
+        );
+        check_profile(scripted, text, system, budget, false)
     }
     fn check(text: &str, system: &str) -> Result<(), String> {
         profile(false, text, system)

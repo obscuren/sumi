@@ -8,6 +8,7 @@ pub(super) fn check(
     console: &Console,
     timeout: u64,
     large: bool,
+    seat: &str,
 ) -> Result<(), String> {
     let monitor = dir.join(MONITOR_SOCKET);
     cmd.arg("-monitor")
@@ -37,6 +38,10 @@ pub(super) fn check(
         Await {
             tag: "console1",
             text: "session handed to /admin/login",
+        },
+        Await {
+            tag: "windowd",
+            text: seat,
         },
         Pause(460),
         Monitor(&boot_log),
